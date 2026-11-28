@@ -26,7 +26,7 @@ import {
 import {hasReadCleanupUnconfirmed} from '@threadnote/platform/read_deadline';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {ensureSemanticEndpoint} from './coordinator.js';
-import {LspFault} from './lsp_transport.js';
+import {isLspRetirementCode, LspFault} from './lsp_transport.js';
 import {semanticCompiledRuntimeIdentity} from './readiness_jobs.js';
 import {SemanticLanguage, SemanticSessionFault} from './provider.js';
 import {readSemanticHostProfile, semanticHostProfileName, SemanticHostProfileFault} from './host_profile.js';
@@ -295,12 +295,15 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
       ...(request.environment ? {environment: request.environment} : {}),
       ...(typeof request.view === 'object' ? {view: request.view} : {}),
     };
+    const reuseObservation =
+      semanticHostSelection[language].provider === 'typescript-native' ? result.evidence.observation : undefined;
     const definition =
       typeof request.view === 'object'
         ? {_tag: 'Failure' as const, failure: null}
         : yield* endpoint
             .request({
               operation: 'agent-query',
+              ...(reuseObservation ? {reuseObservation} : {}),
               request: {
                 ...definitionRequest,
                 profile: selected.digest,
@@ -311,16 +314,33 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
                 ...(services.attachOnly ? {attachOnly: true as const} : {}),
               },
             })
-            .pipe(Effect.flatMap(Schema.decodeUnknownEffect(SemanticAgentQueryResult)), Effect.result);
+            .pipe(
+              Effect.flatMap(
+                (raw): Effect.Effect<SemanticAgentQueryResult, Schema.SchemaError | typeof EndpointRefusal.Type> =>
+                  reuseObservation &&
+                  Schema.is(EndpointRefusal)(raw) &&
+                  (raw.reason === 'stale' ||
+                    raw.reason === 'rejected' ||
+                    raw.reason === 'conflict' ||
+                    isLspRetirementCode(raw.reason))
+                    ? Effect.fail(raw)
+                    : Schema.decodeUnknownEffect(SemanticAgentQueryResult)(raw),
+              ),
+              Effect.result,
+            );
     let target: SemanticContextSymbolTarget | null = null;
     let definitionGap: SemanticContextDefinitionGap | undefined;
     if (definition._tag === 'Failure') {
+      if (reuseObservation && Schema.is(EndpointRefusal)(definition.failure))
+        return endpointFailure(definition.failure.reason);
       definitionGap =
         Schema.is(LspFault)(definition.failure) && definition.failure.code === 'timeout'
           ? 'semantic-symbol-definition-timeout'
           : 'semantic-symbol-definition-failed';
     } else {
       const value = definition.success;
+      if (reuseObservation && (value.status === 'stale' || value.status === 'conflict'))
+        return endpointFailure(value.status);
       if (value.status !== 'ok') {
         definitionGap =
           value.status === 'unsupported'
@@ -342,6 +362,7 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
         value.evidence.basis !== 'semantic' ||
         observationKey(value.evidence.observation) !== observationKey(result.evidence.observation)
       ) {
+        if (reuseObservation) return endpointFailure('stale');
         definitionGap = 'semantic-symbol-definition-observation-mismatch';
       } else if (value.items.length === 0) {
         definitionGap = 'semantic-symbol-definition-unresolved';

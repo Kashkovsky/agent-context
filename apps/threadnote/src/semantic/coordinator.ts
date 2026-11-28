@@ -95,7 +95,14 @@ import {
 } from '@threadnote/semantic/contracts';
 import {sha256FileHex} from '@threadnote/platform/digest';
 import {CommandExecutor, runDetachedCommandEffect} from '@threadnote/platform/command';
-import {LspFault, makeLspClient, SemanticWireStartup, spawnLspWire, type LspWire} from './lsp_transport.js';
+import {
+  isLspRetirementCode,
+  LspFault,
+  makeLspClient,
+  SemanticWireStartup,
+  spawnLspWire,
+  type LspWire,
+} from './lsp_transport.js';
 import {SemanticProviderNotRunning} from './source_evidence.js';
 import {makeTypeScriptSession, semanticTypeScriptCoordinatorSession} from './providers/typescript.js';
 import {verifyNativeTypeScriptCandidate} from './providers/typescript_runtime.js';
@@ -1026,8 +1033,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             Effect.fromOption(result).pipe(Effect.mapError(() => LspFault.make({code: 'timeout'}))),
           ),
           Effect.tapError(error => {
-            if (!Schema.is(LspFault)(error) || !['exit', 'write', 'protocol', 'timeout'].includes(error.code))
-              return Effect.void;
+            if (!Schema.is(LspFault)(error) || !isLspRetirementCode(error.code)) return Effect.void;
             recordFailure(id, error.code, session);
             return retire(id, session).pipe(Effect.ignore, Effect.forkIn(scope), Effect.asVoid);
           }),
@@ -1153,7 +1159,11 @@ const Request = Schema.Union([
   Schema.Struct({operation: Schema.Literal('agent-readiness'), request: SemanticEndpointReadiness}),
   Schema.Struct({operation: Schema.Literal('agent-change'), request: SemanticAgentEndpointChange}),
   Schema.Struct({operation: Schema.Literal('agent-view'), request: SemanticAgentEndpointView}),
-  Schema.Struct({operation: Schema.Literal('agent-query'), request: SemanticAgentEndpointQuery}),
+  Schema.Struct({
+    operation: Schema.Literal('agent-query'),
+    request: SemanticAgentEndpointQuery,
+    reuseObservation: Schema.optionalKey(Observation),
+  }),
   Schema.Struct({
     operation: Schema.Literal('agent-observe'),
     handle: Schema.optionalKey(SemanticAgentBufferHandle),
@@ -1405,6 +1415,8 @@ export const serveSemanticEndpoint = Effect.fn('semantic.serveEndpoint')(functio
       }
       if (body.operation === 'agent-query') {
         if (!agentQueries) return yield* LspFault.make({code: 'prerequisite'});
+        if (body.reuseObservation)
+          return yield* agentQueries.query(body.request, {kind: 'reuse-disk', observation: body.reuseObservation});
         if (!body.request.view) return yield* agentQueries.query(body.request);
         const selector = body.request.view;
         const owned = yield* checkPublic(selector.handle, body.request.profile);
@@ -1421,7 +1433,7 @@ export const serveSemanticEndpoint = Effect.fn('semantic.serveEndpoint')(functio
               selector.documentVersion !== observed.documentVersion
             )
               return yield* SemanticSessionFault.make({reason: 'conflict'});
-            const result = yield* agentQueries.query(body.request, {observation: observed});
+            const result = yield* agentQueries.query(body.request, {kind: 'buffer', observation: observed});
             yield* checkPublic(selector.handle, body.request.profile);
             if (
               grants.get(owned.id) !== owned.grant ||

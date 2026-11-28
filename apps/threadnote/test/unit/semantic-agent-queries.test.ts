@@ -24,6 +24,7 @@ import {CodeGraphStore} from '@threadnote/graph/store';
 import {CodeGraphLanguagePackRegistry, createCodeGraphLanguagePackRegistry} from '@threadnote/graph/languages/registry';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {codeGraphCommittedFileContentHash} from '@threadnote/graph/content_identity';
+import {nativeTypeScriptAssetPins} from '@threadnote/graph/typescript_native_asset_pins';
 import type {CodeGraphStatus, CodeGraphQueryResult} from '@threadnote/graph/types';
 import {compileSemanticContextKnowledge} from '../../src/context_brief/index.js';
 import fc from 'fast-check';
@@ -57,7 +58,13 @@ import {provideTestLayer} from '../helpers/effect-layer.js';
 import {TestCommandExecutorLayer, TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {LspFault} from '../../src/semantic/lsp_transport.js';
 import {makeReadDeadline} from '@threadnote/platform/read_deadline';
-import {serveSemanticEndpoint, requestSemanticEndpoint, semanticCatalogKey} from '../../src/semantic/coordinator.js';
+import {
+  serveSemanticEndpoint,
+  requestSemanticEndpoint,
+  semanticCatalogKey,
+  type SemanticRequest,
+} from '../../src/semantic/coordinator.js';
+import type {SemanticHostCatalog} from '../../src/semantic/host_catalog.js';
 import {runSemanticReadinessWith} from '../../src/semantic/readiness.js';
 import {runSemanticAgentChangeWith} from '../../src/semantic/agent_changes.js';
 import {
@@ -800,6 +807,7 @@ describe('private semantic host profiles and the canonical application read', ()
         {catalog: {}},
         {profile: '/repo/config'},
         {view: {kind: 'overlay', owner: 'claimed'}},
+        {reuseObservation: observation()},
       ]) {
         expect((yield* runSemanticAgentQueryWith(host, f.config, {...input, ...extra})).status).toBe('invalid-request');
       }
@@ -1821,9 +1829,10 @@ describe('document-linked semantic context', () => {
   );
 });
 
-const ownedBufferFixture = Effect.gen(function* () {
+const agentEndpointFixture = Effect.fn('test.agentEndpointFixture')(function* (catalog?: SemanticHostCatalog) {
   const f = yield* profileFixture;
-  yield* f.write(f.profile);
+  const profile = {...f.profile, catalog: catalog ?? f.profile.catalog};
+  yield* f.write(profile);
   const runtime = sha256HexSync('owned-buffer-runtime');
   const current = new Map<string, Observation>();
   const texts = new Map<string, string>();
@@ -1835,8 +1844,9 @@ const ownedBufferFixture = Effect.gen(function* () {
   let queryBarrier: Effect.Effect<void> = Effect.void;
   let attachBarrier: Effect.Effect<void> = Effect.void;
   let prepare: SemanticSession['prepare'];
+  let query: SemanticSession['query'] | undefined;
   const coordinator: Parameters<typeof serveSemanticEndpoint>[0] = {
-    catalogKey: semanticCatalogKey(f.profile.catalog),
+    catalogKey: semanticCatalogKey(profile.catalog),
     attach: (seed, text, _language, _environment, control) =>
       Effect.sync(() => {
         attachments++;
@@ -1878,7 +1888,8 @@ const ownedBufferFixture = Effect.gen(function* () {
     use: (observed, _milliseconds, action) => {
       const api: SemanticSession = {
         upsert: () => Effect.die('Coordinator owns attachment'),
-        query: () => queryBarrier.pipe(Effect.as(outcome([texts.get(observed.view.id) ?? '', 2, 3], observed))),
+        query:
+          query ?? (() => queryBarrier.pipe(Effect.as(outcome([texts.get(observed.view.id) ?? '', 2, 3], observed)))),
         diagnostics: () => Effect.die('Not a diagnostic fixture'),
         ...(prepare ? {prepare} : {}),
         project: () => Effect.die('Not a project fixture'),
@@ -1906,9 +1917,10 @@ const ownedBufferFixture = Effect.gen(function* () {
     runtimeIdentity: runtime,
     dataHome: f.home,
   });
+  const request = (body: SemanticRequest) => requestSemanticEndpoint(endpoint.socket, token, body);
   const host: SemanticAgentQueryHost = {
     runtimeIdentity: Effect.succeed(runtime),
-    connect: () => Effect.succeed({request: body => requestSemanticEndpoint(endpoint.socket, token, body)}),
+    connect: () => Effect.succeed({request}),
   };
   const lifecycle = (input: unknown) => runSemanticAgentViewWith(host, f.config, input);
   const open = (text: string) =>
@@ -1939,10 +1951,15 @@ const ownedBufferFixture = Effect.gen(function* () {
     });
   return {
     ...f,
+    profile,
     host,
+    request,
     attachedViews,
     setPreparation: (implementation: NonNullable<SemanticSession['prepare']>) => {
       prepare = implementation;
+    },
+    setQuery: (implementation: SemanticSession['query']) => {
+      query = implementation;
     },
     open,
     lifecycle,
@@ -1971,6 +1988,130 @@ const ownedBufferFixture = Effect.gen(function* () {
     },
   };
 });
+const ownedBufferFixture = agentEndpointFixture();
+
+effectIt.effect.skipIf(process.platform === 'win32')(
+  'native disk context reuses one attachment and refuses a stale or foreign definition observation',
+  () =>
+    Effect.gen(function* () {
+      const pins = nativeTypeScriptAssetPins;
+      const f = yield* agentEndpointFixture({
+        nativeCandidate: {
+          executable: '/fixture/tsc',
+          executableDigest: sha256HexSync('compiler'),
+          version: pins.version,
+          sdkDirectory: '/fixture/sdk',
+          sdkTreeDigest: sha256HexSync('SDK'),
+          sourceCommit: pins.provenance.sourceCommit,
+          sourceTree: pins.provenance.sourceTree,
+          overlaySha256: pins.provenance.overlaySha256,
+        },
+      });
+      const text = 'export const answer = 42;\n';
+      const changed = 'export const answer = 43;\n';
+      const operations: string[] = [];
+      let compositions = 0;
+      type Mode = 'current' | 'source-before' | 'source-after' | 'provider-before' | 'foreign' | 'fatal' | 'capacity';
+      let mode: Mode = 'current';
+      f.setQuery((operation, observed) =>
+        Effect.gen(function* () {
+          operations.push(operation);
+          if (operation === 'hover') return outcome(['Compiler hover'], observed);
+          expect(operation).toBe('definition');
+          if (mode === 'source-after' || mode === 'fatal' || mode === 'capacity')
+            yield* f.fs.writeFileString(f.file, changed);
+          if (mode === 'fatal' || mode === 'capacity')
+            return yield* LspFault.make({code: mode === 'fatal' ? 'exit' : 'capacity'});
+          return outcome(
+            [
+              {
+                uri: observed.uri,
+                range: {
+                  start: {line: 0, character: 0},
+                  end: {line: 0, character: 24},
+                },
+              },
+            ],
+            observed,
+          );
+        }),
+      );
+      const host: SemanticAgentQueryHost = {
+        runtimeIdentity: f.host.runtimeIdentity,
+        context: (_config, _input, proof, target) =>
+          Effect.sync(() => {
+            compositions++;
+            expect(target?.evidence.observation).toEqual(proof.observation);
+            return {
+              scope: 'document',
+              binding: null,
+              brief: null,
+              memorySelection: null,
+              gaps: ['knowledge-unavailable'],
+            };
+          }),
+        connect: () =>
+          Effect.succeed({
+            request: body =>
+              Effect.gen(function* () {
+                if (body.operation !== 'agent-query' || body.request.operation !== 'definition')
+                  return yield* f.request(body);
+                const reuse = body.reuseObservation;
+                if (!reuse) return yield* Effect.die('Definition lost the hover observation');
+                expect(reuse).toEqual(f.current.get(reuse.view.id));
+                if (mode === 'source-before') yield* f.fs.writeFileString(f.file, changed);
+                if (mode === 'provider-before')
+                  f.current.set(reuse.view.id, {...reuse, projectEpoch: reuse.projectEpoch + 1});
+                const response = yield* f.request(
+                  mode === 'foreign'
+                    ? {...body, reuseObservation: {...reuse, view: {...reuse.view, owner: 'foreign'}}}
+                    : body,
+                );
+                if (mode === 'fatal') expect(response).toMatchObject({status: 'unavailable', reason: 'exit'});
+                return response;
+              }).pipe(
+                Effect.mapError(error => (Schema.is(LspFault)(error) ? error : LspFault.make({code: 'protocol'}))),
+              ),
+          }),
+      };
+      const read = (language: 'typescript' | 'javascript') =>
+        runSemanticAgentQueryWith(host, f.config, {
+          callerCwd: f.root,
+          file: 'source.ts',
+          language,
+          operation: 'context',
+          position: {line: 0, character: 14},
+          task: 'Understand answer',
+          maxBytes: 8192,
+        });
+      for (const language of ['typescript', 'javascript'] as const) {
+        operations.length = 0;
+        const before = f.attachments();
+        const result = yield* read(language);
+        expect(result.status, result.status === 'ok' ? undefined : result.reason).toBe('ok');
+        expect(f.attachments()).toBe(before + 1);
+        expect(operations).toEqual(['hover', 'definition']);
+      }
+      for (const [drift, status, expected] of [
+        ['source-before', 'stale', ['hover']],
+        ['source-after', 'stale', ['hover', 'definition']],
+        ['provider-before', 'stale', ['hover']],
+        ['foreign', 'conflict', ['hover']],
+        ['fatal', 'unavailable', ['hover', 'definition']],
+        ['capacity', 'stale', ['hover', 'definition']],
+      ] as const) {
+        mode = drift;
+        operations.length = 0;
+        yield* f.fs.writeFileString(f.file, text);
+        const before = f.attachments();
+        const readResult = yield* read('typescript');
+        expect(readResult).toMatchObject({status, evidence: null});
+        expect(operations).toEqual(expected);
+        expect(f.attachments()).toBe(before + 1);
+      }
+      expect(compositions).toBe(2);
+    }).pipe(provideTestLayer(queryIo), TestClock.withLive),
+);
 
 describe('public owned semantic buffers', () => {
   effectIt.effect(

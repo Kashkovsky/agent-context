@@ -14,7 +14,7 @@ import {
 import type {SemanticStartupControl} from './readiness_jobs.js';
 import type {makeSemanticCoordinator} from './coordinator.js';
 import {readBounded} from './fingerprint.js';
-import {LspFault} from './lsp_transport.js';
+import {isLspRetirementCode, LspFault} from './lsp_transport.js';
 import {SemanticSessionFault, type SemanticLanguage} from './provider.js';
 import {SemanticProviderNotRunning} from './source_evidence.js';
 
@@ -24,6 +24,10 @@ interface RetainedQuery {
   readonly bytes: number;
   readonly createdAt: number;
   lastUsed: number;
+}
+interface AgentQueryAttachment {
+  readonly kind: 'buffer' | 'reuse-disk';
+  readonly observation: Observation;
 }
 
 /** Saved-disk sessions are host-owned and remain in the existing coordinator between CLI invocations. */
@@ -41,6 +45,10 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
     coordinator.observe(observation, milliseconds),
   );
   const root = yield* path.fromFileUrl(new URL(worktree));
+  const repository = sha256HexSync(worktree);
+  const owner = 'agent-disk:' + sha256HexSync(namespace);
+  const diskViewId = (request: Pick<SemanticAgentEndpointQuery, 'project' | 'language' | 'environment'>) =>
+    sha256HexSync(JSON.stringify([request.project, request.language, request.environment ?? null]));
   const attachDisk = Effect.fn('semantic.attachAgentDisk')(function* (
     request: Pick<SemanticAgentEndpointQuery, 'project' | 'uri' | 'language' | 'environment'>,
     file: string,
@@ -67,7 +75,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       return yield* SemanticSessionFault.make({reason: 'stale'});
     const seed: Observation = {
       version: 1,
-      repository: sha256HexSync(worktree),
+      repository,
       worktree,
       project: request.project,
       configuration: EffectString.repeat(64)('0'),
@@ -75,8 +83,8 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       provider: {id: provider, version: 'host-unbound', generation: 0},
       view: {
         kind: 'disk',
-        id: sha256HexSync(JSON.stringify([request.project, request.language, request.environment ?? null])),
-        owner: 'agent-disk:' + sha256HexSync(namespace),
+        id: diskViewId(request),
+        owner,
         epoch: 0,
       },
       uri: request.uri,
@@ -88,7 +96,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
   });
   const query = Effect.fn('semantic.agentDiskQuery')(function* (
     request: SemanticAgentEndpointQuery,
-    buffer?: {readonly observation: Observation},
+    existing?: AgentQueryAttachment,
   ) {
     if (
       request.worktree !== worktree ||
@@ -100,18 +108,42 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
         reason: 'Query does not match this authenticated coordinator scope',
         evidence: null,
       };
+    const reuse = existing?.kind === 'reuse-disk' ? existing.observation : undefined;
+    if (
+      reuse &&
+      (request.operation !== 'definition' ||
+        request.position === undefined ||
+        request.cursor !== undefined ||
+        request.view !== undefined ||
+        request.environment !== undefined ||
+        semanticHostSelection[request.language].provider !== 'typescript-native' ||
+        reuse.provider.id !== 'typescript-native' ||
+        reuse.repository !== repository ||
+        reuse.worktree !== worktree ||
+        reuse.project !== request.project ||
+        reuse.uri !== request.uri ||
+        reuse.view.kind !== 'disk' ||
+        reuse.view.owner !== owner ||
+        reuse.view.id !== diskViewId(request) ||
+        reuse.view.epoch !== 0 ||
+        reuse.documentVersion !== null)
+    )
+      return yield* SemanticSessionFault.make({reason: 'conflict'});
     const budget = {maxItems: request.maxItems, maxBytes: request.maxBytes};
     if (request.cursor)
       return yield* store.page(request.query, request.cursor.snapshot, budget, request.milliseconds, request.cursor);
     const project = yield* path.fromFileUrl(new URL(request.project));
     const file = yield* path.fromFileUrl(new URL(request.uri));
-    if (
-      !(project === root || EffectString.startsWith(root + path.sep)(project)) ||
-      !EffectString.startsWith(project + path.sep)(file) ||
-      EffectString.split(path.sep)(file).includes('.git') ||
-      (yield* fs.realPath(project)) !== project ||
-      (yield* fs.realPath(file)) !== file
-    )
+    const canonicalSource = Effect.gen(function* () {
+      return (
+        (project === root || EffectString.startsWith(root + path.sep)(project)) &&
+        EffectString.startsWith(project + path.sep)(file) &&
+        !EffectString.split(path.sep)(file).includes('.git') &&
+        (yield* fs.realPath(project)) === project &&
+        (yield* fs.realPath(file)) === file
+      );
+    });
+    if (!reuse && !(yield* canonicalSource))
       return {
         version: 1 as const,
         status: 'invalid-request' as const,
@@ -119,13 +151,43 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
         evidence: null,
       };
     const attached =
-      buffer ??
+      existing ??
       (yield* attachDisk(request, file, undefined, undefined, request.attachOnly === true).pipe(
         Effect.catchIf(Schema.is(SemanticProviderNotRunning), () => Effect.succeed(null)),
       ));
     if (attached === null) return structuredClone(semanticProviderNotRunning);
-    const outcome = yield* coordinator.use(attached.observation, request.milliseconds, api =>
-      request.operation === 'diagnostics'
+    const outcome = yield* coordinator.use(attached.observation, request.milliseconds, api => {
+      if (reuse)
+        return Effect.gen(function* () {
+          const staleSource = () => SemanticSessionFault.make({reason: 'stale'});
+          const verifySource = Effect.gen(function* () {
+            if (!(yield* canonicalSource) || sha256HexSync(yield* readBounded(file, 4 * 1024 * 1024)) !== reuse.content)
+              return yield* staleSource();
+          }).pipe(Effect.mapError(staleSource));
+          yield* verifySource;
+          const current = yield* api.observation(reuse.uri);
+          const key = observationKey(reuse);
+          if (!current || observationKey(current) !== key) return yield* staleSource();
+          const queried = yield* api
+            .query('definition', reuse, request.position, request.milliseconds)
+            .pipe(Effect.result);
+          if (
+            queried._tag === 'Failure' &&
+            Schema.is(LspFault)(queried.failure) &&
+            isLspRetirementCode(queried.failure.code)
+          )
+            return yield* queried.failure;
+          yield* verifySource;
+          if (queried._tag === 'Failure') return yield* Effect.fail(queried.failure);
+          const result = queried.success;
+          if (
+            result.status === 'ok' &&
+            (result.evidence.basis !== 'semantic' || observationKey(result.evidence.observation) !== key)
+          )
+            return yield* staleSource();
+          return result;
+        });
+      return request.operation === 'diagnostics'
         ? Effect.gen(function* () {
             const snapshot = yield* api.diagnostics(attached.observation, request.milliseconds);
             if (snapshot.evidence === undefined)
@@ -164,10 +226,10 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
               })),
             };
           })
-        : api.query(request.operation, attached.observation, request.position, request.milliseconds),
-    );
+        : api.query(request.operation, attached.observation, request.position, request.milliseconds);
+    });
     if (outcome.status !== 'ok') return outcome;
-    if (buffer !== undefined || request.view !== undefined) {
+    if (existing?.kind === 'buffer' || request.view !== undefined) {
       // Owned buffers also require a fresh coordinator observation; their bound view can outlive configuration drift.
       const now = yield* Clock.currentTimeMillis;
       const snapshot = yield* Effect.try({
@@ -226,8 +288,8 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
         const file = yield* path.fromFileUrl(new URL(request.uri));
         return (yield* attachDisk(request, file, control, content)).observation;
       }),
-    query: (request: SemanticAgentEndpointQuery, buffer?: {readonly observation: Observation}) =>
-      query(request, buffer).pipe(
+    query: (request: SemanticAgentEndpointQuery, existing?: AgentQueryAttachment) =>
+      query(request, existing).pipe(
         Effect.timeoutOption(request.milliseconds),
         Effect.map(result =>
           result._tag === 'Some'
@@ -242,9 +304,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       ),
     prune: store.prune,
     observe: (observation: Observation, milliseconds: number, purpose?: 'context-close') =>
-      observation.worktree === worktree &&
-      observation.view.kind === 'disk' &&
-      observation.view.owner === 'agent-disk:' + sha256HexSync(namespace)
+      observation.worktree === worktree && observation.view.kind === 'disk' && observation.view.owner === owner
         ? coordinator.observe(observation, milliseconds, purpose)
         : Effect.fail(SemanticSessionFault.make({reason: 'conflict'})),
     status: store.status,

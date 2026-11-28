@@ -31,6 +31,8 @@ export class LspFault extends Schema.TaggedError<LspFault, {readonly brand: uniq
   code: Schema.Literals(['protocol', 'capacity', 'write', 'exit', 'timeout', 'closing', 'rejected', 'prerequisite']),
   preparationDiagnostic: Schema.optional(JavaPreparationDiagnostic),
 }) {}
+export const isLspRetirementCode = (code: string) => ['exit', 'write', 'protocol', 'timeout'].includes(code);
+
 type Message = Record<string, unknown>;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', {fatal: true});

@@ -1133,9 +1133,9 @@ export async function createNativeTypeScriptSession(
         }
         for (;;) {
           const state = native.runtimeObserveOwnedProviderTree(child.handle);
+          drained = state.state === 'drained';
           if (state.state === 'unknown' || Date.now() >= deadline) throw nativeApiError();
           if (state.state === 'drained') {
-            drained = true;
             await nativeApiBounded(output, Math.max(0, deadline - Date.now()));
             native.runtimeCloseOwnedProviderTree(child.handle);
             nativeCompleted = true;
