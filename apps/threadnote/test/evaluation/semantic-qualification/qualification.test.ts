@@ -23,7 +23,7 @@ import {createSemanticProposal, proposalPage, type ProposalPage} from '@threadno
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {observeCandidateTransport} from './transport-lifecycle.js';
-import {shutdownFixtureProviders} from './provider-shutdown.js';
+import {selectFixtureProviderWitness, shutdownFixtureProviders} from './provider-shutdown.js';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {describe, expect, it, vi} from 'vitest';
 import * as nativePlatform from '@threadnote/platform/system';
@@ -58,6 +58,17 @@ describe('final combined qualification preparation', () => {
     expect(await result).toEqual({status: 'unknown', reason: 'Unknown fixture coordinator proof'});
   });
   it('retains pre-provider slots with signal-zero absent-owner metadata and refuses missing admission proof', async () => {
+    const late = {version: 1 as const, nextGeneration: 1, slots: [], tickets: []};
+    const witness = {
+      endpoint: EffectString.repeat(20)('a'),
+      bootstrapDigest: EffectString.repeat(64)('b'),
+      admission: {
+        ...late,
+        slots: [{owner: {pid: 1, identity: 'owner'}, provider: {pid: 2, identity: 'leader'}, quarantined: false}],
+      },
+    };
+    expect(selectFixtureProviderWitness(witness, late, witness.endpoint)).toBe(witness);
+    expect(selectFixtureProviderWitness(witness, {...late, nextGeneration: 2}, witness.endpoint)).toBeUndefined();
     const root = await mkdtemp(join(tmpdir(), 'tn-cleanup-ledger-'));
     const home = join(root, 'home'),
       project = join(root, 'project');

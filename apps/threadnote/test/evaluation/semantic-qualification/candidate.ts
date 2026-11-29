@@ -43,7 +43,7 @@ import {
 } from './provider-fixture.js';
 import {runContextFixture} from './context-fixture.js';
 import {runProviderApplication, type WriterFixtureRecord} from './writer-fixture.js';
-import {shutdownFixtureProviders} from './provider-shutdown.js';
+import {captureFixtureProviderWitness, shutdownFixtureProviders} from './provider-shutdown.js';
 import {checkMissingProfileTransportParity} from './transport-oracle.js';
 
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
@@ -375,6 +375,7 @@ export async function runCandidateChecks(
     home = '';
   let windowsRoot: RuntimePrivateWriterDirectory | undefined;
   let windowsRuntimeIdentity: string | undefined;
+  let windowsBeforeApply: Awaited<ReturnType<typeof captureFixtureProviderWitness>>;
   let transport: StdioClientTransport | undefined, client: Client | undefined;
   let close: ReturnType<typeof observeCandidateTransport> | undefined;
   const privateCapabilities = new Set<string>();
@@ -408,6 +409,7 @@ export async function runCandidateChecks(
             join(root, 'project'),
             report.provider.started === true,
             windowsRuntimeIdentity,
+            report.provider.started === true ? windowsBeforeApply : undefined,
           ),
         )
       : undefined;
@@ -974,6 +976,8 @@ export async function runCandidateChecks(
           reason: 'This writer fixture does not exercise the separate context branch',
           fullScenarioQualified: false,
         });
+        if (windowsRuntimeIdentity)
+          windowsBeforeApply = await captureFixtureProviderWitness(home, project, windowsRuntimeIdentity);
         const written = await runProviderApplication(
           home,
           project,

@@ -27,6 +27,18 @@ const ledger = Schema.Struct({
   ).check(Schema.isMaxLength(8)),
   tickets: Schema.Array(Schema.Struct({owner: instance})).check(Schema.isMaxLength(32)),
 });
+const bootstrapIdentity = Schema.Struct({
+  dataHome: Schema.String,
+  worktree: Schema.String,
+  runtimeIdentity: Schema.String,
+});
+const sha256 = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
+const endpointName = (home: string, worktree: string, runtimeIdentity: string) =>
+  EffectString.slice(0, 20)(sha256(JSON.stringify([home, worktree, runtimeIdentity])));
+const fixtureEndpoints = async (home: string) =>
+  EffectArray.filter(await readdir(join(home, 'semantic'), {withFileTypes: true}), entry =>
+    /^[a-f0-9]{20}$/u.test(entry.name),
+  );
 const missing = (error: unknown) => isJsonObject(error) && error.code === 'ENOENT';
 const statIfPresent = async (path: string) => {
   try {
@@ -85,12 +97,68 @@ const groupAbsent = (pid: number) => {
   }
 };
 
+type FixtureProviderWitness = {
+  readonly endpoint: string;
+  readonly bootstrapDigest: string;
+  readonly admission: typeof ledger.Type;
+};
+
+export function selectFixtureProviderWitness(
+  beforeApply: FixtureProviderWitness | undefined,
+  late: typeof ledger.Type | undefined,
+  endpoint: string | undefined,
+) {
+  return beforeApply &&
+    beforeApply.endpoint === endpoint &&
+    late &&
+    late.nextGeneration === beforeApply.admission.nextGeneration &&
+    !late.slots.length &&
+    !late.tickets.length
+    ? beforeApply
+    : undefined;
+}
+
+/** Apply can release the original Job before fixture shutdown observes its admission slot. */
+export async function captureFixtureProviderWitness(home: string, project: string, runtimeIdentity: string) {
+  if (process.platform !== 'win32') return undefined;
+  const directories: PrivateDirectories = new Map();
+  try {
+    const admission = await readAdmission(home, directories);
+    if (
+      !admission ||
+      !admission.nextGeneration ||
+      admission.tickets.length ||
+      !admission.slots.length ||
+      EffectArray.some(admission.slots, slot => !slot.provider || slot.quarantined)
+    )
+      return undefined;
+    const worktree = pathToFileURL(project).href;
+    const endpoint = endpointName(home, worktree, runtimeIdentity);
+    const endpoints = await fixtureEndpoints(home);
+    if (endpoints.length !== 1 || endpoints[0].name !== endpoint) return undefined;
+    const directory = retainDirectory(directories, join(home, 'semantic', endpoint));
+    const file = runtimeReadPrivateWriterFile(directory, 'host.json', 16 * 1024);
+    if (!file) return undefined;
+    const bootstrap = Schema.decodeUnknownSync(bootstrapIdentity)(
+      JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(file.bytes)),
+    );
+    if (bootstrap.dataHome !== home || bootstrap.worktree !== worktree || bootstrap.runtimeIdentity !== runtimeIdentity)
+      return undefined;
+    return {endpoint, bootstrapDigest: sha256(file.bytes), admission} satisfies FixtureProviderWitness;
+  } catch {
+    return undefined;
+  } finally {
+    for (const directory of directories.values()) runtimeClosePrivateWriterDirectory(directory);
+  }
+}
+
 /** Deleting our exact private bootstrap is the existing worker's cooperative shutdown contract. */
 export async function shutdownFixtureProviders(
   home: string,
   project: string,
   providerExpected = false,
   candidateRuntimeIdentity?: string,
+  beforeApply?: FixtureProviderWitness,
 ) {
   const directories = process.platform === 'win32' ? new Map<string, RuntimePrivateWriterDirectory>() : undefined;
   try {
@@ -100,6 +168,7 @@ export async function shutdownFixtureProviders(
       directories,
       providerExpected,
       candidateRuntimeIdentity,
+      beforeApply,
     );
   } finally {
     for (const directory of directories?.values() ?? []) runtimeClosePrivateWriterDirectory(directory);
@@ -112,23 +181,18 @@ async function observeShutdown(
   directories: PrivateDirectories | undefined,
   providerExpected: boolean,
   candidateRuntimeIdentity: string | undefined,
+  beforeApply: FixtureProviderWitness | undefined,
 ) {
   const started = Date.now();
   const providers = new Set<number>(),
     workers = new Set<number>();
   const removed: string[] = [];
-  const endpointName = (runtimeIdentity: string) =>
-    EffectString.slice(
-      0,
-      20,
-    )(
-      createHash('sha256')
-        .update(JSON.stringify([home, worktree, runtimeIdentity]))
-        .digest('hex'),
-    );
-  const candidateEndpoint = candidateRuntimeIdentity && endpointName(candidateRuntimeIdentity);
+  const candidateEndpoint = candidateRuntimeIdentity && endpointName(home, worktree, candidateRuntimeIdentity);
   let observedCoordinator = false;
-  const initial = await readAdmission(home, directories);
+  const late = await readAdmission(home, directories);
+  const earlier =
+    directories && providerExpected ? selectFixtureProviderWitness(beforeApply, late, candidateEndpoint) : undefined;
+  const initial = earlier?.admission ?? late;
   if (initial) {
     for (const slot of initial.slots) {
       workers.add(slot.owner.pid);
@@ -137,9 +201,7 @@ async function observeShutdown(
     for (const ticket of initial.tickets) workers.add(ticket.owner.pid);
   }
   try {
-    const endpoints = EffectArray.filter(await readdir(join(home, 'semantic'), {withFileTypes: true}), entry =>
-      /^[a-f0-9]{20}$/u.test(entry.name),
-    );
+    const endpoints = await fixtureEndpoints(home);
     observedCoordinator = endpoints.length > 0;
     if (directories && EffectArray.some(endpoints, entry => entry.name !== candidateEndpoint))
       throw new Error('Unexpected Windows fixture endpoint');
@@ -160,14 +222,13 @@ async function observeShutdown(
           throw new Error('Unknown fixture bootstrap');
         raw = await readFile(file, 'utf8');
       }
-      const bootstrap = Schema.decodeUnknownSync(
-        Schema.Struct({dataHome: Schema.String, worktree: Schema.String, runtimeIdentity: Schema.String}),
-      )(JSON.parse(raw));
+      const bootstrap = Schema.decodeUnknownSync(bootstrapIdentity)(JSON.parse(raw));
       if (
         bootstrap.dataHome !== home ||
         bootstrap.worktree !== worktree ||
-        endpointName(bootstrap.runtimeIdentity) !== entry.name ||
-        (directories && bootstrap.runtimeIdentity !== candidateRuntimeIdentity)
+        endpointName(home, worktree, bootstrap.runtimeIdentity) !== entry.name ||
+        (directories && bootstrap.runtimeIdentity !== candidateRuntimeIdentity) ||
+        (earlier && (!entryProof || sha256(entryProof.bytes) !== earlier.bootstrapDigest))
       )
         throw new Error('Foreign bootstrap in fixture home');
       if (directory && entryProof)
