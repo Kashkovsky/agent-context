@@ -214,7 +214,9 @@ function parseWorkerJson(text: string): unknown {
 }
 
 export function corpusActions(candidate: CorpusCase): readonly CorpusDecision['action'][] {
-  if (candidate.category === 'citation-unknown') return ['keep', 'defer'];
+  if (candidate.category === 'citation-unknown' || candidate.category === 'handoff-completion-unverified')
+    return ['keep', 'defer'];
+  if (candidate.category === 'completed-handoff') return ['keep', 'defer', 'archive'];
   switch (candidate.kind) {
     case 'duplicate':
     case 'overlap':

@@ -35,12 +35,14 @@ export interface CorpusProvenanceReferenceV1 {
   readonly version: 1;
   readonly bodyHash: string;
   readonly receiptHash: string;
+  readonly privateCitations?: true;
 }
 
-const CorpusProvenanceReference = Schema.Struct({
+export const CorpusProvenanceReference = Schema.Struct({
   version: Schema.Literal(1),
   bodyHash: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u)),
   receiptHash: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u)),
+  privateCitations: Schema.optionalKey(Schema.Literal(true)),
 });
 
 export function corpusProvenanceBodyHash(body: string, archived = false): string {

@@ -228,42 +228,11 @@ export const loadMemoryRelocationIdentityWitnesses = Effect.fn('memoryRelocation
   const requestedDestinationUris = new Set(options.destinationUris ?? []);
   if ((requestedMemoryIds.size === 0 && requestedDestinationUris.size === 0) || allowedUriScopes.length === 0)
     return [];
-  const root = yield* existingPrivateMemoryRelocationRoot(config);
-  if (root === undefined) return [];
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const entries = EffectArray.filter(
-    yield* fs.readDirectory(root),
-    __effectArrayValue => !!(entry => Effect2.pipe(entry, EffectString.endsWith('.json')))(__effectArrayValue),
-  ).sort();
-  if (entries.length > MAX_MEMORY_RELOCATION_RECEIPT_COUNT) {
-    return yield* relocationError(
-      `Memory relocation identity scan exceeds the maximum receipt count of ${MAX_MEMORY_RELOCATION_RECEIPT_COUNT}.`,
-    );
-  }
-
   const store = yield* ResourceStore;
   const location = resourceStoreLocation(config);
-  let scannedBytes = 0;
-  const receipts: MemoryRelocationReceiptV1[] = [];
+  const receipts = yield* listMemoryRelocationReceipts(config);
   const receiptClaimsByDestination = new Map<string, Set<string>>();
-  for (const entry of entries) {
-    const target = path.join(root, entry);
-    const info = yield* fs.stat(target);
-    scannedBytes += Number(info.size);
-    if (scannedBytes > MAX_MEMORY_RELOCATION_RECEIPT_TOTAL_BYTES) {
-      return yield* relocationError(
-        `Memory relocation identity scan exceeds the ${MAX_MEMORY_RELOCATION_RECEIPT_TOTAL_BYTES}-byte aggregate limit.`,
-      );
-    }
-    const receipt = yield* readMemoryRelocationReceiptFile(target);
-    if (receipt === undefined) continue;
-    const canonicalFrom = yield* canonicalManagedMemoryUri(config, receipt.fromUri);
-    const canonicalTo = yield* canonicalManagedMemoryUri(config, receipt.toUri);
-    if (canonicalFrom !== receipt.fromUri || canonicalTo !== receipt.toUri) {
-      return yield* relocationError('Memory relocation receipt contains a non-canonical URI.');
-    }
-    receipts.push(receipt);
+  for (const receipt of receipts) {
     if (requestedDestinationUris.has(receipt.toUri)) requestedMemoryIds.add(receipt.memoryId);
     const claims = receiptClaimsByDestination.get(receipt.toUri) ?? new Set<string>();
     claims.add(receipt.memoryId);
@@ -306,6 +275,58 @@ export const loadMemoryRelocationIdentityWitnesses = Effect.fn('memoryRelocation
       ? Effect2.pipe(left.uri, EffectString.localeCompare(right.uri))
       : Effect2.pipe(left.memoryId, EffectString.localeCompare(right.memoryId)),
   );
+});
+
+/** Candidate old URIs from the bounded private receipt inventory. Resolve a linked URI before using it as proof. */
+export const memoryRelocationSourceCandidates = Effect.fn('memoryRelocation.sourceCandidates')(function* (
+  config: RelocationRuntime,
+  destinationUri: string,
+) {
+  const destination = yield* canonicalManagedMemoryUri(config, destinationUri);
+  const receipts = yield* listMemoryRelocationReceipts(config);
+  const byDestination = new Map<string, string[]>();
+  for (const receipt of receipts) {
+    const sources = byDestination.get(receipt.toUri) ?? [];
+    sources.push(receipt.fromUri);
+    byDestination.set(receipt.toUri, sources);
+  }
+  const visited = new Set([destination]);
+  for (const uri of visited) {
+    for (const source of byDestination.get(uri) ?? []) visited.add(source);
+  }
+  visited.delete(destination);
+  return visited;
+});
+
+const listMemoryRelocationReceipts = Effect.fn('memoryRelocation.listReceipts')(function* (config: RelocationRuntime) {
+  const root = yield* existingPrivateMemoryRelocationRoot(config);
+  if (root === undefined) return [];
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const entries = EffectArray.filter(yield* fs.readDirectory(root), EffectString.endsWith('.json')).sort();
+  if (entries.length > MAX_MEMORY_RELOCATION_RECEIPT_COUNT)
+    return yield* relocationError(
+      `Memory relocation identity scan exceeds the maximum receipt count of ${MAX_MEMORY_RELOCATION_RECEIPT_COUNT}.`,
+    );
+  const receipts: MemoryRelocationReceiptV1[] = [];
+  let scannedBytes = 0;
+  for (const entry of entries) {
+    const target = path.join(root, entry);
+    const info = yield* fs.stat(target);
+    scannedBytes += Number(info.size);
+    if (scannedBytes > MAX_MEMORY_RELOCATION_RECEIPT_TOTAL_BYTES)
+      return yield* relocationError(
+        `Memory relocation identity scan exceeds the ${MAX_MEMORY_RELOCATION_RECEIPT_TOTAL_BYTES}-byte aggregate limit.`,
+      );
+    const receipt = yield* readMemoryRelocationReceiptFile(target);
+    if (!receipt) continue;
+    const canonicalFrom = yield* canonicalManagedMemoryUri(config, receipt.fromUri);
+    const canonicalTo = yield* canonicalManagedMemoryUri(config, receipt.toUri);
+    if (canonicalFrom !== receipt.fromUri || canonicalTo !== receipt.toUri)
+      return yield* relocationError('Memory relocation receipt contains a non-canonical URI.');
+    receipts.push(receipt);
+  }
+  return receipts;
 });
 
 const writeMemoryRelocationReceipt = Effect.fn('memoryRelocation.writeReceipt')(function* (

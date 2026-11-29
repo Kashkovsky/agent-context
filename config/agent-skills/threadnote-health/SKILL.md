@@ -25,8 +25,13 @@ If the user identifies an active workflow, pass `--active-feature <project>/<fea
 Use exact registered identities. The CLI checks each current plan phase against committed primary history.
 A verified closeout also establishes completion. The CLI protects pending operations, unverified workflows,
 workflow manifests, and closeout outputs. Historical workflow records with verified ownership can enter private maintenance.
-The CLI verifies an original Markdown copy before each change. Use `history --run <id> --case <case-id>` to open
-those copies after an audit refresh.
+The CLI verifies each required original Markdown copy before it changes the canonical record.
+Use `threadnote context corpus history --run <id> --case <case-id>` to open those copies after an audit refresh.
+
+Inspect `completed-handoff` and `handoff-completion-unverified` cases through exact case status.
+In an authorized apply run, apply an evidence-bound archive decision only to a case that permits it.
+Leave a completion finding deferred if the CLI cannot verify completion or protect active work.
+Use the case evidence to distinguish a claimed completion from a verified terminal outcome.
 
 1. Start `threadnote context corpus review --run <id> --json` as a background command after inventory completes.
 2. Read `threadnote context corpus status --run <id> --json` for case counts and coverage.
@@ -47,6 +52,15 @@ Let the CLI handle inventory, exact repairs, size checks, provenance, links, and
 per coherent subject. Use headings for long records and preserve useful citations and relation targets. Do not divide a
 subject merely to fit the ordinary read limit. Protection covers active workflow artifacts, their saved references, and
 external records. The writer field records provenance. Use the least expensive eligible workers for independent cases.
+
+If a private consolidation exceeds the inline citation limit, the CLI retains the citations with verified original Markdown.
+Read this historical evidence with `threadnote context corpus citations --uri <exact-personal-memory-uri> --json`.
+Pass `nextCursor` as `--cursor` with the same URI to read more citations.
+If a citation shows `nextHistoryCursor`, pass its `citationIndex` as `--citation-index`.
+Pass `nextHistoryCursor` as `--cursor` to read more original Markdown links for that citation.
+Use the local Markdown links to inspect the original records.
+Check current source separately when a claim needs current evidence.
+
 A configured remote endpoint needs explicit permission for its endpoint, model, and data before
 `begin --provider-grant <file>`.
 Use `codeScopes` in that grant for each explicitly authorized primary project and `repositoryId`. A memory scope or a team

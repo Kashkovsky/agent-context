@@ -9,10 +9,19 @@ import {
   corpusRunStatus,
   reviewCorpusRun,
 } from '../memory/context/corpus_run.js';
-import {renderCorpusMemoryLink} from '../memory/context/corpus_report.js';
+import {readCorpusCitationProvenance, readCorpusWorkflowHistoryLink} from '../memory/context/corpus_change_journal.js';
+import {renderCorpusMemoryLink, resolveCorpusMemoryLink} from '../memory/context/corpus_report.js';
 import {materializeCorpusPublication} from '../memory/context/corpus_publication.js';
 import type {CliRuntimeRunner} from './cli_runtime_contract.js';
-import {boolean, integerFlag, optional, optionalString, repeatedString, requiredString} from './cli/flags.js';
+import {
+  boolean,
+  describeFlag,
+  integerFlag,
+  optional,
+  optionalString,
+  repeatedString,
+  requiredString,
+} from './cli/flags.js';
 import {writeFinalCliOutput} from './cli/output.js';
 
 const scopeFlags = {
@@ -24,6 +33,8 @@ const scopeFlags = {
 };
 const jsonFlag = boolean('json', 'Emit bounded JSON status');
 const runFlag = requiredString('run', 'Resume an existing local corpus run');
+const CITATION_PAGE_SIZE = 12;
+const CITATION_HISTORY_PAGE_SIZE = 12;
 
 export function makeContextCorpusCommand(withRuntime: CliRuntimeRunner) {
   const begin = Command.make(
@@ -175,7 +186,7 @@ export function makeContextCorpusCommand(withRuntime: CliRuntimeRunner) {
         Effect.gen(function* () {
           const links = yield* corpusCaseHistory(config, options.run, options.caseId);
           if (links.length === 0)
-            return yield* CorpusRunError.make({message: 'No verified workflow history exists for this case.'});
+            return yield* CorpusRunError.make({message: 'No verified original Markdown exists for this case.'});
           yield* writeFinalCliOutput(
             options.json
               ? JSON.stringify(links)
@@ -183,10 +194,100 @@ export function makeContextCorpusCommand(withRuntime: CliRuntimeRunner) {
           );
         }),
       ),
-  ).pipe(Command.withDescription('Find the local Markdown copy of an original workflow revision'));
+  ).pipe(Command.withDescription('Find the local Markdown copy of an original memory revision'));
+  const citations = Command.make(
+    'citations',
+    {
+      uri: requiredString('uri', 'Exact personal memory URI'),
+      cursor: optional(describeFlag(integerFlag('cursor'), 'Nonnegative position from the previous page')),
+      citationIndex: optional(
+        describeFlag(integerFlag('citation-index'), 'Zero-based citation index for an original Markdown link page'),
+      ),
+      json: jsonFlag,
+    },
+    options =>
+      withRuntime(config =>
+        Effect.gen(function* () {
+          const cursor = options.cursor ?? 0;
+          if (!Number.isSafeInteger(cursor) || cursor < 0)
+            return yield* CorpusRunError.make({message: 'Use a nonnegative citation cursor.'});
+          const provenance = yield* readCorpusCitationProvenance(config, options.uri);
+          const selected = options.citationIndex;
+          if (
+            selected !== undefined &&
+            (!Number.isSafeInteger(selected) || selected < 0 || selected >= (provenance?.citations.length ?? 0))
+          )
+            return yield* CorpusRunError.make({message: 'Select a citation index from the retained citation list.'});
+          const memory = yield* resolveCorpusMemoryLink(config, options.uri);
+          if (!provenance) {
+            const note = 'This memory has no retained citation history.';
+            return yield* writeFinalCliOutput(
+              options.json
+                ? JSON.stringify({memory, citations: [], note})
+                : `${renderCorpusMemoryLink(memory)}\n${note}`,
+            );
+          }
+          const start = selected ?? cursor;
+          const end = start + (selected === undefined ? CITATION_PAGE_SIZE : 1);
+          const historyStart = selected === undefined ? 0 : cursor;
+          const historyEnd = historyStart + CITATION_HISTORY_PAGE_SIZE;
+          const links = new Map<string, {title: string; path?: string; reason?: string}>();
+          const page = yield* Effect.forEach(provenance.citations.slice(start, end), (citation, index) =>
+            Effect.gen(function* () {
+              const citationIndex = start + index;
+              const sources = provenance.citationSources[citationIndex] ?? [];
+              const history = yield* Effect.forEach(sources.slice(historyStart, historyEnd), source =>
+                Effect.gen(function* () {
+                  const key = JSON.stringify([source.uri, source.revision]);
+                  let link = links.get(key);
+                  if (!link) {
+                    const original = yield* readCorpusWorkflowHistoryLink(config, source.uri, source.revision).pipe(
+                      Effect.orElseSucceed(() => undefined),
+                    );
+                    link = {
+                      title: 'Original memory',
+                      path: original?.path,
+                      reason: original ? undefined : 'No verified local Markdown file is available.',
+                    };
+                    links.set(key, link);
+                  }
+                  return {...link, revision: source.revision};
+                }),
+              );
+              return {
+                citation,
+                citationIndex,
+                history,
+                historyCount: sources.length,
+                nextHistoryCursor: historyEnd < sources.length ? historyEnd : undefined,
+              };
+            }),
+          );
+          const nextCursor = selected === undefined && end < provenance.citations.length ? end : undefined;
+          if (options.json)
+            return yield* writeFinalCliOutput(
+              JSON.stringify({memory, receiptHash: provenance.receiptHash, citations: page, nextCursor}),
+            );
+          const lines = [renderCorpusMemoryLink(memory), `Retained citation receipt ${provenance.receiptHash}.`];
+          if (!page.length) lines.push('This page has no retained citations.');
+          for (const {citation, citationIndex, history, historyCount, nextHistoryCursor} of page) {
+            lines.push(
+              `- Citation ${citationIndex}. ${citation.path} at ${citation.sourceCommit}${citation.sourceDirty ? ' (dirty snapshot)' : ''}`,
+            );
+            for (const link of history) lines.push(`  - ${renderCorpusMemoryLink(link)}`);
+            if (nextHistoryCursor !== undefined)
+              lines.push(
+                `  - Use \`--citation-index ${citationIndex} --cursor ${nextHistoryCursor}\` for more of the ${historyCount} originals.`,
+              );
+          }
+          if (nextCursor !== undefined) lines.push(`Next citation cursor: ${nextCursor}.`);
+          yield* writeFinalCliOutput(EffectArray.join(lines, '\n'));
+        }),
+      ),
+  ).pipe(Command.withDescription('Read retained citation history and verified original Markdown links'));
   return Command.make('corpus').pipe(
     Command.withDescription('Audit and maintain a local memory corpus'),
-    Command.withSubcommands([begin, audit, review, status, apply, publication, history]),
+    Command.withSubcommands([begin, audit, review, status, apply, publication, history, citations]),
   );
 }
 
@@ -207,7 +308,10 @@ function outputCorpusStatus(status: Effect.Success<ReturnType<typeof corpusRunSt
   if (status.review.note) lines.push(status.review.note);
   if (status.evidenceNote) lines.push(status.evidenceNote);
   for (const row of status.cases) {
-    lines.push(`- ${row.caseId} ${row.kind} (${row.state})`);
+    lines.push(`- ${row.caseId} ${row.kind}${row.category ? ` ${row.category}` : ''} (${row.state})`);
+    if (row.category === 'completed-handoff' || row.category === 'handoff-completion-unverified') {
+      for (const detail of row.details ?? []) lines.push(`  - ${detail}`);
+    }
     for (const link of row.memories) lines.push(`  - ${renderCorpusMemoryLink(link)}`);
     for (const link of row.workflowHistory) lines.push(`  - ${renderCorpusMemoryLink(link)}`);
     if (row.proposedDecision)

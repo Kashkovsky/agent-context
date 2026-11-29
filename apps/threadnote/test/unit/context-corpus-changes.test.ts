@@ -8,6 +8,12 @@ import {expect} from 'vitest';
 import {CodeGraphLanguagePackRegistry} from '@threadnote/graph/languages/registry';
 import {CodeGraphQueryService} from '@threadnote/graph/query';
 import {CodeGraphStore} from '@threadnote/graph/store';
+import {createMemoryCodeCitation} from '@threadnote/memory/code/citation';
+import {
+  memoryCodeCitationContentSharingBlocker,
+  memoryHasPrivateEvidenceProvenance,
+} from '@threadnote/memory/code/citation-policy';
+import {corpusProvenanceBodyHash} from '@threadnote/memory/consolidation';
 import {formatMemoryDocument, parseMemoryDocument, type MemoryMetadata} from '@threadnote/memory/document';
 import {selectMemoryMarkdownSection} from '@threadnote/memory/read/projection';
 import {CommandExecutor} from '@threadnote/platform/command';
@@ -20,8 +26,12 @@ import {validateCorpusDraft} from '../../src/memory/context/corpus_draft.js';
 import {
   corpusChangeError,
   corpusPrivateUri,
+  persistCorpusWorkflowHistoryIndex,
+  readCorpusCitationProvenance,
   readCorpusResource,
+  readCorpusWorkflowHistoryIndex,
   readCorpusWorkflowHistoryLink,
+  replayCorpusChange,
 } from '../../src/memory/context/corpus_change_journal.js';
 import type {CorpusCase, CorpusInventory, CorpusRecord} from '../../src/memory/context/corpus_inventory.js';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
@@ -233,6 +243,264 @@ effectIt.effect('keeps a large consolidated record and refuses a changed provena
   }).pipe(provide),
 );
 
+effectIt.effect('preserves distinct citations and byte-exact originals across consolidations', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const capture = (index: number, evidenceRetention?: 'capsule-retained') =>
+      createMemoryCodeCitation({
+        version: 1,
+        extractorSet: 'test',
+        fileContentHash: {algorithm: 'sha256', value: sha256HexSync(`Original source ${index}`)},
+        path: `src/file-${index}.ts`,
+        repositoryId: EffectString.repeat(64)('b'),
+        repositoryIdentityKind: index === 8 ? 'local' : 'remote',
+        sourceCommit: EffectString.repeat(40)('c'),
+        sourceSnapshotId: `cgsn_${EffectString.repeat(40)('d')}`,
+        sourceDirty: index === 9,
+        target: {kind: 'file'},
+        ...(evidenceRetention ? {evidenceRetention} : {}),
+      });
+    const firstCitations = Array.from({length: 6}, (_, index) => capture(index));
+    const alternate = capture(5, 'capsule-retained');
+    expect(alternate.id).toBe(capture(5).id);
+    const secondCitations = [capture(6), capture(7), capture(8), capture(9), capture(4), alternate];
+    const thirdCitations = Array.from({length: 8}, (_, index) => capture(index + 10));
+    const firstBody = '## Overview\n\nThe first source contains a fact.';
+    const secondBody = 'The second source contains a fact.';
+    const thirdBody = 'The third source contains a fact.';
+    const first = yield* f.seed('first', firstBody, {project: undefined, codeCitations: firstCitations});
+    const second = yield* f.seed('second', secondBody, {project: undefined, codeCitations: secondCitations});
+    const third = yield* f.seed('third', thirdBody, {project: undefined, codeCitations: thirdCitations});
+    const firstOriginal = yield* readCorpusResource(f.config, first.uri);
+    const secondOriginal = yield* readCorpusResource(f.config, second.uri);
+    const apply = (
+      runId: string,
+      targetUri: string,
+      sources: readonly {record: CorpusRecord; body: string}[],
+      markdown: string,
+    ) => {
+      const input = f.createInput(
+        'overlap',
+        EffectArray.map(sources, source => source.record),
+      );
+      const evidence = EffectArray.map(sources, ({record, body}) => ({
+        id: record.topic,
+        uri: record.uri,
+        revision: record.contentHash,
+        content: body,
+      }));
+      const support = EffectArray.map(evidence, fragment => fragment.id);
+      return applyCorpusDecision(f.config, {
+        ...input,
+        runId,
+        decision: {
+          caseId: input.case.id,
+          evidenceRevision: revision,
+          action: 'consolidate',
+          targetUri,
+          support,
+          rationale: 'Preserve the source claims.',
+          sectionEdits: [{selector: 'Overview', markdown, support}],
+        },
+        evidence,
+      });
+    };
+    const mergedBody = `${firstBody}\n\n${secondBody}`;
+    const firstApply = apply(
+      'first-consolidation',
+      first.uri,
+      [
+        {record: first, body: firstBody},
+        {record: second, body: secondBody},
+      ],
+      mergedBody,
+    );
+    const fs = yield* FileSystem.FileSystem;
+    let firstLinkPath: string | undefined;
+    const failure = {message: 'A private provenance original is missing, invalid, or changed.'};
+    const interrupted = firstApply.pipe(
+      Effect.provideService(ResourceStore, {
+        ...f.store,
+        mutateChecked: (location, changes, check) =>
+          Effect.gen(function* () {
+            const link = (yield* readCorpusWorkflowHistoryLink(f.config, first.uri, first.contentHash))!;
+            firstLinkPath = link.path;
+            yield* fs.writeFileString(link.path, 'Changed original.');
+            return yield* f.store.mutateChecked(location, changes, check);
+          }),
+      }),
+    );
+    expect(yield* Effect.flip(interrupted)).toMatchObject(failure);
+    expect(yield* readCorpusResource(f.config, first.uri)).toBe(firstOriginal);
+    expect(yield* readCorpusResource(f.config, second.uri)).toBe(secondOriginal);
+    yield* fs.writeFileString(firstLinkPath!, firstOriginal!);
+    const firstResult = yield* firstApply;
+    expect(firstResult.status).toBe('applied');
+    if (!('operationId' in firstResult) || !firstResult.operationId) return yield* Effect.die('Expected an operation.');
+    yield* persistCorpusWorkflowHistoryIndex(f.config, firstResult.operationId, [first]);
+    expect(yield* readCorpusWorkflowHistoryIndex(f.config, firstResult.operationId)).toHaveLength(2);
+    const firstMerged = (yield* readCorpusResource(f.config, first.uri))!;
+    expect(parseMemoryDocument(first.uri, firstMerged)?.metadata.codeCitations).toEqual([
+      ...firstCitations,
+      capture(6),
+      capture(7),
+    ]);
+    expect(memoryCodeCitationContentSharingBlocker(first.uri, firstMerged)).toBe('private-corpus-citation-evidence');
+    expect(memoryHasPrivateEvidenceProvenance(first.uri, firstMerged)).toBe(true);
+    const history = (yield* readCorpusCitationProvenance(f.config, first.uri))!;
+    expect(history.citations).toEqual([...firstCitations, ...secondCitations.slice(0, 4), alternate]);
+    expect(history.citationSources[4]).toEqual([
+      {uri: first.uri, revision: first.contentHash},
+      {uri: second.uri, revision: second.contentHash},
+    ]);
+    expect(history.citationSources[10]).toEqual([{uri: second.uri, revision: second.contentHash}]);
+    const firstLink = (yield* readCorpusWorkflowHistoryLink(f.config, first.uri, first.contentHash))!;
+    const secondLink = (yield* readCorpusWorkflowHistoryLink(f.config, second.uri, second.contentHash))!;
+    expect(yield* fs.readFileString(firstLink.path)).toBe(firstOriginal);
+    expect(yield* fs.readFileString(secondLink.path)).toBe(secondOriginal);
+    const firstRevision = sha256HexSync(firstMerged);
+    const again = apply(
+      'second-consolidation',
+      third.uri,
+      [
+        {record: {...first, contentHash: firstRevision}, body: mergedBody},
+        {record: third, body: thirdBody},
+      ],
+      `${mergedBody}\n\n${thirdBody}`,
+    );
+    expect((yield* again).status).toBe('applied');
+    const final = (yield* readCorpusResource(f.config, third.uri))!;
+    expect(parseMemoryDocument(third.uri, final)?.metadata.codeCitations).toEqual(thirdCitations);
+    const transitive = (yield* readCorpusCitationProvenance(f.config, third.uri))!;
+    expect(transitive.citations).toEqual([...history.citations, ...thirdCitations]);
+    expect(transitive.citationSources[10]).toEqual([{uri: second.uri, revision: second.contentHash}]);
+    expect(transitive.sources).toEqual([
+      {uri: first.uri, revision: firstRevision},
+      {uri: third.uri, revision: third.contentHash},
+      {uri: first.uri, revision: first.contentHash},
+      {uri: second.uri, revision: second.contentHash},
+    ]);
+    expect((yield* again).status).toBe('applied');
+    yield* fs.writeFileString(firstLink.path, 'Changed original.');
+    expect(yield* Effect.flip(readCorpusCitationProvenance(f.config, third.uri))).toMatchObject(failure);
+    expect(yield* Effect.flip(again)).toMatchObject(failure);
+    expect(yield* readCorpusResource(f.config, third.uri)).toBe(final);
+    yield* fs.writeFileString(firstLink.path, firstOriginal!);
+    const consolidatedBody = `${mergedBody}\n\n${thirdBody}`;
+    const current = {...third, contentHash: sha256HexSync(final)};
+    const rewrite = f.createInput('size', [current]);
+    expect(
+      (yield* applyCorpusDecision(f.config, {
+        ...rewrite,
+        decision: {
+          caseId: rewrite.case.id,
+          evidenceRevision: revision,
+          action: 'rewrite',
+          support: ['source'],
+          rationale: 'Preserve the source claims under a new heading.',
+          sectionEdits: [
+            {
+              selector: 'Overview',
+              markdown: EffectString.replace('Overview', 'Summary')(consolidatedBody),
+              support: ['source'],
+            },
+          ],
+        },
+        evidence: [{id: 'source', uri: current.uri, revision: current.contentHash, content: consolidatedBody}],
+      })).status,
+    ).toBe('applied');
+    const rewritten = (yield* readCorpusCitationProvenance(f.config, third.uri))!;
+    expect(rewritten.citations).toEqual(thirdCitations.concat(history.citations));
+    expect(rewritten.sources).toEqual([{uri: third.uri, revision: current.contentHash}, ...transitive.sources]);
+    expect(rewritten.citationSources[17]).toEqual([{uri: second.uri, revision: second.contentHash}]);
+    const rawRewritten = (yield* readCorpusResource(f.config, third.uri))!;
+    const parsed = parseMemoryDocument(third.uri, rawRewritten)!;
+    const withoutInline = formatMemoryDocument('MEMORY', {...parsed.metadata, codeCitations: []}, parsed.body);
+    expect(memoryCodeCitationContentSharingBlocker(third.uri, withoutInline)).toBe('private-corpus-citation-evidence');
+  }).pipe(provide),
+);
+
+effectIt.effect('preserves the source if a replay destination disappears before the batch lock', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const source = yield* f.seed('source', 'An original fact.');
+    const destination = yield* f.seed('destination', 'An exact copy.');
+    const original = yield* readCorpusResource(f.config, source.uri);
+    const content = (yield* readCorpusResource(f.config, destination.uri))!;
+    const replay = replayCorpusChange(
+      f.config,
+      {
+        version: 1,
+        id: sha256HexSync('interrupted archive'),
+        inputs: [{uri: source.uri, hash: source.contentHash}],
+        writes: [{uri: destination.uri, before: null, content}],
+        removes: [{uri: source.uri, hash: source.contentHash}],
+      },
+      () => Effect.void,
+      true,
+    );
+    const failure = yield* Effect.flip(
+      replay.pipe(
+        Effect.provideService(ResourceStore, {
+          ...f.store,
+          mutateChecked: (location, changes, check) =>
+            f.store
+              .remove(location, destination.uri, {})
+              .pipe(Effect.andThen(f.store.mutateChecked(location, changes, check))),
+        }),
+      ),
+    );
+    expect(failure).toMatchObject({message: 'The exact canonical destination could not be verified.'});
+    expect(yield* readCorpusResource(f.config, source.uri)).toBe(original);
+  }).pipe(provide),
+);
+
+effectIt.effect('replays a legacy provenance receipt without retained originals', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const source = yield* f.seed('legacy', 'An original fact.');
+    const original = (yield* readCorpusResource(f.config, source.uri))!;
+    const body = '## Overview\n\nAn original fact.';
+    const bodyHash = corpusProvenanceBodyHash(body);
+    const operationId = sha256HexSync('legacy operation');
+    const receipt = JSON.stringify({
+      version: 1,
+      operationId,
+      bodyHash,
+      sources: [{uri: source.uri, hash: source.contentHash}],
+      decision: {action: 'rewrite'},
+      evidence: [],
+    });
+    const receiptHash = sha256HexSync(receipt);
+    yield* f.store.write(f.location, corpusPrivateUri(f.config, `provenance-${receiptHash}`), receipt, {
+      mode: 'create',
+    });
+    const metadata = parseMemoryDocument(source.uri, original)!.metadata;
+    const content = formatMemoryDocument(
+      'MEMORY',
+      {...metadata, corpusProvenance: {version: 1, receiptHash, bodyHash}},
+      body,
+    );
+    const replay = replayCorpusChange(
+      f.config,
+      {
+        version: 1,
+        id: operationId,
+        inputs: [{uri: source.uri, hash: source.contentHash, memoryId: source.memoryId}],
+        writes: [{uri: source.uri, before: source.contentHash, content}],
+        removes: [],
+        provenanceHash: receiptHash,
+      },
+      () => Effect.void,
+    );
+    yield* replay;
+    yield* replay;
+    expect(yield* readCorpusResource(f.config, source.uri)).toBe(content);
+    expect(yield* readCorpusCitationProvenance(f.config, source.uri)).toBeUndefined();
+    expect(yield* readCorpusWorkflowHistoryLink(f.config, source.uri, source.contentHash)).toBeUndefined();
+  }).pipe(provide),
+);
+
 effectIt('rejects a large draft with ambiguous headings', () => {
   const body = EffectArray.join(
     [
@@ -407,6 +675,8 @@ effectIt.effect('reassembles an exact claim across adjacent fragments and reject
     expect(unsupported).toMatchObject({message: expect.stringContaining('new heading')});
     expect((yield* run('## Overview')).status).toBe('applied');
     expect(yield* readCorpusResource(f.config, source.uri)).toContain('## Overview');
+    expect(yield* readCorpusCitationProvenance(f.config, source.uri)).toBeUndefined();
+    expect(yield* readCorpusWorkflowHistoryLink(f.config, source.uri, source.contentHash)).toBeUndefined();
   }).pipe(provide),
 );
 

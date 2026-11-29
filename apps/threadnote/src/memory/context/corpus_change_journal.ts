@@ -1,9 +1,18 @@
 import {Array as EffectArray} from 'effect';
-import {Effect, FileSystem, Path, Schema} from 'effect';
+import {Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {withMemoryUriLocks} from '@threadnote/memory/lock';
 import {memoryIdentityLockKey} from '@threadnote/memory/identity-alias';
 import {recordMemoryRelocation, readMemoryWithRelocations} from '@threadnote/memory/relocation';
-import {parseMemoryDocument} from '@threadnote/memory/document';
+import {
+  formatMemoryCodeCitation,
+  assertMemoryCodeCitation,
+  memoryCodeCitationAnchorId,
+  MAX_MEMORY_CODE_CITATIONS,
+  type MemoryCodeCitationV1,
+} from '@threadnote/memory/code/citation';
+import {memoryCodeCitationSharingBlocker} from '@threadnote/memory/code/citation-policy';
+import {CorpusProvenanceReference} from '@threadnote/memory/consolidation';
+import {parseMemoryDocument, type MemoryRecord} from '@threadnote/memory/document';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {redactSensitiveText, scrubberBlocker} from '@threadnote/platform/scrubber';
 import {threadnoteStorageLayout} from '@threadnote/store/layout';
@@ -13,9 +22,13 @@ import {uriSegment} from '@threadnote/store/resource-segment';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {resourceStoreLocation} from '../migrations.js';
 import {validatePreviewMemoryPath} from '../../manager/memory/read.js';
+import {stableJson} from '../../workflow_memory/protocol.js';
+import {CorpusDecisionSchema} from './corpus_contract.js';
 
 const MAX_RECEIPT_BYTES = 2 * 1024 * 1024;
 const MAX_WORKFLOW_HISTORY_BYTES = 8 * 1024 * 1024;
+const MAX_PROVENANCE_RESOURCES = 512;
+const MAX_PROVENANCE_BYTES = 64 * 1024 * 1024;
 const encoder = new TextEncoder();
 const Digest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u));
 const Subject = Schema.Struct({uri: Schema.String, hash: Digest, memoryId: Schema.optionalKey(Schema.String)});
@@ -36,6 +49,31 @@ const ChangePlanSchema = Schema.Struct({
   provenanceHash: Schema.optionalKey(Digest),
   relocation: Schema.optionalKey(Schema.Struct({fromUri: Schema.String, toUri: Schema.String})),
 });
+const ProvenanceSource = Schema.Struct({
+  uri: Schema.String,
+  hash: Digest,
+  prior: Schema.optionalKey(CorpusProvenanceReference),
+});
+const ProvenanceV2 = Schema.Struct({
+  version: Schema.Literal(2),
+  bodyHash: Digest,
+  operationId: Digest,
+  sources: Schema.Array(ProvenanceSource).check(Schema.isMinLength(1), Schema.isMaxLength(16)),
+  citations: Schema.Array(Schema.Unknown),
+  evidence: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      uri: Schema.String,
+      revision: Schema.String,
+      sourcePath: Schema.optionalKey(Schema.String),
+      fromByte: Schema.Int,
+      content: Schema.String,
+    }),
+  ),
+  decision: CorpusDecisionSchema,
+});
+const ProvenanceVersion = Schema.Struct({version: Schema.Literals([1, 2])});
+type CorpusOriginal = {readonly uri: string; readonly revision: string};
 export type CorpusChangePlan = typeof ChangePlanSchema.Type;
 
 export class CorpusChangeError extends Schema.TaggedError<CorpusChangeError, {readonly brand: unique symbol}>()(
@@ -87,27 +125,53 @@ function workflowHistoryUri(config: RuntimeConfig, uri: string, revision: string
   return `threadnote://user/${uriSegment(config.user)}/private/corpus-maintenance/${workflowHistoryName(uri, revision)}`;
 }
 
+function isExactPrivateMemoryUri(config: RuntimeConfig, uri: string): boolean {
+  try {
+    const source = parseResourceId(uri);
+    return (
+      source.canonicalUri === uri &&
+      source.namespace === 'user' &&
+      source.anchor === undefined &&
+      source.segments[0] === uriSegment(config.user) &&
+      source.segments[1] === 'memories' &&
+      source.segments[2] !== 'shared' &&
+      /^.+\.md$/u.test(source.segments.at(-1) ?? '')
+    );
+  } catch {
+    return false;
+  }
+}
+
+const readCorpusOriginal = Effect.fn('corpusChange.readOriginal')(function* (
+  config: RuntimeConfig,
+  {uri, revision}: CorpusOriginal,
+) {
+  if (!isExactPrivateMemoryUri(config, uri)) return;
+  const raw = yield* readCorpusResource(config, workflowHistoryUri(config, uri, revision), MAX_WORKFLOW_HISTORY_BYTES);
+  if (raw !== undefined && sha256HexSync(raw) === revision) return raw;
+});
+
 export const verifyCorpusWorkflowHistory = Effect.fn('corpusChange.verifyWorkflowHistory')(function* (
   config: RuntimeConfig,
   uri: string,
   revision: string,
 ) {
-  const raw = yield* readCorpusResource(config, workflowHistoryUri(config, uri, revision), MAX_WORKFLOW_HISTORY_BYTES);
-  return raw !== undefined && sha256HexSync(raw) === revision;
+  return (yield* readCorpusOriginal(config, {uri, revision})) !== undefined;
 });
 
-/** Preserve exact workflow bytes outside recall before any canonical change. */
-export const retainCorpusWorkflowHistory = Effect.fn('corpusChange.retainWorkflowHistory')(function* (
+/** Preserve exact original bytes outside recall before any canonical change. */
+export const retainCorpusOriginal = Effect.fn('corpusChange.retainOriginal')(function* (
   config: RuntimeConfig,
   uri: string,
   raw: string,
 ) {
   if (
+    !isExactPrivateMemoryUri(config, uri) ||
     encoder.encode(raw).byteLength > MAX_WORKFLOW_HISTORY_BYTES ||
     scrubberBlocker(raw) ||
     redactSensitiveText(raw) !== raw
   )
-    return yield* corpusChangeError('The workflow preimage cannot be copied safely. Preserve the original memory.');
+    return yield* corpusChangeError('The preimage cannot be copied safely. Preserve the original memory.');
   const revision = sha256HexSync(raw);
   const target = workflowHistoryUri(config, uri, revision);
   const store = yield* ResourceStore;
@@ -116,9 +180,10 @@ export const retainCorpusWorkflowHistory = Effect.fn('corpusChange.retainWorkflo
       .write(resourceStoreLocation(config), target, raw, {mode: 'create'})
       .pipe(Effect.catchTag('ResourceAlreadyExists', () => Effect.void));
     if (!(yield* verifyCorpusWorkflowHistory(config, uri, revision)))
-      return yield* corpusChangeError('The workflow history copy is missing or changed.');
+      return yield* corpusChangeError('The original copy is missing or changed.');
   }
 });
+export const retainCorpusWorkflowHistory = retainCorpusOriginal;
 
 export const readCorpusWorkflowHistoryLink = Effect.fn('corpusChange.workflowHistoryLink')(function* (
   config: RuntimeConfig,
@@ -126,17 +191,7 @@ export const readCorpusWorkflowHistoryLink = Effect.fn('corpusChange.workflowHis
   revision: string,
 ) {
   const user = uriSegment(config.user);
-  const source = yield* Effect.try(() => parseResourceId(uri)).pipe(Effect.orElseSucceed(() => undefined));
-  if (
-    source?.canonicalUri !== uri ||
-    source.namespace !== 'user' ||
-    source.anchor !== undefined ||
-    source.segments[0] !== user ||
-    source.segments[1] !== 'memories' ||
-    source.segments[2] === 'shared' ||
-    !/^.+\.md$/u.test(source.segments.at(-1) ?? '') ||
-    !/^[0-9a-f]{64}$/u.test(revision)
-  )
+  if (!isExactPrivateMemoryUri(config, uri) || !/^[0-9a-f]{64}$/u.test(revision))
     return yield* corpusChangeError('Use an exact private memory URI and its original SHA-256 revision.');
   if (!(yield* verifyCorpusWorkflowHistory(config, uri, revision))) return;
   const fs = yield* FileSystem.FileSystem;
@@ -145,18 +200,19 @@ export const readCorpusWorkflowHistoryLink = Effect.fn('corpusChange.workflowHis
   const root = threadnoteStorageLayout(path, home, config.account, user).accountRoot;
   const file = path.join(root, 'user', user, 'private', 'corpus-maintenance', workflowHistoryName(uri, revision));
   yield* validatePreviewMemoryPath(root, file);
-  return {title: 'Original workflow memory', path: file};
+  return {title: 'Original memory', path: file};
 });
 
 export function persistCorpusWorkflowHistoryIndex(
   config: RuntimeConfig,
   id: string,
   subjects: readonly {readonly uri: string; readonly contentHash: string}[],
+  version: 1 | 2 = 1,
 ) {
   if (subjects.length === 0) return Effect.void;
   return persistCorpusResource(
     config,
-    `history-index-${id}`,
+    version === 2 ? `history-index-v2-${id}` : `history-index-${id}`,
     JSON.stringify(EffectArray.map(subjects, ({uri, contentHash}) => ({uri, contentHash}))),
   );
 }
@@ -165,7 +221,8 @@ export const readCorpusWorkflowHistoryIndex = Effect.fn('corpusChange.readWorkfl
   config: RuntimeConfig,
   id: string,
 ) {
-  const raw = yield* readCorpusResource(config, corpusPrivateUri(config, `history-index-${id}`));
+  const current = yield* readCorpusResource(config, corpusPrivateUri(config, `history-index-v2-${id}`));
+  const raw = current ?? (yield* readCorpusResource(config, corpusPrivateUri(config, `history-index-${id}`)));
   if (raw === undefined) return [];
   const entries = yield* Schema.decodeEffect(Schema.fromJsonString(HistoryIndex))(raw);
   return yield* Effect.forEach(entries, subject =>
@@ -190,34 +247,226 @@ export const readCorpusChangePlan = Effect.fn('corpusChange.readPlan')(function*
   return plan;
 });
 
-const verifyPrivateProvenance = Effect.fn('corpusChange.verifyPrivateProvenance')(function* (
+/** Keep distinct records even when their capture ID or logical anchor is the same. */
+export function corpusCitationUnion(citations: readonly MemoryCodeCitationV1[]) {
+  return [...new Map(EffectArray.map(citations, citation => [formatMemoryCodeCitation(citation), citation])).values()];
+}
+
+/** Keep the target's inline evidence first. Prior overflow remains in the receipt. */
+export function selectCorpusInlineCitations(
+  records: readonly {readonly uri: string; readonly citations: readonly MemoryCodeCitationV1[]}[],
+  targetUri: string,
+): readonly MemoryCodeCitationV1[] {
+  const target = Option.getOrUndefined(EffectArray.findFirst(records, record => record.uri === targetUri));
+  const preferred = [
+    ...(target?.citations ?? []),
+    ...EffectArray.flatMap(records, record => (record.uri === targetUri ? [] : record.citations)),
+  ];
+  const ids = new Set<string>();
+  const anchors = new Set<string>();
+  const selected: MemoryCodeCitationV1[] = [];
+  for (const citation of preferred) {
+    if (selected.length === MAX_MEMORY_CODE_CITATIONS) break;
+    const anchor = memoryCodeCitationAnchorId(citation);
+    if (ids.has(citation.id) || anchors.has(anchor)) continue;
+    ids.add(citation.id);
+    anchors.add(anchor);
+    selected.push(citation);
+  }
+  return selected;
+}
+
+const readPrivateProvenance = Effect.fn('corpusChange.readPrivateProvenance')(function* (
   config: RuntimeConfig,
-  plan: CorpusChangePlan,
+  {receiptHash, bodyHash, privateCitations}: NonNullable<MemoryRecord['metadata']['corpusProvenance']>,
+  count: (raw: string) => Effect.Effect<void, CorpusChangeError>,
 ) {
-  if (!plan.provenanceHash) return;
-  const bytes = yield* readCorpusResource(config, corpusPrivateUri(config, `provenance-${plan.provenanceHash}`));
-  if (bytes === undefined || sha256HexSync(bytes) !== plan.provenanceHash)
+  const raw = yield* readCorpusResource(config, corpusPrivateUri(config, `provenance-${receiptHash}`));
+  if (raw === undefined || sha256HexSync(raw) !== receiptHash)
     return yield* corpusChangeError('The private provenance receipt is missing or changed.');
-  const record = parseMemoryDocument(plan.writes[0]?.uri ?? '', plan.writes[0]?.content ?? '');
-  if (record?.metadata.corpusProvenance?.receiptHash !== plan.provenanceHash)
-    return yield* corpusChangeError('The canonical record does not bind the verified receipt.');
+  yield* count(raw);
+  const invalid = () => corpusChangeError('The private provenance receipt is malformed.');
+  const version = yield* Schema.decodeEffect(Schema.fromJsonString(ProvenanceVersion))(raw).pipe(
+    Effect.mapError(invalid),
+  );
+  // Version 1 kept every citation inline and did not retain the original Markdown.
+  if (version.version === 1) {
+    if (privateCitations) return yield* invalid();
+    return;
+  }
+  const receipt = yield* Schema.decodeEffect(Schema.fromJsonString(ProvenanceV2), {onExcessProperty: 'error'})(
+    raw,
+  ).pipe(Effect.mapError(invalid));
+  if (receipt.bodyHash !== bodyHash)
+    return yield* corpusChangeError('The private provenance receipt does not bind the exact memory body.');
+  const citations = yield* Effect.try({
+    try: () =>
+      EffectArray.map(receipt.citations, entry => {
+        const citation = assertMemoryCodeCitation(entry);
+        formatMemoryCodeCitation(citation);
+        return citation;
+      }),
+    catch: invalid,
+  });
+  if ((memoryCodeCitationSharingBlocker({codeCitations: citations}) !== undefined) !== (privateCitations === true))
+    return yield* corpusChangeError('The private provenance receipt does not match the citation sharing policy.');
+  return {bodyHash, privateCitations, operationId: receipt.operationId, sources: receipt.sources, citations};
 });
 
 export const verifyCorpusRecordProvenance = Effect.fn('corpusChange.verifyRecordProvenance')(function* (
   config: RuntimeConfig,
-  record: NonNullable<ReturnType<typeof parseMemoryDocument>>,
+  record: MemoryRecord,
 ) {
-  if (!record.metadata.corpusProvenance) return;
-  const digest = record.metadata.corpusProvenance.receiptHash;
-  const bytes = yield* readCorpusResource(config, corpusPrivateUri(config, `provenance-${digest}`));
-  if (bytes === undefined || sha256HexSync(bytes) !== digest)
-    return yield* corpusChangeError('A selected memory has missing or changed corpus provenance.');
+  const reference = record.metadata.corpusProvenance;
+  if (!reference) return;
+  let resources = 0;
+  let bytes = 0;
+  const count = (raw: string) => {
+    resources++;
+    bytes += encoder.encode(raw).byteLength;
+    return resources > MAX_PROVENANCE_RESOURCES || bytes > MAX_PROVENANCE_BYTES
+      ? Effect.fail(corpusChangeError('The private provenance history exceeds its verification limit.'))
+      : Effect.void;
+  };
+  const root = yield* readPrivateProvenance(config, reference, count);
+  if (!root) return;
+  const knownReceipts = new Map<string, typeof root | undefined>([[reference.receiptHash, root]]);
+  const pending = [root];
+  const originals = new Map<string, CorpusOriginal>();
+  const originalEvidence = new Map<
+    string,
+    {
+      readonly uri: string;
+      readonly citations: readonly MemoryCodeCitationV1[];
+      readonly prior: MemoryRecord['metadata']['corpusProvenance'];
+    }
+  >();
+  const sourcesByCitation = new Map<string, Map<string, CorpusOriginal>>();
+  for (const receipt of pending) {
+    const expected: MemoryCodeCitationV1[] = [];
+    const directUris = new Set<string>();
+    for (const source of receipt.sources) {
+      const original = {uri: source.uri, revision: source.hash};
+      const key = stableJson(original);
+      if (directUris.has(source.uri))
+        return yield* corpusChangeError('The private provenance receipt repeats a source URI.');
+      directUris.add(source.uri);
+      let evidence = originalEvidence.get(key);
+      if (!evidence) {
+        const raw = yield* readCorpusOriginal(config, original);
+        if (raw !== undefined) yield* count(raw);
+        const parsed = raw === undefined ? undefined : parseMemoryDocument(source.uri, raw);
+        if (
+          !parsed ||
+          parsed.metadata.visibility !== 'personal' ||
+          parsed.metadata.citationErrors?.length ||
+          parsed.metadata.corpusProvenanceError
+        )
+          return yield* corpusChangeError('A private provenance original is missing, invalid, or changed.');
+        evidence = {
+          uri: source.uri,
+          citations: parsed.metadata.codeCitations ?? [],
+          prior: parsed.metadata.corpusProvenance,
+        };
+        originalEvidence.set(key, evidence);
+        originals.set(key, original);
+        for (const citation of evidence.citations) {
+          const citationKey = formatMemoryCodeCitation(citation);
+          const sources = sourcesByCitation.get(citationKey) ?? new Map();
+          sources.set(key, original);
+          sourcesByCitation.set(citationKey, sources);
+        }
+      }
+      if (stableJson(source.prior) !== stableJson(evidence.prior))
+        return yield* corpusChangeError('The private provenance receipt does not bind the exact prior receipt.');
+      expected.push(...evidence.citations);
+      if (source.prior) {
+        const {receiptHash, bodyHash, privateCitations} = source.prior;
+        if (!knownReceipts.has(receiptHash)) {
+          const prior = yield* readPrivateProvenance(config, source.prior, count);
+          knownReceipts.set(receiptHash, prior);
+          if (prior) pending.push(prior);
+        }
+        const prior = knownReceipts.get(receiptHash);
+        if (prior) {
+          if (prior.bodyHash !== bodyHash || prior.privateCitations !== privateCitations)
+            return yield* corpusChangeError('The private provenance receipt does not bind the exact memory metadata.');
+          expected.push(...prior.citations);
+        }
+      }
+    }
+    if (stableJson(receipt.citations) !== stableJson(corpusCitationUnion(expected)))
+      return yield* corpusChangeError('The private provenance receipt does not preserve the exact citation union.');
+  }
+  return {
+    receipt: root,
+    sources: [...originals.values()],
+    citationSources: EffectArray.map(root.citations, citation => [
+      ...(sourcesByCitation.get(formatMemoryCodeCitation(citation))?.values() ?? []),
+    ]),
+    directOriginals: EffectArray.map(root.sources, ({uri, hash}) =>
+      originalEvidence.get(stableJson({uri, revision: hash})),
+    ),
+  };
+});
+
+/** Read historical citation records and their exact private originals. */
+export const readCorpusCitationProvenance = Effect.fn('corpusChange.readCitationProvenance')(function* (
+  config: RuntimeConfig,
+  uri: string,
+) {
+  if (!isExactPrivateMemoryUri(config, uri)) return yield* corpusChangeError('Use an exact private memory URI.');
+  const raw = yield* readCorpusResource(config, uri);
+  const record = raw === undefined ? undefined : parseMemoryDocument(uri, raw);
+  if (!record || record.metadata.visibility !== 'personal' || record.metadata.corpusProvenanceError)
+    return yield* corpusChangeError('The exact private memory is missing or invalid.');
+  const history = yield* verifyCorpusRecordProvenance(config, record);
+  if (!history || !record.metadata.corpusProvenance) return;
+  return {
+    uri,
+    receiptHash: record.metadata.corpusProvenance.receiptHash,
+    sources: history.sources,
+    citations: history.receipt.citations,
+    citationSources: history.citationSources,
+  };
+});
+
+export const verifyCorpusPlanProvenance = Effect.fn('corpusChange.verifyPlanProvenance')(function* (
+  config: RuntimeConfig,
+  plan: CorpusChangePlan,
+) {
+  if (!plan.provenanceHash) {
+    for (const {uri, content} of plan.writes) {
+      const record = parseMemoryDocument(uri, content);
+      if (record) yield* verifyCorpusRecordProvenance(config, record);
+    }
+    return;
+  }
+  const record = parseMemoryDocument(plan.writes[0]?.uri ?? '', plan.writes[0]?.content ?? '');
+  if (record?.metadata.corpusProvenance?.receiptHash !== plan.provenanceHash)
+    return yield* corpusChangeError('The canonical record does not bind the verified receipt.');
+  const history = yield* verifyCorpusRecordProvenance(config, record);
+  if (!history) return;
+  const {receipt, directOriginals} = history;
+  const sources = EffectArray.map(receipt.sources, ({uri, hash}) => ({uri, hash}));
+  const inputs = EffectArray.map(plan.inputs, ({uri, hash}) => ({uri, hash}));
+  const originals = EffectArray.filter(directOriginals, source => source !== undefined);
+  if (
+    receipt.operationId !== plan.id ||
+    stableJson(sources) !== stableJson(inputs) ||
+    stableJson(record.metadata.codeCitations ?? []) !== stableJson(selectCorpusInlineCitations(originals, record.uri))
+  )
+    return yield* corpusChangeError('The private provenance receipt does not match the exact operation.');
 });
 
 export function replayCorpusChange<E, R>(
   config: RuntimeConfig,
   plan: CorpusChangePlan,
-  validate: (subjects: readonly {readonly uri: string; readonly raw: string}[]) => Effect.Effect<void, E, R>,
+  validate: (
+    subjects: readonly {readonly uri: string; readonly raw: string}[],
+    beforeFirstWrite: boolean,
+  ) => Effect.Effect<void, E, R>,
+  singleBatch = false,
 ) {
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -239,25 +488,30 @@ export function replayCorpusChange<E, R>(
         const expectedWrites = new Map(EffectArray.map(plan.writes, write => [write.uri, write]));
         const removing = new Set(EffectArray.map(plan.removes, entry => entry.uri));
         const read = (uri: string) => readCorpusResource(config, uri);
-        const validateCurrent = Effect.gen(function* () {
-          yield* verifyPrivateProvenance(config, plan);
-          const subjects = [];
-          for (const input of plan.inputs) {
-            const current = yield* read(input.uri);
-            if (current === undefined && removing.has(input.uri)) continue;
-            if (current === undefined) return yield* corpusChangeError('A selected memory is missing.');
-            if (sha256HexSync(current) !== input.hash && current !== expectedWrites.get(input.uri)?.content)
-              return yield* corpusChangeError('A selected memory has changed since review.');
-            subjects.push({uri: input.uri, raw: current});
-          }
-          yield* validate(subjects);
-        });
+        const validateCurrent = (beforeFirstWrite: boolean) =>
+          Effect.gen(function* () {
+            yield* verifyCorpusPlanProvenance(config, plan);
+            const subjects = [];
+            for (const input of plan.inputs) {
+              const current = yield* read(input.uri);
+              if (current === undefined && removing.has(input.uri)) continue;
+              if (current === undefined) return yield* corpusChangeError('A selected memory is missing.');
+              if (sha256HexSync(current) !== input.hash && current !== expectedWrites.get(input.uri)?.content)
+                return yield* corpusChangeError('A selected memory has changed since review.', beforeFirstWrite);
+              subjects.push({uri: input.uri, raw: current});
+            }
+            yield* validate(subjects, beforeFirstWrite);
+          });
 
         // An interrupted copy is safe to resume only when it has the exact planned bytes.
         const pendingWrites: ResourceStoreMutation[] = [];
+        const presentWrites: CorpusChangePlan['writes'][number][] = [];
         for (const write of plan.writes) {
           const current = yield* read(write.uri);
-          if (current === write.content) continue;
+          if (current === write.content) {
+            presentWrites.push(write);
+            continue;
+          }
           if ((current === undefined ? null : sha256HexSync(current)) !== write.before)
             return yield* corpusChangeError('The destination contains different content.');
           pendingWrites.push({
@@ -274,44 +528,58 @@ export function replayCorpusChange<E, R>(
               return yield* corpusChangeError('A selected source is missing before its destination was verified.');
           }
         }
-        yield* store.mutateChecked(location, pendingWrites, validateCurrent);
-        const verifyOutputs = Effect.gen(function* () {
-          for (const write of plan.writes) {
-            if ((yield* read(write.uri)) !== write.content)
-              return yield* corpusChangeError('The exact canonical destination could not be verified.');
-          }
-        });
-        yield* verifyOutputs;
-
+        const verifyOutputs = (writes = plan.writes) =>
+          Effect.gen(function* () {
+            for (const write of writes) {
+              if ((yield* read(write.uri)) !== write.content)
+                return yield* corpusChangeError('The exact canonical destination could not be verified.');
+            }
+          });
+        if (!singleBatch) {
+          yield* store.mutateChecked(location, pendingWrites, validateCurrent(false));
+          yield* verifyOutputs();
+        }
         const pendingRemoves: ResourceStoreMutation[] = [];
         for (const source of plan.removes) {
           if ((yield* read(source.uri)) === undefined) continue;
           pendingRemoves.push({type: 'remove', uri: source.uri, options: {expectedFingerprint: source.hash}});
         }
-        yield* store.mutateChecked(
-          location,
-          pendingRemoves,
-          Effect.gen(function* () {
-            yield* validateCurrent;
-            yield* verifyOutputs;
-            if (!plan.relocation) return;
-            const {fromUri, toUri} = plan.relocation;
-            const before = yield* read(fromUri);
-            const after = yield* read(toUri);
-            if (before === undefined) return;
-            if (
-              after === undefined ||
-              !(yield* recordMemoryRelocation(config, {
-                fromUri,
-                fromContent: before,
-                toUri,
-                toContent: after,
-              }))
-            )
-              return yield* corpusChangeError('The move could not preserve its stable identity and old URI.');
-          }),
-        );
-        yield* verifyOutputs;
+        if (singleBatch) {
+          // The store checks every write fingerprint before the following removal under the same account lock.
+          yield* store.mutateChecked(
+            location,
+            [...pendingWrites, ...pendingRemoves],
+            Effect.gen(function* () {
+              yield* validateCurrent(pendingWrites.length > 0);
+              yield* verifyOutputs(presentWrites);
+            }),
+          );
+        } else {
+          yield* store.mutateChecked(
+            location,
+            pendingRemoves,
+            Effect.gen(function* () {
+              yield* validateCurrent(false);
+              yield* verifyOutputs();
+              if (!plan.relocation) return;
+              const {fromUri, toUri} = plan.relocation;
+              const before = yield* read(fromUri);
+              const after = yield* read(toUri);
+              if (before === undefined) return;
+              if (
+                after === undefined ||
+                !(yield* recordMemoryRelocation(config, {
+                  fromUri,
+                  fromContent: before,
+                  toUri,
+                  toContent: after,
+                }))
+              )
+                return yield* corpusChangeError('The move could not preserve its stable identity and old URI.');
+            }),
+          );
+        }
+        yield* verifyOutputs();
         for (const entry of plan.removes) {
           if ((yield* read(entry.uri)) !== undefined)
             return yield* corpusChangeError('The selected source remains during final verification.');

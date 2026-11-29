@@ -31,6 +31,7 @@ import {hasAuthoringTrailer} from '../../workflow_automation/authoring_trailer.j
 import {readNativeCorpusWorkflowOwners, type CorpusPhaseDelivery} from '../../workflow_automation/store.js';
 import {readContextMaintenanceCanonicalRecord} from './maintenance_inventory.js';
 import {candidateStatusEvidence} from './health_commands.js';
+import {corpusHandoffCompletionHint, corpusHandoffLinkKey, corpusHandoffLinks} from './corpus_handoffs.js';
 
 export interface CorpusScope {
   readonly projects: readonly string[];
@@ -54,6 +55,8 @@ export interface CorpusRecord {
   readonly sharedTeam?: string;
   readonly protected: boolean;
   readonly historicalWorkflow?: boolean;
+  readonly handoffCompletionHint?: string;
+  readonly handoffLinks?: readonly string[];
   readonly bodyBytes: number;
   readonly documentBytes: number;
   readonly archivedFrom?: string;
@@ -72,6 +75,7 @@ export interface CorpusCase {
   readonly project?: string;
   readonly sourcePath?: string;
   readonly citationId?: string;
+  readonly releaseProof?: {readonly tag: string; readonly commit: string};
 }
 
 export interface CorpusSource {
@@ -152,7 +156,7 @@ const DirectoryCursor = Schema.Struct({
   offset: Schema.Int.check(Schema.isBetween({minimum: 0, maximum: MAXIMUM_DIRECTORY_NAMES})),
   namesHash: Schema.optionalKey(Schema.String),
 });
-const CORPUS_INVENTORY_VERSION = 3;
+const CORPUS_INVENTORY_VERSION = 4;
 const InventoryCursor = Schema.Struct({
   revision: Schema.String,
   directories: Schema.Array(DirectoryCursor).check(Schema.isMaxLength(17)),
@@ -185,6 +189,7 @@ export const checkCorpusWorkflowProtection = Effect.fn('corpus.checkWorkflowProt
   scope?: CorpusScope,
   sources: readonly CorpusSource[] = [],
   retainedHistorical?: ReadonlySet<string>,
+  requireHistorical?: ReadonlySet<string>,
 ) {
   const ownership = yield* readCorpusOwners(config, scope, sources, true);
   if (!ownership.complete)
@@ -196,7 +201,8 @@ export const checkCorpusWorkflowProtection = Effect.fn('corpus.checkWorkflowProt
       EffectArray.filter(
         records,
         record =>
-          workflowOwned(record, ownership) ||
+          workflowOwned(record, ownership, scope) ||
+          (requireHistorical?.has(record.uri) === true && !isHistoricalWorkflow(record, ownership)) ||
           (retainedHistorical !== undefined &&
             !retainedHistorical.has(record.uri) &&
             isHistoricalWorkflow(record, ownership)),
@@ -257,13 +263,25 @@ function isHistoricalWorkflow(record: MemoryRecord, ownership: WorkflowOwnership
   );
 }
 
-function workflowOwned(record: MemoryRecord, ownership: WorkflowOwnership): boolean {
+function workflowOwned(record: MemoryRecord, ownership: WorkflowOwnership, scope?: CorpusScope): boolean {
   const {visibility, authority, project, topic = ''} = record.metadata;
   if (
     visibility === 'external' ||
     authority === 'external' ||
     hasWorkflowPin(record, ownership.uris, ownership.ids) ||
     /^(?:portable-(?:evidence|plan)(?:[-_.]|$)|workflow-.+-(?:state|manifest)$)/iu.test(topic)
+  )
+    return true;
+  if (
+    project !== undefined &&
+    EffectArray.some(scope?.activeFeatures ?? [], selector => {
+      const [selectedProject, feature] = EffectString.split('/')(selector);
+      return (
+        selectedProject === uriSegment(project) &&
+        feature !== undefined &&
+        (topic === feature || EffectString.startsWith(feature + '-')(topic))
+      );
+    })
   )
     return true;
   const activeFamilies = project === undefined ? undefined : ownership.activeFamilies.get(project);
@@ -432,6 +450,105 @@ const commitAt = Effect.fn('corpus.commitAt')(function* (root: string, ref: stri
   const output = yield* gitText(root, ['rev-parse', '--verify', `${ref}^{commit}`]);
   const commit = output === undefined ? undefined : EffectString.trim(output);
   return commit !== undefined && PRIMARY_COMMIT.test(commit) ? commit : undefined;
+});
+
+const PublishedRelease = Schema.Struct({
+  data: Schema.Struct({
+    repository: Schema.Struct({
+      release: Schema.Struct({
+        tagName: Schema.String,
+        tagCommit: Schema.Struct({oid: Schema.String}),
+        isDraft: Schema.Literal(false),
+        isPrerelease: Schema.Literal(false),
+        publishedAt: Schema.String,
+      }),
+    }),
+  }),
+});
+
+const verifyPublishedRelease = Effect.fn('corpus.verifyPublishedRelease')(function* (
+  source: CorpusSource,
+  tag: string,
+  commit: string,
+) {
+  const origin = yield* gitText(source.root, ['config', '--get', 'remote.origin.url']);
+  const repository =
+    origin && /^github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/iu.exec(normalizeCredentialFreeRemote(origin) ?? '');
+  if (!repository) return false;
+  const system = yield* SystemInfo;
+  const release = yield* runBinaryCommandEffect(
+    'gh',
+    [
+      'api',
+      'graphql',
+      '--hostname',
+      'github.com',
+      '-f',
+      'query=query($owner:String!,$name:String!,$tag:String!){repository(owner:$owner,name:$name){release(tagName:$tag){tagName tagCommit{oid} isDraft isPrerelease publishedAt}}}',
+      '-f',
+      `owner=${repository[1]}`,
+      '-f',
+      `name=${repository[2]}`,
+      '-f',
+      `tag=${tag}`,
+    ],
+    {
+      env: {...system.environment(), GH_PROMPT_DISABLED: '1'},
+      maxOutputBytes: 4 * 1024,
+      timeoutMs: 3_000,
+      sensitiveOutput: true,
+    },
+  ).pipe(Effect.option);
+  if (Option.isNone(release) || release.value.exitCode !== 0 || release.value.stderr) return false;
+  const decoded = yield* Effect.try(() => decoder.decode(release.value.stdout)).pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(PublishedRelease), {onExcessProperty: 'error'})),
+    Effect.option,
+  );
+  if (Option.isNone(decoded)) return false;
+  const result = decoded.value.data.repository.release;
+  return result.tagName === tag && result.tagCommit.oid === commit && Number.isFinite(Date.parse(result.publishedAt));
+});
+
+const readReleaseTag = Effect.fn('corpus.readReleaseTag')(function* (source: CorpusSource, tag: string, hosted = true) {
+  if (!/^v(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})$/u.test(tag)) return undefined;
+  const commit = yield* commitAt(source.root, `refs/tags/${tag}`);
+  if (!commit) return undefined;
+  const ancestry = yield* gitBytes(source.root, ['merge-base', '--is-ancestor', commit, source.commit]);
+  if (Option.isNone(ancestry) || ancestry.value.exitCode !== 0 || ancestry.value.stderr) return undefined;
+  const taggedSource = {...source, commit};
+  const [notes, manifest] = yield* Effect.all(
+    [
+      observePinnedBlob(taggedSource, `.github/release-notes/${tag}.md`, 96 * 1024),
+      observePinnedBlob(taggedSource, 'package.json', 64 * 1024),
+    ],
+    {concurrency: 2},
+  );
+  if (notes.state !== 'content' || manifest.state !== 'content' || notes.bytes.byteLength === 0) return undefined;
+  const version = yield* Effect.try(() => JSON.parse(decoder.decode(manifest.bytes))?.version).pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
+  if (version !== EffectString.slice(1)(tag)) return undefined;
+  return !hosted || (yield* verifyPublishedRelease(source, tag, commit)) ? commit : undefined;
+});
+
+export const verifyCorpusHandoffCompletion = Effect.fn('corpus.verifyHandoffCompletion')(function* (
+  candidate: CorpusCase,
+  summary: CorpusRecord,
+  record: MemoryRecord,
+  sources: readonly CorpusSource[],
+  hosted = true,
+) {
+  const hint = corpusHandoffCompletionHint(record, encoder.encode(record.body).byteLength);
+  if (!hint || summary.handoffCompletionHint !== hint || record.uri !== candidate.uris[0]) return false;
+  if (hint === 'terminal') return summary.historicalWorkflow === true && candidate.releaseProof === undefined;
+  const proof = candidate.releaseProof;
+  const source = Option.getOrUndefined(EffectArray.findFirst(sources, item => item.project === summary.project));
+  return (
+    proof?.tag === hint &&
+    source !== undefined &&
+    (yield* verifyCorpusSource(source)) &&
+    (yield* readReleaseTag(source, hint, hosted)) === proof.commit
+  );
 });
 
 /** Null means Git proved absence. Undefined means the ref could not be read safely. */
@@ -737,6 +854,25 @@ function teamTreeMemoryPath(entry: string): string | undefined {
   return file !== undefined && parseGitCanonicalSharePath(file)?.kind === 'durable' ? file : undefined;
 }
 
+export const verifyCorpusHandoffTeamCoverage = Effect.fn('corpus.verifyHandoffTeamCoverage')(function* (
+  config: RuntimeConfig,
+  scope: CorpusScope,
+  inventory: CorpusInventory,
+) {
+  if (scope.teams.length === 0) return true;
+  if (
+    !inventory.complete ||
+    scope.projects.length > 0 ||
+    EffectArray.some(inventory.gaps, gap => /^(?:team-|invalid-team-|invalid-shared-|shared-record-)/u.test(gap))
+  )
+    return false;
+  const current = yield* teamSnapshots(config, scope.teams);
+  return (
+    current.teams.length === scope.teams.length &&
+    EffectArray.every(current.teams, team => inventory.teamRevisions[team.team] === team.commit)
+  );
+});
+
 export const readCorpusTeamRecord = Effect.fn('corpus.readTeamRecord')(function* (
   config: RuntimeConfig,
   team: string,
@@ -790,7 +926,7 @@ function corpusOverlapKeys(title: string, topic: string, body: string): readonly
   );
 }
 
-function summarize(entry: ScannedRecord, ownership: WorkflowOwnership): CorpusRecord {
+function summarize(entry: ScannedRecord, ownership: WorkflowOwnership, scope: CorpusScope): CorpusRecord {
   const {record} = entry;
   const {metadata} = record;
   const heading = /^#{1,6}[^\S\r\n]+([^\r\n]{1,240})$/mu.exec(record.body)?.[1];
@@ -803,8 +939,19 @@ function summarize(entry: ScannedRecord, ownership: WorkflowOwnership): CorpusRe
     ...evidence
   } = metadata;
   const title = heading ?? metadata.topic ?? 'Untitled memory';
-  const protectedRecord = workflowOwned(record, ownership);
+  const protectedRecord = workflowOwned(record, ownership, scope);
   const historicalWorkflow = !protectedRecord && isHistoricalWorkflow(record, ownership);
+  const bodyBytes = encoder.encode(record.body).byteLength;
+  const completionHint =
+    !protectedRecord && ownership.complete ? corpusHandoffCompletionHint(record, bodyBytes) : undefined;
+  const handoffLinks = new Set<string>();
+  if (metadata.status === 'active') {
+    for (const link of corpusHandoffLinks(metadata)) {
+      const key = corpusHandoffLinkKey(link);
+      if (/^tn_[A-Za-z0-9_-]{1,128}$/u.test(key) || /^threadnote:\/\/user\/[^/]+\/memories\/handoffs\//u.test(key))
+        handoffLinks.add(key);
+    }
+  }
   const relations =
     metadata.supersedes === undefined
       ? metadata.relations
@@ -825,10 +972,12 @@ function summarize(entry: ScannedRecord, ownership: WorkflowOwnership): CorpusRe
     ...(entry.sharedTeam === undefined ? {} : {sharedTeam: entry.sharedTeam}),
     protected: protectedRecord,
     ...(historicalWorkflow ? {historicalWorkflow} : {}),
+    ...(completionHint ? {handoffCompletionHint: completionHint} : {}),
+    ...(handoffLinks.size ? {handoffLinks: [...handoffLinks].sort(compare)} : {}),
     ...(protectedRecord || entry.sharedTeam !== undefined || metadata.kind !== 'durable' || metadata.status !== 'active'
       ? {}
       : {overlapKeys: corpusOverlapKeys(title, metadata.topic ?? '', record.body)}),
-    bodyBytes: encoder.encode(record.body).byteLength,
+    bodyBytes,
     documentBytes: entry.documentBytes,
   };
 }
@@ -1055,6 +1204,63 @@ function explicitSuccessorCases(records: readonly CorpusRecord[]): readonly Corp
   }
   return result;
 }
+
+const completedHandoffCases = Effect.fn('corpus.completedHandoffCases')(function* (
+  records: readonly CorpusRecord[],
+  sources: readonly CorpusSource[],
+) {
+  const cases: CorpusCase[] = [];
+  const referenced = new Set(EffectArray.flatMap(records, record => record.handoffLinks ?? []));
+  const candidates = EffectArray.flatMap(records, record => {
+    const hint = record.handoffCompletionHint;
+    if (!hint) return [];
+    const linked = referenced.has(record.uri) || (record.memoryId !== undefined && referenced.has(record.memoryId));
+    return [{record, hint, linked}];
+  });
+  const admitted = candidates.slice(0, 128);
+  const projects = new Map(EffectArray.map(sources, source => [source.project, source]));
+  const requests = new Map<string, {readonly source: CorpusSource; readonly tag: string}>();
+  for (const {record, hint, linked} of admitted) {
+    const source = projects.get(record.project);
+    if (!linked && source && EffectString.startsWith('v')(hint))
+      requests.set(`${record.project}/${hint}`, {source, tag: hint});
+  }
+  const releases = new Map<string, {readonly tag: string; readonly commit: string}>();
+  const settled = yield* Effect.forEach(
+    [...requests.entries()].slice(0, 32),
+    ([key, {source, tag}]) =>
+      Effect.gen(function* () {
+        const commit = yield* readReleaseTag(source, tag);
+        if (commit) releases.set(key, {tag, commit});
+      }),
+    {concurrency: 4, discard: true},
+  ).pipe(Effect.timeoutOption('12 seconds'));
+  for (const {record, hint, linked} of admitted) {
+    const releaseProof = linked ? undefined : releases.get(`${record.project}/${hint}`);
+    const complete = releaseProof !== undefined || (hint === 'terminal' && record.historicalWorkflow === true);
+    const category = complete && !linked ? 'completed-handoff' : 'handoff-completion-unverified';
+    const detail = linked
+      ? 'An active memory links to this handoff. Resolve the reference before archival.'
+      : releaseProof
+        ? `GitHub published the exact release tag ${releaseProof.tag}. Pinned primary history confirms its committed release evidence.`
+        : complete
+          ? 'The handoff declares a terminal state and native workflow proof confirms completion.'
+          : 'The handoff has a completion clue. Exact completion evidence is unavailable.';
+    cases.push(
+      findCase('health', [record], {
+        category,
+        project: record.project,
+        details: [detail],
+        ...(releaseProof === undefined ? {} : {releaseProof}),
+      }),
+    );
+  }
+  return {
+    cases,
+    bounded: candidates.length > admitted.length,
+    proofBounded: requests.size > 32 || Option.isNone(settled),
+  };
+});
 
 const relationCases = Effect.fn('corpus.relationCases')(function* (
   config: RuntimeConfig,
@@ -1542,7 +1748,7 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
   }
   if ((yield* readGeneration) !== generation) return yield* CorpusInventoryChanged.make({reason: 'canonical-write'});
   const complete = directories.length === 0 && teamIndex >= teams.teams.length;
-  const records = EffectArray.map(scanned, entry => summarize(entry, ownership)).sort(byUri);
+  const records = EffectArray.map(scanned, entry => summarize(entry, ownership, scope)).sort(byUri);
   const all = [...(input.priorRecords ?? []), ...records];
   const crossLabel = complete ? crossLabelOverlapCases(all) : undefined;
   if (crossLabel?.bounded) gaps.push('cross-label-overlap-candidate-limit');
@@ -1559,6 +1765,9 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
     ? yield* relationCases(config, all, !incompleteAuthority && scope.projects.length === 0)
     : undefined;
   if (relations?.incomplete) gaps.push('relation-target-coverage');
+  const handoffs = complete ? yield* completedHandoffCases(all, pinned.sources) : undefined;
+  if (handoffs?.bounded) gaps.push('completed-handoff-candidate-limit');
+  if (handoffs?.proofBounded) gaps.push('completed-handoff-release-proof-limit');
   if ((yield* readGeneration) !== generation) return yield* CorpusInventoryChanged.make({reason: 'canonical-write'});
   if (!complete) gaps.push('inventory-page-incomplete');
   if (all.length > 0 && !complete) gaps.push('cross-page-health-coverage');
@@ -1576,6 +1785,7 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
       ),
       ...(crossLabel?.cases ?? []),
       ...(complete ? explicitSuccessorCases(all) : []),
+      ...(handoffs?.cases ?? []),
       ...health.findings,
       ...(relations?.cases ?? []),
     ],

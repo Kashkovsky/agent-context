@@ -96,6 +96,8 @@ const CorpusInventorySchema = Schema.Struct({
       sharedTeam: Schema.optionalKey(Schema.String),
       protected: Schema.Boolean,
       historicalWorkflow: Schema.optionalKey(Schema.Boolean),
+      handoffCompletionHint: Schema.optionalKey(Schema.String),
+      handoffLinks: Schema.optionalKey(StringList),
       bodyBytes: Schema.Int,
       documentBytes: Schema.Int,
       archivedFrom: Schema.optionalKey(Schema.String),
@@ -116,6 +118,7 @@ const CorpusInventorySchema = Schema.Struct({
       project: Schema.optionalKey(Schema.String),
       sourcePath: Schema.optionalKey(Schema.String),
       citationId: Schema.optionalKey(Schema.String),
+      releaseProof: Schema.optionalKey(Schema.Struct({tag: Schema.String, commit: Schema.String})),
     }),
   ),
   sources: Schema.Array(
@@ -514,6 +517,12 @@ function automaticCorpusDecisions(candidate: CorpusCase): readonly CorpusDecisio
   }
   if (candidate.kind === 'move' && candidate.destination)
     return [{...base, action: 'move', destination: candidate.destination}];
+  if (candidate.kind === 'health' && candidate.category === 'completed-handoff')
+    return [{...base, action: 'archive', targetUri: candidate.uris[0]}];
+  if (candidate.kind === 'health' && candidate.category === 'handoff-completion-unverified')
+    return [
+      {...base, action: 'defer', rationale: candidate.details?.[0] ?? 'Exact completion evidence is unavailable.'},
+    ];
   if (candidate.kind === 'health' && candidate.category && trackedRepairCategories.has(candidate.category)) {
     return [{...base, action: 'repair'}];
   }
@@ -543,6 +552,8 @@ export const reviewCorpusRun = Effect.fn('corpus.review')(function* (config: Run
         if (jobs.length >= CORPUS_REVIEW_LIMITS.calls || (yield* Clock.currentTimeMillis) >= deadline) break;
         if (
           candidate.category === 'citation-unknown' ||
+          candidate.category === 'completed-handoff' ||
+          candidate.category === 'handoff-completion-unverified' ||
           (automaticCorpusDecisions(candidate).length && !deferred.has(attemptKey(candidate.id, candidate.revision))) ||
           known.has(attemptKey(candidate.id, candidate.revision))
         )

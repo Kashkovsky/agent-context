@@ -4,7 +4,12 @@ import {Array as EffectArray, Effect, FileSystem, Layer, Option, Path, Result} f
 import * as EffectString from 'effect/String';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
-import {formatMemoryDocument, parseMemoryDocument, type MemoryMetadata} from '@threadnote/memory/document';
+import {
+  formatMemoryDocument,
+  memoryArchiveBody,
+  parseMemoryDocument,
+  type MemoryMetadata,
+} from '@threadnote/memory/document';
 import {createMemoryCodeCitation} from '@threadnote/memory/code/citation';
 import {readMemoryWithRelocations, recordMemoryRelocation} from '@threadnote/memory/relocation';
 import {resolveRepositoryIdentity} from '@threadnote/graph/repository';
@@ -42,7 +47,7 @@ import {
 } from '../../src/workflow_automation/store.js';
 import {encodeBoundedWorkflowJson} from '../../src/workflow_memory/journal_codec.js';
 import {applyCorpusDecision} from '../../src/memory/context/corpus_changes.js';
-import {readCorpusResource} from '../../src/memory/context/corpus_change_journal.js';
+import {readCorpusResource, readCorpusWorkflowHistoryLink} from '../../src/memory/context/corpus_change_journal.js';
 import {renderCorpusMemoryLink, resolveCorpusMemoryLink} from '../../src/memory/context/corpus_report.js';
 import {ApplicationLayer} from '../../src/effect/runtime.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
@@ -133,6 +138,222 @@ const commit = Effect.fn('corpusTest.commit')(function* (directory: string) {
 });
 
 describe('corpus inventory', () => {
+  effectIt.effect('requires published handoff proof and fences late inbound references before archive', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const repo = f.path.join(f.home, 'test');
+      yield* f.fs.makeDirectory(f.path.join(repo, '.github', 'release-notes'), {recursive: true});
+      yield* initialize(repo);
+      yield* git(repo, ['remote', 'add', 'origin', 'https://github.com/team/test.git']);
+      yield* f.fs.writeFileString(f.path.join(repo, '.github', 'release-notes', 'v1.2.3.md'), 'Release notes.');
+      yield* f.fs.writeFileString(f.path.join(repo, 'package.json'), '{"version":"1.2.3"}');
+      const head = yield* commit(repo);
+      yield* git(repo, ['tag', '--no-sign', '-a', 'v1.2.3', '-m', 'Stable tag']);
+      const handoff = (id: string, topic: string, body: string) =>
+        formatMemoryDocument(
+          'MEMORY',
+          {
+            kind: 'handoff',
+            status: 'active',
+            visibility: 'personal',
+            project: 'test',
+            topic,
+            memoryId: `tn_${id}`,
+            sourceAgentClient: 'test',
+            timestamp: '2025-10-03T15:00:00.000Z',
+          },
+          body,
+        );
+      const releasePath = 'handoffs/active/test/preparation.md';
+      const releaseUri = `${f.root}/${releasePath}`;
+      const releaseBody = 'Prepare the v1.2.3 release.\n\nNext: publish v1.2.3.';
+      const release = handoff('release', 'release-1.2.3-preparation', releaseBody);
+      yield* f.save(releasePath, release);
+      yield* f.save(
+        'handoffs/active/test/final.md',
+        handoff('final', 'v1.2.3-release-preparation', 'GitHub published stable v1.2.3.'),
+      );
+      yield* f.save(
+        'handoffs/active/test/paused.md',
+        handoff('paused', 'v1.2.3-release-prep', 'The v1.2.3 release is paused. A separate issue still needs review.'),
+      );
+      yield* f.save(
+        'handoffs/active/test/unfinished.md',
+        handoff(
+          'unfinished',
+          'v1.2.3-release-prep',
+          'Prepare v1.2.3.\nStatus: in progress.\nNext step: rotate signing keys.',
+        ),
+      );
+      const continuation = '## Next steps\n\nNone.\n- Rotate signing keys.';
+      yield* f.save(
+        'handoffs/active/test/release-continuation.md',
+        handoff('release_continuation', 'v1.2.3-release-prep', `Prepare v1.2.3.\n\n${continuation}`),
+      );
+      yield* f.save(
+        'handoffs/active/test/nested-continuation.md',
+        handoff(
+          'nested_continuation',
+          'v1.2.3-release-prep',
+          'Prepare v1.2.3.\n\n## Next steps\nNone.\n### Signing keys\n- Rotate signing keys.',
+        ),
+      );
+      yield* f.save(
+        'handoffs/active/test/terminal-continuation.md',
+        handoff('terminal_continuation', 'terminal-continuation', `Status: complete.\n\n${continuation}`),
+      );
+      yield* f.save('handoffs/active/test/old.md', handoff('old', 'old', 'The task still needs review.'));
+      yield* f.save(
+        'handoffs/active/test/unverified.md',
+        handoff('terminal', 'terminal', 'Status: complete.\nNext step: none.'),
+      );
+      yield* f.save(
+        'handoffs/active/test/protected.md',
+        handoff('protected', 'release-1.2.3-preparation-pr', 'Prepare the v1.2.3 release.'),
+      );
+      const command = yield* CommandExecutor;
+      let published = false;
+      let hostedCommit = head;
+      const mocked = {
+        ...command,
+        executeBytes: (
+          executable: string,
+          args: readonly string[],
+          options?: Parameters<NonNullable<typeof command.executeBytes>>[2],
+        ) => {
+          if (executable !== 'gh') return command.executeBytes!(executable, args, options);
+          expect(args).toContain('owner=team');
+          expect(args).toContain('name=test');
+          expect(args).toContain('tag=v1.2.3');
+          const release = {
+            tagName: 'v1.2.3',
+            tagCommit: {oid: hostedCommit},
+            isDraft: !published,
+            isPrerelease: false,
+            publishedAt: '2025-10-04T00:00:00Z',
+          };
+          return Effect.succeed({
+            exitCode: 0,
+            stderr: '',
+            stdout: new TextEncoder().encode(JSON.stringify({data: {repository: {release}}})),
+          });
+        },
+      };
+      const scope = {projects: ['test'], teams: [], activeFeatures: ['test/release-1.2.3-preparation-pr']};
+      const inspect = buildCorpusInventory(f.config, {callerCwd: repo, scope}).pipe(
+        Effect.provideService(CommandExecutor, mocked),
+      );
+      const findHandoff = (inventory: CorpusInventory, uri: string) =>
+        find(inventory.cases, item => item.uris[0] === uri && /handoff/u.test(item.category ?? ''));
+      expect(findHandoff(yield* inspect, releaseUri)?.category).toBe('handoff-completion-unverified');
+      published = true;
+      const inventory = yield* inspect;
+      const candidate = findHandoff(inventory, releaseUri)!;
+      expect(candidate).toMatchObject({category: 'completed-handoff', releaseProof: {tag: 'v1.2.3', commit: head}});
+      expect(findHandoff(inventory, `${f.root}/handoffs/active/test/unverified.md`)?.category).toBe(
+        'handoff-completion-unverified',
+      );
+      expect(findHandoff(inventory, `${f.root}/handoffs/active/test/paused.md`)?.category).toBe(
+        'handoff-completion-unverified',
+      );
+      expect(findHandoff(inventory, `${f.root}/handoffs/active/test/unfinished.md`)?.category).toBe(
+        'handoff-completion-unverified',
+      );
+      expect(findHandoff(inventory, `${f.root}/handoffs/active/test/release-continuation.md`)?.category).toBe(
+        'handoff-completion-unverified',
+      );
+      expect(findHandoff(inventory, `${f.root}/handoffs/active/test/nested-continuation.md`)?.category).toBe(
+        'handoff-completion-unverified',
+      );
+      for (const name of ['final', 'old', 'protected', 'terminal-continuation'])
+        expect(findHandoff(inventory, `${f.root}/handoffs/active/test/${name}.md`)).toBeUndefined();
+      const decision = {
+        caseId: candidate.id,
+        evidenceRevision: candidate.revision,
+        action: 'archive' as const,
+        targetUri: releaseUri,
+        support: [],
+        rationale: 'Exact release proof.',
+      };
+      const apply = applyCorpusDecision(f.config, {
+        runId: 'release-case',
+        case: candidate,
+        decision,
+        inventory,
+        scope,
+        callerCwd: repo,
+        evidence: [],
+      }).pipe(Effect.provideService(CommandExecutor, mocked));
+      hostedCommit = EffectString.repeat(head.length)('f');
+      expect(yield* apply.pipe(Effect.flip)).toMatchObject({message: expect.stringContaining('completion proof')});
+      hostedCommit = head;
+      const inboundPath = 'durable/projects/other/inbound.md';
+      const inbound = (link: string) =>
+        formatMemoryDocument(
+          'MEMORY',
+          {
+            kind: 'durable',
+            status: 'active',
+            visibility: 'personal',
+            project: 'other',
+            sourceAgentClient: 'test',
+            timestamp: '2025-10-03T15:00:00.000Z',
+            references: [link],
+          },
+          'An out-of-scope memory references the release.',
+        );
+      const expectInboundHold = Effect.gen(function* () {
+        expect(yield* apply.pipe(Effect.flip)).toMatchObject({
+          message: expect.stringContaining('links to this handoff'),
+          staleBeforeWrite: true,
+        });
+        expect(yield* readCorpusResource(f.config, releaseUri)).toBe(release);
+        const archived = f.path.join(
+          f.home,
+          'data',
+          'local',
+          'user',
+          'tester',
+          'memories',
+          'handoffs',
+          'archived',
+          'test',
+        );
+        expect(yield* f.fs.exists(archived)).toBe(false);
+      });
+      yield* f.save(inboundPath, inbound('viking://memory/tn_release#section'));
+      yield* expectInboundHold;
+      yield* f.store.remove(f.location, `${f.root}/${inboundPath}`);
+      const oldUri = `${f.root}/handoffs/active/test/old-release.md`;
+      yield* recordMemoryRelocation(f.config, {
+        fromUri: oldUri,
+        toUri: releaseUri,
+        fromContent: release,
+        toContent: release,
+      });
+      yield* f.save(inboundPath, inbound(oldUri));
+      yield* expectInboundHold;
+      expect(yield* readCorpusResource(f.config, releaseUri)).toBe(release);
+      yield* f.store.remove(f.location, `${f.root}/${inboundPath}`);
+      const result = yield* apply;
+      expect(result.status).toBe('applied');
+      expect(yield* readCorpusResource(f.config, releaseUri)).toBeUndefined();
+      const archive = yield* readCorpusResource(f.config, result.uris[0]);
+      const archived = archive ? parseMemoryDocument(result.uris[0], archive) : undefined;
+      expect(archived?.metadata).toMatchObject({
+        memoryId: 'tn_release',
+        status: 'archived',
+        archivedFrom: releaseUri,
+      });
+      expect(archived?.body).toBe(memoryArchiveBody(releaseBody));
+      const original = yield* readCorpusWorkflowHistoryLink(f.config, releaseUri, sha256HexSync(release));
+      if (!original) return yield* Effect.die('Expected a verified original on disk.');
+      const originalBytes = yield* f.fs.readFile(original.path);
+      expect(new Uint8Array(originalBytes)).toEqual(new TextEncoder().encode(release));
+      expect((yield* apply).status).toBe('applied');
+    }).pipe(TestClock.withLive, provideTestLayer(ApplicationLayer)),
+  );
+
   effectIt.effect('keeps long-text summaries within the journal budget for 8,000 active records', () =>
     Effect.gen(function* () {
       const f = yield* fixture();

@@ -10,7 +10,12 @@ import {
   type MemoryMetadata,
   type MemoryRecord,
 } from '@threadnote/memory/document';
-import {MAX_MEMORY_CODE_CITATIONS, MAX_SUPPORTED_MEMORY_SCHEMA_VERSION} from '@threadnote/memory/code/citation';
+import {
+  MAX_MEMORY_CODE_CITATIONS,
+  MAX_SUPPORTED_MEMORY_SCHEMA_VERSION,
+  type MemoryCodeCitationV1,
+} from '@threadnote/memory/code/citation';
+import {memoryCodeCitationSharingBlocker} from '@threadnote/memory/code/citation-policy';
 import {corpusProvenanceBodyHash} from '@threadnote/memory/consolidation';
 import {withMemoryUriLocks} from '@threadnote/memory/lock';
 import {isMemoryId, memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
@@ -38,14 +43,18 @@ import {
   readCorpusSourceFile,
   corpusSourceFileMatchesHash,
   verifyCorpusAlias,
+  verifyCorpusHandoffCompletion,
+  verifyCorpusHandoffTeamCoverage,
   verifyCorpusSource,
   type CorpusCase,
   type CorpusInventory,
   type CorpusScope,
 } from './corpus_inventory.js';
 import type {CorpusDecision, CorpusEvidence} from './corpus_contract.js';
+import {corpusHandoffInboundState} from './corpus_handoffs.js';
 import {assembleCorpusDraft, claimsIn, validateCorpusDraft, type VerifiedCorpusEvidence} from './corpus_draft.js';
 import {
+  corpusCitationUnion,
   corpusChangeError,
   corpusPrivateUri,
   persistCorpusResource,
@@ -53,7 +62,10 @@ import {
   readCorpusChangePlan,
   readCorpusResource,
   replayCorpusChange,
+  retainCorpusOriginal,
   retainCorpusWorkflowHistory,
+  selectCorpusInlineCitations,
+  verifyCorpusPlanProvenance,
   verifyCorpusWorkflowHistory,
   verifyCorpusRecordProvenance,
   type CorpusChangePlan,
@@ -95,6 +107,7 @@ interface InputRecord {
   readonly raw: string;
   readonly record: MemoryRecord;
   readonly hash: string;
+  readonly historicalCitations?: readonly MemoryCodeCitationV1[];
 }
 
 const encoder = new TextEncoder();
@@ -140,8 +153,8 @@ function verifiedRecord(config: RuntimeConfig, input: CorpusChangeInput, uri: st
       try: () => assertMemoryRecordArchivable({content: raw, metadata: record.metadata, uri}),
       catch: () => corpusChangeError('A selected memory has invalid metadata.'),
     });
-    yield* verifyCorpusRecordProvenance(config, record);
-    return {raw, record, hash: item.contentHash};
+    const provenance = yield* verifyCorpusRecordProvenance(config, record);
+    return {raw, record, hash: item.contentHash, historicalCitations: provenance?.receipt.citations};
   });
 }
 
@@ -159,6 +172,9 @@ function checkProtection(config: RuntimeConfig, input: CorpusChangeInput, record
       input.scope,
       input.inventory.sources,
       historical,
+      input.case.category === 'completed-handoff' && input.case.releaseProof === undefined
+        ? new Set(input.case.uris)
+        : undefined,
     );
     if (EffectArray.some(records, record => protectedUris.has(record.uri)))
       return yield* corpusChangeError('Workflow state protects a selected memory.');
@@ -166,6 +182,44 @@ function checkProtection(config: RuntimeConfig, input: CorpusChangeInput, record
       if (yield* hasDeferredCodeAnchorIntent(config, record.uri))
         return yield* corpusChangeError('A selected memory has pending code evidence.');
     }
+  });
+}
+
+function checkHandoffArchive(
+  config: RuntimeConfig,
+  input: CorpusChangeInput,
+  record: MemoryRecord,
+  checks: {readonly hosted: boolean; readonly scanInbound?: true; readonly beforeFirstWrite?: boolean},
+) {
+  return Effect.gen(function* () {
+    const selected = Option.getOrUndefined(
+      EffectArray.findFirst(input.inventory.records, item => item.uri === record.uri),
+    );
+    if (
+      input.case.kind !== 'health' ||
+      input.case.category !== 'completed-handoff' ||
+      input.case.uris.length !== 1 ||
+      !selected ||
+      !(yield* verifyCorpusHandoffCompletion(input.case, selected, record, input.inventory.sources, checks.hosted))
+    )
+      return yield* corpusChangeError(
+        'The pinned handoff completion proof is unavailable or has changed.',
+        checks.beforeFirstWrite,
+      );
+    if (!checks.scanInbound) return;
+    const inbound = yield* corpusHandoffInboundState(config, {uri: record.uri, memoryId: record.metadata.memoryId});
+    if (inbound === 'linked')
+      return yield* corpusChangeError(
+        'An active memory links to this handoff. Resolve the reference before archival.',
+        checks.beforeFirstWrite,
+      );
+    if (inbound !== 'clear')
+      return yield* corpusChangeError('The inbound handoff reference check is incomplete.', checks.beforeFirstWrite);
+    if (!(yield* verifyCorpusHandoffTeamCoverage(config, input.scope, input.inventory)))
+      return yield* corpusChangeError(
+        'The selected team snapshots cannot prove current inbound reference coverage.',
+        checks.beforeFirstWrite,
+      );
   });
 }
 
@@ -191,6 +245,10 @@ function assertKnownHeaderLines(record: MemoryRecord, raw: string) {
   const header = (content: string) =>
     EffectString.split('\n')(EffectString.split('\n\n')(EffectString.replace(/\r\n?/gu, '\n')(content))[0]).slice(1);
   const supported = new Set(header(formatMemoryDocument(record.headerTitle, record.metadata, record.body)));
+  if (record.metadata.corpusProvenance) {
+    const {version, receiptHash, bodyHash} = record.metadata.corpusProvenance;
+    supported.add(`corpus_provenance: ${JSON.stringify({version, receiptHash, bodyHash})}`);
+  }
   if (EffectArray.some(header(raw), line => !supported.has(line)))
     throw new Error('The memory contains unsupported legacy metadata. Leave it for review.');
 }
@@ -447,10 +505,24 @@ function buildRewrite(
   )
     throw new Error('The target has an established provenance workflow. Select a plain durable target.');
   const bodyHash = corpusProvenanceBodyHash(body);
+  const retainsOriginals = merged || EffectArray.some(sources, source => source.historicalCitations !== undefined);
+  const citationInputs = EffectArray.map(sources, source => ({
+    uri: source.record.uri,
+    citations: source.record.metadata.codeCitations ?? [],
+  }));
+  const citations = retainsOriginals
+    ? corpusCitationUnion(
+        EffectArray.flatMap(sources, source => [
+          ...(source.record.metadata.codeCitations ?? []),
+          ...(source.historicalCitations ?? []),
+        ]),
+      )
+    : undefined;
   const receipt = stableJson({
-    version: 1,
+    version: retainsOriginals ? 2 : 1,
     bodyHash,
     operationId,
+    citations,
     sources: EffectArray.map(sources, source => ({
       uri: source.record.uri,
       hash: source.hash,
@@ -470,10 +542,12 @@ function buildRewrite(
     decision: input.decision,
   });
   const receiptHash = sha256HexSync(receipt);
-  const codeCitations = unique(
-    EffectArray.flatMap(sources, source => source.record.metadata.codeCitations ?? []),
-    citation => citation.id,
-  );
+  const codeCitations = retainsOriginals
+    ? selectCorpusInlineCitations(citationInputs, target.record.uri)
+    : unique(
+        EffectArray.flatMap(citationInputs, input => input.citations),
+        citation => citation.id,
+      );
   const relations = unique(
     EffectArray.flatMap(sources, source => source.record.metadata.relations ?? []),
     edge => `${edge.type} ${edge.uri}`,
@@ -489,7 +563,12 @@ function buildRewrite(
     topicMaintenance: undefined,
     reviewedSupport: undefined,
     consolidation: undefined,
-    corpusProvenance: {version: 1, receiptHash, bodyHash},
+    corpusProvenance: {
+      version: 1,
+      bodyHash,
+      receiptHash,
+      ...(citations && memoryCodeCitationSharingBlocker({codeCitations: citations}) ? {privateCitations: true} : {}),
+    },
     codeCitations,
     relations,
     references,
@@ -497,7 +576,7 @@ function buildRewrite(
   };
   const content = formatMemoryDocument(target.record.headerTitle, metadata, body);
   validateCorpusDraft(body, bytes(content), input.decision.sizeException, input.scope.bodyTargetBytes);
-  return {receipt, receiptHash, content};
+  return {receipt, receiptHash, content, retainsOriginals};
 }
 
 function chooseTarget(input: CorpusChangeInput, records: readonly InputRecord[]) {
@@ -524,6 +603,14 @@ function planWithFreshSources(
   }));
   const base = {version: 1 as const, id: operationId, inputs};
   if (action === 'archive') {
+    if (input.case.category === 'completed-handoff')
+      return {
+        plan: {
+          ...base,
+          writes: [archive(target, operationId, config, timestamp)],
+          removes: EffectArray.filter(inputs, entry => entry.uri === target.record.uri),
+        },
+      };
     const keeper =
       input.case.kind === 'duplicate'
         ? Option.getOrUndefined(EffectArray.findFirst(records, entry => entry.record.uri === input.case.uris[0]))
@@ -816,10 +903,14 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
     return yield* corpusChangeError('The selected source lies outside the reviewed case.');
   const target = input.decision.targetUri ?? input.case.uris[0];
   const mutationUris = action === 'consolidate' || action === 'propose-publication' ? actionUris : [target];
+  const completedHandoff = action === 'archive' && input.case.category === 'completed-handoff';
   const historicalSubjects = EffectArray.filter(
     input.inventory.records,
     entry => entry.historicalWorkflow === true && mutationUris.includes(entry.uri),
   );
+  const historySubjects = completedHandoff
+    ? EffectArray.filter(input.inventory.records, entry => entry.uri === target)
+    : historicalSubjects;
   const readSelected = Effect.forEach(actionUris, uri =>
     Effect.gen(function* () {
       const source = Option.getOrUndefined(EffectArray.findFirst(input.inventory.records, entry => entry.uri === uri));
@@ -861,6 +952,7 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
           input,
           EffectArray.map(records, entry => entry.record),
         );
+        if (completedHandoff) yield* checkHandoffArchive(config, input, records[0].record, {hosted: true});
         const timestamp = DateTime.formatIso(yield* DateTime.now);
         const evidence =
           action === 'rewrite' || action === 'consolidate' ? yield* verifyCorpusEvidence(input, records) : [];
@@ -873,11 +965,18 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
           if (write.before === null && (yield* readCorpusResource(config, write.uri)) !== undefined)
             return yield* corpusChangeError('The destination was already occupied when the operation was prepared.');
         }
-        for (const entry of records) {
-          if (EffectArray.some(historicalSubjects, row => row.uri === entry.record.uri))
-            yield* retainCorpusWorkflowHistory(config, entry.record.uri, entry.raw);
-        }
-        yield* persistCorpusWorkflowHistoryIndex(config, operationId, historicalSubjects);
+        const originals = planned.provenance?.retainsOriginals
+          ? records
+          : EffectArray.filter(records, entry =>
+              EffectArray.some(historySubjects, row => row.uri === entry.record.uri),
+            );
+        for (const {record, raw} of originals) yield* retainCorpusOriginal(config, record.uri, raw);
+        yield* persistCorpusWorkflowHistoryIndex(
+          config,
+          operationId,
+          EffectArray.map(originals, ({record, hash}) => ({uri: record.uri, contentHash: hash})),
+          planned.provenance?.retainsOriginals ? 2 : 1,
+        );
         if (planned.provenance) {
           yield* persistCorpusResource(
             config,
@@ -886,32 +985,62 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
           );
         }
         plan = planned.plan;
+        if (planned.provenance?.retainsOriginals) yield* verifyCorpusPlanProvenance(config, plan);
         yield* persistCorpusResource(config, `operation-${operationId}`, stableJson(plan));
+      } else if (completedHandoff) {
+        const raw = yield* readCorpusResource(config, target);
+        if (raw !== undefined) {
+          const record = parseMemoryDocument(target, raw);
+          if (!record) return yield* corpusChangeError('The selected handoff is unavailable.');
+          yield* checkHandoffArchive(config, input, record, {hosted: true});
+        }
       }
       if (!planMatchesScope(config, input, plan, actionUris))
         return yield* corpusChangeError('The stored operation exceeds the authorized case.');
-      yield* replayCorpusChange(config, plan, subjects =>
-        Effect.gen(function* () {
-          const records = [];
-          for (const subject of subjects) {
-            const record = parseMemoryDocument(subject.uri, subject.raw);
-            if (!record) return yield* corpusChangeError('A selected source cannot be verified.');
-            records.push(record);
-          }
-          yield* checkProtection(config, input, records);
-          for (const entry of historicalSubjects) yield* verifyHistory(config, entry);
-          if (action === 'move') yield* checkSource(input, input.case.destination, input.case.project);
-          if (action === 'rewrite' || action === 'consolidate') {
-            if (input.case.sourcePath !== undefined) yield* checkSource(input, input.case.project);
-            for (const project of new Set(
-              EffectArray.map(
-                EffectArray.filter(records, item => (item.metadata.codeCitations?.length ?? 0) > 0),
-                item => item.metadata.project,
-              ),
-            ))
-              yield* checkSource(input, project);
-          }
-        }),
+      yield* replayCorpusChange(
+        config,
+        plan,
+        (subjects, beforeFirstWrite) =>
+          Effect.gen(function* () {
+            const records = [];
+            for (const subject of subjects) {
+              const record = parseMemoryDocument(subject.uri, subject.raw);
+              if (!record) return yield* corpusChangeError('A selected source cannot be verified.');
+              records.push(record);
+            }
+            if (!completedHandoff) yield* checkProtection(config, input, records);
+            if (completedHandoff && records.length > 0)
+              yield* checkHandoffArchive(config, input, records[0], {
+                hosted: false,
+                scanInbound: true,
+                beforeFirstWrite,
+              });
+            for (const entry of historySubjects)
+              if (!(yield* verifyCorpusWorkflowHistory(config, entry.uri, entry.contentHash)))
+                return yield* corpusChangeError(
+                  entry.historicalWorkflow
+                    ? 'The exact workflow history is unavailable.'
+                    : 'The exact handoff history is unavailable.',
+                );
+            if (action === 'move') yield* checkSource(input, input.case.destination, input.case.project);
+            if (action === 'rewrite' || action === 'consolidate') {
+              if (input.case.sourcePath !== undefined) yield* checkSource(input, input.case.project);
+              for (const project of new Set(
+                EffectArray.map(
+                  EffectArray.filter(records, item => (item.metadata.codeCitations?.length ?? 0) > 0),
+                  item => item.metadata.project,
+                ),
+              ))
+                yield* checkSource(input, project);
+            }
+            if (completedHandoff)
+              yield* checkProtection(config, input, records).pipe(
+                Effect.catchTag('CorpusChangeError', error =>
+                  Effect.fail(corpusChangeError(error.message, beforeFirstWrite)),
+                ),
+              );
+          }),
+        completedHandoff,
       );
       return {
         status: 'applied' as const,
