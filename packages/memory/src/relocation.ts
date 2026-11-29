@@ -280,9 +280,11 @@ export const loadMemoryRelocationIdentityWitnesses = Effect.fn('memoryRelocation
 /** Candidate old URIs from the bounded private receipt inventory. Resolve a linked URI before using it as proof. */
 export const memoryRelocationSourceCandidates = Effect.fn('memoryRelocation.sourceCandidates')(function* (
   config: RelocationRuntime,
-  destinationUri: string,
+  destinationUris: readonly string[],
 ) {
-  const destination = yield* canonicalManagedMemoryUri(config, destinationUri);
+  const candidates = new Set<string>();
+  if (destinationUris.length === 0) return candidates;
+  const destinations = new Set(yield* Effect.forEach(destinationUris, uri => canonicalManagedMemoryUri(config, uri)));
   const receipts = yield* listMemoryRelocationReceipts(config);
   const byDestination = new Map<string, string[]>();
   for (const receipt of receipts) {
@@ -290,12 +292,15 @@ export const memoryRelocationSourceCandidates = Effect.fn('memoryRelocation.sour
     sources.push(receipt.fromUri);
     byDestination.set(receipt.toUri, sources);
   }
-  const visited = new Set([destination]);
-  for (const uri of visited) {
-    for (const source of byDestination.get(uri) ?? []) visited.add(source);
+  for (const destination of destinations) {
+    const visited = new Set([destination]);
+    for (const uri of visited) {
+      for (const source of byDestination.get(uri) ?? []) visited.add(source);
+    }
+    visited.delete(destination);
+    for (const uri of visited) candidates.add(uri);
   }
-  visited.delete(destination);
-  return visited;
+  return candidates;
 });
 
 const listMemoryRelocationReceipts = Effect.fn('memoryRelocation.listReceipts')(function* (config: RelocationRuntime) {

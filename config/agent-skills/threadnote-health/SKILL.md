@@ -28,20 +28,24 @@ workflow manifests, and closeout outputs. Historical workflow records with verif
 The CLI verifies each required original Markdown copy before it changes the canonical record.
 Use `threadnote context corpus history --run <id> --case <case-id>` to open those copies after an audit refresh.
 
-Inspect `completed-handoff` and `handoff-completion-unverified` cases through exact case status.
+Inspect `completed-handoff`, `completed-workflow-scaffolding`, and `handoff-completion-unverified` cases through exact case status.
 In an authorized apply run, apply an evidence-bound archive decision only to a case that permits it.
 Leave a completion finding deferred if the CLI cannot verify completion or protect active work.
 Use the case evidence to distinguish a claimed completion from a verified terminal outcome.
 
-1. Start `threadnote context corpus review --run <id> --json` as a background command after inventory completes.
-2. Read `threadnote context corpus status --run <id> --json` for case counts and coverage.
-3. Read `status --run <id> --case <case-id> --json` for exact local evidence when a judgment needs more context.
-4. For an authorized apply run, use `threadnote context corpus apply --run <id> --json` to apply supported actions.
-5. If a case needs a lead decision, pass a private JSON array with `apply --decisions-file <absolute-file>`.
-6. Read the final status for verified private changes, working Markdown links, and cases that still need evidence.
+1. Read `threadnote context corpus status --run <id> --json` for case counts and coverage after the audit completes.
+2. In an authorized apply run, use `threadnote context corpus apply --run <id> --json` for exact housekeeping before worker review.
+3. Record the verified changes from the apply command and its case status.
+4. If housekeeping changes records, refresh the audit with `threadnote context corpus audit --run <id> --refresh --drain --json`.
+5. Use `threadnote context corpus review --run <id> --json` for remaining cases that need semantic judgment.
+6. Read `status --run <id> --case <case-id> --json` for exact local evidence before a lead decision.
+7. In an authorized apply run, pass supported lead decisions in a private JSON array with `apply --decisions-file <absolute-file>`.
+8. Check the final status for verified changes, working Markdown links, and cases that still need evidence.
+9. Report counts of archived, consolidated, moved, and repaired records, plus unresolved cases and their next evidence needs.
 
-Treat worker decisions as private recommendations. Use the lead decision file for a proposed semantic change after you
-verify the evidence. A lead decision carries `caseId`, `evidenceRevision`, `action`, `support`, and `rationale`. For a section edit, include
+Treat worker decisions as private recommendations. Use the corpus CLI for private changes. Use the lead decision file
+for a proposed semantic change after you verify the evidence. A lead decision carries `caseId`, `evidenceRevision`,
+`action`, `support`, and `rationale`. For a section edit, include
 `sectionEdits` with `selector`, `markdown`, and `support`. Copy support IDs from the same exact case.
 To select a memory, copy its `target` from `memories` in the case status into the lead decision.
 Follow `nextCursor` with `--cursor` and `nextEvidenceCursor` with `--evidence-cursor`.

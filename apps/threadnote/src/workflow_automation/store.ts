@@ -167,6 +167,7 @@ interface CorpusNativeOwners {
   readonly ids: ReadonlySet<string>;
   readonly historicalUris: ReadonlySet<string>;
   readonly historicalIds: ReadonlySet<string>;
+  readonly historicalScaffolding: ReadonlyMap<string, readonly CorpusScaffoldingArtifact[]>;
   readonly activeFamilies: ReadonlyMap<string, ReadonlySet<string>>;
   readonly knownFeatures: ReadonlySet<string>;
   readonly activeRunIds: ReadonlySet<string>;
@@ -188,6 +189,14 @@ interface CorpusNativeOwnerSummary {
   readonly ids: ReadonlySet<string>;
   readonly closeoutUris: ReadonlySet<string>;
   readonly closeoutIds: ReadonlySet<string>;
+  readonly scaffolding: readonly CorpusScaffoldingArtifact[];
+}
+
+interface CorpusScaffoldingArtifact {
+  readonly uri: string;
+  readonly memoryId: string;
+  readonly revision: string;
+  readonly sourceSessionId: string;
 }
 
 export interface CorpusPhaseDelivery {
@@ -353,6 +362,7 @@ function summarizeCorpusOwnership(
   const ids = new Set<string>();
   const closeoutUris = new Set<string>();
   const closeoutIds = new Set<string>();
+  const latestArtifacts = new Map<string, NativeWorkflowState['operations'][number]>();
   const pinUri = (uri: string) => {
     uris.add(uri);
     const id = memoryIdFromIdentityAlias(uri);
@@ -365,6 +375,7 @@ function summarizeCorpusOwnership(
   for (const operation of operations) {
     if (operation.artifact !== undefined) {
       pin(operation.artifact);
+      latestArtifacts.set(operation.artifact.uri, operation);
       if (EffectString.startsWith('closeout-')(operation.intent.role)) {
         // Task views verify these outputs against their live canonical receipts.
         closeoutUris.add(operation.artifact.uri);
@@ -395,6 +406,23 @@ function summarizeCorpusOwnership(
     operations,
     operation => operation.status === 'verified' && operation.intent.artifactKey === 'author-root-plan',
   );
+  const scaffolding = EffectArray.flatMap([...latestArtifacts.values()], operation => {
+    const {artifact, intent, status} = operation;
+    return status === 'verified' &&
+      artifact?.state === 'active' &&
+      artifact.storageKind === 'durable' &&
+      intent.sourceRunId === state.runId &&
+      /^(?:authoring-child|authoring-history|authoring-root)$/u.test(intent.role)
+      ? [
+          {
+            uri: artifact.uri,
+            memoryId: artifact.memoryId,
+            revision: artifact.revision,
+            sourceSessionId: 'native-v1-' + state.runId,
+          },
+        ]
+      : [];
+  });
   const root = cycle?.plan.source.root;
   const plan = Option.getOrUndefined(latestPlan)?.artifact;
   const delivery: CorpusPhaseDelivery[] = [];
@@ -439,6 +467,7 @@ function summarizeCorpusOwnership(
     ids,
     closeoutUris,
     closeoutIds,
+    scaffolding,
   };
 }
 
@@ -535,6 +564,7 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
   const ids = new Set<string>();
   const historicalUris = new Set<string>();
   const historicalIds = new Set<string>();
+  const historicalScaffolding = new Map<string, CorpusScaffoldingArtifact[]>();
   const activeFamilies = new Map<string, Set<string>>();
   const knownFeatures = new Set<string>();
   const activeRunIds = new Set<string>();
@@ -545,6 +575,7 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
     ids,
     historicalUris,
     historicalIds,
+    historicalScaffolding,
     activeFamilies,
     knownFeatures,
     activeRunIds,
@@ -637,6 +668,11 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
       else workflows.main++;
       for (const uri of summary.uris) historicalUris.add(uri);
       for (const id of summary.ids) historicalIds.add(id);
+      for (const artifact of summary.scaffolding) {
+        const versions = historicalScaffolding.get(artifact.uri) ?? [];
+        versions.push(artifact);
+        historicalScaffolding.set(artifact.uri, versions);
+      }
       for (const uri of summary.closeoutUris) uris.add(uri);
       for (const id of summary.closeoutIds) ids.add(id);
     } else {

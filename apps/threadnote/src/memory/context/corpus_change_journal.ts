@@ -1,5 +1,6 @@
 import {Array as EffectArray} from 'effect';
 import {Effect, FileSystem, Option, Path, Schema} from 'effect';
+import * as EffectString from 'effect/String';
 import {withMemoryUriLocks} from '@threadnote/memory/lock';
 import {memoryIdentityLockKey} from '@threadnote/memory/identity-alias';
 import {recordMemoryRelocation, readMemoryWithRelocations} from '@threadnote/memory/relocation';
@@ -18,6 +19,7 @@ import {redactSensitiveText, scrubberBlocker} from '@threadnote/platform/scrubbe
 import {threadnoteStorageLayout} from '@threadnote/store/layout';
 import {parseResourceId} from '@threadnote/store/resource-id';
 import {ResourceStore, type ResourceStoreMutation} from '@threadnote/store/resource-store';
+import {readCanonicalMutationGeneration} from '@threadnote/store/resource/mutation_generation';
 import {uriSegment} from '@threadnote/store/resource-segment';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {resourceStoreLocation} from '../migrations.js';
@@ -159,18 +161,52 @@ export const verifyCorpusWorkflowHistory = Effect.fn('corpusChange.verifyWorkflo
   return (yield* readCorpusOriginal(config, {uri, revision})) !== undefined;
 });
 
+function maskNativeSessionHeader(uri: string, raw: string, provenSessionId: string): string {
+  const separator = /\r?\n\r?\n/u.exec(raw);
+  if (!separator) return raw;
+  const header = EffectString.slice(0, separator.index)(raw);
+  const lines = EffectString.split(/\r?\n/u)(header);
+  if (lines[0] !== 'MEMORY' && lines[0] !== 'HANDOFF') return raw;
+  const sessionHeaders = EffectArray.filter(lines, line => /^\s*source_session_id\s*[:=]/iu.test(line));
+  if (sessionHeaders.length !== 1) return raw;
+  const metadata = parseMemoryDocument(uri, raw)?.metadata;
+  const id = metadata?.sourceSessionId;
+  if (
+    metadata?.visibility !== 'personal' ||
+    metadata.sourceAgentClient !== 'threadnote' ||
+    id !== provenSessionId ||
+    !/^native-v1-[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(id) ||
+    EffectString.includes('..')(id) ||
+    sessionHeaders[0] !== `source_session_id: ${id}`
+  )
+    return raw;
+
+  // Keep the value and the rest of the document visible to the assignment scrubber.
+  return (
+    EffectString.replace(/\nsource_session_id: /u, '\nsource_workflow_id: ')(header) +
+    EffectString.slice(separator.index)(raw)
+  );
+}
+
+export function canRetainCorpusOriginal(config: RuntimeConfig, uri: string, raw: string, provenSessionId?: string) {
+  if (
+    !isExactPrivateMemoryUri(config, uri) ||
+    encoder.encode(raw).byteLength > MAX_WORKFLOW_HISTORY_BYTES ||
+    scrubberBlocker(raw)
+  )
+    return false;
+  const checked = provenSessionId === undefined ? raw : maskNativeSessionHeader(uri, raw, provenSessionId);
+  return redactSensitiveText(checked) === checked;
+}
+
 /** Preserve exact original bytes outside recall before any canonical change. */
 export const retainCorpusOriginal = Effect.fn('corpusChange.retainOriginal')(function* (
   config: RuntimeConfig,
   uri: string,
   raw: string,
+  provenSessionId?: string,
 ) {
-  if (
-    !isExactPrivateMemoryUri(config, uri) ||
-    encoder.encode(raw).byteLength > MAX_WORKFLOW_HISTORY_BYTES ||
-    scrubberBlocker(raw) ||
-    redactSensitiveText(raw) !== raw
-  )
+  if (!canRetainCorpusOriginal(config, uri, raw, provenSessionId))
     return yield* corpusChangeError('The preimage cannot be copied safely. Preserve the original memory.');
   const revision = sha256HexSync(raw);
   const target = workflowHistoryUri(config, uri, revision);
@@ -183,8 +219,6 @@ export const retainCorpusOriginal = Effect.fn('corpusChange.retainOriginal')(fun
       return yield* corpusChangeError('The original copy is missing or changed.');
   }
 });
-export const retainCorpusWorkflowHistory = retainCorpusOriginal;
-
 export const readCorpusWorkflowHistoryLink = Effect.fn('corpusChange.workflowHistoryLink')(function* (
   config: RuntimeConfig,
   uri: string,
@@ -232,6 +266,53 @@ export const readCorpusWorkflowHistoryIndex = Effect.fn('corpusChange.readWorkfl
       return link;
     }),
   );
+});
+
+function workflowArchiveProofName(uri: string, revision: string) {
+  return `workflow-archive-${sha256HexSync(JSON.stringify([uri, revision]))}`;
+}
+
+/** Read exact retired bytes for an owned workflow receipt, only while its archive remains verified. */
+export const readCorpusArchivedWorkflowOriginal = Effect.fn('corpusChange.readArchivedWorkflowOriginal')(function* (
+  config: RuntimeConfig,
+  source: {readonly uri: string; readonly revision: string; readonly memoryId: string},
+) {
+  const {uri, revision, memoryId} = source;
+  if (!isExactPrivateMemoryUri(config, uri) || !/^[0-9a-f]{64}$/u.test(revision)) return;
+  const store = yield* ResourceStore;
+  const live = store
+    .stat(resourceStoreLocation(config), uri)
+    .pipe(Effect.catchTag('ResourceNotFound', () => Effect.void));
+  if ((yield* live) !== undefined) return;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const home = yield* fs.realPath(config.agentContextHome);
+  const generation = readCanonicalMutationGeneration(fs, path, home, config.account);
+  const before = yield* generation;
+  const name = workflowArchiveProofName(uri, revision);
+  const operation = yield* readCorpusResource(config, corpusPrivateUri(config, name), 64);
+  if (operation === undefined || !/^[0-9a-f]{64}$/u.test(operation)) return;
+  const plan = yield* readCorpusChangePlan(config, operation);
+  if (
+    !plan ||
+    !EffectArray.some(plan.removes, item => item.uri === uri && item.hash === revision && item.memoryId === memoryId)
+  )
+    return;
+  for (const write of plan.writes) {
+    if (write.before !== null || !isExactPrivateMemoryUri(config, write.uri)) continue;
+    const archived = parseMemoryDocument(write.uri, write.content);
+    if (
+      archived?.metadata.status !== 'archived' ||
+      archived.metadata.visibility !== 'personal' ||
+      archived.metadata.archivedFrom !== uri ||
+      archived.metadata.memoryId !== memoryId
+    )
+      continue;
+    if ((yield* readCorpusResource(config, write.uri)) !== write.content) return;
+    const original = yield* readCorpusOriginal(config, source);
+    if (original === undefined || (yield* live) !== undefined || (yield* generation) !== before) return;
+    return original;
+  }
 });
 
 export const readCorpusChangePlan = Effect.fn('corpusChange.readPlan')(function* (
@@ -467,6 +548,7 @@ export function replayCorpusChange<E, R>(
     beforeFirstWrite: boolean,
   ) => Effect.Effect<void, E, R>,
   singleBatch = false,
+  workflowArchive = false,
 ) {
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -545,12 +627,24 @@ export function replayCorpusChange<E, R>(
           pendingRemoves.push({type: 'remove', uri: source.uri, options: {expectedFingerprint: source.hash}});
         }
         if (singleBatch) {
-          // The store checks every write fingerprint before the following removal under the same account lock.
+          const proofWrites: ResourceStoreMutation[] = [];
+          if (workflowArchive) {
+            for (const {uri, hash} of plan.removes) {
+              const proofUri = corpusPrivateUri(config, workflowArchiveProofName(uri, hash));
+              const current = yield* readCorpusResource(config, proofUri, 64);
+              if (current === undefined) {
+                proofWrites.push({type: 'write', uri: proofUri, content: plan.id, options: {mode: 'create'}});
+              } else if (current !== plan.id) {
+                return yield* corpusChangeError('The exact workflow archive proof has a different operation.');
+              }
+            }
+          }
+          // Archive proof becomes visible only after its exact archive exists and its source is removed.
           yield* store.mutateChecked(
             location,
-            [...pendingWrites, ...pendingRemoves],
+            [...pendingWrites, ...proofWrites, ...pendingRemoves],
             Effect.gen(function* () {
-              yield* validateCurrent(pendingWrites.length > 0);
+              yield* validateCurrent(presentWrites.length === 0);
               yield* verifyOutputs(presentWrites);
             }),
           );

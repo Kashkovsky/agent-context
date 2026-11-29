@@ -32,6 +32,7 @@ import {
   readCorpusWorkflowHistoryIndex,
   readCorpusWorkflowHistoryLink,
   replayCorpusChange,
+  retainCorpusOriginal,
 } from '../../src/memory/context/corpus_change_journal.js';
 import type {CorpusCase, CorpusInventory, CorpusRecord} from '../../src/memory/context/corpus_inventory.js';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
@@ -171,6 +172,47 @@ effectIt.effect('archives duplicate sources independently and replays the exact 
       memoryId: second.memoryId,
       status: 'archived',
     });
+  }).pipe(provide),
+);
+
+effectIt.effect('preserves an exact native workflow preimage and refuses sensitive variants', () =>
+  Effect.gen(function* () {
+    const {config, seed} = yield* fixture();
+    const sessionId = 'native-v1-task-0123456789abcdef0123456789abcdef0123456789abcdef';
+    const body = 'The workflow finished with verified evidence.';
+    const row = yield* seed('completed-workflow', body, {
+      sourceAgentClient: 'threadnote',
+      sourceSessionId: sessionId,
+    });
+    const raw = (yield* readCorpusResource(config, row.uri))!;
+    const fs = yield* FileSystem.FileSystem;
+    const message = 'The preimage cannot be copied safely. Preserve the original memory.';
+    expect(yield* Effect.flip(retainCorpusOriginal(config, row.uri, raw))).toMatchObject({message});
+    expect(yield* Effect.flip(retainCorpusOriginal(config, row.uri, raw, 'native-v1-other-run'))).toMatchObject({
+      message,
+    });
+
+    for (const original of [raw, EffectString.replace(/\n/gu, '\r\n')(raw)]) {
+      yield* retainCorpusOriginal(config, row.uri, original, sessionId);
+      const link = (yield* readCorpusWorkflowHistoryLink(config, row.uri, sha256HexSync(original)))!;
+      expect(yield* fs.readFileString(link.path)).toBe(original);
+    }
+
+    const sessionHeader = `source_session_id: ${sessionId}`;
+    for (const variant of [
+      EffectString.replace(sessionHeader, `${sessionHeader}\nsource_session_id: fake-value`)(raw),
+      EffectString.replace(sessionHeader, `source_session_id:  ${sessionId}`)(raw),
+      EffectString.replace(sessionId, 'arbitrary-session-value')(raw),
+      EffectString.replace(sessionId, 'native-v1-ghp_aaaaaaaaaaaaaaaaaaaa')(raw),
+      EffectString.replace('source_agent_client: threadnote', 'source_agent_client: other')(raw),
+      EffectString.replace(sessionHeader, `${sessionHeader}\nunknown: api_token=example-credential`)(raw),
+      EffectString.replace(body, `source_session_id: ${sessionId}\n${body}`)(raw),
+      EffectString.replace(body, `password=example-credential\n${body}`)(raw),
+      EffectString.replace(body, `Reference /home/example/private-file.\n${body}`)(raw),
+    ]) {
+      expect(yield* Effect.flip(retainCorpusOriginal(config, row.uri, variant, sessionId))).toMatchObject({message});
+      expect(yield* readCorpusWorkflowHistoryLink(config, row.uri, sha256HexSync(variant))).toBeUndefined();
+    }
   }).pipe(provide),
 );
 

@@ -309,7 +309,11 @@ function outputCorpusStatus(status: Effect.Success<ReturnType<typeof corpusRunSt
   if (status.evidenceNote) lines.push(status.evidenceNote);
   for (const row of status.cases) {
     lines.push(`- ${row.caseId} ${row.kind}${row.category ? ` ${row.category}` : ''} (${row.state})`);
-    if (row.category === 'completed-handoff' || row.category === 'handoff-completion-unverified') {
+    if (
+      row.category === 'completed-handoff' ||
+      row.category === 'completed-workflow-scaffolding' ||
+      row.category === 'handoff-completion-unverified'
+    ) {
       for (const detail of row.details ?? []) lines.push(`  - ${detail}`);
     }
     for (const link of row.memories) lines.push(`  - ${renderCorpusMemoryLink(link)}`);

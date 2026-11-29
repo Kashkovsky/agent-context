@@ -1,7 +1,17 @@
 import {it as effectIt} from '@effect/vitest';
 import * as BunServices from '@effect/platform-bun/BunServices';
 import * as BunHttpClient from '@effect/platform-bun/BunHttpClient';
-import {Clock, Deferred, Effect, Fiber, FileSystem, Layer, Ref, String as EffectString} from 'effect';
+import {
+  Array as EffectArray,
+  Clock,
+  Deferred,
+  Effect,
+  Fiber,
+  FileSystem,
+  Layer,
+  Ref,
+  String as EffectString,
+} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect, it} from 'vitest';
 import {LocalModelCatalog} from '@threadnote/inference/models/catalog';
@@ -19,6 +29,7 @@ import {
   corpusCodeGrantAllows,
   corpusJudgmentProvider,
   corpusWorkerPacket,
+  interleaveCorpusReviewCases,
   judgeCorpusCase,
   runCorpusReviewJobs,
   splitCorpusEvidence,
@@ -61,6 +72,34 @@ const decision = (caseId: string) => ({
 const grant = {version: 1 as const, endpoint: 'https://example.test/v1', model: 'cheap', scopes: [{project: 'demo'}]};
 
 describe('bounded corpus judgment', () => {
+  it('gives each review case type a turn before a citation backlog consumes the budget', () => {
+    const changed = Array.from({length: 20}, (_, index) => ({
+      ...candidate,
+      id: `citation-${index}`,
+      kind: 'health' as const,
+      category: 'citation-changed',
+    }));
+    const otherCases: CorpusCase[] = [
+      {...candidate, id: 'size', kind: 'size'},
+      {...candidate, id: 'overlap-first', kind: 'overlap'},
+      {...candidate, id: 'overlap-second', kind: 'overlap'},
+      {...candidate, id: 'contradiction', kind: 'health', category: 'semantic-contradiction'},
+      {...candidate, id: 'publish', kind: 'publish'},
+      {...candidate, id: 'duplicate', kind: 'duplicate'},
+    ];
+    const ordered = EffectArray.map([...interleaveCorpusReviewCases([...changed, ...otherCases])], item => item.id);
+    expect(ordered.slice(0, 7)).toEqual([
+      'overlap-first',
+      'contradiction',
+      'publish',
+      'size',
+      'citation-0',
+      'overlap-second',
+      'citation-1',
+    ]);
+    expect(ordered.slice(7)).toEqual(EffectArray.map(changed.slice(2), item => item.id));
+  });
+
   it('allows publication proposals with or without edits in the local grammar', () => {
     const {oneOf} = corpusWorkerGrammar(['defer', 'propose-publication'], [fragment.id]);
     expect(oneOf).toHaveLength(2);
@@ -105,6 +144,24 @@ describe('bounded corpus judgment', () => {
     expect(wire).not.toContain(uri);
     expect(wire).not.toContain(candidate.id);
     expect(wire).not.toContain(candidate.revision);
+  });
+
+  it('gives the worker a case category and groups excerpts by private packet ordinals', () => {
+    const otherUri = 'threadnote://user/local/memories/durable/projects/demo/other.md';
+    const {packet} = corpusWorkerPacket(
+      {...candidate, kind: 'health', category: 'semantic-contradiction', uris: [uri, otherUri]},
+      [fragment, {...fragment, id: 'e-two'}, {...fragment, id: 'e-three', uri: otherUri}],
+    );
+    expect(packet).toMatchObject({
+      kind: 'health',
+      category: 'semantic-contradiction',
+      evidence: [
+        {id: 'e-one', source: 1},
+        {id: 'e-three', source: 2},
+        {id: 'e-two', source: 1},
+      ],
+    });
+    expect(JSON.stringify(packet)).not.toContain(otherUri);
   });
 
   effectIt.effect('makes zero requests when endpoint, model, or data scope lacks authority', () =>

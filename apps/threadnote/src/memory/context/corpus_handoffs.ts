@@ -1,9 +1,11 @@
-import {Array as EffectArray, Cause, Effect, FileSystem, Option, Path} from 'effect';
+import {Array as EffectArray, Cause, Effect, FileSystem, Option, Path, Schema} from 'effect';
 import * as EffectString from 'effect/String';
 import {isAgentArtifactPath, parseMemoryDocument, type MemoryRecord} from '@threadnote/memory/document';
 import {isMemoryId, memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {localUserMemoriesRoot} from '@threadnote/memory/local-path';
 import {memoryRelocationSourceCandidates, readMemoryWithRelocations} from '@threadnote/memory/relocation';
+import {runBinaryCommandEffect} from '@threadnote/platform/command';
+import {SystemInfo} from '@threadnote/platform/system';
 import {canonicalResourceUri, parseResourceId, resourceIdWithoutAnchor} from '@threadnote/store/resource-id';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {uriSegment} from '@threadnote/workspace/manifest';
@@ -51,6 +53,98 @@ function proseLines(body: string) {
 const inlineField = /^\s*(?:[-*]\s+)?(?:\*\*)?(status|next(?:[ _-]steps?)?|blockers?)\s*[:.](?:\*\*)?\s*(.*?)\s*$/iu;
 const fieldHeading = /^(#{2,6})\s+(status|next(?:[ _-]steps?)?|blockers?)\s*$/iu;
 const anyHeading = /^(#{1,6})\s+/u;
+const pullDelivery =
+  /^\s*(?:[-*]\s+)?(?:delivery|outcome):\s*(?:PR|pull request)\s+`?https:\/\/(github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]{0,9})`?\s+(?:was\s+)?(?:admin[- ]+)?(?:squash[- ]+)?merged(?:\s+(?:to|into)\s+main)?\s+(?:at(?:\s+\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s+as)?|as)\s+`?([a-f0-9]{40}(?:[a-f0-9]{24})?)(?=$|[\s`.,;])/iu;
+const noTaskWork = /^no (?:task work|issue #[1-9][0-9]* implementation or CI work) remains(?:[.!]|$)/iu;
+const retainedTaskState =
+  /^(?:the|this|all)\b[^.!?\r\n]{1,192}\b(?:is|are|was|were|has been|have been)\s+(?:already\s+|the\s+)?(?:verified|confirmed)\b[^.!?\r\n]{0,192}[.!]?$/iu;
+const unresolvedTaskState =
+  /\b(?:must|should|will|need(?:s|ed)?|requir(?:e|es|ed)|pending|open|blocked|wait(?:s|ing)?|fail(?:s|ed|ing)?|outstanding|remaining|await(?:s|ing)?|next step)\b/iu;
+const pullUrl = /\bhttps:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*/giu;
+
+export interface CorpusHandoffPullProof {
+  readonly repository: string;
+  readonly number: string;
+  readonly commit: string;
+}
+
+const MergedPull = Schema.Struct({
+  data: Schema.Struct({
+    repository: Schema.Struct({
+      pullRequest: Schema.Struct({
+        state: Schema.Literal('MERGED'),
+        baseRefName: Schema.Literal('main'),
+        mergeCommit: Schema.Struct({oid: Schema.String}),
+      }),
+    }),
+  }),
+});
+
+export const verifyCorpusHandoffPullRemote = Effect.fn('corpus.verifyHandoffPullRemote')(function* (
+  proof: CorpusHandoffPullProof,
+) {
+  const repository = /^github\.com\/([a-z0-9_.-]+)\/([a-z0-9_.-]+)$/u.exec(proof.repository);
+  if (!repository) return false;
+  const system = yield* SystemInfo;
+  const result = yield* runBinaryCommandEffect(
+    'gh',
+    [
+      'api',
+      'graphql',
+      '--hostname',
+      'github.com',
+      '-f',
+      'query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state baseRefName mergeCommit{oid}}}}',
+      '-f',
+      `owner=${repository[1]}`,
+      '-f',
+      `name=${repository[2]}`,
+      '-F',
+      `number=${proof.number}`,
+    ],
+    {
+      env: {...system.environment(), GH_PROMPT_DISABLED: '1'},
+      maxOutputBytes: 4 * 1024,
+      timeoutMs: 3_000,
+      sensitiveOutput: true,
+    },
+  ).pipe(Effect.option);
+  if (Option.isNone(result) || result.value.exitCode !== 0 || result.value.stderr) return false;
+  const decoded = yield* Effect.try(() => decoder.decode(result.value.stdout)).pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(MergedPull), {onExcessProperty: 'error'})),
+    Effect.option,
+  );
+  return Option.isSome(decoded) && decoded.value.data.repository.pullRequest.mergeCommit.oid === proof.commit;
+});
+
+function handoffPullProof(lines: readonly string[], nextSteps: readonly string[]): CorpusHandoffPullProof | undefined {
+  if (
+    nextSteps.length === 0 ||
+    !EffectArray.every(nextSteps, value => {
+      if (noPending.test(value)) return true;
+      const terminal = noTaskWork.exec(value);
+      const remainder = terminal && EffectString.trim(EffectString.slice(terminal[0].length)(value));
+      return (
+        remainder === '' ||
+        (remainder !== null && retainedTaskState.test(remainder) && !unresolvedTaskState.test(remainder))
+      );
+    }) ||
+    unresolvedReleaseWork(lines)
+  )
+    return undefined;
+  let proof: CorpusHandoffPullProof | undefined;
+  for (const line of lines) {
+    const match = pullDelivery.exec(line);
+    if (!match) continue;
+    if (EffectArray.fromIterable(EffectString.matchAll(pullUrl)(line)).length !== 1) return undefined;
+    const [, repository, number, commit] = match;
+    const next = {repository: EffectString.toLowerCase(repository), number, commit: EffectString.toLowerCase(commit)};
+    if (proof && (proof.repository !== next.repository || proof.number !== number || proof.commit !== next.commit))
+      return undefined;
+    proof = next;
+  }
+  return proof;
+}
 
 function explicitFields(lines: readonly string[]) {
   const fields = new Map<string, string[]>();
@@ -116,6 +210,10 @@ export function corpusHandoffCompletionHint(record: MemoryRecord, bodyBytes: num
       return `v${digits}`;
     if (EffectArray.some(lines, line => exactVersion.test(line))) return 'terminal-review';
   }
+  if (!hasBlocker && EffectArray.every(statuses, value => terminalState.test(value))) {
+    const proof = handoffPullProof(lines, nextSteps);
+    if (proof) return proof;
+  }
   if (
     !hasBlocker &&
     statuses.length > 0 &&
@@ -150,16 +248,25 @@ export function corpusHandoffLinks(metadata: MemoryRecord['metadata']): readonly
   ];
 }
 
+type CorpusArchiveTarget = {readonly uri: string; readonly memoryId?: string};
+
 /** Run before copy and removal under the canonical mutation lock. */
-export const corpusHandoffInboundState = Effect.fn('corpusHandoff.inboundState')(
-  function* (config: RuntimeConfig, target: {readonly uri: string; readonly memoryId?: string}) {
+export const corpusArchiveInboundState = Effect.fn('corpusArchive.inboundState')(
+  function* (config: RuntimeConfig, targets: readonly CorpusArchiveTarget[]) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const home = yield* fs.realPath(config.agentContextHome);
     const root = yield* localUserMemoriesRoot({...config, agentContextHome: home});
     if ((yield* fs.realPath(root)) !== root) return 'unavailable' as const;
     const scope = canonicalResourceUri('user', [uriSegment(config.user), 'memories']);
-    const oldUris = yield* memoryRelocationSourceCandidates(config, target.uri);
+    const targetUris = new Set(EffectArray.map(targets, target => target.uri));
+    const targetIds = new Set(EffectArray.flatMap(targets, target => (target.memoryId ? [target.memoryId] : [])));
+    if (
+      targetUris.size !== targets.length ||
+      targetIds.size !== EffectArray.filter(targets, item => item.memoryId !== undefined).length
+    )
+      return 'unavailable' as const;
+    const oldUris = yield* memoryRelocationSourceCandidates(config, [...targetUris]);
     const resolvedOldUris = new Set<string>();
     const directories: string[][] = [[]];
     let remainingNames = MAXIMUM_INBOUND_NAMES;
@@ -185,7 +292,7 @@ export const corpusHandoffInboundState = Effect.fn('corpusHandoff.inboundState')
             if (info.type === 'SymbolicLink') return 'unavailable' as const;
             if (info.type !== 'File' || !EffectString.endsWith('.md')(name)) return;
             const uri = canonicalResourceUri('user', [uriSegment(config.user), 'memories', ...parts]);
-            if (uri === target.uri) return;
+            if (targetUris.has(uri)) return;
             const bytes = Number(info.size);
             remainingBytes -= bytes;
             if (remainingBytes < 0 || bytes > MAXIMUM_RECORD_BYTES) return 'unavailable' as const;
@@ -195,23 +302,28 @@ export const corpusHandoffInboundState = Effect.fn('corpusHandoff.inboundState')
             );
             if (Option.isNone(data) || data.value.byteLength !== bytes) return 'unavailable' as const;
             const raw = decoder.decode(data.value);
-            const hasTargetIdentity = target.memoryId && EffectString.includes(target.memoryId)(raw);
+            const hasTargetIdentity = EffectArray.some([...targetIds], id => EffectString.includes(id)(raw));
             if (!hasTargetIdentity && !/^\s*(?:references|evidence|relation|supersedes):/mu.test(raw)) return;
             const record = parseMemoryDocument(uri, raw);
             if (!record) {
               // Some shared directories include ordinary Markdown. A possible target reference still needs review.
-              if (EffectString.includes(target.uri)(raw) || hasTargetIdentity) return 'unavailable' as const;
+              if (EffectArray.some(targets, target => EffectString.includes(target.uri)(raw)) || hasTargetIdentity)
+                return 'unavailable' as const;
               return;
             }
             if (record.metadata.status !== 'active') return;
-            if (target.memoryId && isMemoryId(target.memoryId) && target.memoryId === record.metadata.memoryId)
+            if (
+              record.metadata.memoryId &&
+              isMemoryId(record.metadata.memoryId) &&
+              targetIds.has(record.metadata.memoryId)
+            )
               return 'unavailable' as const;
             for (const link of corpusHandoffLinks(record.metadata)) {
               const key = corpusHandoffLinkKey(link);
-              if (key === target.uri || key === target.memoryId) return 'linked' as const;
+              if (targetUris.has(key) || targetIds.has(key)) return 'linked' as const;
               if (!oldUris.has(key) || resolvedOldUris.has(key)) continue;
               const resolved = yield* readMemoryWithRelocations(config, key, {allowedUriScopes: [scope]});
-              if (resolved.canonicalUri === target.uri) return 'linked' as const;
+              if (resolved.canonicalUri && targetUris.has(resolved.canonicalUri)) return 'linked' as const;
               resolvedOldUris.add(key);
             }
           }),
@@ -229,3 +341,7 @@ export const corpusHandoffInboundState = Effect.fn('corpusHandoff.inboundState')
   Effect.timeoutOption('8 seconds'),
   Effect.map(Option.getOrElse(() => 'unavailable' as const)),
 );
+
+export function corpusHandoffInboundState(config: RuntimeConfig, target: CorpusArchiveTarget) {
+  return corpusArchiveInboundState(config, [target]);
+}

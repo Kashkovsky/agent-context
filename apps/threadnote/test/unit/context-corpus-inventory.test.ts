@@ -13,6 +13,9 @@ import {
 import {createMemoryCodeCitation} from '@threadnote/memory/code/citation';
 import {readMemoryWithRelocations, recordMemoryRelocation} from '@threadnote/memory/relocation';
 import {resolveRepositoryIdentity} from '@threadnote/graph/repository';
+import {CodeGraphLanguagePackRegistry} from '@threadnote/graph/languages/registry';
+import {CodeGraphQueryService} from '@threadnote/graph/query';
+import {CodeGraphStore} from '@threadnote/graph/store';
 import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
 import {cryptoLayer} from '@threadnote/platform/crypto';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
@@ -47,7 +50,11 @@ import {
 } from '../../src/workflow_automation/store.js';
 import {encodeBoundedWorkflowJson} from '../../src/workflow_memory/journal_codec.js';
 import {applyCorpusDecision} from '../../src/memory/context/corpus_changes.js';
-import {readCorpusResource, readCorpusWorkflowHistoryLink} from '../../src/memory/context/corpus_change_journal.js';
+import {
+  readCorpusArchivedWorkflowOriginal,
+  readCorpusResource,
+  readCorpusWorkflowHistoryLink,
+} from '../../src/memory/context/corpus_change_journal.js';
 import {renderCorpusMemoryLink, resolveCorpusMemoryLink} from '../../src/memory/context/corpus_report.js';
 import {ApplicationLayer} from '../../src/effect/runtime.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
@@ -65,7 +72,13 @@ const prerequisites = Layer.mergeAll(
   Layer.succeed(ResourceRecallInvalidation, {expire: () => Effect.void}),
   SystemInfo.layer.pipe(Layer.provideMerge(policy)),
 );
-const testLayer = Layer.mergeAll(ResourceStore.layer, CommandExecutor.layer).pipe(Layer.provideMerge(prerequisites));
+const testLayer = Layer.mergeAll(
+  ResourceStore.layer,
+  CommandExecutor.layer,
+  CodeGraphLanguagePackRegistry.layer,
+  Layer.mock(CodeGraphQueryService, {}),
+  Layer.mock(CodeGraphStore, {}),
+).pipe(Layer.provideMerge(prerequisites));
 const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.scoped(Layer.build(testLayer).pipe(Effect.flatMap(context => effect.pipe(Effect.provide(context)))));
 const find = <A>(items: readonly A[], predicate: (item: A) => boolean) =>
@@ -94,6 +107,7 @@ const fixture = Effect.fn('corpusTest.fixture')(function* () {
     draft = body,
     options?: {
       readonly sourceAgentClient?: string;
+      readonly sourceSessionId?: string;
       readonly status?: 'active' | 'archived';
       readonly relations?: MemoryMetadata['relations'];
       readonly topic?: string;
@@ -110,6 +124,7 @@ const fixture = Effect.fn('corpusTest.fixture')(function* () {
         ...(project === undefined ? {} : {project}),
         status: options?.status ?? 'active',
         sourceAgentClient: options?.sourceAgentClient ?? 'test',
+        ...(options?.sourceSessionId === undefined ? {} : {sourceSessionId: options.sourceSessionId}),
         timestamp: '2026-10-03T15:00:00.000Z',
         ...(options?.relations === undefined ? {} : {relations: options.relations}),
         ...(options?.visibility === undefined ? {} : {visibility: options.visibility}),
@@ -138,6 +153,98 @@ const commit = Effect.fn('corpusTest.commit')(function* (directory: string) {
 });
 
 describe('corpus inventory', () => {
+  effectIt.effect('archives an ordinary handoff only with current exact pull and completion evidence', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const repo = f.path.join(f.home, 'test');
+      yield* f.fs.makeDirectory(repo);
+      yield* initialize(repo);
+      yield* git(repo, ['remote', 'add', 'origin', 'https://github.com/team/test.git']);
+      yield* git(repo, ['commit', '--allow-empty', '-m', 'Previous primary commit']);
+      yield* git(repo, ['commit', '--allow-empty', '-m', 'Fix timeout']);
+      const head = EffectString.trim((yield* git(repo, ['rev-parse', 'HEAD'])).stdout);
+      yield* git(repo, ['update-ref', 'refs/remotes/origin/main', head]);
+      const path = 'handoffs/active/test/timeout.md';
+      const uri = `${f.root}/${path}`;
+      const facts = `Delivery: PR https://github.com/team/test/pull/42 was admin squash merged to main at ${head}.`;
+      const completed = 'Next step: No task work remains. The installed binary is the verified review build.';
+      const save = (name: string, body: string) =>
+        f.save(
+          `handoffs/active/test/${name}.md`,
+          formatMemoryDocument(
+            'MEMORY',
+            {
+              kind: 'handoff',
+              status: 'active',
+              visibility: 'personal',
+              project: 'test',
+              topic: name,
+              memoryId: `tn_${name}`,
+              sourceAgentClient: 'test',
+              timestamp: '2025-10-03T15:00:00.000Z',
+            },
+            body,
+          ),
+        );
+      yield* save('timeout', `${facts}\n${completed}`);
+      yield* save('foreign', `${EffectString.replace('/team/test/', '/other/test/')(facts)}\n${completed}`);
+      yield* save('wrong', `${EffectString.replace(head, EffectString.repeat(40)('a'))(facts)}\n${completed}`);
+      yield* save('pending', `${facts}\n${completed} Refresh the retained receipt.`);
+      yield* save('failed', `${facts}\nNext step: No task work remains. The migration is failing.`);
+      yield* save(
+        'incidental',
+        `${EffectString.replace('Delivery:', 'Delivery: Earlier related work.')(facts)}\n${completed}`,
+      );
+      const command = yield* CommandExecutor;
+      let pull = {state: 'MERGED', baseRefName: 'main', mergeCommit: {oid: head}};
+      const mocked = {
+        ...command,
+        executeBytes: (
+          executable: string,
+          args: readonly string[],
+          options?: Parameters<NonNullable<typeof command.executeBytes>>[2],
+        ) => {
+          if (executable !== 'gh') return command.executeBytes!(executable, args, options);
+          expect(args).toEqual(expect.arrayContaining(['owner=team', 'name=test', 'number=42']));
+          return Effect.succeed({
+            exitCode: 0,
+            stderr: '',
+            stdout: new TextEncoder().encode(JSON.stringify({data: {repository: {pullRequest: pull}}})),
+          });
+        },
+      };
+      const inventory = yield* buildCorpusInventory(f.config, {callerCwd: repo, scope}).pipe(
+        Effect.provideService(CommandExecutor, mocked),
+      );
+      const completedCases = EffectArray.filter(inventory.cases, item => item.category === 'completed-handoff');
+      expect(completedCases).toMatchObject([
+        {uris: [uri], pullProof: {repository: 'github.com/team/test', number: '42', commit: head}},
+      ]);
+      const [candidate] = completedCases;
+      const apply = applyCorpusDecision(f.config, {
+        runId: 'merged-pull-case',
+        case: candidate,
+        decision: {
+          caseId: candidate.id,
+          evidenceRevision: candidate.revision,
+          action: 'archive',
+          targetUri: uri,
+          support: [],
+          rationale: 'Exact merged pull request.',
+        },
+        inventory,
+        scope,
+        callerCwd: repo,
+        evidence: [],
+      }).pipe(Effect.provideService(CommandExecutor, mocked));
+      pull = {...pull, baseRefName: 'another-branch'};
+      expect(yield* apply.pipe(Effect.flip)).toMatchObject({message: expect.stringContaining('completion proof')});
+      pull = {...pull, baseRefName: 'main'};
+      expect(yield* apply).toMatchObject({status: 'applied'});
+      expect(yield* readCorpusResource(f.config, uri)).toBeUndefined();
+    }).pipe(provide, TestClock.withLive),
+  );
+
   effectIt.effect('requires published handoff proof and fences late inbound references before archive', () =>
     Effect.gen(function* () {
       const f = yield* fixture();
@@ -734,10 +841,25 @@ describe('corpus inventory', () => {
       yield* git(repo, ['commit', '-qm', 'Finish feature']);
       const head = EffectString.trim((yield* git(repo, ['rev-parse', 'HEAD'])).stdout);
       const tree = EffectString.trim((yield* git(repo, ['rev-parse', 'HEAD^{tree}'])).stdout);
-      const document = f.content('plan', 'test', undefined, {topic: 'workflow-example-plan', visibility: 'personal'});
+      const childUri = `${f.root}/durable/projects/test/child.md`;
+      const childDocument = f.content('child', 'test', 'Authoring child.', {
+        topic: 'workflow-example-child',
+        visibility: 'personal',
+        sourceAgentClient: 'threadnote',
+        sourceSessionId: 'native-v1-example',
+      });
+      const child = {uri: childUri, memoryId: 'tn_child', revision: sha256HexSync(childDocument)};
+      const document = f.content('plan', 'test', undefined, {
+        topic: 'workflow-example-plan',
+        visibility: 'personal',
+        sourceAgentClient: 'threadnote',
+        sourceSessionId: 'native-v1-example',
+        relations: [{type: 'depends_on', uri: childUri}],
+      });
       const uri = `${f.root}/durable/projects/test/plan.md`;
       const root = {uri, memoryId: 'tn_plan', revision: sha256HexSync(document)};
       yield* f.save('durable/projects/test/plan.md', document);
+      yield* f.save('durable/projects/test/child.md', childDocument);
       const task = {
         runId: 'example',
         bindingId: EffectString.repeat(64)('a'),
@@ -805,6 +927,13 @@ describe('corpus inventory', () => {
         role: 'authoring-root',
         body: 'Plan.',
       };
+      const childIntent = {
+        ...intent,
+        operationId: 'child',
+        artifactKey: 'author-child',
+        role: 'authoring-child',
+        body: 'Authoring child.',
+      };
       const directory = f.path.join(f.home, 'workflow-automations', 'native-v1');
       yield* f.fs.makeDirectory(directory, {recursive: true});
       yield* f.fs.writeFileString(
@@ -818,6 +947,12 @@ describe('corpus inventory', () => {
           featureId: 'example',
           cycle: {state: cycle, plans: [plan]},
           operations: [
+            {
+              status: 'verified',
+              intent: childIntent,
+              intentDigest: nativeWorkflowIntentDigest(childIntent),
+              artifact: {...child, body: childIntent.body, state: 'active', storageKind: 'durable'},
+            },
             {
               status: 'verified',
               intent,
@@ -836,12 +971,63 @@ describe('corpus inventory', () => {
       yield* git(repo, ['cherry-pick', head]);
       expect((yield* inspect()).workflows).toEqual({main: 1, closed: 0, protected: 0});
       expect((yield* inspect()).records[0]).toMatchObject({protected: false, historicalWorkflow: true});
-      expect((yield* inspect({...scope, activeFeatures: ['test/example']})).records[0]?.protected).toBe(true);
+      const active = yield* inspect({...scope, activeFeatures: ['test/example']});
+      expect(active.records[0]?.protected).toBe(true);
+      expect(find(active.cases, item => item.category === 'completed-workflow-scaffolding')).toBeUndefined();
       const pinned = yield* inspect();
       const record = parseMemoryDocument(uri, document)!;
       expect(
         (yield* checkCorpusWorkflowProtection(f.config, [record], scope, pinned.sources, new Set())).has(uri),
       ).toBe(true);
+      const mismatched = {...record, metadata: {...record.metadata, sourceSessionId: 'native-v1-other'}};
+      const requiredScaffolding = new Map([[uri, root.revision]]);
+      const protectedUris = yield* checkCorpusWorkflowProtection(
+        f.config,
+        [mismatched],
+        scope,
+        pinned.sources,
+        new Set([uri]),
+        undefined,
+        requiredScaffolding,
+      );
+      expect(protectedUris.has(uri)).toBe(true);
+      const candidate = find(pinned.cases, item => item.category === 'completed-workflow-scaffolding')!;
+      expect(candidate.uris).toEqual([uri, childUri]);
+      const externalLink = `${f.root}/durable/projects/test/external-link.md`;
+      yield* f.save(
+        'durable/projects/test/external-link.md',
+        f.content('external-link', 'test', '# Current evidence', {
+          relations: [{type: 'depends_on', uri: childUri}],
+          visibility: 'personal',
+        }),
+      );
+      const archive = applyCorpusDecision(f.config, {
+        runId: 'pinned-archive',
+        scope,
+        callerCwd: repo,
+        case: candidate,
+        inventory: pinned,
+        decision: {
+          caseId: candidate.id,
+          evidenceRevision: candidate.revision,
+          action: 'archive',
+          rationale: 'Exact native completion proof.',
+          support: [],
+        },
+      });
+      expect(yield* Effect.flip(archive)).toMatchObject({staleBeforeWrite: true});
+      expect(yield* readCorpusResource(f.config, uri)).toBe(document);
+      expect(yield* readCorpusArchivedWorkflowOriginal(f.config, root)).toBeUndefined();
+      yield* f.store.remove(f.location, externalLink);
+      const archived = yield* archive;
+      expect(archived.uris).toHaveLength(2);
+      expect(yield* readCorpusArchivedWorkflowOriginal(f.config, root)).toBe(document);
+      expect(yield* readCorpusArchivedWorkflowOriginal(f.config, child)).toBe(childDocument);
+      expect(yield* readCorpusResource(f.config, uri)).toBeUndefined();
+      expect(yield* readCorpusResource(f.config, childUri)).toBeUndefined();
+      yield* f.store.remove(f.location, archived.uris[0]);
+      expect(yield* readCorpusArchivedWorkflowOriginal(f.config, root)).toBeUndefined();
+      expect(yield* readCorpusArchivedWorkflowOriginal(f.config, child)).toBe(childDocument);
     }).pipe(TestClock.withLive, provide),
   );
 

@@ -36,6 +36,7 @@ import {
   corpusJudgmentProvider,
   corpusProviderEndpoint,
   corpusWorkerPacket,
+  interleaveCorpusReviewCases,
   judgeCorpusCase,
   readCorpusCommittedSource,
   readCorpusEvidence,
@@ -78,6 +79,7 @@ class CorpusJournalCapacity extends Schema.TaggedError<CorpusJournalCapacity, {r
 const Digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
 const OverlapKey = Schema.String.check(Schema.isPattern(/^(?:[a-f0-9]{24}|[a-f0-9]{64})$/u));
 const StringList = Schema.Array(Schema.String);
+const HandoffPullProof = Schema.Struct({repository: Schema.String, number: Schema.String, commit: Schema.String});
 const CorpusInventorySchema = Schema.Struct({
   revision: Digest,
   records: Schema.Array(
@@ -96,7 +98,9 @@ const CorpusInventorySchema = Schema.Struct({
       sharedTeam: Schema.optionalKey(Schema.String),
       protected: Schema.Boolean,
       historicalWorkflow: Schema.optionalKey(Schema.Boolean),
+      historicalScaffolding: Schema.optionalKey(Schema.Boolean),
       handoffCompletionHint: Schema.optionalKey(Schema.String),
+      handoffPullProof: Schema.optionalKey(HandoffPullProof),
       handoffLinks: Schema.optionalKey(StringList),
       bodyBytes: Schema.Int,
       documentBytes: Schema.Int,
@@ -119,6 +123,7 @@ const CorpusInventorySchema = Schema.Struct({
       sourcePath: Schema.optionalKey(Schema.String),
       citationId: Schema.optionalKey(Schema.String),
       releaseProof: Schema.optionalKey(Schema.Struct({tag: Schema.String, commit: Schema.String})),
+      pullProof: Schema.optionalKey(HandoffPullProof),
     }),
   ),
   sources: Schema.Array(
@@ -519,6 +524,8 @@ function automaticCorpusDecisions(candidate: CorpusCase): readonly CorpusDecisio
     return [{...base, action: 'move', destination: candidate.destination}];
   if (candidate.kind === 'health' && candidate.category === 'completed-handoff')
     return [{...base, action: 'archive', targetUri: candidate.uris[0]}];
+  if (candidate.kind === 'health' && candidate.category === 'completed-workflow-scaffolding')
+    return [{...base, action: 'archive'}];
   if (candidate.kind === 'health' && candidate.category === 'handoff-completion-unverified')
     return [
       {...base, action: 'defer', rationale: candidate.details?.[0] ?? 'Exact completion evidence is unavailable.'},
@@ -544,18 +551,28 @@ export const reviewCorpusRun = Effect.fn('corpus.review')(function* (config: Run
           resultCaseKey,
         ),
       );
+      const settled = new Set(
+        EffectArray.map(
+          EffectArray.filter(run.results, item => item.status !== 'deferred'),
+          resultCaseKey,
+        ),
+      );
       const recordsByUri = new Map(EffectArray.map(inventory.records, record => [record.uri, record]));
       const activeUris = new Set<string>();
       const jobs = [];
       const deadline = (yield* Clock.currentTimeMillis) + CORPUS_REVIEW_LIMITS.elapsedMs;
-      for (const candidate of inventory.cases) {
+      for (const candidate of interleaveCorpusReviewCases(inventory.cases)) {
         if (jobs.length >= CORPUS_REVIEW_LIMITS.calls || (yield* Clock.currentTimeMillis) >= deadline) break;
+        const key = attemptKey(candidate.id, candidate.revision);
         if (
           candidate.category === 'citation-unknown' ||
+          candidate.category === 'citation-missing' ||
           candidate.category === 'completed-handoff' ||
+          candidate.category === 'completed-workflow-scaffolding' ||
           candidate.category === 'handoff-completion-unverified' ||
-          (automaticCorpusDecisions(candidate).length && !deferred.has(attemptKey(candidate.id, candidate.revision))) ||
-          known.has(attemptKey(candidate.id, candidate.revision))
+          (automaticCorpusDecisions(candidate).length && !deferred.has(key)) ||
+          known.has(key) ||
+          settled.has(key)
         )
           continue;
         if (EffectArray.some(candidate.uris, uri => activeUris.has(uri))) continue;
@@ -577,14 +594,15 @@ export const reviewCorpusRun = Effect.fn('corpus.review')(function* (config: Run
           remote && (!committedSource || remote.allowsCode?.(committedSource)) ? remote : providers.local;
         if (!provider) continue;
         const evidence = yield* readCorpusEvidence(config, inventory, candidate);
-        if (
-          !evidence.length ||
-          EffectArray.some(candidate.uris, uri => !EffectArray.some(evidence, fragment => fragment.uri === uri))
-        )
-          continue;
-        const {packet} = corpusWorkerPacket(candidate, evidence, committedSource);
-        if (!packet.evidence.length) continue;
-        const key = attemptKey(candidate.id, candidate.revision);
+        const {selected} = corpusWorkerPacket(candidate, evidence, committedSource);
+        const covered = new Set(
+          EffectArray.map(
+            EffectArray.filter(selected, item => item.kind !== 'code'),
+            item => item.uri,
+          ),
+        );
+        if (EffectArray.some(candidate.uris, uri => !covered.has(uri))) continue;
+        if (candidate.sourcePath && !EffectArray.some(selected, fragment => fragment.kind === 'code')) continue;
         jobs.push({provider, candidate, records, evidence, committedSource, key});
         for (const uri of candidate.uris) activeUris.add(uri);
       }
@@ -817,7 +835,10 @@ export const applyCorpusRun = Effect.fn('corpus.apply')(function* (
           record => record.uri,
         ),
       );
-      for (const candidate of inventory.cases) {
+      const isWorkflowArchive = (candidate: CorpusCase) => candidate.category === 'completed-workflow-scaffolding';
+      const workflowArchives = EffectArray.filter(inventory.cases, isWorkflowArchive);
+      const otherCases = EffectArray.filter(inventory.cases, candidate => !isWorkflowArchive(candidate));
+      for (const candidate of [...workflowArchives, ...otherCases]) {
         if (rejected.has(candidate.id)) continue;
         const key = attemptKey(candidate.id, candidate.revision);
         // All worker outcomes are recommendations. Exact operations use the CLI's own authority.

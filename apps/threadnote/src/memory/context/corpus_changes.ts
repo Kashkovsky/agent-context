@@ -51,7 +51,7 @@ import {
   type CorpusScope,
 } from './corpus_inventory.js';
 import type {CorpusDecision, CorpusEvidence} from './corpus_contract.js';
-import {corpusHandoffInboundState} from './corpus_handoffs.js';
+import {corpusArchiveInboundState, corpusHandoffInboundState} from './corpus_handoffs.js';
 import {assembleCorpusDraft, claimsIn, validateCorpusDraft, type VerifiedCorpusEvidence} from './corpus_draft.js';
 import {
   corpusCitationUnion,
@@ -63,7 +63,6 @@ import {
   readCorpusResource,
   replayCorpusChange,
   retainCorpusOriginal,
-  retainCorpusWorkflowHistory,
   selectCorpusInlineCitations,
   verifyCorpusPlanProvenance,
   verifyCorpusWorkflowHistory,
@@ -172,8 +171,21 @@ function checkProtection(config: RuntimeConfig, input: CorpusChangeInput, record
       input.scope,
       input.inventory.sources,
       historical,
-      input.case.category === 'completed-handoff' && input.case.releaseProof === undefined
+      input.case.category === 'completed-handoff' &&
+        input.case.releaseProof === undefined &&
+        input.case.pullProof === undefined
         ? new Set(input.case.uris)
+        : undefined,
+      input.case.category === 'completed-workflow-scaffolding'
+        ? new Map(
+            EffectArray.map(
+              EffectArray.filter(
+                input.inventory.records,
+                record => input.case.uris.includes(record.uri) && record.historicalScaffolding === true,
+              ),
+              record => [record.uri, record.contentHash] as const,
+            ),
+          )
         : undefined,
     );
     if (EffectArray.some(records, record => protectedUris.has(record.uri)))
@@ -304,8 +316,10 @@ function planMatchesScope(
   const byUri = new Map(EffectArray.map(input.inventory.records, row => [row.uri, row]));
   const target = input.decision.targetUri ?? input.case.uris[0];
   const {action} = input.decision;
-  const removes =
-    action === 'consolidate'
+  const workflowArchive = action === 'archive' && input.case.category === 'completed-workflow-scaffolding';
+  const removes = workflowArchive
+    ? actionUris
+    : action === 'consolidate'
       ? EffectArray.filter(actionUris, uri => uri !== target)
       : action === 'move' || action === 'archive'
         ? [target]
@@ -323,12 +337,13 @@ function planMatchesScope(
     removedUris.size !== removes.length ||
     removedUris.size !== plan.removes.length ||
     outputUris.size !== plan.writes.length ||
-    outputUris.size !== (action === 'consolidate' ? actionUris.length : 1) ||
+    outputUris.size !== (action === 'consolidate' || workflowArchive ? actionUris.length : 1) ||
     !EffectArray.every(actionUris, uri => inputUris.has(uri)) ||
     !EffectArray.every(removes, uri => removedUris.has(uri)) ||
     !EffectArray.every([...plan.inputs, ...plan.removes], knownSource)
   )
     return false;
+  const archivedSources = new Set<string>();
   for (const write of plan.writes) {
     const record = parseMemoryDocument(write.uri, write.content);
     if (!canWrite(config, write.uri) || !record || record.metadata.visibility !== 'personal') return false;
@@ -337,12 +352,14 @@ function planMatchesScope(
       if (
         !source ||
         !removedUris.has(source) ||
+        archivedSources.has(source) ||
         action === 'move' ||
         write.before !== null ||
         record.metadata.memoryId !== byUri.get(source)?.memoryId ||
         write.uri !== corpusArchiveUri(config, record.metadata, plan.id, source)
       )
         return false;
+      archivedSources.add(source);
       continue;
     }
     if (record.metadata.status !== 'active' || record.metadata.memoryId !== byUri.get(target)?.memoryId) return false;
@@ -365,6 +382,7 @@ function planMatchesScope(
     )
       return false;
   }
+  if ((action === 'archive' || action === 'consolidate') && archivedSources.size !== removedUris.size) return false;
   return action === 'move' || plan.relocation === undefined;
 }
 
@@ -603,6 +621,14 @@ function planWithFreshSources(
   }));
   const base = {version: 1 as const, id: operationId, inputs};
   if (action === 'archive') {
+    if (input.case.category === 'completed-workflow-scaffolding')
+      return {
+        plan: {
+          ...base,
+          writes: EffectArray.map(records, entry => archive(entry, operationId, config, timestamp)),
+          removes: inputs,
+        },
+      };
     if (input.case.category === 'completed-handoff')
       return {
         plan: {
@@ -822,7 +848,7 @@ const applyRepair = Effect.fn('corpusChange.repair')(function* (config: RuntimeC
           );
         proposal = proposals[0];
         if (selected.historicalWorkflow) {
-          yield* retainCorpusWorkflowHistory(config, target, raw);
+          yield* retainCorpusOriginal(config, target, raw);
           yield* persistCorpusWorkflowHistoryIndex(config, operationId, [selected]);
         }
       }
@@ -902,7 +928,19 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
   if (!EffectArray.every(actionUris, uri => input.case.uris.includes(uri)))
     return yield* corpusChangeError('The selected source lies outside the reviewed case.');
   const target = input.decision.targetUri ?? input.case.uris[0];
-  const mutationUris = action === 'consolidate' || action === 'propose-publication' ? actionUris : [target];
+  const workflowArchive = action === 'archive' && input.case.category === 'completed-workflow-scaffolding';
+  if (
+    workflowArchive &&
+    (input.case.kind !== 'health' ||
+      !input.inventory.complete ||
+      input.decision.targetUri !== undefined ||
+      !EffectArray.every(actionUris, uri =>
+        EffectArray.some(input.inventory.records, item => item.uri === uri && item.historicalScaffolding === true),
+      ))
+  )
+    return yield* corpusChangeError('The exact completed workflow archive set is unavailable.');
+  const mutationUris =
+    action === 'consolidate' || action === 'propose-publication' || workflowArchive ? actionUris : [target];
   const completedHandoff = action === 'archive' && input.case.category === 'completed-handoff';
   const historicalSubjects = EffectArray.filter(
     input.inventory.records,
@@ -970,7 +1008,10 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
           : EffectArray.filter(records, entry =>
               EffectArray.some(historySubjects, row => row.uri === entry.record.uri),
             );
-        for (const {record, raw} of originals) yield* retainCorpusOriginal(config, record.uri, raw);
+        for (const {record, raw} of originals) {
+          const provenSessionId = workflowArchive ? record.metadata.sourceSessionId : undefined;
+          yield* retainCorpusOriginal(config, record.uri, raw, provenSessionId);
+        }
         yield* persistCorpusWorkflowHistoryIndex(
           config,
           operationId,
@@ -1008,13 +1049,27 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
               if (!record) return yield* corpusChangeError('A selected source cannot be verified.');
               records.push(record);
             }
-            if (!completedHandoff) yield* checkProtection(config, input, records);
+            if (!completedHandoff && !workflowArchive) yield* checkProtection(config, input, records);
             if (completedHandoff && records.length > 0)
               yield* checkHandoffArchive(config, input, records[0], {
                 hosted: false,
                 scanInbound: true,
                 beforeFirstWrite,
               });
+            if (workflowArchive && records.length > 0) {
+              const inbound = yield* corpusArchiveInboundState(
+                config,
+                EffectArray.map(records, record => ({uri: record.uri, memoryId: record.metadata.memoryId})),
+              );
+              if (
+                inbound !== 'clear' ||
+                !(yield* verifyCorpusHandoffTeamCoverage(config, input.scope, input.inventory))
+              )
+                return yield* corpusChangeError(
+                  'Current memory references prevent an exact completed workflow archive.',
+                  beforeFirstWrite,
+                );
+            }
             for (const entry of historySubjects)
               if (!(yield* verifyCorpusWorkflowHistory(config, entry.uri, entry.contentHash)))
                 return yield* corpusChangeError(
@@ -1033,14 +1088,15 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
               ))
                 yield* checkSource(input, project);
             }
-            if (completedHandoff)
+            if (completedHandoff || workflowArchive)
               yield* checkProtection(config, input, records).pipe(
                 Effect.catchTag('CorpusChangeError', error =>
                   Effect.fail(corpusChangeError(error.message, beforeFirstWrite)),
                 ),
               );
           }),
-        completedHandoff,
+        completedHandoff || workflowArchive,
+        workflowArchive,
       );
       return {
         status: 'applied' as const,
