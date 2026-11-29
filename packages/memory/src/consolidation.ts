@@ -29,6 +29,38 @@ export interface ConsolidationSource {
   readonly codeCitations: readonly MemoryCodeCitationV1[];
   readonly relations: readonly MemoryRelation[];
 }
+
+/** A private corpus receipt stores reviewed evidence outside the canonical memory. */
+export interface CorpusProvenanceReferenceV1 {
+  readonly version: 1;
+  readonly bodyHash: string;
+  readonly receiptHash: string;
+}
+
+const CorpusProvenanceReference = Schema.Struct({
+  version: Schema.Literal(1),
+  bodyHash: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u)),
+  receiptHash: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u)),
+});
+
+export function corpusProvenanceBodyHash(body: string, archived = false): string {
+  const prefix = 'Archived original Threadnote memory.\n\n';
+  const canonical = Effect.pipe(body, EffectString.replace(/\r\n?/gu, '\n'), EffectString.trim);
+  return sha256HexSync(
+    archived && EffectString.startsWith(prefix)(canonical) ? EffectString.slice(prefix.length)(canonical) : canonical,
+  );
+}
+
+export function readCorpusProvenanceReference(
+  value: unknown,
+  body: string,
+  archived = false,
+): CorpusProvenanceReferenceV1 {
+  const reference = Schema.decodeUnknownSync(CorpusProvenanceReference, {onExcessProperty: 'error'})(value);
+  if (reference.bodyHash !== corpusProvenanceBodyHash(body, archived))
+    throw new Error('Corpus provenance does not match the memory body.');
+  return reference;
+}
 export interface ConsolidationSupport {
   readonly sourceUri: string;
   readonly fragment: number;

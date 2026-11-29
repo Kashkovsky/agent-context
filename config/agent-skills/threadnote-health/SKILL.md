@@ -1,6 +1,6 @@
 ---
 name: threadnote-health
-description: Resolve scoped Threadnote context-health decisions that automatic maintenance cannot safely complete, including ambiguous citations and conflicting engineering claims.
+description: Audit and maintain a local Threadnote memory corpus, or resolve one scoped context-health case.
 ---
 
 <!-- BEGIN THREADNOTE USER INSTRUCTIONS -->
@@ -10,6 +10,45 @@ description: Resolve scoped Threadnote context-health decisions that automatic m
 Use for a requested maintenance session or a scoped health decision packet. Incomplete coverage during an ordinary coding
 task does not authorize a corpus rewrite. Use `threadnote-context` for initial routing, `threadnote-code-graph` for unfamiliar
 source relationships, and `threadnote-memory` to retrieve evidence and leave a private handoff.
+
+For a corpus request, use the CLI. Treat the user's request as the run boundary. If the user requests an audit, use
+`threadnote context corpus audit --drain --json` with the applicable `--project` and `--team` selectors. If the user explicitly
+requests private changes, use `threadnote context corpus begin --apply --json` with those selectors. Continue either run
+with `threadnote context corpus audit --run <id> --drain --json` until the audit continuation ends. A run keeps its initial scope.
+If the journal reaches its storage limit, start a new run with a narrower scope.
+If the inventory changes mid-scan, repeat the audit with `--refresh`.
+If a private change needs recovery, run `threadnote context corpus apply --run <id> --json` before refreshing.
+Set `--body-target-kib` when you begin the run to change the 48 KiB body target. A resumed run uses the same target.
+
+1. Start `threadnote context corpus review --run <id> --json` as a background command after inventory completes.
+2. Read `threadnote context corpus status --run <id> --json` for case progress and coverage.
+3. Read `status --run <id> --case <case-id> --json` for exact local evidence when a judgment needs more context.
+4. For an authorized apply run, use `threadnote context corpus apply --run <id> --json` to apply supported actions.
+5. If a case needs a lead decision, pass a private JSON array with `apply --decisions-file <absolute-file>`.
+6. Read the final status for verified private changes, working Markdown links, and cases that still need evidence.
+
+Treat worker decisions as private recommendations. Use the lead decision file for a proposed semantic change after you
+verify the evidence. A lead decision carries `caseId`, `evidenceRevision`, `action`, `support`, and `rationale`. For a section edit, include
+`sectionEdits` with `selector`, `markdown`, and `support`. Copy support IDs from the same exact case.
+To select a memory, copy its `target` from `memories` in the case status into the lead decision.
+Follow `nextCursor` with `--cursor` and `nextEvidenceCursor` with `--evidence-cursor`.
+Keep local drafts private. Refresh a stale case before another decision.
+
+Let the CLI handle inventory, exact repairs, size checks, provenance, links, and worker limits. Keep one verified memory
+per coherent subject. Use headings for long records and preserve useful citations and relation targets. Do not divide a
+subject merely to fit the ordinary read limit. Use the least expensive eligible workers for independent cases. A configured
+remote endpoint needs explicit permission for its endpoint, model, and data before `begin --provider-grant <file>`.
+Use `codeScopes` in that grant for each explicitly authorized primary project and `repositoryId`. A memory scope or a team
+scope gives no access to local source. Credentials alone confer no permission. If capacity is absent, continue mechanical
+work and defer unsupported cases. A model recommendation to keep or defer still permits a different lead decision.
+
+Decide supported changes yourself. If evidence leaves a material decision unresolved, ask a concrete question and
+continue independent cases. Present affected memories as links to verified absolute Markdown files. If no local file exists,
+state the reason. Keep publication proposals private. A separate reviewed publication workflow owns any remote change.
+Preview a publication proposal with `threadnote context corpus publication --proposal <id> --json`. If the user separately
+approves that exact proposal, pass `--apply --approval-digest <id>` to create its local branch. This command does not push.
+
+For one existing context-health case, use the scoped workflow below.
 
 Read local cases with `context_maintenance_status`, then fetch the selected `caseId` with
 `context_maintenance_packet`. CLI fallback: `threadnote context maintain --action status --json`, then

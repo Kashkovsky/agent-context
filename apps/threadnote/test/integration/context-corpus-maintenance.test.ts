@@ -1,0 +1,416 @@
+import {execFile} from '@threadnote/testing/node-child-process';
+import {mkdir, mkdtemp, readFile, realpath, rm, writeFile} from '@threadnote/testing/node-fs-promises';
+import {tmpdir} from '@threadnote/testing/node-os';
+import {join} from '@threadnote/testing/node-path';
+import {formatMemoryDocument, parseMemoryDocument} from '@threadnote/memory/document';
+import {withoutGitEnvironment} from '@threadnote/platform/command';
+import {Array as EffectArray, String as EffectString} from 'effect';
+import {promisify} from 'node:util';
+import {describe, expect, it} from 'vitest';
+
+const execute = promisify(execFile);
+
+function cli(home: string, args: readonly string[], cwd?: string) {
+  return execute(process.execPath, [join(process.cwd(), 'apps', 'threadnote', 'src', 'standalone.ts'), ...args], {
+    timeout: 12_000,
+    cwd,
+    env: {
+      ...process.env,
+      NO_COLOR: '1',
+      THREADNOTE_HOME: home,
+      THREADNOTE_ACCOUNT: 'local',
+      THREADNOTE_USER: 'local',
+      THREADNOTE_MANIFEST: undefined,
+      THREADNOTE_MODEL_SETUP: 'off',
+    },
+  });
+}
+
+describe('context corpus CLI', () => {
+  it('repairs only uniquely verified exact file renames on pinned main', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'threadnote-corpus-citation-'));
+    try {
+      const repo = join(home, 'repo');
+      await mkdir(join(repo, 'src'), {recursive: true});
+      const git = (args: readonly string[]) =>
+        execute('git', ['-C', repo, ...args], {env: withoutGitEnvironment(process.env), timeout: 12_000});
+      await git(['init', '--quiet', '--initial-branch=main']);
+      await git(['config', 'user.name', 'Corpus Test']);
+      await git(['config', 'user.email', 'test@example.invalid']);
+      await git(['config', 'commit.gpgsign', 'false']);
+      const hooks = join(home, 'hooks');
+      await mkdir(hooks);
+      await git(['config', 'core.hooksPath', hooks]);
+      await writeFile(
+        join(home, 'seed-manifest.yaml'),
+        `version: 1\nprojects:\n  - name: repo\n    path: ${repo}\n    uri: threadnote://resources/repos/repo\n    seed: []\n`,
+      );
+      const exact = 'export const twice = (value: number) => value * 2;\n';
+      const ambiguous = 'export const triple = (value: number) => value * 3;\n';
+      await writeFile(join(repo, 'src', 'old.ts'), exact);
+      await writeFile(join(repo, 'src', 'ambiguous.ts'), ambiguous);
+      await git(['add', 'src']);
+      await git(['commit', '--quiet', '-m', 'Add two cited files.']);
+      await cli(home, ['graph', 'index', '--cwd', repo, '--no-vectors', '--json']);
+      for (const name of ['old', 'ambiguous']) {
+        await cli(
+          home,
+          [
+            'remember',
+            '--project',
+            'repo',
+            '--topic',
+            name,
+            '--code-ref',
+            `src/${name}.ts`,
+            '--require-current-code-refs',
+            '--text',
+            `The ${name} file contains a reviewed arithmetic function.`,
+          ],
+          repo,
+        );
+      }
+      const memoryPath = (name: string) =>
+        join(home, 'data', 'local', 'user', 'local', 'memories', 'durable', 'projects', 'repo', `${name}.md`);
+      const ambiguousBefore = await readFile(memoryPath('ambiguous'), 'utf8');
+      await git(['mv', 'src/old.ts', 'src/new.ts']);
+      await git(['mv', 'src/ambiguous.ts', 'src/one.ts']);
+      await writeFile(join(repo, 'src', 'two.ts'), ambiguous);
+      await git(['add', 'src']);
+      await git(['commit', '--quiet', '-m', 'Move one file and duplicate the other.']);
+      const head = EffectString.trim((await git(['rev-parse', 'HEAD'])).stdout);
+      await cli(home, ['graph', 'index', '--cwd', repo, '--no-vectors', '--json']);
+      const begin = JSON.parse(
+        (await cli(home, ['context', 'corpus', 'begin', '--apply', '--project', 'repo', '--json'], repo)).stdout,
+      );
+      const run = ['--run', begin.runId, '--json'];
+      const audit = JSON.parse((await cli(home, ['context', 'corpus', 'audit', ...run], repo)).stdout);
+      expect(audit.cases).toEqual(expect.arrayContaining([expect.objectContaining({category: 'citation-missing'})]));
+      const applyOutput = await cli(home, ['context', 'corpus', 'apply', ...run], repo);
+      const applied = JSON.parse(applyOutput.stdout);
+      expect(applied.cases, applyOutput.stderr).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({category: 'citation-missing', state: 'applied'}),
+          expect.objectContaining({
+            category: 'citation-missing',
+            state: 'deferred',
+            results: [expect.objectContaining({detail: expect.stringContaining('unique exact file rename')})],
+          }),
+        ]),
+      );
+      const moved = parseMemoryDocument(
+        'threadnote://user/local/memories/durable/projects/repo/old.md',
+        await readFile(memoryPath('old'), 'utf8'),
+      );
+      expect(moved?.metadata.codeCitations).toMatchObject([
+        {path: 'src/new.ts', sourceCommit: head, sourceDirty: false},
+      ]);
+      expect(await readFile(memoryPath('ambiguous'), 'utf8')).toBe(ambiguousBefore);
+      const refreshed = JSON.parse((await cli(home, ['context', 'corpus', 'audit', '--refresh', ...run], repo)).stdout);
+      expect(refreshed.cases).not.toContainEqual(expect.objectContaining({category: 'citation-changed'}));
+    } finally {
+      await rm(home, {recursive: true, force: true});
+    }
+  }, 30_000);
+
+  it('drains more than one page and retains an untested cross-page contradiction gap', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'threadnote-corpus-drain-'));
+    try {
+      const directory = join(home, 'data', 'local', 'user', 'local', 'memories', 'durable', 'projects', 'demo');
+      await mkdir(directory, {recursive: true});
+      await Promise.all(
+        Array.from({length: 257}, (_, index) => {
+          const name = EffectString.padStart(3, '0')(String(index));
+          const claim =
+            index === 0
+              ? 'The request timeout is 30 seconds.'
+              : index === 256
+                ? 'The request timeout is 60 seconds.'
+                : `Fixture ${name}.`;
+          return writeFile(
+            join(directory, `${name}.md`),
+            formatMemoryDocument(
+              'MEMORY',
+              {
+                kind: 'durable',
+                topic: `fixture-${name}`,
+                project: 'demo',
+                sourceAgentClient: 'test',
+                status: 'active',
+                timestamp: '2025-01-01T00:00:00.000Z',
+              },
+              claim,
+            ),
+          );
+        }),
+      );
+      const first = JSON.parse((await cli(home, ['context', 'corpus', 'audit', '--project', 'demo', '--json'])).stdout);
+      expect(first).toMatchObject({records: 128, auditContinuation: true});
+      const last = JSON.parse(
+        (await cli(home, ['context', 'corpus', 'audit', '--run', first.runId, '--drain', '--json'])).stdout,
+      );
+      expect(last).toMatchObject({records: 257, auditContinuation: false});
+      expect(last.gaps).toContain('cross-page-health-coverage');
+      expect(last.gaps).not.toContain('inventory-page-incomplete');
+      expect(last.cases).not.toContainEqual(expect.objectContaining({category: 'semantic-contradiction'}));
+    } finally {
+      await rm(home, {recursive: true, force: true});
+    }
+  }, 25_000);
+
+  it('selects an exact source and recovers a near-capacity journal before refresh', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'threadnote-corpus-replay-'));
+    try {
+      const directory = join(home, 'data', 'local', 'user', 'local', 'memories', 'durable', 'projects', 'demo');
+      await mkdir(directory, {recursive: true});
+      for (const name of ['a', 'm', 'z']) {
+        await writeFile(
+          join(directory, `${name}.md`),
+          formatMemoryDocument(
+            'MEMORY',
+            {
+              kind: 'durable',
+              topic: 'same',
+              project: 'demo',
+              memoryId: `tn_replay_${name}`,
+              schemaVersion: 11,
+              visibility: 'personal',
+              sourceAgentClient: 'test',
+              status: 'active',
+              timestamp: '2025-01-01T00:00:00.000Z',
+            },
+            'The same verified detail.',
+          ),
+        );
+      }
+      const begin = JSON.parse(
+        (await cli(home, ['context', 'corpus', 'begin', '--apply', '--project', 'demo', '--json'])).stdout,
+      );
+      const run = ['--run', begin.runId, '--json'];
+      const audit = JSON.parse((await cli(home, ['context', 'corpus', 'audit', ...run])).stdout);
+      const selectedPath = await realpath(join(directory, 'z.md'));
+      const duplicate = audit.cases.find((row: {memories: readonly {path: string}[]}) =>
+        EffectArray.some(row.memories, memory => memory.path === selectedPath),
+      );
+      expect(duplicate.kind).toBe('duplicate');
+      const statePath = join(home, 'threadnote', 'corpus-runs', `${begin.runId}.json`);
+      const before = JSON.parse(await readFile(statePath, 'utf8'));
+      const journalAtCapacity = (checkpoint: object, availableBytes: number) => {
+        const stale = {
+          caseId: 'an-old-case',
+          evidenceRevision: EffectString.repeat(64)('0'),
+          decisionKey: 'an-old-result',
+          status: 'unchanged',
+          detail: '',
+        };
+        const state = {...checkpoint, results: [stale]};
+        stale.detail = EffectString.repeat(
+          16 * 1024 * 1024 - availableBytes - Buffer.byteLength(JSON.stringify(state)),
+        )('x');
+        return JSON.stringify(state);
+      };
+      const {caseId, evidenceRevision} = duplicate;
+      const automatic = {
+        caseId,
+        evidenceRevision,
+        action: 'archive',
+        support: [],
+        rationale: 'Exact inventory evidence.',
+        targetUri: 'threadnote://user/local/memories/durable/projects/demo/m.md',
+      };
+      const intentBytes = Buffer.byteLength(JSON.stringify({inFlight: automatic}));
+      await writeFile(statePath, journalAtCapacity(before, 1_024 + intentBytes + 10));
+      await expect(cli(home, ['context', 'corpus', 'apply', ...run])).rejects.toThrow(/storage limit/u);
+      expect(JSON.parse(await readFile(statePath, 'utf8')).inFlight).toBeUndefined();
+      expect(await readFile(join(directory, 'm.md'), 'utf8')).toContain('The same verified detail.');
+      await writeFile(statePath, JSON.stringify(before));
+
+      const scoped = JSON.parse((await cli(home, ['context', 'corpus', 'status', '--case', caseId, ...run])).stdout);
+      const selected = scoped.cases[0].memories.find((memory: {path: string}) => memory.path === selectedPath);
+      expect(selected.target).toMatch(/^[0-9a-f]{64}$/u);
+      const support = [scoped.evidence[0].id];
+      const {targetUri: _, ...base} = automatic;
+      const sibling = audit.cases.find((row: {caseId: string}) => row.caseId !== caseId);
+      const keepSibling = {
+        caseId: sibling.caseId,
+        evidenceRevision: sibling.evidenceRevision,
+        action: 'keep',
+        support: [],
+        rationale: 'Leave the other exact duplicate active for this test.',
+      };
+      const decisions = join(home, 'decisions.json');
+      await writeFile(
+        decisions,
+        JSON.stringify([keepSibling, {...base, support, target: EffectString.repeat(64)('0')}]),
+      );
+      await expect(cli(home, ['context', 'corpus', 'apply', '--decisions-file', decisions, ...run])).rejects.toThrow(
+        /target must identify one source/u,
+      );
+      await writeFile(decisions, JSON.stringify([keepSibling, {...base, support, target: selected.target}]));
+      const applied = JSON.parse(
+        (await cli(home, ['context', 'corpus', 'apply', '--decisions-file', decisions, ...run])).stdout,
+      );
+      expect(applied.cases).toContainEqual(expect.objectContaining({caseId, state: 'applied'}));
+      await expect(readFile(join(directory, 'z.md'), 'utf8')).rejects.toThrow(/ENOENT/u);
+      expect(await readFile(join(directory, 'm.md'), 'utf8')).toContain('The same verified detail.');
+      // Use the previous reserve to reproduce an interruption after the lower receipt commits.
+      const interrupted = journalAtCapacity(
+        {
+          ...before,
+          inFlight: {
+            ...base,
+            support,
+            targetUri: 'threadnote://user/local/memories/durable/projects/demo/z.md',
+          },
+        },
+        1_024,
+      );
+      await writeFile(statePath, interrupted);
+      await expect(cli(home, ['context', 'corpus', 'audit', '--refresh', ...run])).rejects.toThrow(
+        /context corpus apply --run/u,
+      );
+      expect(await readFile(statePath, 'utf8')).toBe(interrupted);
+      const replayed = JSON.parse((await cli(home, ['context', 'corpus', 'apply', ...run])).stdout);
+      expect(replayed.recovery).toBeUndefined();
+      expect(replayed.cases).toContainEqual(
+        expect.objectContaining({caseId, state: 'applied', results: [expect.anything()]}),
+      );
+      const terminal = JSON.parse(await readFile(statePath, 'utf8'));
+      expect(terminal.inFlight).toBeUndefined();
+      expect(terminal.results[1]).toMatchObject({status: 'applied', caseId});
+      expect(terminal.results[1].uris).toBeUndefined();
+      const archivedPath = replayed.cases.find((row: {caseId: string}) => row.caseId === caseId).memories[0].path;
+      expect(EffectString.replace(/\\/gu, '/')(archivedPath)).toMatch(/\/archived\/.*\.md$/u);
+      const archived = parseMemoryDocument('threadnote://archive.md', await readFile(archivedPath, 'utf8'));
+      expect(archived?.metadata).toMatchObject({
+        status: 'archived',
+        archivedFrom: 'threadnote://user/local/memories/durable/projects/demo/z.md',
+      });
+      const refreshed = JSON.parse((await cli(home, ['context', 'corpus', 'audit', '--refresh', ...run])).stdout);
+      expect(refreshed.auditContinuation).toBe(false);
+      expect(refreshed.inventoryRevision).not.toBe(audit.inventoryRevision);
+    } finally {
+      await rm(home, {recursive: true, force: true});
+    }
+  }, 40_000);
+
+  it('keeps the configured target and drops an old result when the same case changes revision', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'threadnote-corpus-refresh-'));
+    try {
+      const directory = join(home, 'data', 'local', 'user', 'local', 'memories', 'durable', 'projects', 'demo');
+      await mkdir(directory, {recursive: true});
+      const file = join(directory, 'sample.md');
+      const content = formatMemoryDocument(
+        'MEMORY',
+        {
+          kind: 'durable',
+          topic: 'sample',
+          project: 'demo',
+          sourceAgentClient: 'test',
+          status: 'active',
+          timestamp: '2025-01-01T00:00:00.000Z',
+        },
+        `# Sample\n\n${EffectString.repeat(70)('A documented claim. ')}`,
+      );
+      await writeFile(file, content);
+      const begin = JSON.parse(
+        (
+          await cli(home, [
+            'context',
+            'corpus',
+            'begin',
+            '--apply',
+            '--project',
+            'demo',
+            '--body-target-kib',
+            '1',
+            '--json',
+          ])
+        ).stdout,
+      );
+      const run = ['--run', begin.runId, '--json'];
+      const audit = JSON.parse((await cli(home, ['context', 'corpus', 'audit', ...run])).stdout);
+      expect(audit.scope.bodyTargetBytes).toBe(1_024);
+      expect(audit.recordsOverBodyTarget).toBe(1);
+      const {caseId, evidenceRevision} = audit.cases[0];
+      expect(audit.cases[0].kind).toBe('size');
+      const decisions = join(home, 'decisions.json');
+      await writeFile(
+        decisions,
+        JSON.stringify([
+          {caseId, evidenceRevision, action: 'keep', support: [], rationale: 'Retain this exact record.'},
+        ]),
+      );
+      const applied = JSON.parse(
+        (await cli(home, ['context', 'corpus', 'apply', '--decisions-file', decisions, ...run])).stdout,
+      );
+      expect(applied.cases[0].state).toBe('unchanged');
+      await expect(cli(home, ['context', 'corpus', 'audit', ...run, '--body-target-kib', '2'])).rejects.toThrow(
+        /original scope/i,
+      );
+      await writeFile(file, `${content}\n\nThe evidence has changed.`);
+      const refreshed = JSON.parse((await cli(home, ['context', 'corpus', 'audit', '--refresh', ...run])).stdout);
+      expect(refreshed.cases[0]).toMatchObject({caseId, state: 'pending', results: []});
+      expect(refreshed.cases[0].evidenceRevision).not.toBe(evidenceRevision);
+    } finally {
+      await rm(home, {recursive: true, force: true});
+    }
+  }, 20_000);
+
+  it('keeps an audit read-only and rejects widening a resumed run', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'threadnote-corpus-cli-'));
+    try {
+      const dir = join(home, 'data', 'local', 'user', 'local', 'memories', 'durable', 'projects', 'demo');
+      await mkdir(dir, {recursive: true});
+      const file = join(dir, 'sample.md');
+      const content = formatMemoryDocument(
+        'MEMORY',
+        {
+          kind: 'durable',
+          topic: 'sample',
+          project: 'demo',
+          sourceAgentClient: 'test',
+          status: 'active',
+          timestamp: '2025-01-01T00:00:00.000Z',
+          validTo: '2025-01-02T00:00:00.000Z',
+        },
+        '# Sample\n\nAn expired fixture for the audit.',
+      );
+      await writeFile(file, content);
+      const audit = JSON.parse((await cli(home, ['context', 'corpus', 'audit', '--project', 'demo', '--json'])).stdout);
+      expect(audit).toMatchObject({
+        mode: 'audit',
+        records: 1,
+        scope: {projects: ['demo'], teams: []},
+        review: {attempts: 0},
+      });
+      expect(audit.cases).toContainEqual(
+        expect.objectContaining({memories: [expect.objectContaining({title: 'Sample', path: await realpath(file)})]}),
+      );
+      const status = JSON.parse(
+        (
+          await cli(home, [
+            'context',
+            'corpus',
+            'status',
+            '--run',
+            audit.runId,
+            '--case',
+            audit.cases[0].caseId,
+            '--json',
+          ])
+        ).stdout,
+      );
+      expect(status.evidence[0]).toMatchObject({content: '# Sample\n\nAn expired fixture for the audit.'});
+      await expect(cli(home, ['context', 'corpus', 'apply', '--run', audit.runId, '--json'])).rejects.toThrow(
+        /audit-only/i,
+      );
+      await expect(
+        cli(home, ['context', 'corpus', 'audit', '--run', audit.runId, '--project', 'other']),
+      ).rejects.toThrow(/original scope/i);
+      expect(await readFile(file, 'utf8')).toBe(content);
+    } finally {
+      await rm(home, {recursive: true, force: true});
+    }
+  });
+});

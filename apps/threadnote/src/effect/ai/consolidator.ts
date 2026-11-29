@@ -253,11 +253,14 @@ export function effectAiLanguageModelLayer(
   config: EffectAiConfiguration,
   maxOutputTokens: number,
   generationConfig: {readonly seed?: number; readonly temperature?: number} = {},
+  options: {readonly rejectRedirects?: boolean} = {},
 ) {
   const clientLayer = OpenAiClient.layer({
     apiKey: config.apiKey ? Redacted.make(config.apiKey) : undefined,
     apiUrl: config.apiUrl,
-  }).pipe(Layer.provide(BunHttpClient.layer));
+  }).pipe(
+    Layer.provide(options.rejectRedirects ? BunHttpClient.layerOptions({redirect: 'error'}) : BunHttpClient.layer),
+  );
   return OpenAiLanguageModel.layer({
     config: {max_output_tokens: maxOutputTokens, strictJsonSchema: true, ...generationConfig},
     model: config.model,

@@ -1,0 +1,465 @@
+import {Array as EffectArray} from 'effect';
+import * as EffectString from 'effect/String';
+import * as BunServices from '@effect/platform-bun/BunServices';
+import {it as effectIt} from '@effect/vitest';
+import {Effect, FileSystem, Layer, Path} from 'effect';
+import {TestClock} from 'effect/testing';
+import {expect} from 'vitest';
+import {CodeGraphLanguagePackRegistry} from '@threadnote/graph/languages/registry';
+import {CodeGraphQueryService} from '@threadnote/graph/query';
+import {CodeGraphStore} from '@threadnote/graph/store';
+import {formatMemoryDocument, parseMemoryDocument, type MemoryMetadata} from '@threadnote/memory/document';
+import {selectMemoryMarkdownSection} from '@threadnote/memory/read/projection';
+import {CommandExecutor} from '@threadnote/platform/command';
+import {sha256HexSync} from '@threadnote/platform/sha256';
+import {ResourceRecallInvalidation} from '@threadnote/store/resource/recall-invalidation';
+import {ResourceStore} from '@threadnote/store/resource-store';
+import type {RuntimeConfig} from '@threadnote/workspace/config';
+import {applyCorpusDecision, hasPendingCorpusMutation} from '../../src/memory/context/corpus_changes.js';
+import {validateCorpusDraft} from '../../src/memory/context/corpus_draft.js';
+import {
+  corpusChangeError,
+  corpusPrivateUri,
+  readCorpusResource,
+} from '../../src/memory/context/corpus_change_journal.js';
+import type {CorpusCase, CorpusInventory, CorpusRecord} from '../../src/memory/context/corpus_inventory.js';
+import {TestSystemInfoLayer} from '../helpers/system-layer.js';
+import {provideTestLayer} from '../helpers/effect-layer.js';
+
+const dependencies = Layer.mergeAll(
+  BunServices.layer,
+  TestSystemInfoLayer,
+  Layer.succeed(ResourceRecallInvalidation, {expire: () => Effect.void}),
+);
+const testLayer = Layer.mergeAll(
+  dependencies,
+  ResourceStore.layer.pipe(Layer.provide(dependencies)),
+  Layer.mock(CommandExecutor, {}),
+  CodeGraphLanguagePackRegistry.layer,
+  Layer.mock(CodeGraphQueryService, {}),
+  Layer.mock(CodeGraphStore, {}),
+);
+const provide = <A, E, R>(program: Effect.Effect<A, E, R>) =>
+  program.pipe(provideTestLayer(testLayer), TestClock.withLive);
+const revision = EffectString.repeat(64)('a');
+
+const fixture = Effect.fn('test.corpusChangeFixture')(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const store = yield* ResourceStore;
+  const home = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-corpus-change-'});
+  const config: RuntimeConfig = {
+    account: 'local',
+    user: 'tester',
+    agentId: 'test',
+    agentContextHome: home,
+    manifestPath: path.join(home, 'seed-manifest.yaml'),
+  };
+  const location = {account: config.account, user: config.user, home};
+  const seed = (topic: string, body: string, override: Partial<MemoryMetadata> = {}) =>
+    Effect.gen(function* () {
+      const uri = `threadnote://user/tester/memories/durable/projects/repo/${topic}.md`;
+      const memoryId = `tn_${topic}`;
+      const raw = formatMemoryDocument(
+        'MEMORY',
+        {
+          kind: 'durable',
+          status: 'active',
+          schemaVersion: 11,
+          project: 'repo',
+          topic,
+          memoryId,
+          sourceAgentClient: 'test',
+          timestamp: '2026-01-01T00:00:00.000Z',
+          visibility: 'personal',
+          ...override,
+        },
+        body,
+      );
+      yield* store.write(location, uri, raw, {mode: 'create'});
+      const entry: CorpusRecord = {
+        uri,
+        memoryId,
+        contentHash: sha256HexSync(raw),
+        bodyHash: sha256HexSync(body),
+        evidenceHash: revision,
+        project: 'repo',
+        topic,
+        title: topic,
+        kind: 'durable',
+        status: 'active',
+        protected: false,
+        bodyBytes: Buffer.byteLength(body),
+        documentBytes: Buffer.byteLength(raw),
+      };
+      return entry;
+    });
+  const createInput = (kind: CorpusCase['kind'], entries: readonly CorpusRecord[]) => {
+    const candidate = {
+      id: `case-${kind}`,
+      kind,
+      uris: EffectArray.map(entries, entry => entry.uri),
+      revision,
+      project: 'repo',
+    };
+    const inventory: CorpusInventory = {
+      revision,
+      records: entries,
+      cases: [candidate],
+      sources: [],
+      teamRevisions: {},
+      complete: true,
+      gaps: [],
+    };
+    return {
+      runId: 'synthetic-run',
+      case: candidate,
+      inventory,
+      scope: {projects: ['repo'], teams: []},
+      callerCwd: home,
+    };
+  };
+  return {config, location, store, seed, createInput};
+});
+
+effectIt.effect('archives duplicate sources independently and replays the exact archive', () =>
+  Effect.gen(function* () {
+    const fixtureState = yield* fixture();
+    const [first, second, third] = yield* Effect.forEach(['first', 'second', 'third'], topic =>
+      fixtureState.seed(topic, 'The same verified detail.'),
+    );
+    const input = fixtureState.createInput('duplicate', [first, second, third]);
+    const archive = (targetUri: string) =>
+      applyCorpusDecision(fixtureState.config, {
+        ...input,
+        decision: {
+          caseId: input.case.id,
+          evidenceRevision: revision,
+          action: 'archive',
+          targetUri,
+          support: [],
+          rationale: 'The sources match the surviving record.',
+        },
+      });
+    const one = yield* archive(second.uri);
+    const two = yield* archive(third.uri);
+    expect((yield* archive(second.uri)).uris).toEqual(one.uris);
+    expect(one.uris).not.toEqual(two.uris);
+    expect(yield* readCorpusResource(fixtureState.config, first.uri)).toContain('The same verified detail.');
+    expect(yield* readCorpusResource(fixtureState.config, second.uri)).toBeUndefined();
+    const archived = (yield* readCorpusResource(fixtureState.config, one.uris[0]))!;
+    expect(parseMemoryDocument(one.uris[0], archived)?.metadata).toMatchObject({
+      memoryId: second.memoryId,
+      status: 'archived',
+    });
+  }).pipe(provide),
+);
+
+effectIt.effect('keeps a large consolidated record and refuses a changed provenance receipt on replay', () =>
+  Effect.gen(function* () {
+    const fixtureState = yield* fixture();
+    const first = yield* fixtureState.seed('first', '## First fact\n\nThe first verified fact.');
+    const second = yield* fixtureState.seed('second', '## Second fact\n\nThe second verified fact. Supported details.');
+    const input = fixtureState.createInput('overlap', [first, second]);
+    const evidence = [
+      {id: 'alpha', uri: first.uri, revision: first.contentHash, content: 'The first verified fact.'},
+      {
+        id: 'beta',
+        uri: second.uri,
+        revision: second.contentHash,
+        content: 'The second verified fact. Supported details.',
+      },
+    ];
+    const sections = Array.from({length: 8}, (_, index) => ({
+      selector: `Details ${index + 1}`,
+      markdown: `## Details ${index + 1}\n\n${EffectString.repeat(550)('Supported details. ')}`,
+      support: ['alpha', 'beta'],
+    }));
+    const decision = {
+      caseId: input.case.id,
+      evidenceRevision: revision,
+      action: 'consolidate' as const,
+      targetUri: first.uri,
+      support: ['alpha', 'beta'],
+      rationale: 'Preserve the related evidence.',
+      sectionEdits: [
+        {
+          selector: 'Overview',
+          markdown: '## Overview\n\nThe first verified fact. The second verified fact.',
+          support: ['alpha', 'beta'],
+        },
+        ...sections,
+      ],
+    };
+    const apply = applyCorpusDecision(fixtureState.config, {...input, decision, evidence});
+    const interrupted = yield* Effect.flip(
+      apply.pipe(
+        Effect.provideService(ResourceStore, {
+          ...fixtureState.store,
+          mutateChecked: (location, changes, check) =>
+            EffectArray.some(changes, change => change.type === 'remove')
+              ? Effect.fail(corpusChangeError('Simulated interruption before source cleanup.'))
+              : fixtureState.store.mutateChecked(location, changes, check),
+        }),
+      ),
+    );
+    expect(interrupted).toMatchObject({message: 'Simulated interruption before source cleanup.'});
+    const raw = (yield* readCorpusResource(fixtureState.config, first.uri))!;
+    const merged = parseMemoryDocument(first.uri, raw)!;
+    const provenance = merged.metadata.corpusProvenance!;
+    expect(merged.body.length).toBeGreaterThan(80 * 1024);
+    expect(selectMemoryMarkdownSection(merged.body, 'Details 7')).toContain('Supported details.');
+    expect(provenance.receiptHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(yield* hasPendingCorpusMutation(fixtureState.config, {...input, decision})).toBe(true);
+    const receipt = corpusPrivateUri(fixtureState.config, `provenance-${provenance.receiptHash}`);
+    const exactReceipt = (yield* readCorpusResource(fixtureState.config, receipt))!;
+    yield* fixtureState.store.write(fixtureState.location, receipt, 'corrupted', {mode: 'replace'});
+    const error = yield* Effect.flip(applyCorpusDecision(fixtureState.config, {...input, decision}));
+    expect(error).toMatchObject({message: 'The private provenance receipt is missing or changed.'});
+    expect(yield* readCorpusResource(fixtureState.config, second.uri)).toContain('The second verified fact.');
+    yield* fixtureState.store.write(fixtureState.location, receipt, exactReceipt, {mode: 'replace'});
+    const applied = yield* applyCorpusDecision(fixtureState.config, {...input, decision});
+    expect((yield* applyCorpusDecision(fixtureState.config, {...input, decision})).uris).toEqual(applied.uris);
+    expect(yield* readCorpusResource(fixtureState.config, second.uri)).toBeUndefined();
+  }).pipe(provide),
+);
+
+effectIt('rejects a large draft with ambiguous headings', () => {
+  const body = EffectArray.join(
+    [
+      '## Overview',
+      'Intro',
+      '## Details',
+      EffectString.repeat(30_000)('a'),
+      '## Details',
+      EffectString.repeat(30_000)('b'),
+    ],
+    '\n\n',
+  );
+  expect(() => validateCorpusDraft(body, Buffer.byteLength(body))).toThrow('ambiguous heading selectors');
+});
+
+effectIt('requires a justified size exception and keeps every selectable detail within 16 KiB', () => {
+  const details = (size: number) =>
+    EffectArray.join(
+      Array.from({length: 8}, (_, index) => `## Detail ${index + 1}\n\n${EffectString.repeat(size)('a')}`),
+      '\n\n',
+    );
+  const body = '## Overview\n\nA short overview.\n\n' + details(13_000);
+  const bytes = Buffer.byteLength(body);
+  expect(bytes).toBeGreaterThan(96 * 1024);
+  expect(() => validateCorpusDraft(body, bytes)).toThrow('justified size exception');
+  const justification = 'Retain the supporting details for every measured result.';
+  expect(() => validateCorpusDraft(body, bytes, justification)).not.toThrow();
+  const longSection = `${body}\n\n## Extra details\n\n${EffectString.repeat(17_000)('b')}`;
+  expect(() => validateCorpusDraft(longSection, Buffer.byteLength(longSection), justification)).toThrow(
+    'exceeds 16 KiB',
+  );
+});
+
+effectIt.effect('rejects a claim that reverses its exact supporting sentence', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const record = yield* f.seed('deploy', '## Deployment\n\nDo not deploy without review.');
+    const input = f.createInput('size', [record]);
+    const outcome = yield* Effect.flip(
+      applyCorpusDecision(f.config, {
+        ...input,
+        decision: {
+          caseId: input.case.id,
+          evidenceRevision: revision,
+          action: 'rewrite',
+          support: ['first'],
+          rationale: 'Revise deployment advice.',
+          sectionEdits: [
+            {selector: 'Deployment', markdown: '## Deployment\n\nDeploy without review.', support: ['first']},
+          ],
+        },
+        evidence: [
+          {id: 'first', uri: record.uri, revision: record.contentHash, content: 'Do not deploy without review.'},
+        ],
+      }),
+    );
+    expect(outcome).toMatchObject({message: expect.stringContaining('lacks direct support')});
+    expect(yield* readCorpusResource(f.config, record.uri)).toContain('Do not deploy without review.');
+  }).pipe(provide),
+);
+
+effectIt.effect('archives a superseded record and retains the exact active successor', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const stale = yield* f.seed('stale', 'An obsolete version.');
+    const current = yield* f.seed('current', 'A verified replacement.', {
+      relations: [{type: 'supersedes', uri: stale.uri}],
+    });
+    const input = f.createInput('health', [stale, current]);
+    const archived = yield* applyCorpusDecision(f.config, {
+      ...input,
+      decision: {
+        caseId: input.case.id,
+        evidenceRevision: revision,
+        action: 'archive',
+        support: [],
+        rationale: 'The active replacement has an exact supersedes relation.',
+      },
+    });
+    expect(yield* readCorpusResource(f.config, stale.uri)).toBeUndefined();
+    expect(yield* readCorpusResource(f.config, current.uri)).toContain('A verified replacement.');
+    const archivedUri = archived.uris[0];
+    const archivedRaw = (yield* readCorpusResource(f.config, archivedUri))!;
+    expect(parseMemoryDocument(archivedUri, archivedRaw)?.metadata).toMatchObject({
+      status: 'archived',
+      memoryId: stale.memoryId,
+      references: [current.uri],
+    });
+  }).pipe(provide),
+);
+
+effectIt.effect('resumes an expired archive from its exact repair receipt after source removal', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const stale = yield* f.seed('expired', 'An expired record.', {validTo: '2000-01-01T00:00:00.000Z'});
+    const input = f.createInput('health', [stale]);
+    const exact = {
+      ...input,
+      case: {...input.case, category: 'validity-expired'},
+      decision: {
+        caseId: input.case.id,
+        evidenceRevision: revision,
+        action: 'repair' as const,
+        support: [],
+        rationale: 'The record expired.',
+      },
+    };
+    const apply = applyCorpusDecision(f.config, exact);
+    const interrupted = yield* Effect.flip(
+      apply.pipe(
+        Effect.provideService(ResourceStore, {
+          ...f.store,
+          mutateChecked: (location, changes, check) =>
+            f.store
+              .mutateChecked(location, changes, check)
+              .pipe(
+                Effect.andThen(
+                  EffectArray.some(changes, change => change.type === 'remove')
+                    ? Effect.fail(corpusChangeError('Simulated interruption after source removal.'))
+                    : Effect.void,
+                ),
+              ),
+        }),
+      ),
+    );
+    expect(interrupted).toMatchObject({message: 'Simulated interruption after source removal.'});
+    expect(yield* readCorpusResource(f.config, stale.uri)).toBeUndefined();
+    expect(yield* hasPendingCorpusMutation(f.config, exact)).toBe(true);
+    const applied = yield* apply;
+    const archivedUri = applied.uris[0];
+    const readback = yield* readCorpusResource(f.config, archivedUri);
+    expect(readback).toContain('An expired record.');
+    expect(parseMemoryDocument(archivedUri, readback!)?.metadata.memoryId).toBe(stale.memoryId);
+    expect((yield* apply).uris).toEqual([archivedUri]);
+  }).pipe(provide),
+);
+
+effectIt.effect('reassembles an exact claim across adjacent fragments and rejects a new unsupported heading', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const prefix = '## Deployment\n\n';
+    const left = 'Deployment requires ';
+    const right = 'a verified review.';
+    const source = yield* f.seed('deploy', prefix + left + right);
+    const input = f.createInput('size', [source]);
+    const evidence = [
+      {id: 'left', uri: source.uri, revision: source.contentHash, content: left, fromByte: Buffer.byteLength(prefix)},
+      {
+        id: 'right',
+        uri: source.uri,
+        revision: source.contentHash,
+        content: right,
+        fromByte: Buffer.byteLength(prefix + left),
+      },
+    ];
+    const run = (heading: string) =>
+      applyCorpusDecision(f.config, {
+        ...input,
+        evidence,
+        decision: {
+          caseId: input.case.id,
+          evidenceRevision: revision,
+          action: 'rewrite',
+          support: ['left', 'right'],
+          rationale: 'Reorganize exact supporting content.',
+          sectionEdits: [
+            {selector: 'Deployment', markdown: heading + '\n\n' + left + right, support: ['left', 'right']},
+          ],
+        },
+      });
+    const unsupported = yield* Effect.flip(run('## Deployment requires no review'));
+    expect(unsupported).toMatchObject({message: expect.stringContaining('new heading')});
+    expect((yield* run('## Overview')).status).toBe('applied');
+    expect(yield* readCorpusResource(f.config, source.uri)).toContain('## Overview');
+  }).pipe(provide),
+);
+
+effectIt.effect('requires exact support for hash-prefixed fenced text', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const prefix = '## Deployment\n\n~~~~sh\n';
+    const command = '# Deployment requires review.';
+    const original = prefix + command + '\n~~~~';
+    const source = yield* f.seed('deploy-code', original);
+    const input = f.createInput('size', [source]);
+    const evidence = [
+      {
+        id: 'comment',
+        uri: source.uri,
+        revision: source.contentHash,
+        content: command,
+        fromByte: Buffer.byteLength(prefix),
+      },
+    ];
+    const run = (line: string) =>
+      applyCorpusDecision(f.config, {
+        ...input,
+        evidence,
+        decision: {
+          caseId: input.case.id,
+          evidenceRevision: revision,
+          action: 'rewrite',
+          support: ['comment'],
+          rationale: 'Preserve the deployment comment.',
+          sectionEdits: [
+            {selector: 'Deployment', markdown: '## Overview\n\n~~~~sh\n' + line + '\n~~~~', support: ['comment']},
+          ],
+        },
+      });
+    const unsupported = yield* Effect.flip(run('# Deployment requires no review.'));
+    expect(unsupported).toMatchObject({message: expect.stringContaining('lacks direct support')});
+    expect(yield* readCorpusResource(f.config, source.uri)).toContain(original);
+    expect((yield* run(command)).status).toBe('applied');
+  }).pipe(provide),
+);
+
+effectIt.effect('refuses private writes on a record with nonpersonal visibility', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const first = yield* f.seed('first', 'Equivalent note.');
+    const other = yield* f.seed('other', 'Equivalent note.', {visibility: 'external'});
+    const input = f.createInput('duplicate', [first, other]);
+    const result = yield* Effect.flip(
+      applyCorpusDecision(f.config, {
+        ...input,
+        decision: {
+          caseId: input.case.id,
+          evidenceRevision: revision,
+          action: 'archive',
+          rationale: 'Archive an equivalent note.',
+          support: [],
+          targetUri: other.uri,
+        },
+      }),
+    );
+    expect(result).toMatchObject({message: expect.stringContaining('explicit personal visibility')});
+    expect(yield* readCorpusResource(f.config, other.uri)).toContain('Equivalent note.');
+  }).pipe(provide),
+);

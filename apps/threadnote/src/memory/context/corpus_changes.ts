@@ -1,0 +1,876 @@
+import {Array as EffectArray, Option} from 'effect';
+import * as EffectString from 'effect/String';
+import {DateTime, Effect, FileSystem, Schema} from 'effect';
+import {
+  assertMemoryRecordArchivable,
+  formatMemoryDocument,
+  memoryArchiveBody,
+  memoryArchiveMetadata,
+  parseMemoryDocument,
+  type MemoryMetadata,
+  type MemoryRecord,
+} from '@threadnote/memory/document';
+import {MAX_MEMORY_CODE_CITATIONS, MAX_SUPPORTED_MEMORY_SCHEMA_VERSION} from '@threadnote/memory/code/citation';
+import {corpusProvenanceBodyHash} from '@threadnote/memory/consolidation';
+import {withMemoryUriLocks} from '@threadnote/memory/lock';
+import {isMemoryId, memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
+import {selectMemoryMarkdownSection} from '@threadnote/memory/read/projection';
+import {sha256HexSync} from '@threadnote/platform/sha256';
+import {redactSensitiveText, scrubberBlocker} from '@threadnote/platform/scrubber';
+import {parseResourceId, validatePortableSegment} from '@threadnote/store/resource-id';
+import {uriSegment} from '@threadnote/store/resource-segment';
+import type {RuntimeConfig} from '@threadnote/workspace/config';
+import {stableJson} from '../../workflow_memory/protocol.js';
+import {memoryDirectoryUri} from '../migrations.js';
+import {hasDeferredCodeAnchorIntent} from '../deferred/code_anchor.js';
+import {
+  applyScopedContextHealthRepair,
+  previewContextHealthRepairs,
+  readScopedContextHealthRepair,
+  verifyScopedContextHealthRepair,
+} from './health_repair_commands.js';
+import type {ContextHealthRepairProposalV1} from './health_repair.js';
+import {
+  checkCorpusWorkflowProtection,
+  isCorpusSourceFileMissing,
+  locateExactCorpusFileRename,
+  readCorpusTeamRecord,
+  readCorpusSourceFile,
+  corpusSourceFileMatchesHash,
+  verifyCorpusAlias,
+  verifyCorpusSource,
+  type CorpusCase,
+  type CorpusInventory,
+  type CorpusScope,
+} from './corpus_inventory.js';
+import type {CorpusDecision, CorpusEvidence} from './corpus_contract.js';
+import {assembleCorpusDraft, claimsIn, validateCorpusDraft, type VerifiedCorpusEvidence} from './corpus_draft.js';
+import {
+  corpusChangeError,
+  corpusPrivateUri,
+  persistCorpusResource,
+  readCorpusChangePlan,
+  readCorpusResource,
+  replayCorpusChange,
+  verifyCorpusRecordProvenance,
+  type CorpusChangePlan,
+} from './corpus_change_journal.js';
+import {prepareCorpusPublication, type CorpusPublicationProposal} from './corpus_publication.js';
+
+export interface CorpusChangeResult {
+  readonly status: 'applied' | 'proposed' | 'deferred' | 'unchanged';
+  readonly detail: string;
+  readonly uris?: readonly string[];
+  readonly proposal?: CorpusPublicationProposal;
+}
+
+interface CorpusChangeInput {
+  readonly runId: string;
+  readonly case: CorpusCase;
+  readonly decision: CorpusDecision;
+  readonly inventory: CorpusInventory;
+  readonly scope: CorpusScope;
+  readonly callerCwd: string;
+  readonly evidence?: readonly CorpusEvidence[];
+}
+
+function corpusOperationId(input: Pick<CorpusChangeInput, 'runId' | 'case' | 'decision'>) {
+  return sha256HexSync(stableJson([input.runId, input.case.id, input.case.revision, input.decision]));
+}
+
+/** A durable plan can finish cleanup even after its old evidence moves out of the active inventory. */
+export const hasPendingCorpusMutation = Effect.fn('corpusChange.hasPending')(function* (
+  config: RuntimeConfig,
+  input: Pick<CorpusChangeInput, 'runId' | 'case' | 'decision'>,
+) {
+  const id = corpusOperationId(input);
+  return input.decision.action === 'repair'
+    ? (yield* readCorpusResource(config, corpusPrivateUri(config, `repair-${id}`))) !== undefined
+    : (yield* readCorpusChangePlan(config, id)) !== undefined;
+});
+interface InputRecord {
+  readonly raw: string;
+  readonly record: MemoryRecord;
+  readonly hash: string;
+}
+
+const encoder = new TextEncoder();
+const bytes = (value: string) => encoder.encode(value).byteLength;
+
+function privateMemoryPrefix(config: RuntimeConfig) {
+  return `threadnote://user/${uriSegment(config.user)}/memories/`;
+}
+
+function canWrite(config: RuntimeConfig, uri: string): boolean {
+  const prefix = privateMemoryPrefix(config);
+  return (
+    EffectString.startsWith(prefix)(uri) &&
+    !EffectString.startsWith(`${prefix}shared/`)(uri) &&
+    EffectString.endsWith('.md')(uri)
+  );
+}
+
+function corpusArchiveUri(config: RuntimeConfig, metadata: MemoryMetadata, key: string, source: string) {
+  const filename = EffectString.slice(0, 24)(sha256HexSync(key + source));
+  return `${memoryDirectoryUri(config, metadata)}/corpus-${filename}.md`;
+}
+
+function verifiedRecord(config: RuntimeConfig, input: CorpusChangeInput, uri: string, raw: string) {
+  return Effect.gen(function* () {
+    const item = Option.getOrUndefined(EffectArray.findFirst(input.inventory.records, record => record.uri === uri));
+    const record = parseMemoryDocument(uri, raw);
+    if (!item || !record || item.contentHash !== sha256HexSync(raw) || record.uri !== uri)
+      return yield* corpusChangeError('A selected memory changed after inventory.');
+    if (
+      item.protected ||
+      record.metadata.status !== 'active' ||
+      (input.scope.projects.length > 0 && !input.scope.projects.includes(item.project))
+    )
+      return yield* corpusChangeError('The selected memory is protected, inactive, or outside the run scope.');
+    if (input.decision.action === 'propose-publication' && item.sharedTeam !== undefined) {
+      if (record.metadata.visibility !== 'shared' || !input.scope.teams.includes(item.sharedTeam))
+        return yield* corpusChangeError('The selected shared memory is outside the run scope.');
+    } else if (record.metadata.visibility !== 'personal' || !canWrite(config, uri)) {
+      return yield* corpusChangeError('The selected record lacks explicit personal visibility.');
+    }
+    yield* Effect.try({
+      try: () => assertMemoryRecordArchivable({content: raw, metadata: record.metadata, uri}),
+      catch: () => corpusChangeError('A selected memory has invalid metadata.'),
+    });
+    yield* verifyCorpusRecordProvenance(config, record);
+    return {raw, record, hash: item.contentHash};
+  });
+}
+
+function checkProtection(config: RuntimeConfig, records: readonly MemoryRecord[]) {
+  return Effect.gen(function* () {
+    const protectedUris = yield* checkCorpusWorkflowProtection(config, records);
+    if (EffectArray.some(records, record => protectedUris.has(record.uri)))
+      return yield* corpusChangeError('Workflow state protects a selected memory.');
+    for (const record of records) {
+      if (yield* hasDeferredCodeAnchorIntent(config, record.uri))
+        return yield* corpusChangeError('A selected memory has pending code evidence.');
+    }
+  });
+}
+
+function checkSource(input: CorpusChangeInput, project: string | undefined, alias?: string) {
+  return Effect.gen(function* () {
+    if (!project) return;
+    const source = Option.getOrUndefined(
+      EffectArray.findFirst(input.inventory.sources, entry => entry.project === project),
+    );
+    if (!source || !(yield* alias === undefined ? verifyCorpusSource(source) : verifyCorpusAlias(source, alias)))
+      return yield* corpusChangeError('The pinned primary checkout evidence is unavailable or has changed.');
+  });
+}
+
+function assertKnownHeaderLines(record: MemoryRecord, raw: string) {
+  const header = (content: string) =>
+    EffectString.split('\n')(EffectString.split('\n\n')(EffectString.replace(/\r\n?/gu, '\n')(content))[0]).slice(1);
+  const supported = new Set(header(formatMemoryDocument(record.headerTitle, record.metadata, record.body)));
+  if (EffectArray.some(header(raw), line => !supported.has(line)))
+    throw new Error('The memory contains unsupported legacy metadata. Leave it for review.');
+}
+
+function archive(record: InputRecord, key: string, config: RuntimeConfig, timestamp: string, successor?: string) {
+  assertKnownHeaderLines(record.record, record.raw);
+  const source = record.record.metadata;
+  const metadata = memoryArchiveMetadata(
+    {
+      ...source,
+      ...(successor === undefined ? {} : {references: [...new Set([...(source.references ?? []), successor])]}),
+    },
+    {
+      archivedFrom: record.record.uri,
+      sourceAgentClient: 'threadnote',
+      timestamp,
+    },
+  );
+  return {
+    before: null,
+    uri: corpusArchiveUri(config, metadata, key, record.record.uri),
+    content: formatMemoryDocument('MEMORY', metadata, memoryArchiveBody(record.record.body)),
+  };
+}
+
+function verifiedSuccessor(target: MemoryRecord, candidates: readonly InputRecord[]) {
+  const pointsToTarget = (uri: string) =>
+    uri === target.uri ||
+    (target.metadata.memoryId !== undefined && memoryIdFromIdentityAlias(uri) === target.metadata.memoryId);
+  const matches = EffectArray.filter(candidates, ({record}) => {
+    const {metadata} = record;
+    return (
+      record.uri !== target.uri &&
+      metadata.kind === target.metadata.kind &&
+      metadata.project === target.metadata.project &&
+      metadata.memoryId !== target.metadata.memoryId &&
+      ((metadata.supersedes !== undefined && pointsToTarget(metadata.supersedes)) ||
+        EffectArray.some(
+          metadata.relations ?? [],
+          relation => relation.type === 'supersedes' && pointsToTarget(relation.uri),
+        ))
+    );
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function planMatchesScope(
+  config: RuntimeConfig,
+  input: CorpusChangeInput,
+  plan: CorpusChangePlan,
+  actionUris: readonly string[],
+) {
+  const byUri = new Map(EffectArray.map(input.inventory.records, row => [row.uri, row]));
+  const target = input.decision.targetUri ?? input.case.uris[0];
+  const {action} = input.decision;
+  const removes =
+    action === 'consolidate'
+      ? EffectArray.filter(actionUris, uri => uri !== target)
+      : action === 'move' || action === 'archive'
+        ? [target]
+        : [];
+  const inputUris = new Set(EffectArray.map(plan.inputs, entry => entry.uri));
+  const removedUris = new Set(EffectArray.map(plan.removes, entry => entry.uri));
+  const outputUris = new Set(EffectArray.map(plan.writes, entry => entry.uri));
+  const knownSource = (entry: CorpusChangePlan['inputs'][number]) => {
+    const pinned = byUri.get(entry.uri);
+    return pinned !== undefined && pinned.contentHash === entry.hash && pinned.memoryId === entry.memoryId;
+  };
+  if (
+    inputUris.size !== actionUris.length ||
+    inputUris.size !== plan.inputs.length ||
+    removedUris.size !== removes.length ||
+    removedUris.size !== plan.removes.length ||
+    outputUris.size !== plan.writes.length ||
+    outputUris.size !== (action === 'consolidate' ? actionUris.length : 1) ||
+    !EffectArray.every(actionUris, uri => inputUris.has(uri)) ||
+    !EffectArray.every(removes, uri => removedUris.has(uri)) ||
+    !EffectArray.every([...plan.inputs, ...plan.removes], knownSource)
+  )
+    return false;
+  for (const write of plan.writes) {
+    const record = parseMemoryDocument(write.uri, write.content);
+    if (!canWrite(config, write.uri) || !record || record.metadata.visibility !== 'personal') return false;
+    if (record.metadata.status === 'archived') {
+      const source = record.metadata.archivedFrom;
+      if (
+        !source ||
+        !removedUris.has(source) ||
+        action === 'move' ||
+        write.before !== null ||
+        record.metadata.memoryId !== byUri.get(source)?.memoryId ||
+        write.uri !== corpusArchiveUri(config, record.metadata, plan.id, source)
+      )
+        return false;
+      continue;
+    }
+    if (record.metadata.status !== 'active' || record.metadata.memoryId !== byUri.get(target)?.memoryId) return false;
+    if (action === 'move') {
+      const name = parseResourceId(target).segments.at(-1) ?? '';
+      if (
+        record.metadata.project !== input.case.destination ||
+        write.before !== null ||
+        plan.relocation?.fromUri !== target ||
+        plan.relocation.toUri !== write.uri ||
+        write.uri !== `${memoryDirectoryUri(config, record.metadata)}/${name}`
+      )
+        return false;
+    } else if (
+      (action !== 'rewrite' && action !== 'consolidate') ||
+      write.uri !== target ||
+      write.before !== byUri.get(target)?.contentHash ||
+      !plan.provenanceHash ||
+      plan.provenanceHash !== record.metadata.corpusProvenance?.receiptHash
+    )
+      return false;
+  }
+  return action === 'move' || plan.relocation === undefined;
+}
+
+function unique<T>(values: readonly T[], key: (value: T) => string) {
+  return [...new Map(EffectArray.map(values, value => [key(value), value] as const)).values()];
+}
+
+function topicsWithEquivalentEvidence(a: MemoryRecord, b: MemoryRecord): boolean {
+  const evidence = (record: MemoryRecord) => {
+    const {metadata} = record;
+    return {
+      project: metadata.project,
+      kind: metadata.kind,
+      authority: metadata.authority,
+      citations: metadata.codeCitations ?? [],
+      references: metadata.references ?? [],
+      relations: metadata.relations ?? [],
+      evidence: metadata.evidence ?? [],
+      codeSource: metadata.sourceCommit,
+      sourceEvidence: metadata.sourceEvidence,
+      obsidianEvidence: metadata.obsidianEvidence,
+      reviewedSupport: metadata.reviewedSupport,
+      consolidation: metadata.consolidation,
+      corpusProvenance: metadata.corpusProvenance,
+      topicMaintenance: metadata.topicMaintenance,
+      owner: metadata.owner,
+      reviewAfter: metadata.reviewAfter,
+      workspaceScope: metadata.workspaceScope,
+      validFrom: metadata.validFrom,
+      validTo: metadata.validTo,
+    };
+  };
+  return a.body === b.body && stableJson(evidence(a)) === stableJson(evidence(b));
+}
+
+function verifyCorpusEvidence(input: CorpusChangeInput, records: readonly InputRecord[]) {
+  return Effect.gen(function* () {
+    const evidence = input.evidence ?? [];
+    const byUri = new Map(EffectArray.map(records, source => [source.record.uri, source]));
+    const committed = new Map<string, string>();
+    const output: VerifiedCorpusEvidence[] = [];
+    const ids = new Set<string>();
+    for (const fragment of evidence) {
+      if (ids.has(fragment.id)) return yield* corpusChangeError('Evidence handles must be unique.');
+      ids.add(fragment.id);
+      const source = byUri.get(fragment.uri);
+      if (!source || !EffectString.trim(fragment.content))
+        return yield* corpusChangeError('A support fragment is missing or outside the reviewed case.');
+      const sourceKey = stableJson([fragment.uri, fragment.revision, fragment.sourcePath, fragment.selector]);
+      let sourceText: string;
+      if (fragment.kind === 'code') {
+        const project = input.case.project;
+        const primary = Option.getOrUndefined(
+          EffectArray.findFirst(
+            input.inventory.sources,
+            row => row.project === project || (project !== undefined && row.aliases.includes(project)),
+          ),
+        );
+        const path = fragment.sourcePath;
+        if (
+          !primary ||
+          !path ||
+          path !== input.case.sourcePath ||
+          fragment.revision !== primary.commit ||
+          fragment.fromByte === undefined ||
+          fragment.selector !== undefined
+        )
+          return yield* corpusChangeError('Code support does not match the exact reviewed primary source.');
+        const text = committed.get(sourceKey) ?? (yield* readCorpusSourceFile(primary, path));
+        if (text === undefined) return yield* corpusChangeError('Pinned primary source evidence is unavailable.');
+        committed.set(sourceKey, text);
+        sourceText = text;
+      } else {
+        if (source.hash !== fragment.revision)
+          return yield* corpusChangeError('A support fragment belongs to another record revision.');
+        sourceText = yield* Effect.try({
+          try: () => selectMemoryMarkdownSection(source.record.body, fragment.selector),
+          catch: () => corpusChangeError('The support section no longer exists.'),
+        });
+      }
+      const found = EffectString.indexOf(fragment.content)(sourceText);
+      const startByte =
+        fragment.fromByte ?? (Option.isSome(found) ? bytes(EffectString.slice(0, found.value)(sourceText)) : -1);
+      if (
+        !Number.isSafeInteger(startByte) ||
+        startByte < 0 ||
+        new TextDecoder().decode(
+          encoder.encode(sourceText).subarray(startByte, startByte + bytes(fragment.content)),
+        ) !== fragment.content
+      )
+        return yield* corpusChangeError('A support fragment differs from the exact source bytes.');
+      if (scrubberBlocker(fragment.content) || redactSensitiveText(fragment.content) !== fragment.content)
+        return yield* corpusChangeError('A support fragment contains sensitive material.');
+      output.push({...fragment, sourceText, startByte, sourceKey});
+    }
+    return output;
+  });
+}
+
+function buildRewrite(
+  target: InputRecord,
+  sources: readonly InputRecord[],
+  input: CorpusChangeInput,
+  operationId: string,
+  evidence: readonly VerifiedCorpusEvidence[],
+) {
+  const merged = input.decision.action === 'consolidate';
+  const selected = new Set(EffectArray.flatMap(input.decision.sectionEdits ?? [], edit => edit.support));
+  if (
+    merged &&
+    EffectArray.some(
+      sources,
+      source =>
+        !EffectArray.some(evidence, fragment => fragment.uri === source.record.uri && selected.has(fragment.id)),
+    )
+  )
+    throw new Error('Every consolidation source needs support in at least one retained section.');
+  assertKnownHeaderLines(target.record, target.raw);
+  const body = assembleCorpusDraft(
+    target.record.body,
+    input.decision,
+    evidence,
+    EffectArray.map(sources, source => source.record),
+  );
+  if (merged) {
+    const retained = new Set(claimsIn(body));
+    if (
+      EffectArray.some(sources, source => EffectArray.some(claimsIn(source.record.body), claim => !retained.has(claim)))
+    )
+      throw new Error('The merged draft omits source claims. Retain them or defer consolidation.');
+  }
+  if (scrubberBlocker(body) || redactSensitiveText(body) !== body)
+    throw new Error('The draft contains sensitive material.');
+  if (
+    target.record.metadata.consolidation ||
+    target.record.metadata.reviewedSupport ||
+    target.record.metadata.topicMaintenance
+  )
+    throw new Error('The target has an established provenance workflow. Select a plain durable target.');
+  const bodyHash = corpusProvenanceBodyHash(body);
+  const receipt = stableJson({
+    version: 1,
+    bodyHash,
+    operationId,
+    sources: EffectArray.map(sources, source => ({
+      uri: source.record.uri,
+      hash: source.hash,
+      prior: source.record.metadata.corpusProvenance,
+    })),
+    evidence: EffectArray.map(
+      EffectArray.filter(evidence, fragment => selected.has(fragment.id)),
+      fragment => ({
+        id: fragment.id,
+        uri: fragment.uri,
+        revision: fragment.revision,
+        sourcePath: fragment.sourcePath,
+        fromByte: fragment.startByte,
+        content: fragment.content,
+      }),
+    ),
+    decision: input.decision,
+  });
+  const receiptHash = sha256HexSync(receipt);
+  const codeCitations = unique(
+    EffectArray.flatMap(sources, source => source.record.metadata.codeCitations ?? []),
+    citation => citation.id,
+  );
+  const relations = unique(
+    EffectArray.flatMap(sources, source => source.record.metadata.relations ?? []),
+    edge => `${edge.type} ${edge.uri}`,
+  );
+  const references = [...new Set(EffectArray.flatMap(sources, source => source.record.metadata.references ?? []))];
+  const keywords = [...new Set(EffectArray.flatMap(sources, source => source.record.metadata.keywords ?? []))];
+  if (codeCitations.length > MAX_MEMORY_CODE_CITATIONS || relations.length > 16)
+    throw new Error('The draft cannot preserve every citation or relation within the canonical limits.');
+  const metadata: MemoryMetadata = {
+    ...target.record.metadata,
+    schemaVersion: MAX_SUPPORTED_MEMORY_SCHEMA_VERSION,
+    visibility: 'personal',
+    topicMaintenance: undefined,
+    reviewedSupport: undefined,
+    consolidation: undefined,
+    corpusProvenance: {version: 1, receiptHash, bodyHash},
+    codeCitations,
+    relations,
+    references,
+    keywords,
+  };
+  const content = formatMemoryDocument(target.record.headerTitle, metadata, body);
+  validateCorpusDraft(body, bytes(content), input.decision.sizeException, input.scope.bodyTargetBytes);
+  return {receipt, receiptHash, content};
+}
+
+function chooseTarget(input: CorpusChangeInput, records: readonly InputRecord[]) {
+  const uri = input.decision.targetUri ?? input.case.uris[0];
+  const target = Option.getOrUndefined(EffectArray.findFirst(records, entry => entry.record.uri === uri));
+  if (!target) throw new Error('The selected output target is outside the reviewed case.');
+  return target;
+}
+
+function planWithFreshSources(
+  config: RuntimeConfig,
+  input: CorpusChangeInput,
+  operationId: string,
+  records: readonly InputRecord[],
+  timestamp: string,
+  evidence: readonly VerifiedCorpusEvidence[],
+) {
+  const target = chooseTarget(input, records);
+  const {action} = input.decision;
+  const inputs = EffectArray.map(records, ({record, hash}) => ({
+    uri: record.uri,
+    hash,
+    memoryId: record.metadata.memoryId,
+  }));
+  const base = {version: 1 as const, id: operationId, inputs};
+  if (action === 'archive') {
+    const keeper =
+      input.case.kind === 'duplicate'
+        ? Option.getOrUndefined(EffectArray.findFirst(records, entry => entry.record.uri === input.case.uris[0]))
+        : verifiedSuccessor(target.record, records);
+    if (
+      !keeper ||
+      target === keeper ||
+      (input.case.kind === 'duplicate' && !topicsWithEquivalentEvidence(target.record, keeper.record))
+    )
+      throw new Error('Archive requires an exact equivalent or an explicit verified successor in this reviewed case.');
+    return {
+      plan: {
+        ...base,
+        writes: [archive(target, operationId, config, timestamp, keeper.record.uri)],
+        removes: EffectArray.filter(inputs, entry => entry.uri === target.record.uri),
+      },
+    };
+  }
+  if (action === 'move') {
+    const project = input.case.destination;
+    if (
+      input.case.kind !== 'move' ||
+      !project ||
+      input.decision.destination !== project ||
+      (input.scope.projects.length > 0 && !input.scope.projects.includes(project)) ||
+      !target.record.metadata.memoryId ||
+      !isMemoryId(target.record.metadata.memoryId)
+    )
+      throw new Error('The run does not authorize this destination or the source lacks a stable identity.');
+    assertKnownHeaderLines(target.record, target.raw);
+    validatePortableSegment(project, project);
+    const metadata = {...target.record.metadata, project};
+    const name = parseResourceId(target.record.uri).segments.at(-1) ?? '';
+    const toUri = `${memoryDirectoryUri(config, metadata)}/${name}`;
+    if (toUri === target.record.uri || !canWrite(config, toUri)) throw new Error('The move destination is invalid.');
+    return {
+      plan: {
+        ...base,
+        writes: [
+          {
+            uri: toUri,
+            before: null,
+            content: formatMemoryDocument(target.record.headerTitle, metadata, target.record.body),
+          },
+        ],
+        removes: EffectArray.filter(inputs, entry => entry.uri === target.record.uri),
+        relocation: {fromUri: target.record.uri, toUri},
+      },
+    };
+  }
+  if (action !== 'rewrite' && action !== 'consolidate') throw new Error('The case has no supported local change.');
+  const rewrite = buildRewrite(target, records, input, operationId, evidence);
+  const others = action === 'consolidate' ? EffectArray.filter(records, entry => entry !== target) : [];
+  return {
+    plan: {
+      ...base,
+      writes: [
+        {uri: target.record.uri, before: target.hash, content: rewrite.content},
+        ...EffectArray.map(others, entry => archive(entry, operationId, config, timestamp)),
+      ],
+      removes: EffectArray.filter(inputs, entry => EffectArray.some(others, source => source.record.uri === entry.uri)),
+      provenanceHash: rewrite.receiptHash,
+    },
+    provenance: rewrite,
+  };
+}
+
+const ScopedRepairReference = Schema.Struct({
+  version: Schema.Literal(1),
+  proposalId: Schema.String.check(Schema.isPattern(/^health-repair-[a-f0-9]{40}$/u)),
+  revision: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+});
+
+const readCorpusRepairProposal = Effect.fn('corpusChange.readRepairProposal')(function* (
+  config: RuntimeConfig,
+  operationId: string,
+) {
+  const retained = yield* readCorpusResource(config, corpusPrivateUri(config, 'repair-' + operationId), 4096);
+  if (retained === undefined) return undefined;
+  const reference = yield* Schema.decodeEffect(Schema.fromJsonString(ScopedRepairReference), {
+    onExcessProperty: 'error',
+  })(retained).pipe(Effect.mapError(() => corpusChangeError('The retained corpus repair reference is invalid.')));
+  return yield* readScopedContextHealthRepair(config, reference.proposalId, reference.revision);
+});
+
+function scopedProposalMatches(
+  config: RuntimeConfig,
+  candidate: CorpusCase,
+  proposal: ContextHealthRepairProposalV1,
+  target: string,
+) {
+  const mutation = proposal.mutation;
+  return (
+    proposal.project === candidate.project &&
+    proposal.category === candidate.category &&
+    mutation.kind !== 'review-only' &&
+    mutation.subjectUri === target &&
+    (candidate.citationId === undefined ||
+      (mutation.kind === 'replace-citation' && mutation.citationId === candidate.citationId)) &&
+    canWrite(config, target) &&
+    EffectArray.every(proposal.preconditions, precondition => candidate.uris.includes(precondition.uri))
+  );
+}
+
+/** Resolve a compact result without replaying any write. */
+export const readCorpusOperationDestinations = Effect.fn('corpusChange.readOperationDestinations')(function* (
+  config: RuntimeConfig,
+  candidate: CorpusCase,
+  operationId: string,
+) {
+  const plan = yield* readCorpusChangePlan(config, operationId);
+  if (plan) {
+    if (!plan.inputs.length || !EffectArray.every(plan.inputs, input => candidate.uris.includes(input.uri))) return [];
+    const verified: string[] = [];
+    for (const write of plan.writes) {
+      if (canWrite(config, write.uri) && (yield* readCorpusResource(config, write.uri)) === write.content)
+        verified.push(write.uri);
+    }
+    return verified;
+  }
+  if (candidate.kind !== 'health') return [];
+  const proposal = yield* readCorpusRepairProposal(config, operationId);
+  if (!proposal || proposal.mutation.kind === 'review-only') return [];
+  const target = proposal.mutation.subjectUri;
+  if (!candidate.uris.includes(target) || !scopedProposalMatches(config, candidate, proposal, target)) return [];
+  return yield* verifyScopedContextHealthRepair(config, proposal);
+});
+
+const applyRepair = Effect.fn('corpusChange.repair')(function* (config: RuntimeConfig, input: CorpusChangeInput) {
+  const {project, category} = input.case;
+  if (!project || !category || !input.inventory.complete)
+    return yield* corpusChangeError('A health repair requires complete record coverage and a scoped finding.');
+  const target = input.decision.targetUri ?? input.case.uris[0];
+  const selected = Option.getOrUndefined(EffectArray.findFirst(input.inventory.records, entry => entry.uri === target));
+  if (
+    !selected ||
+    selected.protected ||
+    !input.case.uris.includes(target) ||
+    (input.scope.projects.length > 0 && !input.scope.projects.includes(project))
+  )
+    return yield* corpusChangeError('The repair target is protected or outside the run scope.');
+
+  const source = Option.getOrUndefined(
+    EffectArray.findFirst(
+      input.inventory.sources,
+      entry => entry.project === project || (entry.aliases?.includes(project) ?? false),
+    ),
+  );
+  const codeDependent = EffectString.startsWith('citation-')(category);
+  const missingCitation = category === 'citation-missing';
+  const noRelocation = 'Pinned main has no uniquely verified relocation for this missing citation.';
+  const verifyCodeSource = Effect.gen(function* () {
+    if (codeDependent && (!source || !(yield* verifyCorpusSource(source))))
+      return yield* corpusChangeError('The pinned primary checkout evidence is unavailable or has changed.');
+  });
+  yield* verifyCodeSource;
+  if (missingCitation && (!source || !input.case.citationId)) return yield* corpusChangeError(noRelocation);
+  const cwd = source?.root ?? input.callerCwd;
+  const operationId = corpusOperationId(input);
+  const name = 'repair-' + operationId;
+  const fs = yield* FileSystem.FileSystem;
+  return yield* withMemoryUriLocks(
+    fs,
+    config.agentContextHome,
+    ['corpus-operation:' + name],
+    Effect.gen(function* () {
+      let proposal = yield* readCorpusRepairProposal(config, operationId);
+      if (!proposal) {
+        let pinnedRelocation;
+        if (missingCitation && source && input.case.citationId) {
+          const raw = yield* readCorpusResource(config, target);
+          if (raw === undefined) return yield* corpusChangeError(noRelocation);
+          const {record} = yield* verifiedRecord(config, input, target, raw);
+          const citation = Option.getOrUndefined(
+            EffectArray.findFirst(record.metadata.codeCitations ?? [], current => current.id === input.case.citationId),
+          );
+          if (
+            !citation ||
+            citation.repositoryId !== source.repositoryId ||
+            !(yield* isCorpusSourceFileMissing(source, citation.path))
+          )
+            return yield* corpusChangeError(noRelocation);
+          const exactFilePath =
+            citation.target.kind === 'file' ? yield* locateExactCorpusFileRename(source, citation) : undefined;
+          if (citation.target.kind === 'file' && exactFilePath === undefined)
+            return yield* corpusChangeError(
+              'Pinned main does not prove a unique exact file rename for this missing citation.',
+            );
+          pinnedRelocation = {citation, commit: source.commit, subjectUri: target, exactFilePath};
+        }
+        const preview = yield* previewContextHealthRepairs(config, project, cwd, {
+          findingCategory: category,
+          topic: selected.topic,
+          limit: 64,
+          recordOnly: !codeDependent,
+          pinnedRelocation,
+        });
+        const proposals = EffectArray.filter(preview.proposals, current =>
+          scopedProposalMatches(config, input.case, current, target),
+        );
+        if (proposals.length !== 1)
+          return yield* corpusChangeError(
+            missingCitation
+              ? pinnedRelocation?.exactFilePath
+                ? 'The current capture does not verify the exact file rename on pinned main.'
+                : noRelocation
+              : 'The current scoped health repair is ambiguous or requires judgment.',
+          );
+        proposal = proposals[0];
+      }
+      if (!scopedProposalMatches(config, input.case, proposal, target))
+        return yield* corpusChangeError('The retained exact repair exceeds the original inventory case.');
+      if (proposal.mutation.kind === 'replace-citation') {
+        const replacement = proposal.mutation.replacement;
+        if (
+          !source ||
+          replacement.sourceCommit !== source.commit ||
+          replacement.sourceDirty ||
+          replacement.repositoryId !== source.repositoryId ||
+          (!missingCitation && replacement.path !== input.case.sourcePath)
+        )
+          return yield* corpusChangeError(
+            missingCitation ? noRelocation : 'The replacement citation does not attest the exact clean primary commit.',
+          );
+        if (!(yield* corpusSourceFileMatchesHash(source, replacement.path, replacement.fileContentHash.value)))
+          return yield* corpusChangeError(
+            missingCitation ? noRelocation : 'The replacement citation disagrees with the pinned Git bytes.',
+          );
+      }
+      const result = yield* applyScopedContextHealthRepair(
+        config,
+        proposal,
+        cwd,
+        record =>
+          Effect.gen(function* () {
+            const raw = yield* readCorpusResource(config, record.uri);
+            if (raw === undefined) return yield* corpusChangeError('The health repair source is missing.');
+            yield* verifiedRecord(config, input, record.uri, raw);
+            yield* checkProtection(config, [record]);
+            yield* verifyCodeSource;
+          }),
+        current =>
+          persistCorpusResource(
+            config,
+            name,
+            stableJson({
+              version: 1,
+              proposalId: current.proposalId,
+              revision: current.revision,
+            }),
+          ),
+      );
+      if (result.status !== 'applied' && result.status !== 'already-applied')
+        return yield* corpusChangeError('The health repair did not verify.');
+      const uris = yield* verifyScopedContextHealthRepair(config, proposal);
+      return {status: 'applied' as const, detail: 'Applied and verified the exact health repair.', uris, operationId};
+    }),
+  );
+});
+
+/** The caller checks immutable run authority and validates every decision at the CLI boundary. */
+export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
+  config: RuntimeConfig,
+  input: CorpusChangeInput,
+) {
+  if (input.decision.caseId !== input.case.id || input.decision.evidenceRevision !== input.case.revision)
+    return yield* corpusChangeError('The decision does not match the inventory revision.');
+  const {action} = input.decision;
+  if (action === 'keep') return {status: 'unchanged' as const, detail: input.decision.rationale, uris: input.case.uris};
+  if (action === 'defer') return {status: 'deferred' as const, detail: input.decision.rationale, uris: input.case.uris};
+  if (action === 'repair') return yield* applyRepair(config, input);
+  if (input.case.uris.length < 1 || input.case.uris.length > 16)
+    return yield* corpusChangeError('The case exceeds its selected-record limit.');
+  const actionUris =
+    action === 'archive' && input.case.kind === 'duplicate' && input.decision.targetUri
+      ? [...new Set([input.case.uris[0], input.decision.targetUri])]
+      : input.case.uris;
+  if (!EffectArray.every(actionUris, uri => input.case.uris.includes(uri)))
+    return yield* corpusChangeError('The selected source lies outside the reviewed case.');
+  const readSelected = Effect.forEach(actionUris, uri =>
+    Effect.gen(function* () {
+      const source = Option.getOrUndefined(EffectArray.findFirst(input.inventory.records, entry => entry.uri === uri));
+      const team = source?.sharedTeam;
+      const commit = team === undefined ? undefined : input.inventory.teamRevisions[team];
+      const raw =
+        team && commit
+          ? yield* readCorpusTeamRecord(config, team, commit, uri)
+          : yield* readCorpusResource(config, uri);
+      if (raw === undefined) return yield* corpusChangeError('A selected record no longer exists.');
+      return yield* verifiedRecord(config, input, uri, raw);
+    }),
+  );
+  if (action === 'propose-publication') {
+    const records = yield* readSelected;
+    yield* checkProtection(
+      config,
+      EffectArray.map(records, entry => entry.record),
+    );
+    const evidence = yield* verifyCorpusEvidence(input, records);
+    return yield* prepareCorpusPublication(config, {...input, evidence}, records);
+  }
+  if (!EffectArray.every(input.case.uris, uri => canWrite(config, uri)))
+    return yield* corpusChangeError('The selected scope does not permit shared mutations.');
+  const operationId = corpusOperationId(input);
+  const fs = yield* FileSystem.FileSystem;
+  return yield* withMemoryUriLocks(
+    fs,
+    config.agentContextHome,
+    [`corpus-operation:${operationId}`],
+    Effect.gen(function* () {
+      let plan: CorpusChangePlan | undefined = yield* readCorpusChangePlan(config, operationId);
+      if (!plan) {
+        const records = yield* readSelected;
+        yield* checkProtection(
+          config,
+          EffectArray.map(records, entry => entry.record),
+        );
+        const timestamp = DateTime.formatIso(yield* DateTime.now);
+        const evidence =
+          action === 'rewrite' || action === 'consolidate' ? yield* verifyCorpusEvidence(input, records) : [];
+        const planned = yield* Effect.try({
+          try: () => planWithFreshSources(config, input, operationId, records, timestamp, evidence),
+          catch: error =>
+            corpusChangeError(error instanceof Error ? error.message : 'The local change failed validation.'),
+        });
+        for (const write of planned.plan.writes) {
+          if (write.before === null && (yield* readCorpusResource(config, write.uri)) !== undefined)
+            return yield* corpusChangeError('The destination was already occupied when the operation was prepared.');
+        }
+        if (planned.provenance) {
+          yield* persistCorpusResource(
+            config,
+            `provenance-${planned.provenance.receiptHash}`,
+            planned.provenance.receipt,
+          );
+        }
+        plan = planned.plan;
+        yield* persistCorpusResource(config, `operation-${operationId}`, stableJson(plan));
+      }
+      if (!planMatchesScope(config, input, plan, actionUris))
+        return yield* corpusChangeError('The stored operation exceeds the authorized case.');
+      yield* replayCorpusChange(config, plan, subjects =>
+        Effect.gen(function* () {
+          const records = [];
+          for (const subject of subjects) {
+            const record = parseMemoryDocument(subject.uri, subject.raw);
+            if (!record) return yield* corpusChangeError('A selected source cannot be verified.');
+            records.push(record);
+          }
+          yield* checkProtection(config, records);
+          if (action === 'move') yield* checkSource(input, input.case.destination, input.case.project);
+          if (action === 'rewrite' || action === 'consolidate') {
+            if (input.case.sourcePath !== undefined) yield* checkSource(input, input.case.project);
+            for (const project of new Set(
+              EffectArray.map(
+                EffectArray.filter(records, item => (item.metadata.codeCitations?.length ?? 0) > 0),
+                item => item.metadata.project,
+              ),
+            ))
+              yield* checkSource(input, project);
+          }
+        }),
+      );
+      return {
+        status: 'applied' as const,
+        detail: 'Verified the private destinations and source disposition.',
+        uris: EffectArray.map(plan.writes, entry => entry.uri),
+        operationId,
+      };
+    }),
+  );
+});

@@ -1,0 +1,646 @@
+import * as BunServices from '@effect/platform-bun/BunServices';
+import {it as effectIt} from '@effect/vitest';
+import {Array as EffectArray, Effect, FileSystem, Layer, Option, Path, Result} from 'effect';
+import * as EffectString from 'effect/String';
+import {TestClock} from 'effect/testing';
+import {describe, expect} from 'vitest';
+import {formatMemoryDocument, parseMemoryDocument, type MemoryMetadata} from '@threadnote/memory/document';
+import {createMemoryCodeCitation} from '@threadnote/memory/code/citation';
+import {readMemoryWithRelocations, recordMemoryRelocation} from '@threadnote/memory/relocation';
+import {resolveRepositoryIdentity} from '@threadnote/graph/repository';
+import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
+import {cryptoLayer} from '@threadnote/platform/crypto';
+import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
+import {RuntimeEntrypoint} from '@threadnote/platform/runtime-entrypoint';
+import {SystemInfo} from '@threadnote/platform/system';
+import {sha256HexSync} from '@threadnote/platform/sha256';
+import {ResourceStore} from '@threadnote/store/resource-store';
+import {ResourceRecallInvalidation} from '@threadnote/store/resource/recall-invalidation';
+import {
+  nativeAuthoringPrefixDigest,
+  nativeWorkflowIntentDigest,
+  type NativeWorkflowState,
+} from '@threadnote/workflow-automations/native';
+import {
+  buildCorpusInventory,
+  checkCorpusWorkflowProtection,
+  readCorpusSourceFile,
+  readCorpusTeamRecord,
+  verifyCorpusSource,
+  type CorpusInventory,
+} from '../../src/memory/context/corpus_inventory.js';
+import {readNativeWorkflowState, writeNativeWorkflowState} from '../../src/workflow_automation/store.js';
+import {encodeBoundedWorkflowJson} from '../../src/workflow_memory/journal_codec.js';
+import {applyCorpusDecision} from '../../src/memory/context/corpus_changes.js';
+import {readCorpusResource} from '../../src/memory/context/corpus_change_journal.js';
+import {renderCorpusMemoryLink, resolveCorpusMemoryLink} from '../../src/memory/context/corpus_report.js';
+import {ApplicationLayer} from '../../src/effect/runtime.js';
+import {provideTestLayer} from '../helpers/effect-layer.js';
+
+const policy = Layer.mergeAll(
+  Layer.succeed(RuntimeEntrypoint, {developmentEntrypoint: 'corpus-test.ts'}),
+  Layer.succeed(ChildEnvironmentPolicy, {
+    preserveIntendedChild: env => ({...env}),
+    sanitizeExternal: env => ({...env}),
+  }),
+);
+const prerequisites = Layer.mergeAll(
+  BunServices.layer,
+  cryptoLayer,
+  Layer.succeed(ResourceRecallInvalidation, {expire: () => Effect.void}),
+  SystemInfo.layer.pipe(Layer.provideMerge(policy)),
+);
+const testLayer = Layer.mergeAll(ResourceStore.layer, CommandExecutor.layer).pipe(Layer.provideMerge(prerequisites));
+const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.scoped(Layer.build(testLayer).pipe(Effect.flatMap(context => effect.pipe(Effect.provide(context)))));
+const find = <A>(items: readonly A[], predicate: (item: A) => boolean) =>
+  Option.getOrUndefined(EffectArray.findFirst(items, predicate));
+const scope = {projects: [], teams: []};
+
+const fixture = Effect.fn('corpusTest.fixture')(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const store = yield* ResourceStore;
+  const temporary = yield* fs.makeTempDirectoryScoped({prefix: 'context-corpus-inventory-'});
+  const home = yield* fs.realPath(temporary);
+  const config = {
+    account: 'local',
+    agentContextHome: home,
+    agentId: 'test',
+    user: 'tester',
+    manifestPath: path.join(home, 'manifest.yaml'),
+  };
+  const location = {account: 'local', home, user: 'tester'};
+  const root = 'threadnote://user/tester/memories';
+  const body = '# Reviewed facts\n\nExact facts about this topic.';
+  const content = (
+    id: string,
+    project?: string,
+    draft = body,
+    options?: {
+      readonly sourceAgentClient?: string;
+      readonly status?: 'active' | 'archived';
+      readonly relations?: MemoryMetadata['relations'];
+      readonly topic?: string;
+      readonly visibility?: MemoryMetadata['visibility'];
+    },
+  ) =>
+    formatMemoryDocument(
+      'MEMORY',
+      {
+        kind: 'durable',
+        schemaVersion: 5,
+        memoryId: `tn_${id}`,
+        topic: options?.topic ?? 'facts',
+        ...(project === undefined ? {} : {project}),
+        status: options?.status ?? 'active',
+        sourceAgentClient: options?.sourceAgentClient ?? 'test',
+        timestamp: '2026-10-03T15:00:00.000Z',
+        ...(options?.relations === undefined ? {} : {relations: options.relations}),
+        ...(options?.visibility === undefined ? {} : {visibility: options.visibility}),
+      },
+      draft,
+    );
+  const save = (relative: string, text: string) => store.write(location, `${root}/${relative}`, text, {mode: 'create'});
+  return {config, home, root, fs, path, store, location, content, save};
+});
+
+const git = (cwd: string, args: readonly string[]) =>
+  runCommandEffect('git', ['-C', cwd, ...args], {maxOutputBytes: 16_384, timeoutMs: 10_000});
+
+const initialize = Effect.fn('corpusTest.gitInit')(function* (directory: string) {
+  yield* git(directory, ['init', '--quiet', '--initial-branch=main']);
+  yield* git(directory, ['config', 'user.name', 'Corpus Test']);
+  yield* git(directory, ['config', 'user.email', 'test@example.invalid']);
+  yield* git(directory, ['config', 'commit.gpgsign', 'false']);
+  yield* git(directory, ['config', 'core.hooksPath', '.git/corpus-test-no-hooks']);
+});
+
+const commit = Effect.fn('corpusTest.commit')(function* (directory: string) {
+  yield* git(directory, ['add', '.']);
+  yield* git(directory, ['commit', '--quiet', '-m', 'Fixture']);
+  return EffectString.trim((yield* git(directory, ['rev-parse', 'HEAD'])).stdout);
+});
+
+describe('corpus inventory', () => {
+  effectIt.effect('keeps long-text summaries within the journal budget for 8,000 active records', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const project = 'desktop-assistant-application';
+      const topic = 'background-synchronization-and-recovery-for-an-active-workspace';
+      const terms =
+        'background synchronization permission verification request worker runtime transaction ' +
+        'workspace credential status network connection response recovery interruption retry process ' +
+        'service document application browser incremental checkpoint local remote activity progress ' +
+        'memory control channel ownership release storage migration history details';
+      const body = `# Workspace recovery after a background request fails\n\n${EffectString.repeat(100)(`${terms}\n`)}`;
+      yield* f.save(`durable/projects/${project}/${topic}.md`, f.content(topic, project, body, {topic}));
+      const report = yield* buildCorpusInventory(f.config, {callerCwd: f.home, scope});
+      const record = report.records[0];
+      if (record === undefined) return yield* Effect.die('Expected a stored summary.');
+      expect(record.overlapKeys).toHaveLength(24);
+      for (const key of record.overlapKeys ?? []) expect(key).toMatch(/^[a-f0-9]{24}$/u);
+      for (const digest of [record.contentHash, record.bodyHash, record.evidenceHash, report.revision]) {
+        expect(digest).toMatch(/^[a-f0-9]{64}$/u);
+      }
+      const summaryBytes = new TextEncoder().encode(JSON.stringify(record)).byteLength;
+      expect(8_000 * (summaryBytes + 1)).toBeLessThan(12 * 1024 * 1024);
+    }).pipe(TestClock.withLive, provide),
+  );
+
+  effectIt.effect('verifies exact owner pins in a legacy envelope without accepting invalid owner semantics', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const runId = 'old-native-history';
+      const bindingId = EffectString.repeat(64)('a');
+      const revision = EffectString.repeat(64)('b');
+      const inputUri = `${f.root}/durable/projects/test/ordinary-input.md`;
+      const rootUri = `${f.root}/durable/projects/test/ordinary-root.md`;
+      const input = f.content('ordinary_input', 'test');
+      const root = f.content('ordinary_root', 'test');
+      yield* f.save('durable/projects/test/ordinary-input.md', input);
+      yield* f.save('durable/projects/test/ordinary-root.md', root);
+      const intent: NativeWorkflowState['operations'][number]['intent'] = {
+        bindingId,
+        sourceRunId: runId,
+        operationId: 'prepare',
+        artifactKey: 'plan',
+        role: 'plan',
+        body: 'Pending native work.',
+        expectedRevision: null,
+        evidenceRefs: [{uri: inputUri, memoryId: 'tn_ordinary_input', revision}],
+      };
+      const plan = {
+        project: 'test',
+        featureId: 'old-fixture',
+        source: {root: {uri: rootUri, memoryId: 'tn_ordinary_root', revision}},
+      };
+      const state = {
+        format: 'threadnote-native-workflow',
+        stateVersion: 1,
+        executorVersion: 1,
+        runId,
+        bindingId,
+        generation: 'legacy',
+        project: 'test',
+        featureId: 'old-fixture',
+        profile: 'desktop',
+        operations: [{status: 'prepared', intent, intentDigest: nativeWorkflowIntentDigest(intent)}],
+        cycle: {
+          state: {plan},
+          plans: [plan],
+          snapshots: [{legacyReviewMetadata: EffectString.repeat(1_050_000)('x')}],
+        },
+      };
+      const directory = f.path.join(f.home, 'workflow-automations', 'native-v1');
+      yield* f.fs.makeDirectory(directory, {recursive: true});
+      const file = f.path.join(directory, `${runId}.json`);
+      const save = (value: unknown) =>
+        f.fs.writeFileString(
+          file,
+          encodeBoundedWorkflowJson(JSON.stringify(value), 'threadnote-native-workflow-state-gzip-v1'),
+        );
+      yield* save(state);
+      const strict = yield* readNativeWorkflowState(f.config, runId).pipe(Effect.result);
+      expect(Result.isFailure(strict)).toBe(true);
+      const inputRecord = parseMemoryDocument(inputUri, input);
+      const planRecord = parseMemoryDocument(rootUri, root);
+      if (inputRecord === undefined || planRecord === undefined) return yield* Effect.die('Invalid unit fixture.');
+      const subjects = [inputRecord, planRecord];
+      expect(yield* checkCorpusWorkflowProtection(f.config, subjects)).toEqual(new Set([inputUri, rootUri]));
+      yield* save({...state, operations: [{status: 'prepared', intent, intentDigest: revision}]});
+      const rejected = yield* checkCorpusWorkflowProtection(f.config, subjects).pipe(Effect.result);
+      expect(Result.isFailure(rejected) && rejected.failure.message).toContain('native-state-unreadable');
+      const reservation = {
+        intentDigest: revision,
+        rootUri,
+        operationStart: 2,
+        operationLimit: 3,
+        prefixDigest: nativeAuthoringPrefixDigest([
+          ...state.operations,
+          {intentDigest: nativeWorkflowIntentDigest({...intent, operationId: 'second'})},
+        ]),
+        journalBytesAtStart: 0,
+        stateBytesAtStart: 0,
+        reservedBytes: 1_024,
+      };
+      // The remaining operation is authentic, but it is only a prefix of the admitted state.
+      yield* save({...state, authoringSave: reservation});
+      const truncated = yield* checkCorpusWorkflowProtection(f.config, subjects).pipe(Effect.result);
+      expect(Result.isFailure(truncated) && truncated.failure.message).toContain('native-state-unreadable');
+    }).pipe(TestClock.withLive, provide),
+  );
+
+  effectIt.effect('groups three differently labeled records across pages for judgment', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const samples = [
+        [
+          'bootstrap',
+          '# Early check\n\nPolygon rendering worker validates a texture transform. Bootstrap pins the canvas settings.',
+        ],
+        [
+          'viewpoint',
+          '# Frame limits\n\nPolygon rendering worker validates a texture transform. Viewpoint keeps the clipping tolerance.',
+        ],
+        [
+          'migration',
+          '# Stable offsets\n\nPolygon rendering worker validates a texture transform. Migration records the historic rotation.',
+        ],
+        ['unrelated', '# Backup schedule\n\nAn archive service checks database volumes and disk usage.'],
+      ] as const;
+      for (const [topic, body] of samples) {
+        yield* f.save(`durable/projects/test/${topic}.md`, f.content(topic, 'test', body, {topic}));
+      }
+      const pages: CorpusInventory[] = [];
+      let continuation: string | undefined;
+      do {
+        const page = yield* buildCorpusInventory(f.config, {
+          callerCwd: f.home,
+          scope,
+          pageSize: 1,
+          ...(continuation === undefined ? {} : {continuation}),
+          priorRecords: EffectArray.flatMap(pages, item => item.records),
+        });
+        pages.push(page);
+        continuation = page.continuation;
+      } while (continuation !== undefined && pages.length < 10);
+      const cases = EffectArray.filter(
+        EffectArray.flatMap(pages, page => page.cases),
+        item => item.kind === 'overlap',
+      );
+      expect(cases).toHaveLength(1);
+      expect(cases[0]?.uris).toEqual(
+        EffectArray.map(
+          ['bootstrap', 'migration', 'viewpoint'],
+          topic => `${f.root}/durable/projects/test/${topic}.md`,
+        ),
+      );
+      expect(cases[0]?.details?.[0]).toContain('Review each source');
+      expect(
+        EffectArray.filter(
+          EffectArray.flatMap(pages, page => page.cases),
+          item => item.kind === 'duplicate',
+        ),
+      ).toEqual([]);
+    }).pipe(TestClock.withLive, provide),
+  );
+
+  effectIt.effect(
+    'fences late registry evidence, dependency links, and portable records and refuses incomplete proof',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture();
+        const path = (topic: string) => `${f.root}/durable/projects/test/${topic}.md`;
+        const evidence = f.content('evidence', 'test');
+        const dependency = f.content('dependency', 'test');
+        const portable = f.content('portable', 'test', '# Imported plan evidence', {
+          topic: 'portable-evidence-fixture',
+          visibility: 'external',
+          sourceAgentClient: 'threadnote-portable-plan',
+        });
+        yield* f.save('durable/projects/test/evidence.md', evidence);
+        yield* f.save('durable/projects/test/dependency.md', dependency);
+        yield* f.save('durable/projects/test/portable.md', portable);
+        const base = {
+          format: 'threadnote-native-workflow',
+          stateVersion: 2,
+          executorVersion: 1,
+          project: 'test',
+          featureId: 'fixture',
+          generation: 'test',
+          profile: 'desktop',
+          bindingId: EffectString.repeat(64)('a'),
+          operations: [],
+        } satisfies Omit<NativeWorkflowState, 'runId'>;
+        for (let index = 0; index < 35; index++) {
+          yield* writeNativeWorkflowState(f.config, {...base, runId: `a-fixture-${index}`}, null);
+        }
+        const runId = 'z-with-inputs';
+        const intent: NativeWorkflowState['operations'][number]['intent'] = {
+          operationId: 'prepare',
+          artifactKey: 'draft',
+          role: 'spec',
+          bindingId: base.bindingId,
+          sourceRunId: runId,
+          body: 'A pending workflow.',
+          expectedRevision: null,
+          evidenceRefs: [
+            {uri: path('past-evidence-location'), memoryId: 'tn_evidence', revision: EffectString.repeat(64)('b')},
+          ],
+          relations: [{type: 'depends_on', uri: path('dependency')}],
+        };
+        yield* writeNativeWorkflowState(
+          f.config,
+          {
+            ...base,
+            runId,
+            operations: [{status: 'prepared', intent, intentDigest: nativeWorkflowIntentDigest(intent)}],
+          },
+          null,
+        );
+        const report = yield* buildCorpusInventory(f.config, {callerCwd: f.home, scope});
+        expect(
+          EffectArray.map(
+            EffectArray.filter(report.records, record => record.protected),
+            record => record.uri,
+          ),
+        ).toEqual([path('dependency'), path('evidence'), path('portable')]);
+        const subject = parseMemoryDocument(path('evidence'), evidence);
+        if (subject === undefined) return yield* Effect.die('Invalid fixture record.');
+        expect((yield* checkCorpusWorkflowProtection(f.config, [subject])).has(subject.uri)).toBe(true);
+        yield* f.fs.writeFileString(
+          f.path.join(f.home, 'workflow-automations', 'native-v1', `${runId}.json`),
+          'Invalid fixture state.',
+        );
+        const guard = yield* checkCorpusWorkflowProtection(f.config, [subject]).pipe(Effect.result);
+        expect(Result.isFailure(guard) && guard.failure.message).toContain('native-state-unreadable');
+      }).pipe(TestClock.withLive, provide),
+  );
+
+  effectIt.effect('resumes exact discovery, counts invalid documents, and protects uncertain workflow records', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const first = 'durable/projects/uncatalogued/01.md';
+      const second = 'durable/projects/uncatalogued/02.md';
+      yield* f.save(first, f.content('one', 'uncatalogued'));
+      yield* f.save(second, f.content('two', 'uncatalogued'));
+      yield* f.save(
+        'durable/projects/uncatalogued/03.md',
+        f.content('workflow', 'uncatalogued', '# Live plan', {sourceAgentClient: 'threadnote'}),
+      );
+      yield* f.save('durable/projects/uncatalogued/04.md', 'Invalid memory header.');
+      yield* f.save('durable/projects/global/05.md', f.content('projectless'));
+      yield* f.save(
+        'durable/archived/uncatalogued/06.md',
+        f.content('history', 'uncatalogued', '# History', {status: 'archived'}),
+      );
+      const pages: CorpusInventory[] = [];
+      let continuation: string | undefined;
+      do {
+        const page = yield* buildCorpusInventory(f.config, {
+          callerCwd: f.home,
+          scope,
+          pageSize: 2,
+          ...(continuation === undefined ? {} : {continuation}),
+          priorRecords: EffectArray.flatMap(pages, item => item.records),
+        });
+        expect(page.records.length).toBeLessThanOrEqual(2);
+        pages.push(page);
+        continuation = page.continuation;
+      } while (continuation !== undefined && pages.length < 10);
+      expect(continuation).toBeUndefined();
+      expect(new Set(EffectArray.map(pages, page => page.revision)).size).toBe(1);
+      const records = EffectArray.flatMap(pages, page => page.records);
+      expect(records).toHaveLength(5);
+      expect(find(records, record => record.memoryId === 'tn_projectless')?.project).toBe('');
+      expect(find(records, record => record.memoryId === 'tn_history')?.status).toBe('archived');
+      expect(find(records, record => record.memoryId === 'tn_workflow')?.protected).toBe(true);
+      expect(find(records, record => record.memoryId === 'tn_one')?.title).toBe('Reviewed facts');
+      expect(EffectArray.flatMap(pages, page => page.gaps)).toContain(
+        'invalid-memory-record:durable/projects/uncatalogued/04.md',
+      );
+      expect(
+        find(
+          EffectArray.flatMap(pages, page => page.cases),
+          item => item.kind === 'duplicate',
+        )?.uris,
+      ).toEqual([`${f.root}/${first}`, `${f.root}/${second}`]);
+      expect(yield* f.store.read(f.location, `${f.root}/${first}`)).toBe(f.content('one', 'uncatalogued'));
+    }).pipe(TestClock.withLive, provide),
+  );
+
+  effectIt.effect('rejects a continuation issued before a canonical change', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      yield* f.save('durable/projects/test/01.md', f.content('one', 'test'));
+      yield* f.save('durable/projects/test/02.md', f.content('two', 'test'));
+      const args = {callerCwd: f.home, scope, pageSize: 1};
+      const first = yield* buildCorpusInventory(f.config, args);
+      if (first.continuation === undefined) return yield* Effect.die('Expected continuation.');
+      yield* f.save('durable/projects/test/03.md', f.content('three', 'test'));
+      const stale = yield* buildCorpusInventory(f.config, {...args, continuation: first.continuation}).pipe(
+        Effect.result,
+      );
+      expect(Result.isFailure(stale)).toBe(true);
+    }).pipe(TestClock.withLive, provide),
+  );
+
+  effectIt.effect('keeps incoming links valid after a verified relocation', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const from = `${f.root}/durable/projects/global/old.md`;
+      const to = `${f.root}/durable/projects/global/new.md`;
+      const missing = `${f.root}/durable/projects/global/missing.md`;
+      const record = f.content('moved_subject');
+      yield* f.save('durable/projects/global/new.md', record);
+      yield* recordMemoryRelocation(f.config, {fromUri: from, toUri: to, fromContent: record, toContent: record});
+      yield* f.save(
+        'durable/projects/global/incoming.md',
+        f.content('incoming', undefined, '# References', {
+          relations: [
+            {type: 'depends_on', uri: from},
+            {type: 'depends_on', uri: missing},
+          ],
+        }),
+      );
+      const report = yield* buildCorpusInventory(f.config, {callerCwd: f.home, scope});
+      expect(EffectArray.filter(report.cases, item => item.category === 'relation-target-missing')).toHaveLength(1);
+    }).pipe(TestClock.withLive, provide),
+  );
+
+  effectIt.effect('moves a registered worktree alias while preserving the old URI and avoiding collisions', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const primary = f.path.join(f.home, 'primary');
+      const alias = f.path.join(f.home, 'unconfigured-alias');
+      yield* f.fs.makeDirectory(primary);
+      yield* initialize(primary);
+      yield* f.fs.writeFileString(f.path.join(primary, 'evidence.md'), 'Verified main bytes.');
+      const head = yield* commit(primary);
+      yield* git(primary, ['worktree', 'add', '--quiet', '--detach', alias, head]);
+      yield* git(primary, ['switch', '--quiet', '-c', 'feature']);
+      yield* f.fs.writeFileString(f.path.join(primary, 'evidence.md'), 'Uncommitted topic bytes.');
+      yield* f.fs.writeFileString(
+        f.config.manifestPath,
+        `version: 1\nprojects:\n  - name: canonical\n    path: ${primary}\n    uri: threadnote://resources/repos/canonical\n    seed: []\n`,
+      );
+      const sourcePath = 'durable/projects/unconfigured-alias/01.md';
+      const targetPath = 'durable/projects/canonical/01.md';
+      const blockedPath = 'durable/projects/unconfigured-alias/collision.md';
+      const occupiedPath = 'durable/projects/canonical/collision.md';
+      const moved = f.content('alias', 'unconfigured-alias', undefined, {visibility: 'personal', topic: 'verified'});
+      const blocked = f.content('blocked', 'unconfigured-alias', 'The existing move source.', {
+        visibility: 'personal',
+        topic: 'blocked',
+      });
+      const occupant = f.content('occupant', 'canonical', 'The original destination.', {
+        visibility: 'personal',
+        topic: 'occupied',
+      });
+      yield* f.save(sourcePath, moved);
+      yield* f.save(blockedPath, blocked);
+      yield* f.save(occupiedPath, occupant);
+      yield* f.save('durable/projects/missing/02.md', f.content('missing', 'missing'));
+      const report = yield* buildCorpusInventory(f.config, {callerCwd: alias, scope});
+      const source = report.sources[0];
+      if (source === undefined) return yield* Effect.die('Expected configured source.');
+      expect(report.sources).toHaveLength(1);
+      expect(source).toMatchObject({project: 'canonical', root: primary, ref: 'refs/heads/main', commit: head});
+      expect(yield* readCorpusSourceFile(source, 'evidence.md')).toBe('Verified main bytes.');
+      expect(report.gaps).toContain('source-authority-unavailable:missing');
+      const enterMove = (relative: string) =>
+        Effect.gen(function* () {
+          const candidate = find(
+            report.cases,
+            item => item.kind === 'move' && item.uris[0] === `${f.root}/${relative}`,
+          );
+          if (candidate === undefined) return yield* Effect.die('Expected a project move case.');
+          expect(candidate.destination).toBe('canonical');
+          return yield* applyCorpusDecision(f.config, {
+            runId: 'project-move',
+            case: candidate,
+            inventory: report,
+            scope,
+            callerCwd: alias,
+            decision: {
+              action: 'move',
+              caseId: candidate.id,
+              evidenceRevision: candidate.revision,
+              destination: 'canonical',
+              support: [],
+              rationale: 'The registered worktree uses the canonical project.',
+            },
+          });
+        });
+      const conflict = yield* Effect.flip(enterMove(blockedPath));
+      expect(conflict).toMatchObject({message: expect.stringContaining('destination was already occupied')});
+      expect(yield* readCorpusResource(f.config, `${f.root}/${blockedPath}`)).toBe(blocked);
+      expect(yield* readCorpusResource(f.config, `${f.root}/${occupiedPath}`)).toBe(occupant);
+      const oldUri = `${f.root}/${sourcePath}`;
+      const targetUri = `${f.root}/${targetPath}`;
+      const oldLink = yield* resolveCorpusMemoryLink(f.config, oldUri);
+      if (!('path' in oldLink)) return yield* Effect.die('Expected the original Markdown link.');
+      const result = yield* enterMove(sourcePath);
+      expect(result).toMatchObject({status: 'applied', uris: [targetUri]});
+      expect(yield* readCorpusResource(f.config, oldUri)).toBeUndefined();
+      const relocated = yield* readMemoryWithRelocations(f.config, oldUri);
+      expect(relocated).toMatchObject({
+        canonicalUri: targetUri,
+        requestedUri: oldUri,
+        memoryId: 'tn_alias',
+        relocationDepth: 1,
+      });
+      expect(parseMemoryDocument(targetUri, relocated.content)?.metadata).toMatchObject({
+        project: 'canonical',
+        memoryId: 'tn_alias',
+      });
+      expect(parseMemoryDocument(targetUri, relocated.content)?.body).toBe(parseMemoryDocument(oldUri, moved)?.body);
+      const targetLink = yield* resolveCorpusMemoryLink(f.config, targetUri);
+      const localFile = f.path.join(f.home, 'data', 'local', 'user', 'tester', 'memories', targetPath);
+      expect(targetLink).toMatchObject({path: localFile});
+      expect(renderCorpusMemoryLink(targetLink)).toBe(`[01](<${localFile}>)`);
+      expect(yield* f.fs.readFileString(localFile)).toBe(relocated.content);
+      expect(yield* f.fs.exists(oldLink.path)).toBe(false);
+      yield* commit(primary);
+      yield* git(primary, ['branch', '-f', 'main', 'HEAD']);
+      expect(yield* verifyCorpusSource(source)).toBe(false);
+    }).pipe(TestClock.withLive, provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('distinguishes confirmed path absence from an unverified repository for each citation', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const primary = f.path.join(f.home, 'primary');
+      yield* f.fs.makeDirectory(primary);
+      yield* initialize(primary);
+      const relative = 'removed.ts';
+      const file = f.path.join(primary, relative);
+      const capture = 'export const old = true;\n';
+      yield* f.fs.writeFileString(file, capture);
+      const previous = yield* commit(primary);
+      const identity = yield* resolveRepositoryIdentity(primary);
+      yield* f.fs.remove(file);
+      const expectedMain = yield* commit(primary);
+      yield* git(primary, ['switch', '--quiet', '-c', 'feature']);
+      yield* f.fs.writeFileString(file, 'export const onlyInFeature = true;\n');
+      yield* f.fs.writeFileString(
+        f.config.manifestPath,
+        `version: 1\nprojects:\n  - name: canonical\n    path: ${primary}\n    uri: threadnote://resources/repos/canonical\n    seed: []\n`,
+      );
+      const makeCitation = (repositoryId: string) =>
+        createMemoryCodeCitation({
+          extractorSet: 'test',
+          fileContentHash: {algorithm: 'sha256', value: sha256HexSync(capture)},
+          path: relative,
+          repositoryId,
+          repositoryIdentityKind: 'local',
+          sourceCommit: previous,
+          sourceDirty: false,
+          sourceSnapshotId: `cgsn_${EffectString.repeat(40)('a')}`,
+          target: {kind: 'file'},
+          version: 1,
+        });
+      const missing = makeCitation(identity.repositoryId);
+      const unverified = makeCitation(EffectString.repeat(64)('b'));
+      const memory = formatMemoryDocument(
+        'MEMORY',
+        {
+          kind: 'durable',
+          schemaVersion: 5,
+          memoryId: 'tn_citation_evidence',
+          topic: 'cited',
+          project: 'canonical',
+          status: 'active',
+          sourceAgentClient: 'test',
+          timestamp: '2026-10-03T15:00:00.000Z',
+          codeCitations: [missing, unverified],
+        },
+        '# Verified fixture\n\nThe old file held the original fact.',
+      );
+      yield* f.save('durable/projects/canonical/cited.md', memory);
+      const report = yield* buildCorpusInventory(f.config, {callerCwd: primary, scope});
+      const missingCase = find(report.cases, item => item.category === 'citation-missing');
+      const unknownCase = find(report.cases, item => item.category === 'citation-unknown');
+      expect(missingCase?.citationId).toBe(missing.id);
+      expect(missingCase?.details?.[0]).toContain(expectedMain);
+      expect(missingCase?.details?.[0]).toContain(relative);
+      expect(missingCase?.sourcePath).toBeUndefined();
+      expect(unknownCase?.citationId).toBe(unverified.id);
+      expect(unknownCase?.details?.[0]).toContain('does not match the citation repository');
+      expect(unknownCase?.sourcePath).toBeUndefined();
+      expect(report.gaps).toContain('citation-coverage:canonical');
+    }).pipe(TestClock.withLive, provide),
+  );
+
+  effectIt.effect('reads a selected team from the committed snapshot without a local mirror', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const team = f.path.join(f.home, 'team');
+      const directory = f.path.join(team, 'durable', 'projects', 'test');
+      yield* f.fs.makeDirectory(directory, {recursive: true});
+      yield* initialize(team);
+      const content = f.content('shared', 'test');
+      const file = f.path.join(directory, 'memory.md');
+      yield* f.fs.writeFileString(file, content);
+      const head = yield* commit(team);
+      yield* f.fs.writeFileString(file, 'Uncommitted dirt.');
+      const share = f.path.join(f.home, 'share');
+      yield* f.fs.makeDirectory(share);
+      yield* f.fs.writeFileString(
+        f.path.join(share, 'teams.json'),
+        JSON.stringify({version: 1, teams: {team: {remote: 'local-only', worktree: team}}}),
+      );
+      const report = yield* buildCorpusInventory(f.config, {callerCwd: f.home, scope: {projects: [], teams: ['team']}});
+      expect(report.teamRevisions).toEqual({team: head});
+      expect(report.records).toHaveLength(1);
+      const record = report.records[0];
+      expect(record.sharedTeam).toBe('team');
+      expect(record.contentHash).toMatch(/^[0-9a-f]{64}$/u);
+      expect(find(report.cases, item => item.kind === 'publish')?.destination).toBe('team');
+      expect(yield* readCorpusTeamRecord(f.config, 'team', head, record.uri)).toBe(content);
+      yield* commit(team);
+      expect(yield* readCorpusTeamRecord(f.config, 'team', head, record.uri)).toBeUndefined();
+    }).pipe(TestClock.withLive, provide),
+  );
+});
