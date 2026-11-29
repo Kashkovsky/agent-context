@@ -151,7 +151,7 @@ const makeWindowsGoScratch = Effect.fn('semantic.makeWindowsGoScratch')(function
 ) {
   const crypto = yield* Effect.serviceOption(SecureRandom.SecureRandom);
   if (Option.isNone(crypto)) return yield* fail();
-  const name = 'go-' + sha256HexSync(yield* crypto.value.randomBytes(16)).slice(0, 32);
+  const name = 'go-' + EffectString.slice(0, 32)(sha256HexSync(yield* crypto.value.randomBytes(16)));
   const parent = yield* Effect.acquireRelease(
     Effect.try({try: () => runtimeProvisionPrivateWriterDirectory(path), catch: fail}),
     directory => Effect.sync(() => runtimeClosePrivateWriterDirectory(directory)),
