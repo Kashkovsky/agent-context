@@ -8,7 +8,11 @@ import {LocalModelCatalog} from '@threadnote/inference/models/catalog';
 import {LocalModelStore} from '@threadnote/inference/models/store';
 import {LocalModelRuntime} from '@threadnote/inference/engine/local-model-runtime';
 import {SystemInfo} from '@threadnote/platform/system';
-import {CORPUS_MAX_PACKET_BYTES, type CorpusEvidence} from '../../src/memory/context/corpus_contract.js';
+import {
+  CORPUS_MAX_PACKET_BYTES,
+  corpusWorkerGrammar,
+  type CorpusEvidence,
+} from '../../src/memory/context/corpus_contract.js';
 import type {CorpusCase, CorpusRecord} from '../../src/memory/context/corpus_inventory.js';
 import {
   corpusGrantAllows,
@@ -57,6 +61,15 @@ const decision = (caseId: string) => ({
 const grant = {version: 1 as const, endpoint: 'https://example.test/v1', model: 'cheap', scopes: [{project: 'demo'}]};
 
 describe('bounded corpus judgment', () => {
+  it('allows publication proposals with or without edits in the local grammar', () => {
+    const {oneOf} = corpusWorkerGrammar(['defer', 'propose-publication'], [fragment.id]);
+    expect(oneOf).toHaveLength(2);
+    expect(oneOf[0].properties.action.enum).toEqual(['defer', 'propose-publication']);
+    expect(oneOf[0].required).not.toContain('sectionEdits');
+    expect(oneOf[1].properties.action.enum).toEqual(['propose-publication']);
+    expect(oneOf[1].required).toContain('sectionEdits');
+  });
+
   it('accepts only grounded section operations from the selected revision', () => {
     const rewrite = {
       ...decision(candidate.id),

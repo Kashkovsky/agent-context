@@ -44,7 +44,7 @@ export const CorpusWorkerDecisionSchema = Schema.Struct({
 export function corpusWorkerGrammar(actions: readonly CorpusDecision['action'][], evidenceIds: readonly string[]) {
   const needsEdits = (action: CorpusDecision['action']) => action === 'consolidate' || action === 'rewrite';
   const simple = EffectArray.filter(actions, action => !needsEdits(action));
-  const edits = EffectArray.filter(actions, needsEdits);
+  const edits = EffectArray.filter(actions, action => needsEdits(action) || action === 'propose-publication');
   const support = {type: 'array', maxItems: 32, items: {type: 'string', enum: evidenceIds}};
   const sectionEdits = {
     type: 'array',

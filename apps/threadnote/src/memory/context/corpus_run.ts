@@ -949,11 +949,13 @@ export const corpusRunStatus = Effect.fn('corpus.status')(function* (
       Effect.gen(function* () {
         const resultUris = EffectArray.flatten(
           yield* Effect.forEach(results, item =>
-            item.operationId
-              ? readCorpusOperationDestinations(config, candidate, item.operationId).pipe(
-                  Effect.orElseSucceed(() => []),
-                )
-              : Effect.succeed(item.uris ?? []),
+            item.uris !== undefined
+              ? Effect.succeed(item.uris)
+              : item.operationId
+                ? readCorpusOperationDestinations(config, candidate, item.operationId).pipe(
+                    Effect.orElseSucceed(() => []),
+                  )
+                : Effect.succeed([]),
           ),
         );
         const uris = [...new Set(resultUris.length ? resultUris : candidate.uris)];
