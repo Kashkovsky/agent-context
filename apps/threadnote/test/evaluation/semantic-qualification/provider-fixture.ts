@@ -28,6 +28,7 @@ import {
 import {LspFault} from '../../../src/semantic/lsp_transport.js';
 import {verifyNativeTypeScriptAsset} from '@threadnote/graph/typescript_runtime';
 import {nativeTypeScriptAssetPins} from '@threadnote/graph/typescript_native_asset_pins';
+import {goToolPath} from '../../../src/semantic/providers/go.js';
 import {makeJavaPreparation} from '../../../src/semantic/providers/java.js';
 import {
   javaRuntimePinsForHost,
@@ -126,7 +127,7 @@ export async function readProviderInputs(file: string) {
   if (input.language === 'go') {
     assert.equal(hash(await readFile(input.executable)), input.executableDigest, 'Pinned Go provider bytes');
     assert.equal(
-      hash(await readFile(join(input.sdkDirectory, 'bin/go'))),
+      hash(await readFile(goToolPath(input.sdkDirectory))),
       input.goExecutableDigest,
       'Pinned Go tool bytes',
     );

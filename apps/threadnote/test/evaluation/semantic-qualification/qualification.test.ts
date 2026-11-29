@@ -669,11 +669,12 @@ describe('final combined qualification preparation', () => {
       const sdkDirectory = join(directory, 'sdk');
       await mkdir(join(sdkDirectory, 'bin'), {recursive: true});
       const executable = join(directory, 'gopls');
+      const toolMember = process.platform === 'win32' ? 'bin/go.exe' : 'bin/go';
       const providerNotice = join(directory, 'gopls-LICENSE');
       const sdkNotice = join(sdkDirectory, 'LICENSE');
       const version = 'go1.27.3\ntime fixed\n';
       await writeFile(executable, 'inert provider bytes');
-      await writeFile(join(sdkDirectory, 'bin/go'), 'inert Go tool bytes');
+      await writeFile(join(sdkDirectory, toolMember), 'inert Go tool bytes');
       await writeFile(join(sdkDirectory, 'VERSION'), version);
       await writeFile(providerNotice, 'provider notice fixture');
       await writeFile(sdkNotice, 'SDK notice fixture');
@@ -681,7 +682,7 @@ describe('final combined qualification preparation', () => {
       const sdkTreeDigest = hash(
         JSON.stringify([
           ['bin', 'directory'],
-          ['bin/go', hash('inert Go tool bytes')],
+          [toolMember, hash('inert Go tool bytes')],
           ['LICENSE', hash('SDK notice fixture')],
           ['VERSION', hash(version)],
         ]),
@@ -724,7 +725,7 @@ describe('final combined qualification preparation', () => {
       await writeFile(providerNotice, 'changed provider notice');
       await expect(readProviderInputs(file)).rejects.toThrow('Exact local notice bytes');
       await writeFile(providerNotice, 'provider notice fixture');
-      await writeFile(join(sdkDirectory, 'bin/go'), 'changed Go tool');
+      await writeFile(join(sdkDirectory, toolMember), 'changed Go tool');
       await expect(readProviderInputs(file)).rejects.toThrow('Pinned Go tool bytes');
     } finally {
       await rm(directory, {recursive: true, force: true});
