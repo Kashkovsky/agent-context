@@ -719,11 +719,9 @@ export const makeSemanticAgentChanges = Effect.fn('semantic.agentChanges')(funct
       const initiatingView = retained.proposal.evidence.observation;
       const initiatingKey = observationKey(initiatingView);
       const targets = retained.proposal.targets;
-      const canCloseWithTarget =
-        initiatingView.provider.id === 'jdtls' ||
-        (Native.runtimePlatform === 'win32' &&
-          request.action === 'resolve-for-writer' &&
-          initiatingView.provider.id === 'typescript-native');
+      const windowsNativeTypeScript =
+        Native.runtimePlatform === 'win32' && initiatingView.provider.id === 'typescript-native';
+      const canCloseWithTarget = initiatingView.provider.id === 'jdtls' || windowsNativeTypeScript;
       const closingTarget =
         canCloseWithTarget && initiatingView.view.kind === 'disk'
           ? Option.getOrUndefined(
@@ -734,11 +732,13 @@ export const makeSemanticAgentChanges = Effect.fn('semantic.agentChanges')(funct
               ),
             )
           : undefined;
+      const targetOrder = closingTarget
+        ? [...EffectArray.filter(targets, item => item !== closingTarget), closingTarget]
+        : targets;
+      const targetConflicts = new Map<(typeof targets)[number], string>();
       let initiatingViewChecked = false;
       {
-        for (const target of closingTarget
-          ? [...EffectArray.filter(targets, item => item !== closingTarget), closingTarget]
-          : targets) {
+        for (const target of targetOrder) {
           const uri = target.observation.uri;
           const checked = yield* Effect.gen(function* () {
             if (target.precondition.sourceKind === 'disk') {
@@ -770,9 +770,15 @@ export const makeSemanticAgentChanges = Effect.fn('semantic.agentChanges')(funct
             const current = yield* coordinator.observe(target.observation, request.milliseconds);
             return !current || observationKey(current) !== observationKey(target.observation) ? 'view-stale' : null;
           }).pipe(Effect.orElseSucceed(() => 'source-unavailable'));
-          if (checked) conflicts.push({uri, reason: checked});
+          if (checked) targetConflicts.set(target, checked);
           else if (target === closingTarget) initiatingViewChecked = true;
         }
+      }
+      // Public Windows conflicts keep proposal order even when the initiating target is verified last.
+      const conflictOrder = windowsNativeTypeScript && request.action !== 'resolve-for-writer' ? targets : targetOrder;
+      for (const target of conflictOrder) {
+        const reason = targetConflicts.get(target);
+        if (reason) conflicts.push({uri: target.observation.uri, reason});
       }
       // Reuse the full closing observation only after the exact initiating target passes every check.
       if (!initiatingViewChecked) {

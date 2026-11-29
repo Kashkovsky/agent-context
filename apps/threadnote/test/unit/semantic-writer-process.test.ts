@@ -1589,8 +1589,21 @@ effectIt.effect.skipIf(process.platform !== 'win32')(
       refuseObservation = true;
       expect(yield* changes.execute({...resolve, action: 'resolve-for-writer'})).toMatchObject({status: 'stale'});
       expect(observations).toBe(3);
-      expect(yield* changes.execute({...resolve, action: 'preflight'})).toMatchObject({status: 'ok'});
-      expect(observations).toBe(5);
+      observations = 0;
+      const status = {...resolve, action: 'status' as const};
+      expect(yield* changes.execute(status)).toMatchObject({status: 'ok', applicable: false});
+      expect(observations).toBe(1);
+      refuseObservation = true;
+      expect(yield* changes.execute(status)).toMatchObject({
+        status: 'stale',
+        conflicts: [{uri: observed.uri, reason: 'view-stale'}],
+      });
+      expect(observations).toBe(3);
+      expect(yield* changes.execute({...resolve, action: 'preflight'})).toMatchObject({
+        status: 'ok',
+        applicable: false,
+      });
+      expect(observations).toBe(4);
       expect(yield* f.fs.readFileString(f.path.join(f.sourceRoot, '0.ts'))).toBe(text);
     }).pipe(
       TestClock.withLive,
