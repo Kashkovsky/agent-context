@@ -63,6 +63,7 @@ import {ReadyRecallReadWorkerAdmission} from '../../src/recall/ready_read_bounda
 import {loadRecallIndexData} from '@threadnote/recall/index';
 import {
   contextBriefNativeReadResponseSchema,
+  CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS,
   prestartContextBriefNativeReadWorkers,
 } from '../../src/context_brief/native_read_boundary.js';
 import {CONTEXT_BRIEF_NATIVE_READ_WORKER_ARGUMENT} from '../../src/worker_protocol.js';
@@ -449,6 +450,7 @@ const memoryContextFixture = Effect.gen(function* () {
     readonly stdout?: string;
     readonly error?: CommandExecutionError;
     readonly elapsedMs: number;
+    readonly graphStatusObserved: boolean;
   }[] = [];
   const observedCommand = CommandExecutor.of({
     ...command,
@@ -456,17 +458,35 @@ const memoryContextFixture = Effect.gen(function* () {
       const observed =
         args.includes(CONTEXT_BRIEF_NATIVE_READ_WORKER_ARGUMENT) && options?.env?.THREADNOTE_HOME === home;
       const startedAt = performance.now();
-      return command.execute(executable, args, options).pipe(
+      let graphStatusObserved = false;
+      const observedOptions = !observed
+        ? options
+        : {
+            ...options,
+            onStdoutLine: (line: string) => {
+              if (line === CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS) graphStatusObserved = true;
+              options?.onStdoutLine?.(line);
+            },
+          };
+      return command.execute(executable, args, observedOptions).pipe(
         Effect.tap(reply =>
           Effect.sync(() => {
             if (observed && nativeReadReplies.length < 8)
-              nativeReadReplies.push({stdout: reply.stdout, elapsedMs: Math.round(performance.now() - startedAt)});
+              nativeReadReplies.push({
+                stdout: reply.stdout,
+                elapsedMs: Math.round(performance.now() - startedAt),
+                graphStatusObserved,
+              });
           }),
         ),
         Effect.tapError(error =>
           Effect.sync(() => {
             if (observed && nativeReadReplies.length < 8)
-              nativeReadReplies.push({error, elapsedMs: Math.round(performance.now() - startedAt)});
+              nativeReadReplies.push({
+                error,
+                elapsedMs: Math.round(performance.now() - startedAt),
+                graphStatusObserved,
+              });
           }),
         ),
       );
@@ -579,7 +599,7 @@ const memoryContextFixture = Effect.gen(function* () {
   const run = method('run');
   const other = method('other');
   let renamed = false;
-  let expectedSource = source(43);
+  let expectedSource = source(42);
   let closingReply: Observation | undefined;
   let definitionRange = {
     start: {line: run.span.line - 1, character: run.span.column - 1},
@@ -623,7 +643,20 @@ const memoryContextFixture = Effect.gen(function* () {
         Effect.sync(() => {
           compilerCalls++;
           lastKnowledge = knowledge;
-          expect(knowledge.binding?.scope).toBe('document');
+          expect(
+            knowledge.binding?.scope,
+            knowledge.binding === null
+              ? JSON.stringify({
+                  attempt: compilerCalls,
+                  gaps: knowledge.gaps,
+                  reads: EffectArray.map(nativeReadReplies, ({elapsedMs, error, graphStatusObserved}) => ({
+                    elapsedMs,
+                    outcome: error?._tag ?? 'reply',
+                    graphStatusObserved,
+                  })),
+                })
+              : undefined,
+          ).toBe('document');
           expect(knowledge.memorySelection?.scope).toBe('symbol-and-file');
           if (renamed) expect(knowledge.memorySelection?.nodeId).not.toBe(run.id);
           else expect(knowledge.memorySelection?.nodeId).toBe(run.id);
@@ -742,7 +775,8 @@ const memoryContextFixture = Effect.gen(function* () {
     expect(compilerCalls).toBeGreaterThan(0);
   });
   const update = Effect.gen(function* () {
-    yield* fs.writeFileString(file, source(43));
+    expectedSource = source(43);
+    yield* fs.writeFileString(file, expectedSource);
     yield* commit;
     yield* publish;
   });
@@ -1081,7 +1115,6 @@ native(effectIt.layer(contextWorkerBundleLayer))('semantic context with canonica
     () =>
       Effect.gen(function* () {
         const f = yield* memoryContextFixture;
-        yield* f.update;
         yield* f.prepareMemory;
         const empty = yield* f.ask;
         expect(empty.knowledge.brief?.durableDecisions ?? []).toEqual([]);

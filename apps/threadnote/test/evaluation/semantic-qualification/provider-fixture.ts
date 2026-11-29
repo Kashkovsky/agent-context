@@ -1250,7 +1250,8 @@ export async function runProviderActionPreview(
       assert.equal(await readFile(join(project, name), 'utf8'), text, 'Action reads/preparation must not mutate disk');
   };
   const callMcp = async (name: string, request: object) => {
-    const transportMilliseconds = name === 'semantic_change_prepare' ? actionMilliseconds + 5000 : 15000;
+    const transportMilliseconds =
+      name === 'semantic_change_prepare' || name === 'semantic_query' ? actionMilliseconds + 5000 : 15000;
     const response = await within(
       client.callTool(
         {name, arguments: {request, ...(name === 'semantic_query' ? {responseFormat: 'dual'} : {})}},
@@ -1286,7 +1287,7 @@ export async function runProviderActionPreview(
   for (const channel of ['cli', 'mcp'] as const) {
     const query = {
       callerCwd: project,
-      milliseconds: 10000,
+      milliseconds: actionMilliseconds,
       maxBytes: 8192,
       language: input.language,
       file,
