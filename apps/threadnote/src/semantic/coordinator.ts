@@ -119,7 +119,7 @@ import {
   javaRuntimeSetupAction,
   makeJavaRuntime,
 } from './providers/java_runtime.js';
-import {makeGoProject, makeGoSession, goProviderVersion, goRuntimePinsForHost} from './providers/go.js';
+import {makeGoProject, makeGoSession, goProviderVersion, goRuntimePinsForHost, goScratchRoot} from './providers/go.js';
 import {makeRustProject, makeRustSession, rustProviderVersion, rustRuntimePinsForHost} from './providers/rust.js';
 import {fromPromiseInterruptible} from '@threadnote/platform/errors';
 import {
@@ -647,7 +647,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                       project,
                       worktree,
                       sdk: candidate.sdkDirectory,
-                      privateDirectory: path.join(home, 'semantic', 'environments'),
+                      privateDirectory: path.join(home, 'semantic', goScratchRoot),
                       windowsOwner: {wireState, unknown: startupBinding.cleanupUnknown},
                     }).pipe(Effect.timeout(10000), Effect.provideService(CommandExecutor, command))
                   : yield* makeRustProject({

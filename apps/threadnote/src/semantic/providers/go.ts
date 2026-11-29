@@ -10,6 +10,7 @@ import {
   runtimePlatform,
   runtimeNativePlatformTarget,
   platformPathFor,
+  RuntimeWriterFault,
   runtimeClosePrivateWriterDirectory,
   runtimeCreateWindowsPrivateScratch,
   runtimeProvisionPrivateWriterDirectory,
@@ -139,11 +140,19 @@ export const goEnvironment = (
       : {}),
   };
 };
+export const goScratchRoot = runtimePlatform === 'win32' ? 'go-scratch-v1' : 'environments';
 const privateChildren = ['home', 'gopath', 'modules', 'cache', 'config', 'tmp'] as const;
 interface GoWindowsOwner {
   readonly wireState: {readonly attempted: boolean; readonly finish?: LspWire['finish']};
   readonly unknown: () => boolean;
 }
+
+// A typed disposal refusal retains scratch state. The session still retires its independent process owner.
+const releaseScratch = (close: () => void) =>
+  Effect.try({try: close, catch: error => error}).pipe(
+    Effect.catchIf(Schema.is(RuntimeWriterFault), () => Effect.void),
+    Effect.orDie,
+  );
 
 const makeWindowsGoScratch = Effect.fn('semantic.makeWindowsGoScratch')(function* (
   path: string,
@@ -154,7 +163,7 @@ const makeWindowsGoScratch = Effect.fn('semantic.makeWindowsGoScratch')(function
   const name = 'go-' + EffectString.slice(0, 32)(sha256HexSync(yield* crypto.value.randomBytes(16)));
   const parent = yield* Effect.acquireRelease(
     Effect.try({try: () => runtimeProvisionPrivateWriterDirectory(path), catch: fail}),
-    directory => Effect.sync(() => runtimeClosePrivateWriterDirectory(directory)),
+    directory => releaseScratch(() => runtimeClosePrivateWriterDirectory(directory)),
   );
   const scratch = yield* Effect.acquireRelease(
     Effect.try({try: () => runtimeCreateWindowsPrivateScratch(parent, name, privateChildren), catch: fail}),
@@ -166,8 +175,8 @@ const makeWindowsGoScratch = Effect.fn('semantic.makeWindowsGoScratch')(function
           owner !== undefined &&
           !owner.unknown() &&
           (receipt ? receipt.drained && receipt.stdioClosed : !owner.wireState.attempted);
-        yield* Effect.sync(() => directory.close(drained));
-      }).pipe(Effect.ensuring(Effect.sync(() => directory.close(false)))),
+        yield* releaseScratch(() => directory.close(drained));
+      }).pipe(Effect.ensuring(releaseScratch(() => directory.close(false)))),
   );
   return scratch.path;
 });

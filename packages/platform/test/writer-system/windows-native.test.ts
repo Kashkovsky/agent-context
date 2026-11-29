@@ -1073,21 +1073,30 @@ it.skipIf(!windows)(
             }
           }
 
-          const replaced = runtimeCreateWindowsPrivateScratch(facade, 'go-replaced', ['cache']);
-          const original = path.join(replaced.path, 'cache');
-          const moved = path.join(path.dirname(replaced.path), 'go-replaced-original');
-          native.writeFileSync(path.join(original, 'original'), 'original');
-          privateClose.afterScratchListing = () => {
-            native.renameSync(original, moved);
-            native.mkdirSync(original);
-            native.writeFileSync(path.join(original, 'replacement'), 'replacement');
-          };
-          try {
-            expect(() => replaced.close(true)).toThrow(RuntimeWriterFault);
-            expect(native.readFileSync(path.join(original, 'replacement'), 'utf8')).toBe('replacement');
-            expect(native.readFileSync(path.join(moved, 'original'), 'utf8')).toBe('original');
-          } finally {
-            privateClose.afterScratchListing = undefined;
+          for (const timing of ['before-listing', 'after-listing'] as const) {
+            const replaced = runtimeCreateWindowsPrivateScratch(facade, 'go-replaced-' + timing, ['cache']);
+            const original = path.join(replaced.path, 'cache');
+            const moved = path.join(path.dirname(replaced.path), 'go-original-' + timing);
+            native.writeFileSync(path.join(original, 'original'), 'original');
+            const replace = () => {
+              native.renameSync(original, moved);
+              const current = runtimeOpenPrivateWriterDirectory(replaced.path);
+              try {
+                runtimeClosePrivateWriterDirectory(runtimeOpenPrivateWriterChild(current, 'cache', true));
+              } finally {
+                runtimeClosePrivateWriterDirectory(current);
+              }
+              native.writeFileSync(path.join(original, 'replacement'), 'replacement');
+            };
+            try {
+              if (timing === 'before-listing') replace();
+              else privateClose.afterScratchListing = replace;
+              expect(() => replaced.close(true)).toThrow(RuntimeWriterFault);
+              expect(native.readFileSync(path.join(original, 'replacement'), 'utf8')).toBe('replacement');
+              expect(native.readFileSync(path.join(moved, 'original'), 'utf8')).toBe('original');
+            } finally {
+              privateClose.afterScratchListing = undefined;
+            }
           }
 
           const child = runtimeOpenPrivateWriterChild(facade, 'facade', true);
