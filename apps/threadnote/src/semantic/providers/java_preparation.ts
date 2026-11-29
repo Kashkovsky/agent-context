@@ -10,6 +10,7 @@ import {JavaPreparationDiagnostic, LspFault} from '../lsp_transport.js';
 import {wellFormed} from '../provider.js';
 import {
   isJavaPreparationRuntime,
+  javaRuntimeProjectSdkCheck,
   makeJavaPreparationClient,
   type JavaPreparationRuntime,
   type JavaWorkspace,
@@ -985,10 +986,12 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
       }
       yield* verifyInventory;
     });
+    const projectSdkDigest = model.javaSdkDigest;
     const verifySdk = Effect.gen(function* () {
-      if ((yield* semanticSdkDigest(selected.javaHome)) !== model.javaSdkDigest) return yield* fail();
+      if ((yield* semanticSdkDigest(selected.javaHome)) !== projectSdkDigest) return yield* fail();
     }).pipe(Effect.asVoid);
-    const verifyFingerprints = (sdk: typeof verifySdk) =>
+    type SdkCheck = Effect.Effect<void, unknown, EffectDigest.Digest | FileSystem.FileSystem | Path.Path>;
+    const verifyFingerprints = (sdk: SdkCheck) =>
       Effect.gen(function* () {
         if ((yield* semanticTreeDigest(selected.worktree)) !== model.sourceDigest) return yield* fail();
         yield* sdk;
@@ -996,11 +999,12 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
     const verifyUsing = <E = never, R = never>(
       sdk: typeof verifySdk,
       inspectProjection: Effect.Effect<void, E, R> = Effect.void,
+      openingSdk: SdkCheck = sdk,
     ) =>
       Effect.gen(function* () {
         for (const owner of owners) yield* owner.verify;
         yield* verifyArtifacts;
-        yield* verifyFingerprints(sdk);
+        yield* verifyFingerprints(openingSdk);
         for (const owner of rootOwners) yield* owner.verify;
         for (const root of absentSourceRoots) yield* absent(root);
         const encoding = yield* verifyJavaSourceEncoding(selected.project, sourceRoots);
@@ -1041,6 +1045,11 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
       verifySource,
       verifyWithOwnedProjection: <E, R>(inspection: Effect.Effect<void, E, R>) =>
         verifyUsing(verifySdk, inspection).pipe(Effect.asVoid),
+      verifyWithRuntimeProjection: <E, R>(runtime: object, inspection: Effect.Effect<void, E, R>) => {
+        const opening = javaRuntimeProjectSdkCheck(runtime, selected.javaHome, projectSdkDigest);
+        // The runtime verifies the same project SDK at the opening boundary. The closing read stays independent.
+        return opening && verifyUsing(verifySdk, inspection, opening).pipe(Effect.asVoid);
+      },
     });
   },
   effect =>

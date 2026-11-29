@@ -6,6 +6,7 @@ import * as EffectArray from 'effect/Array';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import {Context, Deferred, Effect, Exit, Fiber, FileSystem, Layer, Order, Path, Schema, Stream} from 'effect';
+import {Digest as EffectDigest} from 'effect/crypto';
 import {TestClock} from 'effect/testing';
 import {unzipSync} from 'fflate';
 import fc from 'fast-check';
@@ -15,7 +16,7 @@ import * as lsp from '../../src/semantic/lsp_transport.js';
 import {makeJavaAnalysis, type JavaAnalysisOptions} from '../../src/semantic/providers/java.js';
 import {semanticTreeDigest} from '../../src/semantic/fingerprint.js';
 import * as fingerprints from '../../src/semantic/fingerprint.js';
-import {loadJavaPreparedModel} from '../../src/semantic/providers/java_preparation.js';
+import {javaPreparedModelJson, loadJavaPreparedModel} from '../../src/semantic/providers/java_preparation.js';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {SemanticActionChoice} from '../../src/semantic/action_choices.js';
@@ -23,6 +24,7 @@ import {Observation} from '@threadnote/semantic/contracts';
 import {
   makeLspSession,
   makeSemanticNotifications,
+  SemanticJavaRuntimeVerifier,
   type LspDiagnosticRequest,
   type LspSessionPolicy,
 } from '../../src/semantic/provider.js';
@@ -383,26 +385,30 @@ describe('Java request diagnostics', () => {
     effectIt.effect('encloses owned projection inspection with exactly one fresh model verification', () =>
       Effect.gen(function* () {
         const f = yield* preparedSessionFixture();
-        const loaded = yield* loadJavaPreparedModel({
+        const modelInput = {
           project: f.project,
           worktree: f.project,
           javaHome: f.javaHome,
           metadataFile: f.metadataFile,
           metadataDigest: sha256HexSync(yield* f.fs.readFileString(f.metadataFile)),
-        });
+        };
+        const loaded = yield* loadJavaPreparedModel(modelInput);
         const digest = fingerprints.semanticSdkDigest;
+        const localDigest = loaded.model.javaSdkDigest;
+        let expectedDigest = localDigest;
         const events: string[] = [];
         const spy = vi.spyOn(fingerprints, 'semanticSdkDigest').mockImplementation(root =>
           digest(root).pipe(
-            Effect.tap(() =>
-              Effect.sync(() => {
-                if (root === f.javaHome) events.push('sdk');
-              }),
-            ),
+            Effect.map(actual => {
+              if (root !== f.javaHome) return actual;
+              events.push('sdk');
+              return actual === localDigest ? expectedDigest : actual;
+            }),
           ),
         );
         yield* Effect.gen(function* () {
-          yield* loaded.verifyWithOwnedProjection(Effect.sync(() => void events.push('projection')));
+          const projection = Effect.sync(() => void events.push('projection'));
+          yield* loaded.verifyWithOwnedProjection(projection);
           expect(events).toEqual(['sdk', 'projection', 'sdk']);
           events.length = 0;
           yield* f.prepared.verify;
@@ -410,6 +416,51 @@ describe('Java request diagnostics', () => {
           events.length = 0;
           yield* f.prepared.verifySource;
           expect(events).toEqual([]);
+
+          const pins = javaRuntime.javaRuntimePinsForHost();
+          if (!pins) return;
+          const digestService = yield* EffectDigest.Digest;
+          expectedDigest = pins.projectSdkDigest;
+          const metadata = javaPreparedModelJson({...loaded.model, javaSdkDigest: expectedDigest});
+          yield* f.fs.writeFileString(f.metadataFile, metadata);
+          const paired = yield* loadJavaPreparedModel({...modelInput, metadataDigest: sha256HexSync(metadata)});
+          const runtime = yield* javaRuntime
+            .makeJavaRuntime({
+              serverDirectory: f.project,
+              serverTreeDigest: pins.serverTreeDigest,
+              runtimeJavaHome: f.path.dirname(f.metadataFile),
+              runtimeSdkDigest: pins.runtimeSdkDigest,
+              projectJavaHome: f.javaHome,
+              projectSdkDigest: pins.projectSdkDigest,
+            })
+            .pipe(
+              Effect.provideService(SemanticJavaRuntimeVerifier, candidate =>
+                Effect.gen(function* () {
+                  events.push('runtime');
+                  if ((yield* fingerprints.semanticSdkDigest(candidate.projectJavaHome)) !== candidate.projectSdkDigest)
+                    return yield* LspFault.make({code: 'rejected'});
+                }).pipe(
+                  Effect.provideService(FileSystem.FileSystem, f.fs),
+                  Effect.provideService(Path.Path, f.path),
+                  Effect.provideService(EffectDigest.Digest, digestService),
+                ),
+              ),
+            );
+          expect(paired.verifyWithRuntimeProjection({...runtime}, projection)).toBeUndefined();
+          expect(loaded.verifyWithRuntimeProjection(runtime, projection)).toBeUndefined();
+          expect(javaRuntime.javaRuntimeProjectSdkCheck(runtime, f.project, expectedDigest)).toBeUndefined();
+          events.length = 0;
+          yield* paired.verifyWithRuntimeProjection(runtime, projection)!;
+          expect(events).toEqual(['runtime', 'sdk', 'projection', 'sdk']);
+
+          events.length = 0;
+          const replaceSdk = f.fs.writeFileString(f.path.join(f.javaHome, 'release'), 'changed SDK');
+          expect(
+            (yield* paired
+              .verifyWithRuntimeProjection(runtime, projection.pipe(Effect.andThen(replaceSdk)))!
+              .pipe(Effect.exit))._tag,
+          ).toBe('Failure');
+          expect(events).toEqual(['runtime', 'sdk', 'projection', 'sdk']);
         }).pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())));
       }).pipe(Effect.provide(Layer.merge(BunServices.layer, cryptoLayer))),
     );

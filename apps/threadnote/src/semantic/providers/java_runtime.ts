@@ -1048,6 +1048,17 @@ export const materializeJavaRuntimeConfiguration = Effect.fn('semantic.materiali
   return file;
 });
 
+// Bind the verifier to the factory-owned object. Each use runs a fresh check.
+const runtimeProjectSdkChecks = new WeakMap<
+  object,
+  {readonly home: string; readonly digest: string; readonly verify: Effect.Effect<void, unknown>}
+>();
+
+export function javaRuntimeProjectSdkCheck(runtime: object, home: string, digest: string) {
+  const check = runtimeProjectSdkChecks.get(runtime);
+  return check?.home === home && check.digest === digest ? check.verify : undefined;
+}
+
 /** Host-only SDK and process composition shared by preparation and analysis; callers cannot supply JVM arguments. */
 export const makeJavaRuntime = Effect.fn('semantic.makeJavaRuntime')(
   function* (candidate: JavaRuntimeCandidate | undefined) {
@@ -1340,7 +1351,7 @@ export const makeJavaRuntime = Effect.fn('semantic.makeJavaRuntime')(
         ),
       );
     };
-    return {
+    const runtime = {
       verify,
       identity: sha256HexSync(JSON.stringify(EffectArray.map(sdks, ([root, digest]) => [root, digest]))),
       projectJavaHome: selected.projectJavaHome,
@@ -1371,6 +1382,13 @@ export const makeJavaRuntime = Effect.fn('semantic.makeJavaRuntime')(
         );
       },
     };
+    if (selected.projectSdkDigest === pins.projectSdkDigest)
+      runtimeProjectSdkChecks.set(runtime, {
+        home: selected.projectJavaHome,
+        digest: pins.projectSdkDigest,
+        verify,
+      });
+    return runtime;
   },
   effect =>
     effect.pipe(

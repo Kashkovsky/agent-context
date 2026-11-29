@@ -601,8 +601,12 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
         Effect.onExit(exit => (Exit.isFailure(exit) ? retire : Effect.void)),
       );
     const sourceVerify = checkSource(preparedModel ? preparedModel.verifySource : prepared.verify);
-    const verify = options.runtime.verify.pipe(
-      Effect.andThen(preparedModel ? checkSource(prepared.verify) : sourceVerify),
+    const pairedVerification = preparedModel?.verifyWithRuntime(options.runtime);
+    const verify = (
+      pairedVerification
+        ? checkSource(pairedVerification)
+        : options.runtime.verify.pipe(Effect.andThen(preparedModel ? checkSource(prepared.verify) : sourceVerify))
+    ).pipe(
       Effect.andThen(Effect.suspend(() => (isActive() ? Effect.void : LspFault.make({code: 'closing'})))),
       Effect.onExit(exit => (Exit.isFailure(exit) ? retire : Effect.void)),
     );

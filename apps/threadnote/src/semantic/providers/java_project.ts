@@ -936,11 +936,13 @@ export const makeJavaPreparedProject = Effect.fn('semantic.makeJavaPreparedProje
         yield* source;
         yield* verifyOwnership;
       }).pipe(Effect.mapError(error => (Schema.is(LspFault)(error) ? error : fail())));
-    const verify = loaded.verifyWithOwnedProjection(inspectProjection).pipe(
-      Effect.andThen(verifyOwnership),
-      Effect.asVoid,
-      Effect.mapError(error => (Schema.is(LspFault)(error) ? error : fail())),
-    );
+    const verifyOwnedProjection = (check: typeof loaded.verify) =>
+      check.pipe(
+        Effect.andThen(verifyOwnership),
+        Effect.asVoid,
+        Effect.mapError(error => (Schema.is(LspFault)(error) ? error : fail())),
+      );
+    const verify = verifyOwnedProjection(loaded.verifyWithOwnedProjection(inspectProjection));
     const verifySource = verifyUsing(loaded.verifySource);
     yield* verify;
     return Object.freeze({
@@ -956,6 +958,10 @@ export const makeJavaPreparedProject = Effect.fn('semantic.makeJavaPreparedProje
       projectionDigest: projected.digest,
       verify,
       verifySource,
+      verifyWithRuntime: (runtime: object) => {
+        const check = loaded.verifyWithRuntimeProjection(runtime, inspectProjection);
+        return check && verifyOwnedProjection(check);
+      },
       settings: {
         java: {
           // JDT lists an edit to this file instead of changing project preferences.
