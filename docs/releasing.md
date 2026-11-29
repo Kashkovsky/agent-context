@@ -156,10 +156,13 @@ native-typescript-construction.tar` (`-p` keeps the `0755` `tsc` mode that a uma
   and the Bazel test action keys that inherit it, are identical on every runner of an image. The Windows release smoke
   restores or constructs the reviewed unsigned compiler on its runner. Windows benchmark lanes use the bundled parser.
   They report the omitted native TypeScript evaluation. Unpinned hosts export no asset.
-  The musl release lane runs its semantic suites inside an `env -i` musl userspace and records the native compiler skip.
+  The musl release lane constructs and verifies its reviewed compiler inside an `env -i` Alpine userspace.
+  It requires a native graph worker and a native semantic provider test to pass.
+  This source proof does not change public musl packages or GA qualification.
   Native code graph evaluations check for the asset before they index any files.
   If the asset is missing on a reviewed host, the evaluation stops with `native TypeScript asset missing`.
 - Platform support: `darwin-arm64`, `darwin-x64`, `linux-x64` and `linux-arm64` have reviewed binary pins.
+  The `linux-x64-musl` and `linux-arm64-musl` pins identify the separate musl compilers.
   The `win32-x64` and `win32-arm64` pins cover unsigned compiler builds for CI. Windows runtime qualification is pending.
 - To label a local stage, set `THREADNOTE_DEVELOPMENT_BUILD_VERSION` to a SHA-bound version such as
   `6.0.0-local.g<40-hex commit>`.

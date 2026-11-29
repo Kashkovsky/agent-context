@@ -416,11 +416,10 @@ async function assertCanonical(path: string, label: string): Promise<void> {
 }
 /** Keep the existing host names and distinguish Linux musl by the running Bun ELF interpreter. */
 export function nativeTypeScriptConstructionHost(): string {
-  const host = nativeTypeScriptHostKey(process.platform, process.arch);
-  if (process.platform !== 'linux') return host;
-  const target = runtimeNativePlatformTarget();
-  if (target === undefined) throw new Error('Native TypeScript construction cannot identify the Linux libc.');
-  return target.endsWith('-musl') ? `${host}-musl` : host;
+  const target = process.platform === 'linux' ? runtimeNativePlatformTarget() : undefined;
+  if (process.platform === 'linux' && target === undefined)
+    throw new Error('Native TypeScript construction cannot identify the Linux libc.');
+  return nativeTypeScriptHostKey(process.platform, process.arch, target);
 }
 /** The one host archive lookup shared by construction, receipt readback and the CI construction workflow. */
 export function hostToolchainArchive() {

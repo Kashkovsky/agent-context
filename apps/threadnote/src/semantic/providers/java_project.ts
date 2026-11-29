@@ -958,6 +958,10 @@ export const makeJavaPreparedProject = Effect.fn('semantic.makeJavaPreparedProje
       verifySource,
       settings: {
         java: {
+          // JDT lists an edit to this file instead of changing project preferences.
+          settings: {
+            url: javaFileUri(yield* path.toFileUrl(path.join(project, '.settings/org.eclipse.jdt.core.prefs'))),
+          },
           compile: {nullAnalysis: {mode: 'interactive', nonnull: [], nullable: [], nonnullbydefault: []}},
           // JDT appends its own marker to nonempty preferences; the sealed schema admits only this exact filter.
           project: {resourceFilters: model.resourceFilters.length ? ['node_modules', '\\.git'] : []},

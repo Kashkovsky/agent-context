@@ -2107,10 +2107,11 @@ const analysisFixture = Effect.fn('test.javaAnalysisFixture')(function* () {
   const clientSpy = vi.spyOn(lsp, 'makeLspClient').mockImplementation((_wire, receive) =>
     Effect.succeed({
       pid: wire.pid,
-      request: method =>
+      request: (method, params) =>
         Effect.gen(function* () {
           events.push(method);
           if (method === 'initialize') {
+            expect(params).toMatchObject({capabilities: {workspace: {configuration: false}}});
             if (control.failInitialization) return yield* LspFault.make({code: 'protocol'});
             receive?.('language/status', {type: 'ServiceReady'});
             return {

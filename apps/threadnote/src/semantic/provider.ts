@@ -284,6 +284,7 @@ export interface LspSessionPolicy {
   readonly limitations: readonly string[];
   readonly initializationOptions?: Schema.Json;
   readonly experimentalCapabilities?: Schema.Json;
+  readonly workspaceConfiguration?: false;
   readonly receive?: (method: string, params: unknown) => void;
   readonly initializationRoot?: string;
   readonly requiredCommands?: readonly string[];
@@ -354,7 +355,10 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
         ...(options.policy.experimentalCapabilities === undefined
           ? {}
           : {experimental: options.policy.experimentalCapabilities}),
-        workspace: {configuration: true, workspaceEdit: {documentChanges: true, resourceOperations: []}},
+        workspace: {
+          configuration: options.policy.workspaceConfiguration ?? true,
+          workspaceEdit: {documentChanges: true, resourceOperations: []},
+        },
         textDocument: {
           publishDiagnostics: {versionSupport: true},
           ...(options.policy.pullDiagnostics

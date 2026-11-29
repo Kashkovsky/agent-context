@@ -1,5 +1,6 @@
 import * as EffectString from 'effect/String';
 import {arch, platform, release} from '@threadnote/testing/node-os';
+import {runtimeNativePlatformTarget} from '@threadnote/platform/system';
 import {
   nativeTypeScriptHostKey,
   nativeTypeScriptReviewedBinarySha256,
@@ -15,5 +16,6 @@ export const nativeTypeScriptSourceModeRefused =
   platform() === 'darwin' && arch() === 'arm64' && Number(EffectString.split('.')(release())[0]) <= 24;
 
 /** A host without a reviewed compiler pin builds its payload without native TypeScript. */
+export const nativeTypeScriptTestHost = nativeTypeScriptHostKey(platform(), arch(), runtimeNativePlatformTarget());
 export const nativeTypeScriptHostUnpinned =
-  nativeTypeScriptReviewedBinarySha256(nativeTypeScriptHostKey(platform(), arch())) === undefined;
+  nativeTypeScriptReviewedBinarySha256(nativeTypeScriptTestHost) === undefined;

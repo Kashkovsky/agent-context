@@ -9,14 +9,13 @@ import {
 } from '@threadnote/graph/typescript_runtime';
 import {
   NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV,
-  nativeTypeScriptHostKey,
   nativeTypeScriptReviewedBinarySha256,
 } from '@threadnote/graph/typescript_native_asset_pins';
-import {nativeTypeScriptSourceModeRefused} from './native-typescript-kernel.js';
+import {nativeTypeScriptSourceModeRefused, nativeTypeScriptTestHost} from './native-typescript-kernel.js';
 
 export {nativeTypeScriptSourceModeRefused};
 
-const host = nativeTypeScriptHostKey(process.platform, process.arch);
+const host = nativeTypeScriptTestHost;
 const configured = process.env[NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV] || undefined;
 const pinned = nativeTypeScriptReviewedBinarySha256(host) !== undefined;
 const enabled = (value: string | undefined) => !['', '0', 'false'].includes(EffectString.toLowerCase(value ?? ''));

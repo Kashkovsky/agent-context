@@ -11,10 +11,8 @@ import {CommandExecutor} from '@threadnote/platform/command';
 import {cryptoLayer} from '@threadnote/platform/crypto';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import type {RuntimeOwnedProviderLaunch} from '@threadnote/platform/system';
-import {
-  nativeTypeScriptExecutableIdentity,
-  nativeTypeScriptHostKey,
-} from '@threadnote/graph/typescript_native_asset_pins';
+import {nativeTypeScriptExecutableIdentity} from '@threadnote/graph/typescript_native_asset_pins';
+import {nativeTypeScriptTestHost} from '@threadnote/graph/test/helpers/native-typescript-kernel';
 import type {Observation} from '@threadnote/semantic/contracts';
 import {makeSemanticCoordinator} from '../../src/semantic/coordinator.js';
 import {spawnLspWire} from '../../src/semantic/lsp_transport.js';
@@ -96,7 +94,7 @@ describe('semantic native TypeScript launch image', () => {
           projectEpoch: 0,
         };
         yield* coordinator.attach(observation, source, 'typescript');
-        const expected = nativeTypeScriptExecutableIdentity(nativeTypeScriptHostKey(process.platform, process.arch));
+        const expected = nativeTypeScriptExecutableIdentity(nativeTypeScriptTestHost);
         const compiler = EffectArray.filter(launches, launch => launch.command === candidate.executable);
         expect(compiler.length).toBeGreaterThan(0);
         for (const launch of compiler) expect(launch.expectedDarwinImage).toEqual(expected?.image);

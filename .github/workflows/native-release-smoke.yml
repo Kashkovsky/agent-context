@@ -654,6 +654,7 @@ jobs:
         shell: bash
         env:
           RELEASE_TARGET: ${{ inputs.target }}
+          MATRIX_RUNNER: ${{ inputs.runner }}
           # Official oven/bun1.4.4 Alpine index; both native amd64/arm64 manifests verified.
           MUSL_IMAGE: oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a
         run: |
@@ -719,11 +720,14 @@ jobs:
           sudo mount --bind /dev "$rootfs/dev"
           # Match the former container isolation: namespace exit kills its children,
           # and its /proc mount disappears before outer bind-mount cleanup.
-          sudo unshare --mount --pid --fork --kill-child --mount-proc="$rootfs/proc" chroot "$rootfs" /usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin THREADNOTE_BUILD_TARGET="$THREADNOTE_BUILD_TARGET" RELEASE_TARGET="$RELEASE_TARGET" sh -se <<'MUSL'
+          sudo unshare --mount --pid --fork --kill-child --mount-proc="$rootfs/proc" chroot "$rootfs" \
+            /usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            THREADNOTE_BUILD_TARGET="$THREADNOTE_BUILD_TARGET" RELEASE_TARGET="$RELEASE_TARGET" \
+            MUSL_IMAGE="$MUSL_IMAGE" MATRIX_RUNNER="$MATRIX_RUNNER" sh -se <<'MUSL'
               cd /workspace
               test "$(id -u)" -eq 0
               test "$HOME" = /root
-              apk add --no-cache bash git ripgrep bubblewrap libstdc++ libgcc acl
+              apk add --no-cache bash git ripgrep bubblewrap libstdc++ libgcc acl build-base tar curl ca-certificates
               bun --version > .context/semantic-platform/bun-version.txt
               uname -m > .context/semantic-platform/architecture.txt
               apk info -v > .context/semantic-platform/system-packages.txt
@@ -759,10 +763,18 @@ jobs:
               printf '{"exitCode":%s}\n' "$acl_diagnostic_status" > .context/semantic-platform/private-acl-diagnostic-status.json
               bun --eval 'import {runtimeOpenPrivateWriterDirectory,runtimeClosePrivateWriterDirectory} from "@threadnote/platform/system"; const handle=runtimeOpenPrivateWriterDirectory(Bun.env.TMPDIR); runtimeClosePrivateWriterDirectory(handle); console.log("Native private musl temporary storage proof passed; production qualification remains false");'
               test "$acl_diagnostic_status" -eq 0
-              # Documented explicit skip: the native TypeScript asset is neither provisioned nor qualified for musl, and this
-              # env -i userspace has no CI or THREADNOTE_NATIVE_TYPESCRIPT_REQUIRED, so native suites skip with their reason.
-              echo '::notice title=Native TypeScript skipped on musl::The native TypeScript asset is not provisioned or qualified in the env -i musl userspace; native TypeScript suites skip with their stated reason.'
-              printf '%s\n' 'Native TypeScript: not provisioned or qualified for musl; native TypeScript suites skip with their stated reason and no pass is claimed.' > .context/semantic-platform/native-typescript-status.txt
+              install -d -m 0700 /work
+              RUNNER_OS=Linux RUNNER_TEMP=/work EXPECTED_HOST="$RELEASE_TARGET" THREADNOTE_COMMIT="$(git rev-parse HEAD)" \
+                THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER=3 bash tools/ci/run-native-typescript-musl.sh inside
+              prepared="$(bun -e 'console.log((await Bun.file("/work/ntc-evidence/prepare.json").json()).assetDirectory)')"
+              bun tools/semantic/build-typescript-native.ts --verify-prepared "$prepared" --require-reviewed-pin \
+                > .context/semantic-platform/native-typescript-pin.json
+              THREADNOTE_NATIVE_TYPESCRIPT_REQUIRED=1 THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER=native \
+                THREADNOTE_TYPESCRIPT_NATIVE_PREPARED_ASSET_DIR="$prepared" \
+                bun --bun vitest run apps/threadnote/test/unit/code-graph.parser-worker.test.ts apps/threadnote/test/unit/semantic-typescript-runtime.test.ts \
+                -t 'projects diagram source order in a real native worker|blocks an eligible plugin initially, through inheritance and after a watched config change' \
+                --maxWorkers=1 --no-file-parallelism --reporter=default --reporter=json --outputFile=.context/semantic-platform/native-typescript.json
+              bun -e 'const result = await Bun.file(".context/semantic-platform/native-typescript.json").json(); if (result.numPassedTests !== 2) throw new Error("Both native TypeScript proofs must pass.");'
               bun --bun vitest run packages/platform/test/system-stable-read.test.ts packages/platform/test/writer-system/linux-acl.test.ts packages/platform/test/writer-system/provider-process.test.ts apps/threadnote/test/unit/semantic-runtime.test.ts apps/threadnote/test/unit/semantic-writer-process.test.ts apps/threadnote/test/unit/semantic-operations.test.ts apps/threadnote/test/unit/semantic-mcp-cli.test.ts apps/threadnote/test/unit/semantic-python.test.ts apps/threadnote/test/unit/semantic-go-rust.test.ts apps/threadnote/test/unit/semantic-java-preparation.test.ts --reporter=default --reporter=json --outputFile=.context/semantic-platform/components.json
               # Musl release build, smoke, archive and extracted lifecycle run in the build job
               # through the pinned native musl containers.

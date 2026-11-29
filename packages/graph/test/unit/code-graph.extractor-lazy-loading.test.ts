@@ -11,10 +11,8 @@ import {
   NativeTypeScriptUnavailable,
   type NativeTypeScriptSession,
 } from '@threadnote/graph/typescript_runtime';
-import {
-  nativeTypeScriptHostKey,
-  nativeTypeScriptReviewedBinarySha256,
-} from '@threadnote/graph/typescript_native_asset_pins';
+import {nativeTypeScriptReviewedBinarySha256} from '@threadnote/graph/typescript_native_asset_pins';
+import {nativeTypeScriptTestHost} from '../helpers/native-typescript-kernel.js';
 import {
   createNativeTypeScriptTestSession,
   native,
@@ -60,7 +58,7 @@ it('refuses a missing or aliased asset with distinct value-free reasons before a
     expect(await start(undefined)).toBe('missing-asset');
     expect(await start(join(root, 'absent'))).toBe('missing-asset');
     expect(await start(alias)).toBe('non-canonical-path');
-    const pinned = nativeTypeScriptReviewedBinarySha256(nativeTypeScriptHostKey(process.platform, process.arch));
+    const pinned = nativeTypeScriptReviewedBinarySha256(nativeTypeScriptTestHost);
     expect(await start(root)).toBe(pinned === undefined ? 'no-reviewed-pin' : 'missing-manifest');
   } finally {
     rmSync(root, {recursive: true, force: true});
@@ -144,24 +142,25 @@ native(it)('refuses a self-consistent manifest naming a substituted executable',
   }
 });
 
-it.skipIf(
-  nativeTypeScriptAssetUnavailable || nativeTypeScriptHostKey(process.platform, process.arch) !== 'darwin-arm64',
-)('refuses the source-mode compiler exactly on the kernels that the test gate names', async () => {
-  // The gate skips native tests where this refusal holds; here the real kernel decides it.
-  const outcome = await createNativeTypeScriptSession({
-    cwd: process.cwd(),
-    deadline: Date.now() + 30_000,
-    assetDirectory: nativeTypeScriptTestAssetDirectory(),
-  }).then(
-    async session => {
-      await session.close();
-      return 'started';
-    },
-    (error: unknown) =>
-      Schema.is(NativeTypeScriptUnavailable)(error) ? `${error.reason}: ${error.check ?? ''}` : error,
-  );
-  expect(outcome).toBe(nativeTypeScriptSourceModeRefused ? 'image-mismatch: kill' : 'started');
-});
+it.skipIf(nativeTypeScriptAssetUnavailable || nativeTypeScriptTestHost !== 'darwin-arm64')(
+  'refuses the source-mode compiler exactly on the kernels that the test gate names',
+  async () => {
+    // The gate skips native tests where this refusal holds; here the real kernel decides it.
+    const outcome = await createNativeTypeScriptSession({
+      cwd: process.cwd(),
+      deadline: Date.now() + 30_000,
+      assetDirectory: nativeTypeScriptTestAssetDirectory(),
+    }).then(
+      async session => {
+        await session.close();
+        return 'started';
+      },
+      (error: unknown) =>
+        Schema.is(NativeTypeScriptUnavailable)(error) ? `${error.reason}: ${error.check ?? ''}` : error,
+    );
+    expect(outcome).toBe(nativeTypeScriptSourceModeRefused ? 'image-mismatch: kill' : 'started');
+  },
+);
 
 // A signed copy of the compiler: it runs also on the kernels that refuse the source-mode compiler.
 it.skipIf(nativeTypeScriptAssetUnavailable)(
@@ -169,7 +168,7 @@ it.skipIf(nativeTypeScriptAssetUnavailable)(
   async context => {
     if (process.platform !== 'darwin') context.skip('Darwin signed release identity');
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'threadnote-native-signed-')));
-    const host = nativeTypeScriptHostKey(process.platform, process.arch);
+    const host = nativeTypeScriptTestHost;
     const start = (assetDirectory: string) =>
       createNativeTypeScriptSession({cwd: process.cwd(), deadline: Date.now() + 30_000, assetDirectory}).then(
         async session => {

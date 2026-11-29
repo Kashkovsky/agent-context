@@ -1582,6 +1582,9 @@ describe('Java passive prepared project', () => {
         expect(yield* f.fs.readDirectory(f.path.join(prepared.directory, 'documentation'))).toEqual([]);
         expect(prepared.settings.java.project.resourceFilters).toEqual(noFilters ? [] : ['node_modules', '\\.git']);
         expect(prepared.settings.java.configuration.runtimes[0].javadoc).toBe(prepared.documentationUri);
+        expect(prepared.settings.java.settings.url).toBe(
+          javaFileUri(yield* f.path.toFileUrl(f.path.join(prepared.project, '.settings/org.eclipse.jdt.core.prefs'))),
+        );
         expect(prepared.settings.java.compile.nullAnalysis).toEqual({
           mode: 'interactive',
           nonnull: [],

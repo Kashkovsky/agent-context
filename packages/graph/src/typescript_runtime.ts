@@ -999,11 +999,17 @@ export interface NativeTypeScriptAdmittedAsset {
   readonly image?: NativeTypeScriptExpectedImage;
   readonly manifest: NativeTypeScriptAssetManifest;
 }
+function nativeTypeScriptRuntimeTarget(native: NativePlatform): string | undefined {
+  if (native.runtimePlatform !== 'linux') return undefined;
+  const target = native.runtimeNativePlatformTarget();
+  if (target === undefined) throw nativeApiError('no-reviewed-pin');
+  return target;
+}
 /** This host's accepted executable identity; a malformed compiled-in identity is refused like a pin mismatch. */
-function nativeExecutableIdentity(native: NativePlatform): NativeTypeScriptExecutableIdentity {
+function nativeExecutableIdentity(host: string): NativeTypeScriptExecutableIdentity {
   let identity: NativeTypeScriptExecutableIdentity | undefined;
   try {
-    identity = nativeTypeScriptExecutableIdentity(nativeTypeScriptHostKey(native.runtimePlatform, process.arch));
+    identity = nativeTypeScriptExecutableIdentity(host);
   } catch {
     throw pinMismatch('signed-identity');
   }
@@ -1034,7 +1040,8 @@ async function admitNativeTypeScriptAsset(
   assertNativeAssetRoot(native, canonical);
   // The binary must be this host's accepted identity; a self-consistent manifest can never substitute another
   // executable. The manifest always names the reviewed construction digest, also in a signed release.
-  const identity = nativeExecutableIdentity(native);
+  const target = nativeTypeScriptRuntimeTarget(native);
+  const identity = nativeExecutableIdentity(nativeTypeScriptHostKey(native.runtimePlatform, process.arch, target));
   const pinned = identity.sha256;
   let manifest: NativeTypeScriptAssetManifest;
   try {
@@ -1048,7 +1055,7 @@ async function admitNativeTypeScriptAsset(
     throw nativeApiError('missing-manifest');
   }
   // The shared reviewed-binary decision: the manifest names the reviewed construction binary, also in a signed release.
-  const manifestFailure = nativeTypeScriptManifestPinFailure(manifest, native.runtimePlatform, process.arch);
+  const manifestFailure = nativeTypeScriptManifestPinFailure(manifest, native.runtimePlatform, process.arch, target);
   if (manifestFailure === 'no-reviewed-pin') throw nativeApiError('no-reviewed-pin');
   if (manifestFailure !== undefined) throw pinMismatch(manifestFailure);
   const sdkDirectory = path.join(canonical, 'sdk');
@@ -1081,7 +1088,8 @@ export async function recheckNativeTypeScriptExecutable(
   sha256: string,
 ): Promise<NativeTypeScriptExpectedImage | undefined> {
   const native = await import('@threadnote/platform/system');
-  const identity = nativeExecutableIdentity(native);
+  const target = nativeTypeScriptRuntimeTarget(native);
+  const identity = nativeExecutableIdentity(nativeTypeScriptHostKey(native.runtimePlatform, process.arch, target));
   if (identity.sha256 !== sha256) throw pinMismatch('file-digest');
   await recheckNativeExecutable(native, compilerPath, sha256);
   return identity.image;

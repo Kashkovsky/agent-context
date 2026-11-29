@@ -1,10 +1,10 @@
 import {describe, expect, it} from 'vitest';
 import {
   NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV,
-  nativeTypeScriptHostKey,
   nativeTypeScriptReviewedBinarySha256,
 } from '@threadnote/graph/typescript_native_asset_pins';
 import {nativeTypeScriptSourceModeRefused} from '../helpers/native-typescript-session.js';
+import {nativeTypeScriptTestHost} from '../helpers/native-typescript-kernel.js';
 
 // The gate decides at module load, so each case imports it in a child process with a controlled environment.
 const gate = Bun.fileURLToPath(new URL('../helpers/native-typescript-session.ts', import.meta.url));
@@ -18,7 +18,7 @@ const load = (environment: Record<string, string | undefined>) =>
     ],
     {env: {...process.env, ...environment}, stderr: 'pipe', stdout: 'pipe', timeout: 30_000},
   );
-const host = nativeTypeScriptHostKey(process.platform, process.arch);
+const host = nativeTypeScriptTestHost;
 const pinned = nativeTypeScriptReviewedBinarySha256(host) !== undefined;
 const absent = {[NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV]: undefined};
 

@@ -1136,6 +1136,7 @@ const ConstructionWorkflowSchema = Schema.Struct({
   jobs: Schema.Record(
     Schema.String,
     Schema.Struct({
+      env: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
       strategy: Schema.optionalKey(
         Schema.Struct({
           matrix: Schema.optionalKey(
@@ -1178,9 +1179,17 @@ it('constructs every reviewed binary pin on the runner image its CI producer use
     expect(images.get(host), host).toBe(leg.os);
     return host;
   });
+  const muslLegs = EffectArray.filter(releaseMatrix, leg => EffectString.endsWith('-musl')(leg.target));
+  const muslHosts = EffectArray.map(muslLegs, leg => {
+    expect(images.get(leg.target), leg.target).toBe(leg.os);
+    return leg.target;
+  });
+  const muslImage = step(releaseJobs['musl-native'], 'Build and execute in native musl userspace')?.env?.MUSL_IMAGE;
+  expect(muslImage).toMatch(/@sha256:[a-f0-9]{64}$/u);
+  expect(construction.jobs['construct-musl']?.env?.MUSL_IMAGE).toBe(muslImage);
   const pinnedHosts = EffectArray.map(nativeTypeScriptAssetPins.reviewedHostBinaries, pin => pin.host);
   expect([...pinnedHosts].sort()).toEqual(
-    [...EffectArray.map(PINNED_RELEASE_LEGS, leg => leg.target), ...windowsHosts].sort(),
+    [...EffectArray.map(PINNED_RELEASE_LEGS, leg => leg.target), ...windowsHosts, ...muslHosts].sort(),
   );
   for (const leg of PINNED_RELEASE_LEGS) {
     expect(images.get(leg.target), leg.target).toBe(leg.os);

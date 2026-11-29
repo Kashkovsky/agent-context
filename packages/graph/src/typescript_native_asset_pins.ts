@@ -25,6 +25,9 @@ export const nativeTypeScriptAssetPins = {
     // the ubuntu-26.04 image that ubuntu-latest selected on 2026-11-20 and never matched an ubuntu-24.04 build.
     {host: 'linux-x64', sha256: '0faa85f91e05a506f9a5d61ce643a565960d3e332d55aeb2c28bdbf6372af026'},
     {host: 'linux-arm64', sha256: '294a3396080820b44e223d741eb040dfbd2d4c9b36855497f7df6ccdaaebacee'},
+    // Trusted construction run 46254516220 at 5313efe2. Both compilers also ran on the Alpine 3.17.10 floor.
+    {host: 'linux-x64-musl', sha256: '3bcac77c045b51adb2abf49fdcdd58794812d375b0158de5dbde4758ca6bbbba'},
+    {host: 'linux-arm64-musl', sha256: '995e184ec33fa6533ff657804e436e070412c96ec5b17c63ca04d2e17091f634'},
     // Trusted construction runs 46244377804 and 46249265301 reproduced each compiler on its runner image
     // (windows-latest x64 and windows-11-arm). Runtime qualification is pending.
     {host: 'win32-x64', sha256: '9c2422ffa6fef2b11dd8b92034fd75713f712bfb1fd258d7cd55f64cb17193bf'},
@@ -105,8 +108,9 @@ export function nativeTypeScriptExecutableIdentity(host: string): NativeTypeScri
 /** Source-mode variable naming a host-prepared asset (the `prepared` sibling of `payload`). Compiled builds ignore it. */
 export const NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV = 'THREADNOTE_TYPESCRIPT_NATIVE_PREPARED_ASSET_DIR';
 
-/** `${platform}-${arch}` of a Node/Bun host, the key reviewed binaries are pinned under. */
-export const nativeTypeScriptHostKey = (platform: string, arch: string) => `${platform}-${arch}`;
+/** The reviewed host key. A Linux musl target has a separate ABI and compiler digest. */
+export const nativeTypeScriptHostKey = (platform: string, arch: string, nativeTarget?: string) =>
+  `${platform}-${arch}${platform === 'linux' && EffectString.endsWith('-musl')(nativeTarget ?? '') ? '-musl' : ''}`;
 
 /** The reviewed binary digest for a host, or undefined when that host has no reviewed pin. */
 export function nativeTypeScriptReviewedBinarySha256(host: string): string | undefined {
@@ -122,8 +126,9 @@ export function nativeTypeScriptManifestPinFailure(
   manifest: {readonly sha256: string; readonly executable: string},
   platform: string,
   arch: string,
+  nativeTarget?: string,
 ): 'no-reviewed-pin' | 'manifest-binary' | 'manifest-executable' | undefined {
-  const pinned = nativeTypeScriptReviewedBinarySha256(nativeTypeScriptHostKey(platform, arch));
+  const pinned = nativeTypeScriptReviewedBinarySha256(nativeTypeScriptHostKey(platform, arch, nativeTarget));
   if (pinned === undefined) return 'no-reviewed-pin';
   if (manifest.sha256 !== pinned) return 'manifest-binary';
   if (manifest.executable !== (platform === 'win32' ? 'tsc.exe' : 'tsc')) return 'manifest-executable';

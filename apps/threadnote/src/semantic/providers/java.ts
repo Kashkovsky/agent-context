@@ -642,6 +642,8 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
         language: 'java',
         ...(preparedModel
           ? {
+              // JDT applies dynamic formatter settings to the working copy when it lists actions.
+              workspaceConfiguration: false as const,
               editSourceQualification: 'immutable-provider-input-v1' as const,
               verifyClosedEditSource: (uri: string, content: string) =>
                 Effect.gen(function* () {
