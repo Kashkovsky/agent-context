@@ -24,9 +24,17 @@ const linuxArm64GoRuntimePins = Object.freeze({
   goExecutableDigest: 'd487fddb6939f3e78f7293fcbdeae610ba8ceae966d3faa4b2094a5688559230',
   sdkTreeDigest: 'bfb0d3ab7e5ce40408702109a015bde69481e74de2300325a2500ea4ef8fcc40',
 });
+// Go 1.27.3 and static gopls v0.24.0 passed the GNU x64 release floor in run 46291488557.
+const linuxX64GoRuntimePins = Object.freeze({
+  provider: 'gopls' as const,
+  providerExecutableDigest: 'a8829565dffd1021b712ec40e26c6152f94786236b544633ffdf8b0a432bbc7c',
+  goExecutableDigest: '5f5eb6d0b2fb6aa0bb5d5f8c5f1c944e0de955c925f0111af92a9d8f79680b5b',
+  sdkTreeDigest: 'bd6bb33254dfb1ac3500ee862c5f892ac75982759553cd9335093a8bc610f6e6',
+});
 export function goRuntimePinsForHost() {
   const target = runtimeNativePlatformTarget();
   if (target === 'linux-arm64') return linuxArm64GoRuntimePins;
+  if (target === 'linux-x64-baseline') return linuxX64GoRuntimePins;
   return target === 'darwin-arm64' ? darwinArm64GoRuntimePins : undefined;
 }
 const fail = () => LspFault.make({code: 'prerequisite'});
