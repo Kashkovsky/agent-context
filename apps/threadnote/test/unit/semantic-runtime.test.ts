@@ -64,6 +64,7 @@ import * as javaProvider from '../../src/semantic/providers/java.js';
 import * as javaRuntime from '../../src/semantic/providers/java_runtime.js';
 import * as typescriptProvider from '../../src/semantic/providers/typescript.js';
 import {TestCommandExecutorLayer, TestSystemInfoLayer} from '../helpers/system-layer.js';
+import {testRuntimePolicyLayer} from '../helpers/runtime-policy.js';
 import * as semanticTransport from '../../src/semantic/lsp_transport.js';
 import {
   LspFrameDecoder,
@@ -2428,14 +2429,21 @@ describe.skipIf(process.platform === 'win32')('semantic real process transport',
   );
 });
 
-const verifierProcessIo = Layer.mergeAll(BunServices.layer, cryptoLayer, TestSystemInfoLayer);
+const verifierProcessIo = Layer.mergeAll(BunServices.layer, cryptoLayer, TestSystemInfoLayer, testRuntimePolicyLayer);
 const verifierProcessLayer = Layer.merge(
   verifierProcessIo,
   TestCommandExecutorLayer.pipe(Layer.provide(verifierProcessIo)),
 );
-describe.skipIf(process.platform === 'win32')('selected verifier process control boundary', () => {
-  effectIt.layer(verifierProcessLayer)(layerIt => {
-    layerIt.effect('keeps status and cancel responsive during real child hashing and proves owned group exit', () =>
+const verifierOwners =
+  process.platform === 'win32'
+    ? (['native'] as const)
+    : platformSystem.runtimeNativePlatformSupport().providerTree
+      ? (['group', 'native'] as const)
+      : (['group'] as const);
+effectIt.layer(verifierProcessLayer)(layerIt => {
+  layerIt.effect.each(verifierOwners)(
+    'keeps status and cancel responsive during real child hashing with the selected verifier %s owner',
+    owner =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -2483,9 +2491,16 @@ setTimeout(()=>{},6000);
         const jobs = yield* makeSemanticReadinessJobs({
           worktree: source.worktree,
           prepare: () =>
-            runSemanticSelectedVerification('/private-fixture.json', 'gopls', expected, false, false).pipe(
+            runSemanticSelectedVerification(
+              path.join(root, 'private-fixture.json'),
+              'gopls',
+              expected,
+              false,
+              false,
+            ).pipe(
               Effect.provideService(SystemInfo, {
                 ...system,
+                platform: owner === 'native' ? 'win32' : system.platform,
                 executablePath: process.execPath,
                 developmentEntrypoint: entrypoint,
               }),
@@ -2519,10 +2534,9 @@ setTimeout(()=>{},6000);
         expect(terminal).toMatchObject({status: 'ok', progress: {cleanup: 'drained'}});
         expect(system.isProcessRunning(child.pid)).toBe(false);
         expect(system.isProcessRunning(child.descendant)).toBe(false);
-        expect(system.isProcessGroupRunning?.(child.pid)).toBe(false);
+        if (owner === 'group') expect(system.isProcessGroupRunning?.(child.pid)).toBe(false);
       }).pipe(TestClock.withLive),
-    );
-  });
+  );
 });
 
 // Native identity is an independent fixture oracle here; actual HANDLE/security capture is exercised on Windows.

@@ -95,6 +95,7 @@ import {
 } from '@threadnote/semantic/contracts';
 import {sha256FileHex} from '@threadnote/platform/digest';
 import {CommandExecutor, runDetachedCommandEffect} from '@threadnote/platform/command';
+import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
 import {
   isLspRetirementCode,
   LspFault,
@@ -1946,6 +1947,7 @@ export const runSemanticCoordinatorWorker = Effect.fn('semantic.worker')(functio
   const bootstrap = yield* readSemanticBootstrap(arguments_[1]);
   const system = yield* SystemInfo;
   const command = yield* CommandExecutor;
+  const childEnvironmentPolicy = yield* ChildEnvironmentPolicy;
   const directory = path.dirname(arguments_[1]);
   const privateDirectory = yield* prepareSemanticEndpointDirectory(directory, false);
   return yield* withSemanticEndpointLock(directory, privateDirectory, 'worker.lock', 250, () =>
@@ -1965,7 +1967,11 @@ export const runSemanticCoordinatorWorker = Effect.fn('semantic.worker')(functio
               sha256HexSync(JSON.stringify([id, candidate])),
               runtimeVersion,
               configurationOnly,
-            ).pipe(Effect.provideService(SystemInfo, system), Effect.provideService(CommandExecutor, command)),
+            ).pipe(
+              Effect.provideService(SystemInfo, system),
+              Effect.provideService(CommandExecutor, command),
+              Effect.provideService(ChildEnvironmentPolicy, childEnvironmentPolicy),
+            ),
         });
         const endpoint = yield* serveSemanticEndpoint(coordinator, {
           directory,
