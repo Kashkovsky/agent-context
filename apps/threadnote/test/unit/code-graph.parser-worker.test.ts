@@ -35,11 +35,22 @@ import {
 } from '@threadnote/graph/parser_worker';
 import {TreeSitterRuntime} from '@threadnote/graph/tree_sitter/runtime';
 import type {CodeGraphFileFacts, CodeGraphInventoryFile} from '@threadnote/graph/types';
-import {SystemInfo, type SystemInfoShape} from '@threadnote/platform/system';
+import {NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV} from '@threadnote/graph/typescript_native_asset_pins';
+import {
+  createNativeTypeScriptSession,
+  NativeTypeScriptUnavailable,
+  verifyNativeTypeScriptAsset,
+} from '@threadnote/graph/typescript_runtime';
+import {
+  RuntimeWriterFault,
+  SystemInfo,
+  runtimeAssertPrivateProviderPath,
+  type SystemInfoShape,
+} from '@threadnote/platform/system';
 import {withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
-import {native} from '@threadnote/graph/test/helpers/native-typescript-session';
+import {native, nativeTypeScriptTestAssetDirectory} from '@threadnote/graph/test/helpers/native-typescript-session';
 
 const encoder = new TextEncoder();
 
@@ -363,6 +374,8 @@ describe('code graph parser worker pool', () => {
     test(`projects diagram source order in a real ${typeScriptBackend} worker`, () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
+        const system = yield* SystemInfo;
+        const windowsNative = system.platform === 'win32' && typeScriptBackend === 'native';
         const home = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-parser-worker-sequence-'});
         const pool = yield* CodeGraphParserPool;
         const text = 'export function run() {\n  if (ready) first();\n  second();\n}\n';
@@ -389,10 +402,25 @@ describe('code graph parser worker pool', () => {
         };
         const now = yield* Clock.currentTimeMillis;
         const projected = yield* pool.projectSourceSequence(request, home, now + 60_000);
-        expect(projected).toMatchObject({
-          status: 'projected',
-          sequence: {orderedCalls: 2, unorderedCalls: 0, hasControls: true},
-        });
+        yield* Effect.sync(() =>
+          expect(projected).toMatchObject({
+            status: 'projected',
+            sequence: {orderedCalls: 2, unorderedCalls: 0, hasControls: true},
+          }),
+        ).pipe(
+          // Preserve the cold result and its assertion. Diagnose the failure with a separate compiler owner.
+          Effect.tapCause(() =>
+            windowsNative && projected.status === 'unavailable'
+              ? verifyWindowsNativeTypeScriptStartup(system).pipe(
+                  Effect.matchEffect({
+                    onFailure: error => Effect.logWarning(error.message),
+                    onSuccess: () => Effect.logWarning('Windows native TypeScript started outside the graph worker.'),
+                  }),
+                  Effect.catchCause(() => Effect.logWarning('Windows native TypeScript diagnosis did not complete.')),
+                )
+              : Effect.void,
+          ),
+        );
         if (projected.status !== 'projected' || projected.sequence === undefined) return;
         expect(projected.sequence.source).toContain('opt ready condition at line 2');
         // An expired diagram budget is unavailable before any worker request.
@@ -1569,6 +1597,46 @@ function runPool(
 }
 
 const baseLayer = Layer.mergeAll(BunServices.layer, TestSystemInfoLayer);
+
+/** Report the failing boundary because the public projection returns only unavailable. */
+const verifyWindowsNativeTypeScriptStartup = Effect.fn('test.verifyWindowsNativeTypeScriptStartup')(function* (
+  system: SystemInfoShape,
+) {
+  const refuse = (boundary: string, cause: unknown) => {
+    const reason = Schema.is(NativeTypeScriptUnavailable)(cause)
+      ? `${cause.reason}${cause.check === undefined ? '' : `/${cause.check}`}`
+      : Schema.is(RuntimeWriterFault)(cause)
+        ? cause.reason
+        : 'unclassified refusal';
+    return TestError.make({message: `Windows native TypeScript refused ${boundary} (${reason}).`});
+  };
+  const configured = system.environment()[NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV];
+  if (!configured) return yield* TestError.make({message: 'Windows native TypeScript requires its prepared asset.'});
+  yield* Effect.try({
+    try: () => runtimeAssertPrivateProviderPath(nativeTypeScriptTestAssetDirectory(), {kind: 'directory'}),
+    catch: cause => refuse('asset directory ancestry and ACL', cause),
+  });
+  yield* Effect.tryPromise({
+    try: () => verifyNativeTypeScriptAsset(configured),
+    catch: cause => refuse('asset admission', cause),
+  });
+  const deadline = (yield* Clock.currentTimeMillis) + 5_000;
+  yield* Effect.scoped(
+    Effect.acquireRelease(
+      Effect.tryPromise({
+        try: startupSignal =>
+          createNativeTypeScriptSession({
+            cwd: system.currentDirectory(),
+            assetDirectory: configured,
+            deadline,
+            startupSignal,
+          }),
+        catch: cause => refuse('compiler startup', cause),
+      }),
+      session => Effect.promise(() => session.close()),
+    ),
+  );
+});
 
 function parserLayer(
   options: Parameters<typeof codeGraphParserPoolLayer>[0],

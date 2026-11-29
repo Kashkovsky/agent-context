@@ -324,7 +324,7 @@ describe('final combined qualification preparation', () => {
         'src/action_case.rs',
         'fn keep_reference(_value: &i32) {}\npub fn action_total() { keep_reference(&37_i32); }\n',
       ],
-      java: ['src/main/java/demo/ActionCase.java', 'package demo;\nclass ActionCase {}\n'],
+      java: ['src/main/java/demo/ActionCase.java', 'package demo;\nimport java.util.Map;\nclass ActionCase {}\n'],
     } as const;
     for (const language of ['typescript', 'javascript', 'python', 'go', 'rust', 'java'] as const) {
       const action = authoredActionFixture(language);
@@ -369,6 +369,26 @@ describe('final combined qualification preparation', () => {
       [{...choice, kind: 'source.organizeImports'}],
     ])
       expect(() => readFixtureActionListing({...listing, choices})).toThrow();
+    const settingsChoice = {
+      ...choice,
+      choiceHandle: EffectString.repeat(64)('c'),
+      title: 'Ignore compiler problem(s)',
+      qualified: false,
+      disabled: 'This complete action requires an unqualified source or resource operation',
+      blocker: 'disabled',
+    };
+    expect(
+      readFixtureActionListing({...listing, choices: [choice, settingsChoice]}, 'quickfix', true).choices,
+    ).toHaveLength(2);
+    expect(() => readFixtureActionListing(listing, 'quickfix', true)).toThrow('One disabled Java settings choice');
+    expect(() =>
+      readFixtureActionListing(
+        {...listing, choices: [choice, {...settingsChoice, title: choice.title}]},
+        'quickfix',
+        true,
+      ),
+    ).toThrow();
+    expect(() => readFixtureActionListing({...listing, choices: [choice, settingsChoice]})).toThrow();
     expect(protocolCapabilities(listing)).toEqual([choice.choiceHandle]);
     expect(JSON.stringify(redactCapabilities(listing))).not.toContain(choice.choiceHandle);
     expect(expectedFixtureSources({'a.py': 'UnsavedName'})).toEqual({'a.py': 'RenamedName'});
@@ -801,6 +821,9 @@ describe('final combined qualification preparation', () => {
       expect(verified.sdkProofDisposition).toContain('remain unqualified');
       expect(() => assertProviderFixtureBranch(input, false)).toThrow('Java read fixture prerequisite');
       expect(() => assertProviderFixtureBranch(input, true)).not.toThrow();
+      expect(() => assertProviderFixtureBranch(input, true, true)).toThrow(
+        'verified production Gradle inputs required',
+      );
       expect(providerEnvironment(input)).toEqual({environment: 'p11-synthetic-java-environment'});
       const fixture = selectedFixture(input, true);
       expect(fixtureSymbolPosition(fixture.sources['src/main/java/demo/Subject.java'])).toEqual({
@@ -826,7 +849,7 @@ describe('final combined qualification preparation', () => {
       expect(model.libraries).toEqual([]);
       expect(model.sourceEncoding.sourceCount).toBe(3);
       expect(await readFile(join(project, 'src/main/java/demo/ActionCase.java'), 'utf8')).toBe(
-        'package demo;\nimport java.util.List;\nclass ActionCase {}\n',
+        'package demo;\nimport java.util.List;\nimport java.util.Map;\nclass ActionCase {}\n',
       );
       const names = EffectRecord.keys(fixture.sources).sort();
       expect(model.sourceEncoding.sourceDigest).toBe(

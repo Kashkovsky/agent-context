@@ -582,7 +582,7 @@ export async function runCandidateChecks(
                   : {version: provider.input.runtimeVersion, sha256: provider.input.runtimeDigest},
       };
       if (provider.input.language === 'java' && !writerFixture) report.provider.started = false;
-      assertProviderFixtureBranch(provider.input, writerFixture);
+      assertProviderFixtureBranch(provider.input, writerFixture, actionFixture);
       report.cost.providerLaunches = null;
     }
     report.operations = [];

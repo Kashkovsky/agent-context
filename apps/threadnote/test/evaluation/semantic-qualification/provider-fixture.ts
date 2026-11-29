@@ -36,6 +36,7 @@ import {checkProbeDefinition, checkProbeReferences} from '../../../../../tools/s
 import {checkProposalStatusTransportParity} from './transport-oracle.js';
 import type {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {SemanticReadinessResult} from '../../../src/semantic/agent_query_protocol.js';
+import {semanticAgentChangeLimits} from '../../../src/semantic/agent_change_protocol.js';
 import {semanticActionChoiceLimits} from '../../../src/semantic/action_choices.js';
 
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
@@ -300,8 +301,8 @@ export function authoredActionFixture(language: ProviderInputs['language']): Aut
         kind: 'quickfix',
         file: 'src/main/java/demo/ActionCase.java',
         line: 1,
-        before: 'package demo;\nimport java.util.List;\nclass ActionCase {}\n',
-        after: 'package demo;\nclass ActionCase {}\n',
+        before: 'package demo;\nimport java.util.List;\nimport java.util.Map;\nclass ActionCase {}\n',
+        after: 'package demo;\nimport java.util.Map;\nclass ActionCase {}\n',
       };
   }
 }
@@ -314,11 +315,13 @@ export function providerEnvironment(input: ProviderInputs) {
       : {};
 }
 
-export function assertProviderFixtureBranch(input: ProviderInputs, writerFixture: boolean) {
+export function assertProviderFixtureBranch(input: ProviderInputs, writerFixture: boolean, actionFixture = false) {
   if (input.language === 'java' && !writerFixture)
     throw new Error(
       'Java read fixture prerequisite: context source mutations require a separately bound prepared model',
     );
+  if (input.language === 'java' && actionFixture && !input.gradle)
+    throw new Error('Java action fixture prerequisite: verified production Gradle inputs required');
 }
 
 /** In-memory caller capability minted by the verified candidate runner, never decoded from provider JSON. */
@@ -1172,24 +1175,41 @@ export async function runProviderPreview(
   return prepared;
 }
 
-const Choice = Schema.Struct({
+const actionChoiceFields = {
   choiceHandle: digest,
   title: Schema.String,
   kind: FixtureActionKind,
-  qualified: Schema.Literal(true),
   command: Schema.Literal(false),
+};
+const Choice = Schema.Struct({
+  ...actionChoiceFields,
+  qualified: Schema.Literal(true),
   disabled: Schema.Null,
   blocker: Schema.Null,
 });
+const JavaSettingsChoice = Schema.Struct({
+  ...actionChoiceFields,
+  title: Schema.Literal('Ignore compiler problem(s)'),
+  kind: Schema.Literal('quickfix'),
+  qualified: Schema.Literal(false),
+  disabled: Schema.Literal('This complete action requires an unqualified source or resource operation'),
+  blocker: Schema.Literal('disabled'),
+});
 
 /** The product returns the complete bounded listing or refuses it. */
-export function readFixtureActionListing(value: unknown, kind: FixtureActionKind = 'quickfix') {
+export function readFixtureActionListing(
+  value: unknown,
+  kind: FixtureActionKind = 'quickfix',
+  requireJavaSettings = false,
+) {
   const listing = Schema.decodeUnknownSync(
     Schema.Struct({
       status: Schema.Literal('choices'),
       applicable: Schema.Literal(false),
       writerAuthorityRequired: Schema.Literal(true),
-      choices: Schema.Array(Choice).check(Schema.isBetweenLength(1, semanticActionChoiceLimits.maxChoices)),
+      choices: Schema.Array(requireJavaSettings ? Schema.Union([Choice, JavaSettingsChoice]) : Choice).check(
+        Schema.isBetweenLength(1, semanticActionChoiceLimits.maxChoices),
+      ),
       observation: Schema.Struct({uri: Schema.String, content: digest}),
     }),
   )(value);
@@ -1198,6 +1218,12 @@ export function readFixtureActionListing(value: unknown, kind: FixtureActionKind
     'Unexpected action choice kind',
   );
   assert.equal(new Set(EffectArray.map(listing.choices, choice => choice.choiceHandle)).size, listing.choices.length);
+  if (requireJavaSettings)
+    assert.equal(
+      EffectArray.filter(listing.choices, choice => !choice.qualified).length,
+      1,
+      'One disabled Java settings choice',
+    );
   return listing;
 }
 
@@ -1217,17 +1243,20 @@ export async function runProviderActionPreview(
   const file = join(project, action.file),
     uri = pathToFileURL(file).href;
   const common = {version: 1, callerCwd: project, milliseconds: 10000, maxBytes: 8192};
+  const javaAction = input.language === 'java';
+  const actionMilliseconds = javaAction ? semanticAgentChangeLimits.javaDefaultMilliseconds : common.milliseconds;
   const unchanged = async () => {
     for (const [name, text] of EffectRecord.toEntries(sources))
       assert.equal(await readFile(join(project, name), 'utf8'), text, 'Action reads/preparation must not mutate disk');
   };
   const callMcp = async (name: string, request: object) => {
+    const transportMilliseconds = name === 'semantic_change_prepare' ? actionMilliseconds + 5000 : 15000;
     const response = await within(
       client.callTool(
         {name, arguments: {request, ...(name === 'semantic_query' ? {responseFormat: 'dual'} : {})}},
         undefined,
         {
-          timeout: Math.max(1, Math.min(15000, deadline - Date.now())),
+          timeout: Math.max(1, Math.min(transportMilliseconds, deadline - Date.now())),
         },
       ),
       deadline - Date.now(),
@@ -1299,6 +1328,7 @@ export async function runProviderActionPreview(
     }
     const request = {
       ...common,
+      milliseconds: actionMilliseconds,
       language: input.language,
       file,
       ...providerEnvironment(input),
@@ -1314,7 +1344,7 @@ export async function runProviderActionPreview(
         : callMcp('semantic_change_prepare', body);
     const listed = await prepare(request);
     record.clients.push({channel, stage: 'listing', result: redactCapabilities(listed)});
-    const listing = readFixtureActionListing(listed, action.kind);
+    const listing = readFixtureActionListing(listed, action.kind, javaAction);
     assert.equal(listing.observation.uri, uri, 'Action listing exact target');
     assert.equal(listing.observation.content, hash(action.before), 'Action listing exact source');
     await unchanged();
@@ -1322,6 +1352,24 @@ export async function runProviderActionPreview(
       {choice: typeof Choice.Type; selected: unknown; prepared: typeof Prepared.Type; pages: number} | undefined;
     for (const choice of listing.choices) {
       const selected = await prepare({...request, choiceHandle: choice.choiceHandle});
+      if (!choice.qualified) {
+        record.clients.push({channel, stage: 'disabled-settings-selection', result: redactCapabilities(selected)});
+        assert.ok(
+          isJsonObject(selected) &&
+            selected.status === 'unsupported' &&
+            selected.reason === 'disabled' &&
+            selected.applicable === false &&
+            selected.writerAuthorityRequired === true &&
+            EffectArray.isArray(selected.choices) &&
+            selected.choices.length === 0 &&
+            !('handle' in selected) &&
+            !('page' in selected) &&
+            protocolCapabilities(selected).length === 0,
+          'Disabled Java settings choice must refuse selection without a proposal',
+        );
+        await unchanged();
+        continue;
+      }
       const prepared = Schema.decodeUnknownSync(Prepared)(selected);
       const status = async (offset: number) =>
         channel === 'cli'
