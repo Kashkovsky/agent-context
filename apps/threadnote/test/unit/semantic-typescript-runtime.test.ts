@@ -1,4 +1,5 @@
 import * as BunServices from '@effect/platform-bun/BunServices';
+import * as BunPath from '@effect/platform-bun/BunPath';
 import {it as effectIt} from '@effect/vitest';
 import {Array as EffectArray, Effect, FileSystem, Layer, Option, Path} from 'effect';
 import {TestClock} from 'effect/testing';
@@ -12,7 +13,10 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import type {Observation} from '@threadnote/semantic/contracts';
 import {makeLspClient, spawnLspWire} from '../../src/semantic/lsp_transport.js';
 import {makeTypeScriptSession} from '../../src/semantic/providers/typescript.js';
-import {verifyNativeTypeScriptCandidate} from '../../src/semantic/providers/typescript_runtime.js';
+import {
+  inspectNativeTypeScriptProject,
+  verifyNativeTypeScriptCandidate,
+} from '../../src/semantic/providers/typescript_runtime.js';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {
@@ -20,6 +24,60 @@ import {
   typescriptNativeBuildRecipe,
 } from '../../../../tools/semantic/build-typescript-native.js';
 import {nativeTypeScriptTestCandidate, nativeTypeScriptUnavailable} from '../helpers/native-typescript-asset.js';
+
+effectIt.effect('decodes the native TypeScript snapshot Windows paths without broadening project membership', () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const worktree = 'C:\\Worktree';
+    const file = path.join(worktree, 'source é.ts');
+    const uri = (yield* path.toFileUrl(file)).href;
+    const configFileName = 'C:/Worktree/tsconfig.json';
+    const source = 'C:/Worktree/source é.ts';
+    const text = 'export const value = 1;';
+    const inspect = (names: readonly string[], configNames = [configFileName]) =>
+      inspectNativeTypeScriptProject({
+        session: {
+          withLanguageServerSnapshot: async (_budget, use) => {
+            const snapshot = {
+              getDefaultProjectForFile: async () => ({
+                id: configFileName,
+                configFileName,
+                program: {
+                  getSourceFileNames: async () => names,
+                  getConfigFileNames: async () => configNames,
+                  getSourceFileMetadata: async () => ({}),
+                  getSourceFile: async () => ({text}),
+                },
+              }),
+            };
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The fixture only implements the snapshot methods this observer calls.
+            return use(snapshot as unknown as Parameters<typeof use>[0]);
+          },
+        },
+        uri,
+        worktree,
+        sdkRoot: 'C:\\Compiler\\lib',
+        text,
+        deadline: 5000,
+        maxFiles: 10,
+      });
+    expect(yield* inspect([source, 'bundled:///libs/lib.d.ts'])).toEqual({
+      configuration: path.join(worktree, 'tsconfig.json'),
+      configurationFiles: [path.join(worktree, 'tsconfig.json')],
+      fileCount: 2,
+      files: [file, 'bundled:///libs/lib.d.ts'],
+    });
+    for (const name of [
+      'C:/Worktree-neighbor/other.ts',
+      'c:/Worktree/other.ts',
+      'C:/Worktree/./other.ts',
+      '//host/Worktree/other.ts',
+    ]) {
+      expect(yield* Effect.flip(inspect([source, name]))).toMatchObject({code: 'rejected'});
+    }
+    expect(yield* Effect.flip(inspect([source], ['C:/Worktree/alternate.json']))).toMatchObject({code: 'rejected'});
+  }).pipe(provideTestLayer(BunPath.layerWin32)),
+);
 
 describe.skipIf(process.platform === 'win32' || nativeTypeScriptUnavailable)(
   'native TypeScript external-code policy',

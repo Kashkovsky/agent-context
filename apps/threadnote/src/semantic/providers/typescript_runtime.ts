@@ -9,7 +9,7 @@ import {
 
 /** Project closure is read from the same native LSP's current compiler snapshot, never projectInfo JSON. */
 export const inspectNativeTypeScriptProject = Effect.fn('semantic.inspectNativeTypeScriptProject')(function* (options: {
-  readonly session: NativeTypeScriptLanguageServerSession;
+  readonly session: Pick<NativeTypeScriptLanguageServerSession, 'withLanguageServerSnapshot'>;
   readonly uri: string;
   readonly text: string;
   readonly worktree: string;
@@ -39,12 +39,15 @@ export const inspectNativeTypeScriptProject = Effect.fn('semantic.inspectNativeT
     options.deadline <= (yield* Clock.currentTimeMillis)
   )
     return yield* LspFault.make({code: 'prerequisite'});
-  const contained = (name: string) => {
-    const checked = canonical(name);
-    return (
-      checked !== undefined &&
+  const contained = (name: string): string | undefined => {
+    // The pinned API reports RootedFilePath values with '/' even on Windows.
+    const windows = path.sep === '\\';
+    if (windows && (!/^[A-Za-z]:\/[^\\:<>"|?*]+$/u.test(name) || /[. ](?:\/|$)/u.test(name))) return undefined;
+    const checked = canonical(windows ? EffectString.replaceAll('/', '\\')(name) : name);
+    return checked !== undefined &&
       (EffectString.startsWith(worktree + path.sep)(checked) || EffectString.startsWith(sdkRoot + path.sep)(checked))
-    );
+      ? checked
+      : undefined;
   };
   // Exact embedded-library names from the pinned Go source's generated LibNames inventory.
   // These are still retained in the complete project closure and never read from host disk.
@@ -176,24 +179,26 @@ export const inspectNativeTypeScriptProject = Effect.fn('semantic.inspectNativeT
         if (!project) throw new Error('Native project unavailable.');
         const configured = project.configFileName;
         const inferred = project.id === '/dev/null/inferred' && configured === undefined;
-        const configuration = inferred ? '/dev/null/inferred' : configured;
-        if (!configuration || (!inferred && !contained(configuration))) throw new Error('Native project unavailable.');
+        const configuration = inferred
+          ? '/dev/null/inferred'
+          : configured === undefined
+            ? undefined
+            : contained(configured);
+        if (!configuration) throw new Error('Native project unavailable.');
         const names = await project.program.getSourceFileNames();
-        const selectedInProject: boolean = EffectArray.some(names, (name: string) => name === selected);
-        if (
-          names.length < 1 ||
-          names.length > options.maxFiles ||
-          !selectedInProject ||
-          EffectArray.some(names, name => !contained(name) && !embeddedLibrary(name))
-        )
-          throw new Error('Native project closure unavailable.');
-        const configurationFiles = await project.program.getConfigFileNames();
-        if (
-          (inferred
-            ? configurationFiles.length !== 0
-            : configured === undefined || !configurationFiles.includes(configured)) ||
-          EffectArray.some(configurationFiles, name => !contained(name))
-        )
+        if (names.length < 1 || names.length > options.maxFiles) throw new Error('Native project closure unavailable.');
+        const files = EffectArray.map(names, name => {
+          const file = embeddedLibrary(name) ? name : contained(name);
+          if (!file) throw new Error('Native project closure unavailable.');
+          return file;
+        });
+        if (!files.includes(selected)) throw new Error('Native project closure unavailable.');
+        const configurationFiles = EffectArray.map(await project.program.getConfigFileNames(), name => {
+          const file = contained(name);
+          if (!file) throw new Error('Native project configuration closure unavailable.');
+          return file;
+        });
+        if (inferred ? configurationFiles.length !== 0 : !configurationFiles.includes(configuration))
           throw new Error('Native project configuration closure unavailable.');
         if (!(await project.program.getSourceFileMetadata({uri: options.uri})))
           throw new Error('Native source membership unavailable.');
@@ -205,7 +210,7 @@ export const inspectNativeTypeScriptProject = Effect.fn('semantic.inspectNativeT
         return {
           configuration,
           fileCount: names.length,
-          files: [...new Set(names)].sort(),
+          files: [...new Set(files)].sort(),
           configurationFiles: [...new Set(configurationFiles)].sort(),
         };
       }),
