@@ -73,8 +73,12 @@ jobs:
               '7af6c5332302aed8c84992ed0752ee4e74bb4af5e132caff4dee2171c684c22b  go.sum' | sha256sum --status -c -
             cp go.mod go.sum "$work/module-deps"
             cd "$work/module-deps"
-            printf '%s\n' 'Verify the gopls dependencies'
-            "$go" mod download all >/dev/null 2>&1
+            printf '%s\n' 'Download the gopls dependencies'
+            if ! "$go" mod download all 2>&1 | head -c 8192 > "$work/dependency-download.txt"; then
+              cat "$work/dependency-download.txt" >&2
+              exit 1
+            fi
+            printf '%s\n' 'Verify the gopls dependency cache'
             "$go" mod verify >/dev/null
           )
           printf '%s\n' 'Build gopls offline'
