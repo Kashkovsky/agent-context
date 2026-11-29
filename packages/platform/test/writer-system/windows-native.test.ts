@@ -15,6 +15,7 @@ import {
 } from '../../src/writer-system/windows-files.js';
 import {
   runtimeOpenPrivateWriterDirectory,
+  runtimeCreateWindowsPrivateScratch,
   runtimeOpenPrivateWriterChild,
   runtimeReadPrivateWriterFile,
   runtimePublishPrivateWriterFile,
@@ -51,6 +52,7 @@ const privateClose = vi.hoisted(() => ({
   writes: 0,
   failFlushAt: 0,
   flushes: 0,
+  afterScratchListing: undefined as (() => void) | undefined,
 }));
 vi.mock('bun:ffi', async importOriginal => {
   const real = await importOriginal<typeof import('bun:ffi')>();
@@ -63,6 +65,16 @@ vi.mock('bun:ffi', async importOriginal => {
         symbols: new Proxy(library.symbols, {
           get(target, key, receiver) {
             const original: unknown = Reflect.get(target, key, receiver);
+            if (key === 'GetFileInformationByHandleEx' && typeof original === 'function')
+              return (handle: bigint, infoClass: number, buffer: Uint8Array, length: number) => {
+                const result: unknown = Reflect.apply(original, undefined, [handle, infoClass, buffer, length]);
+                if (result === 1 && infoClass === 20) {
+                  const callback = privateClose.afterScratchListing;
+                  privateClose.afterScratchListing = undefined;
+                  callback?.();
+                }
+                return result;
+              };
             if (key === 'FlushFileBuffers' && typeof original === 'function')
               return (handle: bigint) => {
                 const result: unknown = Reflect.apply(original, undefined, [handle]);
@@ -1031,6 +1043,53 @@ it.skipIf(!windows)(
         owned.close();
         const facade = runtimeOpenPrivateWriterDirectory(path.join(directory, 'private'));
         try {
+          const scratch = runtimeCreateWindowsPrivateScratch(facade, 'go-scratch', ['cache']);
+          const scratchFile = path.join(scratch.path, 'cache', 'nested', 'data');
+          native.mkdirSync(path.dirname(scratchFile));
+          native.writeFileSync(scratchFile, 'disposable bytes');
+          expect(() => runtimeCreateWindowsPrivateScratch(facade, 'go-scratch', ['cache'])).toThrow();
+          scratch.close(true);
+          expect(native.existsSync(scratch.path)).toBe(false);
+          expect(native.readFileSync(occupied, 'utf8')).toBe('independently authored bytes');
+
+          const retained = runtimeCreateWindowsPrivateScratch(facade, 'go-retained', ['cache']);
+          const retainedFile = path.join(retained.path, 'cache', 'data');
+          native.writeFileSync(retainedFile, 'retain without drain');
+          retained.close(false);
+          retained.close(true);
+          expect(native.readFileSync(retainedFile, 'utf8')).toBe('retain without drain');
+
+          for (const cause of ['leftover', 'reparse'] as const) {
+            const refused = runtimeCreateWindowsPrivateScratch(facade, 'go-' + cause, ['cache']);
+            const escape = path.join(refused.path, 'cache', 'escape');
+            if (cause === 'leftover') native.writeFileSync(path.join(refused.path, 'unexpected'), 'unknown member');
+            else native.symlinkSync(path.dirname(occupied), escape, 'junction');
+            try {
+              expect(() => refused.close(true)).toThrow(RuntimeWriterFault);
+              expect(native.existsSync(refused.path)).toBe(true);
+              expect(native.readFileSync(occupied, 'utf8')).toBe('independently authored bytes');
+            } finally {
+              if (cause === 'reparse') native.unlinkSync(escape);
+            }
+          }
+
+          const replaced = runtimeCreateWindowsPrivateScratch(facade, 'go-replaced', ['cache']);
+          const original = path.join(replaced.path, 'cache');
+          const moved = path.join(path.dirname(replaced.path), 'go-replaced-original');
+          native.writeFileSync(path.join(original, 'original'), 'original');
+          privateClose.afterScratchListing = () => {
+            native.renameSync(original, moved);
+            native.mkdirSync(original);
+            native.writeFileSync(path.join(original, 'replacement'), 'replacement');
+          };
+          try {
+            expect(() => replaced.close(true)).toThrow(RuntimeWriterFault);
+            expect(native.readFileSync(path.join(original, 'replacement'), 'utf8')).toBe('replacement');
+            expect(native.readFileSync(path.join(moved, 'original'), 'utf8')).toBe('original');
+          } finally {
+            privateClose.afterScratchListing = undefined;
+          }
+
           const child = runtimeOpenPrivateWriterChild(facade, 'facade', true);
           runtimeClosePrivateWriterDirectory(child);
           const reopened = runtimeOpenPrivateWriterChild(facade, 'facade', true);

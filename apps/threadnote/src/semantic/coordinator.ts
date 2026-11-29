@@ -648,6 +648,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                       worktree,
                       sdk: candidate.sdkDirectory,
                       privateDirectory: path.join(home, 'semantic', 'environments'),
+                      windowsOwner: {wireState, unknown: startupBinding.cleanupUnknown},
                     }).pipe(Effect.timeout(10000), Effect.provideService(CommandExecutor, command))
                   : yield* makeRustProject({
                       project,

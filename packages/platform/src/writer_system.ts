@@ -529,6 +529,16 @@ export function runtimeProvisionPrivateWriterDirectory(canonicalPath: string): R
   windowsDirectories.set(handle, windows);
   return handle;
 }
+/** Owns one freshly allocated disposable Windows directory, with no deletion authority for existing paths. */
+export function runtimeCreateWindowsPrivateScratch(
+  parent: RuntimePrivateWriterDirectory,
+  name: string,
+  directories: readonly string[],
+) {
+  const windows = windowsDirectories.get(parent);
+  if (!windows) return fail('unsupported-platform');
+  return windows.scratch(name, directories);
+}
 export function runtimeOpenPrivateWriterChild(
   directory: RuntimePrivateWriterDirectory,
   name: string,

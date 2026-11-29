@@ -199,7 +199,7 @@ class Resources {
     name: string,
     directory: boolean,
     writable = false,
-    privateAccess = false,
+    privateAccess: boolean | 'scratch-delete' = false,
     allowMissing = false,
   ): HandleResource {
     this.assertActive();
@@ -222,15 +222,19 @@ class Resources {
     attributesView.setBigUint64(16, windowsAddress(string), true);
     attributesView.setUint32(24, 0x40 | 0x1000, true); // CASE_INSENSITIVE | DONT_REPARSE; not kernel-only attributes.
     guarded.fill(0xa5a5a5a5a5a5a5a5n);
-    const access = privateAccess
-      ? directory
-        ? 0xc01000a3
-        : 0x00130081
-      : directory
-        ? 0x001200a1
-        : writable
-          ? 0x00120183
-          : 0x00120081;
+    // Scratch handles own DELETE and exclude sharing it, so a proved member cannot move out before disposition.
+    const scratchDelete = privateAccess === 'scratch-delete';
+    const access = scratchDelete
+      ? 0x00130081 | (directory ? 0x20 : 0)
+      : privateAccess
+        ? directory
+          ? 0xc01000a3
+          : 0x00130081
+        : directory
+          ? 0x001200a1
+          : writable
+            ? 0x00120183
+            : 0x00120081;
     const backing = [wide, wideBytes, string, attributes, output, guarded, io];
     this.pendingBacking.add(backing);
     const status = withNativeArguments(backing, () =>
@@ -241,7 +245,7 @@ class Resources {
         io,
         null,
         0,
-        writable && !privateAccess ? 1 : 7,
+        scratchDelete ? 3 : writable && !privateAccess ? 1 : 7,
         1, // FILE_OPEN: acquisition never creates, overwrites, or truncates.
         0x00200000 | 0x20 | (directory ? 1 : 0x40),
         null,
@@ -873,7 +877,8 @@ export interface WindowsPrivateLease {
 export interface WindowsPrivateDirectory {
   readonly path: string;
   assertCurrentSync(): void;
-  child(name: string, create: boolean): WindowsPrivateDirectory;
+  child(name: string, create: boolean | 'exclusive'): WindowsPrivateDirectory;
+  scratch(name: string, directories: readonly string[]): WindowsPrivateScratch;
   read(name: string, bound: number): {identity: RuntimeWriterIdentity; bytes: Uint8Array} | undefined;
   publish(
     name: string,
@@ -883,6 +888,10 @@ export interface WindowsPrivateDirectory {
   remove(name: string, expected: RuntimeWriterIdentity, assertCurrentSync: () => void): void;
   acquireLease(name: string, token: string): WindowsPrivateLease | undefined;
   close(): void;
+}
+export interface WindowsPrivateScratch {
+  readonly path: string;
+  close(drained: boolean): void;
 }
 /** Same rooted ledger as source I/O; final private authority is always an exact protected current-SID DACL. */
 export function openWindowsPrivateDirectory(path: string): WindowsPrivateDirectory {
@@ -1119,6 +1128,110 @@ function privateDirectory(root: RootState, strict: boolean): WindowsPrivateDirec
       },
       name,
     );
+  // Only a newly minted scratch capability can reach this cleanup. Each deletion uses its own pinned relative handle.
+  const disposeScratch = (scratch: Edge, expected: ReadonlySet<string>) => {
+    const deadline = performance.now() + 2000;
+    const checkBudget = (depth: number) => {
+      if (depth > 32 || performance.now() >= deadline) return fail('private-storage');
+    };
+    let remaining = 16384;
+    const buffer = new Uint8Array(65536 + 32),
+      decoder = new TextDecoder('utf-16le', {fatal: true, ignoreBOM: true});
+    const entries = (edge: Edge, depth: number) => {
+      const members = new Map<string, {directory: boolean; fileId: string; birthtime: bigint}>();
+      for (let infoClass = 20; ; infoClass = 19) {
+        // FileIdExtdDirectoryRestartInfo, then FileIdExtdDirectoryInfo.
+        checkBudget(depth);
+        buffer.fill(0xa5);
+        const backing = [buffer];
+        resources.pendingBacking.add(backing);
+        let ok: number, error: number;
+        try {
+          ok = resources.kernel.symbols.GetFileInformationByHandleEx(
+            edge.resource.handle,
+            infoClass,
+            buffer.subarray(0, 65536),
+            65536,
+          );
+          error = ok ? 0 : resources.kernel.symbols.GetLastError();
+        } catch {
+          return resources.uncertain(backing);
+        }
+        if (error === 997 || !buffer.subarray(65536).every(value => value === 0xa5))
+          return resources.uncertain(backing);
+        resources.pendingBacking.delete(backing);
+        if (error === 18) return members; // ERROR_NO_MORE_FILES.
+        if (!ok) return fail('io');
+        const view = new DataView(buffer.buffer);
+        for (let offset = 0; ;) {
+          if (offset + 88 > 65536) return fail('io');
+          const next = view.getUint32(offset, true),
+            attributes = view.getUint32(offset + 56, true);
+          const bytes = view.getUint32(offset + 60, true),
+            end = offset + 88 + bytes;
+          if (
+            !bytes ||
+            bytes > 510 ||
+            bytes % 2 !== 0 ||
+            end > 65536 ||
+            (next && (next % 8 !== 0 || offset + next < end || offset + next >= 65536))
+          )
+            return fail('io');
+          const name = decoder.decode(buffer.subarray(offset + 88, end));
+          if (name !== '.' && name !== '..') {
+            windowsPathComponent(name);
+            if (--remaining < 0 || (attributes & 0x400) !== 0 || members.has(name)) return fail('path');
+            members.set(name, {
+              directory: (attributes & 0x10) !== 0,
+              fileId: EffectArray.join(Array.from(buffer.subarray(offset + 72, offset + 88), String), ','),
+              birthtime: view.getBigInt64(offset + 8, true),
+            });
+          }
+          if (!next) break;
+          offset += next;
+        }
+      }
+    };
+    const remove = (edge: Edge, depth: number, isDirectory: boolean) => {
+      checkBudget(depth);
+      if (isDirectory) {
+        const members = entries(edge, depth);
+        if (depth === 0)
+          for (const [name, member] of members) if (!member.directory || !expected.has(name)) return fail('path');
+        for (const [name, member] of members) {
+          const handle = resources.openAt(edge.resource, name, member.directory, false, 'scratch-delete');
+          try {
+            const child = capture(resources, handle, name, childPath(edge.path, name), member.directory, false);
+            if (
+              child.identity.volumeId !== scratch.identity.volumeId ||
+              child.identity.fileId !== member.fileId ||
+              child.identity.birthtime !== member.birthtime ||
+              (!member.directory && child.identity.links !== 1)
+            )
+              return fail('source-changed');
+            if (depth === 0) assertWindowsProtectedSecurity(child.security.bytes, resources.principal);
+            remove(child, depth + 1, member.directory);
+          } finally {
+            resources.release(handle);
+          }
+        }
+      }
+      checkBudget(depth);
+      const current = windowsFileIdentity(resources.kernel, edge.resource.handle);
+      if (
+        !(isDirectory ? sameCritical(edge.identity, current) : stable(edge.identity, current)) ||
+        !sameSecurity(
+          edge.security,
+          resources.securityOf(edge.resource.handle, isDirectory ? resources.servicingOwner : undefined),
+        )
+      )
+        return fail('source-changed');
+      // Native disposition refuses nonempty directories. No recursive path operation or second attempt is allowed.
+      checkBudget(depth);
+      setInformation(edge.resource.handle, new Uint8Array([1]), 13);
+    };
+    remove(scratch, 0, true);
+  };
   const directory: WindowsPrivateDirectory = {
     path: root.path,
     assertCurrentSync: check,
@@ -1130,7 +1243,7 @@ function privateDirectory(root: RootState, strict: boolean): WindowsPrivateDirec
         try {
           created = create(name, 'directory');
         } catch (error) {
-          if (!Schema.is(WindowsPrivateCreateBusy)(error)) throw error;
+          if (shouldCreate === 'exclusive' || !Schema.is(WindowsPrivateCreateBusy)(error)) throw error;
         }
       }
       // Release our creation HANDLE before opening the writable child; retain its full identity across that cut.
@@ -1153,6 +1266,81 @@ function privateDirectory(root: RootState, strict: boolean): WindowsPrivateDirec
         return child;
       } catch (error) {
         child.close();
+        throw error;
+      }
+    },
+    scratch(name, directories) {
+      const expected = new Set(directories);
+      if (expected.size !== directories.length || expected.size > 8) return fail('path');
+      for (const child of expected) windowsPathComponent(child);
+      const path = childPath(root.path, name);
+      const created = create(name, 'directory');
+      let keeper: HandleResource | undefined;
+      let opened: WindowsPrivateDirectory | undefined;
+      try {
+        try {
+          // Keep the actual new object alive while switching to the ordinary private directory authority.
+          keeper = resources.openAt(parent.resource, name, true);
+          if (!sameCritical(created.identity, windowsFileIdentity(resources.kernel, keeper.handle)))
+            return fail('source-changed');
+        } finally {
+          created.close();
+        }
+        const original = keeper;
+        const state = openRootState(path, native.lstatSync(path, {bigint: true}), true);
+        const scratch = privateDirectory(state, true);
+        opened = scratch;
+        const edge = state.chain[state.chain.length - 1];
+        if (!sameCritical(created.identity, edge.identity) || !sameSecurity(created.security, edge.security))
+          return fail('source-changed');
+        for (const child of expected) scratch.child(child, 'exclusive').close();
+        let closed = false;
+        return {
+          path: scratch.path,
+          close(drained) {
+            if (closed) return;
+            closed = true;
+            try {
+              if (!drained) return;
+              check();
+              scratch.assertCurrentSync();
+              const handle = resources.openAt(parent.resource, name, true, false, 'scratch-delete');
+              try {
+                const owned = capture(resources, handle, name, scratch.path, true, false);
+                if (!sameCritical(created.identity, owned.identity) || !sameSecurity(created.security, owned.security))
+                  return fail('source-changed');
+                scratch.close(); // The replacement-excluding HANDLE now owns the original disposable directory.
+                resources.release(original);
+                disposeScratch(owned, expected);
+              } finally {
+                resources.release(handle);
+              }
+              try {
+                resources.release(resources.openAt(parent.resource, name, true, false, false, true));
+              } catch (error) {
+                if (Schema.is(WindowsPrivateMissing)(error)) {
+                  flush(parent.resource.handle);
+                  check();
+                  return;
+                }
+                throw error;
+              }
+              return fail('source-changed');
+            } finally {
+              try {
+                scratch.close();
+              } finally {
+                resources.release(original);
+              }
+            }
+          },
+        };
+      } catch (error) {
+        try {
+          opened?.close();
+        } finally {
+          if (keeper) resources.release(keeper);
+        }
         throw error;
       }
     },

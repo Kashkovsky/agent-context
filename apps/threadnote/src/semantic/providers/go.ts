@@ -1,12 +1,21 @@
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
 import {Effect, FileSystem, Option, Path, Schema} from 'effect';
+import {SecureRandom} from 'effect/crypto';
 import {createScanner, ScanError, SyntaxKind} from 'jsonc-parser';
 import {CommandExecutor} from '@threadnote/platform/command';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
 import {makeReadDeadline, ReadDeadlineContext} from '@threadnote/platform/read_deadline';
-import {runtimePlatform, runtimeNativePlatformTarget, platformPathFor} from '@threadnote/platform/system';
-import {LspFault, runWindowsOwnedOutput, SemanticWireStartup, type LspClient} from '../lsp_transport.js';
+import {
+  runtimePlatform,
+  runtimeNativePlatformTarget,
+  platformPathFor,
+  runtimeClosePrivateWriterDirectory,
+  runtimeCreateWindowsPrivateScratch,
+  runtimeProvisionPrivateWriterDirectory,
+} from '@threadnote/platform/system';
+import {sha256HexSync} from '@threadnote/platform/sha256';
+import {LspFault, runWindowsOwnedOutput, SemanticWireStartup, type LspClient, type LspWire} from '../lsp_transport.js';
 import {boundedFileDigest} from '../fingerprint.js';
 import {makeLspSession, type LspSessionOptions} from '../provider.js';
 export const goProviderVersion = 'v0.24.0';
@@ -130,11 +139,45 @@ export const goEnvironment = (
       : {}),
   };
 };
+const privateChildren = ['home', 'gopath', 'modules', 'cache', 'config', 'tmp'] as const;
+interface GoWindowsOwner {
+  readonly wireState: {readonly attempted: boolean; readonly finish?: LspWire['finish']};
+  readonly unknown: () => boolean;
+}
+
+const makeWindowsGoScratch = Effect.fn('semantic.makeWindowsGoScratch')(function* (
+  path: string,
+  owner: GoWindowsOwner | undefined,
+) {
+  const crypto = yield* Effect.serviceOption(SecureRandom.SecureRandom);
+  if (Option.isNone(crypto)) return yield* fail();
+  const name = 'go-' + sha256HexSync(yield* crypto.value.randomBytes(16)).slice(0, 32);
+  const parent = yield* Effect.acquireRelease(
+    Effect.try({try: () => runtimeProvisionPrivateWriterDirectory(path), catch: fail}),
+    directory => Effect.sync(() => runtimeClosePrivateWriterDirectory(directory)),
+  );
+  const scratch = yield* Effect.acquireRelease(
+    Effect.try({try: () => runtimeCreateWindowsPrivateScratch(parent, name, privateChildren), catch: fail}),
+    directory =>
+      Effect.gen(function* () {
+        const wire = owner?.wireState.finish;
+        const receipt = wire ? yield* wire : undefined;
+        const drained =
+          owner !== undefined &&
+          !owner.unknown() &&
+          (receipt ? receipt.drained && receipt.stdioClosed : !owner.wireState.attempted);
+        yield* Effect.sync(() => directory.close(drained));
+      }).pipe(Effect.ensuring(Effect.sync(() => directory.close(false)))),
+  );
+  return scratch.path;
+});
+
 export const makeGoProject = Effect.fn('semantic.makeGoProject')(function* (options: {
   readonly project: string;
   readonly worktree: string;
   readonly sdk: string;
   readonly privateDirectory: string;
+  readonly windowsOwner?: GoWindowsOwner;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -177,15 +220,19 @@ export const makeGoProject = Effect.fn('semantic.makeGoProject')(function* (opti
       cleanupUnknown: () => startup?.cleanup('unknown'),
     });
   });
-  yield* fs.makeDirectory(options.privateDirectory, {recursive: true, mode: 0o700});
-  if (
-    (yield* fs.realPath(options.privateDirectory)) !== options.privateDirectory ||
-    (yield* fs.stat(options.privateDirectory)).mode & 0o077
-  )
-    return yield* fail();
-  const directory = yield* fs.makeTempDirectoryScoped({directory: options.privateDirectory, prefix: 'go-'});
-  for (const child of ['home', 'gopath', 'modules', 'cache', 'config', 'tmp'])
-    yield* fs.makeDirectory(path.join(directory, child), {mode: 0o700});
+  let directory: string;
+  if (runtimePlatform === 'win32') {
+    directory = yield* makeWindowsGoScratch(options.privateDirectory, options.windowsOwner);
+  } else {
+    yield* fs.makeDirectory(options.privateDirectory, {recursive: true, mode: 0o700});
+    if (
+      (yield* fs.realPath(options.privateDirectory)) !== options.privateDirectory ||
+      (yield* fs.stat(options.privateDirectory)).mode & 0o077
+    )
+      return yield* fail();
+    directory = yield* fs.makeTempDirectoryScoped({directory: options.privateDirectory, prefix: 'go-'});
+    for (const child of privateChildren) yield* fs.makeDirectory(path.join(directory, child), {mode: 0o700});
+  }
   const work = path.join(options.project, 'go.work');
   const workspace = (yield* fs.exists(work)) ? work : 'off';
   const environment = goEnvironment(options.sdk, directory, workspace);
