@@ -24,7 +24,7 @@ import {
   topicDraftModelSchema,
   topicDraftNativeJsonSchema,
 } from '../../manager/topic_draft_schema.js';
-import {CORPUS_MAX_OUTPUT_TOKENS, CorpusDecisionSchema} from '../../memory/context/corpus_contract.js';
+import {CORPUS_MAX_OUTPUT_TOKENS, CorpusWorkerDecisionSchema} from '../../memory/context/corpus_contract.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
@@ -285,7 +285,7 @@ export function runEffectAiCorpusDecision(prompt: string, config: EffectAiConfig
           const response = yield* model.generateObject({
             objectName: 'threadnote_corpus_decision',
             prompt,
-            schema: CorpusDecisionSchema,
+            schema: CorpusWorkerDecisionSchema,
           });
           return {
             text: response.text,

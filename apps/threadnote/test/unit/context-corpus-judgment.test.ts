@@ -43,12 +43,15 @@ const record: CorpusRecord = {
 };
 const fragment: CorpusEvidence = {id: 'e-one', uri, revision, content: 'The feature has one verified state.'};
 const candidate: CorpusCase = {id: 'case-one', kind: 'size', revision, uris: [uri]};
-const decision = (caseId: string) => ({
-  caseId,
-  evidenceRevision: revision,
+const workerDecision = {
   action: 'keep',
   support: [],
   rationale: 'Retain the current text.',
+};
+const decision = (caseId: string) => ({
+  ...workerDecision,
+  caseId,
+  evidenceRevision: revision,
 });
 
 const grant = {version: 1 as const, endpoint: 'https://example.test/v1', model: 'cheap', scopes: [{project: 'demo'}]};
@@ -87,6 +90,8 @@ describe('bounded corpus judgment', () => {
     expect(Buffer.byteLength(wire)).toBeLessThan(CORPUS_MAX_PACKET_BYTES);
     expect(packet.evidence.length).toBeGreaterThan(0);
     expect(wire).not.toContain(uri);
+    expect(wire).not.toContain(candidate.id);
+    expect(wire).not.toContain(candidate.revision);
   });
 
   effectIt.effect('makes zero requests when endpoint, model, or data scope lacks authority', () =>
@@ -105,7 +110,7 @@ describe('bounded corpus judgment', () => {
           model: route.model,
           concurrency: 3,
           allowed: records => corpusGrantAllows(route.grant, route, records),
-          judge: () => Ref.update(requests, n => n + 1).pipe(Effect.as({value: decision(candidate.id)})),
+          judge: () => Ref.update(requests, n => n + 1).pipe(Effect.as({value: workerDecision})),
         };
         expect((yield* judgeCorpusCase(provider, candidate, route.records, [fragment], now + 1_000)).status).toBe(
           'failed',
@@ -124,11 +129,8 @@ describe('bounded corpus judgment', () => {
         model: 'fixture',
         concurrency: 3,
         allowed: () => true,
-        judge: packet =>
-          Ref.update(calls, n => n + 1).pipe(
-            Effect.andThen(Effect.sleep(25)),
-            Effect.as({value: decision(packet.caseId)}),
-          ),
+        judge: () =>
+          Ref.update(calls, n => n + 1).pipe(Effect.andThen(Effect.sleep(25)), Effect.as({value: workerDecision})),
       };
       const now = yield* Clock.currentTimeMillis;
       const jobs = Array.from({length: 6}, (_, index) => ({provider, candidate: {...candidate, id: `case-${index}`}}));
@@ -199,7 +201,7 @@ describe('bounded corpus judgment', () => {
                 choices: [
                   {
                     index: 0,
-                    message: {role: 'assistant', content: JSON.stringify(decision(candidate.id))},
+                    message: {role: 'assistant', content: JSON.stringify(workerDecision)},
                     finish_reason: 'stop',
                   },
                 ],
@@ -237,6 +239,7 @@ describe('bounded corpus judgment', () => {
           status: 'decided',
           inputTokens: 17,
           outputTokens: 19,
+          decision: {caseId: candidate.id, evidenceRevision: candidate.revision},
         });
         redirect = true;
         expect((yield* judgeCorpusCase(selected.remote, candidate, [record], [fragment], now + 10_000)).status).toBe(
@@ -312,9 +315,7 @@ effectIt.effect('keeps local code out of team packets without a separate exact c
       allowed: records => corpusGrantAllows(permission, route, records),
       allowsCode: pinned => corpusCodeGrantAllows(permission, route, pinned),
       judge: packet =>
-        Ref.update(requests, values => [...values, JSON.stringify(packet)]).pipe(
-          Effect.as({value: decision(packet.caseId)}),
-        ),
+        Ref.update(requests, values => [...values, JSON.stringify(packet)]).pipe(Effect.as({value: workerDecision})),
     });
     for (const permission of [
       teamGrant,

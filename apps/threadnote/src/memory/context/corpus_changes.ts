@@ -814,9 +814,11 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
       : input.case.uris;
   if (!EffectArray.every(actionUris, uri => input.case.uris.includes(uri)))
     return yield* corpusChangeError('The selected source lies outside the reviewed case.');
+  const target = input.decision.targetUri ?? input.case.uris[0];
+  const mutationUris = action === 'consolidate' || action === 'propose-publication' ? actionUris : [target];
   const historicalSubjects = EffectArray.filter(
     input.inventory.records,
-    entry => entry.historicalWorkflow === true && actionUris.includes(entry.uri),
+    entry => entry.historicalWorkflow === true && mutationUris.includes(entry.uri),
   );
   const readSelected = Effect.forEach(actionUris, uri =>
     Effect.gen(function* () {

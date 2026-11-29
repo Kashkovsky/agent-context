@@ -315,6 +315,10 @@ describe('context corpus CLI', () => {
         (await cli(home, ['context', 'corpus', 'apply', '--decisions-file', decisions, ...run])).stdout,
       );
       expect(applied.cases).toContainEqual(expect.objectContaining({caseId, state: 'applied'}));
+      const appliedJournal = JSON.parse(await readFile(statePath, 'utf8'));
+      expect(appliedJournal.results).toContainEqual(
+        expect.objectContaining({caseId, status: 'applied', operationId: expect.stringMatching(/^[a-f0-9]{64}$/u)}),
+      );
       await expect(readFile(join(directory, 'z.md'), 'utf8')).rejects.toThrow(/ENOENT/u);
       expect(await readFile(join(directory, 'm.md'), 'utf8')).toContain('The same verified detail.');
       // Use the previous reserve to reproduce an interruption after the lower receipt commits.

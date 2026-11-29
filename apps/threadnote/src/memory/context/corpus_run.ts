@@ -701,7 +701,7 @@ const executeCorpusAction = Effect.fn('corpus.executeAction')(function* (
   const next = (row: CorpusRunResult): CorpusRun => ({
     ...run,
     inFlight,
-    results: [...previous, {...row, ...identity}],
+    results: [...previous, {...row, ...identity, operationId}],
   });
   const detailed = next(result);
   const write = writeCorpusRun(config, detailed).pipe(Effect.as(detailed));
@@ -712,7 +712,6 @@ const executeCorpusAction = Effect.fn('corpus.executeAction')(function* (
         status: result.status,
         detail: COMPACT_RESULT_DETAIL,
         proposal: result.proposal,
-        operationId,
       });
       // Previously prepared intents have only the ordinary reserve. A verified result can use that space.
       return writeCorpusRun(config, compact, 0).pipe(Effect.as(compact));
