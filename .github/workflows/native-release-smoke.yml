@@ -602,6 +602,21 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           function File-Sha256($file) { (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() }
+          function Readiness-ObservationSummary($observation) {
+            $result = [ordered]@{ hasJob = $null -ne $observation.job }
+            if ($observation.status -cin @('ok', 'invalid-request', 'unavailable', 'stale')) { $result.status = $observation.status }
+            if ($observation.reason -cin @(
+                'Provide explicit readiness start, status or cancel JSON', 'Readiness request exceeds its byte limit',
+                'callerCwd must be absolute', 'Source must remain in the selected canonical worktree',
+                'Readiness requires the current protected profile and standalone coordinator; inspect semantic setup',
+                'Readiness job is unavailable for this scope', 'Host profile changed during readiness dispatch')) { $result.reason = $observation.reason }
+            $progress = $observation.progress
+            if ($progress.state -cin @('accepted', 'running', 'cancelling', 'ready', 'failed', 'cancelled', 'stale')) { $result.state = $progress.state }
+            if ($progress.stage -cin @('queued', 'verifying-inputs', 'preparing-project', 'acquiring-provider', 'initializing', 'synchronizing', 'checking-ready', 'finalizing')) { $result.stage = $progress.stage }
+            if ($progress.cleanup -cin @('not-started', 'pending', 'drained', 'unknown', 'retained')) { $result.cleanup = $progress.cleanup }
+            if ($progress.failureOrigin -cin @('deadline', 'cancelled', 'source', 'prerequisite', 'capacity', 'cleanup')) { $result.failureOrigin = $progress.failureOrigin }
+            return $result
+          }
           $summary = [ordered]@{ version = 1; scope = 'partial-writer-fixture'; target = 'windows-x64-baseline'; status = 'failed'; stage = 'source'; productionQualified = $false }
           New-Item -ItemType Directory -Force .context/installed-e2e | Out-Null
           try {
@@ -650,7 +665,11 @@ jobs:
               if ($report.status -cin @('started', 'passed', 'failed')) { $summary.receiptStatus = $report.status }
               if ($report.failureEvidence.code -cin @('protocol', 'write', 'exit', 'closing', 'capacity', 'timeout', 'rejected', 'prerequisite')) { $summary.failureCode = $report.failureEvidence.code }
               if ($report.failure -cmatch '^Windows native writer fault: (unsupported-platform|identity|path|readonly|source-changed|private-storage|io)$') { $summary.nativeReason = $Matches[1] }
-              if ($report.failure -cin @('Candidate source/release binding mismatch', 'Pinned provider setup refused', 'CLI returned nonzero', 'Deadline', 'Exact task and closed-disk authority must be admitted', 'Exact admitted operation applies')) { $summary.failure = $report.failure }
+              if ($report.failure -cin @(
+                  'Candidate source/release binding mismatch', 'Pinned provider setup refused', 'CLI returned nonzero', 'Deadline',
+                  'Explicit startup accepted a private job', 'One canonical readiness response', 'Startup refused or lost its exact bound job',
+                  'Real prepared session remains owned', 'Startup terminal failure precedes navigation', 'Complete case deadline expired during explicit startup',
+                  'Exact task and closed-disk authority must be admitted', 'Exact admitted operation applies')) { $summary.failure = $report.failure }
               $summary.candidateVerified = $null -ne $report.candidate
               $summary.providerVerified = $null -ne $report.provider.artifact
               $summary.fixtureEnvironmentSet = $report.environment.os -ceq 'win32'
@@ -664,6 +683,15 @@ jobs:
                 $summary.lastCliOperation = $lastCli.args[1]
                 $lastResult = $lastCli.canonical.status ?? $lastCli.canonical.state
                 if ($lastResult -cin @('configured', 'ok', 'accepted', 'ready', 'unavailable', 'unsupported', 'timeout', 'conflict', 'stale', 'invalid-request', 'admitted', 'applied', 'retired')) { $summary.lastCliResult = $lastResult }
+              }
+              $readiness = $report.providerChecks.navigation.branches | Where-Object { $_.operation -ceq 'explicit-saved-disk-readiness' } | Select-Object -First 1
+              if ($null -ne $readiness) {
+                $observations = @($readiness.observations | Where-Object { $null -ne $_ })
+                $summary.readinessObservationCount = $observations.Count
+                if ($observations.Count -gt 0) {
+                  $summary.readinessFirst = Readiness-ObservationSummary $observations[0]
+                  $summary.readinessLast = Readiness-ObservationSummary $observations[-1]
+                }
               }
               if ($writer.status -cin @('admitting', 'admitted', 'observed-application', 'retired-terminal', 'retired-unapplied')) { $summary.writerStatus = $writer.status }
               $summary.applyConfirmed = $writer.result.status -ceq 'applied'
