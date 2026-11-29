@@ -22,16 +22,16 @@ describe('native TypeScript reviewed-binary admission', () => {
     expect(nativeTypeScriptManifestPinFailure({sha256: UBUNTU_2604_LINUX_X64, executable: 'tsc'}, 'linux', 'x64')).toBe(
       'manifest-binary',
     );
-    expect(
-      nativeTypeScriptManifestPinFailure({sha256: STATIC_LINUX_X64, executable: 'tsc.exe'}, 'linux', 'x64'),
-    ).toBe('manifest-executable');
+    expect(nativeTypeScriptManifestPinFailure({sha256: STATIC_LINUX_X64, executable: 'tsc.exe'}, 'linux', 'x64')).toBe(
+      'manifest-executable',
+    );
     // A reviewed pin never transfers to another host or architecture.
-    expect(
-      nativeTypeScriptManifestPinFailure({sha256: STATIC_LINUX_X64, executable: 'tsc'}, 'linux', 'arm64'),
-    ).toBe('manifest-binary');
-    expect(
-      nativeTypeScriptManifestPinFailure({sha256: STATIC_LINUX_X64, executable: 'tsc'}, 'linux', 'riscv64'),
-    ).toBe('no-reviewed-pin');
+    expect(nativeTypeScriptManifestPinFailure({sha256: STATIC_LINUX_X64, executable: 'tsc'}, 'linux', 'arm64')).toBe(
+      'manifest-binary',
+    );
+    expect(nativeTypeScriptManifestPinFailure({sha256: STATIC_LINUX_X64, executable: 'tsc'}, 'linux', 'riscv64')).toBe(
+      'no-reviewed-pin',
+    );
   });
 
   it.each([
