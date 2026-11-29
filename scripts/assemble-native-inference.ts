@@ -959,7 +959,7 @@ export const runGnuBuildContainer = Effect.fn('nativeInference.gnuContainer')(fu
 
 export const MUSL_BUILD_IMAGE =
   'alpine:3.17.10@sha256:8fc3dacfb6d69da8d44e42390de777e48577085db99aa4e4af35f483eb08b989';
-const MUSL_PINS = {
+export const MUSL_PINS = {
   x64: {
     arch: 'x86_64',
     rust: 'x86_64-unknown-linux-musl',

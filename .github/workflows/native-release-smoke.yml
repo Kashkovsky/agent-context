@@ -253,7 +253,15 @@ jobs:
           THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR: ${{ steps.musl-typescript.outputs.payload }}
           # Keep $PWD literal until Bash runs inside the pinned native container.
           NATIVE_RELEASE_COMMAND_JSON: >-
-            ["bash","-ec","set -euo pipefail; bun run build:release; dist/runtime/typescript/tsc --version; bun scripts/verify-native-vector-reader.ts --required; export THREADNOTE_NATIVE_VECTOR_READER_REQUIRED=1 THREADNOTE_NATIVE_VECTOR_READER_MANIFEST=\"$PWD/dist/runtime/vector-reader/manifest.json\" THREADNOTE_NATIVE_VECTOR_READER_SOURCE_ROOT=\"$PWD\"; bun --bun vitest run packages/recall/test/unit/native-vector-reader.test.ts packages/recall/test/background-vector-step.test.ts apps/threadnote/test/integration/recall-admission-budget.test.ts apps/threadnote/test/unit/vector-index.test.ts apps/threadnote/test/unit/vector-index.eligibility.test.ts packages/recall/test/unit/vector-scope-upgrade.test.ts apps/threadnote/test/unit/recall.mcp-background-refresh.test.ts; bun --bun vitest run --maxWorkers=1 --no-file-parallelism apps/threadnote/test/integration/vector-native-read-boundary.test.ts; bun scripts/smoke-self-contained.ts; bun --bun vitest run --config vitest.e2e.config.ts apps/threadnote/test/e2e/local-bins.e2e.ts -t \"recalls saved memory|loads only the bundled\""]
+            ["bash","-ec","set -euo pipefail; bun run build:release; dist/runtime/typescript/tsc --version; cp /tmp/bun.zip .context/native-inference-toolchain/bun.zip; cp -a /tmp/threadnote-apks .context/native-inference-toolchain/smoke-apks; bun scripts/verify-native-vector-reader.ts --required; export THREADNOTE_NATIVE_VECTOR_READER_REQUIRED=1 THREADNOTE_NATIVE_VECTOR_READER_MANIFEST=\"$PWD/dist/runtime/vector-reader/manifest.json\" THREADNOTE_NATIVE_VECTOR_READER_SOURCE_ROOT=\"$PWD\"; bun --bun vitest run packages/recall/test/unit/native-vector-reader.test.ts packages/recall/test/background-vector-step.test.ts apps/threadnote/test/integration/recall-admission-budget.test.ts apps/threadnote/test/unit/vector-index.test.ts apps/threadnote/test/unit/vector-index.eligibility.test.ts packages/recall/test/unit/vector-scope-upgrade.test.ts apps/threadnote/test/unit/recall.mcp-background-refresh.test.ts; bun --bun vitest run --maxWorkers=1 --no-file-parallelism apps/threadnote/test/integration/vector-native-read-boundary.test.ts; bun --bun vitest run --config vitest.e2e.config.ts apps/threadnote/test/e2e/local-bins.e2e.ts -t \"recalls saved memory|loads only the bundled\""]
+      - name: Self-contained native smoke on musl local storage
+        if: endsWith(inputs.target, '-musl')
+        shell: bash
+        env:
+          EXPECTED_HOST: ${{ inputs.target }}
+          THREADNOTE_COMMIT: ${{ github.sha }}
+          MUSL_IMAGE: alpine:3.17.10@sha256:8fc3dacfb6d69da8d44e42390de777e48577085db99aa4e4af35f483eb08b989
+        run: bash tools/ci/run-native-typescript-musl.sh release-smoke
       - name: Verify bundled vector reader
         if: runner.os != 'Linux'
         run: bun scripts/verify-native-vector-reader.ts --required
