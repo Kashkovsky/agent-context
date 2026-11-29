@@ -1096,8 +1096,10 @@ export async function runProviderPreview(
     assert.ok(isDeepStrictEqual(value, response.structuredContent), 'Complete MCP change canonical parity');
     return value;
   };
+  const {milliseconds, ...prepareRequest} = common;
   const selected = {
-    ...common,
+    ...prepareRequest,
+    ...(input.language === 'java' ? {} : {milliseconds}),
     operation: 'rename',
     language: input.language,
     file: join(project, declaration),
