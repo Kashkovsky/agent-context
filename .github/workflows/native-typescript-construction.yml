@@ -86,8 +86,11 @@ jobs:
             bash -ec '
               mount --bind "$2" "$1/repo"
               mount -o remount,bind,ro "$1/repo"
-              mount --bind /dev "$1/dev"
-              exec chroot "$1" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+              for device in null zero random urandom; do
+                touch "$1/dev/$device"
+                mount --bind "/dev/$device" "$1/dev/$device"
+              done
+              exec setpriv --no-new-privs chroot "$1" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
                 HELPER_SHA256=fa7798e4a351f6b7c829604bd38bf681f17e24643184e9348add4e079a24b669 bash -se
             ' bash "$rootfs" "$PWD" <<'FLOOR'
           test "$(uname -m)" = x86_64
