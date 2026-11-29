@@ -698,8 +698,9 @@ jobs:
                     elseif ($lastCli.request.view.kind -ceq 'buffer') { $change.view = 'buffer' }
                   }
                   $diagnostic = $lastCli.canonical.diagnostic
-                  if (($diagnostic.origin -ceq 'host' -and $diagnostic.phase -cin @('validate-request', 'host-scope', 'source-scope', 'endpoint-connect', 'endpoint-request', 'host-publication')) -or
-                      ($diagnostic.origin -ceq 'service' -and $diagnostic.phase -cin @('scope-check', 'source-attach', 'choice-binding', 'provider-use', 'source-currentness', 'retain-result', 'publication', 'retained-proposal-check'))) {
+                  if ($diagnostic.origin -is [string] -and $diagnostic.phase -is [string] -and
+                      (($diagnostic.origin -ceq 'host' -and $diagnostic.phase -cin @('validate-request', 'host-scope', 'source-scope', 'endpoint-connect', 'endpoint-request', 'host-publication')) -or
+                       ($diagnostic.origin -ceq 'service' -and $diagnostic.phase -cin @('scope-check', 'source-attach', 'choice-binding', 'provider-use', 'source-currentness', 'retain-result', 'publication', 'retained-proposal-check')))) {
                     $change.origin = $diagnostic.origin
                     $change.phase = $diagnostic.phase
                     foreach ($field in @('elapsedMilliseconds', 'phaseElapsedMilliseconds', 'budgetMilliseconds', 'remainingMilliseconds')) {
