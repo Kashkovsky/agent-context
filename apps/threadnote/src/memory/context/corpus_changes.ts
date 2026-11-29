@@ -670,11 +670,12 @@ const applyRepair = Effect.fn('corpusChange.repair')(function* (config: RuntimeC
     Effect.gen(function* () {
       let proposal = yield* readCorpusRepairProposal(config, operationId);
       if (!proposal) {
+        const raw = yield* readCorpusResource(config, target);
+        if (raw === undefined) return yield* corpusChangeError('The selected repair source is missing.');
+        const {record} = yield* verifiedRecord(config, input, target, raw);
+        yield* checkProtection(config, [record]);
         let pinnedRelocation;
         if (missingCitation && source && input.case.citationId) {
-          const raw = yield* readCorpusResource(config, target);
-          if (raw === undefined) return yield* corpusChangeError(noRelocation);
-          const {record} = yield* verifiedRecord(config, input, target, raw);
           const citation = Option.getOrUndefined(
             EffectArray.findFirst(record.metadata.codeCitations ?? [], current => current.id === input.case.citationId),
           );
@@ -731,6 +732,7 @@ const applyRepair = Effect.fn('corpusChange.repair')(function* (config: RuntimeC
             missingCitation ? noRelocation : 'The replacement citation disagrees with the pinned Git bytes.',
           );
       }
+      const singleWrite = proposal.mutation.kind !== 'archive-memory';
       const result = yield* applyScopedContextHealthRepair(
         config,
         proposal,
@@ -739,6 +741,9 @@ const applyRepair = Effect.fn('corpusChange.repair')(function* (config: RuntimeC
           Effect.gen(function* () {
             const raw = yield* readCorpusResource(config, record.uri);
             if (raw === undefined) return yield* corpusChangeError('The health repair source is missing.');
+            // The lower repair already checks a committed result before it calls this prewrite guard.
+            if (record.uri === target && sha256HexSync(raw) !== selected.contentHash)
+              return yield* corpusChangeError('A selected memory changed after inventory.', singleWrite);
             yield* verifiedRecord(config, input, record.uri, raw);
             yield* checkProtection(config, [record]);
             yield* verifyCodeSource;

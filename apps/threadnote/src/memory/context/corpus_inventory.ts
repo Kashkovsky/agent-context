@@ -163,7 +163,12 @@ class CorpusInventoryError extends Schema.TaggedError<CorpusInventoryError, {rea
   },
 ) {}
 
-const staleInventory = () => CorpusInventoryError.make({message: 'Corpus inventory changed. Start a fresh audit.'});
+export class CorpusInventoryChanged extends Schema.TaggedError<
+  CorpusInventoryChanged,
+  {readonly brand: unique symbol}
+>()('CorpusInventoryChanged', {
+  reason: Schema.Literals(['canonical-write', 'snapshot-changed', 'directory-changed', 'team-head-changed']),
+}) {}
 const hash = (value: unknown) => sha256HexSync(JSON.stringify(value));
 const compare = (left: string, right: string) => (left < right ? -1 : left > right ? 1 : 0);
 const byUri = (left: {readonly uri: string}, right: {readonly uri: string}) => compare(left.uri, right.uri);
@@ -222,7 +227,12 @@ const gitBytes = Effect.fn('corpus.readLocalGit')(function* (
       timeoutMs: 2_000,
       sensitiveOutput: true,
     },
-  ).pipe(Effect.option);
+  ).pipe(
+    Effect.catchTag('CommandFailed', failure =>
+      Effect.succeed({exitCode: failure.exitCode, stderr: '', stdout: new Uint8Array()}),
+    ),
+    Effect.option,
+  );
 });
 
 const gitText = Effect.fn('corpus.readLocalGitText')(function* (root: string, args: readonly string[]) {
@@ -235,6 +245,61 @@ const commitAt = Effect.fn('corpus.commitAt')(function* (root: string, ref: stri
   const output = yield* gitText(root, ['rev-parse', '--verify', `${ref}^{commit}`]);
   const commit = output === undefined ? undefined : EffectString.trim(output);
   return commit !== undefined && PRIMARY_COMMIT.test(commit) ? commit : undefined;
+});
+
+/** Null means Git proved absence. Undefined means the ref could not be read safely. */
+const readPrimaryRef = Effect.fn('corpus.readPrimaryRef')(function* (root: string, ref: string) {
+  const probe = yield* gitBytes(root, ['for-each-ref', '--format=%(refname) %(objectname)', ref]);
+  if (Option.isNone(probe) || probe.value.exitCode !== 0 || probe.value.stderr.length !== 0) return undefined;
+  const listing = yield* Effect.try(() => decoder.decode(probe.value.stdout)).pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
+  if (listing === undefined) return undefined;
+  const prefix = `${ref} `;
+  const entry = Option.getOrUndefined(
+    EffectArray.findFirst(EffectString.split(listing, '\n'), line => EffectString.startsWith(prefix)(line)),
+  );
+  if (entry === undefined) return null;
+  const object = EffectString.slice(prefix.length)(entry);
+  return PRIMARY_COMMIT.test(object) && (yield* commitAt(root, ref)) === object ? object : undefined;
+});
+
+const primaryTip = Effect.fn('corpus.primaryTip')(function* (root: string) {
+  const originHeadRef = 'refs/remotes/origin/HEAD';
+  const originHead = yield* gitBytes(root, ['symbolic-ref', '--quiet', originHeadRef]);
+  if (Option.isNone(originHead)) return undefined;
+  let originBranch: string | undefined;
+  if (originHead.value.exitCode === 0) {
+    const symbolic = yield* Effect.try(() => decoder.decode(originHead.value.stdout)).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
+    originBranch = symbolic && /^refs\/remotes\/origin\/(.+)$/u.exec(EffectString.trim(symbolic))?.[1];
+    if (!originBranch) return undefined;
+  } else if (originHead.value.exitCode !== 1 || (yield* readPrimaryRef(root, originHeadRef)) !== null) {
+    return undefined;
+  }
+  for (const branch of originBranch ? [originBranch] : ['main', 'master']) {
+    const localRef = `refs/heads/${branch}`;
+    const trackedRef = `refs/remotes/origin/${branch}`;
+    const {local, tracked} = yield* Effect.all(
+      {local: readPrimaryRef(root, localRef), tracked: readPrimaryRef(root, trackedRef)},
+      {concurrency: 2},
+    );
+    if (local === undefined || tracked === undefined) return undefined;
+    if (local === null) {
+      if (tracked === null) continue;
+      return {ref: trackedRef, commit: tracked};
+    }
+    if (tracked === null) return {ref: localRef, commit: local};
+    if (local === tracked) return {ref: trackedRef, commit: tracked};
+    const common = yield* gitText(root, ['merge-base', local, tracked]);
+    const base = common && EffectString.trim(common);
+    if (base === local) return {ref: trackedRef, commit: tracked};
+    if (base === tracked) return {ref: localRef, commit: local};
+    // Neither tip can prove it is the current continuation of primary history.
+    return undefined;
+  }
+  return undefined;
 });
 
 const observePinnedBlob = Effect.fn('corpus.observePinnedBlob')(function* (
@@ -259,11 +324,9 @@ const observePinnedBlob = Effect.fn('corpus.observePinnedBlob')(function* (
 
 export const verifyCorpusSource = Effect.fn('corpus.verifySource')(function* (source: CorpusSource) {
   const repository = yield* resolveRepositoryIdentity(source.root).pipe(Effect.option);
-  return (
-    Option.isSome(repository) &&
-    repository.value.repositoryId === source.repositoryId &&
-    (yield* commitAt(source.root, source.ref)) === source.commit
-  );
+  if (Option.isNone(repository) || repository.value.repositoryId !== source.repositoryId) return false;
+  const tip = yield* primaryTip(source.root);
+  return tip?.commit === source.commit;
 });
 
 export const verifyCorpusAlias = Effect.fn('corpus.verifyAlias')(function* (source: CorpusSource, alias: string) {
@@ -384,40 +447,29 @@ const designatedSource = Effect.fn('corpus.designatedSource')(function* (project
   const root = path.dirname(common);
   const primary = yield* resolveRepositoryIdentity(root).pipe(Effect.option);
   if (Option.isNone(primary) || primary.value.gitCommonDirectory !== common) return undefined;
-  const originHead = yield* gitText(root, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
-  const originRef = originHead === undefined ? undefined : EffectString.trim(originHead);
-  const originBranch = originRef === undefined ? undefined : /^refs\/remotes\/origin\/(.+)$/u.exec(originRef)?.[1];
-  const candidates =
-    originBranch === undefined
-      ? ['refs/heads/main', 'refs/remotes/origin/main', 'refs/heads/master', 'refs/remotes/origin/master']
-      : [`refs/heads/${originBranch}`, `refs/remotes/origin/${originBranch}`];
-  for (const ref of candidates) {
-    const commit = yield* commitAt(root, ref);
-    if (commit === undefined) continue;
-    const worktrees = yield* gitText(root, ['worktree', 'list', '--porcelain', '-z']);
-    const aliases =
-      worktrees === undefined
-        ? []
-        : EffectArray.flatMap(EffectString.split(worktrees, '\0\0'), block => {
-            const fields = EffectString.split(block, '\0');
-            const location = fields[0] === undefined ? undefined : /^worktree (.+)$/u.exec(fields[0])?.[1];
-            return location === undefined ||
-              !path.isAbsolute(location) ||
-              EffectArray.some(fields, field => /^prunable\b/u.test(field))
-              ? []
-              : [uriSegment(path.basename(location))];
-          });
-    const source: CorpusSource = {
-      project,
-      root,
-      ref,
-      commit,
-      repositoryId: primary.value.repositoryId,
-      aliases: [...new Set(aliases)].sort(compare),
-    };
-    return source;
-  }
-  return undefined;
+  const tip = yield* primaryTip(root);
+  if (tip === undefined) return undefined;
+  const worktrees = yield* gitText(root, ['worktree', 'list', '--porcelain', '-z']);
+  const aliases =
+    worktrees === undefined
+      ? []
+      : EffectArray.flatMap(EffectString.split(worktrees, '\0\0'), block => {
+          const fields = EffectString.split(block, '\0');
+          const location = fields[0] === undefined ? undefined : /^worktree (.+)$/u.exec(fields[0])?.[1];
+          return location === undefined ||
+            !path.isAbsolute(location) ||
+            EffectArray.some(fields, field => /^prunable\b/u.test(field))
+            ? []
+            : [uriSegment(path.basename(location))];
+        });
+  const source: CorpusSource = {
+    project,
+    root,
+    ...tip,
+    repositoryId: primary.value.repositoryId,
+    aliases: [...new Set(aliases)].sort(compare),
+  };
+  return source;
 });
 
 const repositorySources = Effect.fn('corpus.repositorySources')(function* (config: RuntimeConfig, callerCwd: string) {
@@ -838,7 +890,7 @@ const relationCases = Effect.fn('corpus.relationCases')(function* (
     }
   }
   for (const record of all) {
-    if (record.status !== 'active') continue;
+    if (record.status !== 'active' || record.protected) continue;
     for (const relation of record.relations ?? []) {
       if (isAgentArtifactUri(relation.uri)) continue;
       const identity = memoryIdFromIdentityAlias(relation.uri);
@@ -916,7 +968,7 @@ const collectPageHealth = Effect.fn('corpus.collectPageHealth')(function* (
   for (const item of scanned) {
     const record = item.record;
     const subject = currentByUri.get(record.uri);
-    if (subject === undefined || subject.status !== 'active') continue;
+    if (subject === undefined || subject.status !== 'active' || subject.protected) continue;
     const project = subject.project;
     const stage = byProject.get(project) ?? [];
     stage.push(record.metadata.project === project ? record : {...record, metadata: {...record.metadata, project}});
@@ -955,7 +1007,7 @@ const collectPageHealth = Effect.fn('corpus.collectPageHealth')(function* (
       const blobKey = JSON.stringify([source.root, source.commit, citation.path]);
       if (!bySourceBlob.has(blobKey)) {
         if (remainingCitations <= 0) {
-          unknown('the citation inspection budget is exhausted');
+          gaps.add(`citation-inspection-budget:${project || 'unscoped'}`);
           continue;
         }
         remainingCitations -= 1;
@@ -1102,9 +1154,11 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
   const teamRevisions = EffectRecord.fromEntries(
     EffectArray.map(teams.teams, team => [team.team, team.commit] as const),
   );
-  const revision = hash([config.account, config.user, generation, scope, pinned.sources, teamRevisions]);
+  const sourceRevisions = EffectArray.map(pinned.sources, ({ref: _ref, ...source}) => source);
+  const revision = hash([config.account, config.user, generation, scope, sourceRevisions, teamRevisions]);
   const retained = input.continuation === undefined ? undefined : yield* decodeCursor(input.continuation);
-  if (retained !== undefined && retained.revision !== revision) return yield* staleInventory();
+  if (retained !== undefined && retained.revision !== revision)
+    return yield* CorpusInventoryChanged.make({reason: 'snapshot-changed'});
   const directories = retained === undefined ? [{parts: [], offset: 0}] : [...retained.directories];
   let teamIndex = retained?.teamIndex ?? 0;
   let teamOffset = retained?.teamOffset ?? 0;
@@ -1130,7 +1184,8 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
     if (cursor.parts.length > 0) yield* Effect.try(() => location(cursor.parts));
     const dir = path.join(root, ...cursor.parts);
     if (!(yield* fs.exists(dir))) {
-      if (cursor.parts.length !== 0 || cursor.namesHash !== undefined) return yield* staleInventory();
+      if (cursor.parts.length !== 0 || cursor.namesHash !== undefined)
+        return yield* CorpusInventoryChanged.make({reason: 'directory-changed'});
       directories.pop();
       continue;
     }
@@ -1144,9 +1199,10 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
       directories.pop();
       continue;
     }
-    const names = [...listed.value].sort(compare);
+    const names = EffectArray.filter(listed.value, name => !EffectString.startsWith('.')(name)).sort(compare);
     const namesHash = hash(names);
-    if (cursor.namesHash !== undefined && cursor.namesHash !== namesHash) return yield* staleInventory();
+    if (cursor.namesHash !== undefined && cursor.namesHash !== namesHash)
+      return yield* CorpusInventoryChanged.make({reason: 'directory-changed'});
     let offset = cursor.offset;
     while (
       offset < names.length &&
@@ -1156,7 +1212,6 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
     ) {
       const name = names[offset++];
       namesSeen += 1;
-      if (/^\./u.test(name)) continue;
       const parts = [...cursor.parts, name];
       // Shared data is inventoried only from selected committed Git snapshots.
       if (parts[0] === 'shared' || isAgentArtifactPath(parts) || !personalPathInScope(parts, scope)) continue;
@@ -1277,11 +1332,12 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
         });
     }
     if (teamOffset < files.length) break;
-    if ((yield* commitAt(team.root, 'HEAD')) !== team.commit) return yield* staleInventory();
+    if ((yield* commitAt(team.root, 'HEAD')) !== team.commit)
+      return yield* CorpusInventoryChanged.make({reason: 'team-head-changed'});
     teamIndex += 1;
     teamOffset = 0;
   }
-  if ((yield* readGeneration) !== generation) return yield* staleInventory();
+  if ((yield* readGeneration) !== generation) return yield* CorpusInventoryChanged.make({reason: 'canonical-write'});
   const complete = directories.length === 0 && teamIndex >= teams.teams.length;
   const records = EffectArray.map(scanned, entry => summarize(entry, ownership)).sort(byUri);
   const all = [...(input.priorRecords ?? []), ...records];
@@ -1300,7 +1356,7 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
     ? yield* relationCases(config, all, !incompleteAuthority && scope.projects.length === 0)
     : undefined;
   if (relations?.incomplete) gaps.push('relation-target-coverage');
-  if ((yield* readGeneration) !== generation) return yield* staleInventory();
+  if ((yield* readGeneration) !== generation) return yield* CorpusInventoryChanged.make({reason: 'canonical-write'});
   if (!complete) gaps.push('inventory-page-incomplete');
   if (all.length > 0 && !complete) gaps.push('cross-page-health-coverage');
   return {

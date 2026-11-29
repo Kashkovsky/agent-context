@@ -16,12 +16,13 @@ For a corpus request, use the CLI. Treat the user's request as the run boundary.
 requests private changes, use `threadnote context corpus begin --apply --json` with those selectors. Continue either run
 with `threadnote context corpus audit --run <id> --drain --json` until the audit continuation ends. A run keeps its initial scope.
 If the journal reaches its storage limit, start a new run with a narrower scope.
-If the inventory changes mid-scan, repeat the audit with `--refresh`.
+The audit restarts once if the inventory changes. If the status still reports a change, wait for it to settle.
+Repeat the audit with `--refresh`.
 If a private change needs recovery, run `threadnote context corpus apply --run <id> --json` before refreshing.
 Set `--body-target-kib` when you begin the run to change the 48 KiB body target. A resumed run uses the same target.
 
 1. Start `threadnote context corpus review --run <id> --json` as a background command after inventory completes.
-2. Read `threadnote context corpus status --run <id> --json` for case progress and coverage.
+2. Read `threadnote context corpus status --run <id> --json` for case counts and coverage.
 3. Read `status --run <id> --case <case-id> --json` for exact local evidence when a judgment needs more context.
 4. For an authorized apply run, use `threadnote context corpus apply --run <id> --json` to apply supported actions.
 5. If a case needs a lead decision, pass a private JSON array with `apply --decisions-file <absolute-file>`.
@@ -32,6 +33,7 @@ verify the evidence. A lead decision carries `caseId`, `evidenceRevision`, `acti
 `sectionEdits` with `selector`, `markdown`, and `support`. Copy support IDs from the same exact case.
 To select a memory, copy its `target` from `memories` in the case status into the lead decision.
 Follow `nextCursor` with `--cursor` and `nextEvidenceCursor` with `--evidence-cursor`.
+Use `--kind`, `--category`, or `--state` to filter the case list. Keep the same filters when you follow a case cursor.
 Keep local drafts private. Refresh a stale case before another decision.
 
 Let the CLI handle inventory, exact repairs, size checks, provenance, links, and worker limits. Keep one verified memory

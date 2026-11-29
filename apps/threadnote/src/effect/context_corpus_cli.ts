@@ -103,6 +103,9 @@ export function makeContextCorpusCommand(withRuntime: CliRuntimeRunner) {
       cursor: optional(integerFlag('cursor')),
       caseId: optionalString('case', 'Read one case and its local evidence'),
       evidenceCursor: optional(integerFlag('evidence-cursor')),
+      kind: optionalString('kind', 'Filter listed cases by kind'),
+      category: optionalString('category', 'Filter listed cases by category'),
+      state: optionalString('state', 'Filter listed cases by state'),
       json: jsonFlag,
     },
     options =>
@@ -168,6 +171,7 @@ function outputCorpusStatus(status: Effect.Success<ReturnType<typeof corpusRunSt
     `Mode: ${status.mode}. Inventory: ${status.records} records, ${status.caseCount} cases.`,
     ...EffectArray.map(status.gaps, gap => `- ${gap}`),
   ];
+  if (status.matchedCaseCount !== status.caseCount) lines.push(`Matching cases: ${status.matchedCaseCount}.`);
   if (status.auditNote) lines.push(status.auditNote);
   else if (status.auditContinuation)
     lines.push(`Continue with \`threadnote context corpus audit --run ${status.runId} --drain\`.`);

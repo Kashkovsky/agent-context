@@ -32,9 +32,10 @@ export type CorpusChangePlan = typeof ChangePlanSchema.Type;
 
 export class CorpusChangeError extends Schema.TaggedError<CorpusChangeError, {readonly brand: unique symbol}>()(
   'CorpusChangeError',
-  {message: Schema.String},
+  {message: Schema.String, staleBeforeWrite: Schema.Boolean},
 ) {}
-export const corpusChangeError = (message: string) => CorpusChangeError.make({message});
+export const corpusChangeError = (message: string, staleBeforeWrite = false) =>
+  CorpusChangeError.make({message, staleBeforeWrite});
 
 export function corpusPrivateUri(config: RuntimeConfig, name: string): string {
   return `threadnote://user/${uriSegment(config.user)}/private/corpus-maintenance/${name}.json`;

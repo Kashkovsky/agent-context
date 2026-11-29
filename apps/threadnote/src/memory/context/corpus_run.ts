@@ -22,7 +22,13 @@ import {
   type CorpusDecision,
   type CorpusEvidence,
 } from './corpus_contract.js';
-import {buildCorpusInventory, type CorpusCase, type CorpusInventory, type CorpusScope} from './corpus_inventory.js';
+import {
+  buildCorpusInventory,
+  CorpusInventoryChanged,
+  type CorpusCase,
+  type CorpusInventory,
+  type CorpusScope,
+} from './corpus_inventory.js';
 import {
   CORPUS_REVIEW_LIMITS,
   CorpusProviderGrantSchema,
@@ -50,9 +56,7 @@ const runIdPattern = /^corpus-[0-9a-f-]{36}$/u;
 const trackedRepairCategories = new Set([
   'exact-duplicate',
   'validity-expired',
-  'citation-changed',
   'citation-missing',
-  'citation-unknown',
   'relation-target-missing',
   'relation-target-inactive',
 ]);
@@ -375,14 +379,31 @@ export const auditCorpusRun = Effect.fn('corpus.audit')(function* (
       let run = yield* readCorpusRun(config, id);
       if (run.inFlight) return yield* runError(corpusRecoveryInstruction(id));
       let continuation = refresh ? undefined : run.inventory?.continuation;
+      let restarted = false;
       const deadline = (yield* Clock.currentTimeMillis) + AUDIT_DRAIN_LIMIT.elapsedMs;
       for (let pages = 0; pages < AUDIT_DRAIN_LIMIT.pages; pages++) {
-        const page = yield* buildCorpusInventory(config, {
+        const result = yield* buildCorpusInventory(config, {
           scope: run.scope,
           callerCwd: run.callerCwd,
           continuation,
           priorRecords: continuation ? run.inventory?.records : undefined,
-        });
+        }).pipe(Effect.result);
+        if (result._tag === 'Failure') {
+          const failure = result.failure;
+          if (!Schema.is(CorpusInventoryChanged)(failure)) return yield* failure;
+          if (!restarted && pages + 1 < AUDIT_DRAIN_LIMIT.pages && (yield* Clock.currentTimeMillis) < deadline) {
+            restarted = true;
+            continuation = undefined;
+            continue;
+          }
+          const paused = {
+            ...run,
+            auditNote: `Inventory changed (${failure.reason}). Run audit --refresh when the inventory is stable.`,
+          };
+          yield* writeCorpusRun(config, paused, 0);
+          return paused;
+        }
+        const page = result.success;
         const prior = continuation && run.inventory?.revision === page.revision ? run.inventory : undefined;
         const cases = new Map(EffectArray.map(prior?.cases ?? [], candidate => [candidate.id, candidate]));
         for (const candidate of page.cases) cases.set(candidate.id, candidate);
@@ -481,6 +502,7 @@ export const reviewCorpusRun = Effect.fn('corpus.review')(function* (config: Run
       for (const candidate of inventory.cases) {
         if (jobs.length >= CORPUS_REVIEW_LIMITS.calls || (yield* Clock.currentTimeMillis) >= deadline) break;
         if (
+          candidate.category === 'citation-unknown' ||
           (automaticCorpusDecisions(candidate).length && !deferred.has(attemptKey(candidate.id, candidate.revision))) ||
           known.has(attemptKey(candidate.id, candidate.revision))
         )
@@ -625,7 +647,8 @@ const executeCorpusAction = Effect.fn('corpus.executeAction')(function* (
         proposal: status === 'proposed' ? {proposalId: outcome.success.proposal.proposalId} : undefined,
       };
     } else {
-      if (yield* hasPendingCorpusMutation(config, input)) inFlight = decision;
+      const canRefresh = Schema.is(CorpusChangeError)(outcome.failure) && outcome.failure.staleBeforeWrite === true;
+      if (!canRefresh && (yield* hasPendingCorpusMutation(config, input))) inFlight = decision;
       result = {
         status: 'deferred',
         detail: Schema.is(CorpusChangeError)(outcome.failure)
@@ -738,6 +761,12 @@ export const applyCorpusRun = Effect.fn('corpus.apply')(function* (
           result => result.decisionKey,
         ),
       );
+      const protectedUris = new Set(
+        EffectArray.map(
+          EffectArray.filter(inventory.records, record => record.protected),
+          record => record.uri,
+        ),
+      );
       for (const candidate of inventory.cases) {
         if (rejected.has(candidate.id)) continue;
         const key = attemptKey(candidate.id, candidate.revision);
@@ -750,7 +779,14 @@ export const applyCorpusRun = Effect.fn('corpus.apply')(function* (
           : [];
         const sourceAvailable = !changesContent || !candidate.sourcePath || committedSource !== undefined;
         const valid = selected && sourceAvailable ? validateCorpusDecision(candidate, evidence, selected) : undefined;
-        const decisions = selected ? (valid ? [valid] : []) : automaticCorpusDecisions(candidate);
+        const mutationSubjects = candidate.kind === 'health' ? candidate.uris.slice(0, 1) : candidate.uris;
+        const decisions = selected
+          ? valid
+            ? [valid]
+            : []
+          : EffectArray.some(mutationSubjects, uri => protectedUris.has(uri))
+            ? []
+            : automaticCorpusDecisions(candidate);
         if (selected && !valid) {
           const decisionKey = `${candidate.id}:${candidate.revision}:invalid`;
           run = {
@@ -788,7 +824,14 @@ export const applyCorpusRun = Effect.fn('corpus.apply')(function* (
 export const corpusRunStatus = Effect.fn('corpus.status')(function* (
   config: RuntimeConfig,
   id: string,
-  options: {readonly cursor?: number; readonly caseId?: string; readonly evidenceCursor?: number} = {},
+  options: {
+    readonly cursor?: number;
+    readonly caseId?: string;
+    readonly evidenceCursor?: number;
+    readonly kind?: string;
+    readonly category?: string;
+    readonly state?: string;
+  } = {},
 ) {
   const run = yield* readCorpusRun(config, id);
   const cursor = options.cursor ?? 0;
@@ -801,19 +844,45 @@ export const corpusRunStatus = Effect.fn('corpus.status')(function* (
     ? Option.getOrUndefined(EffectArray.findFirst(cases, item => item.id === options.caseId))
     : undefined;
   if (options.caseId && !selectedCase) return yield* runError('The case is unavailable in this run.');
+  const resultsByCase = new Map<string, CorpusRun['results'][number][]>();
+  for (const result of run.results) {
+    const key = resultCaseKey(result);
+    const previous = resultsByCase.get(key) ?? [];
+    previous.push(result);
+    resultsByCase.set(key, previous);
+  }
+  const attemptsByCase = new Map(EffectArray.map(run.attempts, item => [attemptKey(item.caseId, item.revision), item]));
+  const entries = EffectArray.map(cases, candidate => {
+    const key = attemptKey(candidate.id, candidate.revision);
+    const results = resultsByCase.get(key) ?? [];
+    const attempt = attemptsByCase.get(key);
+    const state =
+      results.at(-1)?.status ??
+      (attempt?.result?.decision ? 'recommended' : attempt?.result?.status) ??
+      (attempt ? 'outcome-unknown' : 'pending');
+    return {candidate, results, attempt, state};
+  });
+  const counts = new Map<string, {kind: CorpusCase['kind']; category?: string; state: string; count: number}>();
+  for (const {candidate, state} of entries) {
+    const {kind, category} = candidate;
+    const key = JSON.stringify([kind, category, state]);
+    const count = (counts.get(key)?.count ?? 0) + 1;
+    counts.set(key, {kind, category, state, count});
+  }
+  const matches = selectedCase
+    ? EffectArray.filter(entries, ({candidate}) => candidate === selectedCase)
+    : EffectArray.filter(
+        entries,
+        ({candidate, state}) =>
+          (options.kind === undefined || candidate.kind === options.kind) &&
+          (options.category === undefined || candidate.category === options.category) &&
+          (options.state === undefined || state === options.state),
+      );
   const recordsByUri = new Map(EffectArray.map(inventory?.records ?? [], record => [record.uri, record]));
   const rows = yield* Effect.forEach(
-    selectedCase ? [selectedCase] : cases.slice(cursor, cursor + CASE_PAGE_SIZE),
-    candidate =>
+    selectedCase ? matches : matches.slice(cursor, cursor + CASE_PAGE_SIZE),
+    ({candidate, results, attempt, state}) =>
       Effect.gen(function* () {
-        const key = attemptKey(candidate.id, candidate.revision);
-        const results = EffectArray.filter(run.results, item => resultCaseKey(item) === key);
-        const attempt = Option.getOrUndefined(
-          EffectArray.findFirst(
-            run.attempts,
-            item => item.caseId === candidate.id && item.revision === candidate.revision,
-          ),
-        );
         const resultUris = EffectArray.flatten(
           yield* Effect.forEach(results, item =>
             item.operationId
@@ -853,10 +922,7 @@ export const corpusRunStatus = Effect.fn('corpus.status')(function* (
             targetUri: undefined,
             rationale: corpusReportDetail(attempt.result.decision.rationale),
           },
-          state:
-            results.at(-1)?.status ??
-            (attempt?.result?.decision ? 'recommended' : attempt?.result?.status) ??
-            (attempt ? 'outcome-unknown' : 'pending'),
+          state,
           reviewElapsedMs: attempt?.result?.elapsedMs,
           results: EffectArray.map(results, item => ({
             status: item.status,
@@ -911,9 +977,11 @@ export const corpusRunStatus = Effect.fn('corpus.status')(function* (
     ).length,
     protectedRecords: EffectArray.filter(inventory?.records ?? [], record => record.protected).length,
     caseCount: cases.length,
+    matchedCaseCount: matches.length,
+    caseCounts: [...counts.values()],
     gaps: EffectArray.map(inventory?.gaps ?? [], corpusReportDetail),
     sources: inventory?.sources ?? [],
-    nextCursor: !selectedCase && cursor + CASE_PAGE_SIZE < cases.length ? cursor + CASE_PAGE_SIZE : undefined,
+    nextCursor: !selectedCase && cursor + CASE_PAGE_SIZE < matches.length ? cursor + CASE_PAGE_SIZE : undefined,
     cases: rows,
     evidence: evidencePage,
     committedSource: committedSource && {path: committedSource.path, commit: committedSource.commit},

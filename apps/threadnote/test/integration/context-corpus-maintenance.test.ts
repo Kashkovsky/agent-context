@@ -113,7 +113,7 @@ describe('context corpus CLI', () => {
     }
   }, 30_000);
 
-  it('drains more than one page and retains an untested cross-page contradiction gap', async () => {
+  it('restarts a stale continuation and retains an untested cross-page contradiction gap', async () => {
     const home = await mkdtemp(join(tmpdir(), 'threadnote-corpus-drain-'));
     try {
       const directory = join(home, 'data', 'local', 'user', 'local', 'memories', 'durable', 'projects', 'demo');
@@ -146,13 +146,77 @@ describe('context corpus CLI', () => {
       );
       const first = JSON.parse((await cli(home, ['context', 'corpus', 'audit', '--project', 'demo', '--json'])).stdout);
       expect(first).toMatchObject({records: 128, auditContinuation: true});
+      await cli(home, ['remember', '--project', 'demo', '--topic', 'new-fact', '--text', 'A separate new fact.']);
       const last = JSON.parse(
         (await cli(home, ['context', 'corpus', 'audit', '--run', first.runId, '--drain', '--json'])).stdout,
       );
-      expect(last).toMatchObject({records: 257, auditContinuation: false});
+      expect(last).toMatchObject({records: 258, auditContinuation: false});
+      expect(last.inventoryRevision).not.toBe(first.inventoryRevision);
       expect(last.gaps).toContain('cross-page-health-coverage');
       expect(last.gaps).not.toContain('inventory-page-incomplete');
       expect(last.cases).not.toContainEqual(expect.objectContaining({category: 'semantic-contradiction'}));
+    } finally {
+      await rm(home, {recursive: true, force: true});
+    }
+  }, 25_000);
+
+  it('defers a second repair of the same record until the inventory refreshes', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'threadnote-corpus-stale-repair-'));
+    try {
+      const root = join(home, 'data', 'local', 'user', 'local', 'memories', 'durable');
+      const source = join(root, 'projects', 'demo', 'source.md');
+      const archive = join(root, 'archived', 'demo');
+      const uri = 'threadnote://user/local/memories/durable';
+      const metadata = {
+        kind: 'durable' as const,
+        project: 'demo',
+        visibility: 'personal' as const,
+        sourceAgentClient: 'test',
+        timestamp: '2025-01-01T00:00:00.000Z',
+      };
+      await mkdir(join(root, 'projects', 'demo'), {recursive: true});
+      await mkdir(archive, {recursive: true});
+      for (const target of ['one', 'two']) {
+        await writeFile(
+          join(archive, `${target}.md`),
+          formatMemoryDocument('MEMORY', {...metadata, topic: target, status: 'archived'}, `Earlier fact ${target}.`),
+        );
+      }
+      await writeFile(
+        source,
+        formatMemoryDocument(
+          'MEMORY',
+          {
+            ...metadata,
+            topic: 'source',
+            status: 'active',
+            relations: [
+              {type: 'depends_on', uri: `${uri}/archived/demo/one.md`},
+              {type: 'depends_on', uri: `${uri}/archived/demo/two.md`},
+            ],
+          },
+          'A durable fact remains.',
+        ),
+      );
+      const begin = JSON.parse((await cli(home, ['context', 'corpus', 'begin', '--apply', '--json'])).stdout);
+      const run = ['--run', begin.runId, '--json'];
+      const audit = ['context', 'corpus', 'audit', '--drain', ...run];
+      const apply = ['context', 'corpus', 'apply', ...run];
+      await cli(home, audit);
+      const first = JSON.parse((await cli(home, apply)).stdout);
+      expect(first.recovery, JSON.stringify(first.cases.map((row: {results: unknown}) => row.results))).toBeUndefined();
+      expect(first.caseCounts).toEqual(
+        expect.arrayContaining([
+          {kind: 'health', category: 'relation-target-inactive', state: 'applied', count: 1},
+          {kind: 'health', category: 'relation-target-inactive', state: 'deferred', count: 1},
+        ]),
+      );
+      await cli(home, [...audit, '--refresh']);
+      const second = JSON.parse((await cli(home, apply)).stdout);
+      expect(second.recovery).toBeUndefined();
+      const result = parseMemoryDocument(`${uri}/projects/demo/source.md`, await readFile(source, 'utf8'));
+      expect(result?.metadata.relations ?? []).toHaveLength(0);
+      expect(result?.body).toBe('A durable fact remains.');
     } finally {
       await rm(home, {recursive: true, force: true});
     }
@@ -345,6 +409,14 @@ describe('context corpus CLI', () => {
         (await cli(home, ['context', 'corpus', 'apply', '--decisions-file', decisions, ...run])).stdout,
       );
       expect(applied.cases[0].state).toBe('unchanged');
+      const filtered = JSON.parse(
+        (await cli(home, ['context', 'corpus', 'status', ...run, '--kind', 'size', '--state', 'unchanged'])).stdout,
+      );
+      expect(filtered).toMatchObject({
+        matchedCaseCount: 1,
+        caseCounts: [{kind: 'size', state: 'unchanged', count: 1}],
+        cases: [{caseId, kind: 'size', state: 'unchanged'}],
+      });
       await expect(cli(home, ['context', 'corpus', 'audit', ...run, '--body-target-kib', '2'])).rejects.toThrow(
         /original scope/i,
       );

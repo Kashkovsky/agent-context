@@ -418,6 +418,12 @@ describe('corpus inventory', () => {
       const args = {callerCwd: f.home, scope, pageSize: 1};
       const first = yield* buildCorpusInventory(f.config, args);
       if (first.continuation === undefined) return yield* Effect.die('Expected continuation.');
+      yield* f.fs.writeFileString(
+        f.path.join(f.home, 'data', 'local', 'user', 'tester', 'memories', 'durable', 'projects', 'test', '.transient'),
+        'Ignored by the inventory.',
+      );
+      const second = yield* buildCorpusInventory(f.config, {...args, continuation: first.continuation});
+      expect(second.records[0]?.memoryId).toBe('tn_two');
       yield* f.save('durable/projects/test/03.md', f.content('three', 'test'));
       const stale = yield* buildCorpusInventory(f.config, {...args, continuation: first.continuation}).pipe(
         Effect.result,
@@ -563,6 +569,8 @@ describe('corpus inventory', () => {
       yield* f.fs.remove(file);
       const expectedMain = yield* commit(primary);
       yield* git(primary, ['switch', '--quiet', '-c', 'feature']);
+      yield* git(primary, ['update-ref', 'refs/remotes/origin/main', expectedMain]);
+      yield* git(primary, ['branch', '-f', 'main', previous]);
       yield* f.fs.writeFileString(file, 'export const onlyInFeature = true;\n');
       yield* f.fs.writeFileString(
         f.config.manifestPath,
@@ -599,7 +607,21 @@ describe('corpus inventory', () => {
         '# Verified fixture\n\nThe old file held the original fact.',
       );
       yield* f.save('durable/projects/canonical/cited.md', memory);
+      const protectedPath = 'durable/projects/canonical/protected.md';
+      const cited = parseMemoryDocument(`${f.root}/durable/projects/canonical/cited.md`, memory);
+      if (cited === undefined) return yield* Effect.die('Expected a citation fixture.');
+      yield* f.save(
+        protectedPath,
+        formatMemoryDocument(
+          'MEMORY',
+          {...cited.metadata, memoryId: 'tn_workflow_citation', sourceAgentClient: 'threadnote'},
+          cited.body,
+        ),
+      );
       const report = yield* buildCorpusInventory(f.config, {callerCwd: primary, scope});
+      expect(report.sources[0]).toMatchObject({commit: expectedMain, ref: 'refs/remotes/origin/main'});
+      expect(find(report.records, row => EffectString.endsWith(protectedPath)(row.uri))?.protected).toBe(true);
+      expect(EffectArray.some(report.cases, row => row.uris.includes(`${f.root}/${protectedPath}`))).toBe(false);
       const missingCase = find(report.cases, item => item.category === 'citation-missing');
       const unknownCase = find(report.cases, item => item.category === 'citation-unknown');
       expect(missingCase?.citationId).toBe(missing.id);
@@ -610,6 +632,22 @@ describe('corpus inventory', () => {
       expect(unknownCase?.details?.[0]).toContain('does not match the citation repository');
       expect(unknownCase?.sourcePath).toBeUndefined();
       expect(report.gaps).toContain('citation-coverage:canonical');
+
+      const selected = report.sources[0];
+      if (selected === undefined) return yield* Effect.die('Expected the tracked primary tip.');
+      yield* git(primary, ['branch', '-f', 'main', expectedMain]);
+      expect(yield* verifyCorpusSource(selected)).toBe(true);
+      yield* f.fs.remove(file);
+      yield* git(primary, ['switch', '--quiet', '--detach', previous]);
+      yield* f.fs.writeFileString(file, 'export const localOnly = true;\n');
+      const divergent = yield* commit(primary);
+      yield* git(primary, ['branch', '-f', 'main', divergent]);
+      expect(yield* verifyCorpusSource(selected)).toBe(false);
+      const refreshed = yield* buildCorpusInventory(f.config, {callerCwd: primary, scope});
+      expect(refreshed.sources).toHaveLength(0);
+      yield* git(primary, ['branch', '-f', 'main', expectedMain]);
+      yield* f.fs.writeFileString(f.path.join(primary, '.git', 'refs', 'remotes', 'origin', 'main'), 'malformed\n');
+      expect(yield* verifyCorpusSource(selected)).toBe(false);
     }).pipe(TestClock.withLive, provide),
   );
 

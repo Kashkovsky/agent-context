@@ -936,11 +936,13 @@ export function contextHealthRepairLockScopeV1(proposal: ContextHealthRepairProp
   readonly recordUris: readonly string[];
 } {
   const recordUris = [
-    ...EffectArray.map(proposal.preconditions, precondition => precondition.uri),
-    ...(proposal.mutation.kind === 'remove-relations' &&
-    memoryIdFromIdentityAlias(proposal.mutation.targetUri) === undefined
-      ? [proposal.mutation.targetUri]
-      : []),
+    ...new Set([
+      ...EffectArray.map(proposal.preconditions, precondition => precondition.uri),
+      ...(proposal.mutation.kind === 'remove-relations' &&
+      memoryIdFromIdentityAlias(proposal.mutation.targetUri) === undefined
+        ? [proposal.mutation.targetUri]
+        : []),
+    ]),
   ];
   const targetIdentityLockKey =
     proposal.mutation.kind === 'remove-relations'
