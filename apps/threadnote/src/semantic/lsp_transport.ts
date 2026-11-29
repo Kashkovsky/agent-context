@@ -5,7 +5,12 @@ import {Cause, Clock, Context, Deferred, Effect, Exit, Option, Queue, Schema, St
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
 import {fromPromiseInterruptible} from '@threadnote/platform/errors';
 import {CommandCleanupUnconfirmed} from '@threadnote/platform/command';
-import {makeReadDeadline, readDeadlineRemaining, type ReadDeadline} from '@threadnote/platform/read_deadline';
+import {
+  hasReadCleanupUnconfirmed,
+  makeReadDeadline,
+  readDeadlineRemaining,
+  type ReadDeadline,
+} from '@threadnote/platform/read_deadline';
 import {
   runtimeSpawnOwnedProviderTree,
   runtimeObserveOwnedProviderTree,
@@ -462,8 +467,15 @@ export const runWindowsOwnedOutput = Effect.fn('semantic.windowsOwnedOutput')(fu
   readonly milliseconds: number;
   readonly maxOutputBytes: number;
   readonly deadline?: ReadDeadline | undefined;
+  readonly cleanupUnknown?: () => void;
 }) {
-  const {label, executable, args, cwd, environment, milliseconds, maxOutputBytes, deadline} = options;
+  const {label, executable, args, cwd, environment, maxOutputBytes, deadline} = options;
+  const runAllowance = deadline
+    ? readDeadlineRemaining(deadline, windowsOwnedOutputCleanupReserve).pipe(
+        Effect.map(remaining => Math.min(options.milliseconds, remaining)),
+      )
+    : Effect.succeed(options.milliseconds);
+  if ((yield* runAllowance) <= 0) return yield* LspFault.make({code: 'timeout'});
   const unconfirmed = CommandCleanupUnconfirmed.make({
     executable: label,
     args: [],
@@ -524,8 +536,10 @@ export const runWindowsOwnedOutput = Effect.fn('semantic.windowsOwnedOutput')(fu
           if (observation.state !== 'drained' || !observation.stdioClosed) return yield* unconfirmed;
           return observation;
         });
+      const milliseconds = yield* runAllowance;
       const completed = yield* restore(
         Effect.gen(function* () {
+          if (milliseconds <= 0) return yield* LspFault.make({code: 'timeout'});
           yield* fromPromiseInterruptible(
             () => child.closeInput(),
             () => unconfirmed,
@@ -541,13 +555,14 @@ export const runWindowsOwnedOutput = Effect.fn('semantic.windowsOwnedOutput')(fu
         Effect.gen(function* () {
           const observation = yield* observe;
           if (observation.state !== 'drained' || !observation.stdioClosed) {
-            const remaining = deadline ? yield* readDeadlineRemaining(deadline) : windowsOwnedOutputCleanupReserve;
             yield* Effect.try({
               try: () => runtimeTerminateOwnedProviderTree(child.handle, 'kill'),
               catch: () => unconfirmed,
             });
-            const cleanupDeadline = yield* makeReadDeadline(Math.min(remaining, windowsOwnedOutputCleanupReserve));
-            yield* waitForDrain(cleanupDeadline);
+            const cleanupDeadline = yield* makeReadDeadline(windowsOwnedOutputCleanupReserve);
+            yield* waitForDrain(
+              deadline && deadline.expiresAtNanos < cleanupDeadline.expiresAtNanos ? deadline : cleanupDeadline,
+            );
           }
           yield* Effect.try({try: () => runtimeCloseOwnedProviderTree(child.handle), catch: () => unconfirmed});
         }),
@@ -560,6 +575,12 @@ export const runWindowsOwnedOutput = Effect.fn('semantic.windowsOwnedOutput')(fu
       }
       return Exit.isFailure(completed) ? yield* Effect.failCause(completed.cause) : completed.value;
     }),
+  ).pipe(
+    Effect.onError(cause =>
+      Effect.sync(() => {
+        if (hasReadCleanupUnconfirmed(cause)) options.cleanupUnknown?.();
+      }),
+    ),
   );
 });
 

@@ -4,9 +4,9 @@ import {Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {createScanner, ScanError, SyntaxKind} from 'jsonc-parser';
 import {CommandExecutor} from '@threadnote/platform/command';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
-import {makeReadDeadline, ReadDeadlineContext, readDeadlineRemaining} from '@threadnote/platform/read_deadline';
+import {makeReadDeadline, ReadDeadlineContext} from '@threadnote/platform/read_deadline';
 import {runtimePlatform, runtimeNativePlatformTarget, platformPathFor} from '@threadnote/platform/system';
-import {LspFault, runWindowsOwnedOutput, type LspClient} from '../lsp_transport.js';
+import {LspFault, runWindowsOwnedOutput, SemanticWireStartup, type LspClient} from '../lsp_transport.js';
 import {boundedFileDigest} from '../fingerprint.js';
 import {makeLspSession, type LspSessionOptions} from '../provider.js';
 export const goProviderVersion = 'v0.24.0';
@@ -161,19 +161,20 @@ export const makeGoProject = Effect.fn('semantic.makeGoProject')(function* (opti
       Option.isSome(inherited) && inherited.value.expiresAtNanos < windowsDeadline.expiresAtNanos
         ? inherited.value
         : windowsDeadline;
-    const milliseconds = yield* readDeadlineRemaining(deadline);
-    if (milliseconds <= 0) return yield* LspFault.make({code: 'timeout'});
     const policy = yield* Effect.serviceOption(ChildEnvironmentPolicy);
     if (Option.isNone(policy)) return yield* fail();
+    const startup = yield* SemanticWireStartup;
     return yield* runWindowsOwnedOutput({
       label: 'go',
       executable,
       args,
       cwd: options.project,
       environment: policy.value.sanitizeExternal(env),
-      milliseconds,
+      milliseconds: probeTimeout,
       maxOutputBytes,
       deadline,
+      // Record uncertainty before the outer project timeout can replace the cause.
+      cleanupUnknown: () => startup?.cleanup('unknown'),
     });
   });
   yield* fs.makeDirectory(options.privateDirectory, {recursive: true, mode: 0o700});

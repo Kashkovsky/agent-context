@@ -2148,7 +2148,14 @@ describe('semantic owned-tree uncertainty', () => {
     Effect.gen(function* () {
       const signals: string[] = [];
       const closed = vi.fn();
-      let probing = false;
+      const observation = (state: 'unknown' | 'running' | 'drained') => ({
+        state,
+        leaderExitCode: 0,
+        stdioClosed: true,
+      });
+      const observe = vi
+        .spyOn(platformSystem, 'runtimeObserveOwnedProviderTree')
+        .mockReturnValue(observation('unknown'));
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic capability is used exclusively by the mocked platform functions below.
       const handle = {} as platformSystem.RuntimeOwnedProviderTree;
       const mocks = [
@@ -2169,11 +2176,7 @@ describe('semantic owned-tree uncertainty', () => {
           write: async () => {},
           closeInput: async () => {},
         })),
-        vi.spyOn(platformSystem, 'runtimeObserveOwnedProviderTree').mockImplementation(() => ({
-          state: probing && signals.length === 2 ? 'running' : 'unknown',
-          leaderExitCode: 0,
-          stdioClosed: true,
-        })),
+        observe,
         vi.spyOn(platformSystem, 'runtimeTerminateOwnedProviderTree').mockImplementation((_handle, mode) => {
           signals.push(mode);
         }),
@@ -2192,24 +2195,38 @@ describe('semantic owned-tree uncertainty', () => {
       expect(stop).toMatchObject({code: 0, drained: false, stdioClosed: true, forced: true, fault: {code: 'exit'}});
       expect(signals).toEqual(['terminate', 'kill']);
       expect(closed).not.toHaveBeenCalled();
-      probing = true;
+      const goProbe = {
+        label: 'go' as const,
+        executable: '/trusted/go',
+        args: ['list', '-m', '-json', 'all'],
+        cwd: '/project',
+        environment: {},
+        milliseconds: 10000,
+        maxOutputBytes: 4 * 1024 * 1024,
+      };
+      observe.mockImplementation(() => observation(signals.length === 2 ? 'running' : 'unknown'));
       const startup = makeSemanticStartupBinding();
       const probe = yield* Effect.forkChild(
-        runWindowsOwnedOutput({
-          label: 'go',
-          executable: '/trusted/go',
-          args: ['list', '-m', '-json', 'all'],
-          cwd: '/project',
-          environment: {},
-          milliseconds: 10000,
-          maxOutputBytes: 4 * 1024 * 1024,
-        }).pipe(Effect.onError(startup.failed), Effect.timeout(1000)),
+        runWindowsOwnedOutput({...goProbe, cleanupUnknown: () => startup.wire.cleanup('unknown')}).pipe(
+          Effect.timeout(1000),
+        ),
       );
       yield* SemanticTestClock.adjust(1000);
       expect((yield* Fiber.await(probe))._tag).toBe('Failure');
       expect(startup.cleanupUnknown()).toBe(true);
       expect(signals).toEqual(['terminate', 'kill', 'kill']);
       expect(closed).not.toHaveBeenCalled();
+
+      let afterKill = 0;
+      observe.mockImplementation(() => observation(signals.length === 3 || afterKill++ === 0 ? 'running' : 'drained'));
+      const deadline = yield* makeReadDeadline(3000);
+      const bounded = yield* Effect.forkChild(runWindowsOwnedOutput({...goProbe, deadline}).pipe(Effect.flip));
+      yield* SemanticTestClock.adjust(1000);
+      expect(signals).toEqual(['terminate', 'kill', 'kill', 'kill']);
+      expect(closed).not.toHaveBeenCalled();
+      yield* SemanticTestClock.adjust(20);
+      expect(yield* Fiber.join(bounded)).toMatchObject({_tag: 'LspFault', code: 'timeout'});
+      expect(closed).toHaveBeenCalledOnce();
     }).pipe(
       Effect.provideService(ChildEnvironmentPolicy, {sanitizeExternal: env => env, preserveIntendedChild: env => env}),
     ),
