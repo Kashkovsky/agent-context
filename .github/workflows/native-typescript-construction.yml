@@ -1,25 +1,9 @@
 name: Native TypeScript construction
 
-# Phase 1 of host pinning: construct the private source-overlay native tsc on every supported host and retain the
-# receipt as unreviewed build evidence. This workflow never edits reviewedHostBinaries, never marks an asset qualified
-# and is not a required gate; reviewed pins are a separate, independent change taken only from trusted runs.
+# Use this temporary branch to collect unreviewed GNU x64 construction evidence.
 on:
-  pull_request:
-    branches: [main, codex/4.0.0, release/5.0.0, release/5.1.0]
-    # The builder, its pinned overlays, its import closure (@threadnote/platform/system), the installed SDK
-    # (bun.lock, enforced by --frozen-lockfile), checkout attributes and this workflow with its helper.
-    paths:
-      - tools/semantic/build-typescript-native.ts
-      - tools/semantic/typescript-native-*.patch
-      - tools/ci/native-typescript-construction.ts
-      - tools/ci/run-native-typescript-musl.sh
-      - .github/actions/native-typescript-construct/**
-      - packages/platform/src/**
-      - packages/platform/package.json
-      - .gitattributes
-      - bun.lock
-      - .github/workflows/native-typescript-construction.yml
-  workflow_dispatch:
+  push:
+    branches: [codex/threadnote-6-p11-gnu-x64-construction]
 
 permissions:
   contents: read
@@ -34,29 +18,24 @@ env:
 jobs:
   construct:
     name: Construct native TypeScript · ${{ matrix.host }}
-    # PR-controlled code produces this evidence; fork pull requests never run it.
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.repository == 'threadnote/threadnote' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/codex/threadnote-6-p11-gnu-x64-construction' &&
+      !github.event.deleted
     runs-on: ${{ matrix.os }}
     # Above the 80-minute construction step: a step bound must never exceed its job bound.
     timeout-minutes: 100
     strategy:
       fail-fast: false
-      # Each host has a pinned Go archive in typescriptNativeBuildRecipe.toolchain.archives.
-      # win32-arm64 has no Go race detector: the builder records race-unsupported-windows-arm64 instead of race-go.
       matrix:
         include:
-          - {os: macos-15, host: darwin-arm64}
-          - {os: macos-15-intel, host: darwin-x64}
-          # Each pinned host constructs on the image its CI producer and consumers use; cgo ties the binary to it.
           - {os: ubuntu-24.04, host: linux-x64}
-          - {os: ubuntu-24.04-arm, host: linux-arm64}
-          - {os: windows-latest, host: win32-x64}
-          - {os: windows-11-arm, host: win32-arm64}
     defaults:
       run:
         shell: bash
     env:
-      THREADNOTE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+      THREADNOTE_COMMIT: ${{ github.sha }}
       # Cold runners need more than the local deadlines: the 30 s Git checkout cap failed on darwin-x64. The builder
       # bounds this to 1-4 and the summary records it; the step and job timeouts remain the outer limits.
       THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER: '3'
@@ -111,6 +90,29 @@ jobs:
           bun tools/semantic/build-typescript-native.ts --verify-construction "$PAYLOAD" > "$EVIDENCE/verify-construction.json"
           bun tools/semantic/build-typescript-native.ts --verify-prepared "$PREPARED" > "$EVIDENCE/verify-prepared.json"
           cat "$EVIDENCE/verify-construction.json" "$EVIDENCE/verify-prepared.json"
+      - name: Run the verified compiler on native GNU x64 glibc 2.17
+        timeout-minutes: 5
+        env:
+          PREPARED: ${{ steps.output.outputs.prepared }}
+          EVIDENCE: ${{ steps.inputs.outputs.evidence }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          expected="$(jq -er '.binarySha256' "$EVIDENCE/verify-prepared.json")"
+          docker run --rm --network none --platform linux/amd64 \
+            --mount "type=bind,source=$PREPARED/tsc,target=/tsc,readonly" \
+            --env "EXPECTED_TSC_SHA256=$expected" \
+            quay.io/pypa/manylinux2014_x86_64@sha256:62eeff30ef134a85ec0f97109e008a319b0315ca5e8a6d754ee771556c02622a \
+            bash -euc '
+              arch="$(uname -m)"
+              libc="$(getconf GNU_LIBC_VERSION)"
+              test "$arch" = x86_64
+              test "$libc" = "glibc 2.17"
+              printf "%s  /tsc\n" "$EXPECTED_TSC_SHA256" | sha256sum -c -
+              version="$(/tsc --version)"
+              test "$version" = "Version 7.1.0-beta"
+              printf "%s\n" "$arch" "$libc" "$version"
+            '
       - name: Archive payload and prepared together and verify the extracted copy
         timeout-minutes: 10
         env:
@@ -147,45 +149,5 @@ jobs:
           path: |
             ${{ steps.inputs.outputs.evidence }}/native-typescript-construction.tar
             ${{ steps.inputs.outputs.evidence }}/summary.json
-          if-no-files-found: error
-          retention-days: 14
-
-  construct-musl:
-    name: Construct native TypeScript · ${{ matrix.host }}
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 100
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-24.04, host: linux-x64-musl}
-          - {os: ubuntu-24.04-arm, host: linux-arm64-musl}
-    env:
-      EXPECTED_HOST: ${{ matrix.host }}
-      MATRIX_RUNNER: ${{ matrix.os }}
-      THREADNOTE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
-      THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER: '3'
-      # The native musl release smoke uses this same Alpine image.
-      MUSL_IMAGE: oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a
-    steps:
-      - name: Check out the Threadnote source under test
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ env.THREADNOTE_COMMIT }}
-          persist-credentials: false
-      - name: Construct and verify in native musl userspace
-        timeout-minutes: 80
-        shell: bash
-        run: bash tools/ci/run-native-typescript-musl.sh
-      - name: Upload the musl construction evidence
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: native-typescript-construction-${{ matrix.host }}
-          path: |
-            ${{ runner.temp }}/native-typescript-musl-evidence/native-typescript-construction.tar
-            ${{ runner.temp }}/native-typescript-musl-evidence/summary.json
-            ${{ runner.temp }}/native-typescript-musl-evidence/elf.txt
-            ${{ runner.temp }}/native-typescript-musl-evidence/musl-build-environment.txt
           if-no-files-found: error
           retention-days: 14
