@@ -5,7 +5,11 @@ import {decodeStoredCodeGraphFact} from '../fact/storage.js';
 import {navigationProofEdgeSpan} from '../navigation_facts.js';
 import type {CodeGraphNavigationFacts, CodeGraphQueryResult, CodeGraphSpan} from '../types.js';
 
+/** The reviewed native TypeScript pack. A parser change requires renewed proof checks before admission. */
 export const NAVIGATION_PROOF_CACHE_IDENTITY = '19a4741eee82154d74ac4b2c934c4f2371fd38bff5c38488cc3fc3d3c2a175a4';
+/** The reviewed bundled TypeScript 5.9.3 pack. Its facts have separate provenance from the native pack. */
+export const BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY =
+  'c0c804fc92d06fc9b10212f83892c43a20bdce1a0fc5c2478980796bc73ddbc9';
 /** The Python pack identity that carries open-write proofs; any Python pack policy change must update it. */
 export const PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY =
   '03c1df2f585574c6acb78aecba033b50b69470b12fc64d27dd9c7a7e0a1c7937';
@@ -137,7 +141,7 @@ export const navigationFactMetadataSql = `${effectiveReadyCte},
     CROSS JOIN snapshot_pack_provenance AS provenance ON provenance.snapshot_id = selected.id
     CROSS JOIN snapshot_extractor_generations AS generation ON generation.snapshot_id = selected.id AND generation.generation = 14
     WHERE ((provenance.pack_id = 'typescript'
-        AND provenance.cache_identity = '${NAVIGATION_PROOF_CACHE_IDENTITY}'
+        AND provenance.cache_identity IN ('${NAVIGATION_PROOF_CACHE_IDENTITY}', '${BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY}')
         AND provenance.resolution_domain = 'typescript'
         AND provenance.resolution_version = 'typescript-modules-v2-published-surface')
       OR (provenance.pack_id = 'python'

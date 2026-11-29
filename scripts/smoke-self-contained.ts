@@ -39,11 +39,13 @@ import {
   nativeTypeScriptHostKey,
   nativeTypeScriptReviewedBinarySha256,
 } from '@threadnote/graph/typescript_native_asset_pins';
+import {nativeTypeScriptSourceModeRefused} from '@threadnote/graph/test/helpers/native-typescript-kernel';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
 const ROOT_URL = new URL('..', import.meta.url);
+const expectSignedNativeTypeScript = process.env.THREADNOTE_EXPECT_SIGNED_NATIVE_TYPESCRIPT === '1';
 
 const StandaloneReleaseSchema = Schema.Struct({
   target: Schema.String,
@@ -63,14 +65,19 @@ const checkStandaloneRelease = Effect.fn('smoke.checkStandaloneRelease')(functio
     return yield* ScriptError.make({
       message: 'Native TypeScript staging is still pending; run scripts/stage-native-typescript-release.ts first.',
     });
+  const hasNativeTypeScript = release.typescriptNativeAsset !== undefined;
   const pinned =
     !/musl|windows/u.test(release.target) &&
     nativeTypeScriptReviewedBinarySha256(nativeTypeScriptHostKey(process.platform, process.arch)) !== undefined;
-  if (pinned && release.typescriptNativeAsset === undefined)
+  if (pinned && !hasNativeTypeScript)
     return yield* ScriptError.make({
       message: `The ${release.target} payload has no runtime/typescript. Build it with THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR set to the verified payload.`,
     });
-  return release.typescriptNativeAsset !== undefined;
+  if (hasNativeTypeScript && nativeTypeScriptSourceModeRefused && !expectSignedNativeTypeScript) {
+    yield* Console.log('Native TypeScript graph smoke requires a signed release on this macOS kernel.');
+    return false;
+  }
+  return hasNativeTypeScript;
 });
 const COMMAND_TIMEOUT_MILLISECONDS = 300_000;
 const TOTAL_TIMEOUT_MILLISECONDS = 600_000;

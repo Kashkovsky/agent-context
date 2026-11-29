@@ -14,13 +14,17 @@ import {
   BODY_DISCOVERY_PREFIX,
   BODY_DISCOVERY_RECORD_BYTES,
 } from '@threadnote/graph/languages/body_discovery';
-import {BUILTIN_LANGUAGE_PACK_REGISTRY, packCacheIdentity} from '@threadnote/graph/languages/registry';
-import {codeGraphLanguagePack} from '@threadnote/graph/languages/typescript/pack';
+import {createCodeGraphLanguagePackRegistry, packCacheIdentity} from '@threadnote/graph/languages/registry';
+import {codeGraphLanguagePack as pythonPack} from '@threadnote/graph/languages/python/pack';
+import {typeScriptLanguagePack} from '@threadnote/graph/languages/typescript/pack';
 import {
   extractStructuredSchemaFacts,
   relocateStructuredSchemaFacts,
 } from '@threadnote/graph/languages/schemas/extractor';
-import {NAVIGATION_PROOF_CACHE_IDENTITY} from '@threadnote/graph/query/navigation_facts';
+import {
+  BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY,
+  NAVIGATION_PROOF_CACHE_IDENTITY,
+} from '@threadnote/graph/query/navigation_facts';
 import {native, NativeTypeScriptTestSessionLayer} from '@threadnote/graph/test/helpers/native-typescript-session';
 import {serializeBoundedCodeGraphFact, budgetCachedCodeGraphFacts} from '@threadnote/graph/fact/budget';
 import {encodeStoredCodeGraphFact, decodeStoredCodeGraphFact} from '@threadnote/graph/fact/storage';
@@ -244,10 +248,14 @@ it('keeps metadata and body key spaces separate and preserves legacy facts', () 
   expect(EffectArray.filter(terms, ([term]) => term === BODY_DISCOVERY_PREFIX + 'pending')).toHaveLength(1);
   expect(serializeBoundedCodeGraphFact(raw).facts.derivationInputs).toBeUndefined();
 });
-it('binds finite TypeScript proof support to the exact new registry identity independently', () => {
+it('binds finite TypeScript proof support to the exact registry identities independently', () => {
   expect(BODY_DISCOVERY_POLICY).toBe('body-discovery-v3-owner-presence-utf16-cursor-combined-64k');
-  expect(packCacheIdentity(codeGraphLanguagePack)).toBe(NAVIGATION_PROOF_CACHE_IDENTITY);
+  expect(packCacheIdentity(typeScriptLanguagePack('native'))).toBe(NAVIGATION_PROOF_CACHE_IDENTITY);
+  expect(packCacheIdentity(typeScriptLanguagePack('bundled'))).toBe(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY);
   expect(NAVIGATION_PROOF_CACHE_IDENTITY).toBe('19a4741eee82154d74ac4b2c934c4f2371fd38bff5c38488cc3fc3d3c2a175a4');
+  expect(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY).toBe(
+    'c0c804fc92d06fc9b10212f83892c43a20bdce1a0fc5c2478980796bc73ddbc9',
+  );
 });
 native(
   effectIt.layer(
@@ -259,11 +267,12 @@ native(
 )(it =>
   it.effect('captures actual TypeScript and Python owners through the registry before source release', () =>
     Effect.gen(function* () {
+      const languagePacks = createCodeGraphLanguagePackRegistry([typeScriptLanguagePack('native'), pythonPack]);
       for (const [path, content] of [
         ['a.ts', 'export function f() { console.info("pending items"); }'],
         ['a.py', 'def f():\n    print("pending items")\n'],
       ] as const) {
-        const facts = yield* BUILTIN_LANGUAGE_PACK_REGISTRY.extractRawFile(bodyFile(content, path));
+        const facts = yield* languagePacks.extractRawFile(bodyFile(content, path));
         expect(
           EffectArray.some(facts.derivationInputs!.bodyDiscovery!.records, record => record.terms.includes('pending')),
         ).toBe(true);

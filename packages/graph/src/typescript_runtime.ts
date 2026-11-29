@@ -1,6 +1,7 @@
 import type * as ts from 'typescript/ast';
 import type bundled from 'typescript-compiler';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {runtimeEnvMatches} from '@threadnote/platform/system';
 import {randomUuidV4} from '@threadnote/platform/uuid';
 import {Array as EffectArray, Context, String as EffectString} from 'effect';
 import {
@@ -21,8 +22,12 @@ export const TYPESCRIPT_FULL_TRAVERSAL_UTF8_BYTE_LIMIT = TYPESCRIPT_FULL_TRAVERS
 export const EXPERIMENTAL_TYPESCRIPT_PARSER_ENV = 'THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER';
 export type CodeGraphTypeScriptBackend = 'bundled' | 'native';
 /** Resolve once per graph host process. Prepared assets alone cannot select a compiler. */
-export const codeGraphTypeScriptBackend: CodeGraphTypeScriptBackend =
-  process.env[EXPERIMENTAL_TYPESCRIPT_PARSER_ENV] === 'native' ? 'native' : 'bundled';
+export const codeGraphTypeScriptBackend: CodeGraphTypeScriptBackend = runtimeEnvMatches(
+  EXPERIMENTAL_TYPESCRIPT_PARSER_ENV,
+  'native',
+)
+  ? 'native'
+  : 'bundled';
 
 export interface CodeGraphTypeScriptSource {
   readonly file: ts.SourceFile;

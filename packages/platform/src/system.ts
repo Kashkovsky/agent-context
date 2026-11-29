@@ -186,6 +186,7 @@ export async function* runtimeTextDirectoryNames(path: string): AsyncGenerator<s
 export function runtimeCurrentPlatform(): NodeJS.Platform {
   return process.platform;
 }
+export const runtimeEnvMatches = (name: `THREADNOTE_${string}`, expected: string) => process.env[name] === expected;
 export function runtimeCurrentUserId(): number | undefined {
   return process.getuid?.();
 }
@@ -201,8 +202,7 @@ export function runtimeCurrentUserPrimaryGroup(): UserPrimaryGroup | undefined {
 export function runtimeAssertProcessGroupExistsSync(processGroupId: number): void {
   process.kill(-processGroupId, 0);
 }
-export const runtimeArchitecture = process.arch;
-export const runtimePlatform = process.platform;
+export const {arch: runtimeArchitecture, platform: runtimePlatform} = process;
 
 export type LinuxLibc = 'glibc' | 'musl';
 export function linuxLibcFromReport(value: unknown): LinuxLibc | undefined {

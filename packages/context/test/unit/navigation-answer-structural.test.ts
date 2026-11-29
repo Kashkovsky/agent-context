@@ -33,7 +33,6 @@ import {projectNavigationAnswer, selectNavigationMemory} from '../../src/navigat
 import {selectContextBriefNavigationMemory} from '../../src/memory-evidence.js';
 import type {ContextBriefMemoryCandidateV1, ContextBriefMemoryRetrievalV1} from '../../src/types.js';
 import * as navigationFacts from '@threadnote/graph/query/navigation_facts';
-import {native} from '@threadnote/graph/test/helpers/native-typescript-session';
 const typeScriptProof = (proof: CodeGraphNavigationProof) => {
   if (proof.module !== 'node:fs/promises') throw new Error('Expected a TypeScript proof.');
   return proof;
@@ -335,8 +334,8 @@ const physicalFixture = (operationContent = manifest.sources[0].content) =>
 const fixture = physicalFixture();
 effectIt.layer(dependencies)('with a physical graph fixture', it => {
   describe('actual navigation source proof feasibility', () => {
-    native(it.effect)(
-      'acquires the authored conditional persistence proof and direct route from a prepared graph',
+    it.effect(
+      'acquires the authored conditional persistence proof and direct route after default TypeScript graph extraction',
       () =>
         TestClock.withLive(
           Effect.gen(function* () {
@@ -966,7 +965,7 @@ effectIt.layer(dependencies)('with a physical graph fixture', it => {
         ),
     );
   });
-  native(it.effect)('acquires a far import and owner through supplemental production source range selection', () =>
+  it.effect('acquires a far import and owner through supplemental production source range selection', () =>
     TestClock.withLive(
       Effect.gen(function* () {
         const multiWrite = EffectString.replace(
@@ -1069,8 +1068,8 @@ effectIt.layer(dependencies)('with a physical graph fixture', it => {
     ),
   );
   for (const shadow of [false, true])
-    native(it.effect)(
-      `physical incremental ready proofs match clean rebuild: ${shadow ? 'shadow' : 'direct alias'}`,
+    it.effect(
+      `physical incremental navigation proofs match a clean TypeScript graph rebuild: ${shadow ? 'shadow' : 'direct alias'}`,
       () =>
         TestClock.withLive(
           Effect.gen(function* () {

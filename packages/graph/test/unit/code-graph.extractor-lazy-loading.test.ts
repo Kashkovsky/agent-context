@@ -258,7 +258,12 @@ process.stdout.write(JSON.stringify({
 }) + '\\n');
 `,
     ],
-    {cwd: Bun.fileURLToPath(new URL('../../../..', import.meta.url)), stderr: 'pipe', stdout: 'pipe'},
+    {
+      cwd: Bun.fileURLToPath(new URL('../../../..', import.meta.url)),
+      env: {...process.env, THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER: 'native'},
+      stderr: 'pipe',
+      stdout: 'pipe',
+    },
   );
   expect(child.exitCode, child.stderr.toString()).toBe(0);
   const observed = JSON.parse(child.stdout.toString());

@@ -29,8 +29,10 @@ import type {CodeGraphBuildResourceOrderError} from '@threadnote/graph/build/res
 import type {CodeGraphContentBatchContext} from '@threadnote/graph/inventory';
 import {
   BUILTIN_LANGUAGE_PACK_REGISTRY,
+  createCodeGraphLanguagePackRegistry,
   type CodeGraphLanguagePackRegistryShape,
 } from '@threadnote/graph/languages/registry';
+import {typeScriptLanguagePack} from '@threadnote/graph/languages/typescript/pack';
 import {extractStructuredSchemaFacts} from '@threadnote/graph/languages/schemas/extractor';
 import {sha256Digest} from '@threadnote/graph/sharing/digest';
 import {
@@ -271,7 +273,7 @@ describe('code graph parser cache coalescer', () => {
     }),
   );
 
-  effectIt.effect('extracts TypeScript groups only on native lanes', () =>
+  effectIt.effect('routes TypeScript groups to the selected parser lanes', () =>
     Effect.gen(function* () {
       const files = [
         ...Array.from({length: 6}, (_, index) => cacheFile(index, 'src/alpha')),
@@ -283,9 +285,16 @@ describe('code graph parser cache coalescer', () => {
       // Each extraction yields, so lanes overlap and an unsafe routing would be visible.
       const facts = (file: CodeGraphInventoryFile) =>
         Effect.yieldNow.pipe(Effect.as({degraded: false, facts: emptyFacts(file.path), parseMilliseconds: 0}));
-      const run = (nativeCapacity: number) =>
+      const registryFor = (backend: 'bundled' | 'native') =>
+        createCodeGraphLanguagePackRegistry(
+          EffectArray.map(BUILTIN_LANGUAGE_PACK_REGISTRY.packs, pack =>
+            pack.id === 'typescript' ? typeScriptLanguagePack(backend) : pack,
+          ),
+        );
+      const nativePacks = registryFor('native');
+      const run = (nativeCapacity: number, languagePacks = nativePacks) =>
         Effect.gen(function* () {
-          const harness = coalescerHarness({capacity: 4, nativeCapacity, facts});
+          const harness = coalescerHarness({capacity: 4, nativeCapacity, facts, languagePacks});
           yield* harness.run(files, cacheContext(files.length));
           yield* harness.flush;
           return harness;
@@ -294,13 +303,15 @@ describe('code graph parser cache coalescer', () => {
       const allNative = yield* run(4);
       // A pool without native slots still extracts every group, on general lanes.
       const noNative = yield* run(0);
+      const bundled = yield* run(1, registryFor('bundled'));
       const paths = EffectArray.map(files, file => file.path).sort(compareCodeUnits);
-      for (const harness of [routed, allNative, noNative])
+      for (const harness of [routed, allNative, noNative, bundled])
         expect(EffectArray.map(harness.lanes, entry => entry.path).sort(compareCodeUnits)).toEqual(paths);
       // The native lane holds the native slot for TypeScript only; general slots take every other group.
       for (const entry of routed.lanes)
         expect(entry.lane).toBe(EffectString.endsWith('.ts')(entry.path) ? 'native' : 'general');
       expect(EffectArray.every(noNative.lanes, entry => entry.lane === 'general')).toBe(true);
+      expect(EffectArray.every(bundled.lanes, entry => entry.lane === 'general')).toBe(true);
       expect(routed.openLanes.nativePeak).toBe(1);
       for (const harness of [allNative, noNative]) {
         expect(cacheCallIdentity(routed.calls)).toEqual(cacheCallIdentity(harness.calls));

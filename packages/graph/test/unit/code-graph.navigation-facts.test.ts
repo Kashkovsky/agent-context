@@ -15,13 +15,14 @@ vi.mock('fflate', {spy: true});
 import {
   readCodeGraphNavigationFacts,
   navigationFactMetadataSql,
+  BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY,
   NAVIGATION_PROOF_CACHE_IDENTITY,
 } from '@threadnote/graph/query/navigation_facts';
 import {packCacheIdentity} from '@threadnote/graph/languages/registry';
-import {codeGraphLanguagePack} from '@threadnote/graph/languages/typescript/pack';
+import {typeScriptLanguagePack} from '@threadnote/graph/languages/typescript/pack';
 import type {CodeGraphQueryResult} from '@threadnote/graph/types';
 import {citationPlatformLayer} from '../helpers/citation-platform.js';
-import {extractNativeFileFacts} from '@threadnote/graph/extractor';
+import {extractFileFacts, extractNativeFileFacts} from '@threadnote/graph/extractor';
 import {createNavigationFactCollector} from '@threadnote/graph/navigation_facts';
 import type {NativeTypeScriptSession} from '@threadnote/graph/typescript_runtime';
 import {native, createNativeTypeScriptTestSession} from '../helpers/native-typescript-session.js';
@@ -35,42 +36,39 @@ afterAll(async () => {
 const currentNativeSession = () => (nativeSession ??= createNativeTypeScriptTestSession());
 const source =
   "import {writeFile as persistFile} from 'node:fs/promises';\nexport async function saveNote(path: string, text: string, persist: boolean) {\n  if (persist) {\n    await persistFile(path, text);\n  }\n  return text;\n}\n";
-async function facts(content = source, path = 'operation.ts') {
-  return extractNativeFileFacts(
+const cleanProof = {
+  version: 1,
+  omitted: false,
+  proofs: [
     {
-      blobId: EffectString.repeat(40)('a'),
-      content,
-      contentHash: sha256HexSync(content),
-      language: 'typescript',
-      mode: '100644',
-      path,
-      size: new TextEncoder().encode(content).byteLength,
-      source: 'worktree',
+      module: 'node:fs/promises',
+      imported: 'writeFile',
+      local: 'persistFile',
+      importSpan: {line: 1},
+      ownerSpan: {line: 2, endLine: 7},
+      callSpan: {line: 4},
+      calleeSpan: {line: 4},
+      targetSpan: {line: 4},
+      guard: {span: {line: 3}, branch: 'then'},
     },
-    await currentNativeSession(),
-  );
+  ],
+};
+const proofSource = (content: string, path: string) => ({
+  blobId: EffectString.repeat(40)('a'),
+  content,
+  contentHash: sha256HexSync(content),
+  language: EffectString.endsWith('.js')(path) ? 'javascript' : 'typescript',
+  mode: '100644',
+  path,
+  size: new TextEncoder().encode(content).byteLength,
+  source: 'worktree' as const,
+});
+async function facts(content = source, path = 'operation.ts') {
+  return extractNativeFileFacts(proofSource(content, path), await currentNativeSession());
 }
 native(describe)('finite graph navigation facts', () => {
   it('retains the canonical import, owner, target and enclosing if as source syntax', async () => {
-    expect(await facts()).toMatchObject({
-      navigationFacts: {
-        version: 1,
-        omitted: false,
-        proofs: [
-          {
-            module: 'node:fs/promises',
-            imported: 'writeFile',
-            local: 'persistFile',
-            importSpan: {line: 1},
-            ownerSpan: {line: 2, endLine: 7},
-            callSpan: {line: 4},
-            calleeSpan: {line: 4},
-            targetSpan: {line: 4},
-            guard: {span: {line: 3}, branch: 'then'},
-          },
-        ],
-      },
-    });
+    expect((await facts()).navigationFacts).toMatchObject(cleanProof);
   });
 });
 const refused = [
@@ -147,6 +145,19 @@ for (const declaration of importEqualsDeclarations) {
 }
 native(it)('retains canonical proof beside an export-only alias', async () => {
   expect((await facts(source + 'export {pure as persistFile} from "pure";')).navigationFacts?.proofs).toHaveLength(1);
+});
+it('retains finite TypeScript and JavaScript proofs with bundled parsing and refuses the same unsafe inputs', () => {
+  const bundled = (text: string, path = 'operation.ts') => extractFileFacts(proofSource(text, path)).navigationFacts;
+  expect(bundled(source)).toMatchObject(cleanProof);
+  const javascript = EffectString.replace(/: (?:string|boolean)/gu, '')(source);
+  expect(bundled(javascript, 'operation.js')).toMatchObject(cleanProof);
+  for (const [name, content] of refused) expect(bundled(content)?.proofs ?? [], name).toEqual([]);
+  for (const declaration of importEqualsDeclarations) {
+    expect(bundled(source + declaration)?.proofs, declaration).toEqual([]);
+    const unrelated = EffectString.replace('persistFile =', 'unrelated =')(declaration);
+    expect(bundled(source + unrelated), unrelated).toMatchObject(cleanProof);
+  }
+  expect(bundled(source + 'export {pure as persistFile} from "pure";')).toMatchObject(cleanProof);
 });
 function storeFixture(variant: string) {
   return Effect.gen(function* () {
@@ -782,6 +793,7 @@ native(effectIt.layer(citationPlatformLayer))(it => {
     'envelope',
     'policy',
     'previous binding policy',
+    'other TypeScript backend',
     'generation',
     'missing pack',
     'duplicate pack',
@@ -816,6 +828,10 @@ native(effectIt.layer(citationPlatformLayer))(it => {
             fixture.db.exec(
               "UPDATE snapshot_pack_provenance SET cache_identity='91db25531778123b551b1661000bcdd5f8133a0297d379669b64b7bf482521ed'",
             );
+          if (variant === 'other TypeScript backend')
+            fixture.db
+              .query('UPDATE snapshot_pack_provenance SET cache_identity=?')
+              .run(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY);
           if (variant === 'generation') fixture.db.exec('UPDATE snapshot_extractor_generations SET generation=13');
           if (variant === 'missing pack') fixture.db.exec('DELETE FROM snapshot_pack_provenance');
           if (variant === 'duplicate pack')
@@ -1200,8 +1216,9 @@ native(it)('caps the finite proof collection without retaining AST or silently c
   expect(Buffer.byteLength(JSON.stringify(collected))).toBeLessThanOrEqual(65536);
 });
 
-native(it)('pins the supported proof policy to the explicit recorded TypeScript cache identity', () => {
-  expect(packCacheIdentity(codeGraphLanguagePack)).toBe(NAVIGATION_PROOF_CACHE_IDENTITY);
+it('pins each supported proof policy to its exact TypeScript cache identity', () => {
+  expect(packCacheIdentity(typeScriptLanguagePack('bundled'))).toBe(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY);
+  expect(packCacheIdentity(typeScriptLanguagePack('native'))).toBe(NAVIGATION_PROOF_CACHE_IDENTITY);
 });
 
 native(it)('does not create a collector for unsupported or no canonical import files', async () => {
