@@ -252,6 +252,7 @@ interface ChangeCoordinator {
   readonly observe: (
     observation: Observation,
     milliseconds: number,
+    purpose?: 'disk-publication',
   ) => Effect.Effect<Observation | undefined, unknown, ChangeContext>;
 }
 const Prepared = Schema.Struct({
@@ -673,10 +674,17 @@ export const makeSemanticAgentChanges = Effect.fn('semantic.agentChanges')(funct
           request.maxBytes,
         );
         yield* enter('source-currentness');
+        const observation = proposal.evidence.observation;
+        const purpose =
+          hostResult.kind === 'writer-prepared' &&
+          observation.provider.id === 'typescript-native' &&
+          observation.view.kind === 'disk'
+            ? 'disk-publication'
+            : undefined;
         const current = yield* coordinator
-          .observe(proposal.evidence.observation, request.milliseconds)
+          .observe(observation, request.milliseconds, purpose)
           .pipe(Effect.orElseSucceed(() => undefined));
-        if (!current || observationKey(current) !== observationKey(proposal.evidence.observation))
+        if (!current || observationKey(current) !== observationKey(observation))
           return changeRefusal('stale', 'Initiating view changed before publication');
         if (currentness) currentness.current = current;
         const publicationTime = yield* Clock.currentTimeMillis;

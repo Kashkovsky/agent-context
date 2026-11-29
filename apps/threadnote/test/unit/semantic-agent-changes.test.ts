@@ -390,6 +390,7 @@ it.effect.skipIf(process.platform === 'win32')(
       let privateProof = false;
       let rejectPublication = false;
       let finalAssertions = 0;
+      let observationPurpose: 'disk-publication' | undefined;
       let closingObservation = () => Effect.succeed(stale ? undefined : observed);
       let profileStat: () => Effect.Effect<void> = () => Effect.void;
       const timedFs: FileSystem.FileSystem = {
@@ -430,7 +431,10 @@ it.effect.skipIf(process.platform === 'win32')(
                 }),
               ),
             ),
-          observe: () => closingObservation(),
+          observe: (_observation, _milliseconds, purpose) =>
+            Effect.sync(() => {
+              observationPurpose = purpose;
+            }).pipe(Effect.andThen(closingObservation)),
         },
         {directory, profileHome: f.home, worktree, runtimeIdentity: sha256HexSync('runtime')},
       ).pipe(Effect.provideService(FileSystem.FileSystem, timedFs));
@@ -461,6 +465,7 @@ it.effect.skipIf(process.platform === 'win32')(
         status: 'stale',
         applicable: false,
       });
+      expect(observationPurpose).toBeUndefined();
       expect(yield* blobs()).toEqual([]);
       stale = false;
       invalidateAfterUse = false;
@@ -471,6 +476,7 @@ it.effect.skipIf(process.platform === 'win32')(
       expect(yield* blobs()).toEqual([]);
       rejectPublication = false;
       const prepared = yield* changes.execute({...request, maxBytes: 8192}, observed);
+      expect(observationPurpose).toBe('disk-publication');
       expect(finalAssertions).toBe(2);
       expect(JSON.stringify(prepared)).not.toContain('private-first');
       privateProof = false;
