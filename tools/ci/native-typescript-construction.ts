@@ -9,10 +9,13 @@ import {Array as EffectArray, Option as EffectOption, Schema} from 'effect';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {hostToolchainArchive, typescriptNativeBuildRecipe} from '../semantic/build-typescript-native.js';
+import {
+  hostToolchainArchive,
+  nativeTypeScriptConstructionHost,
+  typescriptNativeBuildRecipe,
+} from '../semantic/build-typescript-native.js';
 import {
   nativeTypeScriptAssetPins,
-  nativeTypeScriptHostKey,
   nativeTypeScriptReviewedBinarySha256,
 } from '@threadnote/graph/typescript_native_asset_pins';
 
@@ -34,7 +37,7 @@ const writeOutputs = (outputs: Readonly<Record<string, string>>) =>
 
 /** Construction inputs for the current host, shared by the construction workflow and asset provisioning. */
 function constructionInputs(): Readonly<Record<string, string>> {
-  const host = nativeTypeScriptHostKey(process.platform, process.arch);
+  const host = nativeTypeScriptConstructionHost();
   const archive = hostToolchainArchive();
   if (!archive) throw new Error(`No pinned Go archive for ${host}.`);
   const temp = portable(required('RUNNER_TEMP'));
@@ -55,7 +58,7 @@ function constructionInputs(): Readonly<Record<string, string>> {
 }
 
 async function resolveInputs(): Promise<void> {
-  const host = nativeTypeScriptHostKey(process.platform, process.arch);
+  const host = nativeTypeScriptConstructionHost();
   if (host !== required('EXPECTED_HOST'))
     throw new Error(`Runtime host ${host} differs from the matrix host ${required('EXPECTED_HOST')}.`);
   await writeOutputs(constructionInputs());
@@ -90,7 +93,7 @@ export async function nativeTypeScriptAssetCacheKey(host: string, root = process
 const assetRoot = (host: string) => `${portable(required('RUNNER_TEMP'))}/threadnote-native-typescript/${host}`;
 
 async function provisionInputs(): Promise<void> {
-  const host = nativeTypeScriptHostKey(process.platform, process.arch);
+  const host = nativeTypeScriptConstructionHost();
   // Hosts without a reviewed binary pin provision nothing; native tests there skip visibly.
   if (nativeTypeScriptReviewedBinarySha256(host) === undefined) {
     await writeOutputs({enabled: 'false', host});

@@ -68,13 +68,17 @@ provider-eligible.
   succeeds only beside its sibling `payload`. A schema-v1 payload stores an absolute probe command and is refused once
   moved; schema-v2 commands are relative to `payload`.
 - Cache `payload` and `prepared` together as one unit so the prepared asset stays verifiable.
-- `.github/workflows/native-typescript-construction.yml` runs `--prepare` and both verifiers on the six GitHub-hosted
+- `.github/workflows/native-typescript-construction.yml` runs `--prepare` and both verifiers on eight GitHub-hosted
   targets on manual dispatch and for same-repository pull requests into `main` or a ci.yml release base that touch
   the builder, its overlays, `packages/platform`, `bun.lock`, `.gitattributes` or the workflow and its helper. It
   uploads `payload` and `prepared` as one mode-preserving tar, re-verified after extraction, with a summary. Its
   artifacts are retained for only 14 days and exist only for those construction pull requests and manual dispatches,
   so a contributor often has none to download (see "To get an asset locally" below). These artifacts are unreviewed
   construction evidence, not pins.
+- The `linux-x64-musl` and `linux-arm64-musl` jobs use the pinned Alpine Bun image from the native release smoke.
+  Both jobs run the same construction recipe and archive verification as the other hosts. Their receipts use separate
+  musl host names. Each job records its compiler packages and verifies the musl ELF interpreter and library before
+  upload. The release floor remains Alpine 3.17.10. These jobs supply construction evidence only.
 - A reviewed host binary pin is a separate change. It may come only from a trusted run of a reviewed commit on this
   repository, never a fork pull request, and the summary's `threadnoteCommit` must match that commit.
 - `THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR` names a raw `payload` for `bun run build`, which stages

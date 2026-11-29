@@ -12,6 +12,7 @@ on:
       - tools/semantic/build-typescript-native.ts
       - tools/semantic/typescript-native-*.patch
       - tools/ci/native-typescript-construction.ts
+      - tools/ci/run-native-typescript-musl.sh
       - .github/actions/native-typescript-construct/**
       - packages/platform/src/**
       - packages/platform/package.json
@@ -40,8 +41,7 @@ jobs:
     timeout-minutes: 100
     strategy:
       fail-fast: false
-      # Hosts use the builder's process.platform-process.arch labels. Every one has a pinned Go archive in
-      # typescriptNativeBuildRecipe.toolchain.archives and is accepted by the builder, so none is excluded.
+      # Each host has a pinned Go archive in typescriptNativeBuildRecipe.toolchain.archives.
       # win32-arm64 has no Go race detector: the builder records race-unsupported-windows-arm64 instead of race-go.
       matrix:
         include:
@@ -147,5 +147,45 @@ jobs:
           path: |
             ${{ steps.inputs.outputs.evidence }}/native-typescript-construction.tar
             ${{ steps.inputs.outputs.evidence }}/summary.json
+          if-no-files-found: error
+          retention-days: 14
+
+  construct-musl:
+    name: Construct native TypeScript · ${{ matrix.host }}
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, host: linux-x64-musl}
+          - {os: ubuntu-24.04-arm, host: linux-arm64-musl}
+    env:
+      EXPECTED_HOST: ${{ matrix.host }}
+      MATRIX_RUNNER: ${{ matrix.os }}
+      THREADNOTE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+      THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER: '3'
+      # The native musl release smoke uses this same Alpine image.
+      MUSL_IMAGE: oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a
+    steps:
+      - name: Check out the Threadnote source under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.THREADNOTE_COMMIT }}
+          persist-credentials: false
+      - name: Construct and verify in native musl userspace
+        timeout-minutes: 80
+        shell: bash
+        run: bash tools/ci/run-native-typescript-musl.sh
+      - name: Upload the musl construction evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: native-typescript-construction-${{ matrix.host }}
+          path: |
+            ${{ runner.temp }}/native-typescript-musl-evidence/native-typescript-construction.tar
+            ${{ runner.temp }}/native-typescript-musl-evidence/summary.json
+            ${{ runner.temp }}/native-typescript-musl-evidence/elf.txt
+            ${{ runner.temp }}/native-typescript-musl-evidence/musl-build-environment.txt
           if-no-files-found: error
           retention-days: 14

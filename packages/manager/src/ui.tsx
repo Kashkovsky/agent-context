@@ -6,7 +6,6 @@ import {
   isGraphIndexActionResponse,
   isJobResponse2,
   isManagerGraphViewRemovalResponse,
-  isMemoryResponse,
   isOutputResponse2,
   isReadResponse,
   isResultsResponse,
@@ -119,6 +118,7 @@ import {
   managerProjectOptions,
   markdownBodyForPreview,
   panelDescription,
+  readManagerMemory,
   resourceUrisFromText,
   tabTitle,
   uniqueSelectorValues,
@@ -598,9 +598,9 @@ function App({
   }
   async function loadMemory(uri: string, accept: () => boolean = () => true): Promise<string | undefined> {
     const epoch = selectionReadEpoch.current;
-    const path = `/api/memory?uri=${encodeURIComponent(uri)}`;
-    const next = await api<MemoryResponse>(path, undefined, undefined, isMemoryResponse);
-    if (epoch !== selectionReadEpoch.current || !accept()) return undefined;
+    const isCurrent = () => epoch === selectionReadEpoch.current && accept();
+    const next = await readManagerMemory(uri, isCurrent);
+    if (!next || !isCurrent()) return undefined;
     showMemory(next);
     return next.node.uri;
   }

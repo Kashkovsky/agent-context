@@ -8,14 +8,16 @@ import {
   runtimeSpawnOwnedProviderTree,
   runtimeTerminateOwnedProviderTree,
   runtimeReadBoundedStableRegularFile,
+  runtimeNativePlatformTarget,
 } from '@threadnote/platform/system';
 import {
   nativeTypeScriptAssetManifest,
   nativeTypeScriptAssetManifestText,
   nativeTypeScriptAssetPins,
+  nativeTypeScriptHostKey,
+  nativeTypeScriptReviewedBinarySha256,
   nativeTypeScriptTreeDigest,
   type NativeTypeScriptAssetManifest,
-  nativeTypeScriptManifestPinFailure,
 } from '@threadnote/graph/typescript_native_asset_pins';
 
 /**
@@ -412,7 +414,14 @@ async function assertCanonical(path: string, label: string): Promise<void> {
   if (!isAbsolute(path) || (await realpath(path)) !== resolve(path))
     throw new Error(`Native TypeScript ${label} must be a canonical absolute path; resolve symlinks before calling.`);
 }
-const hostKey = () => `${process.platform}-${process.arch}`;
+/** Keep the existing host names and distinguish Linux musl by the running Bun ELF interpreter. */
+export function nativeTypeScriptConstructionHost(): string {
+  const host = nativeTypeScriptHostKey(process.platform, process.arch);
+  if (process.platform !== 'linux') return host;
+  const target = runtimeNativePlatformTarget();
+  if (target === undefined) throw new Error('Native TypeScript construction cannot identify the Linux libc.');
+  return target.endsWith('-musl') ? `${host}-musl` : host;
+}
 /** The one host archive lookup shared by construction, receipt readback and the CI construction workflow. */
 export function hostToolchainArchive() {
   const os = process.platform === 'win32' ? 'windows' : process.platform;
@@ -1008,6 +1017,7 @@ export async function buildTypeScriptNativeAsset(input: TypeScriptNativeBuildInp
     !['arm64', 'x64'].includes(process.arch)
   )
     throw new Error('Native TypeScript build host or input paths are unsupported.');
+  const host = nativeTypeScriptConstructionHost();
   const archive = hostToolchainArchive();
   if (!archive) throw new Error('Native TypeScript toolchain has no pinned host archive.');
   const multiplier = input.deadlineMultiplier ?? 1;
@@ -1215,7 +1225,7 @@ export async function buildTypeScriptNativeAsset(input: TypeScriptNativeBuildInp
     officialSourceCommit: upstream.commit,
     officialSourceTree: upstream.tree,
     sourceOverlaySha256: orderedOverlayDigest,
-    platform: hostKey(),
+    platform: host,
     binarySha256: hash(bytes),
     binaryBytes: bytes.byteLength,
     officialNpmBinary: false,
@@ -1264,7 +1274,7 @@ export async function buildTypeScriptNativeAsset(input: TypeScriptNativeBuildInp
         orderedOverlaySha256: orderedOverlayDigest,
         goArchiveSha256: archive.sha256,
         goVersion: toolchain.version,
-        host: hostKey(),
+        host,
         binarySha256: hash(bytes),
         binaryBytes: bytes.byteLength,
         probeConfigSha256: hash(new TextEncoder().encode(probeConfig)),
@@ -1319,7 +1329,7 @@ export async function readNativeTypeScriptConstructionReceipt(payloadDirectory: 
     'sourceTree',
     'version',
   ];
-  const host = hostKey();
+  const host = nativeTypeScriptConstructionHost();
   const archive = hostToolchainArchive();
   if (
     JSON.stringify(Reflect.ownKeys(raw).sort()) !== JSON.stringify(fields) ||
@@ -1392,18 +1402,16 @@ if (import.meta.main) {
       throw new Error(usage);
     const verified = await verifyPreparedNativeTypeScriptAsset(rest[0]);
     // A provisioned asset must pass runtime admission; construction evidence for a new pin omits this flag.
-    const failure =
-      rest[1] === '--require-reviewed-pin'
-        ? nativeTypeScriptManifestPinFailure(
-            {sha256: verified.binarySha256, executable: typescriptNativeBuildRecipe.runtimeAsset.executableName()},
-            process.platform,
-            process.arch,
-          )
-        : undefined;
-    if (failure !== undefined)
-      throw new Error(
-        `The prepared native TypeScript asset would be refused at runtime on ${process.platform}-${process.arch} [${failure}]: its binary ${verified.binarySha256} is not this host's reviewed pin. Construct it on the image the pin was reviewed on, or review a new pin.`,
-      );
+    if (rest[1] === '--require-reviewed-pin') {
+      const host = nativeTypeScriptConstructionHost();
+      const reviewed = nativeTypeScriptReviewedBinarySha256(host);
+      if (reviewed !== verified.binarySha256) {
+        const failure = reviewed === undefined ? 'no-reviewed-pin' : 'manifest-binary';
+        throw new Error(
+          `The prepared native TypeScript asset would be refused at runtime on ${host} [${failure}]: its binary ${verified.binarySha256} is not this host's reviewed pin. Construct it on the image the pin was reviewed on, or review a new pin.`,
+        );
+      }
+    }
     process.stdout.write(`${JSON.stringify(verified)}\n`);
   } else if (mode === '--prepare') {
     const input = buildInput(rest, `--prepare ${buildUsage}`);

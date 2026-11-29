@@ -100,6 +100,7 @@ import {
 } from '@threadnote/memory/code/citation-policy';
 import {discardDeferredCodeAnchorIntent} from '../memory/deferred/code_anchor.js';
 import {parseMemoryDocument, type MemoryRecord} from '@threadnote/memory/hygiene';
+import {RecallReadyReadUnavailable} from '@threadnote/recall/index';
 import {verifyResolvedMemoryIdentity, type ResolvedMemoryIdentityAlias} from '@threadnote/recall/memory/identity';
 import {resolveManagerMemoryIdentity} from './memory/identity.js';
 import {MAX_PREVIEW_DOCUMENT_BYTES, resolvePreviewMemoryIdentity, validatePreviewMemoryPath} from './memory/read.js';
@@ -583,6 +584,12 @@ function handleRequestEffect(context: ApiContext, request: ManagerRequest, respo
         }
         if (Schema.is(ManagerMemoryRelationsError)(error))
           return writeJson(response, error.status, {code: error.code, error: error.message, retryAfterMilliseconds: 0});
+        if (url.pathname === '/api/memory' && Schema.is(RecallReadyReadUnavailable)(error))
+          return writeJson(response, 503, {
+            code: 'memory-identity-unavailable',
+            error: 'Stable memory identity is unavailable. Retry after background maintenance.',
+            retryAfterMilliseconds: 1500,
+          });
         if (Schema.is(graphProjects.ManagerGraphProjectActionError)(error))
           return writeJson(response, 409, {code: error.code, error: error.message, retryAfterMilliseconds: 0});
         if (Schema.is(ConsolidationModelsError)(error)) return writeJson(response, 400, {error: error.message});

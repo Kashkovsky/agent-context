@@ -97,6 +97,7 @@ let manualSupport: boolean;
 let reviewActions: Record<string, unknown>[];
 let finishSlow: ((response: Response) => void) | undefined;
 let treeChildren: readonly TreeNode[];
+let aliasUnavailable: boolean;
 
 beforeEach(() => {
   Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', {configurable: true, value: true});
@@ -113,6 +114,7 @@ beforeEach(() => {
   reviewActions = [];
   finishSlow = undefined;
   treeChildren = [source, latest];
+  aliasUnavailable = false;
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), 'http://localhost');
     // Exercise the explicit REST compatibility path in this navigation fixture.
@@ -362,6 +364,13 @@ beforeEach(() => {
         );
       if (uri === target.uri) return json(record(target, '# Target body'));
       if (uri === longUri) return json(record({...target, uri: longUri}, '# Long URI target body'));
+      if (uri === alias && aliasUnavailable) {
+        aliasUnavailable = false;
+        return json(
+          {code: 'memory-identity-unavailable', error: 'Snapshot unavailable', retryAfterMilliseconds: 1500},
+          503,
+        );
+      }
       if (uri === alias) return json(record(shared, '# Shared target body\n\n[self](<' + shared.uri + '>)'));
       if (uri === latest.uri) return json(record(latest, '# Latest body'));
       if (uri === slow.uri) {
@@ -382,6 +391,7 @@ afterEach(async () => {
     for (const root of roots.splice(0)) root.unmount();
   });
   document.body.replaceChildren();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -517,7 +527,12 @@ it('opens canonical and shared alias links using the accepted node even outside 
   expect(host.querySelector('.library-article')?.textContent).toContain('Target body');
   expect(host.querySelector('[aria-label="Test editor"]')).toBeNull();
   await act(async () => button('Source').click());
+  vi.useFakeTimers();
+  aliasUnavailable = true;
   await link('shared');
+  await act(async () => vi.advanceTimersByTimeAsync(1499));
+  expect(requests).toEqual([source.uri, target.uri, source.uri, alias]);
+  await act(async () => vi.advanceTimersByTimeAsync(1));
   expect(host.querySelector('.library-article h2')?.textContent).toBe('Shared target');
   expect(host.querySelector('.library-article')?.textContent).toContain('Shared target body');
   expect(button('Team').getAttribute('aria-pressed')).toBe('true');
@@ -525,7 +540,7 @@ it('opens canonical and shared alias links using the accepted node even outside 
   await link('self');
   expect(button('Team').getAttribute('aria-pressed')).toBe('true');
   expect(host.querySelector<HTMLSelectElement>('[aria-label="Shared team"]')?.value).toBe('team');
-  expect(requests).toEqual([source.uri, target.uri, source.uri, alias]);
+  expect(requests).toEqual([source.uri, target.uri, source.uri, alias, alias]);
 });
 
 it('keeps expanded navigator instances on the first memory open', async () => {
@@ -643,6 +658,17 @@ it('does not let a late linked-memory response replace a newer selection', async
   expect(host.querySelector('.library-article h2')?.textContent).toBe('Latest');
   expect(host.textContent).not.toContain('Obsolete slow body');
   expect(requests).toEqual([source.uri, slow.uri, latest.uri]);
+});
+
+it('cancels a scheduled identity retry when another memory is selected', async () => {
+  await openSource();
+  vi.useFakeTimers();
+  aliasUnavailable = true;
+  await link('shared');
+  await act(async () => button('Latest').click());
+  await act(async () => vi.advanceTimersByTimeAsync(1500));
+  expect(host.querySelector('.library-article h2')?.textContent).toBe('Latest');
+  expect(requests).toEqual([source.uri, alias, latest.uri]);
 });
 
 it.each(['accepted', 'proposed'] as const)(

@@ -29,6 +29,13 @@ async function memoryAction(page: Page, action: string): Promise<void> {
 }
 
 test('S03 library search, memory links and navigation preserve canonical identity', async ({page, manager}) => {
+  manager.expectedErrors.push({
+    path: '/api/memory',
+    status: 503,
+    code: 'memory-identity-unavailable',
+    error: 'Stable memory identity is unavailable. Retry after background maintenance.',
+    retryAfterMilliseconds: 1500,
+  });
   const second = await manager.remember('A second mémoire — 日本語 🧭.', 'linked-memory', 'other-project');
   const identity = /memory_id: (tn_\S+)/u.exec(await manager.cli(['read', second]))?.[1];
   expect(identity).toMatch(/^tn_/u);
