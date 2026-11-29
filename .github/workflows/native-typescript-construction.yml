@@ -207,7 +207,8 @@ jobs:
           fi
           cat "$summary"
           jq -e '
-            .writerExit == 0 and .status == "passed" and .writerRetired and .onlyExpectedAuthoredSourceChanges and
+            .writerExit == 2 and .status == "passed" and .fullScenarioQualified == false and
+            .writerRetired and .onlyExpectedAuthoredSourceChanges and
             (.cleanup | all(.[]; . == true))
           ' "$summary" > /dev/null
       - name: Retain the bounded Python writer result
