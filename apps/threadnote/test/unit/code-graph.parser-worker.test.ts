@@ -402,25 +402,23 @@ describe('code graph parser worker pool', () => {
         };
         const now = yield* Clock.currentTimeMillis;
         const projected = yield* pool.projectSourceSequence(request, home, now + 60_000);
-        yield* Effect.sync(() =>
-          expect(projected).toMatchObject({
-            status: 'projected',
-            sequence: {orderedCalls: 2, unorderedCalls: 0, hasControls: true},
-          }),
-        ).pipe(
-          // Preserve the cold result and its assertion. Diagnose the failure with a separate compiler owner.
-          Effect.tapCause(() =>
-            windowsNative && projected.status === 'unavailable'
-              ? verifyWindowsNativeTypeScriptStartup(system).pipe(
-                  Effect.matchEffect({
-                    onFailure: error => Effect.logWarning(error.message),
-                    onSuccess: () => Effect.logWarning('Windows native TypeScript started outside the graph worker.'),
-                  }),
-                  Effect.catchCause(() => Effect.logWarning('Windows native TypeScript diagnosis did not complete.')),
-                )
-              : Effect.void,
-          ),
-        );
+        // Diagnose the failed cold projection without replacing its assertion result.
+        const diagnostic =
+          windowsNative && projected.status === 'unavailable'
+            ? yield* verifyWindowsNativeTypeScriptStartup(system).pipe(
+                Effect.timeout(6_000),
+                Effect.match({
+                  onFailure: error =>
+                    Schema.is(TestError)(error) ? error.message : 'Windows native TypeScript diagnosis timed out.',
+                  onSuccess: () => 'Windows native TypeScript started outside the graph worker.',
+                }),
+                Effect.catchCause(() => Effect.succeed('Windows native TypeScript diagnosis did not complete.')),
+              )
+            : undefined;
+        expect(projected, diagnostic).toMatchObject({
+          status: 'projected',
+          sequence: {orderedCalls: 2, unorderedCalls: 0, hasControls: true},
+        });
         if (projected.status !== 'projected' || projected.sequence === undefined) return;
         expect(projected.sequence.source).toContain('opt ready condition at line 2');
         // An expired diagram budget is unavailable before any worker request.
@@ -1612,6 +1610,7 @@ const verifyWindowsNativeTypeScriptStartup = Effect.fn('test.verifyWindowsNative
   };
   const configured = system.environment()[NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV];
   if (!configured) return yield* TestError.make({message: 'Windows native TypeScript requires its prepared asset.'});
+  const deadline = (yield* Clock.currentTimeMillis) + 5_000;
   yield* Effect.try({
     try: () => runtimeAssertPrivateProviderPath(nativeTypeScriptTestAssetDirectory(), {kind: 'directory'}),
     catch: cause => refuse('asset directory ancestry and ACL', cause),
@@ -1620,7 +1619,6 @@ const verifyWindowsNativeTypeScriptStartup = Effect.fn('test.verifyWindowsNative
     try: () => verifyNativeTypeScriptAsset(configured),
     catch: cause => refuse('asset admission', cause),
   });
-  const deadline = (yield* Clock.currentTimeMillis) + 5_000;
   yield* Effect.scoped(
     Effect.acquireRelease(
       Effect.tryPromise({
