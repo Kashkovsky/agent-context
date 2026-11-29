@@ -24,8 +24,11 @@ import {
  */
 const execute = promisify(execFile);
 const root = process.cwd();
-const cli = join(root, 'dist', process.platform === 'win32' ? 'threadnote.exe' : 'threadnote');
-const compiler = join(root, 'dist', 'runtime', 'typescript', process.platform === 'win32' ? 'tsc.exe' : 'tsc');
+const windows = process.platform === 'win32';
+const releaseDirectory = (windows && process.env.THREADNOTE_WINDOWS_NATIVE_SMOKE_RELEASE_DIR) || join(root, 'dist');
+const nativeTemporaryDirectory = windows ? process.env.THREADNOTE_WINDOWS_NATIVE_SMOKE_TEMP_DIR : undefined;
+const cli = join(releaseDirectory, windows ? 'threadnote.exe' : 'threadnote');
+const compiler = join(releaseDirectory, 'runtime', 'typescript', windows ? 'tsc.exe' : 'tsc');
 const expectSigned = process.env.THREADNOTE_EXPECT_SIGNED_NATIVE_TYPESCRIPT === '1';
 // An unsigned payload carries the linker-signed compiler, which these kernels refuse; a signed release runs there.
 // A host without a reviewed pin ships no native compiler at all.
@@ -43,6 +46,7 @@ let userHome = '';
 let repository = '';
 const environment = (): NodeJS.ProcessEnv => ({
   ...process.env,
+  ...(nativeTemporaryDirectory ? {TEMP: nativeTemporaryDirectory, TMP: nativeTemporaryDirectory} : {}),
   CI: '1',
   THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER: 'native',
   HOME: userHome,

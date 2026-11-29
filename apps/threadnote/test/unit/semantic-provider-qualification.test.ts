@@ -120,15 +120,14 @@ describe('disposable semantic provider qualification', () => {
       EffectArray.findFirst(ledger.providers, x => x.id === 'typescript-native'),
     );
     const {version, reviewedHostBinaries, provenance} = nativeTypeScriptAssetPins;
-    const observedOverlaySha256 = '3ec77e4026b698c701b60fe34238a9ac83eaa73ad33679430fb3bafcef5e607d';
+    const originalOverlayHosts = new Set<string>(['darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64']);
+    const originalOverlaySha256 = '3ec77e4026b698c701b60fe34238a9ac83eaa73ad33679430fb3bafcef5e607d';
     expect(native?.version).toBe(version);
     expect(native?.artifacts).toEqual(
-      EffectArray.map(reviewedHostBinaries, ({sha256}) => ({
-        kind: provenance.kind,
+      EffectArray.map(reviewedHostBinaries, ({host, sha256}) => ({
+        ...provenance,
         sha256,
-        sourceCommit: provenance.sourceCommit,
-        sourceTree: provenance.sourceTree,
-        overlaySha256: observedOverlaySha256,
+        overlaySha256: originalOverlayHosts.has(host) ? originalOverlaySha256 : provenance.overlaySha256,
       })),
     );
   });

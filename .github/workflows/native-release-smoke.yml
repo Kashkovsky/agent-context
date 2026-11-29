@@ -130,8 +130,19 @@ jobs:
         with:
           restore-only: ${{ runner.os == 'Windows' && 'false' || 'true' }}
           cache-key: ${{ inputs.native-asset-key }}
+      - name: Stage the prepared compiler under the private Windows account directory
+        if: runner.os == 'Windows'
+        id: windows-prepared
+        shell: pwsh
+        env:
+          PREPARED_NATIVE_TYPESCRIPT: ${{ steps.native-typescript.outputs.prepared }}
+        run: ./tools/ci/stage-windows-native-typescript.ps1 -Source $env:PREPARED_NATIVE_TYPESCRIPT -Name prepared
       - name: Verify Windows native TypeScript in the source worker
         if: runner.os == 'Windows'
+        env:
+          THREADNOTE_TYPESCRIPT_NATIVE_PREPARED_ASSET_DIR: ${{ steps.windows-prepared.outputs.destination }}
+          TEMP: ${{ steps.windows-prepared.outputs.root }}
+          TMP: ${{ steps.windows-prepared.outputs.root }}
         run: >-
           bun --bun vitest run apps/threadnote/test/unit/code-graph.parser-worker.test.ts
           -t 'projects diagram source order in a real native worker'
@@ -258,16 +269,28 @@ jobs:
           THREADNOTE_NATIVE_VECTOR_READER_REQUIRED: '1'
           THREADNOTE_NATIVE_VECTOR_READER_MANIFEST: ${{ github.workspace }}/dist/runtime/vector-reader/manifest.json
           THREADNOTE_NATIVE_VECTOR_READER_SOURCE_ROOT: ${{ github.workspace }}
+      - name: Stage the built Windows release for the native compiler smoke
+        if: runner.os == 'Windows'
+        id: windows-built-release
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+        run: ./tools/ci/stage-windows-native-typescript.ps1 -Source dist -Name built-release -Root $env:WINDOWS_NATIVE_STAGE
       - name: Self-contained native smoke
         # GNU payloads are built in a root container that returns them to the runner user; the smoke then runs here as
         # that user, so the staged native TypeScript asset passes its ownership checks. Musl smokes in its container.
         if: ${{ !endsWith(inputs.target, '-musl') }}
+        env:
+          THREADNOTE_WINDOWS_NATIVE_SMOKE_RELEASE_DIR: ${{ steps.windows-built-release.outputs.destination }}
+          THREADNOTE_WINDOWS_NATIVE_SMOKE_TEMP_DIR: ${{ steps.windows-prepared.outputs.root }}
         run: bun scripts/smoke-self-contained.ts
       - name: Inspect bounded Windows application failure metadata
         if: failure() && runner.os == 'Windows'
         continue-on-error: true
         timeout-minutes: 1
         shell: pwsh
+        env:
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-built-release.outputs.destination }}
         run: |
           $summary = @{
             version = 1; status = 'unknown'; recentSeconds = 180; queryLimitReached = $false
@@ -278,7 +301,10 @@ jobs:
           try {
             if ([string]::IsNullOrWhiteSpace($env:GITHUB_WORKSPACE) -or
                 -not [IO.Path]::IsPathFullyQualified($env:GITHUB_WORKSPACE)) { throw 'Workspace unavailable' }
-            $candidate = [IO.Path]::GetFullPath([IO.Path]::Combine($env:GITHUB_WORKSPACE, 'dist', 'threadnote.exe'))
+            $releaseDir = $env:WINDOWS_SMOKE_RELEASE_DIR
+            if (!$releaseDir) { $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'dist' }
+            if (-not [IO.Path]::IsPathFullyQualified($releaseDir)) { throw 'Release directory unavailable' }
+            $candidate = [IO.Path]::GetFullPath([IO.Path]::Combine($releaseDir, 'threadnote.exe'))
             $sourceBunPath = $null
             $metadataPathCandidate = $null
             $metadataProcess = $null
@@ -537,8 +563,18 @@ jobs:
           name: model-setup-predecessor-upgrade
           path: ${{ runner.temp }}/threadnote-upgrade-receipts
           if-no-files-found: error
+      - name: Stage the extracted Windows release for the native compiler smoke
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' && runner.os == 'Windows' }}
+        id: windows-extracted-release
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+        run: ./tools/ci/stage-windows-native-typescript.ps1 -Source dist -Name extracted-release -Root $env:WINDOWS_NATIVE_STAGE
       - name: Installed release E2E
         if: ${{ !cancelled() && steps.restore.outcome == 'success' && !endsWith(inputs.target, '-musl') }}
+        env:
+          THREADNOTE_WINDOWS_NATIVE_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          THREADNOTE_WINDOWS_NATIVE_SMOKE_TEMP_DIR: ${{ steps.windows-prepared.outputs.root }}
         run: >-
           bun --bun vitest run --config vitest.e2e.config.ts
           --reporter=default --reporter=json --outputFile=.context/installed-e2e/results.json

@@ -207,6 +207,34 @@
           "sourceCommit": "3e9236361fa97a9e6c685f4833ac457ae2d8c50a",
           "sourceTree": "2a322d5d8eefb3b2f295c5ed6398de7237f6249a",
           "overlaySha256": "3ec77e4026b698c701b60fe34238a9ac83eaa73ad33679430fb3bafcef5e607d"
+        },
+        {
+          "kind": "private-source-overlay",
+          "sha256": "3bcac77c045b51adb2abf49fdcdd58794812d375b0158de5dbde4758ca6bbbba",
+          "sourceCommit": "3e9236361fa97a9e6c685f4833ac457ae2d8c50a",
+          "sourceTree": "2a322d5d8eefb3b2f295c5ed6398de7237f6249a",
+          "overlaySha256": "48f5fb06e0ba3b505b3633077cf6670c652c28e594309e259a5248412c87dae0"
+        },
+        {
+          "kind": "private-source-overlay",
+          "sha256": "995e184ec33fa6533ff657804e436e070412c96ec5b17c63ca04d2e17091f634",
+          "sourceCommit": "3e9236361fa97a9e6c685f4833ac457ae2d8c50a",
+          "sourceTree": "2a322d5d8eefb3b2f295c5ed6398de7237f6249a",
+          "overlaySha256": "48f5fb06e0ba3b505b3633077cf6670c652c28e594309e259a5248412c87dae0"
+        },
+        {
+          "kind": "private-source-overlay",
+          "sha256": "9c2422ffa6fef2b11dd8b92034fd75713f712bfb1fd258d7cd55f64cb17193bf",
+          "sourceCommit": "3e9236361fa97a9e6c685f4833ac457ae2d8c50a",
+          "sourceTree": "2a322d5d8eefb3b2f295c5ed6398de7237f6249a",
+          "overlaySha256": "48f5fb06e0ba3b505b3633077cf6670c652c28e594309e259a5248412c87dae0"
+        },
+        {
+          "kind": "private-source-overlay",
+          "sha256": "917afcec788d40117ddb83d3de626e41e573c30ed394bc222a26e876be7060c7",
+          "sourceCommit": "3e9236361fa97a9e6c685f4833ac457ae2d8c50a",
+          "sourceTree": "2a322d5d8eefb3b2f295c5ed6398de7237f6249a",
+          "overlaySha256": "48f5fb06e0ba3b505b3633077cf6670c652c28e594309e259a5248412c87dae0"
         }
       ],
       "platforms": {

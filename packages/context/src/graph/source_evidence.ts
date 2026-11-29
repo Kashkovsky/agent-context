@@ -1,7 +1,7 @@
 import {Array as EffectArray} from 'effect';
 import {Effect} from 'effect';
 import {codeGraphCitationSourceKey, readCodeGraphCitationSources} from '@threadnote/graph/citation/source';
-import type {CodeGraphQueryResult, RepositoryIdentity} from '@threadnote/graph/types';
+import type {CodeGraphQueryResult, CodeGraphStatus, RepositoryIdentity} from '@threadnote/graph/types';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {CONTEXT_BRIEF_SOURCE_MAXIMUM_COVERED_REFS, type ContextBriefSourceExcerptV1} from '../types.js';
 import * as EffectString from 'effect/String';
@@ -125,6 +125,8 @@ export interface ContextBriefSourceEvidenceRequest {
   readonly additionalRanges?: readonly ContextBriefSourceRangeCandidateV1[];
   readonly identity: RepositoryIdentity;
   readonly maximumContentBytes: number;
+  /** The status used to admit this graph result, when the graph reader invoked the source reader. */
+  readonly observedStatus?: CodeGraphStatus;
   readonly repositoryKey: string;
   readonly result: CodeGraphQueryResult;
 }

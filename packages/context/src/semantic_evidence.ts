@@ -5,7 +5,12 @@ import {CodeGraphQueryService} from '@threadnote/graph/query';
 import {CodeGraphStore} from '@threadnote/graph/store';
 import {withCodeGraphDeferredTransaction} from '@threadnote/graph/store/session';
 import {createCodeGraphSourceSpanCanonicalizer} from '@threadnote/graph/citation/primitives';
-import type {CodeGraphQueryNode, CodeGraphQueryResult, RepositoryIdentity} from '@threadnote/graph/types';
+import type {
+  CodeGraphQueryNode,
+  CodeGraphQueryResult,
+  CodeGraphStatus,
+  RepositoryIdentity,
+} from '@threadnote/graph/types';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {codeGraphCitationSourceKey, readCodeGraphCitationSources} from '@threadnote/graph/citation/source';
@@ -329,18 +334,19 @@ export const retrieveSemanticContextSymbol = Effect.fn('context.semanticSymbol')
   if (!binding || !target) return {nodeId: null, gap: 'semantic-symbol-target-unavailable'} as const;
   const query = yield* CodeGraphQueryService;
   const store = yield* CodeGraphStore;
-  const status = yield* query.status(config.agentContextHome, request.identity.repoRoot, {
-    manifestPath: config.manifestPath,
-    requestMaintenance: false,
-  });
-  if (
-    status.freshness !== 'current' ||
-    status.stale ||
-    status.identity.repositoryId !== request.identity.repositoryId ||
-    status.identity.worktreeId !== request.identity.worktreeId ||
-    status.readySnapshot?.id !== binding.graph.snapshotId
-  )
-    return {nodeId: null, gap: 'semantic-symbol-snapshot-unbound'} as const;
+  const readStatus = () =>
+    query.status(config.agentContextHome, request.identity.repoRoot, {
+      manifestPath: config.manifestPath,
+      requestMaintenance: false,
+    });
+  const matchesBinding = (status: CodeGraphStatus) =>
+    status.freshness === 'current' &&
+    !status.stale &&
+    status.identity.repositoryId === request.identity.repositoryId &&
+    status.identity.worktreeId === request.identity.worktreeId &&
+    status.readySnapshot?.id === binding.graph.snapshotId;
+  const status = request.observedStatus ?? (yield* readStatus());
+  if (!matchesBinding(status)) return {nodeId: null, gap: 'semantic-symbol-snapshot-unbound'} as const;
   const source = {
     repositoryPath: binding.graph.path,
     expectedContentHash: binding.graph.contentHash,
@@ -370,17 +376,9 @@ export const retrieveSemanticContextSymbol = Effect.fn('context.semanticSymbol')
     }),
     {existingOnly: true, readOnly: true},
   );
-  const closing = yield* query.status(config.agentContextHome, request.identity.repoRoot, {
-    manifestPath: config.manifestPath,
-    requestMaintenance: false,
-  });
-  if (
-    closing.freshness !== 'current' ||
-    closing.stale ||
-    closing.identity.repositoryId !== request.identity.repositoryId ||
-    closing.identity.worktreeId !== request.identity.worktreeId ||
-    closing.readySnapshot?.id !== binding.graph.snapshotId
-  )
+  // Independently reobserve scope, snapshot, and freshness after the effective rows have been read.
+  const closing = yield* readStatus();
+  if (!matchesBinding(closing) || closing.databasePath !== status.databasePath)
     return {nodeId: null, gap: 'semantic-symbol-snapshot-unbound'} as const;
   if (groups.length !== 1) return {nodeId: null, gap: 'semantic-symbol-lookup-incomplete'} as const;
   return selectSemanticContextSymbol(bytes, evidence, target, groups[0], binding);

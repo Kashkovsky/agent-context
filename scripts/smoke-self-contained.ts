@@ -93,7 +93,11 @@ const smokeSelfContained = Effect.scoped(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const root = yield* path.fromFileUrl(ROOT_URL);
-    const executable = path.join(root, 'dist', process.platform === 'win32' ? 'threadnote.exe' : 'threadnote');
+    const windows = process.platform === 'win32';
+    const releaseDirectory =
+      (windows && Bun.env.THREADNOTE_WINDOWS_NATIVE_SMOKE_RELEASE_DIR) || path.join(root, 'dist');
+    const nativeTemporaryDirectory = windows ? Bun.env.THREADNOTE_WINDOWS_NATIVE_SMOKE_TEMP_DIR : undefined;
+    const executable = path.join(releaseDirectory, windows ? 'threadnote.exe' : 'threadnote');
     const packageManifest: unknown = JSON.parse(yield* fs.readFileString(path.join(root, 'package.json')));
     if (
       typeof packageManifest !== 'object' ||
@@ -108,7 +112,7 @@ const smokeSelfContained = Effect.scoped(
       return yield* ScriptError.make({message: 'Standalone executable is missing; run bun run build first.'});
     }
     const verifyNativeTypeScript = yield* checkStandaloneRelease(
-      yield* fs.readFileString(path.join(root, 'dist', 'release.json')),
+      yield* fs.readFileString(path.join(releaseDirectory, 'release.json')),
     );
 
     const bodyDeadline = monotonicDeadline - CLEANUP_RESERVE_MILLISECONDS;
@@ -182,7 +186,13 @@ const smokeSelfContained = Effect.scoped(
                 stage,
                 cwd: invocationDirectory,
                 env: experimentalTypeScript
-                  ? {...environment, THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER: experimentalTypeScript}
+                  ? {
+                      ...environment,
+                      ...(nativeTemporaryDirectory
+                        ? {TEMP: nativeTemporaryDirectory, TMP: nativeTemporaryDirectory}
+                        : {}),
+                      THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER: experimentalTypeScript,
+                    }
                   : environment,
                 maxOutputBytes: 512 * 1024,
                 deadline: commandDeadline ?? Math.min(bodyDeadline, performance.now() + COMMAND_TIMEOUT_MILLISECONDS),

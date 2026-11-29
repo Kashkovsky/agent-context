@@ -834,6 +834,15 @@ effectIt.layer(realGraphDependencies)(test => {
       expect(safeFailures).toEqual([]);
       let selected: string | null = null;
       let linkedReads = 0;
+      let statusReads = 0;
+      const observedQuery = CodeGraphQueryService.of({
+        ...query,
+        status: (...args) =>
+          Effect.suspend(() => {
+            statusReads++;
+            return query.status(...args);
+          }),
+      });
       const emptyMemory: ContextBriefMemoryRetrievalV1 = {
         candidates: [],
         consideredCandidates: 0,
@@ -870,9 +879,13 @@ effectIt.layer(realGraphDependencies)(test => {
           mode: 'explain',
           detail: 'source',
         },
-      ).pipe(Effect.provideService(CodeGraphQueryService, query), Effect.provideService(CodeGraphStore, observedStore));
+      ).pipe(
+        Effect.provideService(CodeGraphQueryService, observedQuery),
+        Effect.provideService(CodeGraphStore, observedStore),
+      );
       expect(projected.structuredContent.graph.sources?.length ?? 0).toBeGreaterThan(0);
       expect(linkedReads).toBe(1);
+      expect(statusReads).toBe(2);
       // A caller-owned read transaction remains live across the consumer's nested session.
       const nested = yield* store.withSession(
         layout.databasePath,

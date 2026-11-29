@@ -954,7 +954,6 @@ native(effectIt.layer(contextWorkerBundleLayer))('semantic context with canonica
     () =>
       Effect.gen(function* () {
         const f = yield* memoryContextFixture;
-        yield* f.update;
         yield* f.addReference;
         yield* f.remember('before-rename', f.run.id, 'Applies to: Alpha.run\nInvariant: ORIGINAL_RUN_CONSTRAINT.');
         yield* f.prepareMemory;

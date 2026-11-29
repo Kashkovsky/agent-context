@@ -430,6 +430,7 @@ const repositoryEvidenceWithSources = Effect.fn('contextBrief.repositoryEvidence
   const source = yield* sourceEvidence({
     identity: status.identity,
     maximumContentBytes: plan.sourceMaximumBytes,
+    observedStatus: status,
     repositoryKey: result.repository.displayName,
     result,
   }).pipe(Effect.orElseSucceed(() => ({excerpts: [], gaps: ['graph-source-read-failed']}) as const));

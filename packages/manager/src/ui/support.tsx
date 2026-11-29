@@ -66,7 +66,9 @@ export async function readManagerMemory(uri: string, isCurrent: () => boolean): 
     const delay = cause.retryAfterMilliseconds;
     if (delay === undefined || delay < 0 || delay > 1500) throw cause;
     if (!isCurrent()) return;
-    await Effect.Effect.runPromise(Effect.Effect.sleep(delay));
+    const {promise, resolve} = Promise.withResolvers<void>();
+    window.setTimeout(resolve, delay);
+    await promise;
     return isCurrent() ? read() : undefined;
   }
 }
