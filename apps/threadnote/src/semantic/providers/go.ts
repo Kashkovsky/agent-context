@@ -149,9 +149,8 @@ interface GoWindowsOwner {
 
 // A typed disposal refusal retains scratch state. The session still retires its independent process owner.
 const releaseScratch = (close: () => void) =>
-  Effect.try({try: close, catch: error => error}).pipe(
-    Effect.catchIf(Schema.is(RuntimeWriterFault), () => Effect.void),
-    Effect.orDie,
+  Effect.sync(close).pipe(
+    Effect.catchDefect(cause => (Schema.is(RuntimeWriterFault)(cause) ? Effect.void : Effect.die(cause))),
   );
 
 const makeWindowsGoScratch = Effect.fn('semantic.makeWindowsGoScratch')(function* (
