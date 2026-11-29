@@ -634,7 +634,7 @@ it.effect.skipIf(process.platform === 'win32')(
     ),
 );
 
-it.effect.skipIf(process.platform === 'win32')('closes Java proposal status with the current initiating target', () =>
+it.effect.skipIf(process.platform === 'win32')('closes a saved Java proposal with the current initiating target', () =>
   Effect.gen(function* () {
     const f = yield* fixture;
     const text = 'class Target {}';
@@ -744,8 +744,28 @@ it.effect.skipIf(process.platform === 'win32')('closes Java proposal status with
     expect(observations).toEqual([other.observation.uri, observed.uri]);
 
     observations.length = 0;
-    expect(yield* changes.execute({...status, action: 'preflight'})).toMatchObject({status: 'ok'});
-    expect(observations).toEqual([observed.uri, other.observation.uri, observed.uri]);
+    const preflight = {...status, action: 'preflight' as const};
+    expect(yield* changes.execute(preflight)).toMatchObject({
+      status: 'ok',
+      applicable: false,
+      writerAuthorityRequired: true,
+    });
+    expect(observations).toEqual([other.observation.uri, observed.uri]);
+
+    const resolve = {...status, action: 'resolve-for-writer' as const};
+    observations.length = 0;
+    expect(yield* changes.execute(resolve)).toMatchObject({status: 'writer-proposal'});
+    expect(observations).toEqual([other.observation.uri, observed.uri]);
+
+    observations.length = 0;
+    const initiatingFile = f.path.join(f.request.callerCwd, 'A.java');
+    yield* f.fs.chmod(initiatingFile, 0o400);
+    expect(yield* changes.execute(preflight)).toMatchObject({
+      status: 'conflict',
+      conflicts: [{uri: observed.uri, reason: 'readonly'}],
+    });
+    expect(observations).toEqual([other.observation.uri, observed.uri]);
+    yield* f.fs.chmod(initiatingFile, 0o600);
 
     observations.length = 0;
     rejectInitiating = true;

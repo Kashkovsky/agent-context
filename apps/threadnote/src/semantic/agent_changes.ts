@@ -720,7 +720,7 @@ export const makeSemanticAgentChanges = Effect.fn('semantic.agentChanges')(funct
       const initiatingKey = observationKey(initiatingView);
       const targets = retained.proposal.targets;
       const canCloseWithTarget =
-        (request.action === 'status' && initiatingView.provider.id === 'jdtls') ||
+        initiatingView.provider.id === 'jdtls' ||
         (Native.runtimePlatform === 'win32' &&
           request.action === 'resolve-for-writer' &&
           initiatingView.provider.id === 'typescript-native');
