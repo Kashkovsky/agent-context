@@ -316,6 +316,8 @@ describe('final combined qualification preparation', () => {
 
   it('authors finite actions and refuses invalid or unsafe public listings', () => {
     const expected = {
+      typescript: ['action_case.ts', 'export const result = 1;\n'],
+      javascript: ['action_case.js', 'export const result = 1;\n'],
       python: ['action_case.py', 'def selected() -> int:\n    return 1\n\n_ = selected()\n'],
       go: ['action_case.go', 'package demo\n\nfunc actionCase() {\n\tx := 1\n\t_ = x\n}\n'],
       rust: [
@@ -324,11 +326,13 @@ describe('final combined qualification preparation', () => {
       ],
       java: ['src/main/java/demo/ActionCase.java', 'package demo;\nclass ActionCase {}\n'],
     } as const;
-    for (const language of ['python', 'go', 'rust', 'java'] as const) {
+    for (const language of ['typescript', 'javascript', 'python', 'go', 'rust', 'java'] as const) {
       const action = authoredActionFixture(language);
       expect([action.file, action.after]).toEqual(expected[language]);
       expect(action.before).not.toBe(action.after);
     }
+    expect(authoredActionFixture('typescript').kind).toBe('source.removeUnusedImports.ts');
+    expect(authoredActionFixture('javascript').kind).toBe('source.removeUnusedImports.ts');
     const go = authoredActionFixture('go');
     expect(go).toMatchObject({id: 'declare-local-with-colon', line: 3});
     expect(go.before).toBe('package demo\n\nfunc actionCase() {\n\tx = 1\n\t_ = x\n}\n');
@@ -350,6 +354,11 @@ describe('final combined qualification preparation', () => {
       choices: [choice],
     };
     expect(readFixtureActionListing(listing).choices[0].choiceHandle).toBe(choice.choiceHandle);
+    const sourceKind = 'source.removeUnusedImports.ts';
+    const sourceListing = {...listing, choices: [{...choice, kind: sourceKind}]};
+    expect(readFixtureActionListing(sourceListing, sourceKind).choices[0].kind).toBe(sourceKind);
+    expect(() => readFixtureActionListing(listing, sourceKind)).toThrow('Unexpected action choice kind');
+    expect(() => readFixtureActionListing(sourceListing)).toThrow('Unexpected action choice kind');
     for (const choices of [
       [],
       [choice, choice],

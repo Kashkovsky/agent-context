@@ -243,12 +243,34 @@ export function selectedFixture(input: ProviderInputs, actions = false) {
   return {sources, projectFiles, action};
 }
 
+const FixtureActionKind = Schema.Literals(['quickfix', 'source.removeUnusedImports.ts']);
+type FixtureActionKind = typeof FixtureActionKind.Type;
+export interface AuthoredActionFixture {
+  readonly id: string;
+  readonly kind: FixtureActionKind;
+  readonly file: string;
+  readonly line: number;
+  readonly before: string;
+  readonly after: string;
+}
+
 /** Authored before any engine response; proposed cases remain unproven until an exact real receipt. */
-export function authoredActionFixture(language: ProviderInputs['language']) {
+export function authoredActionFixture(language: ProviderInputs['language']): AuthoredActionFixture {
   switch (language) {
+    case 'typescript':
+    case 'javascript':
+      return {
+        id: 'remove-unused-import',
+        kind: 'source.removeUnusedImports.ts',
+        file: language === 'typescript' ? 'action_case.ts' : 'action_case.js',
+        line: 0,
+        before: 'import * as unused from "./a";\nexport const result = 1;\n',
+        after: 'export const result = 1;\n',
+      };
     case 'python':
       return {
         id: 'explicit-discard-unused-call-result',
+        kind: 'quickfix',
         file: 'action_case.py',
         line: 3,
         before: 'def selected() -> int:\n    return 1\n\nselected()\n',
@@ -257,6 +279,7 @@ export function authoredActionFixture(language: ProviderInputs['language']) {
     case 'go':
       return {
         id: 'declare-local-with-colon',
+        kind: 'quickfix',
         file: 'action_case.go',
         line: 3,
         before: 'package demo\n\nfunc actionCase() {\n\tx = 1\n\t_ = x\n}\n',
@@ -265,6 +288,7 @@ export function authoredActionFixture(language: ProviderInputs['language']) {
     case 'rust':
       return {
         id: 'borrow-integer-argument',
+        kind: 'quickfix',
         file: 'src/action_case.rs',
         line: 1,
         before: 'fn keep_reference(_value: &i32) {}\npub fn action_total() { keep_reference(37_i32); }\n',
@@ -273,16 +297,14 @@ export function authoredActionFixture(language: ProviderInputs['language']) {
     case 'java':
       return {
         id: 'remove-unused-java-import',
+        kind: 'quickfix',
         file: 'src/main/java/demo/ActionCase.java',
         line: 1,
         before: 'package demo;\nimport java.util.List;\nclass ActionCase {}\n',
         after: 'package demo;\nclass ActionCase {}\n',
       };
-    default:
-      throw new Error('Action fixture prerequisite: only Python, Go, Rust and Java are authored');
   }
 }
-export type AuthoredActionFixture = ReturnType<typeof authoredActionFixture>;
 
 export function providerEnvironment(input: ProviderInputs) {
   return input.language === 'python'
@@ -1153,7 +1175,7 @@ export async function runProviderPreview(
 const Choice = Schema.Struct({
   choiceHandle: digest,
   title: Schema.String,
-  kind: Schema.Literal('quickfix'),
+  kind: FixtureActionKind,
   qualified: Schema.Literal(true),
   command: Schema.Literal(false),
   disabled: Schema.Null,
@@ -1161,7 +1183,7 @@ const Choice = Schema.Struct({
 });
 
 /** The product returns the complete bounded listing or refuses it. */
-export function readFixtureActionListing(value: unknown) {
+export function readFixtureActionListing(value: unknown, kind: FixtureActionKind = 'quickfix') {
   const listing = Schema.decodeUnknownSync(
     Schema.Struct({
       status: Schema.Literal('choices'),
@@ -1171,6 +1193,10 @@ export function readFixtureActionListing(value: unknown) {
       observation: Schema.Struct({uri: Schema.String, content: digest}),
     }),
   )(value);
+  assert.ok(
+    EffectArray.every(listing.choices, choice => choice.kind === kind),
+    'Unexpected action choice kind',
+  );
   assert.equal(new Set(EffectArray.map(listing.choices, choice => choice.choiceHandle)).size, listing.choices.length);
   return listing;
 }
@@ -1262,9 +1288,15 @@ export async function runProviderActionPreview(
     )(diagnostics);
     assert.equal(snapshot.evidence.observation.uri, uri, 'Diagnostic target identity');
     assert.equal(snapshot.evidence.observation.content, hash(action.before), 'Current authored diagnostic bytes');
-    const matches = EffectArray.filter(snapshot.items, item => item.range.start.line === action.line);
-    assert.equal(matches.length, 1, 'One exact authored-line diagnostic, no arbitrary fallback');
-    const range = matches[0].range;
+    const point = {line: action.line, character: 0};
+    let range = {start: point, end: point};
+    let diagnosticIds: string[] | undefined;
+    if (action.kind === 'quickfix') {
+      const matches = EffectArray.filter(snapshot.items, item => item.range.start.line === action.line);
+      assert.equal(matches.length, 1, 'One exact authored-line diagnostic, no arbitrary fallback');
+      range = matches[0].range;
+      diagnosticIds = [matches[0].id];
+    }
     const request = {
       ...common,
       language: input.language,
@@ -1273,8 +1305,8 @@ export async function runProviderActionPreview(
       operation: 'code-action',
       position: range.start,
       range,
-      only: ['quickfix'],
-      diagnosticIds: [matches[0].id],
+      only: [action.kind],
+      ...(diagnosticIds ? {diagnosticIds} : {}),
     };
     const prepare = async (body: object) =>
       channel === 'cli'
@@ -1282,7 +1314,7 @@ export async function runProviderActionPreview(
         : callMcp('semantic_change_prepare', body);
     const listed = await prepare(request);
     record.clients.push({channel, stage: 'listing', result: redactCapabilities(listed)});
-    const listing = readFixtureActionListing(listed);
+    const listing = readFixtureActionListing(listed, action.kind);
     assert.equal(listing.observation.uri, uri, 'Action listing exact target');
     assert.equal(listing.observation.content, hash(action.before), 'Action listing exact source');
     await unchanged();
