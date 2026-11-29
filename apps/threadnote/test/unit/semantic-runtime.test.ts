@@ -2126,7 +2126,7 @@ describe('semantic owned-tree uncertainty', () => {
 });
 describe.skipIf(process.platform === 'win32')('semantic real process transport', () => {
   effectIt.effect.each([
-    {mode: '', graceful: true},
+    {mode: 'graceful-exit', graceful: true},
     {mode: 'panic-on-exit', graceful: false},
     {mode: 'close-input-on-shutdown', graceful: false},
   ])(
@@ -2404,7 +2404,8 @@ describe.skipIf(process.platform === 'win32')('semantic real process transport',
           environment: process.env,
         });
         const client = yield* makeLspClient(wire);
-        expect(yield* client.request('echo', {text: '🧵\r\n'}, 1000)).toEqual({text: '🧵\r\n'});
+        // The first echo includes startup of the Bun fixture and its imports.
+        expect(yield* client.request('echo', {text: '🧵\r\n'}, 3000)).toEqual({text: '🧵\r\n'});
         const stopped = yield* client.close;
         const evidence = failureEvidence?.(stopped);
         expect(stopped.graceful, evidence).toBe(graceful);
