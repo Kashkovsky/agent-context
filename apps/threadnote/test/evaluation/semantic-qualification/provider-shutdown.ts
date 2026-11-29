@@ -5,6 +5,15 @@ import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {Array as EffectArray, Schema, String as EffectString} from 'effect';
 import {isJsonObject} from '@threadnote/platform/json';
+import {
+  runtimeAssertPrivateWriterDirectoryCurrent,
+  runtimeClosePrivateWriterDirectory,
+  runtimeOpenPrivateWriterDirectory,
+  runtimeReadPrivateWriterFile,
+  runtimeRemovePrivateWriterFile,
+  type RuntimePrivateWriterDirectory,
+} from '@threadnote/platform/system';
+import {Counter} from '@threadnote/semantic/contracts';
 
 const instance = Schema.Struct({
   pid: Schema.Number.check(Schema.isInt(), Schema.isGreaterThan(0)),
@@ -12,21 +21,49 @@ const instance = Schema.Struct({
 });
 const ledger = Schema.Struct({
   version: Schema.Literal(1),
+  nextGeneration: Schema.optionalKey(Counter),
   slots: Schema.Array(
     Schema.Struct({owner: instance, provider: Schema.NullOr(instance), quarantined: Schema.Boolean}),
   ).check(Schema.isMaxLength(8)),
   tickets: Schema.Array(Schema.Struct({owner: instance})).check(Schema.isMaxLength(32)),
 });
-const readAdmission = async (home: string) => {
+const missing = (error: unknown) => isJsonObject(error) && error.code === 'ENOENT';
+const statIfPresent = async (path: string) => {
   try {
-    const file = join(home, 'semantic/admission-v1/admission-v1.json');
+    return await lstat(path);
+  } catch (error) {
+    if (missing(error)) return undefined;
+    throw error;
+  }
+};
+type PrivateDirectories = Map<string, RuntimePrivateWriterDirectory>;
+const retainDirectory = (directories: PrivateDirectories, path: string) => {
+  const current = directories.get(path);
+  if (current) return current;
+  const directory = runtimeOpenPrivateWriterDirectory(path);
+  directories.set(path, directory);
+  return directory;
+};
+const readAdmission = async (home: string, directories: PrivateDirectories | undefined) => {
+  const maximumBytes = 128 * 1024;
+  try {
+    const path = join(home, 'semantic', 'admission-v1');
+    const name = 'admission-v1.json';
+    if (directories) {
+      if (!directories.has(path) && !(await statIfPresent(path))) return undefined;
+      const entry = runtimeReadPrivateWriterFile(retainDirectory(directories, path), name, maximumBytes);
+      if (!entry) return undefined;
+      return Schema.decodeUnknownSync(ledger)(JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(entry.bytes)));
+    }
+    const file = join(path, name);
     const info = await lstat(file);
-    if (info.size > 128 * 1024 || !info.isFile() || info.isSymbolicLink()) throw new Error('Unknown fixture admission');
+    if (info.size > maximumBytes || !info.isFile() || info.isSymbolicLink())
+      throw new Error('Unknown fixture admission');
     const bytes = await readFile(file);
-    if (bytes.length > 128 * 1024) throw new Error('Unknown fixture admission');
+    if (bytes.length > maximumBytes) throw new Error('Unknown fixture admission');
     return Schema.decodeUnknownSync(ledger)(JSON.parse(bytes.toString('utf8')));
   } catch (error) {
-    if (isJsonObject(error) && error.code === 'ENOENT') return undefined;
+    if (!directories && missing(error)) return undefined;
     // The candidate report projects only this static message; private ledger details stay in the in-memory cause.
     throw new Error('Unknown fixture admission', {cause: error});
   }
@@ -40,7 +77,6 @@ const absent = (pid: number) => {
   }
 };
 const groupAbsent = (pid: number) => {
-  if (process.platform === 'win32') return false;
   try {
     process.kill(-pid, 0);
     return false;
@@ -50,13 +86,49 @@ const groupAbsent = (pid: number) => {
 };
 
 /** Deleting our exact private bootstrap is the existing worker's cooperative shutdown contract. */
-export async function shutdownFixtureProviders(home: string, project: string) {
+export async function shutdownFixtureProviders(
+  home: string,
+  project: string,
+  providerExpected = false,
+  candidateRuntimeIdentity?: string,
+) {
+  const directories = process.platform === 'win32' ? new Map<string, RuntimePrivateWriterDirectory>() : undefined;
+  try {
+    return await observeShutdown(
+      home,
+      pathToFileURL(project).href,
+      directories,
+      providerExpected,
+      candidateRuntimeIdentity,
+    );
+  } finally {
+    for (const directory of directories?.values() ?? []) runtimeClosePrivateWriterDirectory(directory);
+  }
+}
+
+async function observeShutdown(
+  home: string,
+  worktree: string,
+  directories: PrivateDirectories | undefined,
+  providerExpected: boolean,
+  candidateRuntimeIdentity: string | undefined,
+) {
   const started = Date.now();
   const providers = new Set<number>(),
     workers = new Set<number>();
   const removed: string[] = [];
+  const endpointName = (runtimeIdentity: string) =>
+    EffectString.slice(
+      0,
+      20,
+    )(
+      createHash('sha256')
+        .update(JSON.stringify([home, worktree, runtimeIdentity]))
+        .digest('hex'),
+    );
+  const candidateEndpoint = candidateRuntimeIdentity && endpointName(candidateRuntimeIdentity);
   let observedCoordinator = false;
-  const initial = await readAdmission(home);
+  const initial = await readAdmission(home, directories);
   if (initial) {
     for (const slot of initial.slots) {
       workers.add(slot.owner.pid);
@@ -65,46 +137,87 @@ export async function shutdownFixtureProviders(home: string, project: string) {
     for (const ticket of initial.tickets) workers.add(ticket.owner.pid);
   }
   try {
-    for (const entry of await readdir(join(home, 'semantic'), {withFileTypes: true})) {
-      if (!/^[a-f0-9]{20}$/u.test(entry.name)) continue;
-      observedCoordinator = true;
+    const endpoints = EffectArray.filter(await readdir(join(home, 'semantic'), {withFileTypes: true}), entry =>
+      /^[a-f0-9]{20}$/u.test(entry.name),
+    );
+    observedCoordinator = endpoints.length > 0;
+    if (directories && EffectArray.some(endpoints, entry => entry.name !== candidateEndpoint))
+      throw new Error('Unexpected Windows fixture endpoint');
+    for (const entry of endpoints) {
       if (!entry.isDirectory() || entry.isSymbolicLink()) throw new Error('Unknown fixture coordinator directory');
-      const file = join(home, 'semantic', entry.name, 'host.json');
-      const info = await lstat(file);
-      if (!info.isFile() || info.isSymbolicLink() || info.size > 16 * 1024)
-        throw new Error('Unknown fixture bootstrap');
+      const endpoint = join(home, 'semantic', entry.name);
+      const directory = directories && retainDirectory(directories, endpoint);
+      const file = join(endpoint, 'host.json');
+      const maximumBytes = 16 * 1024;
+      const entryProof = directory && runtimeReadPrivateWriterFile(directory, 'host.json', maximumBytes);
+      let raw: string;
+      if (directory) {
+        if (!entryProof) throw new Error('Unknown fixture bootstrap');
+        raw = new TextDecoder('utf-8', {fatal: true}).decode(entryProof.bytes);
+      } else {
+        const info = await lstat(file);
+        if (!info.isFile() || info.isSymbolicLink() || info.size > maximumBytes)
+          throw new Error('Unknown fixture bootstrap');
+        raw = await readFile(file, 'utf8');
+      }
       const bootstrap = Schema.decodeUnknownSync(
         Schema.Struct({dataHome: Schema.String, worktree: Schema.String, runtimeIdentity: Schema.String}),
-      )(JSON.parse(await readFile(file, 'utf8')));
-      const key = EffectString.slice(
-        0,
-        20,
-      )(
-        createHash('sha256')
-          .update(JSON.stringify([home, pathToFileURL(project).href, bootstrap.runtimeIdentity]))
-          .digest('hex'),
-      );
-      if (bootstrap.dataHome !== home || bootstrap.worktree !== pathToFileURL(project).href || key !== entry.name)
+      )(JSON.parse(raw));
+      if (
+        bootstrap.dataHome !== home ||
+        bootstrap.worktree !== worktree ||
+        endpointName(bootstrap.runtimeIdentity) !== entry.name ||
+        (directories && bootstrap.runtimeIdentity !== candidateRuntimeIdentity)
+      )
         throw new Error('Foreign bootstrap in fixture home');
-      await rm(file);
+      if (directory && entryProof)
+        runtimeRemovePrivateWriterFile(directory, 'host.json', entryProof.identity, () =>
+          runtimeAssertPrivateWriterDirectoryCurrent(directory),
+        );
+      else await rm(file);
       removed.push(entry.name);
     }
   } catch (error) {
-    if (observedCoordinator || !isJsonObject(error) || error.code !== 'ENOENT')
-      throw new Error('Unknown fixture coordinator proof', {cause: error});
+    if (observedCoordinator || !missing(error)) throw new Error('Unknown fixture coordinator proof', {cause: error});
   }
-  const processesGone = () =>
-    EffectArray.every([...workers], absent) &&
-    EffectArray.every([...providers], pid => absent(pid) && groupAbsent(pid));
+  const processWitnesses = () => {
+    const owners = EffectArray.map([...workers], pid => ({pid, absent: absent(pid)}));
+    const leaders = EffectArray.map([...providers], pid => ({
+      pid,
+      absent: absent(pid),
+      ...(directories ? {} : {groupAbsent: groupAbsent(pid)}),
+    }));
+    const gone =
+      EffectArray.every(owners, owner => owner.absent) &&
+      EffectArray.every(leaders, leader => leader.absent && (directories !== undefined || leader.groupAbsent === true));
+    return {owners, leaders, gone};
+  };
   // A running coordinator holds its worker lock and socket in its own directory and removes both when it exits. A
   // crashed one leaves them, so their absence proves a released endpoint where no admission entry names its process.
-  const endpointsReleased = () =>
-    EffectArray.every(removed, name =>
-      EffectArray.every(['worker.lock', 'rpc.sock'], file => !existsSync(join(home, 'semantic', name, file))),
-    );
-  while ((!processesGone() || !endpointsReleased()) && Date.now() - started < 5000)
+  const endpointsReleased = async () => {
+    for (const name of removed) {
+      const endpoint = join(home, 'semantic', name);
+      if (!directories) {
+        if (EffectArray.some(['worker.lock', 'rpc.sock'], file => existsSync(join(endpoint, file)))) return false;
+        continue;
+      }
+      try {
+        const directory = retainDirectory(directories, endpoint);
+        runtimeAssertPrivateWriterDirectoryCurrent(directory);
+        for (const file of ['host.json', 'startup.lock', 'worker.lock', 'rpc.sock'])
+          if (await statIfPresent(join(endpoint, file))) return false;
+        runtimeAssertPrivateWriterDirectoryCurrent(directory);
+      } catch (error) {
+        throw new Error('Unknown fixture coordinator proof', {cause: error});
+      }
+    }
+    return true;
+  };
+  while ((!processWitnesses().gone || !(await endpointsReleased())) && Date.now() - started < 5000)
     await new Promise(resolve => setTimeout(resolve, 25));
-  const final = await readAdmission(home);
+  const released = await endpointsReleased();
+  const {owners, leaders, gone} = processWitnesses();
+  const final = await readAdmission(home, directories);
   // A verifier is owned by its admission slot before a provider PID exists. Dead coordinator
   // PIDs cannot replace the native owner's missing group-drain proof or erase a retained slot.
   const unknownObserved =
@@ -115,10 +228,28 @@ export async function shutdownFixtureProviders(home: string, project: string) {
     (initial === undefined
       ? final === undefined && removed.length === 0
       : final !== undefined && final.slots.length === 0 && final.tickets.length === 0);
-  const released = endpointsReleased();
   const coordinatorObserved = !observedCoordinator || workers.size > 0 || released;
+  const windowsJobReleaseRequired = directories !== undefined && (providerExpected || providers.size > 0);
+  // On Windows a persisted provider PID cannot prove Job drain. Only the original admission owner can clear
+  // a bound slot after native drain. Require both protected ledger reads and release of the original endpoints.
+  const windowsJobReleaseObserved = directories
+    ? providers.size > 0 &&
+      admissionResolved &&
+      initial?.nextGeneration !== undefined &&
+      initial.nextGeneration > 0 &&
+      initial.nextGeneration === final?.nextGeneration &&
+      candidateEndpoint !== undefined &&
+      removed.includes(candidateEndpoint) &&
+      released &&
+      gone
+    : undefined;
   return {
-    drained: processesGone() && admissionResolved && coordinatorObserved,
+    drained:
+      gone &&
+      admissionResolved &&
+      coordinatorObserved &&
+      (!directories || released) &&
+      (!windowsJobReleaseRequired || windowsJobReleaseObserved === true),
     admission: {
       initial: initial ? 'observed' : 'absent',
       final: final ? 'observed' : 'absent',
@@ -128,12 +259,13 @@ export async function shutdownFixtureProviders(home: string, project: string) {
       quarantinedSlots: final ? EffectArray.filter(final.slots, slot => slot.quarantined).length : null,
       preProviderSlots: final ? EffectArray.filter(final.slots, slot => slot.provider === null).length : null,
       retainedTickets: final?.tickets.length ?? null,
+      ...(windowsJobReleaseObserved === undefined ? {} : {windowsJobReleaseObserved}),
     },
     coordinatorObserved,
     endpointsReleased: released,
     bootstrapFilesRemoved: removed,
-    workers: EffectArray.map([...workers], pid => ({pid, absent: absent(pid)})),
-    providers: EffectArray.map([...providers], pid => ({pid, absent: absent(pid), groupAbsent: groupAbsent(pid)})),
+    workers: owners,
+    providers: leaders,
     signalledLedgerPids: false,
   };
 }

@@ -65,6 +65,13 @@ describe('final combined qualification preparation', () => {
     await mkdir(project);
     const file = join(directory, 'admission-v1.json');
     try {
+      if (process.platform === 'win32') {
+        const text = JSON.stringify({version: 1, nextGeneration: 1, slots: [], tickets: []});
+        await writeFile(file, text);
+        await expect(shutdownFixtureProviders(home, project, true)).rejects.toThrow('Unknown fixture admission');
+        expect(await readFile(file, 'utf8')).toBe(text);
+        return;
+      }
       for (const quarantined of [false, true]) {
         // Inert ledger only: there is deliberately no verifier/provider PID or group witness.
         await writeFile(
@@ -86,7 +93,7 @@ describe('final combined qualification preparation', () => {
         });
         expect(result.providers).toEqual([]);
         expect(result.signalledLedgerPids).toBe(false);
-        if (process.platform !== 'win32') expect(result.workers).toEqual([{pid: 2_000_000_000, absent: true}]);
+        expect(result.workers).toEqual([{pid: 2_000_000_000, absent: true}]);
         expect((await stat(root)).isDirectory()).toBe(true);
       }
       for (const malformed of [
@@ -120,8 +127,19 @@ describe('final combined qualification preparation', () => {
         admission: {initial: 'absent', final: 'absent'},
       });
       const coordinator = join(home, 'semantic', EffectString.repeat(20)('a'));
-      const admission = join(home, 'semantic', 'admission-v1');
       await mkdir(coordinator, {recursive: true});
+      if (process.platform === 'win32') {
+        await expect(shutdownFixtureProviders(home, project, true)).rejects.toThrow(
+          'Unknown fixture coordinator proof',
+        );
+        await rm(coordinator, {recursive: true});
+        expect(await shutdownFixtureProviders(home, project, true)).toMatchObject({
+          drained: false,
+          admission: {initial: 'absent', final: 'absent', windowsJobReleaseObserved: false},
+        });
+        return;
+      }
+      const admission = join(home, 'semantic', 'admission-v1');
       await mkdir(admission);
       const file = join(admission, 'admission-v1.json');
       const text = JSON.stringify({version: 1, slots: [], tickets: []});

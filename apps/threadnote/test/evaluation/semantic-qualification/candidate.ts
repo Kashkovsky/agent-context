@@ -374,6 +374,7 @@ export async function runCandidateChecks(
   let root = '',
     home = '';
   let windowsRoot: RuntimePrivateWriterDirectory | undefined;
+  let windowsRuntimeIdentity: string | undefined;
   let transport: StdioClientTransport | undefined, client: Client | undefined;
   let close: ReturnType<typeof observeCandidateTransport> | undefined;
   const privateCapabilities = new Set<string>();
@@ -396,6 +397,20 @@ export async function runCandidateChecks(
     stages: [] as {stage: string; elapsedMilliseconds: number}[],
   };
   let finishing: Promise<void> | undefined;
+  const assertRequestProducersOpen = () => {
+    if (windows && finishing) throw new Error('Candidate execution ended');
+  };
+  const shutdownSemantic = () =>
+    providerInputsPath && home
+      ? settleProviderShutdown(
+          shutdownFixtureProviders(
+            home,
+            join(root, 'project'),
+            report.provider.started === true,
+            windowsRuntimeIdentity,
+          ),
+        )
+      : undefined;
   const finish = () =>
     (finishing ??= (async () => {
       const pendingImport = javaImportTask && javaImport.state === 'preparing';
@@ -444,10 +459,7 @@ export async function runCandidateChecks(
             /* Checked below. */
           }
         }
-      const semanticCleanup =
-        providerInputsPath && home
-          ? settleProviderShutdown(shutdownFixtureProviders(home, join(root, 'project')))
-          : undefined;
+      const posixSemanticCleanup = windows ? undefined : shutdownSemantic();
       try {
         await within(close?.close() ?? Promise.resolve(), 4500);
         report.cleanup.mcpCloseCompleted = true;
@@ -468,7 +480,12 @@ export async function runCandidateChecks(
       for (const child of children.values()) if (child.exited) await within(child.exited, 500).catch(() => undefined);
       report.cleanup.ownedProcesses = EffectArray.map([...children.keys()], pid => ({pid, absent: !alive(pid)}));
       report.cleanup.ownedProcessesGone = EffectArray.every(report.cleanup.ownedProcesses, process => process.absent);
-      let semanticDrained = true;
+      const mcpCleanupKnown = close?.pid == null || (report.cleanup.mcpCloseCompleted && close.closeObserved);
+      const javaImportKnown = javaImport.state === 'unused' || javaImport.state === 'sealed';
+      const producersSettled = report.cleanup.ownedProcessesGone && mcpCleanupKnown && javaImportKnown;
+      const semanticCleanup = windows && producersSettled ? shutdownSemantic() : posixSemanticCleanup;
+      let semanticDrained = !windows || !providerInputsPath || !home || semanticCleanup !== undefined;
+      if (!semanticDrained) report.cleanup.closeFailure ??= 'Windows request producers did not settle before shutdown';
       if (semanticCleanup) {
         try {
           const result = await semanticCleanup;
@@ -486,8 +503,6 @@ export async function runCandidateChecks(
         }
       }
       const writerRetired = EffectArray.every(report.writerRecords ?? [], record => record.retired);
-      const mcpCleanupKnown = close?.pid == null || (report.cleanup.mcpCloseCompleted && close.closeObserved);
-      const javaImportKnown = javaImport.state === 'unused' || javaImport.state === 'sealed';
       if (!mcpCleanupKnown || !semanticDrained || !writerRetired || !javaImportKnown) report.status = 'failed';
       const canRemove =
         root &&
@@ -580,7 +595,7 @@ export async function runCandidateChecks(
       JSON.parse(manifestBytes.toString()),
     );
     if (!isAbsolute(candidate.binary)) throw new Error('Candidate binary must be absolute');
-    const binary = resolve(candidate.binary),
+    const binary = windows ? await realpath(candidate.binary) : resolve(candidate.binary),
       releaseBytes = await readFile(join(dirname(binary), 'release.json'));
     if (hash(await readFile(binary)) !== candidate.binarySha256 || hash(releaseBytes) !== candidate.releaseSha256)
       throw new Error('Candidate hash mismatch');
@@ -687,6 +702,11 @@ export async function runCandidateChecks(
     report.manifestSha256 = hash(manifestBytes);
     report.harnessSha256 = hash(await readFile(import.meta.path));
     if (windows) {
+      assertRequestProducersOpen();
+      if (provider)
+        windowsRuntimeIdentity = hash(
+          JSON.stringify(['threadnote-agent-read-v1', built.version, binary, candidate.binarySha256]),
+        );
       // The coordinator and the compiler require real NTFS privacy. Only the native account can supply that ancestry.
       const account = runtimeReadStableOsUserIdentity();
       root = join(account.accountHome, `tn11-${randomBytes(12).toString('hex')}`);
@@ -793,6 +813,7 @@ export async function runCandidateChecks(
       ),
     };
     const run = async (args: readonly string[], request: object) => {
+      assertRequestProducersOpen();
       const cli = Bun.spawn([binary, ...args], {
         cwd: project,
         env: environment,
@@ -880,6 +901,7 @@ export async function runCandidateChecks(
           },
         });
       }
+      assertRequestProducersOpen();
       const selection = providerCatalog(provider.input, root, fixture.sources, javaAuthority);
       if (javaAuthority) javaImportTask = selection;
       const selected = await selection;
@@ -899,6 +921,7 @@ export async function runCandidateChecks(
       report.cli = cli;
       report.request = request;
     }
+    assertRequestProducersOpen();
     transport = new StdioClientTransport({
       command: binary,
       args: ['mcp-server'],
