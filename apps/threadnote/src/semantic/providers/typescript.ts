@@ -48,7 +48,7 @@ const LocationLink = Schema.Struct({
   originSelectionRange: Schema.optional(Range),
 });
 // The pinned native provider lowercases the Windows drive and escapes its colon.
-const WindowsNativeFileUri = Schema.String.pipe(
+const WindowsNativeFileUri = Schema.String.check(Schema.isPattern(/^[^?#]*$/u)).pipe(
   Schema.decodeTo(FileUri, {
     decode: SchemaGetter.transform(uri => {
       const drive = /^file:\/\/\/([A-Za-z])%3A\//u.exec(uri);

@@ -31,8 +31,8 @@ import {nativeTypeScriptTestCandidate, nativeTypeScriptUnavailable} from '../hel
 
 effectIt.effect('normalizes native Windows navigation and rename URIs without accepting edit aliases', () =>
   Effect.gen(function* () {
-    const nativeUri = 'file:///c%3A/Project/source%20%C3%A9.ts';
-    const uri = 'file:///C:/Project/source%20%C3%A9.ts';
+    const nativeUri = 'file:///c%3A/Project/source%20%C3%A9%23.ts';
+    const uri = 'file:///C:/Project/source%20%C3%A9%23.ts';
     const range = {start: {line: 0, character: 0}, end: {line: 0, character: 4}};
     const edits = [{range, newText: 'renamed'}];
     const link = {targetUri: nativeUri, targetRange: range, targetSelectionRange: range};
@@ -44,6 +44,11 @@ effectIt.effect('normalizes native Windows navigation and rename URIs without ac
     ).toMatchObject({
       reason: 'invalid',
     });
+    for (const marker of ['?', '#']) {
+      expect(
+        yield* Effect.flip(decodeTypeScriptRename({changes: {[nativeUri]: edits, [uri + marker]: edits}}, true)),
+      ).toMatchObject({reason: 'invalid'});
+    }
     expect(yield* Effect.flip(decodeTypeScriptNavigation([{uri: nativeUri, range}], false))).toMatchObject({
       reason: 'invalid',
     });
