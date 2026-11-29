@@ -11,14 +11,23 @@ export const goProviderVersion = 'v0.24.0';
 export const goExecutableDigest = '701228f3770992e76ba343b3855b0c164064a4225c699f1e5b765b274c7836af';
 export const goToolDigest = 'aa355b078a81158d418079a3f8c776719eb99cc6f527e39ffa3250c66566aafb';
 // Shipped source pins are execution policy. The root qualification ledger is evidence only.
-const goRuntimePins = Object.freeze({
+const darwinArm64GoRuntimePins = Object.freeze({
   provider: 'gopls' as const,
   providerExecutableDigest: goExecutableDigest,
   goExecutableDigest: goToolDigest,
   sdkTreeDigest: undefined as string | undefined,
 });
+// Official Go 1.27.3 Linux ARM64 SDK and gopls v0.24.0 from the checksummed Go module.
+const linuxArm64GoRuntimePins = Object.freeze({
+  provider: 'gopls' as const,
+  providerExecutableDigest: 'a060aa9f1293d402f97035c74498a7c80a1595352a88d00469a936d744eac49c',
+  goExecutableDigest: 'd487fddb6939f3e78f7293fcbdeae610ba8ceae966d3faa4b2094a5688559230',
+  sdkTreeDigest: 'bfb0d3ab7e5ce40408702109a015bde69481e74de2300325a2500ea4ef8fcc40',
+});
 export function goRuntimePinsForHost() {
-  return runtimeNativePlatformTarget() === 'darwin-arm64' ? goRuntimePins : undefined;
+  const target = runtimeNativePlatformTarget();
+  if (target === 'linux-arm64') return linuxArm64GoRuntimePins;
+  return target === 'darwin-arm64' ? darwinArm64GoRuntimePins : undefined;
 }
 const fail = () => LspFault.make({code: 'prerequisite'});
 /** Go emits a sequence of JSON objects, including nested replacement metadata. */

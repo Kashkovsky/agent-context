@@ -38,6 +38,7 @@ import {
   makeGoProject,
   makeGoSession,
   goExecutableDigest,
+  goRuntimePinsForHost,
   parseGoModuleStream,
 } from '../../src/semantic/providers/go.js';
 import {
@@ -46,6 +47,7 @@ import {
   makeRustSession,
   rustExecutableDigest,
   rustProviderVersion,
+  rustRuntimePinsForHost,
 } from '../../src/semantic/providers/rust.js';
 import {TestCommandExecutorLayer, TestSystemInfoLayer} from '../helpers/system-layer.js';
 const io = Layer.merge(BunServices.layer, cryptoLayer);
@@ -113,8 +115,8 @@ const goClient = (request: LspClient['request']): LspClient => ({
 });
 describe('native semantic setup causes', () => {
   // Artifact admission is narrower than native process/private-storage implementation support.
-  const hostHasNativeArtifacts = process.platform === 'darwin' && process.arch === 'arm64';
   for (const id of ['gopls', 'rust-analyzer'] as const) {
+    const pins = id === 'gopls' ? goRuntimePinsForHost() : rustRuntimePinsForHost();
     effectIt.effect(
       `publishes control before selected ${id} verification and refuses missing or incompatible SDKs before preparation`,
       () =>
@@ -152,7 +154,7 @@ describe('native semantic setup causes', () => {
           });
           const candidate = {
             executable: f.path.join(f.root, 'missing-provider'),
-            executableDigest: id === 'gopls' ? goExecutableDigest : rustExecutableDigest,
+            executableDigest: pins?.providerExecutableDigest ?? EffectString.repeat(64)('a'),
             sdkDirectory: f.path.join(f.root, 'missing-sdk'),
             sdkTreeDigest: EffectString.repeat(64)('a'),
           };
@@ -194,7 +196,7 @@ describe('native semantic setup causes', () => {
             expect(Schema.is(SemanticSetupFault)(error)).toBe(true);
             expect(error).toMatchObject({
               providerId: id,
-              reason: reason === 'missing' && !hostHasNativeArtifacts ? 'incompatible' : reason,
+              reason: reason === 'missing' && pins === undefined ? 'incompatible' : reason,
               component: 'provider',
               requiredVersion: id === 'gopls' ? 'v0.24.0' : rustProviderVersion,
               requiredSdkVersion: id === 'gopls' ? '1.27.3' : '1.99.1',
@@ -1114,7 +1116,9 @@ for (const language of ['go', 'rust'] as const) {
             const sdk = yield* f.fs.realPath(sdkPath);
             const executable = yield* f.fs.realPath(executablePath);
             const executableDigest = yield* sha256FileHex(executable);
-            expect(executableDigest).toBe(language === 'go' ? goExecutableDigest : rustExecutableDigest);
+            expect(executableDigest).toBe(
+              language === 'go' ? goRuntimePinsForHost()?.providerExecutableDigest : rustExecutableDigest,
+            );
             const sdkDigest = yield* semanticSdkDigest(sdk);
             const id = language === 'go' ? 'gopls' : 'rust-analyzer';
             const nativeCandidate = {executable, executableDigest, sdkDirectory: sdk, sdkTreeDigest: sdkDigest};
