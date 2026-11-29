@@ -242,7 +242,14 @@ describe('read-only GitHub metadata adapter', () => {
       return Response.json({total_count: 3, artifacts: f.artifacts});
     });
     const sleep = vi.fn(async () => {});
-    expect((await fetchWindowsReplicaSelection(binding, 'test-token', {fetch, sleep})).artifactIds).toBe('201,202,203');
+    vi.useFakeTimers({toFake: ['Date'], now});
+    try {
+      expect((await fetchWindowsReplicaSelection(binding, 'test-token', {fetch, sleep})).artifactIds).toBe(
+        '201,202,203',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
     expect(fetch).toHaveBeenCalledTimes(4);
     expect(sleep).toHaveBeenCalledTimes(1);
   });
