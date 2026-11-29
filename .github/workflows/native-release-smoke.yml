@@ -268,7 +268,7 @@ jobs:
       - name: Exercise Rust through the production ready-read worker
         if: runner.os != 'Linux'
         id: production-ready-read
-        continue-on-error: >-
+        continue-on-error: &windows-x64-writer-evidence >-
           ${{ runner.os == 'Windows' && inputs.target == 'windows-x64' && runner.arch == 'X64' &&
           github.event_name == 'pull_request' && github.event.pull_request.draft &&
           github.event.pull_request.head.repo.full_name == github.repository &&
@@ -288,6 +288,8 @@ jobs:
           THREADNOTE_NATIVE_VECTOR_READER_SOURCE_ROOT: ${{ github.workspace }}
       - name: Exercise the actual ready-read worker without competing suites
         if: runner.os != 'Linux'
+        id: isolated-ready-read
+        continue-on-error: *windows-x64-writer-evidence
         run: >-
           bun --bun vitest run --maxWorkers=1 --no-file-parallelism
           apps/threadnote/test/integration/vector-native-read-boundary.test.ts
@@ -883,8 +885,9 @@ jobs:
           if-no-files-found: ignore
       - name: Enforce the production ready-read result
         if: >-
-          ${{ !cancelled() && steps.production-ready-read.outcome == 'failure' &&
-          steps.production-ready-read.conclusion == 'success' }}
+          ${{ !cancelled() &&
+          ((steps.production-ready-read.outcome == 'failure' && steps.production-ready-read.conclusion == 'success') ||
+          (steps.isolated-ready-read.outcome == 'failure' && steps.isolated-ready-read.conclusion == 'success')) }}
         shell: bash
         run: |
           echo "::error::Production ready-read worker tests failed."

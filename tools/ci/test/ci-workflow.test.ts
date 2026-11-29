@@ -438,9 +438,15 @@ it('requires native admission tests and isolates the real worker deadline suite 
       "github.event_name == 'pull_request' && github.event.pull_request.draft && " +
       "github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == '6.0.0' && github.base_ref == 'main' }}",
   });
+  expect(child).toMatchObject({id: 'isolated-ready-read', 'continue-on-error': callers?.['continue-on-error']});
+  const verifier = step(releaseJobs.build, 'Verify bundled vector reader');
+  expect(verifier?.run).toBe('bun scripts/verify-native-vector-reader.ts --required');
+  expect(verifier?.['continue-on-error']).toBeUndefined();
   const enforced = step(releaseJobs.build, 'Enforce the production ready-read result');
   expect(enforced?.if).toBe(
-    "${{ !cancelled() && steps.production-ready-read.outcome == 'failure' && steps.production-ready-read.conclusion == 'success' }}",
+    '${{ !cancelled() && ' +
+      "((steps.production-ready-read.outcome == 'failure' && steps.production-ready-read.conclusion == 'success') || " +
+      "(steps.isolated-ready-read.outcome == 'failure' && steps.isolated-ready-read.conclusion == 'success')) }}",
   );
   expect(enforced?.run).toContain('exit 1');
   const steps = releaseJobs.build?.steps ?? [];
