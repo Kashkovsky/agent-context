@@ -6,6 +6,7 @@ import remarkGfm from 'remark-gfm';
 import {CodeBlock} from '../components/CodeBlock';
 import {Icon} from '../components/Icons';
 import {ManagerOperationsVisual} from '../components/ManagerOperationsVisual.js';
+import {MermaidDiagram} from '../components/PostMarkdown';
 import {SiteShell} from '../components/SiteShell';
 import {defaultDocId, docsSections, type DocsBlock} from '../content/docs';
 import {
@@ -131,6 +132,7 @@ function DocsBlockView({block}: {block: DocsBlock}) {
     case 'heading':
       return <h2>{block.text}</h2>;
     case 'code':
+      if (block.language === 'mermaid') return <MermaidDiagram source={block.code} />;
       return <CodeBlock code={block.code} language={block.language} />;
     case 'list':
       return (

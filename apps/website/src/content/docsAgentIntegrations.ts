@@ -64,62 +64,104 @@ export const agentIntegrationDocsSection: DocsSection = {
     {
       id: 'development-workflows',
       title: 'Development workflows',
-      summary: 'Specify, plan, implement and verify with the workflows shipped in Threadnote.',
-      keywords: ['dev-spec', 'dev-plan', 'dev-cycle', 'watch-pr', 'dev-skills', 'cloud'],
+      summary: 'Use Threadnote skills to agree on a change, plan it from source, and preserve what you verify.',
+      keywords: ['dev-spec', 'dev-plan', 'dev-cycle', 'watch-pr', 'dev-skills', 'cloud', 'memory', 'closeout'],
       body: [
         {
           type: 'paragraph',
-          text: 'Standard agent setup installs dev-spec, dev-plan, dev-cycle and watch-pr by default. They use Threadnote context, graph evidence and linked memory to connect requirements, implementation and verified closeout. Installation makes skills discoverable; it does not execute development.',
+          text: 'Threadnote ships four skills that guide your agent through a code change. Each skill gives the agent a procedure and uses Threadnote to save or read the records for that task.',
         },
         {
-          type: 'table',
-          headers: ['Workflow', 'Purpose'],
-          rows: [
-            ['dev-spec', 'Define behavior, requirements and acceptance scenarios.'],
-            ['dev-plan', 'Ground architecture and implementation phases in current source.'],
-            ['dev-cycle', 'Implement, review, validate and preserve verified knowledge.'],
-            [
-              'watch-pr',
-              'Investigate CI and review issues, make scoped fixes and keep watching unless monitor-only was requested.',
-            ],
+          type: 'paragraph',
+          text: 'Choose a skill from your agent’s skill picker. In Codex, use `$dev-spec`, `$dev-plan`, `$dev-cycle`, or `$watch-pr`. For a small change with clear acceptance criteria, `dev-cycle` can start with a short plan.',
+        },
+        {type: 'heading', text: 'From idea to verified change'},
+        {
+          type: 'code',
+          language: 'mermaid',
+          code: `flowchart TD
+    accTitle: Development skill sequence
+    accDescr: Approve the specification before planning. Approve the plan before implementation and review. Watch a pull request when the task uses one.
+    Spec["dev-spec"] -->|Approve the spec| Plan["dev-plan"]
+    Plan -->|Approve the plan| Cycle["dev-cycle"]
+    Cycle -.->|If the task uses a PR| Watch["watch-pr"]`,
+        },
+        {
+          type: 'list',
+          items: [
+            '**`dev-spec`** defines the feature from the user’s point of view. Threadnote saves a private specification with requirements, acceptance scenarios, scope, and relevant domain rules and contracts. Review the full specification before you approve it.',
+            '**`dev-plan`** reads the approved spec and current code. It saves a private plan linked to the spec and evidence. It also saves separate records for current architecture, proposed architecture, and design decisions.',
+            '**`dev-cycle`** implements each phase and obtains separate reviews for correctness and simplicity. Threadnote records the source revision, review results, validation, and delivery evidence.',
+            '**`watch-pr`** follows GitHub CI and review feedback. Threadnote records events and their status. If you authorize fixes, the agent can address issues within scope and verify the new commit. A standalone watch monitors an existing PR on its own. A watch grants no merge authority.',
           ],
+        },
+        {type: 'heading', text: 'What the plan keeps'},
+        {
+          type: 'paragraph',
+          text: 'The plan preserves the approved requirements and acceptance scenarios. Each phase states its outcome, dependencies, affected files, and how to verify acceptance. The design records explain which options the agent considered and why it selected one.',
+        },
+        {
+          type: 'paragraph',
+          text: 'Threadnote links the records to the plan revision so the next session can resume from the same evidence. Review the full plan before you approve it. When you ask to share an approved plan, Threadnote copies the plan, linked spec, and eligible evidence to the selected team. The original task stays private.',
+        },
+        {
+          type: 'note',
+          text: 'For example, a spec can require that a retry never creates a second payment. The plan can cite the payment handler, explain the choice to reuse the original idempotency key, and name the test that proves it.',
+        },
+        {type: 'heading', text: 'What happens at closeout'},
+        {
+          type: 'paragraph',
+          text: 'After the required phases and delivery steps finish, `dev-cycle` checks the final source against the approved acceptance criteria. Threadnote saves the implemented architecture, verified behavior where applicable, and the reasons for design decisions. The handoff records the outcome, checks, and any remaining work. It stays private.',
+        },
+        {
+          type: 'code',
+          language: 'mermaid',
+          code: `flowchart TD
+    accTitle: Memory closeout
+    accDescr: Threadnote verifies the records before it archives task drafts. If verification fails, Threadnote keeps the drafts.
+    Final["Check the final change"] --> Save["Save feature knowledge"]
+    Save --> Read{"Records verified?"}
+    Read -->|Yes| Archive["Archive task drafts"]
+    Read -->|No| Keep["Keep task drafts"]`,
+        },
+        {
+          type: 'paragraph',
+          text: 'Threadnote archives only drafts that belong to the task, and only after verification succeeds. If closeout stops, the agent resumes the same operation.',
+        },
+        {
+          type: 'paragraph',
+          text: 'The author owns feature memory and shares it only with authorization. In a personal cloud workspace, approve the exact share preview before Threadnote publishes the selected knowledge. Threadnote verifies the published records before it archives the drafts. Private drafts can disappear when the cloud workspace ends.',
+        },
+        {type: 'heading', text: 'Set up and manage the skills'},
+        {
+          type: 'paragraph',
+          text: 'Standard setup installs the skills on supported agents. The Threadnote executable runs the workflows without Python. Planning needs Git, ripgrep, and your agent’s Threadnote integration. Pull request operations also need the GitHub CLI (`gh`) and repository access.',
+        },
+        {
+          type: 'paragraph',
+          text: 'Run `threadnote dev-skills list` to see supported agents and scopes. Check installation and readiness with `threadnote dev-skills status --agent codex`. Skill files can install offline, and private planning needs no sharing team.',
         },
         {
           type: 'code',
           language: 'sh',
           code: `threadnote dev-skills list
+threadnote dev-skills status --agent codex
 threadnote dev-skills install --agent codex --dry-run
 threadnote dev-skills install --agent codex
-threadnote dev-skills status --agent codex
 threadnote dev-skills update --agent codex
 threadnote dev-skills remove --agent codex`,
         },
         {
           type: 'paragraph',
-          text: 'Use --no-dev-skills during setup to opt out. Setup, repair and start respect disabled or removed enrollment; an explicit dev-skills install enables it again. Mutation commands apply immediately; --dry-run previews without writes. The catalog and each surface page declare native skill scopes and platforms independently of MCP or instruction support.',
-        },
-        {type: 'heading', text: 'Manage through the app'},
-        {
-          type: 'paragraph',
-          text: 'Open threadnote manage → Development workflows. Choose a host/profile and scope, select the exact project when needed, inspect status, preview an action and confirm it. The preview shows destinations and shared consumers. A changed target or file requires a new preview. Reload your host after installation or updates, then choose a workflow in its skill picker; Codex also supports $dev-spec, $dev-plan and $dev-cycle.',
-        },
-        {type: 'heading', text: 'Updates and ownership'},
-        {
-          type: 'paragraph',
-          text: 'Manual and automatic Threadnote updates refresh enabled workflow targets across accessible data homes, even with --no-repair or --no-post-update. A laptop update does not update another machine. Edited, unowned or inaccessible targets remain pending; inspect the conflict and retry threadnote update, including at the same version. Running tasks retain their original helpers and evidence. Removal disables enrollment and preserves other consumers, edits and retained helper generations.',
+          text: 'Run `threadnote manage` to open Manager. Select **Development workflows**. Choose the agent and scope. Preview the change before you confirm it. Reload the agent after a skill install or update.',
         },
         {
           type: 'paragraph',
-          text: 'Legacy manual or team-pack copies with the same names are reported without deletion or adoption. Move reviewed old copies out of host discovery roots before retrying. The first public default-install release includes update refresh; pre-feature updater processes cannot retroactively run that stage. An unpublished development installation crossing that first hop must retry using the newly active runtime.',
-        },
-        {type: 'heading', text: 'Prerequisites and personal cloud'},
-        {
-          type: 'paragraph',
-          text: 'File installation works offline without a sharing team. Planning requires Python 3.10+, Git, ripgrep and the host’s core Threadnote integration; PR work also needs gh and repository credentials. Installation and operation readiness are shown separately. Watching does not authorize merging, force-pushing or changing protections.',
+          text: 'Use `--no-dev-skills` during setup if you prefer to install the skills later. Threadnote updates refresh enabled installations. If an update reports edited or inaccessible files, inspect the reported paths before you retry.',
         },
         {
           type: 'paragraph',
-          text: 'Personal Codex and Cursor cloud bootstrap installs workflows by default on catalog-supported platforms. Run setup, update and start inside that environment; startup maintains existing enabled enrollment. Select codex-cloud-personal or cursor-cloud-personal explicitly when managing files. Task drafts remain private and may disappear with an ephemeral workspace. Only concretely approved, sanitized durable knowledge is published and read back before draft retirement; denied or unavailable publication stays pending. Corporate and remote server profiles are outside this feature.',
+          text: 'For personal Codex or Cursor cloud, manage the skills inside that environment. Select `codex-cloud-personal` or `cursor-cloud-personal` as the profile. Use the [supported agents matrix](/agents/) to check available profiles.',
         },
       ],
     },
