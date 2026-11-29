@@ -38,8 +38,10 @@ Keep local drafts private. Refresh a stale case before another decision.
 
 Let the CLI handle inventory, exact repairs, size checks, provenance, links, and worker limits. Keep one verified memory
 per coherent subject. Use headings for long records and preserve useful citations and relation targets. Do not divide a
-subject merely to fit the ordinary read limit. Use the least expensive eligible workers for independent cases. A configured
-remote endpoint needs explicit permission for its endpoint, model, and data before `begin --provider-grant <file>`.
+subject merely to fit the ordinary read limit. Protection covers workflow artifacts, saved workflow references, and
+external records. The writer field records provenance. Use the least expensive eligible workers for independent cases.
+A configured remote endpoint needs explicit permission for its endpoint, model, and data before
+`begin --provider-grant <file>`.
 Use `codeScopes` in that grant for each explicitly authorized primary project and `repositoryId`. A memory scope or a team
 scope gives no access to local source. Credentials alone confer no permission. If capacity is absent, continue mechanical
 work and defer unsupported cases. A model recommendation to keep or defer still permits a different lead decision.

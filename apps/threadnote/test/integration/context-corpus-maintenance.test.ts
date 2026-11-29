@@ -171,7 +171,7 @@ describe('context corpus CLI', () => {
         kind: 'durable' as const,
         project: 'demo',
         visibility: 'personal' as const,
-        sourceAgentClient: 'test',
+        sourceAgentClient: 'threadnote',
         timestamp: '2025-01-01T00:00:00.000Z',
       };
       await mkdir(join(root, 'projects', 'demo'), {recursive: true});

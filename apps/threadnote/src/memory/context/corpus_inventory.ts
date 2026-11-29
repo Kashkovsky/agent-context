@@ -27,6 +27,7 @@ import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {guidanceHealthEvidence} from '../../guidance/index.js';
 import {readTeamsFile} from '../../share/core.js';
 import {resolveGitRemoteRepoName} from '../../utils.js';
+import {hasAuthoringTrailer} from '../../workflow_automation/authoring_trailer.js';
 import {readNativeCorpusWorkflowOwners} from '../../workflow_automation/store.js';
 import {readContextMaintenanceCanonicalRecord} from './maintenance_inventory.js';
 import {candidateStatusEvidence} from './health_commands.js';
@@ -147,6 +148,7 @@ const DirectoryCursor = Schema.Struct({
   offset: Schema.Int.check(Schema.isBetween({minimum: 0, maximum: MAXIMUM_DIRECTORY_NAMES})),
   namesHash: Schema.optionalKey(Schema.String),
 });
+const CORPUS_INVENTORY_VERSION = 2;
 const InventoryCursor = Schema.Struct({
   revision: Schema.String,
   directories: Schema.Array(DirectoryCursor).check(Schema.isMaxLength(17)),
@@ -173,14 +175,13 @@ const hash = (value: unknown) => sha256HexSync(JSON.stringify(value));
 const compare = (left: string, right: string) => (left < right ? -1 : left > right ? 1 : 0);
 const byUri = (left: {readonly uri: string}, right: {readonly uri: string}) => compare(left.uri, right.uri);
 
-/** Legacy workflow records and records whose workflow ownership is uncertain stay fenced. */
+/** Legacy artifact markers identify protected records independently of the writer. */
 export function isCorpusWorkflowProtected(record: MemoryRecord): boolean {
   return (
-    record.metadata.sourceAgentClient === 'threadnote' ||
-    record.metadata.sourceAgentClient === 'threadnote-portable-plan' ||
     record.metadata.visibility === 'external' ||
     record.metadata.authority === 'external' ||
-    /^(?:workflow|dev-(?:spec|plan|cycle)|portable-evidence)(?:[-_.]|$)/iu.test(record.metadata.topic ?? '')
+    /^(?:workflow|dev-(?:spec|plan|cycle)|portable-(?:evidence|plan))(?:[-_.]|$)/iu.test(record.metadata.topic ?? '') ||
+    hasAuthoringTrailer(record.body)
   );
 }
 
@@ -1155,7 +1156,16 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
     EffectArray.map(teams.teams, team => [team.team, team.commit] as const),
   );
   const sourceRevisions = EffectArray.map(pinned.sources, ({ref: _ref, ...source}) => source);
-  const revision = hash([config.account, config.user, generation, scope, sourceRevisions, teamRevisions]);
+  // A cursor from the writer-based protection policy must rebuild its earlier pages.
+  const revision = hash([
+    CORPUS_INVENTORY_VERSION,
+    config.account,
+    config.user,
+    generation,
+    scope,
+    sourceRevisions,
+    teamRevisions,
+  ]);
   const retained = input.continuation === undefined ? undefined : yield* decodeCursor(input.continuation);
   if (retained !== undefined && retained.revision !== revision)
     return yield* CorpusInventoryChanged.make({reason: 'snapshot-changed'});

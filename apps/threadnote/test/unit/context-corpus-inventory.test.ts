@@ -363,17 +363,26 @@ describe('corpus inventory', () => {
       const f = yield* fixture();
       const first = 'durable/projects/uncatalogued/01.md';
       const second = 'durable/projects/uncatalogued/02.md';
-      yield* f.save(first, f.content('one', 'uncatalogued'));
-      yield* f.save(second, f.content('two', 'uncatalogued'));
+      const ordinary = {sourceAgentClient: 'threadnote'};
+      yield* f.save(first, f.content('one', 'uncatalogued', undefined, ordinary));
+      yield* f.save(second, f.content('two', 'uncatalogued', undefined, ordinary));
       yield* f.save(
         'durable/projects/uncatalogued/03.md',
-        f.content('workflow', 'uncatalogued', '# Live plan', {sourceAgentClient: 'threadnote'}),
+        f.content('workflow', 'uncatalogued', '# Live plan', {topic: 'workflow-live-plan'}),
       );
       yield* f.save('durable/projects/uncatalogued/04.md', 'Invalid memory header.');
       yield* f.save('durable/projects/global/05.md', f.content('projectless'));
       yield* f.save(
         'durable/archived/uncatalogued/06.md',
         f.content('history', 'uncatalogued', '# History', {status: 'archived'}),
+      );
+      yield* f.save(
+        'durable/projects/uncatalogued/07.md',
+        f.content('authoring', 'uncatalogued', '# Live artifact\n\n<!-- threadnote-authoring:v1 {} -->'),
+      );
+      yield* f.save(
+        'durable/projects/uncatalogued/08.md',
+        f.content('portable_plan', 'uncatalogued', '# Portable plan', {topic: 'portable-plan-pinned-root'}),
       );
       const pages: CorpusInventory[] = [];
       let continuation: string | undefined;
@@ -392,10 +401,13 @@ describe('corpus inventory', () => {
       expect(continuation).toBeUndefined();
       expect(new Set(EffectArray.map(pages, page => page.revision)).size).toBe(1);
       const records = EffectArray.flatMap(pages, page => page.records);
-      expect(records).toHaveLength(5);
+      expect(records).toHaveLength(7);
       expect(find(records, record => record.memoryId === 'tn_projectless')?.project).toBe('');
       expect(find(records, record => record.memoryId === 'tn_history')?.status).toBe('archived');
       expect(find(records, record => record.memoryId === 'tn_workflow')?.protected).toBe(true);
+      expect(find(records, record => record.memoryId === 'tn_authoring')?.protected).toBe(true);
+      expect(find(records, record => record.memoryId === 'tn_portable_plan')?.protected).toBe(true);
+      expect(find(records, record => record.memoryId === 'tn_one')?.protected).toBe(false);
       expect(find(records, record => record.memoryId === 'tn_one')?.title).toBe('Reviewed facts');
       expect(EffectArray.flatMap(pages, page => page.gaps)).toContain(
         'invalid-memory-record:durable/projects/uncatalogued/04.md',
@@ -406,7 +418,9 @@ describe('corpus inventory', () => {
           item => item.kind === 'duplicate',
         )?.uris,
       ).toEqual([`${f.root}/${first}`, `${f.root}/${second}`]);
-      expect(yield* f.store.read(f.location, `${f.root}/${first}`)).toBe(f.content('one', 'uncatalogued'));
+      expect(yield* f.store.read(f.location, `${f.root}/${first}`)).toBe(
+        f.content('one', 'uncatalogued', undefined, ordinary),
+      );
     }).pipe(TestClock.withLive, provide),
   );
 
@@ -614,7 +628,7 @@ describe('corpus inventory', () => {
         protectedPath,
         formatMemoryDocument(
           'MEMORY',
-          {...cited.metadata, memoryId: 'tn_workflow_citation', sourceAgentClient: 'threadnote'},
+          {...cited.metadata, memoryId: 'tn_workflow_citation', topic: 'workflow-cited-plan'},
           cited.body,
         ),
       );
