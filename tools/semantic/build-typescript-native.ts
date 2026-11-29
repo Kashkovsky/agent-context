@@ -1214,7 +1214,7 @@ export async function buildTypeScriptNativeAsset(input: TypeScriptNativeBuildInp
   const executable = typescriptNativeBuildRecipe.runtimeAsset.executableName();
   const binary = join(payload, executable);
   // GNU Linux releases run on glibc 2.17. Keep cgo for the race tests above.
-  const buildEnv = host === 'linux-arm64' ? {...env, CGO_ENABLED: '0'} : env;
+  const buildEnv = host === 'linux-arm64' || host === 'linux-x64' ? {...env, CGO_ENABLED: '0'} : env;
   await run(go, [...offlineCommands.build.slice(1, -2), binary, './cmd/tsc'], module, buildEnv, 240000, goProcesses);
   const output = (await run(binary, ['--version'], module, env, 10000)).trim();
   if (output !== `Version ${upstream.version}`) throw new Error('Native TypeScript binary version differs.');

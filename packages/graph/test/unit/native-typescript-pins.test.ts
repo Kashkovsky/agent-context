@@ -2,8 +2,8 @@ import {describe, expect, it} from 'vitest';
 import {nativeTypeScriptManifestPinFailure} from '@threadnote/graph/typescript_native_asset_pins';
 import {NativeTypeScriptUnavailable} from '@threadnote/graph/typescript_runtime';
 
-// Digests of linux-x64 constructions from the same source and Go archive on two runner images (cgo links each image's
-// C toolchain): the ubuntu-24.04 image every linux-x64 consumer runs on, and the ubuntu-26.04 image of the old pin.
+const STATIC_LINUX_X64 = '301da05862e87d1a3e9ac025ff603da90f6cbf71f25a7f1b14e5cd6c0798914d';
+// The former cgo constructions link against the respective runner images.
 const UBUNTU_2404_LINUX_X64 = '0faa85f91e05a506f9a5d61ce643a565960d3e332d55aeb2c28bdbf6372af026';
 const UBUNTU_2604_LINUX_X64 = 'e822fbf40a9454e0f3dcb2e088d7b8b3dabf59f7d857c258a2c255abc305dfda';
 const WINDOWS_X64 = '9c2422ffa6fef2b11dd8b92034fd75713f712bfb1fd258d7cd55f64cb17193bf';
@@ -12,27 +12,30 @@ const MUSL_X64 = '3bcac77c045b51adb2abf49fdcdd58794812d375b0158de5dbde4758ca6bbb
 const MUSL_ARM64 = '995e184ec33fa6533ff657804e436e070412c96ec5b17c63ca04d2e17091f634';
 
 describe('native TypeScript reviewed-binary admission', () => {
-  it('admits only the linux-x64 binary built on the consumer image and names any refused check', () => {
-    expect(nativeTypeScriptManifestPinFailure({sha256: UBUNTU_2404_LINUX_X64, executable: 'tsc'}, 'linux', 'x64')).toBe(
+  it('admits only the reviewed static GNU x64 binary and names any refused check', () => {
+    expect(nativeTypeScriptManifestPinFailure({sha256: STATIC_LINUX_X64, executable: 'tsc'}, 'linux', 'x64')).toBe(
       undefined,
+    );
+    expect(nativeTypeScriptManifestPinFailure({sha256: UBUNTU_2404_LINUX_X64, executable: 'tsc'}, 'linux', 'x64')).toBe(
+      'manifest-binary',
     );
     expect(nativeTypeScriptManifestPinFailure({sha256: UBUNTU_2604_LINUX_X64, executable: 'tsc'}, 'linux', 'x64')).toBe(
       'manifest-binary',
     );
     expect(
-      nativeTypeScriptManifestPinFailure({sha256: UBUNTU_2404_LINUX_X64, executable: 'tsc.exe'}, 'linux', 'x64'),
+      nativeTypeScriptManifestPinFailure({sha256: STATIC_LINUX_X64, executable: 'tsc.exe'}, 'linux', 'x64'),
     ).toBe('manifest-executable');
     // A reviewed pin never transfers to another host or architecture.
     expect(
-      nativeTypeScriptManifestPinFailure({sha256: UBUNTU_2404_LINUX_X64, executable: 'tsc'}, 'linux', 'arm64'),
+      nativeTypeScriptManifestPinFailure({sha256: STATIC_LINUX_X64, executable: 'tsc'}, 'linux', 'arm64'),
     ).toBe('manifest-binary');
     expect(
-      nativeTypeScriptManifestPinFailure({sha256: UBUNTU_2404_LINUX_X64, executable: 'tsc'}, 'linux', 'riscv64'),
+      nativeTypeScriptManifestPinFailure({sha256: STATIC_LINUX_X64, executable: 'tsc'}, 'linux', 'riscv64'),
     ).toBe('no-reviewed-pin');
   });
 
   it.each([
-    {arch: 'x64', target: 'linux-x64-baseline-musl', pinned: MUSL_X64, foreign: MUSL_ARM64, gnu: UBUNTU_2404_LINUX_X64},
+    {arch: 'x64', target: 'linux-x64-baseline-musl', pinned: MUSL_X64, foreign: MUSL_ARM64, gnu: STATIC_LINUX_X64},
     {
       arch: 'arm64',
       target: 'linux-arm64-musl',

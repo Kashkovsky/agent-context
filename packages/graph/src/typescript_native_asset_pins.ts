@@ -19,11 +19,8 @@ export const nativeTypeScriptAssetPins = {
     // commit db499c1b3 (deadline multiplier 3), artifact native-typescript-construction-<host>. Its darwin-arm64
     // artifact reproduced the pin above.
     {host: 'darwin-x64', sha256: '0bff3b247bf35c5cc8f7544c665cd5cfaaacfa424400ca6e956d777ca3397458'},
-    // The binary links the runner image's C toolchain (cgo), so a pin holds only on the image it was reviewed on.
-    // linux-x64 is the ubuntu-24.04 construction that every linux-x64 consumer runs on: trusted same-repository CI run
-    // 45657551541 of reviewed commit 2ed43b880, job "Native TypeScript asset · linux-x64". The earlier pin came from
-    // the ubuntu-26.04 image that ubuntu-latest selected on 2026-11-20 and never matched an ubuntu-24.04 build.
-    {host: 'linux-x64', sha256: '0faa85f91e05a506f9a5d61ce643a565960d3e332d55aeb2c28bdbf6372af026'},
+    // The static GNU x64 binary from trusted run 46283498401 matched two independent builds and passed glibc 2.17 smoke.
+    {host: 'linux-x64', sha256: '301da05862e87d1a3e9ac025ff603da90f6cbf71f25a7f1b14e5cd6c0798914d'},
     // The static GNU ARM64 construction reproduced and passed the native glibc 2.17 protocol probes.
     {host: 'linux-arm64', sha256: '7fb6b2515af4d314c98c0010b96b8980a6849a161fa4a470a41663e972f48bac'},
     // Trusted construction run 46254516220 at 5313efe2. Both compilers also ran on the Alpine 3.17.10 floor.

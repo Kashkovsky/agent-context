@@ -252,7 +252,7 @@ it('binds finite TypeScript proof support to the exact registry identities indep
   expect(BODY_DISCOVERY_POLICY).toBe('body-discovery-v3-owner-presence-utf16-cursor-combined-64k');
   expect(packCacheIdentity(typeScriptLanguagePack('native'))).toBe(NAVIGATION_PROOF_CACHE_IDENTITY);
   expect(packCacheIdentity(typeScriptLanguagePack('bundled'))).toBe(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY);
-  expect(NAVIGATION_PROOF_CACHE_IDENTITY).toBe('3ecc9146cac3a6888f6144829860ad054d75fbd8d96bc198d36b5e00647b2a0c');
+  expect(NAVIGATION_PROOF_CACHE_IDENTITY).toBe('73e676e325e918fac1d4a75b942a2c5e65db2ce5152351ccdb02cc386010c69d');
   expect(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY).toBe(
     'c0c804fc92d06fc9b10212f83892c43a20bdce1a0fc5c2478980796bc73ddbc9',
   );
