@@ -367,19 +367,27 @@ if (!result.success || !result.outputs.some(output => output.path === ${JSON.str
     return bundled;
   });
 
-class ContextWorkerBundle extends Context.Service<ContextWorkerBundle, string>()(
-  '@threadnote/threadnote/test/unit/semantic-mcp-cli.test/ContextWorkerBundle',
-) {}
+class ContextWorkerEntrypoint extends Context.Service<
+  ContextWorkerEntrypoint,
+  {readonly executablePath: string} | {readonly developmentEntrypoint: string}
+>()('@threadnote/threadnote/test/unit/semantic-mcp-cli.test/ContextWorkerEntrypoint') {}
 const contextWorkerIo = Layer.mergeAll(BunServices.layer, cryptoLayer, TestSystemInfoLayer);
-const contextWorkerBundleLayer = Layer.effect(
-  ContextWorkerBundle,
+const contextWorkerLayer = Layer.effect(
+  ContextWorkerEntrypoint,
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const system = yield* SystemInfo;
+    const compiled = system.environment().THREADNOTE_TEST_CONTEXT_WORKER;
+    if (compiled !== undefined) {
+      if (!path.isAbsolute(compiled) || (yield* fs.stat(compiled)).type !== 'File')
+        return yield* TestError.make({message: 'The built Context Brief worker must be an absolute executable path.'});
+      return {executablePath: yield* fs.realPath(compiled)};
+    }
     const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'tn-context-worker-bundle-'}));
     const home = path.join(root, 'home');
     yield* fs.makeDirectory(home, {mode: 0o700});
-    return yield* bundledContextWorker(root, home);
+    return {developmentEntrypoint: yield* bundledContextWorker(root, home)};
   }).pipe(TestClock.withLive),
 ).pipe(Layer.provide(Layer.merge(contextWorkerIo, TestCommandExecutorLayer.pipe(Layer.provide(contextWorkerIo)))));
 
@@ -495,7 +503,7 @@ const memoryContextFixture = Effect.gen(function* () {
   yield* fs.makeDirectory(repository);
   yield* fs.makeDirectory(path.join(home, 'semantic', 'profiles'), {recursive: true, mode: 0o700});
   const contextSystem = Option.isSome(yield* Effect.serviceOption(ReadyRecallReadWorkerAdmission))
-    ? {...(yield* SystemInfo), developmentEntrypoint: yield* ContextWorkerBundle}
+    ? {...(yield* SystemInfo), ...(yield* ContextWorkerEntrypoint)}
     : yield* SystemInfo;
   const file = path.join(repository, 'main.ts');
   const source = (value: number) => `export class Alpha {\n  run() { return ${value}; }\n  other() { return 7; }\n}\n`;
@@ -948,7 +956,7 @@ const memoryContextFixture = Effect.gen(function* () {
   };
 });
 
-native(effectIt.layer(contextWorkerBundleLayer))('semantic context with canonical citation-backed memory', layerIt => {
+native(effectIt.layer(contextWorkerLayer))('semantic context with canonical citation-backed memory', layerIt => {
   layerIt.effect(
     'invalidates pre-rename reads while keeping old citations visibly unresolved without rewriting memory',
     () =>

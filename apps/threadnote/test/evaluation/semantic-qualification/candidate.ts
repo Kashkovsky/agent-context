@@ -11,6 +11,7 @@ import {
   runtimeOpenPrivateWriterChild,
   runtimeProvisionPrivateWriterDirectory,
   runtimeReadStableOsUserIdentity,
+  RuntimeWriterFault,
   type RuntimePrivateWriterDirectory,
 } from '@threadnote/platform/system';
 import {BUN_STANDALONE_TARGETS} from '../../../../../scripts/release-targets.js';
@@ -198,9 +199,11 @@ export async function verifiedJavaGradleCandidateCleanup(arguments_: readonly st
 export const candidateFailure = (error: unknown) =>
   Schema.is(LspFault)(error) && Schema.is(LspFault.fields.code)(error.code)
     ? 'Semantic provider fault: ' + error.code
-    : error instanceof Error
-      ? error.message
-      : 'Unknown failure';
+    : process.platform === 'win32' && Schema.is(RuntimeWriterFault)(error)
+      ? 'Windows native writer fault: ' + error.reason
+      : error instanceof Error
+        ? error.message
+        : 'Unknown failure';
 /** Fixture diagnostics only: source coordinates never attest admission, operation success or ownership. */
 export function candidateFailureEvidence(error: unknown, sourceHashes: Readonly<Record<string, string>> = {}) {
   if (!Schema.is(LspFault)(error) || !Schema.is(LspFault.fields.code)(error.code)) return undefined;

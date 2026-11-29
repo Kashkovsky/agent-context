@@ -601,8 +601,19 @@ it('provisions one shared native TypeScript asset job per pinned host and restor
   expect(windowsNativeTypeScript?.if).toBe("runner.os == 'Windows'");
   expect(windowsNativeTypeScript?.run).toContain('projects diagram source order in a real native worker');
   expect(steps.indexOf(releaseRestore!)).toBeLessThan(steps.indexOf(windowsNativeTypeScript!));
-  expect(steps.indexOf(releaseRestore!)).toBeLessThan(
-    steps.indexOf(step(releaseJobs.build, 'Semantic native ownership and safety components')!),
+  const ownership = step(releaseJobs.build, 'Semantic native ownership and safety components');
+  expect(steps.indexOf(releaseRestore!)).toBeLessThan(steps.indexOf(ownership!));
+  const semanticCli = 'apps/threadnote/test/unit/semantic-mcp-cli.test.ts';
+  expect(ownership?.run).toContain(`inputs.target != 'darwin-x64' && '${semanticCli}'`);
+  const intelContext = step(releaseJobs.build, 'Exercise Intel semantic context through the built worker');
+  expect(intelContext?.if).toBe("inputs.target == 'darwin-x64'");
+  expect(intelContext?.env?.THREADNOTE_TEST_CONTEXT_WORKER).toBe('${{ github.workspace }}/dist/threadnote');
+  expect(intelContext?.run).toContain(semanticCli);
+  expect(steps.indexOf(step(releaseJobs.build, 'Self-contained native smoke')!)).toBeLessThan(
+    steps.indexOf(intelContext!),
+  );
+  expect(steps.indexOf(intelContext!)).toBeLessThan(
+    steps.indexOf(step(releaseJobs.build, 'Preserve semantic component evidence')!),
   );
   // The Darwin signed-compiler identity tests run only on the macOS legs, after the asset is restored.
   const darwinIdentity = step(releaseJobs.build, 'Darwin signed native TypeScript identity components');

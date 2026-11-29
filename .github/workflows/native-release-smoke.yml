@@ -157,7 +157,7 @@ jobs:
           apps/threadnote/test/unit/semantic-runtime.test.ts
           apps/threadnote/test/unit/semantic-writer-process.test.ts
           apps/threadnote/test/unit/semantic-operations.test.ts
-          apps/threadnote/test/unit/semantic-mcp-cli.test.ts
+          ${{ inputs.target != 'darwin-x64' && 'apps/threadnote/test/unit/semantic-mcp-cli.test.ts' || '' }}
           apps/threadnote/test/unit/semantic-python.test.ts
           apps/threadnote/test/unit/semantic-go-rust.test.ts
           apps/threadnote/test/unit/semantic-java-preparation.test.ts
@@ -186,14 +186,6 @@ jobs:
           packages/graph/test/unit/code-graph.extractor-lazy-loading.test.ts
           apps/threadnote/test/unit/semantic-native-image-launch.test.ts
           --reporter=default --reporter=json --outputFile=.context/semantic-platform/darwin-signed-components.json
-      - name: Preserve semantic component evidence
-        if: ${{ always() && !endsWith(inputs.target, '-musl') }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: semantic-components-${{ inputs.target }}
-          path: .context/semantic-platform/
-          include-hidden-files: true
-          if-no-files-found: error
       - name: Initialize native Windows C toolchain
         if: runner.os == 'Windows'
         shell: pwsh
@@ -286,6 +278,22 @@ jobs:
           THREADNOTE_WINDOWS_NATIVE_SMOKE_RELEASE_DIR: ${{ steps.windows-built-release.outputs.destination }}
           THREADNOTE_WINDOWS_NATIVE_SMOKE_TEMP_DIR: ${{ steps.windows-prepared.outputs.root }}
         run: bun scripts/smoke-self-contained.ts
+      - name: Exercise Intel semantic context through the built worker
+        if: inputs.target == 'darwin-x64'
+        env:
+          THREADNOTE_TEST_CONTEXT_WORKER: ${{ github.workspace }}/dist/threadnote
+        run: >-
+          bun --bun vitest run --no-file-parallelism
+          apps/threadnote/test/unit/semantic-mcp-cli.test.ts
+          --reporter=default --reporter=json --outputFile=.context/semantic-platform/semantic-mcp-cli.json
+      - name: Preserve semantic component evidence
+        if: ${{ always() && !endsWith(inputs.target, '-musl') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: semantic-components-${{ inputs.target }}
+          path: .context/semantic-platform/
+          include-hidden-files: true
+          if-no-files-found: error
       - name: Inspect bounded Windows application failure metadata
         if: failure() && runner.os == 'Windows'
         continue-on-error: true
@@ -641,19 +649,31 @@ jobs:
               $writer = $report.writerRecords | Select-Object -Last 1
               if ($report.status -cin @('started', 'passed', 'failed')) { $summary.receiptStatus = $report.status }
               if ($report.failureEvidence.code -cin @('protocol', 'write', 'exit', 'closing', 'capacity', 'timeout', 'rejected', 'prerequisite')) { $summary.failureCode = $report.failureEvidence.code }
-              if ($report.failure -cin @('Candidate source/release binding mismatch', 'Pinned provider setup refused', 'Deadline', 'Exact task and closed-disk authority must be admitted', 'Exact admitted operation applies')) { $summary.failure = $report.failure }
+              if ($report.failure -cmatch '^Windows native writer fault: (unsupported-platform|identity|path|readonly|source-changed|private-storage|io)$') { $summary.nativeReason = $Matches[1] }
+              if ($report.failure -cin @('Candidate source/release binding mismatch', 'Pinned provider setup refused', 'CLI returned nonzero', 'Deadline', 'Exact task and closed-disk authority must be admitted', 'Exact admitted operation applies')) { $summary.failure = $report.failure }
               $summary.candidateVerified = $null -ne $report.candidate
               $summary.providerVerified = $null -ne $report.provider.artifact
-              $summary.providerConfigured = $report.providerChecks.setup.state -ceq 'configured'
+              $summary.fixtureEnvironmentSet = $report.environment.os -ceq 'win32'
+              $setup = $report.providerChecks.setup
+              if ($null -ne $setup.setup) { $setup = $setup.setup }
+              $summary.setupState = 'unobserved'
+              if ($setup.state -cin @('configured', 'disabled', 'preview', 'missing', 'incompatible', 'invalid', 'invalid-request', 'untrusted', 'unsupported-platform', 'indeterminate', 'unavailable')) { $summary.setupState = $setup.state }
+              $summary.providerConfigured = $summary.setupState -ceq 'configured'
+              $lastCli = $report.operations | Where-Object { $_.args -and $_.args[0] -ceq 'semantic' } | Select-Object -Last 1
+              if ($null -ne $lastCli -and $lastCli.args[1] -cin @('setup', 'readiness', 'query', 'view', 'change')) {
+                $summary.lastCliOperation = $lastCli.args[1]
+                $lastResult = $lastCli.canonical.status ?? $lastCli.canonical.state
+                if ($lastResult -cin @('configured', 'ok', 'accepted', 'ready', 'unavailable', 'unsupported', 'timeout', 'conflict', 'stale', 'invalid-request', 'admitted', 'applied', 'retired')) { $summary.lastCliResult = $lastResult }
+              }
               if ($writer.status -cin @('admitting', 'admitted', 'observed-application', 'retired-terminal', 'retired-unapplied')) { $summary.writerStatus = $writer.status }
-              $summary.applied = $writer.result.status -ceq 'applied'
-              $summary.retired = $writer.retired -eq $true
+              $summary.applyConfirmed = $writer.result.status -ceq 'applied'
+              $summary.retireConfirmed = $writer.retired -eq $true
               $summary.fixtureRetained = $report.cleanup.fixtureRetained -is [string]
               $summary.fixtureRemoved = $report.cleanup.fixtureRemoved -eq $true
               $summary.semanticDrained = $report.cleanup.semantic.drained -eq $true
               if ($summary.exitCode -eq 2 -and $report.status -ceq 'passed' -and $report.branch -ceq 'pinned-provider-authorized-writer-fixture' -and
                   $report.manifestSha256 -ceq $summary.manifestSha256 -and $report.provider.artifact.manifestSha256 -ceq $summary.providerInputsSha256 -and
-                  $summary.applied -and $summary.retired -and $summary.fixtureRemoved -and $summary.semanticDrained) {
+                  $summary.applyConfirmed -and $summary.retireConfirmed -and $summary.fixtureRemoved -and $summary.semanticDrained) {
                 $summary.status = 'partial-pass'
               }
             }
