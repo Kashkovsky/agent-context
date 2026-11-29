@@ -66,7 +66,7 @@ jobs:
               '7af6c5332302aed8c84992ed0752ee4e74bb4af5e132caff4dee2171c684c22b  go.sum' | sha256sum --status -c -
             cp go.mod go.sum "$work/module-deps"
             cd "$work/module-deps"
-            "$go" mod download all > "$work/module-download.log" 2>&1
+            "$go" mod download all >/dev/null 2>&1
             "$go" mod verify >/dev/null
           )
           # A versioned install also reads deprecation metadata from the local module cache.
@@ -82,7 +82,8 @@ jobs:
               test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
               /sdk/bin/go version
               /gopls version -json
-            ' > "$work/floor-versions.txt"
+            ' | head -c 8193 > "$work/floor-versions.txt"
+          test "$(wc -c < "$work/floor-versions.txt")" -le 8192
           test "$(sed -n '1p' "$work/floor-versions.txt")" = 'go version go1.27.3 linux/amd64'
           tail -n +2 "$work/floor-versions.txt" | jq -e '
             .GoVersion == "go1.27.3" and .Main.Version == "v0.24.0" and
