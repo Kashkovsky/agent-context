@@ -136,6 +136,11 @@ sudo unshare --mount --pid --fork --kill-child --mount-proc="$rootfs/proc" "${na
   bash -se -- "$rootfs" "$EXPECTED_HOST" "$THREADNOTE_COMMIT" "${MATRIX_RUNNER:-}" \
   "$MUSL_IMAGE" "${THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER:-}" "$mode" "$bun_sha" "$package_checksums" <<'ROOT' || run_status=$?
 if [ "$7" = release-smoke ]; then
+  # Copied build data may contain device nodes. Only the devices below are usable.
+  for directory in work workspace; do
+    mount --bind "$1/$directory" "$1/$directory"
+    mount -o remount,bind,nodev "$1/$directory"
+  done
   for device in null zero random urandom; do
     touch "$1/dev/$device"
     mount --bind "/dev/$device" "$1/dev/$device"
@@ -163,10 +168,13 @@ if [ "$mode" = release-smoke ]; then
   if [ "$run_status" -ne 0 ]; then
     mkdir -p .context/self-contained-smoke
     smoke_evidence="$(mktemp .context/self-contained-smoke/export.XXXXXX)"
-    # The test processes are gone. Read only the fixed diagnostic as its unprivileged owner.
-    if sudo setpriv --no-new-privs --inh-caps=-all --ambient-caps=-all \
-      chroot --userspec=1000:1000 --groups=1000 "$rootfs" /usr/bin/python3 -I -S - \
-      <<'PYTHON' | cat > "$smoke_evidence"
+    # The test processes are gone. Keep copied devices inaccessible in the diagnostic namespace.
+    if sudo unshare --mount --net bash -euc '
+      mount --bind "$1/workspace" "$1/workspace"
+      mount -o remount,bind,nodev "$1/workspace"
+      exec setpriv --no-new-privs --inh-caps=-all --ambient-caps=-all \
+        chroot --userspec=1000:1000 --groups=1000 "$1" /usr/bin/python3 -I -S -
+    ' -- "$rootfs" <<'PYTHON' | cat > "$smoke_evidence"
 import os
 import stat
 import sys
