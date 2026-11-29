@@ -52,7 +52,7 @@ jobs:
             printf '%s\n' 'b8eb25e5c816326af81571b85f6d1dbc79a5eddf9f10effe5ed0315da0fe0e34  release.zip' | sha256sum -c -
             unzip -q release.zip threadnote-linux-x64.tar.gz threadnote-linux-x64.tar.gz.sha256
             sha256sum -c threadnote-linux-x64.tar.gz.sha256
-            tar -xf threadnote-linux-x64.tar.gz release.json runtime/linux-provider-launch
+            tar -xf threadnote-linux-x64.tar.gz ./release.json ./runtime/linux-provider-launch
             test "$(jq -er '.sourceIdentity.tree' release.json)" = 52940c2bffa14f2ea392b4e44e5ca6b821a6fad4
             test "$(jq -er '.sourceIdentity.target' release.json)" = bun-linux-x64-baseline
             test "$(stat -c '%a' runtime/linux-provider-launch)" = 700
@@ -126,20 +126,38 @@ jobs:
               console.error(JSON.stringify({stage: "launch", name: error.name, reason: error.reason}));
               throw error;
             }
-            child.closeInput();
-            const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+            await child.closeInput();
+            let captureFailure;
+            const collect = async stream => {
+              const bytes = new Uint8Array(2048);
+              let length = 0;
+              for await (const chunk of stream) {
+                if (captureFailure) continue;
+                if (chunk.byteLength > bytes.length - length) {
+                  captureFailure = new Error("Owned child output exceeded 2048 bytes");
+                  continue;
+                }
+                bytes.set(chunk, length);
+                length += chunk.byteLength;
+              }
+              return new TextDecoder().decode(bytes.subarray(0, length));
+            };
+            const output = Promise.all([collect(child.stdout), collect(child.stderr)]).catch(error => {
+              captureFailure ??= error;
+            });
             const deadline = Date.now() + 5000;
             let observation = runtimeObserveOwnedProviderTree(child.handle);
-            while (observation.state === "running" && Date.now() < deadline) {
+            while (!captureFailure && observation.state === "running" && Date.now() < deadline) {
               await Bun.sleep(10);
               observation = runtimeObserveOwnedProviderTree(child.handle);
             }
             if (observation.state === "running") runtimeTerminateOwnedProviderTree(child.handle, "kill");
+            if (observation.state === "drained") runtimeCloseOwnedProviderTree(child.handle);
+            if (captureFailure) throw captureFailure;
             assert.equal(observation.state, "drained");
             assert.equal(observation.leaderExitCode, 0);
             assert.equal(observation.stdioClosed, true);
             assert.deepEqual(await output, ["v24.19.0\n", ""]);
-            runtimeCloseOwnedProviderTree(child.handle);
             console.log(JSON.stringify({version: "24.19.0", ...observation, closed: true}));
           '
           OWNER
