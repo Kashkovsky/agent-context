@@ -1,6 +1,6 @@
 name: Native TypeScript construction
 
-# This temporary branch checks the packaged GNU x64 provider launcher.
+# This temporary branch runs one packaged GNU x64 Python writer case.
 on:
   push:
     branches: [codex/threadnote-6-p11-gnu-x64-construction]
@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  launch:
-    name: Check native GNU x64 provider launch
+  python-writer:
+    name: Check the native GNU x64 Python writer
     if: >-
       github.repository == 'threadnote/threadnote' &&
       github.event_name == 'push' &&
@@ -27,7 +27,7 @@ jobs:
       - name: Check out the verified release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: f789dd2f7ea8be206bbb54032783d54e1a484549
+          ref: 24d32aea71fe087a77abd96661f6e8173c944697
           persist-credentials: false
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -36,7 +36,7 @@ jobs:
       - name: Install exact dependencies
         timeout-minutes: 3
         run: bun install --frozen-lockfile --ignore-scripts
-      - name: Verify and exercise the packaged launcher on glibc 2.17
+      - name: Run the existing Python writer on packaged glibc 2.17
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -45,6 +45,7 @@ jobs:
           work="$(mktemp -d "$RUNNER_TEMP/threadnote-gnu-root.XXXXXX")"
           seed=''
           trap 'if [ -n "$seed" ]; then docker rm "$seed" >/dev/null || true; fi; sudo rm -rf --one-file-system -- "$work"' EXIT
+          test "$(git rev-parse HEAD)" = 24d32aea71fe087a77abd96661f6e8173c944697
           git rev-parse 'HEAD^{tree}' | grep -Fx 52940c2bffa14f2ea392b4e44e5ca6b821a6fad4
           gh api repos/threadnote/threadnote/actions/artifacts/15319617883/zip > "$work/release.zip"
           (
@@ -53,6 +54,7 @@ jobs:
             unzip -q release.zip threadnote-linux-x64.tar.gz threadnote-linux-x64.tar.gz.sha256
             sha256sum -c threadnote-linux-x64.tar.gz.sha256
             tar -xf threadnote-linux-x64.tar.gz ./release.json ./runtime/linux-provider-launch
+            test "$(jq -er '.sourceIdentity.commit' release.json)" = 24d32aea71fe087a77abd96661f6e8173c944697
             test "$(jq -er '.sourceIdentity.tree' release.json)" = 52940c2bffa14f2ea392b4e44e5ca6b821a6fad4
             test "$(jq -er '.sourceIdentity.target' release.json)" = bun-linux-x64-baseline
             test "$(stat -c '%a' runtime/linux-provider-launch)" = 700
@@ -67,7 +69,16 @@ jobs:
               https://unofficial-builds.nodejs.org/download/release/v24.19.0/node-v24.19.0-linux-x64-glibc-217.tar.xz
             printf '%s\n' '0f4d977d7e0b25266f7bfe1fbfa3940aeb328fcb25e3d9a19fdbaac56669047a  node.tar.xz' | sha256sum -c -
             tar -xOf node.tar.xz node-v24.19.0-linux-x64-glibc-217/bin/node > node
+            tar -xOf node.tar.xz node-v24.19.0-linux-x64-glibc-217/LICENSE > node-LICENSE.txt
             printf '%s\n' '8f8c7dde3d8ee5484a71b2bbc2e89b1093538517b68f5ff6414da2ea83b7e425  node' | sha256sum -c -
+            printf '%s\n' '148eacf7863ef4329224a29398623077200a27194aa075569faf4a0a85566ca5  node-LICENSE.txt' | sha256sum -c -
+            curl -fsSLo basedpyright.whl --proto '=https' --proto-redir '=https' --retry 1 --max-time 90 \
+              https://files.pythonhosted.org/packages/de/53/0031b22e118264a57a3b64dfc0c8f0659b81af5bccd419ac62933013c601/basedpyright-1.40.2-py3-none-any.whl
+            printf '%s\n' '3a53aeb93a86675ded0e12bc27bd8476c1742356de07ad8cab67bff18110c690  basedpyright.whl' | sha256sum -c -
+            unzip -q basedpyright.whl 'basedpyright/*' 'basedpyright-1.40.2.dist-info/licenses/LICENSE.txt'
+            mv basedpyright-1.40.2.dist-info/licenses/LICENSE.txt basedpyright-LICENSE.txt
+            printf '%s\n' '3ff64ca89ba46d04a7e8410955f20fb5e02d6b76d9a76f92e57bf43c95635c33  basedpyright/dist/pyright-langserver.js' \
+              'f7c936bc43f132b08497ac952e9376cbc102e5eedb4bf6ec902ea8442bd9c68d  basedpyright-LICENSE.txt' | sha256sum -c -
           )
           image=quay.io/pypa/manylinux2014_x86_64@sha256:62eeff30ef134a85ec0f97109e008a319b0315ca5e8a6d754ee771556c02622a
           rootfs="$work/rootfs"
@@ -79,89 +90,110 @@ jobs:
           sudo chown root:root "$rootfs"
           sudo chmod 0755 "$rootfs"
           sudo mkdir -p "$rootfs"/{dev,proc,repo}
-          sudo install -d -m 700 -o 1000 -g 1000 "$rootfs"/work/{home,bin,bin/runtime}
+          sudo install -d -m 700 -o 1000 -g 1000 "$rootfs"/work/{home,bin,candidate,python,proof}
           sudo install -m 700 -o 1000 -g 1000 "$work/bun" "$work/node" "$rootfs/work/bin"
-          sudo install -m 700 -o 1000 -g 1000 "$work/runtime/linux-provider-launch" "$rootfs/work/bin/runtime"
-          sudo unshare --mount --propagation private --pid --net --fork --kill-child --mount-proc="$rootfs/proc" \
-            bash -ec '
-              mount --bind "$2" "$1/repo"
-              mount -o remount,bind,ro "$1/repo"
-              for device in null zero random urandom; do
-                touch "$1/dev/$device"
-                mount --bind "/dev/$device" "$1/dev/$device"
-              done
-              exec setpriv --no-new-privs chroot "$1" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-                HELPER_SHA256=fa7798e4a351f6b7c829604bd38bf681f17e24643184e9348add4e079a24b669 bash -se
-            ' bash "$rootfs" "$PWD" <<'FLOOR'
+          sudo install -m 600 -o 1000 -g 1000 "$work/node-LICENSE.txt" "$work/basedpyright-LICENSE.txt" "$rootfs/work/python"
+          sudo cp -R "$work/basedpyright" "$rootfs/work/python"
+          sudo chown -hR 1000:1000 "$rootfs/work/python"
+          sudo tar -xpf "$work/threadnote-linux-x64.tar.gz" --no-same-owner -C "$rootfs/work/candidate"
+          sudo chown -hR 1000:1000 "$rootfs/work/candidate"
+          binary_sha="$(sudo sha256sum "$rootfs/work/candidate/threadnote" | cut -d' ' -f1)"
+          release_sha="$(sudo sha256sum "$rootfs/work/candidate/release.json" | cut -d' ' -f1)"
+          jq -n --arg binary "$binary_sha" --arg release "$release_sha" '{
+            binary: "/work/candidate/threadnote", binarySha256: $binary, releaseSha256: $release,
+            sourceCommit: "24d32aea71fe087a77abd96661f6e8173c944697", sourceTree: "52940c2bffa14f2ea392b4e44e5ca6b821a6fad4"
+          }' > "$work/candidate.json"
+          cat > "$work/inputs.json" <<'INPUTS'
+          {
+            "version": 1,
+            "language": "python",
+            "runtimeVersion": "24.19.0",
+            "runtime": "/work/bin/node",
+            "runtimeDigest": "8f8c7dde3d8ee5484a71b2bbc2e89b1093538517b68f5ff6414da2ea83b7e425",
+            "serverDirectory": "/work/python/basedpyright",
+            "serverTreeDigest": "4c5cb52ea59fd5979870bfcbb58d83d3198ba42f34680f0e1580305e8048ea50",
+            "notices": [
+              {"component":"basedpyright-1.40.2","file":"/work/python/basedpyright-LICENSE.txt","sha256":"f7c936bc43f132b08497ac952e9376cbc102e5eedb4bf6ec902ea8442bd9c68d"},
+              {"component":"node-24.19.0","file":"/work/python/node-LICENSE.txt","sha256":"148eacf7863ef4329224a29398623077200a27194aa075569faf4a0a85566ca5"}
+            ]
+          }
+          INPUTS
+          sudo install -m 600 -o 1000 -g 1000 "$work/candidate.json" "$work/inputs.json" "$rootfs/work/proof"
+          writer_exit=0
+          {
+            sudo unshare --mount --propagation private --pid --net --fork --kill-child --mount-proc="$rootfs/proc" \
+              bash -ec '
+                mount --bind "$2" "$1/repo"
+                mount -o remount,bind,ro "$1/repo"
+                for device in null zero random urandom; do
+                  touch "$1/dev/$device"
+                  mount --bind "/dev/$device" "$1/dev/$device"
+                done
+                exec setpriv --no-new-privs chroot "$1" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+                  HELPER_SHA256=fa7798e4a351f6b7c829604bd38bf681f17e24643184e9348add4e079a24b669 bash -se
+              ' bash "$rootfs" "$PWD" <<'FLOOR' || writer_exit=$?
           test "$(uname -m)" = x86_64
           test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
           uname -m
           getconf GNU_LIBC_VERSION
           groupadd --gid 1000 threadnote
           useradd --uid 1000 --gid 1000 --no-create-home --home-dir /work/home threadnote
-          printf '%s  /work/bin/runtime/linux-provider-launch\n' "$HELPER_SHA256" | sha256sum -c -
+          printf '%s  /work/candidate/runtime/linux-provider-launch\n' "$HELPER_SHA256" | sha256sum -c -
           cd /repo
-          runuser -u threadnote -- env -i HOME=/work/home PATH=/work/bin:/usr/bin:/bin \
-            HELPER_SHA256="$HELPER_SHA256" bash -se <<'OWNER'
+          runuser -u threadnote -- env -i HOME=/work/home TMPDIR=/tmp PATH=/work/bin:/usr/local/bin:/usr/bin:/bin \
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/repo bash -se <<'OWNER'
           test "$(id -u):$(id -g):$(id -G)" = 1000:1000:1000
           test "$(bun --version)" = 1.4.4
           test "$(node --version)" = v24.19.0
-          timeout 20 bun --define "THREADNOTE_LINUX_PROVIDER_LAUNCHER_SHA256:\"$HELPER_SHA256\"" --eval '
-            import assert from "node:assert/strict";
-            import {closeSync} from "node:fs";
-            import {openLegacyProviderLauncher} from "/repo/packages/platform/src/writer-system/legacy-provider-launch.ts";
-            import {
-              runtimeNativePlatformSupport, runtimeSpawnOwnedProviderTree, runtimeObserveOwnedProviderTree,
-              runtimeTerminateOwnedProviderTree, runtimeCloseOwnedProviderTree,
-            } from "@threadnote/platform/system";
-
-            closeSync(openLegacyProviderLauncher());
-            console.log(JSON.stringify({stage: "seal", verified: true}));
-            assert.equal(runtimeNativePlatformSupport().providerTree, true);
-            let child;
-            try {
-              child = runtimeSpawnOwnedProviderTree({
-                command: "/work/bin/node", args: ["--version"], cwd: "/work/home", environment: {HOME: "/work/home"},
-              });
-            } catch (error) {
-              console.error(JSON.stringify({stage: "launch", name: error.name, reason: error.reason}));
-              throw error;
-            }
-            await child.closeInput();
-            let captureFailure;
-            const collect = async stream => {
-              const bytes = new Uint8Array(2048);
-              let length = 0;
-              for await (const chunk of stream) {
-                if (captureFailure) continue;
-                if (chunk.byteLength > bytes.length - length) {
-                  captureFailure = new Error("Owned child output exceeded 2048 bytes");
-                  continue;
-                }
-                bytes.set(chunk, length);
-                length += chunk.byteLength;
-              }
-              return new TextDecoder().decode(bytes.subarray(0, length));
-            };
-            const output = Promise.all([collect(child.stdout), collect(child.stderr)]).catch(error => {
-              captureFailure ??= error;
-            });
-            const deadline = Date.now() + 5000;
-            let observation = runtimeObserveOwnedProviderTree(child.handle);
-            while (!captureFailure && observation.state === "running" && Date.now() < deadline) {
-              await Bun.sleep(10);
-              observation = runtimeObserveOwnedProviderTree(child.handle);
-            }
-            if (observation.state === "running") runtimeTerminateOwnedProviderTree(child.handle, "kill");
-            if (observation.state === "drained") runtimeCloseOwnedProviderTree(child.handle);
-            if (captureFailure) throw captureFailure;
-            assert.equal(observation.state, "drained");
-            assert.equal(observation.leaderExitCode, 0);
-            assert.equal(observation.stdioClosed, true);
-            const captured = await output;
-            if (captureFailure) throw captureFailure;
-            assert.deepEqual(captured, ["v24.19.0\n", ""]);
-            console.log(JSON.stringify({version: "24.19.0", ...observation, closed: true}));
-          '
+          /work/candidate/threadnote --version
+          timeout 230 bun scripts/qualify-semantic-providers.ts \
+            --candidate-manifest /work/proof/candidate.json \
+            --provider-inputs /work/proof/inputs.json \
+            --writer-fixture --output /work/proof/receipt.json
           OWNER
           FLOOR
+          } > "$work/run.log" 2>&1
+          receipt="$rootfs/work/proof/receipt.json"
+          summary="$RUNNER_TEMP/p11-gnu-x64-python-writer.json"
+          if ! sudo test -s "$receipt"; then
+            jq -n --argjson writerExit "$writer_exit" '{status:"failed",phase:"before-receipt",writerExit:$writerExit}' > "$summary"
+            cat "$summary"
+            tail -c 2048 "$work/run.log"
+            exit 1
+          fi
+          receipt_sha="$(sudo sha256sum "$receipt" | cut -d' ' -f1)"
+          sudo cat "$receipt" | jq -c --arg receiptSha256 "$receipt_sha" --argjson writerExit "$writer_exit" '
+            (.providerChecks.navigation.branches[0].observations[-1].progress // {}) as $startup |
+            {
+              status, branch, fullScenarioQualified, receiptSha256: $receiptSha256, writerExit: $writerExit,
+              floor: {architecture: "x86_64", libc: "glibc 2.17"},
+              source: (.candidate | {sourceCommit, sourceTree, binarySha256, releaseSha256}),
+              provider: (.provider.artifact.input | {runtimeDigest, serverTreeDigest}),
+              inputsSha256: .provider.artifact.manifestSha256,
+              startup: ($startup | {state, stage, failureOrigin}),
+              onlyExpectedAuthoredSourceChanges: .checks.onlyExpectedAuthoredSourceChanges,
+              writerRetired: ((.writerRecords // []) | (length > 0 and all(.[]; .retired == true))),
+              cleanup: {
+                mcpCloseCompleted: .cleanup.mcpCloseCompleted,
+                mcpCloseObserved: .cleanup.mcpCloseObserved,
+                ownedProcessesGone: .cleanup.ownedProcessesGone,
+                semanticDrained: .cleanup.semantic.drained,
+                admissionResolved: .cleanup.semantic.admission.resolved,
+                endpointsReleased: .cleanup.semantic.endpointsReleased,
+                fixtureRemoved: .cleanup.fixtureRemoved
+              }
+            }' > "$summary"
+          cat "$summary"
+          test "$writer_exit" -eq 0
+          jq -e '
+            .status == "passed" and .writerRetired and .onlyExpectedAuthoredSourceChanges and
+            (.cleanup | all(.[]; . == true))
+          ' "$summary" > /dev/null
+      - name: Retain the bounded Python writer result
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: p11-gnu-x64-python-writer
+          path: ${{ runner.temp }}/p11-gnu-x64-python-writer.json
+          if-no-files-found: ignore
+          retention-days: 14
