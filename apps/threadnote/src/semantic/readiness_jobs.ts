@@ -1,4 +1,17 @@
-import {Cause, Clock, Effect, Exit, Fiber, FileSystem, Option, Path, Schema, String as EffectString} from 'effect';
+import {
+  Array as EffectArray,
+  Cause,
+  Clock,
+  Console,
+  Effect,
+  Exit,
+  Fiber,
+  FileSystem,
+  Option,
+  Path,
+  Schema,
+  String as EffectString,
+} from 'effect';
 import {CommandCleanupUnconfirmed, commandEnvironment, CommandExecutor} from '@threadnote/platform/command';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
 import {fromPromiseInterruptible} from '@threadnote/platform/errors';
@@ -20,6 +33,7 @@ import {
   runtimeCloseOwnedProviderTree,
   runtimeNativeDescriptorOperations,
   runtimeObserveOwnedProviderTree,
+  runtimePlatform,
   runtimeSpawnOwnedProviderTree,
   runtimeTerminateOwnedProviderTree,
   SystemInfo,
@@ -27,8 +41,9 @@ import {
 import {sha256FileHex} from '@threadnote/platform/digest';
 import {getThreadnoteVersion, isStandaloneThreadnoteBuild} from '@threadnote/workspace/runtime-version';
 import {SemanticHostProfile, SemanticHostProfileFault} from './host_profile.js';
-import {semanticCatalogKey} from './host_catalog.js';
-import {readBounded} from './fingerprint.js';
+import {semanticCatalogKey, type SemanticHostCatalog} from './host_catalog.js';
+import {readBounded, semanticTreeDigest} from './fingerprint.js';
+import {nativeTypeScriptVerificationMilliseconds} from './providers/typescript_runtime.js';
 
 /** The last computed identity and the executable metadata it was computed for. */
 let cachedRuntimeIdentity: {readonly metadata: string; readonly identity: string} | undefined;
@@ -69,6 +84,7 @@ export const semanticCompiledRuntimeIdentity = Effect.gen(function* () {
 import {
   semanticReadinessLimits,
   SemanticVerificationReply,
+  SemanticVerificationPairMode,
   SemanticReadinessSource,
   type SemanticReadinessStage,
   type SemanticReadinessProgress,
@@ -637,15 +653,108 @@ const runWindowsSelectedVerifier = Effect.fn('semantic.windowsSelectedVerifier')
   );
 });
 
+type SelectedVerifierCandidate = NonNullable<
+  SemanticHostCatalog['nativeCandidate' | 'python' | 'go' | 'rust' | 'java']
+>;
+
+/** The verifier reads the private bootstrap without claiming the coordinator socket or its lock. */
+export const runSemanticVerificationWorker = Effect.fn('semantic.verificationWorker')(function* <E1, R1, E2, R2>(
+  arguments_: readonly string[],
+  loadBootstrap: (
+    file: string,
+  ) => Effect.Effect<SemanticHostCatalog & {runtimeIdentity: string; worktree: string}, E1, R1>,
+  verifyCandidate: (
+    id: string,
+    candidate: SelectedVerifierCandidate,
+    runtimeVersion: boolean,
+  ) => Effect.Effect<void, E2, R2>,
+) {
+  const flag = arguments_[4] ?? '';
+  const pair = arguments_.length === 5 && EffectString.startsWith('--')(flag) ? EffectString.slice(2)(flag) : undefined;
+  const pairMode = Schema.is(SemanticVerificationPairMode)(pair) ? pair : undefined;
+  if (
+    arguments_.length < 4 ||
+    arguments_.length > 6 ||
+    arguments_[2] !== '--provider' ||
+    (pairMode
+      ? runtimePlatform !== 'win32' || arguments_[3] !== 'typescript-native'
+      : EffectArray.some(
+          arguments_.slice(4),
+          flag => flag !== '--runtime-version' && flag !== '--configuration-only',
+        ) || new Set(arguments_.slice(4)).size !== arguments_.length - 4)
+  )
+    return yield* LspFault.make({code: 'protocol'});
+  const candidateDeadline = pairMode ? yield* makeReadDeadline(nativeTypeScriptVerificationMilliseconds) : undefined;
+  const bootstrap = yield* loadBootstrap(arguments_[1]);
+  if ((yield* semanticCompiledRuntimeIdentity) !== bootstrap.runtimeIdentity)
+    return yield* LspFault.make({code: 'rejected'});
+  const id = arguments_[3];
+  const candidate =
+    id === 'typescript-native'
+      ? bootstrap.nativeCandidate
+      : id === 'basedpyright'
+        ? bootstrap.python
+        : id === 'gopls'
+          ? bootstrap.go
+          : id === 'rust-analyzer'
+            ? bootstrap.rust
+            : id === 'jdtls'
+              ? bootstrap.java
+              : undefined;
+  if (!candidate || !Schema.is(SemanticVerificationReply.fields.provider)(id))
+    return yield* LspFault.make({code: 'prerequisite'});
+  const runtimeVersion = arguments_.includes('--runtime-version');
+  const configurationOnly = arguments_.includes('--configuration-only');
+  const candidateDigest = sha256HexSync(JSON.stringify([id, candidate]));
+  const configurationDigest = Effect.gen(function* () {
+    const path = yield* Path.Path;
+    return yield* semanticTreeDigest(yield* path.fromFileUrl(new URL(bootstrap.worktree)), id === 'typescript-native');
+  });
+  let digest = candidateDigest;
+  if (pairMode && candidateDeadline) {
+    const remaining = yield* readDeadlineRemaining(candidateDeadline);
+    if (remaining <= 0) return yield* LspFault.make({code: 'timeout'});
+    const verify = verifyCandidate(id, candidate, false).pipe(
+      Effect.timeoutOrElse({duration: remaining, orElse: () => LspFault.make({code: 'timeout'})}),
+    );
+    if (pairMode === 'configuration-then-candidate') {
+      digest = yield* configurationDigest;
+      yield* verify;
+    } else {
+      yield* verify;
+      digest = yield* configurationDigest;
+    }
+    if (
+      JSON.stringify(yield* loadBootstrap(arguments_[1])) !== JSON.stringify(bootstrap) ||
+      (yield* semanticCompiledRuntimeIdentity) !== bootstrap.runtimeIdentity
+    )
+      return yield* LspFault.make({code: 'rejected'});
+  } else if (configurationOnly) digest = yield* configurationDigest;
+  else yield* verifyCandidate(id, candidate, runtimeVersion);
+  return yield* Console.log(
+    JSON.stringify({
+      version: 1,
+      provider: id,
+      candidate: candidateDigest,
+      mode: pairMode ?? (configurationOnly ? 'configuration' : 'candidate'),
+      digest,
+      runtimeVersion,
+    }),
+  );
+});
+
 export const runSemanticSelectedVerification = Effect.fn('semantic.selectedVerificationWorker')(function* (
   file: string,
   id: string,
   expected: string,
   runtimeVersion: boolean,
   configurationOnly: boolean,
+  pairMode?: SemanticVerificationPairMode,
 ) {
   const system = yield* SystemInfo;
   const command = yield* CommandExecutor;
+  if (pairMode && (system.platform !== 'win32' || id !== 'typescript-native' || runtimeVersion || configurationOnly))
+    return yield* LspFault.make({code: 'protocol'});
   const inherited = yield* Effect.serviceOption(ReadDeadlineContext);
   const milliseconds = Option.isSome(inherited)
     ? yield* readDeadlineRemaining(inherited.value, verifierCleanupReserve)
@@ -662,7 +771,7 @@ export const runSemanticSelectedVerification = Effect.fn('semantic.selectedVerif
     '--provider',
     id,
     ...(runtimeVersion ? ['--runtime-version'] : []),
-    ...(configurationOnly ? ['--configuration-only'] : []),
+    ...(pairMode ? ['--' + pairMode] : configurationOnly ? ['--configuration-only'] : []),
   ];
   const environment = system.environment();
   const intended = system.intendedChildEnvironment(environment, 'semantic-coordinator');
@@ -692,8 +801,8 @@ export const runSemanticSelectedVerification = Effect.fn('semantic.selectedVerif
     reply.provider !== id ||
     reply.candidate !== expected ||
     reply.runtimeVersion !== runtimeVersion ||
-    reply.mode !== (configurationOnly ? 'configuration' : 'candidate') ||
-    (!configurationOnly && reply.digest !== expected)
+    reply.mode !== (pairMode ?? (configurationOnly ? 'configuration' : 'candidate')) ||
+    (!pairMode && !configurationOnly && reply.digest !== expected)
   )
     return yield* LspFault.make({code: 'rejected'});
   return reply.digest;

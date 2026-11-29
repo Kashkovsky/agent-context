@@ -41,15 +41,15 @@ import {
   SemanticAgentEndpointView,
   SemanticAgentBufferHandle,
   SemanticEndpointReadiness,
-  SemanticVerificationReply,
+  type SemanticVerificationPairMode,
 } from './agent_query_protocol.js';
 import {makeSemanticOwnedBufferViews} from './owned_buffer_views.js';
 import {makeSemanticAgentDiskQueries} from './agent_query_store.js';
 import {
   makeSemanticReadinessJobs,
   makeSemanticStartupBinding,
-  semanticCompiledRuntimeIdentity,
   runSemanticSelectedVerification,
+  runSemanticVerificationWorker,
   verifyReadinessProfile,
   type SemanticStartupControl,
 } from './readiness_jobs.js';
@@ -63,21 +63,7 @@ import {
 import * as EffectArray from 'effect/Array';
 import * as EffectOption from 'effect/Option';
 import * as EffectString from 'effect/String';
-import {
-  Cause,
-  Clock,
-  Console,
-  Deferred,
-  Effect,
-  Exit,
-  FileSystem,
-  Option,
-  Order,
-  Path,
-  Schema,
-  Scope,
-  Semaphore,
-} from 'effect';
+import {Cause, Clock, Deferred, Effect, Exit, FileSystem, Option, Order, Path, Schema, Scope, Semaphore} from 'effect';
 import * as BunHttpServer from '@effect/platform-bun/BunHttpServer';
 import * as HttpServerRequest from 'effect/http/HttpServerRequest';
 import * as HttpServerResponse from 'effect/http/HttpServerResponse';
@@ -252,12 +238,17 @@ export interface SemanticCoordinatorOptions {
     runtimeVersion: boolean,
     configurationOnly: boolean,
   ) => Effect.Effect<string, unknown>;
+  readonly verifySelectedPair?: (
+    candidate: NativeTypeScriptHostCandidate,
+    mode: SemanticVerificationPairMode,
+  ) => Effect.Effect<string, unknown>;
 }
 interface AnalysisSession {
   readonly sources?: WindowsSemanticSources;
   readonly scope: Scope.Closeable;
   readonly api: SemanticSession;
   readonly verify: Effect.Effect<void, unknown>;
+  readonly verifyPair?: (mode: SemanticVerificationPairMode) => Effect.Effect<string, unknown>;
   readonly verifyNativeOwner?: Effect.Effect<void, LspFault>;
   readonly basis: Observation;
   readonly diskBasis: string;
@@ -429,7 +420,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
   options: SemanticCoordinatorOptions,
 ) {
   // A legacy Node TypeScript candidate is never started: only the TypeScript slot stays unconfigured.
-  const {verifySelected, candidate: _legacyTypeScript, ...configuration} = options;
+  const {verifySelected, verifySelectedPair, candidate: _legacyTypeScript, ...configuration} = options;
   const catalog = structuredClone(configuration);
   if (!catalog.enabled) return yield* LspFault.make({code: 'prerequisite'});
   const fs = yield* FileSystem.FileSystem;
@@ -699,24 +690,28 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               current?: {readonly policy: Effect.Effect<void, unknown>; readonly owner: Effect.Effect<void, LspFault>};
             } = {};
             // Later requests compare metadata from around the last complete verification.
+            const verifyCurrent = <A, E, R>(check: () => Effect.Effect<A, E, R>, cached?: Effect.Effect<A, E, R>) =>
+              Effect.suspend(() => {
+                const before = candidateMetadata();
+                if (cached !== undefined && before !== undefined && before === fence) return cached;
+                fence = undefined;
+                return check().pipe(
+                  Effect.tap(() =>
+                    Effect.suspend(() => {
+                      if (before === undefined) return Effect.void;
+                      const after = candidateMetadata();
+                      if (after !== before) return Effect.fail(LspFault.make({code: 'rejected'}));
+                      fence = after;
+                      return Effect.void;
+                    }),
+                  ),
+                );
+              });
             const candidateCurrent = Effect.suspend(() => {
               const policy = nativeGuard.current?.policy;
               if (providerId === 'typescript-native' && !policy)
                 return Effect.fail(LspFault.make({code: 'prerequisite'}));
-              const before = candidateMetadata();
-              if (before !== undefined && before === fence) return policy ?? Effect.void;
-              fence = undefined;
-              return (policy ?? verifyCandidate(candidate, providerId)).pipe(
-                Effect.andThen(
-                  Effect.suspend(() => {
-                    if (before === undefined) return Effect.void;
-                    const after = candidateMetadata();
-                    if (after !== before) return Effect.fail(LspFault.make({code: 'rejected'}));
-                    fence = after;
-                    return Effect.void;
-                  }),
-                ),
-              );
+              return verifyCurrent(() => policy ?? verifyCandidate(candidate, providerId), policy ?? Effect.void);
             });
             const verify = candidateCurrent.pipe(
               Effect.andThen(projectOptions?.verify ?? Effect.void),
@@ -726,6 +721,16 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               Effect.provideService(SecureRandom.SecureRandom, crypto),
               Effect.provideService(EffectDigest.Digest, digest),
             );
+            const verifyPair =
+              verifySelected &&
+              verifySelectedPair &&
+              providerId === 'typescript-native' &&
+              Schema.is(NativeTypeScriptHostCandidate)(candidate)
+                ? (mode: SemanticVerificationPairMode) =>
+                    verifyCurrent(() => sdkVerification.withPermit(verifySelectedPair(candidate, mode))).pipe(
+                      Effect.onError(startupBinding.failed),
+                    )
+                : undefined;
             const captureEditSource = sources
               ? sources.capture
               : yield* makeSemanticDiskSourceCapture(worktree, semanticAgentChangeLimits.maxSourceBytes).pipe(
@@ -867,6 +872,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               sources,
               api,
               verify,
+              verifyPair,
               verifyNativeOwner: nativeGuard.current?.owner,
               basis: fixed,
               diskBasis,
@@ -975,6 +981,17 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               return yield* SemanticSessionFault.make({reason: 'stale'});
             if (session.sources) yield* validateSemanticSource(session.sources, fixed);
             const worktree = yield* path.fromFileUrl(new URL(fixed.worktree));
+            const verifyPair = fixed.view.kind === 'disk' ? session.verifyPair : undefined;
+            const pair =
+              verifyPair !== undefined
+                ? (mode: SemanticVerificationPairMode) =>
+                    verifyPair(mode).pipe(Effect.onError(() => retire(id, session).pipe(Effect.ignore)))
+                : undefined;
+            const verifyOwner = Effect.suspend(() =>
+              session.closing || sessions.get(id) !== session
+                ? Effect.fail(LspFault.make({code: 'exit'}))
+                : (session.verifyNativeOwner ?? Effect.fail(LspFault.make({code: 'exit'}))),
+            );
             // Read the saved observation after the final candidate, configuration and owner checks.
             const nativeDiskPublication =
               observationPurpose === 'disk-publication' &&
@@ -982,7 +999,8 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               fixed.view.kind === 'disk';
             const before = nativeDiskPublication
               ? session.diskBasis
-              : yield* configurationBasis(fixed.provider.id, worktree, session.startup);
+              : yield* pair?.('configuration-then-candidate') ??
+                  configurationBasis(fixed.provider.id, worktree, session.startup);
             if (before !== session.diskBasis) {
               yield* retire(id, session);
               return yield* LspFault.make({code: 'rejected'});
@@ -1000,25 +1018,29 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               );
             }
             if (!nativeDiskPublication)
-              yield* session.verify.pipe(Effect.onError(() => retire(id, session).pipe(Effect.ignore)));
+              yield* pair
+                ? verifyOwner
+                : session.verify.pipe(Effect.onError(() => retire(id, session).pipe(Effect.ignore)));
             session.lastUsed = yield* Clock.currentTimeMillis;
             const closing = Effect.gen(function* () {
-              yield* session.verify.pipe(Effect.onError(() => retire(id, session).pipe(Effect.ignore)));
+              if (!pair) yield* session.verify.pipe(Effect.onError(() => retire(id, session).pipe(Effect.ignore)));
               if (
                 session.closing ||
-                (yield* configurationBasis(fixed.provider.id, worktree, session.startup)) !== before ||
+                (yield* pair?.('candidate-then-configuration') ??
+                  configurationBasis(fixed.provider.id, worktree, session.startup)) !== before ||
                 (nativeDiskPublication && (session.closing || sessions.get(id) !== session))
               ) {
                 yield* retire(id, session);
                 return yield* LspFault.make({code: 'rejected'});
               }
+              if (pair && !nativeDiskPublication) yield* verifyOwner;
             });
             // A verified observation is published after the last asynchronous host fence.
             if (observationPurpose) {
               yield* closing;
               if (nativeDiskPublication) {
                 if (session.sources?.poisoned()) return yield* SemanticSessionFault.make({reason: 'stale'});
-                yield* session.verifyNativeOwner ?? Effect.fail(LspFault.make({code: 'exit'}));
+                yield* verifyOwner;
               }
               return yield* f(session.api);
             }
@@ -1888,59 +1910,17 @@ const readSemanticBootstrap = Effect.fn('semantic.readBootstrap')(function* (fil
 });
 export const runSemanticCoordinatorWorker = Effect.fn('semantic.worker')(function* (arguments_: readonly string[]) {
   // Read-only verifier mode runs before the worker lock, socket removal or coordinator construction.
-  if (arguments_[0] === '--verify-config') {
-    if (
-      arguments_.length < 4 ||
-      arguments_.length > 6 ||
-      arguments_[2] !== '--provider' ||
-      EffectArray.some(arguments_.slice(4), flag => flag !== '--runtime-version' && flag !== '--configuration-only') ||
-      new Set(arguments_.slice(4)).size !== arguments_.length - 4
-    )
-      return yield* LspFault.make({code: 'protocol'});
-    const bootstrap = yield* readSemanticBootstrap(arguments_[1]);
-    if ((yield* semanticCompiledRuntimeIdentity) !== bootstrap.runtimeIdentity)
-      return yield* LspFault.make({code: 'rejected'});
-    const id = arguments_[3];
-    const candidate =
-      id === 'typescript-native'
-        ? bootstrap.nativeCandidate
-        : id === 'basedpyright'
-          ? bootstrap.python
-          : id === 'gopls'
-            ? bootstrap.go
-            : id === 'rust-analyzer'
-              ? bootstrap.rust
-              : id === 'jdtls'
-                ? bootstrap.java
-                : undefined;
-    if (!candidate || !Schema.is(SemanticVerificationReply.fields.provider)(id))
-      return yield* LspFault.make({code: 'prerequisite'});
-    const runtimeVersion = arguments_.includes('--runtime-version');
-    const configurationOnly = arguments_.includes('--configuration-only');
-    let digest = sha256HexSync(JSON.stringify([id, candidate]));
-    if (configurationOnly) {
-      const path = yield* Path.Path;
-      digest = yield* semanticTreeDigest(
-        yield* path.fromFileUrl(new URL(bootstrap.worktree)),
-        id === 'typescript-native',
-      );
-    } else if ('runtimeCandidate' in candidate) yield* verifyJavaSemanticCandidate(candidate);
-    else if (id === 'typescript-native' && Schema.is(NativeTypeScriptHostCandidate)(candidate))
-      yield* verifyNativeTypeScriptCandidate(candidate);
-    else if ('runtime' in candidate) yield* verifySemanticNodeCandidate(candidate, runtimeVersion, true);
-    else if (id === 'gopls' || id === 'rust-analyzer') yield* verifyNativeSemanticCandidate(candidate, id);
-    else return yield* LspFault.make({code: 'prerequisite'});
-    return yield* Console.log(
-      JSON.stringify({
-        version: 1,
-        provider: id,
-        candidate: sha256HexSync(JSON.stringify([id, candidate])),
-        mode: configurationOnly ? 'configuration' : 'candidate',
-        digest,
-        runtimeVersion,
+  if (arguments_[0] === '--verify-config')
+    return yield* runSemanticVerificationWorker(arguments_, readSemanticBootstrap, (id, candidate, runtimeVersion) =>
+      Effect.gen(function* () {
+        if ('runtimeCandidate' in candidate) yield* verifyJavaSemanticCandidate(candidate);
+        else if (id === 'typescript-native' && Schema.is(NativeTypeScriptHostCandidate)(candidate))
+          yield* verifyNativeTypeScriptCandidate(candidate);
+        else if ('runtime' in candidate) yield* verifySemanticNodeCandidate(candidate, runtimeVersion, true);
+        else if (id === 'gopls' || id === 'rust-analyzer') yield* verifyNativeSemanticCandidate(candidate, id);
+        else return yield* LspFault.make({code: 'prerequisite'});
       }),
     );
-  }
   if (arguments_.length !== 2 || arguments_[0] !== '--config') return yield* LspFault.make({code: 'protocol'});
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1955,23 +1935,44 @@ export const runSemanticCoordinatorWorker = Effect.fn('semantic.worker')(functio
       Effect.gen(function* () {
         const socket = path.join(directory, 'rpc.sock');
         yield* fs.remove(socket).pipe(Effect.ignore);
+        const verify = (
+          id: string,
+          expected: string,
+          runtimeVersion: boolean,
+          configurationOnly: boolean,
+          pairMode?: SemanticVerificationPairMode,
+        ) =>
+          runSemanticSelectedVerification(
+            arguments_[1],
+            id,
+            expected,
+            runtimeVersion,
+            configurationOnly,
+            pairMode,
+          ).pipe(
+            Effect.provideService(SystemInfo, system),
+            Effect.provideService(CommandExecutor, command),
+            Effect.provideService(ChildEnvironmentPolicy, childEnvironmentPolicy),
+          );
         const coordinator = yield* makeSemanticCoordinator({
           enabled: true,
           dataHome: bootstrap.dataHome,
           ...semanticBootstrapCatalog(bootstrap),
           worktree: bootstrap.worktree,
           verifySelected: (id, candidate, runtimeVersion, configurationOnly) =>
-            runSemanticSelectedVerification(
-              arguments_[1],
-              id,
-              sha256HexSync(JSON.stringify([id, candidate])),
-              runtimeVersion,
-              configurationOnly,
-            ).pipe(
-              Effect.provideService(SystemInfo, system),
-              Effect.provideService(CommandExecutor, command),
-              Effect.provideService(ChildEnvironmentPolicy, childEnvironmentPolicy),
-            ),
+            verify(id, sha256HexSync(JSON.stringify([id, candidate])), runtimeVersion, configurationOnly),
+          ...(system.platform === 'win32'
+            ? {
+                verifySelectedPair: (candidate, mode) =>
+                  verify(
+                    'typescript-native',
+                    sha256HexSync(JSON.stringify(['typescript-native', candidate])),
+                    false,
+                    false,
+                    mode,
+                  ),
+              }
+            : {}),
         });
         const endpoint = yield* serveSemanticEndpoint(coordinator, {
           directory,

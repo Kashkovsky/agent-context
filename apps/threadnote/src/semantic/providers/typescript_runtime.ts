@@ -7,6 +7,8 @@ import {
   type NativeTypeScriptLanguageServerSession,
 } from '@threadnote/graph/typescript_runtime';
 
+export const nativeTypeScriptVerificationMilliseconds = 2000;
+
 /** Project closure is read from the same native LSP's current compiler snapshot, never projectInfo JSON. */
 export const inspectNativeTypeScriptProject = Effect.fn('semantic.inspectNativeTypeScriptProject')(function* (options: {
   readonly session: Pick<NativeTypeScriptLanguageServerSession, 'withLanguageServerSnapshot'>;

@@ -54,6 +54,9 @@ it('accepts the native TypeScript verifier identity without admitting arbitrary 
     runtimeVersion: false,
   };
   expect(Schema.decodeUnknownSync(SemanticVerificationReply)(nativeReply)).toEqual(nativeReply);
+  for (const mode of ['configuration-then-candidate', 'candidate-then-configuration']) {
+    expect(Schema.decodeUnknownSync(SemanticVerificationReply)({...nativeReply, mode})).toMatchObject({mode});
+  }
   for (const provider of ['', 'typescript-native-extra', 'typescript-language-server-7.1'])
     expect(Schema.is(SemanticVerificationReply)({...nativeReply, provider})).toBe(false);
 });

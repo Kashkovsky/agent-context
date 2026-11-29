@@ -1466,9 +1466,10 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
   });
 });
 effectIt.layer(CoordinatorTestLayer, {buildPerTest: true})(layerIt => {
-  layerIt.effect.skipIf(process.platform === 'win32')(
-    'checks native saved-disk context closing once and retires on configuration drift or owner loss',
-    () =>
+  if (process.platform === 'win32') return;
+  layerIt.effect.each([false, true])(
+    'checks native saved-disk context closing once and retires on configuration drift or owner loss (paired=%s)',
+    paired =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -1491,6 +1492,7 @@ effectIt.layer(CoordinatorTestLayer, {buildPerTest: true})(layerIt => {
         const events: string[] = [];
         let configuration = sha256HexSync('original configuration');
         let ownerCurrent = true;
+        let candidateChanges = false;
         const assertOriginalCurrent = () => {
           events.push('owner');
           if (!ownerCurrent) throw new Error('Original provider owner lost');
@@ -1556,6 +1558,16 @@ effectIt.layer(CoordinatorTestLayer, {buildPerTest: true})(layerIt => {
               events.push(configurationOnly ? 'configuration' : 'candidate');
               return configurationOnly ? configuration : sha256HexSync('fixture verification');
             }),
+          ...(paired
+            ? {
+                verifySelectedPair: (_candidate, mode) =>
+                  Effect.gen(function* () {
+                    events.push(mode);
+                    if (candidateChanges) yield* fs.writeFileString(executable, 'fixture compiler changed during pair');
+                    return configuration;
+                  }),
+              }
+            : {}),
         });
         const disk = yield* makeSemanticAgentDiskQueries(coordinator, worktree, sha256HexSync('fixture runtime'));
         const seed: Observation = {
@@ -1572,22 +1584,59 @@ effectIt.layer(CoordinatorTestLayer, {buildPerTest: true})(layerIt => {
           documentVersion: null,
           projectEpoch: 0,
         };
-        const {observation} = yield* disk.attachDisk(seed, text, 'typescript');
+        let {observation} = yield* disk.attachDisk(seed, text, 'typescript');
+        if (paired) {
+          expect(yield* disk.observe(observation, 1000, 'disk-publication')).toEqual(observation);
+          events.length = 0;
+          candidateChanges = true;
+          expect(yield* disk.observe(observation, 1000, 'disk-publication').pipe(Effect.flip)).toMatchObject({
+            code: 'rejected',
+          });
+          expect(events).toEqual(['candidate-then-configuration']);
+          expect(yield* coordinator.status).toMatchObject({sessions: 0, providers: 0});
+          candidateChanges = false;
+          ({observation} = yield* disk.attachDisk(seed, text, 'typescript'));
+        }
 
         events.length = 0;
         expect(yield* disk.observe(observation, 1000, 'disk-publication')).toEqual(observation);
-        expect(events).toEqual(['candidate', 'configuration', 'owner', 'observation']);
+        expect(events).toEqual(
+          paired
+            ? ['candidate-then-configuration', 'owner', 'observation']
+            : ['candidate', 'configuration', 'owner', 'observation'],
+        );
 
         events.length = 0;
         expect(yield* disk.observe(observation, 1000)).toEqual(observation);
-        expect(events).toEqual(['configuration', 'candidate', 'candidate', 'configuration', 'observation']);
+        expect(events).toEqual(
+          paired
+            ? ['configuration-then-candidate', 'owner', 'candidate-then-configuration', 'owner', 'observation']
+            : ['configuration', 'candidate', 'candidate', 'configuration', 'observation'],
+        );
+
+        if (paired) {
+          events.length = 0;
+          yield* coordinator.usePrepared(observation, 1000, () =>
+            Effect.sync(() => {
+              events.push('prepare');
+              return {version: 1, status: 'unsupported', reason: 'Fixture', evidence: null};
+            }),
+          );
+          expect(events).toEqual([
+            'configuration-then-candidate',
+            'owner',
+            'prepare',
+            'candidate-then-configuration',
+            'owner',
+          ]);
+        }
 
         events.length = 0;
         configuration = sha256HexSync('changed configuration');
         expect(yield* disk.observe(observation, 1000, 'disk-publication').pipe(Effect.flip)).toMatchObject({
           code: 'rejected',
         });
-        expect(events).toEqual(['candidate', 'configuration']);
+        expect(events).toEqual(paired ? ['candidate-then-configuration'] : ['candidate', 'configuration']);
         expect(yield* coordinator.status).toMatchObject({sessions: 0, providers: 0});
 
         configuration = seed.configuration;
@@ -1597,7 +1646,9 @@ effectIt.layer(CoordinatorTestLayer, {buildPerTest: true})(layerIt => {
         expect(yield* disk.observe(reattached.observation, 1000, 'disk-publication').pipe(Effect.flip)).toMatchObject({
           code: 'exit',
         });
-        expect(events).toEqual(['candidate', 'configuration', 'owner']);
+        expect(events).toEqual(
+          paired ? ['candidate-then-configuration', 'owner'] : ['candidate', 'configuration', 'owner'],
+        );
         const retired = yield* coordinator.status.pipe(
           Effect.repeat({
             until: status => status.sessions === 0 && status.providers === 0,
@@ -1606,6 +1657,18 @@ effectIt.layer(CoordinatorTestLayer, {buildPerTest: true})(layerIt => {
           Effect.timeout(1000),
         );
         expect(retired).toMatchObject({sessions: 0, providers: 0});
+
+        if (paired) {
+          ownerCurrent = true;
+          const overlay = yield* coordinator.attach(
+            {...seed, view: {...seed.view, kind: 'overlay'}, documentVersion: 1},
+            text,
+            'typescript',
+          );
+          events.length = 0;
+          expect(yield* coordinator.observe(overlay.observation, 1000)).toEqual(overlay.observation);
+          expect(events).toEqual(['configuration', 'candidate', 'candidate', 'configuration', 'observation']);
+        }
       }).pipe(TestClock.withLive),
   );
 });

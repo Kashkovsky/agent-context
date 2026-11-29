@@ -285,11 +285,16 @@ export function formatSemanticAgentQuery(result: SemanticAgentQueryResult): stri
 }
 
 /** Internal selected-verifier reply; never a public permission or caller input. */
+export const SemanticVerificationPairMode = Schema.Literals([
+  'configuration-then-candidate',
+  'candidate-then-configuration',
+]);
+export type SemanticVerificationPairMode = typeof SemanticVerificationPairMode.Type;
 export const SemanticVerificationReply = Schema.Struct({
   version: Schema.Literal(1),
   provider: Schema.Literals(['typescript-native', 'basedpyright', 'gopls', 'rust-analyzer', 'jdtls']),
   candidate: Digest,
-  mode: Schema.Literals(['candidate', 'configuration']),
+  mode: Schema.Union([Schema.Literals(['candidate', 'configuration']), SemanticVerificationPairMode]),
   digest: Digest,
   runtimeVersion: Schema.Boolean,
 });

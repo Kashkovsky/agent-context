@@ -4,7 +4,7 @@ import * as EffectRecord from 'effect/Record';
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
 import {Clock, Effect, Exit, Option, Path, Schema, SchemaGetter, Semaphore} from 'effect';
-import {inspectNativeTypeScriptProject} from './typescript_runtime.js';
+import {inspectNativeTypeScriptProject, nativeTypeScriptVerificationMilliseconds} from './typescript_runtime.js';
 import {nativeTypeScriptAssetPins} from '@threadnote/graph/typescript_native_asset_pins';
 import {
   connectNativeTypeScriptLanguageServerSession,
@@ -302,7 +302,7 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
   // The provider admits only staged, pin-verified bytes; there is no separate in-process tsserver policy proof.
   const policy = (milliseconds: number) =>
     options.verifyPolicy.pipe(
-      Effect.timeoutOption(Math.min(milliseconds, 2000)),
+      Effect.timeoutOption(Math.min(milliseconds, nativeTypeScriptVerificationMilliseconds)),
       Effect.flatMap(result => (Option.isSome(result) ? Effect.void : Effect.fail(LspFault.make({code: 'timeout'})))),
       Effect.onExit(exit =>
         Effect.sync(() => {
@@ -1203,7 +1203,7 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
       milliseconds: number,
       selection?: SemanticActionSelection,
     ) => prepare('code-action', observation, query.range.start, undefined, milliseconds, query, selection),
-    verifyPolicy: policy(2000),
+    verifyPolicy: policy(nativeTypeScriptVerificationMilliseconds),
     available: Effect.sync(() => !invalidated),
     project: (uri: string) => Effect.sync(() => structuredClone(documents.get(uri)?.project)),
     query,
