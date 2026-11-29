@@ -1,10 +1,12 @@
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
-import {Effect, FileSystem, Path, Schema} from 'effect';
+import {Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {createScanner, ScanError, SyntaxKind} from 'jsonc-parser';
 import {CommandExecutor} from '@threadnote/platform/command';
+import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
+import {makeReadDeadline, ReadDeadlineContext, readDeadlineRemaining} from '@threadnote/platform/read_deadline';
 import {runtimePlatform, runtimeNativePlatformTarget, platformPathFor} from '@threadnote/platform/system';
-import {LspFault, type LspClient} from '../lsp_transport.js';
+import {LspFault, runWindowsOwnedOutput, type LspClient} from '../lsp_transport.js';
 import {boundedFileDigest} from '../fingerprint.js';
 import {makeLspSession, type LspSessionOptions} from '../provider.js';
 export const goProviderVersion = 'v0.24.0';
@@ -137,6 +139,43 @@ export const makeGoProject = Effect.fn('semantic.makeGoProject')(function* (opti
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const command = yield* CommandExecutor;
+  const probeTimeout = 10000;
+  const windowsDeadline = runtimePlatform === 'win32' ? yield* makeReadDeadline(probeTimeout) : undefined;
+  const executable = goToolPath(options.sdk);
+  const probe = Effect.fn('semantic.goProjectProbe')(function* (
+    args: readonly string[],
+    env: NodeJS.ProcessEnv,
+    maxOutputBytes: number,
+  ) {
+    if (!windowsDeadline) {
+      const result = yield* command.execute(executable, args, {
+        cwd: options.project,
+        env,
+        maxOutputBytes,
+        timeoutMs: probeTimeout,
+      });
+      return result.stdout;
+    }
+    const inherited = yield* Effect.serviceOption(ReadDeadlineContext);
+    const deadline =
+      Option.isSome(inherited) && inherited.value.expiresAtNanos < windowsDeadline.expiresAtNanos
+        ? inherited.value
+        : windowsDeadline;
+    const milliseconds = yield* readDeadlineRemaining(deadline);
+    if (milliseconds <= 0) return yield* LspFault.make({code: 'timeout'});
+    const policy = yield* Effect.serviceOption(ChildEnvironmentPolicy);
+    if (Option.isNone(policy)) return yield* fail();
+    return yield* runWindowsOwnedOutput({
+      label: 'go',
+      executable,
+      args,
+      cwd: options.project,
+      environment: policy.value.sanitizeExternal(env),
+      milliseconds,
+      maxOutputBytes,
+      deadline,
+    });
+  });
   yield* fs.makeDirectory(options.privateDirectory, {recursive: true, mode: 0o700});
   if (
     (yield* fs.realPath(options.privateDirectory)) !== options.privateDirectory ||
@@ -162,17 +201,12 @@ export const makeGoProject = Effect.fn('semantic.makeGoProject')(function* (opti
     )
       return yield* fail();
     const digest = yield* boundedFileDigest(file, 1024 * 1024);
-    const result = yield* command.execute(
-      goToolPath(options.sdk),
+    const output = yield* probe(
       [EffectString.endsWith('go.work')(file) ? 'work' : 'mod', 'edit', '-json', file],
-      {
-        cwd: options.project,
-        env: {...environment, GOFLAGS: ''},
-        maxOutputBytes: 1024 * 1024,
-        timeoutMs: 10000,
-      },
+      {...environment, GOFLAGS: ''},
+      1024 * 1024,
     );
-    const value = yield* Effect.try({try: () => JSON.parse(result.stdout) as unknown, catch: fail}).pipe(
+    const value = yield* Effect.try({try: () => JSON.parse(output) as unknown, catch: fail}).pipe(
       Effect.flatMap(Schema.decodeUnknownEffect(Module)),
     );
     files.set(file, digest);
@@ -198,13 +232,8 @@ export const makeGoProject = Effect.fn('semantic.makeGoProject')(function* (opti
       if ((yield* boundedFileDigest(file, 1024 * 1024)) !== digest) return yield* fail();
   });
   yield* verify;
-  // The module graph must resolve offline before a provider slot is acquired; this never builds repository code.
-  const listed = yield* command.execute(goToolPath(options.sdk), ['list', '-m', '-json', 'all'], {
-    cwd: options.project,
-    env: environment,
-    maxOutputBytes: 4 * 1024 * 1024,
-    timeoutMs: 10000,
-  });
+  // The module graph must resolve offline before the provider starts. The probe does not build repository code.
+  const listed = yield* probe(['list', '-m', '-json', 'all'], environment, 4 * 1024 * 1024);
   const graph = yield* Schema.decodeUnknownEffect(
     Schema.Array(
       Schema.Struct({
@@ -217,7 +246,7 @@ export const makeGoProject = Effect.fn('semantic.makeGoProject')(function* (opti
     ).check(Schema.isBetweenLength(1, 128)),
   )(
     yield* Effect.try({
-      try: () => parseGoModuleStream(listed.stdout),
+      try: () => parseGoModuleStream(listed),
       catch: fail,
     }),
   );

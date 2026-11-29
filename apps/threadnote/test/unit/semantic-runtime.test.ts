@@ -36,7 +36,11 @@ import * as nativeTypeScriptRuntime from '@threadnote/graph/typescript_runtime';
 import {semanticTreeDigest} from '../../src/semantic/fingerprint.js';
 import * as fingerprint from '../../src/semantic/fingerprint.js';
 import {Observation, type QueryOutcome} from '@threadnote/semantic/contracts';
-import {makeSemanticReadinessJobs, runSemanticSelectedVerification} from '../../src/semantic/readiness_jobs.js';
+import {
+  makeSemanticReadinessJobs,
+  makeSemanticStartupBinding,
+  runSemanticSelectedVerification,
+} from '../../src/semantic/readiness_jobs.js';
 import {makeReadDeadline} from '@threadnote/platform/read_deadline';
 import {makeSemanticAgentDiskQueries} from '../../src/semantic/agent_query_store.js';
 import {
@@ -71,6 +75,7 @@ import {
   LspFault,
   encodeLspFrame,
   makeLspClient,
+  runWindowsOwnedOutput,
   spawnLspWire,
   spawnSemanticProcess,
   SemanticWireStartup,
@@ -2143,10 +2148,11 @@ describe('semantic owned-tree uncertainty', () => {
     Effect.gen(function* () {
       const signals: string[] = [];
       const closed = vi.fn();
+      let probing = false;
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic capability is used exclusively by the mocked platform functions below.
       const handle = {} as platformSystem.RuntimeOwnedProviderTree;
       const mocks = [
-        vi.spyOn(platformSystem, 'runtimeSpawnOwnedProviderTree').mockReturnValue({
+        vi.spyOn(platformSystem, 'runtimeSpawnOwnedProviderTree').mockImplementation(() => ({
           handle,
           pid: 42,
           identity: 'original-instance',
@@ -2162,10 +2168,12 @@ describe('semantic owned-tree uncertainty', () => {
           }),
           write: async () => {},
           closeInput: async () => {},
-        }),
-        vi
-          .spyOn(platformSystem, 'runtimeObserveOwnedProviderTree')
-          .mockReturnValue({state: 'unknown', leaderExitCode: 0, stdioClosed: true}),
+        })),
+        vi.spyOn(platformSystem, 'runtimeObserveOwnedProviderTree').mockImplementation(() => ({
+          state: probing && signals.length === 2 ? 'running' : 'unknown',
+          leaderExitCode: 0,
+          stdioClosed: true,
+        })),
         vi.spyOn(platformSystem, 'runtimeTerminateOwnedProviderTree').mockImplementation((_handle, mode) => {
           signals.push(mode);
         }),
@@ -2183,6 +2191,24 @@ describe('semantic owned-tree uncertainty', () => {
       const stop = yield* Fiber.join(finishing);
       expect(stop).toMatchObject({code: 0, drained: false, stdioClosed: true, forced: true, fault: {code: 'exit'}});
       expect(signals).toEqual(['terminate', 'kill']);
+      expect(closed).not.toHaveBeenCalled();
+      probing = true;
+      const startup = makeSemanticStartupBinding();
+      const probe = yield* Effect.forkChild(
+        runWindowsOwnedOutput({
+          label: 'go',
+          executable: '/trusted/go',
+          args: ['list', '-m', '-json', 'all'],
+          cwd: '/project',
+          environment: {},
+          milliseconds: 10000,
+          maxOutputBytes: 4 * 1024 * 1024,
+        }).pipe(Effect.onError(startup.failed), Effect.timeout(1000)),
+      );
+      yield* SemanticTestClock.adjust(1000);
+      expect((yield* Fiber.await(probe))._tag).toBe('Failure');
+      expect(startup.cleanupUnknown()).toBe(true);
+      expect(signals).toEqual(['terminate', 'kill', 'kill']);
       expect(closed).not.toHaveBeenCalled();
     }).pipe(
       Effect.provideService(ChildEnvironmentPolicy, {sanitizeExternal: env => env, preserveIntendedChild: env => env}),

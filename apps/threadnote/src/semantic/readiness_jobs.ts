@@ -12,9 +12,8 @@ import {
   Schema,
   String as EffectString,
 } from 'effect';
-import {CommandCleanupUnconfirmed, commandEnvironment, CommandExecutor} from '@threadnote/platform/command';
+import {commandEnvironment, CommandExecutor} from '@threadnote/platform/command';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
-import {fromPromiseInterruptible} from '@threadnote/platform/errors';
 import {SecureRandom} from 'effect/crypto';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {
@@ -26,16 +25,17 @@ import {
   type ReadDeadline,
 } from '@threadnote/platform/read_deadline';
 import type {Observation} from '@threadnote/semantic/contracts';
-import {LspFault, SemanticWireStartup} from './lsp_transport.js';
+import {
+  LspFault,
+  runWindowsOwnedOutput,
+  SemanticWireStartup,
+  windowsOwnedOutputCleanupReserve,
+} from './lsp_transport.js';
 import {SemanticSessionFault} from './provider.js';
 import {
   runtimeAssertPrivateProviderPath,
-  runtimeCloseOwnedProviderTree,
   runtimeNativeDescriptorOperations,
-  runtimeObserveOwnedProviderTree,
   runtimePlatform,
-  runtimeSpawnOwnedProviderTree,
-  runtimeTerminateOwnedProviderTree,
   SystemInfo,
 } from '@threadnote/platform/system';
 import {sha256FileHex} from '@threadnote/platform/digest';
@@ -543,115 +543,7 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
   };
 });
 
-const verifierCleanupReserve = 2000;
 const verifierOutputLimit = 2048;
-
-/** A Windows verifier must finish in its original Job before its digest can be used. */
-const runWindowsSelectedVerifier = Effect.fn('semantic.windowsSelectedVerifier')(function* (
-  executable: string,
-  args: readonly string[],
-  cwd: string,
-  environment: NodeJS.ProcessEnv,
-  milliseconds: number,
-  deadline: Option.Option<ReadDeadline>,
-) {
-  const unconfirmed = CommandCleanupUnconfirmed.make({
-    executable: 'threadnote',
-    args: [],
-    message: 'The selected verifier Job did not confirm cleanup.',
-  });
-  const outputFault = () => LspFault.make({code: 'protocol'});
-  return yield* Effect.uninterruptibleMask(restore =>
-    Effect.gen(function* () {
-      const child = yield* Effect.try({
-        try: () => runtimeSpawnOwnedProviderTree({command: executable, args, cwd, environment}),
-        // The native launcher can quarantine failed creation internally. There is no handle to confirm its drain.
-        catch: () => unconfirmed,
-      });
-      const stopReaders = new Set<() => void>();
-      let outputExceeded = false;
-      const collect = async (stream: ReadableStream<Uint8Array>, capture: boolean) => {
-        const reader = stream.getReader();
-        const stop = () => void reader.cancel().catch(() => undefined);
-        stopReaders.add(stop);
-        const captured = new Uint8Array(capture ? verifierOutputLimit : 0);
-        let bytes = 0;
-        try {
-          for (;;) {
-            const chunk = await reader.read();
-            if (chunk.done) break;
-            if (capture && bytes + chunk.value.byteLength <= verifierOutputLimit) captured.set(chunk.value, bytes);
-            bytes = Math.min(verifierOutputLimit + 1, bytes + chunk.value.byteLength);
-            outputExceeded ||= bytes > verifierOutputLimit;
-          }
-          return bytes <= verifierOutputLimit ? new TextDecoder().decode(captured.subarray(0, bytes)) : undefined;
-        } catch {
-          return undefined;
-        } finally {
-          stopReaders.delete(stop);
-          reader.releaseLock();
-        }
-      };
-      // Keep both pipes open for reads through cancellation so their EOF can prove Job drain.
-      const output = Promise.all([collect(child.stdout, true), collect(child.stderr, false)]).catch(() => undefined);
-      const observe = Effect.try({
-        try: () => runtimeObserveOwnedProviderTree(child.handle),
-        catch: () => unconfirmed,
-      });
-      const waitForDrain = (cleanupDeadline?: ReadDeadline) =>
-        Effect.gen(function* () {
-          let observation = yield* observe;
-          while (observation.state === 'running') {
-            if (cleanupDeadline === undefined && outputExceeded) return yield* outputFault();
-            const interval =
-              cleanupDeadline === undefined ? 20 : Math.min(20, yield* readDeadlineRemaining(cleanupDeadline));
-            if (interval <= 0) return yield* unconfirmed;
-            yield* Effect.sleep(interval);
-            observation = yield* observe;
-          }
-          if (observation.state !== 'drained' || !observation.stdioClosed) return yield* unconfirmed;
-          return observation;
-        });
-      const completed = yield* restore(
-        Effect.gen(function* () {
-          yield* fromPromiseInterruptible(
-            () => child.closeInput(),
-            () => unconfirmed,
-          );
-          const observation = yield* waitForDrain();
-          const captured = yield* fromPromiseInterruptible(() => output, outputFault);
-          if (observation.leaderExitCode !== 0 || captured?.[0] === undefined || captured[1] === undefined)
-            return yield* outputFault();
-          return captured[0];
-        }).pipe(Effect.timeoutOrElse({duration: milliseconds, orElse: () => LspFault.make({code: 'timeout'})})),
-      ).pipe(Effect.exit);
-      const clean = yield* Effect.exit(
-        Effect.gen(function* () {
-          const observation = yield* observe;
-          if (observation.state !== 'drained') {
-            const remaining = Option.isSome(deadline)
-              ? yield* readDeadlineRemaining(deadline.value)
-              : verifierCleanupReserve;
-            yield* Effect.try({
-              try: () => runtimeTerminateOwnedProviderTree(child.handle, 'kill'),
-              catch: () => unconfirmed,
-            });
-            const cleanupDeadline = yield* makeReadDeadline(Math.min(remaining, verifierCleanupReserve));
-            yield* waitForDrain(cleanupDeadline);
-          }
-          yield* Effect.try({try: () => runtimeCloseOwnedProviderTree(child.handle), catch: () => unconfirmed});
-        }),
-      );
-      for (const stop of stopReaders) stop();
-      if (Exit.isFailure(clean)) {
-        if (Exit.isFailure(completed) && Cause.hasInterrupts(completed.cause))
-          return yield* Effect.failCause(Cause.combine(completed.cause, clean.cause));
-        return yield* Effect.failCause(clean.cause);
-      }
-      return Exit.isFailure(completed) ? yield* Effect.failCause(completed.cause) : completed.value;
-    }),
-  );
-});
 
 type SelectedVerifierCandidate = NonNullable<
   SemanticHostCatalog['nativeCandidate' | 'python' | 'go' | 'rust' | 'java']
@@ -757,7 +649,7 @@ export const runSemanticSelectedVerification = Effect.fn('semantic.selectedVerif
     return yield* LspFault.make({code: 'protocol'});
   const inherited = yield* Effect.serviceOption(ReadDeadlineContext);
   const milliseconds = Option.isSome(inherited)
-    ? yield* readDeadlineRemaining(inherited.value, verifierCleanupReserve)
+    ? yield* readDeadlineRemaining(inherited.value, windowsOwnedOutputCleanupReserve)
     : 8000;
   if (milliseconds <= 0) return yield* LspFault.make({code: 'timeout'});
   const name = EffectString.toLowerCase(
@@ -777,14 +669,17 @@ export const runSemanticSelectedVerification = Effect.fn('semantic.selectedVerif
   const intended = system.intendedChildEnvironment(environment, 'semantic-coordinator');
   const stdout =
     system.platform === 'win32'
-      ? yield* runWindowsSelectedVerifier(
-          system.executablePath,
+      ? yield* runWindowsOwnedOutput({
+          label: 'threadnote',
+          executable: system.executablePath,
           args,
-          system.currentDirectory(),
-          commandEnvironment(system.executablePath, intended, environment, yield* ChildEnvironmentPolicy) ?? {},
+          cwd: system.currentDirectory(),
+          environment:
+            commandEnvironment(system.executablePath, intended, environment, yield* ChildEnvironmentPolicy) ?? {},
           milliseconds,
-          inherited,
-        )
+          maxOutputBytes: verifierOutputLimit,
+          deadline: Option.getOrUndefined(inherited),
+        })
       : (yield* command.execute(system.executablePath, args, {
           env: intended,
           timeoutMs: milliseconds,

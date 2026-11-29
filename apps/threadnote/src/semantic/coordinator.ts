@@ -648,7 +648,12 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                       worktree,
                       sdk: candidate.sdkDirectory,
                       privateDirectory: path.join(home, 'semantic', 'environments'),
-                    }).pipe(Effect.timeout(10000), Effect.provideService(CommandExecutor, command))
+                    }).pipe(
+                      // The project timeout can mask an interrupted probe's cause after its original Job shuts down.
+                      Effect.onError(startupBinding.failed),
+                      Effect.timeout(10000),
+                      Effect.provideService(CommandExecutor, command),
+                    )
                   : yield* makeRustProject({
                       project,
                       worktree,

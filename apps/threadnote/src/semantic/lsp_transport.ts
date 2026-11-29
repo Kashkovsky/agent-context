@@ -1,9 +1,11 @@
 import * as EffectArray from 'effect/Array';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
-import {Cause, Clock, Context, Deferred, Effect, Option, Queue, Schema, Stream} from 'effect';
+import {Cause, Clock, Context, Deferred, Effect, Exit, Option, Queue, Schema, Stream} from 'effect';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
 import {fromPromiseInterruptible} from '@threadnote/platform/errors';
+import {CommandCleanupUnconfirmed} from '@threadnote/platform/command';
+import {makeReadDeadline, readDeadlineRemaining, type ReadDeadline} from '@threadnote/platform/read_deadline';
 import {
   runtimeSpawnOwnedProviderTree,
   runtimeObserveOwnedProviderTree,
@@ -446,6 +448,119 @@ export const spawnLspWire = Effect.fn('semantic.spawnLspWire')(function* (option
     finish: ownedProcess.finish.pipe(Effect.tap(() => Queue.shutdown(incoming))),
   };
   return wire;
+});
+
+export const windowsOwnedOutputCleanupReserve = 2000;
+
+/** Closed stdout is usable only after the original native Job confirms drain. */
+export const runWindowsOwnedOutput = Effect.fn('semantic.windowsOwnedOutput')(function* (options: {
+  readonly label: 'threadnote' | 'go';
+  readonly executable: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly environment: NodeJS.ProcessEnv;
+  readonly milliseconds: number;
+  readonly maxOutputBytes: number;
+  readonly deadline?: ReadDeadline | undefined;
+}) {
+  const {label, executable, args, cwd, environment, milliseconds, maxOutputBytes, deadline} = options;
+  const unconfirmed = CommandCleanupUnconfirmed.make({
+    executable: label,
+    args: [],
+    message:
+      label === 'threadnote'
+        ? 'The selected verifier Job did not confirm cleanup.'
+        : 'The Go probe Job did not confirm cleanup.',
+  });
+  const outputFault = () => LspFault.make({code: 'protocol'});
+  return yield* Effect.uninterruptibleMask(restore =>
+    Effect.gen(function* () {
+      const child = yield* Effect.try({
+        try: () => runtimeSpawnOwnedProviderTree({command: executable, args, cwd, environment}),
+        // The native launcher can quarantine failed creation internally. There is no handle to confirm its drain.
+        catch: () => unconfirmed,
+      });
+      const stopReaders = new Set<() => void>();
+      let outputExceeded = false;
+      const collect = async (stream: ReadableStream<Uint8Array>, capture: boolean) => {
+        const reader = stream.getReader();
+        const stop = () => void reader.cancel().catch(() => undefined);
+        stopReaders.add(stop);
+        const captured = new Uint8Array(capture ? maxOutputBytes : 0);
+        let bytes = 0;
+        try {
+          for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            if (capture && bytes + chunk.value.byteLength <= maxOutputBytes) captured.set(chunk.value, bytes);
+            bytes = Math.min(maxOutputBytes + 1, bytes + chunk.value.byteLength);
+            outputExceeded ||= bytes > maxOutputBytes;
+          }
+          return bytes <= maxOutputBytes ? new TextDecoder().decode(captured.subarray(0, bytes)) : undefined;
+        } catch {
+          return undefined;
+        } finally {
+          stopReaders.delete(stop);
+          reader.releaseLock();
+        }
+      };
+      // Keep both pipes open for reads through cancellation so their EOF can prove Job drain.
+      const output = Promise.all([collect(child.stdout, true), collect(child.stderr, false)]).catch(() => undefined);
+      const observe = Effect.try({
+        try: () => runtimeObserveOwnedProviderTree(child.handle),
+        catch: () => unconfirmed,
+      });
+      const waitForDrain = (cleanupDeadline?: ReadDeadline) =>
+        Effect.gen(function* () {
+          let observation = yield* observe;
+          while (observation.state === 'running') {
+            if (cleanupDeadline === undefined && outputExceeded) return yield* outputFault();
+            const interval =
+              cleanupDeadline === undefined ? 20 : Math.min(20, yield* readDeadlineRemaining(cleanupDeadline));
+            if (interval <= 0) return yield* unconfirmed;
+            yield* Effect.sleep(interval);
+            observation = yield* observe;
+          }
+          if (observation.state !== 'drained' || !observation.stdioClosed) return yield* unconfirmed;
+          return observation;
+        });
+      const completed = yield* restore(
+        Effect.gen(function* () {
+          yield* fromPromiseInterruptible(
+            () => child.closeInput(),
+            () => unconfirmed,
+          );
+          const observation = yield* waitForDrain();
+          const captured = yield* fromPromiseInterruptible(() => output, outputFault);
+          if (observation.leaderExitCode !== 0 || captured?.[0] === undefined || captured[1] === undefined)
+            return yield* outputFault();
+          return captured[0];
+        }).pipe(Effect.timeoutOrElse({duration: milliseconds, orElse: () => LspFault.make({code: 'timeout'})})),
+      ).pipe(Effect.exit);
+      const clean = yield* Effect.exit(
+        Effect.gen(function* () {
+          const observation = yield* observe;
+          if (observation.state !== 'drained' || !observation.stdioClosed) {
+            const remaining = deadline ? yield* readDeadlineRemaining(deadline) : windowsOwnedOutputCleanupReserve;
+            yield* Effect.try({
+              try: () => runtimeTerminateOwnedProviderTree(child.handle, 'kill'),
+              catch: () => unconfirmed,
+            });
+            const cleanupDeadline = yield* makeReadDeadline(Math.min(remaining, windowsOwnedOutputCleanupReserve));
+            yield* waitForDrain(cleanupDeadline);
+          }
+          yield* Effect.try({try: () => runtimeCloseOwnedProviderTree(child.handle), catch: () => unconfirmed});
+        }),
+      );
+      for (const stop of stopReaders) stop();
+      if (Exit.isFailure(clean)) {
+        if (Exit.isFailure(completed) && Cause.hasInterrupts(completed.cause))
+          return yield* Effect.failCause(Cause.combine(completed.cause, clean.cause));
+        return yield* Effect.failCause(clean.cause);
+      }
+      return Exit.isFailure(completed) ? yield* Effect.failCause(completed.cause) : completed.value;
+    }),
+  );
 });
 
 export interface LspClient {
