@@ -723,6 +723,16 @@ it.skipIf(process.platform !== 'win32')(
           restored = Schema.decodeUnknownSync(Schema.Struct({object: Schema.String, snapshot: Schema.String}))(
             JSON.parse(earlierJson),
           );
+        const directoryBefore = fs.statSync(directory, {bigint: true});
+        fs.writeFileSync(path.join(directory, 'sibling.txt'), 'unrelated', {flag: 'wx'});
+        const directoryAfter = fs.statSync(directory, {bigint: true});
+        expect([directoryAfter.ctimeNs, directoryAfter.mtimeNs]).not.toEqual([
+          directoryBefore.ctimeNs,
+          directoryBefore.mtimeNs,
+        ]);
+        const afterSibling = runtimeCaptureWindowsSource(fs.realpathSync(directory), ['source.txt'], 1024);
+        expect(runtimeSameWindowsSourceEvidence(sourceBasis.evidence, afterSibling.evidence, true)).toBe(true);
+        expect(runtimeExportWindowsSourceWitness(afterSibling.evidence)).toEqual(earlier);
         target = runtimeOpenGuardedDiskTarget(root, ['source.txt'], physical(), 1024);
         expect(runtimeGuardedDiskTargetMatchesWindowsSourceWitness(target, earlier)).toBe(true);
         // Historical data survives private serialization; equality itself neither authenticates nor grants authority.
@@ -779,6 +789,21 @@ it.skipIf(process.platform !== 'win32')(
         runtimeCloseGuardedDiskTarget(target);
         expect(() => runtimeGuardedDiskTargetMatchesWindowsSourceWitness(completed, earlier)).toThrow();
         expect(() => runtimeGuardedDiskTargetObservesWindowsSourceObject(completed, earlier)).toThrow();
+        target = undefined;
+        const beforeTouch = runtimeCaptureWindowsSource(root.path, ['source.txt'], 1024);
+        const sourceStat = fs.statSync(file);
+        fs.utimesSync(file, sourceStat.atime, new Date(sourceStat.mtimeMs + 60000));
+        const afterTouch = runtimeCaptureWindowsSource(root.path, ['source.txt'], 1024);
+        expect(afterTouch.bytes).toEqual(beforeTouch.bytes);
+        expect(runtimeSameWindowsSourceEvidence(beforeTouch.evidence, afterTouch.evidence, true)).toBe(false);
+        target = runtimeOpenGuardedDiskTarget(root, ['source.txt'], physical(), 1024);
+        expect(
+          runtimeGuardedDiskTargetMatchesWindowsSourceWitness(
+            target,
+            runtimeExportWindowsSourceWitness(beforeTouch.evidence),
+          ),
+        ).toBe(false);
+        runtimeCloseGuardedDiskTarget(target);
         target = undefined;
         const attributesBefore = setup.symbols.GetFileAttributesW(windowsWide(file));
         expect(attributesBefore).not.toBe(0xffffffff);

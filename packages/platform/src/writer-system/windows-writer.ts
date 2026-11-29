@@ -510,7 +510,9 @@ export interface WindowsSourceWitness {
 const sourceWitnesses = new WeakMap<WindowsSourceEvidence, WindowsSourceWitness>();
 const encodeWitness = (value: unknown) =>
   JSON.stringify(value, (_, item) => (typeof item === 'bigint' ? String(item) : item));
-function witnessEdge(edge: Edge, metadata: boolean) {
+const directoryWitnessIdentity = ({changed: _changed, modified: _modified, ...identity}: NativeFileIdentity) =>
+  identity;
+function witnessEdge(edge: Edge, metadata: boolean, historicalDirectory = false) {
   const id = edge.identity;
   return [
     edge.name,
@@ -518,15 +520,23 @@ function witnessEdge(edge: Edge, metadata: boolean) {
     id.volumeId,
     id.fileId,
     id.birthtime,
-    metadata ? id : id.attributes & ~0x20,
+    metadata ? (historicalDirectory ? directoryWitnessIdentity(id) : id) : id.attributes & ~0x20,
     edge.security.owner,
     Array.from(edge.security.bytes),
   ];
 }
+const sourceObject = (principal: string, edges: readonly Edge[]) =>
+  encodeWitness([principal, EffectArray.map(edges, edge => witnessEdge(edge, false))]);
+function sourceSnapshot(principal: string, edges: readonly Edge[], digest: string, legacy = false) {
+  // Compare completed captures independently of unrelated directory timestamp changes.
+  // Each capture's live native samples still require exact, stable metadata.
+  const rows = EffectArray.map(edges, (edge, index) => witnessEdge(edge, true, !legacy && index < edges.length - 1));
+  return encodeWitness(legacy ? [principal, rows, digest] : [principal, rows, digest, 'windows-source-snapshot-v2']);
+}
 function sourceWitness(principal: string, edges: readonly Edge[], bytes: Uint8Array): WindowsSourceWitness {
   return Object.freeze({
-    object: encodeWitness([principal, EffectArray.map(edges, edge => witnessEdge(edge, false))]),
-    snapshot: encodeWitness([principal, EffectArray.map(edges, edge => witnessEdge(edge, true)), sha256HexSync(bytes)]),
+    object: sourceObject(principal, edges),
+    snapshot: sourceSnapshot(principal, edges, sha256HexSync(bytes)),
   });
 }
 /** Only the original issuer object can export its immutable, already captured historical data. */
@@ -775,10 +785,16 @@ function openTarget(
         }
       }
       check();
-      const current = sourceWitness(resources.principal, opening, observed.bytes);
       // Compare the same retained root/target, never a fresh replacement capture. A match changes
       // no eligibility state; journal-classified own-write recovery is a separate host boundary.
-      return object === current.object && (!exact || snapshot === current.snapshot);
+      if (object !== sourceObject(resources.principal, opening)) return false;
+      if (!exact) return true;
+      const digest = sha256HexSync(observed.bytes);
+      // Existing sealed witnesses still require the exact previous-format snapshot.
+      return (
+        snapshot === sourceSnapshot(resources.principal, opening, digest) ||
+        snapshot === sourceSnapshot(resources.principal, opening, digest, true)
+      );
     };
     const target: WindowsWriterTarget = {
       inspect,
