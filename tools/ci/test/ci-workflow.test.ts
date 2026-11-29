@@ -1135,7 +1135,9 @@ it('stages native TypeScript on the host after each GNU container build and befo
 it('smokes GNU payloads on the host after the root build container returns them to the runner user', () => {
   const build = releaseJobs.build;
   const container = step(build, 'Build GNU payload at the preserved libc floor');
-  expect(container?.env?.NATIVE_RELEASE_COMMAND_JSON).toBeDefined();
+  expect(container?.env?.NATIVE_RELEASE_COMMAND_JSON).toContain(
+    'bun run build:release; bun scripts/check-self-contained.ts;',
+  );
   expect(container?.env?.NATIVE_RELEASE_COMMAND_JSON).not.toContain('smoke-self-contained');
   const smoke = step(build, 'Self-contained native smoke');
   expect(smoke?.if).toBe("${{ !endsWith(inputs.target, '-musl') }}");

@@ -8,6 +8,7 @@ import {providerOutputSource} from './provider-output-source.js';
 import {Array as EffectArray, String as EffectString, Record as EffectRecord, Option} from 'effect';
 import {dlopen, ptr, read} from 'bun:ffi';
 import {withNativeArguments} from './native-arguments.js';
+import {openLegacyProviderLauncher} from './legacy-provider-launch.js';
 import {writerFail as fail} from './fault.js';
 import {
   linuxRuntimeLibc,
@@ -112,11 +113,8 @@ function assertDarwinImage(pid: number, image: RuntimeOwnedProviderExpectedDarwi
  */
 let quarantinedLaunch: (() => boolean) | undefined;
 let spawnDirectoryAvailable: boolean | undefined;
-/**
- * The owned launch sets the child cwd with posix_spawn_file_actions_addchdir_np, which glibc has only from 2.29 (musl
- * from 1.1.24, macOS from 10.15). Without it the provider tree is unavailable; the spawn refuses before any side effect.
- */
-export function posixProviderSpawnAvailable(): boolean {
+/** The direct spawn needs addchdir_np. GNU libc supplies it from 2.29. */
+function directSpawnAvailable(): boolean {
   if (runtimeCurrentPlatform() !== 'linux') return runtimeCurrentPlatform() === 'darwin';
   if (spawnDirectoryAvailable !== undefined) return spawnDirectoryAvailable;
   try {
@@ -129,8 +127,22 @@ export function posixProviderSpawnAvailable(): boolean {
   }
   return spawnDirectoryAvailable;
 }
+
+export function posixProviderSpawnAvailable(): boolean {
+  if (directSpawnAvailable()) return true;
+  if (runtimeCurrentPlatform() !== 'linux' || linuxRuntimeLibc().kind !== 'glibc') return false;
+  try {
+    fs.closeSync(openLegacyProviderLauncher());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function spawnPosixProvider(options: RuntimeOwnedProviderLaunch): OwnedProviderBackend {
-  if (!posixProviderSpawnAvailable()) return fail('unsupported-platform');
+  const legacy = !directSpawnAvailable();
+  if (legacy && (runtimeCurrentPlatform() !== 'linux' || linuxRuntimeLibc().kind !== 'glibc'))
+    return fail('unsupported-platform');
   if (quarantinedLaunch) {
     if (!quarantinedLaunch()) return fail('identity');
     quarantinedLaunch = undefined;
@@ -143,8 +155,9 @@ export function spawnPosixProvider(options: RuntimeOwnedProviderLaunch): OwnedPr
     options.args.length > 4096
   )
     return fail('path');
+  const cwdBytes = text(options.cwd);
   const path = runtimeCurrentPlatform() === 'darwin' ? '/usr/lib/libSystem.B.dylib' : linuxRuntimeLibc().library;
-  const lib = dlopen(path, {
+  const launchSymbols = {
     posix_spawn: {args: ['buffer', 'buffer', 'buffer', 'buffer', 'buffer', 'buffer'], returns: 'i32'},
     posix_spawnattr_init: {args: ['buffer'], returns: 'i32'},
     posix_spawnattr_destroy: {args: ['buffer'], returns: 'i32'},
@@ -154,12 +167,19 @@ export function spawnPosixProvider(options: RuntimeOwnedProviderLaunch): OwnedPr
     posix_spawn_file_actions_destroy: {args: ['buffer'], returns: 'i32'},
     posix_spawn_file_actions_adddup2: {args: ['buffer', 'i32', 'i32'], returns: 'i32'},
     posix_spawn_file_actions_addclose: {args: ['buffer', 'i32'], returns: 'i32'},
-    posix_spawn_file_actions_addchdir_np: {args: ['buffer', 'buffer'], returns: 'i32'},
+    getpgid: {args: ['i32'], returns: 'i32'},
+    getsid: {args: ['i32'], returns: 'i32'},
     read: {args: ['i32', 'buffer', 'u64'], returns: 'i64'},
     write: {args: ['i32', 'buffer', 'u64'], returns: 'i64'},
     wait4: {args: ['i32', 'buffer', 'i32', 'buffer'], returns: 'i32'},
     kill: {args: ['i32', 'i32'], returns: 'i32'},
-  });
+  } as const;
+  const lib = legacy
+    ? dlopen(path, launchSymbols)
+    : dlopen(path, {
+        ...launchSymbols,
+        posix_spawn_file_actions_addchdir_np: {args: ['buffer', 'buffer'], returns: 'i32'},
+      });
   const nativeIo = providerIoLibrary(path);
   const fcntl = nativeIo.fcntl;
   const pipes: number[] = [];
@@ -169,7 +189,8 @@ export function spawnPosixProvider(options: RuntimeOwnedProviderLaunch): OwnedPr
     actionsReady = false,
     transferred = false,
     pid = 0,
-    suspended = false;
+    suspended = false,
+    groupEstablished = !legacy;
   const check = (status: number) => {
     if (status !== 0) fail('io');
   };
@@ -178,34 +199,92 @@ export function spawnPosixProvider(options: RuntimeOwnedProviderLaunch): OwnedPr
     if (index >= 0) pipes.splice(index, 1);
     fs.closeSync(fd);
   };
+  const reserve = (fd: number) => {
+    // The launcher consumes descriptors 3–5. Keep every source descriptor outside that range.
+    if (!legacy || fd > 5) return fd;
+    const relocated = fcntl(fd, 1030, 6); // F_DUPFD_CLOEXEC
+    if (relocated < 6) return fail('io');
+    pipes.push(relocated);
+    closeFd(fd);
+    return relocated;
+  };
+  const keep = (fd: number) => {
+    pipes.push(fd);
+    return reserve(fd);
+  };
+  const makePipe = () => {
+    const pair = new Int32Array(2);
+    check(nativeIo.pipe(pair));
+    if (pair[0] < 3 || pair[1] < 3) {
+      for (const fd of pair) if (fd >= 0) fs.closeSync(fd);
+      return fail('io');
+    }
+    // Register both ends before relocation so failure still closes both descriptors.
+    for (const fd of pair) pipes.push(fd);
+    for (const fd of pair) check(fcntl(fd, 2, 1)); // FD_CLOEXEC
+    return [reserve(pair[0]), reserve(pair[1])] as const;
+  };
+  const nonBlocking = (fd: number) => {
+    const flags = fcntl(fd, 3, 0);
+    if (
+      flags < 0 ||
+      fcntl(fd, 4, flags | fs.constants.O_NONBLOCK) !== 0 ||
+      (fcntl(fd, 3, 0) & fs.constants.O_NONBLOCK) === 0
+    )
+      fail('io');
+  };
+  const readLauncherStatus = (fd: number, deadline: number): number | undefined => {
+    const word = new Int32Array(1);
+    const bytes = new Uint8Array(word.buffer);
+    do {
+      const length = lib.symbols.read(fd, bytes, 4n);
+      if (length === 4n) return word[0];
+      if (length === 0n) return undefined;
+      if (length !== -1n || ![4, 11].includes(nativeIo.errno())) return fail('io'); // EINTR or EAGAIN
+      Bun.sleepSync(1);
+    } while (performance.now() < deadline);
+    return fail('io');
+  };
   try {
     check(lib.symbols.posix_spawnattr_init(attr));
     attrReady = true;
     check(lib.symbols.posix_spawn_file_actions_init(actions));
     actionsReady = true;
-    check(lib.symbols.posix_spawnattr_setpgroup(attr, 0));
-    // A new session makes the original leader the group/session anchor, matching the prior detached launch.
-    // Darwin: SETSID | CLOEXEC_DEFAULT, plus START_SUSPENDED when the image must be attested before it runs.
-    check(
-      lib.symbols.posix_spawnattr_setflags(
-        attr,
-        runtimeCurrentPlatform() === 'darwin' ? 0x0400 | 0x4000 | (image ? 0x0080 : 0) : 0x0080,
-      ),
-    );
-    check(lib.symbols.posix_spawn_file_actions_addchdir_np(actions, text(options.cwd)));
-    for (let i = 0; i < 3; i++) {
-      const pair = new Int32Array(2);
-      check(nativeIo.pipe(pair));
-      if (pair[0] < 3 || pair[1] < 3) {
-        for (const fd of pair) if (fd >= 0) fs.closeSync(fd);
-        fail('io');
-      }
-      pipes.push(pair[0], pair[1]);
-      for (const fd of pair) if (fcntl(fd, 2, 1) !== 0) fail('io'); // FD_CLOEXEC
-      check(lib.symbols.posix_spawn_file_actions_adddup2(actions, pair[i === 0 ? 0 : 1], i));
+    const launcher = legacy ? keep(openLegacyProviderLauncher()) : undefined;
+    if (!legacy) {
+      check(lib.symbols.posix_spawnattr_setpgroup(attr, 0));
+      // Darwin: SETSID | CLOEXEC_DEFAULT, plus START_SUSPENDED for a required image attestation.
+      check(
+        lib.symbols.posix_spawnattr_setflags(
+          attr,
+          runtimeCurrentPlatform() === 'darwin' ? 0x0400 | 0x4000 | (image ? 0x0080 : 0) : 0x0080,
+        ),
+      );
+      const addDirectory: unknown = Reflect.get(lib.symbols, 'posix_spawn_file_actions_addchdir_np');
+      if (typeof addDirectory !== 'function') return fail('unsupported-platform');
+      if (Reflect.apply(addDirectory, undefined, [actions, cwdBytes]) !== 0) fail('io');
     }
-    for (const fd of pipes) check(lib.symbols.posix_spawn_file_actions_addclose(actions, fd));
-    const argv = EffectArray.map([options.command, ...options.args], text);
+    const stdio = [makePipe(), makePipe(), makePipe()];
+    for (let i = 0; i < stdio.length; i++)
+      check(lib.symbols.posix_spawn_file_actions_adddup2(actions, stdio[i][i === 0 ? 0 : 1], i));
+    let control:
+      {cwd: number; statusPipe: readonly [number, number]; releasePipe: readonly [number, number]} | undefined;
+    if (legacy) {
+      const cwd = keep(fs.openSync(options.cwd, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | 0x00080000));
+      const statusPipe = makePipe();
+      const releasePipe = makePipe();
+      check(lib.symbols.posix_spawn_file_actions_adddup2(actions, cwd, 3));
+      check(lib.symbols.posix_spawn_file_actions_adddup2(actions, statusPipe[1], 4));
+      check(lib.symbols.posix_spawn_file_actions_adddup2(actions, releasePipe[0], 5));
+      nonBlocking(statusPipe[0]);
+      control = {cwd, statusPipe, releasePipe};
+    }
+    for (const fd of pipes) if (fd !== launcher) check(lib.symbols.posix_spawn_file_actions_addclose(actions, fd));
+    const launchPath = launcher === undefined ? options.command : `/proc/self/fd/${launcher}`;
+    const argv = EffectArray.map(
+      legacy ? [launchPath, options.command, ...options.args] : [options.command, ...options.args],
+      text,
+    );
     const env = EffectArray.map(
       EffectArray.filter(
         EffectRecord.toEntries(options.environment),
@@ -219,7 +298,7 @@ export function spawnPosixProvider(options: RuntimeOwnedProviderLaunch): OwnedPr
     const output = new Int32Array(1);
     const argumentPointers = pointers(argv),
       environmentPointers = pointers(env),
-      command = text(options.command);
+      command = text(launchPath);
     check(
       withNativeArguments([...argv, ...env, argumentPointers, environmentPointers, command], () =>
         lib.symbols.posix_spawn(output, command, actions, attr, argumentPointers, environmentPointers),
@@ -227,27 +306,35 @@ export function spawnPosixProvider(options: RuntimeOwnedProviderLaunch): OwnedPr
     );
     pid = output[0];
     if (pid <= 0) fail('identity');
+    let identity: string | undefined;
+    if (control && launcher !== undefined) {
+      const {cwd, statusPipe, releasePipe} = control;
+      closeFd(launcher);
+      closeFd(cwd);
+      closeFd(statusPipe[1]);
+      closeFd(releasePipe[0]);
+      const deadline = performance.now() + SUSPENDED_REAP_MILLISECONDS;
+      if (readLauncherStatus(statusPipe[0], deadline) !== 0) fail('io');
+      identity = readPosixProcessIdentity(pid, true);
+      if (lib.symbols.getpgid(pid) !== pid || lib.symbols.getsid(pid) !== pid) fail('identity');
+      groupEstablished = true;
+      if (lib.symbols.write(releasePipe[1], new Uint8Array([1]), 1n) !== 1n) fail('io');
+      closeFd(releasePipe[1]);
+      if (readLauncherStatus(statusPipe[0], deadline) !== undefined) fail('io');
+      closeFd(statusPipe[0]);
+    }
     if (image) {
       suspended = true;
       assertDarwinImage(pid, image);
       if (lib.symbols.kill(pid, 19) !== 0) fail('identity'); // SIGCONT
       suspended = false;
     }
-    const [stdinRead, stdinWrite, stdoutRead, stdoutWrite, stderrRead, stderrWrite] = pipes;
+    const [[stdinRead, stdinWrite], [stdoutRead, stdoutWrite], [stderrRead, stderrWrite]] = stdio;
     for (const fd of [stdinRead, stdoutWrite, stderrWrite]) closeFd(fd);
-    for (const fd of [stdinWrite, stdoutRead, stderrRead]) {
-      const flags = fcntl(fd, 3, 0);
-      if (
-        flags < 0 ||
-        fcntl(fd, 4, flags | fs.constants.O_NONBLOCK) !== 0 ||
-        (fcntl(fd, 3, 0) & fs.constants.O_NONBLOCK) === 0
-      )
-        fail('io');
-    }
-    const identity = readPosixProcessIdentity(pid, true);
+    for (const fd of [stdinWrite, stdoutRead, stderrRead]) nonBlocking(fd);
     const result = makeOwned({
       pid,
-      identity,
+      identity: identity ?? readPosixProcessIdentity(pid, true),
       stdinWrite,
       stdoutRead,
       stderrRead,
@@ -271,8 +358,8 @@ export function spawnPosixProvider(options: RuntimeOwnedProviderLaunch): OwnedPr
         // Closing an uncertain descriptor is never retried; preserve the original launch failure.
       }
     if (pid > 0) {
-      // The original native child has not been reaped. Signal only this creation-owned group once.
-      lib.symbols.kill(-pid, 9);
+      // Before release the helper cannot fork. Its unreaped original PID is the only established authority.
+      lib.symbols.kill(groupEstablished ? -pid : pid, 9);
       let reaped = false;
       const cleanup = () => {
         if (!reaped) {
@@ -280,6 +367,7 @@ export function spawnPosixProvider(options: RuntimeOwnedProviderLaunch): OwnedPr
           if (result !== pid) return false;
           reaped = true;
         }
+        if (!groupEstablished) return true;
         try {
           runtimeAssertProcessGroupExistsSync(pid);
           return false;

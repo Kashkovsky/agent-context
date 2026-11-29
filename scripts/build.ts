@@ -126,7 +126,15 @@ const build = Effect.gen(function* () {
   }
 
   const sourceIdentity = yield* runtimeSourceIdentity(root, target);
-  yield* compileStandaloneExecutable({root, executablePath, target, version, sourceIdentity});
+  const nativeProviderLauncherSha256 = yield* compileLinuxProviderLauncher(root, outputRoot, target);
+  yield* compileStandaloneExecutable({
+    root,
+    executablePath,
+    target,
+    version,
+    sourceIdentity,
+    nativeProviderLauncherSha256,
+  });
 
   yield* runBunBuild({
     entrypoints: [path.join(root, 'apps', 'threadnote', 'src', 'manager', 'browser.tsx')],
@@ -238,6 +246,7 @@ const build = Effect.gen(function* () {
       executable: executableName,
       devSkills: {digest: devSkills.digest, manifest: 'config/dev-skills.json', protocol: devSkills.workflowProtocol},
       nativeRuntime: `runtime/${NATIVE_RUNTIME_PACKAGE}.js`,
+      ...(nativeProviderLauncherSha256 ? {nativeProviderLauncherSha256} : {}),
       ...(typescriptNativeAsset ? {typescriptNativeAsset} : {}),
       ...(typescriptNativeAssetPending ? {typescriptNativeAssetPending: true} : {}),
       nativeRuntimePackage: nativePackage ?? 'portable-local-build',
@@ -264,6 +273,54 @@ const buildVersion = Effect.fn('build.version')(function* (manifest: typeof Pack
   return configuredDevelopmentVersion ?? manifest.version;
 });
 
+/** Use the compiler selected by the existing pinned GNU release container. */
+const compileLinuxProviderLauncher = Effect.fn('build.compileLinuxProviderLauncher')(function* (
+  root: string,
+  outputRoot: string,
+  target: Bun.Build.CompileTarget,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const runtime = path.join(outputRoot, 'runtime');
+  const executable = path.join(runtime, 'linux-provider-launch');
+  if (Bun.env.THREADNOTE_NATIVE_SYSROOT_IDENTITY !== 'manylinux2014-glibc2.17') {
+    yield* fs.remove(executable, {force: true});
+    return undefined;
+  }
+  if (target !== 'bun-linux-x64-baseline' && target !== 'bun-linux-arm64')
+    return yield* ScriptError.make({message: 'GNU provider launcher target differs from the GNU release target.'});
+  const compiler = Bun.env.THREADNOTE_NATIVE_INFERENCE_CC;
+  if (compiler !== '/opt/clang/bin/clang')
+    return yield* ScriptError.make({message: 'The GNU provider launcher requires the pinned release compiler.'});
+  yield* fs.makeDirectory(runtime, {recursive: true});
+  const result = yield* Effect.sync(() =>
+    Bun.spawnSync({
+      cmd: [
+        compiler,
+        '-std=c11',
+        '-O2',
+        '-Wall',
+        '-Wextra',
+        '-Werror',
+        '-ffreestanding',
+        '-nostdlib',
+        '-static',
+        '-fno-pie',
+        '-fno-stack-protector',
+        '-Wl,--build-id=none,-z,noexecstack',
+        path.join(root, 'packages', 'platform', 'native', 'linux-provider-launch.c'),
+        '-o',
+        executable,
+      ],
+      stdout: 'pipe',
+      stderr: 'pipe',
+    }),
+  );
+  if (result.exitCode !== 0) return yield* ScriptError.make({message: 'Could not compile the GNU provider launcher.'});
+  yield* fs.chmod(executable, 0o700);
+  return yield* sha256Hex(yield* fs.readFile(executable));
+});
+
 /** The one standalone compile, shared by the build and the signed-release relink. */
 const compileStandaloneExecutable = Effect.fn('build.compileStandaloneExecutable')(function* (input: {
   readonly root: string;
@@ -271,6 +328,7 @@ const compileStandaloneExecutable = Effect.fn('build.compileStandaloneExecutable
   readonly target: Bun.Build.CompileTarget;
   readonly version: string;
   readonly sourceIdentity: Effect.Success<ReturnType<typeof runtimeSourceIdentity>>;
+  readonly nativeProviderLauncherSha256?: string;
   readonly signedNativeTypeScript?: {readonly host: string; readonly sha256: string; readonly cdhash: string};
 }) {
   const fs = yield* FileSystem.FileSystem;
@@ -290,6 +348,7 @@ const compileStandaloneExecutable = Effect.fn('build.compileStandaloneExecutable
       THREADNOTE_STANDALONE: 'true',
       THREADNOTE_VERSION: JSON.stringify(version),
       THREADNOTE_RUNTIME_SOURCE_IDENTITY: JSON.stringify(sourceIdentity ?? null),
+      THREADNOTE_LINUX_PROVIDER_LAUNCHER_SHA256: JSON.stringify(input.nativeProviderLauncherSha256 ?? null),
       // Always defined, so a compiled build never reads a runtime global of that name: null outside a signed release.
       THREADNOTE_SIGNED_NATIVE_TYPESCRIPT: JSON.stringify(
         signedNativeTypeScript
@@ -392,6 +451,7 @@ const RELEASE_METADATA_KEYS = [
   'executable',
   'devSkills',
   'nativeRuntime',
+  'nativeProviderLauncherSha256',
   'typescriptNativeAsset',
   'typescriptNativeAssetPending',
   'nativeRuntimePackage',

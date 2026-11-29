@@ -1752,20 +1752,24 @@ it.skipIf(!supported)('allows finite cancellation while an actual provider conti
 });
 
 it.skipIf(!supported)('refuses an invalid process cap before launch and runs a launch at the bound', async () => {
+  const directory = fileURLToPath(new URL('.', import.meta.url));
   const launch = (source: string, maxProcesses: number) =>
     runtimeSpawnOwnedProviderTree({
       command: process.execPath,
       args: ['-e', source],
-      cwd: process.cwd(),
-      environment: process.env,
+      cwd: directory,
+      environment: {...process.env, THREADNOTE_PROVIDER_TEST_VALUE: 'literal value'},
       maxProcesses,
     });
   for (const invalid of [0, 4097, 1.5]) expect(faultReason(() => launch('process.exit(9)', invalid))).toBe('identity');
-  const provider = launch('process.stdout.write("capped")', 4096);
+  const provider = launch(
+    'console.log(JSON.stringify([process.cwd(), process.env.THREADNOTE_PROVIDER_TEST_VALUE]))',
+    4096,
+  );
   const output = new Response(provider.stdout).text(),
     errors = new Response(provider.stderr).text();
   try {
-    expect(await output).toBe('capped');
+    expect(JSON.parse(await output)).toEqual([EffectString.replace(/[\\/]$/u, '')(directory), 'literal value']);
     await errors;
     await provider.closeInput();
     const final = await until(

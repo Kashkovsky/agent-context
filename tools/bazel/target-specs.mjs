@@ -494,6 +494,7 @@ const createTargetSpecsWithSession = async (root, session) => {
       'cursor-plugin',
       // Native source is selection input only; Bazel actions never execute Cargo.
       'packages/recall/native-vector-reader',
+      'packages/platform/native',
       'packages/manager/static',
       ...EffectArray.map(providerPackages, name => `packages/${name}/static`),
       'packages/remote-memory/src/migrations',

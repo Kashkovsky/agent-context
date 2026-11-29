@@ -383,6 +383,27 @@ const checkSelfContained = Effect.gen(function* () {
       ) {
         failures.push('dist/release.json does not declare the verified code graph asset manifest');
       }
+      const helperDigest = isRecord(metadata) ? metadata.nativeProviderLauncherSha256 : undefined;
+      const runtime = path.join(root, 'dist', 'runtime');
+      const helperName = 'linux-provider-launch';
+      if (helperDigest !== undefined || Bun.env.THREADNOTE_NATIVE_SYSROOT_IDENTITY === 'manylinux2014-glibc2.17') {
+        const helper = path.join(runtime, helperName);
+        const info = yield* fs.stat(helper).pipe(Effect.orElseSucceed(() => undefined));
+        if (
+          typeof helperDigest !== 'string' ||
+          !/^[a-f0-9]{64}$/u.test(helperDigest) ||
+          info?.type !== 'File' ||
+          (info.mode & 0o7777) !== 0o700 ||
+          info.size === 0n ||
+          info.size > 64n * 1024n ||
+          (yield* fs.realPath(helper)) !== helper ||
+          (yield* sha256FileHex(helper)) !== helperDigest
+        ) {
+          failures.push('dist/runtime/linux-provider-launch does not match the GNU release file and digest');
+        }
+      } else if ((yield* fs.exists(runtime)) && (yield* fs.readDirectory(runtime)).includes(helperName)) {
+        failures.push('dist/runtime/linux-provider-launch is present without a GNU release digest');
+      }
     }
   }
 
