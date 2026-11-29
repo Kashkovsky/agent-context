@@ -592,10 +592,11 @@ jobs:
         run: >-
           bun --bun vitest run --config vitest.e2e.config.ts
           --reporter=default --reporter=json --outputFile=.context/installed-e2e/results.json
-      - name: Run one P11 TypeScript writer case on Windows x64
+      - name: Run one P11 TypeScript writer case on Windows
         if: >-
-          !cancelled() && steps.windows-extracted-release.outcome == 'success' && inputs.target == 'windows-x64' &&
-          runner.os == 'Windows' && runner.arch == 'X64' && github.event_name == 'pull_request' &&
+          !cancelled() && steps.windows-extracted-release.outcome == 'success' && runner.os == 'Windows' &&
+          ((inputs.target == 'windows-x64' && runner.arch == 'X64') ||
+          (inputs.target == 'windows-arm64' && runner.arch == 'ARM64')) && github.event_name == 'pull_request' &&
           github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository &&
           github.head_ref == '6.0.0' && github.base_ref == 'main'
         timeout-minutes: 5
@@ -603,6 +604,7 @@ jobs:
         env:
           WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
           WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: ${{ inputs.target }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           function File-Sha256($file) { (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() }
@@ -621,7 +623,9 @@ jobs:
             if ($progress.failureOrigin -cin @('deadline', 'cancelled', 'source', 'prerequisite', 'capacity', 'cleanup')) { $result.failureOrigin = $progress.failureOrigin }
             return $result
           }
-          $summary = [ordered]@{ version = 1; scope = 'partial-writer-fixture'; target = 'windows-x64-baseline'; status = 'failed'; stage = 'source'; productionQualified = $false }
+          $target = if ($env:WINDOWS_WRITER_TARGET -ceq 'windows-x64') { 'windows-x64-baseline' } else { $env:WINDOWS_WRITER_TARGET }
+          $summaryPath = ".context/installed-e2e/p11-${env:WINDOWS_WRITER_TARGET}-writer.json"
+          $summary = [ordered]@{ version = 1; scope = 'partial-writer-fixture'; target = $target; status = 'failed'; stage = 'source'; productionQualified = $false }
           New-Item -ItemType Directory -Force .context/installed-e2e | Out-Null
           try {
             $commit = git rev-parse HEAD
@@ -638,7 +642,7 @@ jobs:
             $asset = Join-Path $env:WINDOWS_SMOKE_RELEASE_DIR 'runtime\typescript'
             $metadata = Get-Content -LiteralPath $release -Raw | ConvertFrom-Json
             if ($metadata.sourceIdentity.commit -cne $commit -or $metadata.sourceIdentity.tree -cne $tree -or
-                $metadata.target -cne 'bun-windows-x64-baseline' -or $metadata.sourceIdentity.target -cne $metadata.target -or
+                $metadata.target -cne ('bun-' + $target) -or $metadata.sourceIdentity.target -cne $metadata.target -or
                 $metadata.typescriptNativeAsset.manifest -cne 'runtime/typescript/manifest.json') { throw 'Release source binding mismatch' }
             $summary.binarySha256 = File-Sha256 $binary
             $summary.releaseSha256 = File-Sha256 $release
@@ -712,9 +716,9 @@ jobs:
           } catch {
             # The stage and allowlisted results are the only diagnostics that leave the runner.
           } finally {
-            $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath .context/installed-e2e/p11-windows-x64-writer.json -Encoding utf8
+            $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $summaryPath -Encoding utf8
           }
-          if ($summary.status -cne 'partial-pass') { throw 'Windows x64 writer trial did not pass. Inspect the bounded installed E2E summary.' }
+          if ($summary.status -cne 'partial-pass') { throw "Windows writer trial did not pass on $target. Inspect the bounded installed E2E summary." }
           exit 0
       - name: Preserve installed E2E timings
         if: ${{ always() && !endsWith(inputs.target, '-musl') }}
