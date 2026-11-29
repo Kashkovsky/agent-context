@@ -3362,11 +3362,21 @@ describe('Java pinned runtime and preparation boundary', () => {
   );
 });
 
-it('refuses metadata-only Java platform rows without borrowing another platform image', () => {
+it('selects the Intel macOS Java image and refuses unpinned platforms', () => {
   const selected = vi.spyOn(nativePlatform, 'runtimeNativePlatformTarget');
   try {
+    selected.mockReturnValue('darwin-x64');
+    const intel = javaRuntime.javaRuntimePinsForHost();
+    expect(intel).toMatchObject({
+      platform: 'darwin-x64',
+      configurationDirectory: 'config_mac',
+      serverVersion: javaRuntimeQualification.serverVersion,
+      runtimeVersion: javaRuntimeQualification.runtimeVersion,
+      projectVersion: javaRuntimeQualification.projectVersion,
+    });
+    expect(intel?.runtimeSdkDigest).not.toBe(javaRuntimeQualification.runtimeSdkDigest);
+    expect(intel?.projectSdkDigest).not.toBe(javaRuntimeQualification.projectSdkDigest);
     for (const target of [
-      'darwin-x64',
       'linux-arm64',
       'linux-arm64-musl',
       'linux-x64-baseline',

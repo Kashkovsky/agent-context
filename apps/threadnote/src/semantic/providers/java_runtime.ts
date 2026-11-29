@@ -88,8 +88,59 @@ const JavaRuntimePlatform = Schema.Literals([
   'windows-x64-baseline',
 ]);
 // These source-owned rows are independent of the root qualification evidence ledger.
-// There are no vetted additional platform images to ship yet; absent rows always refuse.
-const javaRuntimePlatformArtifacts: Readonly<Record<string, unknown>> = Object.freeze({});
+const javaRuntimePlatformArtifacts: Readonly<Record<string, unknown>> = Object.freeze({
+  'darwin-x64': {
+    status: 'candidate-artifacts-verified',
+    artifacts: [
+      {
+        role: 'provider',
+        version: javaRuntimeQualification.serverVersion,
+        url: 'https://download.eclipse.org/jdtls/milestones/1.63.0/jdt-language-server-1.63.0-202610191322.tar.gz',
+        archiveSha256: 'b1f2abe0b3cccb462cf64fb4a5587c7d09df60cf8be7748b152cbd89d018bdc4',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/eclipse-jdtls/eclipse.jdt.ls/d98abba8f04cf041542d9ebb6df0d472a1395606/LICENSE',
+            sha256: '209fe24bf55677bbf81c2b0481c1403201fab57b3b4c609971eba4ec8162b99c',
+          },
+        ],
+      },
+      {
+        role: 'runtime-sdk',
+        version: javaRuntimeQualification.runtimeVersion,
+        url: 'https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/OpenJDK25U-jdk_x64_mac_hotspot_25.0.5_8.tar.gz',
+        archiveSha256: '32cd4d2151c91aa00d0fc911edfd05245ed40fa6b1aa894d5f35c928cd67a59d',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/openjdk/jdk25u/jdk-25.0.5%2B8/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+      {
+        role: 'project-sdk',
+        version: javaRuntimeQualification.projectVersion,
+        url: 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_mac_hotspot_21.0.13_9.tar.gz',
+        archiveSha256: '9aa1d1c17ae5467a022679e7e0af5c00797d94ac462ed1a46f4db07a8a34a6dd',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/openjdk/jdk21u/jdk-21.0.13%2B9/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+    ],
+    runtimePins: {
+      serverTreeDigest: javaRuntimeQualification.serverTreeDigest,
+      configurationDirectory: 'config_mac',
+      configurationDigest: 'ef14a9c422bf70693155e39063bf34eb57fb712c3445c3346241c513d7615e78',
+      runtimeSdkDigest: '173e7fededd0ea3545c3e74b7f4b9ef12a576c59232e38b949b1c9406f80fa56',
+      runtimeExecutableDigest: 'faf8f24ae8f76e76c08306ba547bf6e35c3bb100b200d593e2793f7b12ac249f',
+      projectSdkDigest: 'e11df572cbe2a2fb01a71191655993f55f1fbc4d960e2a61222832b0349e32c8',
+      projectExecutableDigest: 'd8551f4c11e53c003adeb7a8a0c0c203a09c506820953f7cd7409498a584fe42',
+    },
+    productionQualified: false,
+  },
+});
 /** Decode one reviewed source pin image without granting any process or writer capability. */
 export function selectJavaRuntimePlatformPins(platform: string | undefined, candidate: unknown) {
   if (!Schema.is(JavaRuntimePlatform)(platform)) return undefined;
