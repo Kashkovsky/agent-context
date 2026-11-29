@@ -17,6 +17,7 @@ export async function fixtureTool(
   manager: Pick<ManagerRuntime, 'environment' | 'home' | 'root'>,
   name: string,
   args: Record<string, unknown>,
+  options: {readonly allowCommittedReplacement?: boolean} = {},
 ) {
   const env: Record<string, string> = EffectRecord.fromEntries(
     EffectArray.map(DEFAULT_INHERITED_ENV_VARS, key => [key, '']),
@@ -63,7 +64,20 @@ export async function fixtureTool(
     await client.connect(transport);
     phase = 'tools-call';
     const result = await client.callTool({name, arguments: args});
-    if (result.isError) throw new Error('Fixture MCP returned an error result.');
+    const receipt = result.structuredContent;
+    if (
+      result.isError &&
+      !(
+        options.allowCommittedReplacement &&
+        name === 'remember_context' &&
+        typeof args.replaceUri === 'string' &&
+        isJsonObject(receipt) &&
+        receipt.memoryUri === args.replaceUri &&
+        receipt.mutationOutcome === 'canonical-committed' &&
+        receipt.recallReadiness === 'lexical-pending'
+      )
+    )
+      throw new Error('Fixture MCP returned an error result.');
     return result;
   } catch (cause) {
     throw new Error(
