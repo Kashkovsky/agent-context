@@ -168,7 +168,7 @@ jobs:
       - name: Install pinned native vector toolchain
         run: rustup toolchain install 1.89.0 --profile minimal
       - name: Provide the verified native TypeScript asset
-        # GNU hosts have a reviewed pin: the release stages runtime/typescript. Musl has none and builds without it.
+        # GNU hosts provision on the runner. The musl asset needs native musl userspace.
         if: matrix.libc == 'gnu'
         id: native-typescript
         timeout-minutes: 80
@@ -184,13 +184,29 @@ jobs:
         run: bun scripts/stage-native-typescript-release.ts
         env:
           THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR: ${{ steps.native-typescript.outputs.payload }}
+      - name: Construct and verify the native musl TypeScript asset
+        if: matrix.libc == 'musl'
+        id: musl-typescript
+        shell: bash
+        timeout-minutes: 80
+        env:
+          EXPECTED_HOST: linux-${{ matrix.architecture }}-musl
+          MATRIX_RUNNER: ${{ matrix.runner }}
+          THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER: '3'
+          MUSL_IMAGE: oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a
+        run: |
+          THREADNOTE_COMMIT="$(git rev-parse HEAD)"
+          export THREADNOTE_COMMIT
+          bash tools/ci/run-native-typescript-musl.sh
+          bash tools/ci/run-native-typescript-musl.sh release-payload
       - name: Build and load musl release at the preserved libc floor
         if: matrix.libc == 'musl'
         run: >-
           bun scripts/assemble-native-inference.ts --musl-container
-          --container-command-json '["bash","-ec","set -euo pipefail; bun run build:release; bun scripts/verify-native-vector-reader.ts --required; bun scripts/smoke-self-contained.ts; bun --bun vitest run --config vitest.e2e.config.ts apps/threadnote/test/e2e/local-bins.e2e.ts -t \"recalls saved memory|loads only the bundled\""]'
+          --container-command-json '["bash","-ec","set -euo pipefail; bun run build:release; dist/runtime/typescript/tsc --version; bun scripts/verify-native-vector-reader.ts --required; bun scripts/smoke-self-contained.ts; bun --bun vitest run --config vitest.e2e.config.ts apps/threadnote/test/e2e/local-bins.e2e.ts -t \"recalls saved memory|loads only the bundled\""]'
         env:
           THREADNOTE_BUILD_TARGET: ${{ matrix.target }}
+          THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR: ${{ steps.musl-typescript.outputs.payload }}
       - if: matrix.libc == 'gnu'
         run: ./dist/threadnote --version
       - name: Prepare strict doctor fixture

@@ -2,6 +2,14 @@
 set -euo pipefail
 umask 077
 
+if [ "${1:-}" = release-payload ]; then
+  root="$(mktemp -d "$RUNNER_TEMP/threadnote-typescript-musl-payload.XXXXXX")"
+  tar --no-same-owner -xpf "$RUNNER_TEMP/native-typescript-musl-evidence/native-typescript-construction.tar" \
+    -C "$root" payload
+  printf 'payload=%s\n' "$root/payload" >> "$GITHUB_OUTPUT"
+  exit
+fi
+
 if [ "${1:-}" = inside ]; then
   cd /workspace
   export GITHUB_OUTPUT=/work/outputs GITHUB_STEP_SUMMARY=/work/summary.md

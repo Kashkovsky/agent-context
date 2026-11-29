@@ -364,7 +364,10 @@ it('builds each native release once and qualifies its archive on the same runner
 
 it('executes musl extracted archives and their compiled harness inside the native musl container', () => {
   const consumer = releaseJobs.build;
-  expect(consumer?.if).toBeUndefined();
+  expect(consumer?.needs).toBe('musl-native');
+  expect(consumer?.if).toBe(
+    "${{ !cancelled() && (!endsWith(inputs.target, '-musl') || needs.musl-native.result == 'success') }}",
+  );
   expect(step(consumer, 'Extracted release and installed workflow lifecycle')?.if).toBe(
     `\${{ ${CONSUMER_GUARD} && !endsWith(inputs.target, '-musl') }}`,
   );
@@ -378,6 +381,8 @@ it('executes musl extracted archives and their compiled harness inside the nativ
   const builder = step(releaseJobs.build, 'Build musl payload at the preserved libc floor');
   expect(builder?.run).toContain('--musl-container');
   expect(builder?.run).not.toContain('--workflow-runtime');
+  expect(builder?.env?.THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR).toBe('${{ steps.musl-typescript.outputs.payload }}');
+  expect(builder?.env?.NATIVE_RELEASE_COMMAND_JSON).toContain('dist/runtime/typescript/tsc --version');
   const encoded = /--container-command-json '([^']+)'/u.exec(musl?.run ?? '')?.[1];
   expect(encoded).toBeDefined();
   const command = Schema.decodeUnknownSync(Schema.Array(Schema.String))(JSON.parse(encoded ?? 'null'));
@@ -556,7 +561,7 @@ it('provisions one shared native TypeScript asset job per pinned host and restor
       'native-asset-key': `\${{ needs.${leg.asset}.outputs.cache_key }}`,
     });
   }
-  // The Windows legs construct their own asset, and musl needs none.
+  // The Windows and musl legs provision their assets in the reusable release workflow.
   expect(jobs['self-contained-distribution']?.needs).toBe('bazel-plan');
   for (const [name, budget] of [
     ['bazel-shards', 60],
@@ -1048,7 +1053,7 @@ const UNSTAGED_COMPILED_BUILDS = new Map([
   ],
   ['publish-v4.6.0-recovery.yml linux bun run build', 'rebuilds the v4.6.0 tag, which predates the native asset'],
 ]);
-// Musl has no reviewed pin, so its container builds never stage the asset.
+// Musl provisions its reviewed payload from the native proof and checks it in the floor container.
 const MUSL_BUILD = /--musl-container/u;
 // Windows constructs on its tested image. Other reviewed hosts restore by the caller's exact key.
 const RELEASE_ASSET_RESTORE_ONLY = "${{ runner.os == 'Windows' && 'false' || 'true' }}";

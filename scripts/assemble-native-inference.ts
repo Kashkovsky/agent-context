@@ -1057,6 +1057,14 @@ export const runMuslBuildContainer = Effect.fn('nativeInference.muslContainer')(
   const workflowArguments = options.workflowRuntime
     ? muslWorkflowRuntimeArguments(Bun.env, yield* prepareMuslWorkflowSeccomp(checkoutRoot, scratch))
     : [];
+  const payloadInput = options.workflowRuntime ? undefined : Bun.env.THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR;
+  const payload = payloadInput ? yield* fs.realPath(payloadInput) : undefined;
+  if (payload && (EffectString.includes(':')(payload) || (yield* fs.stat(payload)).type !== 'Directory'))
+    throw new Error('The musl TypeScript construction payload must be a valid bind-mount directory.');
+  const payloadMount = '/tmp/threadnote-native-typescript';
+  const typescriptArguments = payload
+    ? ['--volume', `${payload}:${payloadMount}:ro`, '--env', `THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR=${payloadMount}`]
+    : [];
   const driver = path.join(scratch, 'run.mjs');
   yield* fs.writeFileString(
     driver,
@@ -1117,7 +1125,11 @@ bwrap --unshare-net --die-with-parent --ro-bind / / --tmpfs ${shellRoot} --dev /
     : ''
 }stage=requested-command
 bun ${shellDriver}
-`;
+${
+  payload
+    ? `stage=typescript-package-ownership\nchown -hRP ${runnerOwner()} ${shellLiteral(path.join(checkoutRoot, 'dist', 'runtime', 'typescript'))}\n`
+    : ''
+}`;
   yield* runCommandEffect(
     'docker',
     [
@@ -1125,6 +1137,7 @@ bun ${shellDriver}
       '--rm',
       '--init',
       ...workflowArguments,
+      ...typescriptArguments,
       '--volume',
       `${checkoutRoot}:${checkoutRoot}`,
       '--workdir',
