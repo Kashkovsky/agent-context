@@ -42,9 +42,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = x86_64
-          work="$(mktemp -d)"
-          seed='' box=''
-          trap 'if [ -n "$box" ]; then docker stop --time 2 "$box" >/dev/null || true; fi; if [ -n "$seed" ]; then docker rm "$seed" >/dev/null || true; fi; rm -rf "$work"' EXIT
+          work="$(mktemp -d "$RUNNER_TEMP/threadnote-gnu-root.XXXXXX")"
+          seed=''
+          trap 'if [ -n "$seed" ]; then docker rm "$seed" >/dev/null || true; fi; sudo rm -rf --one-file-system -- "$work"' EXIT
           git rev-parse 'HEAD^{tree}' | grep -Fx 52940c2bffa14f2ea392b4e44e5ca6b821a6fad4
           gh api repos/threadnote/threadnote/actions/artifacts/15319617883/zip > "$work/release.zip"
           (
@@ -70,34 +70,32 @@ jobs:
             printf '%s\n' '8f8c7dde3d8ee5484a71b2bbc2e89b1093538517b68f5ff6414da2ea83b7e425  node' | sha256sum -c -
           )
           image=quay.io/pypa/manylinux2014_x86_64@sha256:62eeff30ef134a85ec0f97109e008a319b0315ca5e8a6d754ee771556c02622a
+          rootfs="$work/rootfs"
+          mkdir "$rootfs"
+          root_magic="$(stat --file-system --format=%t "$rootfs")"
+          case "$root_magic" in ef53|58465342|9123683e|1021994) ;; *) echo "Unsupported root filesystem: $root_magic" >&2; exit 1 ;; esac
           seed="$(docker create --platform linux/amd64 "$image" /bin/true)"
-          box="$(docker run --rm --detach --init --network none --platform linux/amd64 \
-            --cap-add SYS_ADMIN --security-opt no-new-privileges \
-            --mount "type=bind,source=$work,target=/inputs,readonly" \
-            --mount "type=bind,source=$PWD,target=/repo,readonly" \
-            --mount type=volume,destination=/scratch "$image" sleep 180)"
-          docker exec "$box" mkdir /scratch/root
-          docker export "$seed" | docker exec -i "$box" tar -xf - -C /scratch/root
-          docker exec "$box" bash -ec '
-            mkdir /scratch/root/{inputs,repo}
-            for directory in proc inputs repo; do
-              mount --bind "/$directory" "/scratch/root/$directory"
-            done
-            mount --rbind /dev /scratch/root/dev
-          '
-          docker exec -i \
-            --env 'HELPER_SHA256=fa7798e4a351f6b7c829604bd38bf681f17e24643184e9348add4e079a24b669' \
-            "$box" chroot /scratch/root bash -se <<'FLOOR'
+          docker export "$seed" | sudo tar --extract --preserve-permissions --file=- --directory="$rootfs"
+          sudo chown root:root "$rootfs"
+          sudo chmod 0755 "$rootfs"
+          sudo mkdir -p "$rootfs"/{dev,proc,repo}
+          sudo install -d -m 700 -o 1000 -g 1000 "$rootfs"/work/{home,bin,bin/runtime}
+          sudo install -m 700 -o 1000 -g 1000 "$work/bun" "$work/node" "$rootfs/work/bin"
+          sudo install -m 700 -o 1000 -g 1000 "$work/runtime/linux-provider-launch" "$rootfs/work/bin/runtime"
+          sudo unshare --mount --propagation private --pid --net --fork --kill-child --mount-proc="$rootfs/proc" \
+            bash -ec '
+              mount --bind "$2" "$1/repo"
+              mount -o remount,bind,ro "$1/repo"
+              mount --bind /dev "$1/dev"
+              exec chroot "$1" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+                HELPER_SHA256=fa7798e4a351f6b7c829604bd38bf681f17e24643184e9348add4e079a24b669 bash -se
+            ' bash "$rootfs" "$PWD" <<'FLOOR'
           test "$(uname -m)" = x86_64
           test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
           uname -m
           getconf GNU_LIBC_VERSION
           groupadd --gid 1000 threadnote
           useradd --uid 1000 --gid 1000 --no-create-home --home-dir /work/home threadnote
-          install -d -m 700 -o 1000 -g 1000 /work/home /work/bin /work/bin/runtime
-          install -m 700 -o 1000 -g 1000 /inputs/bun /work/bin/bun
-          install -m 700 -o 1000 -g 1000 /inputs/node /work/bin/node
-          install -m 700 -o 1000 -g 1000 /inputs/runtime/linux-provider-launch /work/bin/runtime/linux-provider-launch
           printf '%s  /work/bin/runtime/linux-provider-launch\n' "$HELPER_SHA256" | sha256sum -c -
           cd /repo
           runuser -u threadnote -- env -i HOME=/work/home PATH=/work/bin:/usr/bin:/bin \
