@@ -715,6 +715,10 @@ jobs:
               $lastCli = $report.operations | Where-Object { $_.args -and $_.args[0] -ceq 'semantic' } | Select-Object -Last 1
               if ($null -ne $lastCli -and $lastCli.args[1] -cin @('setup', 'readiness', 'query', 'view', 'change')) {
                 $summary.lastCliOperation = $lastCli.args[1]
+                $viewAction = $lastCli.request.action
+                if ($lastCli.args[1] -ceq 'view' -and $viewAction -is [string] -and $viewAction -cin @('open', 'update', 'close')) {
+                  $summary.lastViewAction = $viewAction
+                }
                 $lastResult = $lastCli.canonical.status ?? $lastCli.canonical.state
                 if ($lastResult -cin @('configured', 'ok', 'accepted', 'ready', 'unavailable', 'unsupported', 'timeout', 'conflict', 'stale', 'invalid-request', 'admitted', 'applied', 'retired')) { $summary.lastCliResult = $lastResult }
                 if ($lastCli.args[1] -ceq 'change' -and $lastResult -ceq 'timeout' -and $lastCli.args[2] -cin @('prepare', 'status')) {
@@ -737,13 +741,54 @@ jobs:
                   $summary.lastChangeTimeout = $change
                 }
               }
-              $readiness = $report.providerChecks.navigation.branches | Where-Object { $_.operation -ceq 'explicit-saved-disk-readiness' } | Select-Object -First 1
+              $branches = $report.providerChecks.navigation.branches
+              $readiness = $branches | Where-Object { $_.operation -ceq 'explicit-saved-disk-readiness' } | Select-Object -First 1
               if ($null -ne $readiness) {
                 $observations = @($readiness.observations | Where-Object { $null -ne $_ })
                 $summary.readinessObservationCount = $observations.Count
                 if ($observations.Count -gt 0) {
                   $summary.readinessFirst = Readiness-ObservationSummary $observations[0]
                   $summary.readinessLast = Readiness-ObservationSummary $observations[-1]
+                }
+              }
+              if ($report.status -ceq 'failed') {
+                $bufferStage = ($branches | Where-Object { $_.operation -is [string] -and $_.operation -ceq 'owned-buffer-failure' } | Select-Object -First 1).stage
+                $bufferOpen = $branches | Where-Object { $_.operation -is [string] -and $_.operation -ceq 'owned-buffer-open' } | Select-Object -First 1
+                $bufferCloseFailure = $branches | Where-Object { $_.operation -is [string] -and $_.operation -ceq 'owned-buffer-close-failure' } | Select-Object -First 1
+                if ($null -ne $bufferStage -or $null -ne $bufferOpen -or $null -ne $bufferCloseFailure) {
+                  $buffer = [ordered]@{ failureStage = 'unobserved'; closeFailureRecorded = $null -ne $bufferCloseFailure }
+                  if ($bufferStage -is [string] -and $bufferStage -cin @('symbols', 'preview', 'disk-conservation', 'version-update', 'stale-version')) {
+                    $buffer.failureStage = $bufferStage
+                  } elseif ($null -ne $bufferCloseFailure) {
+                    $buffer.failureStage = 'close'
+                  } elseif ($bufferOpen.result.status -is [string] -and $bufferOpen.result.status -cne 'ok') {
+                    $buffer.failureStage = 'open'
+                  }
+                  $observedOperation = switch -CaseSensitive ($buffer.failureStage) {
+                    'open' { 'owned-buffer-open' }
+                    'symbols' { 'owned-buffer-symbols' }
+                    'preview' { 'owned-buffer-unapplied-preview' }
+                    'version-update' { 'owned-buffer-version-update' }
+                    'stale-version' { 'stale-buffer-version-refusal' }
+                    'close' { 'owned-buffer-close' }
+                  }
+                  if ($observedOperation) {
+                    $observed = $branches | Where-Object { $_.operation -is [string] -and $_.operation -ceq $observedOperation } | Select-Object -First 1
+                    $status = $observed.canonical.status ?? $observed.result.status
+                    if ($buffer.failureStage -ceq 'symbols' -and $null -eq $observed) {
+                      # The CLI result is stored before the branch waits for its paired MCP call.
+                      $symbolQuery = $report.operations | Where-Object {
+                        $_.args -and $_.args[0] -ceq 'semantic' -and $_.args[1] -ceq 'query' -and
+                        $_.request.view.kind -ceq 'buffer' -and $_.request.operation -ceq 'symbols'
+                      } | Select-Object -First 1
+                      $status = $symbolQuery.canonical.status
+                    }
+                    $mcpStatus = $observed.mcp.status
+                    $statuses = @('ok', 'unsupported', 'unavailable', 'timeout', 'cancelled', 'stale', 'conflict', 'invalid-request', 'invalid-cursor', 'budget-exceeded')
+                    if ($status -is [string] -and $status -cin $statuses) { $buffer.status = $status }
+                    if ($mcpStatus -is [string] -and $mcpStatus -cin $statuses) { $buffer.mcpStatus = $mcpStatus }
+                  }
+                  $summary.ownedBuffer = $buffer
                 }
               }
               if ($writer.status -cin @('admitting', 'admitted', 'observed-application', 'retired-terminal', 'retired-unapplied')) { $summary.writerStatus = $writer.status }
