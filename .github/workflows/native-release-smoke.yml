@@ -735,7 +735,11 @@ jobs:
                 }
               }
               if ($writer.status -cin @('admitting', 'admitted', 'observed-application', 'retired-terminal', 'retired-unapplied')) { $summary.writerStatus = $writer.status }
-              $summary.applyConfirmed = $writer.result.status -ceq 'applied'
+              $applyResult = $writer.result.status
+              if ($applyResult -is [string] -and $applyResult -cin @('applied', 'partial', 'conflict', 'indeterminate', 'invalid-request', 'unavailable', 'budget-exceeded')) {
+                $summary.applyResult = $applyResult
+              }
+              $summary.applyConfirmed = $summary.applyResult -ceq 'applied'
               $summary.retireConfirmed = $writer.retired -eq $true
               $summary.fixtureRetained = $report.cleanup.fixtureRetained -is [string]
               $summary.fixtureRemoved = $report.cleanup.fixtureRemoved -eq $true
