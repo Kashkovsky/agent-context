@@ -1117,8 +1117,8 @@ for (const language of ['go', 'rust'] as const) {
             const executableDigest = yield* sha256FileHex(executable);
             const pins = language === 'go' ? goRuntimePinsForHost() : rustRuntimePinsForHost();
             expect(executableDigest).toBe(pins?.providerExecutableDigest);
-            const sdkDigest = yield* semanticSdkDigest(sdk);
             const id = language === 'go' ? 'gopls' : 'rust-analyzer';
+            const sdkDigest = yield* semanticSdkDigest(sdk, id);
             const nativeCandidate = {executable, executableDigest, sdkDirectory: sdk, sdkTreeDigest: sdkDigest};
             yield* verifyNativeSemanticCandidate(nativeCandidate, id);
             const emptySdk = f.path.join(f.root, 'empty-sdk');
@@ -1542,7 +1542,7 @@ for (const language of ['go', 'rust'] as const) {
             expect(yield* f.fs.exists(f.path.join(projectDirectory, 'executed-sentinel'))).toBe(false);
             const closed = yield* session.close;
             expect(closed).toMatchObject({drained: true, graceful: true, stdioClosed: true});
-            expect(yield* semanticSdkDigest(sdk)).toBe(sdkDigest);
+            expect(yield* semanticSdkDigest(sdk, id)).toBe(sdkDigest);
           }).pipe(
             Effect.provide(Layer.mergeAll(io, commands, TestSystemInfoLayer)),
             Effect.provideService(ChildEnvironmentPolicy, {
@@ -1654,7 +1654,7 @@ for (const language of ['go', 'rust'] as const) {
               executable,
               executableDigest: yield* sha256FileHex(executable),
               sdkDirectory: sdk,
-              sdkTreeDigest: yield* semanticSdkDigest(sdk),
+              sdkTreeDigest: yield* semanticSdkDigest(sdk, language === 'go' ? 'gopls' : 'rust-analyzer'),
             };
             const coordinator = yield* makeSemanticCoordinator({
               enabled: true,

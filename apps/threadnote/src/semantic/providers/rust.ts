@@ -31,9 +31,18 @@ const linuxArm64RustRuntimePins = Object.freeze({
   // The verified SDK tree excludes the generated installer log.
   sdkTreeDigest: '1628d4a28ed74b865238ae631675acfbf6a30bd637f2fb18c503857dd00e603f',
 });
+// Exact rust-analyzer release source reproduced on Alpine 3.17.10 with the official Rust 1.99.1 SDK.
+const linuxArm64MuslRustRuntimePins = Object.freeze({
+  provider: 'rust-analyzer' as const,
+  providerExecutableDigest: 'c2a3f89dd80d3e276018dba912fb3a9097fa116e4a27b717403860269c85d46c',
+  rustcExecutableDigest: '35a879b4fa3ec835098cb29c139528f88186a302ce1241e754121fb5c40e3a3b',
+  cargoExecutableDigest: '5c5889213da0b609180454ac680cd9a48ce2c13b14717c1c023a4a1db0d84a95',
+  sdkTreeDigest: '92faa7fad16df9fe328c0b040752355306d7f99c4226625acc875df88d01789f',
+});
 export function rustRuntimePinsForHost() {
   const target = runtimeNativePlatformTarget();
   if (target === 'linux-arm64') return linuxArm64RustRuntimePins;
+  if (target === 'linux-arm64-musl') return linuxArm64MuslRustRuntimePins;
   return target === 'darwin-arm64' ? darwinArm64RustRuntimePins : undefined;
 }
 const fail = () => LspFault.make({code: 'prerequisite'});

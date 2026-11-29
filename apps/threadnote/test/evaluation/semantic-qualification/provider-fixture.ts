@@ -112,9 +112,9 @@ export const ProviderInputs = Schema.Union([
 ]);
 export type ProviderInputs = typeof ProviderInputs.Type;
 const hash = (value: Uint8Array | string) => createHash('sha256').update(value).digest('hex');
-const tree = (directory: string, sdk = false) =>
+const tree = (directory: string, sdk: boolean | 'rust-analyzer' = false) =>
   Effect.runPromise(
-    (sdk ? semanticSdkDigest(directory) : semanticTreeDigest(directory)).pipe(
+    (sdk ? semanticSdkDigest(directory, sdk === true ? undefined : sdk) : semanticTreeDigest(directory)).pipe(
       // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Standalone Promise boundary owns the complete byte-verification program and its narrow services.
       Effect.provide(Layer.merge(BunServices.layer, cryptoLayer)),
     ),
@@ -153,7 +153,7 @@ export async function readProviderInputs(file: string) {
         expected,
         'Pinned Rust ' + tool + ' bytes',
       );
-    assert.equal(await tree(input.sdkDirectory, true), input.sdkTreeDigest, 'Complete Rust SDK tree');
+    assert.equal(await tree(input.sdkDirectory, 'rust-analyzer'), input.sdkTreeDigest, 'Complete Rust SDK tree');
     assert.ok(
       EffectArray.every(
         ['rust-analyzer-source-mit', 'rust-analyzer-source-apache', 'rust-sdk-copyright', 'cargo-third-party'],
