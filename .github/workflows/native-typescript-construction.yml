@@ -1,6 +1,6 @@
 name: Native TypeScript construction
 
-# This temporary branch runs one packaged GNU x64 Python writer case.
+# This temporary branch checks the native GNU x64 Go prerequisite.
 on:
   push:
     branches: [codex/threadnote-6-p11-gnu-x64-construction]
@@ -14,208 +14,84 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  python-writer:
-    name: Check the native GNU x64 Python writer
+  go-prerequisite:
+    name: Check the native GNU x64 Go prerequisite
     if: >-
       github.repository == 'threadnote/threadnote' &&
       github.event_name == 'push' &&
       github.ref == 'refs/heads/codex/threadnote-6-p11-gnu-x64-construction' &&
       !github.event.deleted
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 10
     steps:
-      - name: Check out the verified release source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 24d32aea71fe087a77abd96661f6e8173c944697
-          persist-credentials: false
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.4
-      - name: Install exact dependencies
-        timeout-minutes: 3
-        run: bun install --frozen-lockfile --ignore-scripts
-      - name: Run the existing Python writer on packaged glibc 2.17
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Reproduce and verify Go and gopls on glibc 2.17
         run: |
           set -euo pipefail
+          umask 077
           test "$(uname -m)" = x86_64
-          work="$(mktemp -d "$RUNNER_TEMP/threadnote-gnu-root.XXXXXX")"
-          seed=''
-          trap 'if [ -n "$seed" ]; then docker rm "$seed" >/dev/null || true; fi; sudo rm -rf --one-file-system -- "$work"' EXIT
-          test "$(git rev-parse HEAD)" = 24d32aea71fe087a77abd96661f6e8173c944697
-          git rev-parse 'HEAD^{tree}' | grep -Fx 52940c2bffa14f2ea392b4e44e5ca6b821a6fad4
-          gh api repos/threadnote/threadnote/actions/artifacts/15319617883/zip > "$work/release.zip"
-          (
-            cd "$work"
-            printf '%s\n' 'b8eb25e5c816326af81571b85f6d1dbc79a5eddf9f10effe5ed0315da0fe0e34  release.zip' | sha256sum -c -
-            unzip -q release.zip threadnote-linux-x64.tar.gz threadnote-linux-x64.tar.gz.sha256
-            sha256sum -c threadnote-linux-x64.tar.gz.sha256
-            tar -xf threadnote-linux-x64.tar.gz ./release.json ./runtime/linux-provider-launch
-            test "$(jq -er '.sourceIdentity.commit' release.json)" = 24d32aea71fe087a77abd96661f6e8173c944697
-            test "$(jq -er '.sourceIdentity.tree' release.json)" = 52940c2bffa14f2ea392b4e44e5ca6b821a6fad4
-            test "$(jq -er '.sourceIdentity.target' release.json)" = bun-linux-x64-baseline
-            test "$(stat -c '%a' runtime/linux-provider-launch)" = 700
-            helper_sha="$(jq -er '.nativeProviderLauncherSha256' release.json)"
-            test "$helper_sha" = fa7798e4a351f6b7c829604bd38bf681f17e24643184e9348add4e079a24b669
-            printf '%s  runtime/linux-provider-launch\n' "$helper_sha" | sha256sum -c -
-            curl -fsSLo bun.zip --proto '=https' --proto-redir '=https' --retry 1 --max-time 90 \
-              https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64-baseline.zip
-            printf '%s\n' 'e0446eb55995772eb9894bebae9a6be368d985a8b9271ee124486f9946eedd76  bun.zip' | sha256sum -c -
-            unzip -qp bun.zip bun-linux-x64-baseline/bun > bun
-            curl -fsSLo node.tar.xz --proto '=https' --proto-redir '=https' --retry 1 --max-time 90 \
-              https://unofficial-builds.nodejs.org/download/release/v24.19.0/node-v24.19.0-linux-x64-glibc-217.tar.xz
-            printf '%s\n' '0f4d977d7e0b25266f7bfe1fbfa3940aeb328fcb25e3d9a19fdbaac56669047a  node.tar.xz' | sha256sum -c -
-            tar -xOf node.tar.xz node-v24.19.0-linux-x64-glibc-217/bin/node > node
-            tar -xOf node.tar.xz node-v24.19.0-linux-x64-glibc-217/LICENSE > node-LICENSE.txt
-            printf '%s\n' '8f8c7dde3d8ee5484a71b2bbc2e89b1093538517b68f5ff6414da2ea83b7e425  node' | sha256sum -c -
-            printf '%s\n' '148eacf7863ef4329224a29398623077200a27194aa075569faf4a0a85566ca5  node-LICENSE.txt' | sha256sum -c -
-            curl -fsSLo basedpyright.whl --proto '=https' --proto-redir '=https' --retry 1 --max-time 90 \
-              https://files.pythonhosted.org/packages/de/53/0031b22e118264a57a3b64dfc0c8f0659b81af5bccd419ac62933013c601/basedpyright-1.40.2-py3-none-any.whl
-            printf '%s\n' '3a53aeb93a86675ded0e12bc27bd8476c1742356de07ad8cab67bff18110c690  basedpyright.whl' | sha256sum -c -
-            unzip -q basedpyright.whl 'basedpyright/*' 'basedpyright-1.40.2.dist-info/licenses/LICENSE.txt'
-            mv basedpyright-1.40.2.dist-info/licenses/LICENSE.txt basedpyright-LICENSE.txt
-            printf '%s\n' '3ff64ca89ba46d04a7e8410955f20fb5e02d6b76d9a76f92e57bf43c95635c33  basedpyright/dist/pyright-langserver.js' \
-              'f7c936bc43f132b08497ac952e9376cbc102e5eedb4bf6ec902ea8442bd9c68d  basedpyright-LICENSE.txt' | sha256sum -c -
-          )
-          image=quay.io/pypa/manylinux2014_x86_64@sha256:62eeff30ef134a85ec0f97109e008a319b0315ca5e8a6d754ee771556c02622a
-          rootfs="$work/rootfs"
-          mkdir "$rootfs"
-          root_magic="$(stat --file-system --format=%t "$rootfs")"
-          case "$root_magic" in ef53|58465342|9123683e|1021994) ;; *) echo "Unsupported root filesystem: $root_magic" >&2; exit 1 ;; esac
-          seed="$(docker create --platform linux/amd64 "$image" /bin/true)"
-          docker export "$seed" | sudo tar --extract --preserve-permissions --file=- --directory="$rootfs"
-          sudo chown root:root "$rootfs"
-          sudo chmod 0755 "$rootfs"
-          sudo mkdir -p "$rootfs"/{dev,proc,repo}
-          sudo install -d -m 700 -o 1000 -g 1000 "$rootfs"/work/{home,bin,candidate,python,proof}
-          sudo install -m 700 -o 1000 -g 1000 "$work/bun" "$work/node" "$rootfs/work/bin"
-          sudo install -m 600 -o 1000 -g 1000 "$work/node-LICENSE.txt" "$work/basedpyright-LICENSE.txt" "$rootfs/work/python"
-          sudo cp -R "$work/basedpyright" "$rootfs/work/python"
-          sudo chown -hR 1000:1000 "$rootfs/work/python"
-          sudo tar -xpf "$work/threadnote-linux-x64.tar.gz" --no-same-owner -C "$rootfs/work/candidate"
-          sudo chown -hR 1000:1000 "$rootfs/work/candidate"
-          binary_sha="$(sudo sha256sum "$rootfs/work/candidate/threadnote" | cut -d' ' -f1)"
-          release_sha="$(sudo sha256sum "$rootfs/work/candidate/release.json" | cut -d' ' -f1)"
-          jq -n --arg binary "$binary_sha" --arg release "$release_sha" '{
-            binary: "/work/candidate/threadnote", binarySha256: $binary, releaseSha256: $release,
-            sourceCommit: "24d32aea71fe087a77abd96661f6e8173c944697", sourceTree: "52940c2bffa14f2ea392b4e44e5ca6b821a6fad4"
-          }' > "$work/candidate.json"
-          cat > "$work/inputs.json" <<'INPUTS'
-          {
-            "version": 1,
-            "language": "python",
-            "runtimeVersion": "24.19.0",
-            "runtime": "/work/bin/node",
-            "runtimeDigest": "8f8c7dde3d8ee5484a71b2bbc2e89b1093538517b68f5ff6414da2ea83b7e425",
-            "serverDirectory": "/work/python/basedpyright",
-            "serverTreeDigest": "4c5cb52ea59fd5979870bfcbb58d83d3198ba42f34680f0e1580305e8048ea50",
-            "notices": [
-              {"component":"basedpyright-1.40.2","file":"/work/python/basedpyright-LICENSE.txt","sha256":"f7c936bc43f132b08497ac952e9376cbc102e5eedb4bf6ec902ea8442bd9c68d"},
-              {"component":"node-24.19.0","file":"/work/python/node-LICENSE.txt","sha256":"148eacf7863ef4329224a29398623077200a27194aa075569faf4a0a85566ca5"}
-            ]
-          }
-          INPUTS
-          sudo install -m 600 -o 1000 -g 1000 "$work/candidate.json" "$work/inputs.json" "$rootfs/work/proof"
-          isolation_exit=0
-          {
-            sudo unshare --mount --propagation private --pid --net --fork --kill-child --mount-proc="$rootfs/proc" \
-              bash -ec '
-                mount --bind "$2" "$1/repo"
-                mount -o remount,bind,ro "$1/repo"
-                for device in null zero random urandom; do
-                  touch "$1/dev/$device"
-                  mount --bind "/dev/$device" "$1/dev/$device"
-                done
-                exec setpriv --no-new-privs chroot "$1" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-                  HELPER_SHA256=fa7798e4a351f6b7c829604bd38bf681f17e24643184e9348add4e079a24b669 bash -se
-              ' bash "$rootfs" "$PWD" <<'FLOOR' || isolation_exit=$?
-          test "$(uname -m)" = x86_64
-          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
-          groupadd --gid 1000 threadnote
-          useradd --uid 1000 --gid 1000 --no-create-home --home-dir /work/home threadnote
-          printf '%s  /work/candidate/runtime/linux-provider-launch\n' "$HELPER_SHA256" | sha256sum --status -c -
-          cd /repo
-          runuser -u threadnote -- env -i HOME=/work/home TMPDIR=/tmp PATH=/work/bin:/usr/local/bin:/usr/bin:/bin \
-            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/repo bash -se <<'OWNER'
-          test "$(id -u):$(id -g):$(id -G)" = 1000:1000:1000
-          test "$(bun --version)" = 1.4.4
-          test "$(node --version)" = v24.19.0
-          /work/candidate/threadnote --version >/dev/null
-          writer_exit=0
-          timeout 230 bun scripts/qualify-semantic-providers.ts \
-            --candidate-manifest /work/proof/candidate.json \
-            --provider-inputs /work/proof/inputs.json \
-            --writer-fixture --output /work/proof/receipt.json >/dev/null 2>&1 || writer_exit=$?
-          WRITER_EXIT="$writer_exit" timeout 10 bun --eval '
-            import {runtimeReadBoundedStableRegularFile} from "@threadnote/platform/system";
-            import {sha256HexSync} from "@threadnote/platform/sha256";
-
-            const writerExit = Number(Bun.env.WRITER_EXIT);
-            const token = value => typeof value === "string" && /^[a-z0-9-]{1,80}$/u.test(value) ? value : null;
-            const hex = (value, length) =>
-              typeof value === "string" && value.length === length && !/[^a-f0-9]/u.test(value) ? value : null;
-            const boolean = value => typeof value === "boolean" ? value : null;
-            try {
-              const bytes = await runtimeReadBoundedStableRegularFile("/work/proof/receipt.json", 1024 * 1024);
-              const receipt = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(bytes));
-              if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) throw Error("Invalid receipt");
-              const startup = receipt.providerChecks?.navigation?.branches?.[0]?.observations?.at(-1)?.progress;
-              const source = receipt.candidate;
-              const provider = receipt.provider?.artifact;
-              const cleanup = receipt.cleanup;
-              const writerRecords = receipt.writerRecords;
-              console.log(JSON.stringify({
-                status: token(receipt.status), branch: token(receipt.branch),
-                fullScenarioQualified: boolean(receipt.fullScenarioQualified), receiptSha256: sha256HexSync(bytes), writerExit,
-                floor: {architecture: "x86_64", libc: "glibc 2.17"},
-                source: {
-                  sourceCommit: hex(source?.sourceCommit, 40), sourceTree: hex(source?.sourceTree, 40),
-                  binarySha256: hex(source?.binarySha256, 64), releaseSha256: hex(source?.releaseSha256, 64)
-                },
-                provider: {
-                  runtimeDigest: hex(provider?.input?.runtimeDigest, 64),
-                  serverTreeDigest: hex(provider?.input?.serverTreeDigest, 64)
-                },
-                inputsSha256: hex(provider?.manifestSha256, 64),
-                startup: {state: token(startup?.state), stage: token(startup?.stage), failureOrigin: token(startup?.failureOrigin)},
-                onlyExpectedAuthoredSourceChanges: boolean(receipt.checks?.onlyExpectedAuthoredSourceChanges),
-                writerRetired: Array.isArray(writerRecords) && writerRecords.length > 0 && writerRecords.every(record => record?.retired === true),
-                cleanup: {
-                  mcpCloseCompleted: boolean(cleanup?.mcpCloseCompleted),
-                  mcpCloseObserved: boolean(cleanup?.mcpCloseObserved),
-                  ownedProcessesGone: boolean(cleanup?.ownedProcessesGone),
-                  semanticDrained: boolean(cleanup?.semantic?.drained),
-                  admissionResolved: boolean(cleanup?.semantic?.admission?.resolved),
-                  endpointsReleased: boolean(cleanup?.semantic?.endpointsReleased),
-                  fixtureRemoved: boolean(cleanup?.fixtureRemoved)
-                }
-              }));
-            } catch {
-              console.log(JSON.stringify({status: "failed", phase: "receipt-unavailable", writerExit}));
-            }
-          '
-          OWNER
-          FLOOR
-          } > "$work/projected.json" 2>/dev/null
-          summary="$RUNNER_TEMP/p11-gnu-x64-python-writer.json"
-          if [ "$isolation_exit" -ne 0 ] || [ "$(wc -c < "$work/projected.json")" -gt 4096 ] ||
-            ! jq -ce -s 'select(length == 1 and (.[0] | type == "object")) | .[0]' "$work/projected.json" > "$summary" 2>/dev/null; then
-            jq -n --argjson isolationExit "$isolation_exit" '{status:"failed",phase:"before-receipt",isolationExit:$isolationExit}' > "$summary"
-          fi
-          cat "$summary"
+          test "$(docker version --format '{{.Server.Arch}}')" = amd64
+          work="$(mktemp -d "$RUNNER_TEMP/threadnote-gnu-go.XXXXXX")"
+          trap 'chmod -R u+w "$work"; rm -r -- "$work"' EXIT
+          cd "$work"
+          mkdir sdk home build module-deps
+          sdk_sha=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40
+          go_sha=5f5eb6d0b2fb6aa0bb5d5f8c5f1c944e0de955c925f0111af92a9d8f79680b5b
+          gopls_sha=a8829565dffd1021b712ec40e26c6152f94786236b544633ffdf8b0a432bbc7c
+          module_sha=a6e8f2c45e4c561d2322ef15088b20afd9ba08cf8b0b51077ad510591528fed2
+          curl -fsSLo go.tar.gz --proto '=https' --proto-redir '=https' --retry 2 --max-time 120 \
+            https://go.dev/dl/go1.27.3.linux-amd64.tar.gz
+          test "$(wc -c < go.tar.gz)" -eq 70588678
+          printf '%s  go.tar.gz\n' "$sdk_sha" | sha256sum --status -c -
+          tar -xf go.tar.gz -C sdk
+          go="$work/sdk/go/bin/go"
+          printf '%s  %s\n' "$go_sha" "$go" | sha256sum --status -c -
+          export HOME="$work/home" GOPATH="$work/gopath" GOCACHE="$work/cache" GOMODCACHE="$work/modules"
+          export GOTOOLCHAIN=local GOENV=off GOWORK=off GOTELEMETRY=off GOMAXPROCS=4
+          export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+          export GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0
+          cd build
+          "$go" mod download -json golang.org/x/tools/gopls@v0.24.0 > "$work/module.json"
           jq -e '
-            .writerExit == 2 and .status == "passed" and .fullScenarioQualified == false and
-            .writerRetired and .onlyExpectedAuthoredSourceChanges and
-            (.cleanup | all(.[]; . == true))
-          ' "$summary" > /dev/null
-      - name: Retain the bounded Python writer result
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: p11-gnu-x64-python-writer
-          path: ${{ runner.temp }}/p11-gnu-x64-python-writer.json
-          if-no-files-found: ignore
-          retention-days: 14
+            .Path == "golang.org/x/tools/gopls" and .Version == "v0.24.0" and
+            .Sum == "h1:nPO/LffYa4sP62Ueuema5PPnZPGaZjGl+vZGvbTek4g=" and
+            .GoModSum == "h1:abHXJMs6FnwH1z/R1GrYVo/TBfxyDbSFMCKakBQURg0=" and
+            .Origin.Hash == "1f9922d1dcc5836d5c5bcb552c8fed230f885372"
+          ' "$work/module.json" >/dev/null
+          printf '%s  %s\n' "$module_sha" "$GOMODCACHE/cache/download/golang.org/x/tools/gopls/@v/v0.24.0.zip" \
+            | sha256sum --status -c -
+          (
+            cd "$GOMODCACHE/golang.org/x/tools/gopls@v0.24.0"
+            printf '%s\n' \
+              '35fa573842693c872d1f8f0a765f20110d2fcebbc65b4ae63d76e8a462c6b3af  go.mod' \
+              '7af6c5332302aed8c84992ed0752ee4e74bb4af5e132caff4dee2171c684c22b  go.sum' | sha256sum --status -c -
+            cp go.mod go.sum "$work/module-deps"
+            cd "$work/module-deps"
+            "$go" mod download all > "$work/module-download.log" 2>&1
+            "$go" mod verify >/dev/null
+          )
+          # A versioned install also reads deprecation metadata from the local module cache.
+          GOPROXY="file://$GOMODCACHE/cache/download" GOSUMDB=off \
+            "$go" install -trimpath -buildvcs=false golang.org/x/tools/gopls@v0.24.0
+          printf '%s  %s\n' "$gopls_sha" "$GOPATH/bin/gopls" | sha256sum --status -c -
+          image=quay.io/pypa/manylinux2014_x86_64@sha256:62eeff30ef134a85ec0f97109e008a319b0315ca5e8a6d754ee771556c02622a
+          docker run --quiet --rm --platform linux/amd64 --network none --read-only \
+            --mount "type=bind,src=$work/sdk/go,dst=/sdk,readonly" \
+            --mount "type=bind,src=$GOPATH/bin/gopls,dst=/gopls,readonly" \
+            -e GOENV=off -e GOTOOLCHAIN=local -e GOTELEMETRY=off "$image" bash -ec '
+              test "$(uname -m)" = x86_64
+              test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
+              /sdk/bin/go version
+              /gopls version -json
+            ' > "$work/floor-versions.txt"
+          test "$(sed -n '1p' "$work/floor-versions.txt")" = 'go version go1.27.3 linux/amd64'
+          tail -n +2 "$work/floor-versions.txt" | jq -e '
+            .GoVersion == "go1.27.3" and .Main.Version == "v0.24.0" and
+            .Main.Sum == "h1:nPO/LffYa4sP62Ueuema5PPnZPGaZjGl+vZGvbTek4g=" and
+            any(.Settings[]; .Key == "GOAMD64" and .Value == "v1") and
+            any(.Settings[]; .Key == "CGO_ENABLED" and .Value == "0")
+          ' >/dev/null
+          jq -cn --arg sdk "$sdk_sha" --arg go "$go_sha" --arg gopls "$gopls_sha" --arg module "$module_sha" '{
+            architecture: "x86_64", libc: "glibc 2.17", goVersion: "go1.27.3", goplsVersion: "v0.24.0",
+            sdkArchiveSha256: $sdk, goSha256: $go, goplsSha256: $gopls, moduleZipSha256: $module,
+            moduleSourceCommit: "1f9922d1dcc5836d5c5bcb552c8fed230f885372"
+          }'
