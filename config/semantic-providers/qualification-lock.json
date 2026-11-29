@@ -203,10 +203,10 @@
         },
         {
           "kind": "private-source-overlay",
-          "sha256": "294a3396080820b44e223d741eb040dfbd2d4c9b36855497f7df6ccdaaebacee",
+          "sha256": "7fb6b2515af4d314c98c0010b96b8980a6849a161fa4a470a41663e972f48bac",
           "sourceCommit": "3e9236361fa97a9e6c685f4833ac457ae2d8c50a",
           "sourceTree": "2a322d5d8eefb3b2f295c5ed6398de7237f6249a",
-          "overlaySha256": "3ec77e4026b698c701b60fe34238a9ac83eaa73ad33679430fb3bafcef5e607d"
+          "overlaySha256": "48f5fb06e0ba3b505b3633077cf6670c652c28e594309e259a5248412c87dae0"
         },
         {
           "kind": "private-source-overlay",

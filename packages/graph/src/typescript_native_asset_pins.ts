@@ -24,7 +24,8 @@ export const nativeTypeScriptAssetPins = {
     // 45657551541 of reviewed commit 2ed43b880, job "Native TypeScript asset · linux-x64". The earlier pin came from
     // the ubuntu-26.04 image that ubuntu-latest selected on 2026-11-20 and never matched an ubuntu-24.04 build.
     {host: 'linux-x64', sha256: '0faa85f91e05a506f9a5d61ce643a565960d3e332d55aeb2c28bdbf6372af026'},
-    {host: 'linux-arm64', sha256: '294a3396080820b44e223d741eb040dfbd2d4c9b36855497f7df6ccdaaebacee'},
+    // The static GNU ARM64 construction reproduced and passed the native glibc 2.17 protocol probes.
+    {host: 'linux-arm64', sha256: '7fb6b2515af4d314c98c0010b96b8980a6849a161fa4a470a41663e972f48bac'},
     // Trusted construction run 46254516220 at 5313efe2. Both compilers also ran on the Alpine 3.17.10 floor.
     {host: 'linux-x64-musl', sha256: '3bcac77c045b51adb2abf49fdcdd58794812d375b0158de5dbde4758ca6bbbba'},
     {host: 'linux-arm64-musl', sha256: '995e184ec33fa6533ff657804e436e070412c96ec5b17c63ca04d2e17091f634'},

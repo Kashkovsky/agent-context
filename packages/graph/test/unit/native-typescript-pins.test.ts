@@ -38,13 +38,14 @@ describe('native TypeScript reviewed-binary admission', () => {
       target: 'linux-arm64-musl',
       pinned: MUSL_ARM64,
       foreign: MUSL_X64,
-      gnu: '294a3396080820b44e223d741eb040dfbd2d4c9b36855497f7df6ccdaaebacee',
+      gnu: '7fb6b2515af4d314c98c0010b96b8980a6849a161fa4a470a41663e972f48bac',
     },
   ])('binds the reviewed musl $arch compiler to its libc and CPU', ({arch, target, pinned, foreign, gnu}) => {
     const manifest = (sha256: string) => ({sha256, executable: 'tsc'});
     expect(nativeTypeScriptManifestPinFailure(manifest(pinned), 'linux', arch, target)).toBeUndefined();
     expect(nativeTypeScriptManifestPinFailure(manifest(foreign), 'linux', arch, target)).toBe('manifest-binary');
     expect(nativeTypeScriptManifestPinFailure(manifest(gnu), 'linux', arch, target)).toBe('manifest-binary');
+    expect(nativeTypeScriptManifestPinFailure(manifest(gnu), 'linux', arch)).toBeUndefined();
     expect(nativeTypeScriptManifestPinFailure(manifest(pinned), 'linux', arch)).toBe('manifest-binary');
   });
 
