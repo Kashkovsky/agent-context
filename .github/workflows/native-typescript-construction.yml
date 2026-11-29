@@ -1,153 +1,146 @@
 name: Native TypeScript construction
 
-# Use this temporary branch to collect unreviewed GNU x64 construction evidence.
+# This temporary branch checks the packaged GNU x64 provider launcher.
 on:
   push:
     branches: [codex/threadnote-6-p11-gnu-x64-construction]
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
   group: native-typescript-construction-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  BUN_VERSION: 1.4.4
-
 jobs:
-  construct:
-    name: Construct native TypeScript · ${{ matrix.host }}
+  launch:
+    name: Check native GNU x64 provider launch
     if: >-
       github.repository == 'threadnote/threadnote' &&
       github.event_name == 'push' &&
       github.ref == 'refs/heads/codex/threadnote-6-p11-gnu-x64-construction' &&
       !github.event.deleted
-    runs-on: ${{ matrix.os }}
-    # Above the 80-minute construction step: a step bound must never exceed its job bound.
-    timeout-minutes: 100
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-24.04, host: linux-x64}
-    defaults:
-      run:
-        shell: bash
-    env:
-      THREADNOTE_COMMIT: ${{ github.sha }}
-      # Cold runners need more than the local deadlines: the 30 s Git checkout cap failed on darwin-x64. The builder
-      # bounds this to 1-4 and the summary records it; the step and job timeouts remain the outer limits.
-      THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER: '3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
     steps:
-      - name: Check out the Threadnote source under test
+      - name: Check out the verified release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.THREADNOTE_COMMIT }}
+          ref: f789dd2f7ea8be206bbb54032783d54e1a484549
           persist-credentials: false
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: ${{ env.BUN_VERSION }}
+          bun-version: 1.4.4
       - name: Install exact dependencies
-        timeout-minutes: 10
-        run: bun install --frozen-lockfile
-      - name: Resolve pinned construction inputs from the recipe
-        id: inputs
-        timeout-minutes: 2
+        timeout-minutes: 3
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Verify and exercise the packaged launcher on glibc 2.17
         env:
-          EXPECTED_HOST: ${{ matrix.host }}
-        run: bun tools/ci/native-typescript-construction.ts inputs
-      - name: Acquire the source, download the Go archive and prepare the asset
-        # The three bounded steps live in the shared action, also used by CI asset provisioning on a cache miss.
-        timeout-minutes: 80
-        uses: ./.github/actions/native-typescript-construct
-        with:
-          repository: ${{ steps.inputs.outputs.repository }}
-          commit: ${{ steps.inputs.outputs.commit }}
-          tree: ${{ steps.inputs.outputs.tree }}
-          source: ${{ steps.inputs.outputs.source }}
-          archive: ${{ steps.inputs.outputs.archive }}
-          archive-url: ${{ steps.inputs.outputs.archive_url }}
-          archive-size: ${{ steps.inputs.outputs.archive_size }}
-          private-root: ${{ steps.inputs.outputs.private_root }}
-          repository-root: ${{ steps.inputs.outputs.repository_root }}
-          evidence: ${{ steps.inputs.outputs.evidence }}
-          deadline-multiplier: ${{ env.THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER }}
-      - name: Locate the constructed payload and prepared asset
-        id: output
-        env:
-          EVIDENCE: ${{ steps.inputs.outputs.evidence }}
-        run: bun tools/ci/native-typescript-construction.ts locate
-      - name: Verify the construction payload and prepared asset
-        timeout-minutes: 10
-        env:
-          PAYLOAD: ${{ steps.output.outputs.payload }}
-          PREPARED: ${{ steps.output.outputs.prepared }}
-          EVIDENCE: ${{ steps.inputs.outputs.evidence }}
-        run: |
-          set -euo pipefail
-          bun tools/semantic/build-typescript-native.ts --verify-construction "$PAYLOAD" > "$EVIDENCE/verify-construction.json"
-          bun tools/semantic/build-typescript-native.ts --verify-prepared "$PREPARED" > "$EVIDENCE/verify-prepared.json"
-          cat "$EVIDENCE/verify-construction.json" "$EVIDENCE/verify-prepared.json"
-      - name: Run the verified compiler on native GNU x64 glibc 2.17
-        timeout-minutes: 5
-        env:
-          PREPARED: ${{ steps.output.outputs.prepared }}
-          EVIDENCE: ${{ steps.inputs.outputs.evidence }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = x86_64
-          expected="$(jq -er '.binarySha256' "$EVIDENCE/verify-prepared.json")"
-          docker run --rm --network none --platform linux/amd64 \
-            --mount "type=bind,source=$PREPARED/tsc,target=/tsc,readonly" \
-            --env "EXPECTED_TSC_SHA256=$expected" \
-            quay.io/pypa/manylinux2014_x86_64@sha256:62eeff30ef134a85ec0f97109e008a319b0315ca5e8a6d754ee771556c02622a \
-            bash -euc '
-              arch="$(uname -m)"
-              libc="$(getconf GNU_LIBC_VERSION)"
-              test "$arch" = x86_64
-              test "$libc" = "glibc 2.17"
-              printf "%s  /tsc\n" "$EXPECTED_TSC_SHA256" | sha256sum -c -
-              version="$(/tsc --version)"
-              test "$version" = "Version 7.1.0-beta"
-              printf "%s\n" "$arch" "$libc" "$version"
-            '
-      - name: Archive payload and prepared together and verify the extracted copy
-        timeout-minutes: 10
-        env:
-          CONSTRUCTION: ${{ steps.output.outputs.construction }}
-          EVIDENCE: ${{ steps.inputs.outputs.evidence }}
-          EXTRACTED: ${{ steps.inputs.outputs.extracted }}
-          COPYFILE_DISABLE: '1'
-        run: |
-          set -euo pipefail
-          # A tar keeps the POSIX modes --verify-prepared checks; artifact ZIPs drop them. Relative -f operands avoid
-          # GNU tar reading a Windows drive letter as a remote host. macOS bsdtar omits AppleDouble and xattr metadata.
-          if [ "$RUNNER_OS" = Windows ]; then mkdir "$EXTRACTED"; else mkdir -m 700 "$EXTRACTED"; fi
+          work="$(mktemp -d)"
+          seed='' box=''
+          trap 'if [ -n "$box" ]; then docker stop --time 2 "$box" >/dev/null || true; fi; if [ -n "$seed" ]; then docker rm "$seed" >/dev/null || true; fi; rm -rf "$work"' EXIT
+          git rev-parse 'HEAD^{tree}' | grep -Fx 52940c2bffa14f2ea392b4e44e5ca6b821a6fad4
+          gh api repos/threadnote/threadnote/actions/artifacts/15319617883/zip > "$work/release.zip"
           (
-            cd "$EVIDENCE"
-            if [ "$RUNNER_OS" = macOS ]; then
-              tar --no-mac-metadata -C "$CONSTRUCTION" -cf native-typescript-construction.tar payload prepared
-            else
-              tar -C "$CONSTRUCTION" -cf native-typescript-construction.tar payload prepared
-            fi
-            # -p restores the archived modes regardless of umask (tsc must stay 0755 for --verify-prepared).
-            tar -C "$EXTRACTED" -xpf native-typescript-construction.tar
+            cd "$work"
+            printf '%s\n' 'b8eb25e5c816326af81571b85f6d1dbc79a5eddf9f10effe5ed0315da0fe0e34  release.zip' | sha256sum -c -
+            unzip -q release.zip threadnote-linux-x64.tar.gz threadnote-linux-x64.tar.gz.sha256
+            sha256sum -c threadnote-linux-x64.tar.gz.sha256
+            tar -xf threadnote-linux-x64.tar.gz release.json runtime/linux-provider-launch
+            test "$(jq -er '.sourceIdentity.tree' release.json)" = 52940c2bffa14f2ea392b4e44e5ca6b821a6fad4
+            test "$(jq -er '.sourceIdentity.target' release.json)" = bun-linux-x64-baseline
+            test "$(stat -c '%a' runtime/linux-provider-launch)" = 700
+            helper_sha="$(jq -er '.nativeProviderLauncherSha256' release.json)"
+            test "$helper_sha" = fa7798e4a351f6b7c829604bd38bf681f17e24643184e9348add4e079a24b669
+            printf '%s  runtime/linux-provider-launch\n' "$helper_sha" | sha256sum -c -
+            curl -fsSLo bun.zip --proto '=https' --proto-redir '=https' --retry 1 --max-time 90 \
+              https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64-baseline.zip
+            printf '%s\n' 'e0446eb55995772eb9894bebae9a6be368d985a8b9271ee124486f9946eedd76  bun.zip' | sha256sum -c -
+            unzip -qp bun.zip bun-linux-x64-baseline/bun > bun
+            curl -fsSLo node.tar.xz --proto '=https' --proto-redir '=https' --retry 1 --max-time 90 \
+              https://unofficial-builds.nodejs.org/download/release/v24.19.0/node-v24.19.0-linux-x64-glibc-217.tar.xz
+            printf '%s\n' '0f4d977d7e0b25266f7bfe1fbfa3940aeb328fcb25e3d9a19fdbaac56669047a  node.tar.xz' | sha256sum -c -
+            tar -xOf node.tar.xz node-v24.19.0-linux-x64-glibc-217/bin/node > node
+            printf '%s\n' '8f8c7dde3d8ee5484a71b2bbc2e89b1093538517b68f5ff6414da2ea83b7e425  node' | sha256sum -c -
           )
-          bun tools/semantic/build-typescript-native.ts --verify-prepared "$EXTRACTED/prepared" > "$EVIDENCE/verify-extracted.json"
-          cat "$EVIDENCE/verify-extracted.json"
-      - name: Summarize the unreviewed construction evidence
-        env:
-          EVIDENCE: ${{ steps.inputs.outputs.evidence }}
-          MATRIX_RUNNER: ${{ matrix.os }}
-        run: bun tools/ci/native-typescript-construction.ts summarize
-      - name: Upload the construction evidence
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: native-typescript-construction-${{ matrix.host }}
-          path: |
-            ${{ steps.inputs.outputs.evidence }}/native-typescript-construction.tar
-            ${{ steps.inputs.outputs.evidence }}/summary.json
-          if-no-files-found: error
-          retention-days: 14
+          image=quay.io/pypa/manylinux2014_x86_64@sha256:62eeff30ef134a85ec0f97109e008a319b0315ca5e8a6d754ee771556c02622a
+          seed="$(docker create --platform linux/amd64 "$image" /bin/true)"
+          box="$(docker run --rm --detach --init --network none --platform linux/amd64 \
+            --cap-add SYS_ADMIN --security-opt no-new-privileges \
+            --mount "type=bind,source=$work,target=/inputs,readonly" \
+            --mount "type=bind,source=$PWD,target=/repo,readonly" \
+            --mount type=volume,destination=/scratch "$image" sleep 180)"
+          docker exec "$box" mkdir /scratch/root
+          docker export "$seed" | docker exec -i "$box" tar -xf - -C /scratch/root
+          docker exec "$box" bash -ec '
+            mkdir /scratch/root/{inputs,repo}
+            for directory in proc inputs repo; do
+              mount --bind "/$directory" "/scratch/root/$directory"
+            done
+            mount --rbind /dev /scratch/root/dev
+          '
+          docker exec -i \
+            --env 'HELPER_SHA256=fa7798e4a351f6b7c829604bd38bf681f17e24643184e9348add4e079a24b669' \
+            "$box" chroot /scratch/root bash -se <<'FLOOR'
+          test "$(uname -m)" = x86_64
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
+          uname -m
+          getconf GNU_LIBC_VERSION
+          groupadd --gid 1000 threadnote
+          useradd --uid 1000 --gid 1000 --no-create-home --home-dir /work/home threadnote
+          install -d -m 700 -o 1000 -g 1000 /work/home /work/bin /work/bin/runtime
+          install -m 700 -o 1000 -g 1000 /inputs/bun /work/bin/bun
+          install -m 700 -o 1000 -g 1000 /inputs/node /work/bin/node
+          install -m 700 -o 1000 -g 1000 /inputs/runtime/linux-provider-launch /work/bin/runtime/linux-provider-launch
+          printf '%s  /work/bin/runtime/linux-provider-launch\n' "$HELPER_SHA256" | sha256sum -c -
+          cd /repo
+          runuser -u threadnote -- env -i HOME=/work/home PATH=/work/bin:/usr/bin:/bin \
+            HELPER_SHA256="$HELPER_SHA256" bash -se <<'OWNER'
+          test "$(id -u):$(id -g):$(id -G)" = 1000:1000:1000
+          test "$(bun --version)" = 1.4.4
+          test "$(node --version)" = v24.19.0
+          timeout 20 bun --define "THREADNOTE_LINUX_PROVIDER_LAUNCHER_SHA256:\"$HELPER_SHA256\"" --eval '
+            import assert from "node:assert/strict";
+            import {closeSync} from "node:fs";
+            import {openLegacyProviderLauncher} from "/repo/packages/platform/src/writer-system/legacy-provider-launch.ts";
+            import {
+              runtimeNativePlatformSupport, runtimeSpawnOwnedProviderTree, runtimeObserveOwnedProviderTree,
+              runtimeTerminateOwnedProviderTree, runtimeCloseOwnedProviderTree,
+            } from "@threadnote/platform/system";
+
+            closeSync(openLegacyProviderLauncher());
+            console.log(JSON.stringify({stage: "seal", verified: true}));
+            assert.equal(runtimeNativePlatformSupport().providerTree, true);
+            let child;
+            try {
+              child = runtimeSpawnOwnedProviderTree({
+                command: "/work/bin/node", args: ["--version"], cwd: "/work/home", environment: {HOME: "/work/home"},
+              });
+            } catch (error) {
+              console.error(JSON.stringify({stage: "launch", name: error.name, reason: error.reason}));
+              throw error;
+            }
+            child.closeInput();
+            const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+            const deadline = Date.now() + 5000;
+            let observation = runtimeObserveOwnedProviderTree(child.handle);
+            while (observation.state === "running" && Date.now() < deadline) {
+              await Bun.sleep(10);
+              observation = runtimeObserveOwnedProviderTree(child.handle);
+            }
+            if (observation.state === "running") runtimeTerminateOwnedProviderTree(child.handle, "kill");
+            assert.equal(observation.state, "drained");
+            assert.equal(observation.leaderExitCode, 0);
+            assert.equal(observation.stdioClosed, true);
+            assert.deepEqual(await output, ["v24.19.0\n", ""]);
+            runtimeCloseOwnedProviderTree(child.handle);
+            console.log(JSON.stringify({version: "24.19.0", ...observation, closed: true}));
+          '
+          OWNER
+          FLOOR
