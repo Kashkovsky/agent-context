@@ -212,22 +212,38 @@ Intended original-project Maven and Gradle compatibility, daemon/cache ownership
 all selected Java/platform obligations and their original acceptance remain open
 and mandatory. Existing Kotlin/editor deferrals are unchanged.
 
-### Prepare the GNU ARM64 Java SDKs
+### Prepare the Linux ARM64 Java SDKs
 
-Use Temurin `25.0.5+8` for the server and `21.0.13+9` for the project. Download the GNU Linux AArch64 JDK archives.
+Use Temurin `25.0.5+8` for the server and `21.0.13+9` for the project.
+Download the AArch64 JDK archives for GNU Linux or Alpine Linux, as applicable.
 [Temurin 25](https://github.com/adoptium/temurin25-binaries/releases/tag/jdk-25.0.5%2B8) ·
 [Temurin 21](https://github.com/adoptium/temurin21-binaries/releases/tag/jdk-21.0.13%2B9)
 
 Put both archives in a new private directory. Run these commands there with Bash and Python 3.6 or later.
+For Alpine Linux, set `sdk_platform=alpine` in the commands.
 The recipe materializes the 205 legal aliases in each SDK as regular files with the original license bytes.
 
 ```bash
 set -eu
-runtime_archive=OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5_8.tar.gz
-project_archive=OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.13_9.tar.gz
-sha256sum -c <<SUMS
-bb5b2ded252f21c6090cf780b0a408ad0d83bbb557e702955643557f13231880  $runtime_archive
-e3522e707fc7dbe2a72c30746b1e7068301a0213ecd213d4491f35a14eb55578  $project_archive
+sdk_platform=gnu
+case "$sdk_platform" in
+  gnu)
+    os=linux
+    runtime_sha=bb5b2ded252f21c6090cf780b0a408ad0d83bbb557e702955643557f13231880
+    project_sha=e3522e707fc7dbe2a72c30746b1e7068301a0213ecd213d4491f35a14eb55578
+    ;;
+  alpine)
+    os=alpine-linux
+    runtime_sha=d02eadc0a0f93faba4be38c8657eb8eef842103a4c7c2400f5827dbd90fc21c9
+    project_sha=a41f2d7b886ed318db51543cd045d94dd35179f66df302e6c3fd48a41a6dd9f5
+    ;;
+  *) exit 1 ;;
+esac
+runtime_archive=OpenJDK25U-jdk_aarch64_${os}_hotspot_25.0.5_8.tar.gz
+project_archive=OpenJDK21U-jdk_aarch64_${os}_hotspot_21.0.13_9.tar.gz
+sha256sum -c - <<SUMS
+$runtime_sha  $runtime_archive
+$project_sha  $project_archive
 SUMS
 mkdir -m 700 java-runtime java-project
 tar --no-same-owner --strip-components=1 -xzf "$runtime_archive" -C java-runtime
@@ -260,5 +276,9 @@ PY
 ```
 
 Set `runtimeJavaHome` and `projectJavaHome` to the absolute paths of `java-runtime` and `java-project`.
-Use `1b52dedddc25fc47ff4acbed73e6b6821b9cdc4aba36cb744b2cd50afa6abef4` as `runtimeSdkDigest`.
-Use `79788e55522116897a3b0dce259f24b65a4bed1880265f2befa5fbabefb19a99` as `projectSdkDigest`.
+Use the SDK digests for your platform.
+
+| Platform     | `runtimeSdkDigest`                                                 | `projectSdkDigest`                                                 |
+| ------------ | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| GNU Linux    | `1b52dedddc25fc47ff4acbed73e6b6821b9cdc4aba36cb744b2cd50afa6abef4` | `79788e55522116897a3b0dce259f24b65a4bed1880265f2befa5fbabefb19a99` |
+| Alpine Linux | `4f365684f62f2573c594d70f3aacb775d5f55b401be59ad3264c54f516e162c4` | `cb83c4a98e2a374d164d3f43fe480d1e7f6660210c1b4eabb2eb14c787c7efeb` |

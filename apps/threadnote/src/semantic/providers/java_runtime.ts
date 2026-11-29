@@ -181,6 +181,46 @@ const javaRuntimePlatformArtifacts: Readonly<Record<string, unknown>> = Object.f
     },
     productionQualified: false,
   },
+  'linux-arm64-musl': {
+    status: 'candidate-artifacts-verified',
+    artifacts: [
+      javaRuntimeProviderArtifact,
+      {
+        role: 'runtime-sdk',
+        version: javaRuntimeQualification.runtimeVersion,
+        url: 'https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/OpenJDK25U-jdk_aarch64_alpine-linux_hotspot_25.0.5_8.tar.gz',
+        archiveSha256: 'd02eadc0a0f93faba4be38c8657eb8eef842103a4c7c2400f5827dbd90fc21c9',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/openjdk/jdk25u/jdk-25.0.5%2B8/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+      {
+        role: 'project-sdk',
+        version: javaRuntimeQualification.projectVersion,
+        url: 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_aarch64_alpine-linux_hotspot_21.0.13_9.tar.gz',
+        archiveSha256: 'a41f2d7b886ed318db51543cd045d94dd35179f66df302e6c3fd48a41a6dd9f5',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/openjdk/jdk21u/jdk-21.0.13%2B9/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+    ],
+    runtimePins: {
+      serverTreeDigest: javaRuntimeQualification.serverTreeDigest,
+      configurationDirectory: 'config_linux_arm',
+      configurationDigest: 'ce14706fe584baa2a5cf219344eda8805eece7927c0df43cd869dcc95d2ccdcc',
+      runtimeSdkDigest: '4f365684f62f2573c594d70f3aacb775d5f55b401be59ad3264c54f516e162c4',
+      runtimeExecutableDigest: 'e280c7f9de57b2f56ceeb32d97378031d88cfe624a8d0c09c5e834fd0eab29c0',
+      projectSdkDigest: 'cb83c4a98e2a374d164d3f43fe480d1e7f6660210c1b4eabb2eb14c787c7efeb',
+      projectExecutableDigest: 'a4b8f76aefa1436141b4be3005440e1af0e98d4062cc071b11b2c7c2fb75340c',
+    },
+    productionQualified: false,
+  },
 });
 /** Decode one reviewed source pin image without granting any process or writer capability. */
 export function selectJavaRuntimePlatformPins(platform: string | undefined, candidate: unknown) {

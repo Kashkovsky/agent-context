@@ -3377,15 +3377,26 @@ it('selects the pinned platform Java images and refuses unpinned platforms', () 
     expect(intel?.runtimeSdkDigest).not.toBe(javaRuntimeQualification.runtimeSdkDigest);
     expect(intel?.projectSdkDigest).not.toBe(javaRuntimeQualification.projectSdkDigest);
     selected.mockReturnValue('linux-arm64');
-    expect(javaRuntime.javaRuntimePinsForHost()).toMatchObject({
+    const gnuArm64 = javaRuntime.javaRuntimePinsForHost();
+    expect(gnuArm64).toMatchObject({
       platform: 'linux-arm64',
       configurationDirectory: 'config_linux_arm',
       serverVersion: javaRuntimeQualification.serverVersion,
       runtimeVersion: javaRuntimeQualification.runtimeVersion,
       projectVersion: javaRuntimeQualification.projectVersion,
     });
+    selected.mockReturnValue('linux-arm64-musl');
+    const muslArm64 = javaRuntime.javaRuntimePinsForHost();
+    expect(muslArm64).toMatchObject({
+      platform: 'linux-arm64-musl',
+      configurationDirectory: 'config_linux_arm',
+      serverVersion: javaRuntimeQualification.serverVersion,
+      runtimeVersion: javaRuntimeQualification.runtimeVersion,
+      projectVersion: javaRuntimeQualification.projectVersion,
+    });
+    expect(muslArm64?.runtimeSdkDigest).not.toBe(gnuArm64?.runtimeSdkDigest);
+    expect(muslArm64?.projectSdkDigest).not.toBe(gnuArm64?.projectSdkDigest);
     for (const target of [
-      'linux-arm64-musl',
       'linux-x64-baseline',
       'linux-x64-baseline-musl',
       'windows-arm64',
