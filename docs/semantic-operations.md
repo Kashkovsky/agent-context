@@ -211,3 +211,54 @@ This first implementation does not qualify Maven, Gradle or any platform cell.
 Intended original-project Maven and Gradle compatibility, daemon/cache ownership,
 all selected Java/platform obligations and their original acceptance remain open
 and mandatory. Existing Kotlin/editor deferrals are unchanged.
+
+### Prepare the GNU ARM64 Java SDKs
+
+Use Temurin `25.0.5+8` for the server and `21.0.13+9` for the project. Download the GNU Linux AArch64 JDK archives.
+[Temurin 25](https://github.com/adoptium/temurin25-binaries/releases/tag/jdk-25.0.5%2B8) ·
+[Temurin 21](https://github.com/adoptium/temurin21-binaries/releases/tag/jdk-21.0.13%2B9)
+
+Put both archives in a new private directory. Run these commands there with Bash and Python 3.6 or later.
+The recipe materializes the 205 legal aliases in each SDK as regular files with the original license bytes.
+
+```bash
+set -eu
+runtime_archive=OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5_8.tar.gz
+project_archive=OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.13_9.tar.gz
+sha256sum -c <<SUMS
+bb5b2ded252f21c6090cf780b0a408ad0d83bbb557e702955643557f13231880  $runtime_archive
+e3522e707fc7dbe2a72c30746b1e7068301a0213ecd213d4491f35a14eb55578  $project_archive
+SUMS
+mkdir -m 700 java-runtime java-project
+tar --no-same-owner --strip-components=1 -xzf "$runtime_archive" -C java-runtime
+tar --no-same-owner --strip-components=1 -xzf "$project_archive" -C java-project
+
+python3 - java-runtime java-project <<'PY'
+from pathlib import Path
+from shutil import copy2
+import os
+import sys
+
+for directory in sys.argv[1:]:
+    root = Path(directory).resolve(strict=True)
+    base = root / 'legal' / 'java.base'
+    names = {'LICENSE', 'ADDITIONAL_LICENSE_INFO', 'ASSEMBLY_EXCEPTION', 'cldr.md'}
+    aliases = [path for path in root.rglob('*') if path.is_symlink()]
+    if len(aliases) != 205:
+        raise SystemExit(f'Expected 205 legal aliases in {directory}')
+    for path in aliases:
+        target = base / path.name
+        parts = path.relative_to(root).parts
+        if (len(parts) != 3 or parts[0] != 'legal' or parts[1] == 'java.base'
+                or path.name not in names or os.readlink(path) != f'../java.base/{path.name}'
+                or not target.is_file() or target.resolve(strict=True) != target):
+            raise SystemExit(f'Unexpected SDK link: {path}')
+    for path in aliases:
+        path.unlink()
+        copy2(base / path.name, path)
+PY
+```
+
+Set `runtimeJavaHome` and `projectJavaHome` to the absolute paths of `java-runtime` and `java-project`.
+Use `1b52dedddc25fc47ff4acbed73e6b6821b9cdc4aba36cb744b2cd50afa6abef4` as `runtimeSdkDigest`.
+Use `79788e55522116897a3b0dce259f24b65a4bed1880265f2befa5fbabefb19a99` as `projectSdkDigest`.

@@ -87,23 +87,24 @@ const JavaRuntimePlatform = Schema.Literals([
   'windows-arm64',
   'windows-x64-baseline',
 ]);
+const javaRuntimeProviderArtifact = {
+  role: 'provider',
+  version: javaRuntimeQualification.serverVersion,
+  url: 'https://download.eclipse.org/jdtls/milestones/1.63.0/jdt-language-server-1.63.0-202610191322.tar.gz',
+  archiveSha256: 'b1f2abe0b3cccb462cf64fb4a5587c7d09df60cf8be7748b152cbd89d018bdc4',
+  licenseEvidence: [
+    {
+      url: 'https://raw.githubusercontent.com/eclipse-jdtls/eclipse.jdt.ls/d98abba8f04cf041542d9ebb6df0d472a1395606/LICENSE',
+      sha256: '209fe24bf55677bbf81c2b0481c1403201fab57b3b4c609971eba4ec8162b99c',
+    },
+  ],
+} as const;
 // These source-owned rows are independent of the root qualification evidence ledger.
 const javaRuntimePlatformArtifacts: Readonly<Record<string, unknown>> = Object.freeze({
   'darwin-x64': {
     status: 'candidate-artifacts-verified',
     artifacts: [
-      {
-        role: 'provider',
-        version: javaRuntimeQualification.serverVersion,
-        url: 'https://download.eclipse.org/jdtls/milestones/1.63.0/jdt-language-server-1.63.0-202610191322.tar.gz',
-        archiveSha256: 'b1f2abe0b3cccb462cf64fb4a5587c7d09df60cf8be7748b152cbd89d018bdc4',
-        licenseEvidence: [
-          {
-            url: 'https://raw.githubusercontent.com/eclipse-jdtls/eclipse.jdt.ls/d98abba8f04cf041542d9ebb6df0d472a1395606/LICENSE',
-            sha256: '209fe24bf55677bbf81c2b0481c1403201fab57b3b4c609971eba4ec8162b99c',
-          },
-        ],
-      },
+      javaRuntimeProviderArtifact,
       {
         role: 'runtime-sdk',
         version: javaRuntimeQualification.runtimeVersion,
@@ -137,6 +138,46 @@ const javaRuntimePlatformArtifacts: Readonly<Record<string, unknown>> = Object.f
       runtimeExecutableDigest: 'faf8f24ae8f76e76c08306ba547bf6e35c3bb100b200d593e2793f7b12ac249f',
       projectSdkDigest: 'e11df572cbe2a2fb01a71191655993f55f1fbc4d960e2a61222832b0349e32c8',
       projectExecutableDigest: 'd8551f4c11e53c003adeb7a8a0c0c203a09c506820953f7cd7409498a584fe42',
+    },
+    productionQualified: false,
+  },
+  'linux-arm64': {
+    status: 'candidate-artifacts-verified',
+    artifacts: [
+      javaRuntimeProviderArtifact,
+      {
+        role: 'runtime-sdk',
+        version: javaRuntimeQualification.runtimeVersion,
+        url: 'https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5_8.tar.gz',
+        archiveSha256: 'bb5b2ded252f21c6090cf780b0a408ad0d83bbb557e702955643557f13231880',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/openjdk/jdk25u/jdk-25.0.5%2B8/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+      {
+        role: 'project-sdk',
+        version: javaRuntimeQualification.projectVersion,
+        url: 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.13_9.tar.gz',
+        archiveSha256: 'e3522e707fc7dbe2a72c30746b1e7068301a0213ecd213d4491f35a14eb55578',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/openjdk/jdk21u/jdk-21.0.13%2B9/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+    ],
+    runtimePins: {
+      serverTreeDigest: javaRuntimeQualification.serverTreeDigest,
+      configurationDirectory: 'config_linux_arm',
+      configurationDigest: 'ce14706fe584baa2a5cf219344eda8805eece7927c0df43cd869dcc95d2ccdcc',
+      runtimeSdkDigest: '1b52dedddc25fc47ff4acbed73e6b6821b9cdc4aba36cb744b2cd50afa6abef4',
+      runtimeExecutableDigest: '9773d145ea1adce8da70e0f9e87ecddad5446f7e5ac05b44a95cecf902b42cb9',
+      projectSdkDigest: '79788e55522116897a3b0dce259f24b65a4bed1880265f2befa5fbabefb19a99',
+      projectExecutableDigest: '2e4c2fdce6f45af4e637564128a66a03ceeb539971df3ffec791a9588552de67',
     },
     productionQualified: false,
   },
