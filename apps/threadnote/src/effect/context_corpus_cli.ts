@@ -4,6 +4,7 @@ import {
   applyCorpusRun,
   auditCorpusRun,
   beginCorpusRun,
+  corpusCaseHistory,
   CorpusRunError,
   corpusRunStatus,
   reviewCorpusRun,
@@ -18,6 +19,7 @@ const scopeFlags = {
   projects: repeatedString('project', 'Select an exact project namespace', 64),
   teams: repeatedString('team', 'Include an exact local team snapshot', 64),
   bodyTargetKiB: optional(integerFlag('body-target-kib')),
+  activeFeatures: repeatedString('active-feature', 'Protect an active workflow by exact project/feature', 64),
   sourceCwd: optionalString('source-cwd', 'Absolute source checkout for project evidence'),
 };
 const jsonFlag = boolean('json', 'Emit bounded JSON status');
@@ -42,6 +44,7 @@ export function makeContextCorpusCommand(withRuntime: CliRuntimeRunner) {
           scope: {
             projects: options.projects,
             teams: options.teams,
+            activeFeatures: options.activeFeatures,
             bodyTargetBytes: options.bodyTargetKiB === undefined ? undefined : options.bodyTargetKiB * 1024,
           },
           sourceCwd: options.sourceCwd,
@@ -68,6 +71,7 @@ export function makeContextCorpusCommand(withRuntime: CliRuntimeRunner) {
             options.run !== undefined &&
             (options.projects.length ||
               options.teams.length ||
+              options.activeFeatures.length ||
               options.sourceCwd ||
               options.bodyTargetKiB !== undefined)
           ) {
@@ -79,6 +83,7 @@ export function makeContextCorpusCommand(withRuntime: CliRuntimeRunner) {
               scope: {
                 projects: options.projects,
                 teams: options.teams,
+                activeFeatures: options.activeFeatures,
                 bodyTargetBytes: options.bodyTargetKiB === undefined ? undefined : options.bodyTargetKiB * 1024,
               },
               sourceCwd: options.sourceCwd,
@@ -158,9 +163,30 @@ export function makeContextCorpusCommand(withRuntime: CliRuntimeRunner) {
         ),
       ),
   ).pipe(Command.withDescription('Preview or separately approve a local publication branch'));
+  const history = Command.make(
+    'history',
+    {
+      run: runFlag,
+      caseId: requiredString('case', 'Exact applied maintenance case'),
+      json: jsonFlag,
+    },
+    options =>
+      withRuntime(config =>
+        Effect.gen(function* () {
+          const links = yield* corpusCaseHistory(config, options.run, options.caseId);
+          if (links.length === 0)
+            return yield* CorpusRunError.make({message: 'No verified workflow history exists for this case.'});
+          yield* writeFinalCliOutput(
+            options.json
+              ? JSON.stringify(links)
+              : EffectArray.join(EffectArray.map(links, renderCorpusMemoryLink), '\n'),
+          );
+        }),
+      ),
+  ).pipe(Command.withDescription('Find the local Markdown copy of an original workflow revision'));
   return Command.make('corpus').pipe(
     Command.withDescription('Audit and maintain a local memory corpus'),
-    Command.withSubcommands([begin, audit, review, status, apply, publication]),
+    Command.withSubcommands([begin, audit, review, status, apply, publication, history]),
   );
 }
 
@@ -172,6 +198,8 @@ function outputCorpusStatus(status: Effect.Success<ReturnType<typeof corpusRunSt
     ...EffectArray.map(status.gaps, gap => `- ${gap}`),
   ];
   if (status.matchedCaseCount !== status.caseCount) lines.push(`Matching cases: ${status.matchedCaseCount}.`);
+  if (status.historicalWorkflowRecords)
+    lines.push(`Eligible historical workflow records: ${status.historicalWorkflowRecords}.`);
   if (status.auditNote) lines.push(status.auditNote);
   else if (status.auditContinuation)
     lines.push(`Continue with \`threadnote context corpus audit --run ${status.runId} --drain\`.`);
@@ -181,6 +209,7 @@ function outputCorpusStatus(status: Effect.Success<ReturnType<typeof corpusRunSt
   for (const row of status.cases) {
     lines.push(`- ${row.caseId} ${row.kind} (${row.state})`);
     for (const link of row.memories) lines.push(`  - ${renderCorpusMemoryLink(link)}`);
+    for (const link of row.workflowHistory) lines.push(`  - ${renderCorpusMemoryLink(link)}`);
     if (row.proposedDecision)
       lines.push(`  - Model recommendation: ${row.proposedDecision.action}. ${row.proposedDecision.rationale}`);
     for (const result of row.results) {

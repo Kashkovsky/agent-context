@@ -21,6 +21,13 @@ Repeat the audit with `--refresh`.
 If a private change needs recovery, run `threadnote context corpus apply --run <id> --json` before refreshing.
 Set `--body-target-kib` when you begin the run to change the 48 KiB body target. A resumed run uses the same target.
 
+If the user identifies an active workflow, pass `--active-feature <project>/<feature>` when you begin the run.
+Use exact registered identities. The CLI checks each current plan phase against committed primary history.
+A verified closeout also establishes completion. The CLI protects pending operations, unverified workflows,
+workflow manifests, and closeout outputs. Historical workflow records with verified ownership can enter private maintenance.
+The CLI verifies an original Markdown copy before each change. Use `history --run <id> --case <case-id>` to open
+those copies after an audit refresh.
+
 1. Start `threadnote context corpus review --run <id> --json` as a background command after inventory completes.
 2. Read `threadnote context corpus status --run <id> --json` for case counts and coverage.
 3. Read `status --run <id> --case <case-id> --json` for exact local evidence when a judgment needs more context.
@@ -38,7 +45,7 @@ Keep local drafts private. Refresh a stale case before another decision.
 
 Let the CLI handle inventory, exact repairs, size checks, provenance, links, and worker limits. Keep one verified memory
 per coherent subject. Use headings for long records and preserve useful citations and relation targets. Do not divide a
-subject merely to fit the ordinary read limit. Protection covers workflow artifacts, saved workflow references, and
+subject merely to fit the ordinary read limit. Protection covers active workflow artifacts, their saved references, and
 external records. The writer field records provenance. Use the least expensive eligible workers for independent cases.
 A configured remote endpoint needs explicit permission for its endpoint, model, and data before
 `begin --provider-grant <file>`.

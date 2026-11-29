@@ -1,12 +1,18 @@
 import {SecureRandom} from 'effect/crypto';
 import {Array as EffectArray, Context, Effect, FileSystem, Option, Path, Result, Schema} from 'effect';
+import * as EffectRecord from 'effect/Record';
 import {fromPromise, fromPromiseInterruptible} from '@threadnote/platform/errors';
 import {runtimeLstat} from '@threadnote/platform/system';
 import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {FileLockTimeout, fileLockBusyMessage, withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
-import {NativeCyclePlanSchema} from '@threadnote/workflow-automations/cycle';
+import {
+  decodeNativeCycleState,
+  NativeCyclePlanSchema,
+  type NativeCycleState,
+} from '@threadnote/workflow-automations/cycle';
+import {workflowFamilyStem} from '@threadnote/workflow-automations/naming';
 import {
   decodeNativeWorkflowState,
   NativeWorkflowStateSchema,
@@ -17,6 +23,8 @@ import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {decodeBoundedWorkflowJson, encodeBoundedWorkflowJson} from '../workflow_memory/journal_codec.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {CurrentWorkflowReadCache, immutableWorkflowImage} from '../workflow_memory/read_cache.js';
+import {decodeCloseoutImage, decodeJournal} from './closeout_journal.js';
+import {nativeCycleLatestSnapshot, type NativeCycleRuntime} from '@threadnote/workflow-automations/cycle-runtime';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
@@ -157,14 +165,36 @@ export const readNativeWorkflowState = Effect.fn('workflowAutomation.readState')
 interface CorpusNativeOwners {
   readonly uris: ReadonlySet<string>;
   readonly ids: ReadonlySet<string>;
+  readonly historicalUris: ReadonlySet<string>;
+  readonly historicalIds: ReadonlySet<string>;
+  readonly activeFamilies: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly knownFeatures: ReadonlySet<string>;
+  readonly activeRunIds: ReadonlySet<string>;
+  readonly workflows: {readonly main: number; readonly closed: number; readonly protected: number};
+  readonly revision?: string;
   readonly complete: boolean;
   readonly reason?: string;
 }
 
 interface CorpusNativeOwnerSummary {
   readonly signature: string;
+  readonly project: string;
+  readonly feature: string;
+  readonly family?: string;
+  readonly pending: boolean;
+  readonly closed: boolean;
+  readonly delivery: readonly CorpusPhaseDelivery[];
   readonly uris: ReadonlySet<string>;
   readonly ids: ReadonlySet<string>;
+  readonly closeoutUris: ReadonlySet<string>;
+  readonly closeoutIds: ReadonlySet<string>;
+}
+
+export interface CorpusPhaseDelivery {
+  readonly head: string;
+  readonly tree: string;
+  readonly pr?: string;
+  readonly scopeBase?: string;
 }
 
 const MAXIMUM_CORPUS_WORKFLOW_STATES = 512;
@@ -204,7 +234,9 @@ const CorpusOwnershipState = Schema.Struct({
   featureId: NativeWorkflowStateSchema.fields.featureId,
   profile: NativeWorkflowStateSchema.fields.profile,
   bindingId: NativeWorkflowStateSchema.fields.bindingId,
+  naming: NativeWorkflowStateSchema.fields.naming,
   authoringSave: Schema.optionalKey(Schema.Struct({rootUri: Schema.NullOr(Schema.String)})),
+  closeoutSave: NativeWorkflowStateSchema.fields.closeoutSave,
   cycle: Schema.optionalKey(
     Schema.Struct({
       state: Schema.Struct({plan: CorpusCyclePlanPins}),
@@ -220,13 +252,103 @@ const CorpusOwnershipState = Schema.Struct({
   ),
 });
 
+const hasCorpusCloseout = Effect.fn('workflowAutomation.corpusCloseout')(function* (
+  file: string,
+  state: typeof CorpusOwnershipState.Type,
+  operations: NativeWorkflowState['operations'],
+) {
+  const bytes = yield* stateBytes(file);
+  if (bytes === undefined) return false;
+  const stored = yield* fromPromiseInterruptible(
+    signal => decodeCloseoutImage(bytes, decodeJournal, signal),
+    () => undefined,
+  );
+  if (
+    stored.status !== 'complete' ||
+    stored.runId !== state.runId ||
+    stored.bindingId !== state.bindingId ||
+    stored.generation !== state.generation
+  )
+    return false;
+  const prefix = 'closeout-' + EffectString.slice(0, 24)(stored.transactionId) + '-';
+  const documents = new Map<string, {document: (typeof stored.documents)[number]; operationId: string}>();
+  for (const document of stored.documents) {
+    const operationId = prefix + document.key + (documents.has(document.key) ? '-final' : '');
+    documents.set(document.key, {document, operationId});
+  }
+  if (EffectRecord.keys(stored.outputs).length !== documents.size) return false;
+  const operationsById = new Map(
+    EffectArray.map(operations, (operation, index) => [operation.intent.operationId, {operation, index}] as const),
+  );
+  let lastOutput = -1;
+  for (const [key, {document, operationId}] of documents) {
+    const target = stored.outputs[key];
+    const entry = operationsById.get(operationId);
+    const operation = entry?.operation;
+    const artifact = operation?.artifact;
+    if (
+      !target ||
+      !entry ||
+      operation?.status !== 'verified' ||
+      operation.intent.artifactKey !== prefix + key ||
+      operation.intent.role !== 'closeout-' + key ||
+      operation.intent.body !== document.body ||
+      target.uri !== document.uri ||
+      artifact?.uri !== target.uri ||
+      artifact.state !== 'active' ||
+      artifact.body !== document.body ||
+      artifact.memoryId !== target.memoryId ||
+      artifact.revision !== target.revision
+    )
+      return false;
+    lastOutput = Math.max(lastOutput, entry.index);
+  }
+  return (
+    lastOutput >= 0 &&
+    !EffectArray.some(operations.slice(lastOutput + 1), operation =>
+      /^(?:authoring-|closeout-)/u.test(operation.intent.role),
+    )
+  );
+});
+
 function corpusStateOwnership(
   state: typeof CorpusOwnershipState.Type,
   operations: NativeWorkflowState['operations'],
   signature: string,
+  cycle: NativeCycleState | undefined,
+  closeoutFile: string | undefined,
+  runtime?: NativeCycleRuntime,
+) {
+  return Effect.gen(function* () {
+    const closed =
+      closeoutFile === undefined
+        ? false
+        : yield* hasCorpusCloseout(closeoutFile, state, operations).pipe(Effect.orElseSucceed(() => false));
+    return summarizeCorpusOwnership(
+      state,
+      operations,
+      signature,
+      cycle,
+      closed,
+      closeoutFile !== undefined && !closed,
+      runtime,
+    );
+  });
+}
+
+function summarizeCorpusOwnership(
+  state: typeof CorpusOwnershipState.Type,
+  operations: NativeWorkflowState['operations'],
+  signature: string,
+  cycle: NativeCycleState | undefined,
+  closed: boolean,
+  closeoutPending: boolean,
+  runtime?: NativeCycleRuntime,
 ): CorpusNativeOwnerSummary {
   const uris = new Set<string>();
   const ids = new Set<string>();
+  const closeoutUris = new Set<string>();
+  const closeoutIds = new Set<string>();
   const pinUri = (uri: string) => {
     uris.add(uri);
     const id = memoryIdFromIdentityAlias(uri);
@@ -237,7 +359,14 @@ function corpusStateOwnership(
     ids.add(reference.memoryId);
   };
   for (const operation of operations) {
-    if (operation.artifact !== undefined) pin(operation.artifact);
+    if (operation.artifact !== undefined) {
+      pin(operation.artifact);
+      if (EffectString.startsWith('closeout-')(operation.intent.role)) {
+        // Task views verify these outputs against their live canonical receipts.
+        closeoutUris.add(operation.artifact.uri);
+        closeoutIds.add(operation.artifact.memoryId);
+      }
+    }
     if (operation.intent.uri !== undefined) pinUri(operation.intent.uri);
     for (const reference of operation.intent.evidenceRefs ?? []) pin(reference);
     for (const relation of operation.intent.relations ?? []) {
@@ -258,7 +387,55 @@ function corpusStateOwnership(
       for (const uri of admission.evidenceRefs) pinUri(uri);
     }
   }
-  return {signature, uris, ids};
+  const latestPlan = EffectArray.findLast(
+    operations,
+    operation => operation.status === 'verified' && operation.intent.artifactKey === 'author-root-plan',
+  );
+  const root = cycle?.plan.source.root;
+  const plan = Option.getOrUndefined(latestPlan)?.artifact;
+  const delivery: CorpusPhaseDelivery[] = [];
+  if (cycle && root && plan?.revision === root.revision && plan.memoryId === root.memoryId && plan.uri === root.uri) {
+    for (const phase of cycle.plan.phases) {
+      const observed = cycle.phases[phase.id];
+      if (
+        !observed?.head ||
+        !observed.tree ||
+        observed.validation?.snapshotTree !== observed.tree ||
+        !['validated', 'published', 'merged'].includes(observed.status)
+      ) {
+        delivery.length = 0;
+        break;
+      }
+      const snapshot = runtime && nativeCycleLatestSnapshot(runtime, phase.id, observed.phaseHash)?.snapshot;
+      if (snapshot && snapshot.tree !== observed.tree) {
+        delivery.length = 0;
+        break;
+      }
+      delivery.push({
+        head: observed.head,
+        tree: observed.tree,
+        pr: observed.delivery?.pr?.url,
+        scopeBase: snapshot?.scopeBase,
+      });
+    }
+  }
+  return {
+    signature,
+    project: state.project,
+    feature: state.project + '/' + state.featureId,
+    family: state.naming ? workflowFamilyStem(state.naming) : 'workflow-' + state.bindingId,
+    pending:
+      closeoutPending ||
+      state.authoringSave !== undefined ||
+      state.closeoutSave !== undefined ||
+      EffectArray.some(operations, operation => operation.status === 'prepared'),
+    closed,
+    delivery,
+    uris,
+    ids,
+    closeoutUris,
+    closeoutIds,
+  };
 }
 
 const readCorpusStateOwnership = Effect.fn('workflowAutomation.readCorpusStateOwnership')(function* (
@@ -266,13 +443,23 @@ const readCorpusStateOwnership = Effect.fn('workflowAutomation.readCorpusStateOw
   runId: string,
   file: string,
   signature: string,
+  closeoutFile?: string,
 ) {
   const strict = yield* readNativeWorkflowState(config, runId).pipe(Effect.result);
   if (Result.isSuccess(strict)) {
     if (strict.success === undefined) return undefined;
     const {state} = strict.success;
     const projected = yield* Schema.decodeUnknownEffect(CorpusOwnershipState)(state).pipe(Effect.option);
-    return Option.isSome(projected) ? corpusStateOwnership(projected.value, state.operations, signature) : undefined;
+    return Option.isSome(projected)
+      ? yield* corpusStateOwnership(
+          projected.value,
+          state.operations,
+          signature,
+          state.cycle?.state,
+          closeoutFile,
+          state.cycle,
+        )
+      : undefined;
   }
   if (
     !Schema.is(WorkflowAutomationError)(strict.failure) ||
@@ -302,11 +489,22 @@ const readCorpusStateOwnership = Effect.fn('workflowAutomation.readCorpusStateOw
       const plans = [projected.cycle.state.plan, ...projected.cycle.plans];
       if (EffectArray.some(plans, plan => plan.featureId !== validated.featureId || plan.project !== validated.project))
         return undefined;
-      return corpusStateOwnership(projected, validated.operations, signature);
+      const rawCycle = Schema.decodeUnknownSync(Schema.Struct({cycle: Schema.Struct({state: Schema.Unknown})}))(
+        decoded,
+      ).cycle;
+      let cycle: NativeCycleState | undefined;
+      try {
+        cycle = decodeNativeCycleState(rawCycle.state);
+      } catch {
+        // Legacy cycle evidence that fails validation cannot establish delivery.
+      }
+      return {projected, operations: validated.operations, cycle};
     },
     () => undefined,
   ).pipe(Effect.orElseSucceed(() => undefined));
-  return legacy;
+  return legacy
+    ? yield* corpusStateOwnership(legacy.projected, legacy.operations, signature, legacy.cycle, closeoutFile)
+    : undefined;
 });
 
 const corpusRunName = (entry: string) => {
@@ -321,55 +519,94 @@ const corpusRunName = (entry: string) => {
 };
 
 /** Verify the whole bounded native registry. Reuse only exact file identity summaries within this process. */
-export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corpusOwners')(function* (
+export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corpusOwners')(function* <R = never>(
   config: RuntimeConfig,
+  policy?: {
+    readonly activeFeatures: readonly string[];
+    readonly activeRunIds?: readonly string[];
+    readonly onPrimary?: (project: string, phases: readonly CorpusPhaseDelivery[]) => Effect.Effect<boolean, never, R>;
+  },
 ) {
   const uris = new Set<string>();
   const ids = new Set<string>();
-  const incomplete = (reason: string): CorpusNativeOwners => ({uris, ids, complete: false, reason});
+  const historicalUris = new Set<string>();
+  const historicalIds = new Set<string>();
+  const activeFamilies = new Map<string, Set<string>>();
+  const knownFeatures = new Set<string>();
+  const activeRunIds = new Set<string>();
+  const workflows = {main: 0, closed: 0, protected: 0};
+  const active = new Set(policy?.activeFeatures);
+  const result = (reason?: string, revision?: string): CorpusNativeOwners => ({
+    uris,
+    ids,
+    historicalUris,
+    historicalIds,
+    activeFamilies,
+    knownFeatures,
+    activeRunIds,
+    workflows,
+    revision,
+    complete: reason === undefined,
+    reason,
+  });
   const directory = yield* stateDirectory(config, false).pipe(Effect.option);
-  if (Option.isNone(directory)) return incomplete('native-registry-unavailable');
-  if (directory.value === undefined) return {uris, ids, complete: true} satisfies CorpusNativeOwners;
+  if (Option.isNone(directory)) return result('native-registry-unavailable');
+  if (directory.value === undefined)
+    return result(policy?.activeRunIds?.length ? 'active-native-run-missing' : undefined);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const listRuns = fs.readDirectory(directory.value).pipe(
+  const listFiles = fs.readDirectory(directory.value).pipe(
     Effect.option,
     Effect.map(entries =>
       Option.isNone(entries) || entries.value.length > 16_384
         ? undefined
-        : EffectArray.flatMap(entries.value, entry => {
-            const name = corpusRunName(entry);
-            return name === undefined ? [] : [name];
-          }).sort(),
+        : EffectArray.filter(
+            entries.value,
+            entry => corpusRunName(EffectString.replace(/\.json\.closeout\.json$/u, '.json')(entry)) !== undefined,
+          ).sort(),
     ),
   );
-  const runs = yield* listRuns;
-  if (runs === undefined) return incomplete('native-registry-unavailable');
-  if (runs.length > MAXIMUM_CORPUS_WORKFLOW_STATES) return incomplete('native-state-count-limit');
-
-  const stateFiles = EffectArray.map(runs, runId => path.join(directory.value ?? '', runId + '.json'));
-  const initial = yield* Effect.forEach(stateFiles, corpusStateStat, {concurrency: 8});
+  const names = yield* listFiles;
+  if (names === undefined) return result('native-registry-unavailable');
+  if (names.length > 2 * MAXIMUM_CORPUS_WORKFLOW_STATES) return result('native-state-count-limit');
+  const runs = EffectArray.flatMap(names, (name, index) => {
+    const id = corpusRunName(name);
+    return id === undefined ? [] : [{id, index}];
+  });
+  if (runs.length > MAXIMUM_CORPUS_WORKFLOW_STATES) return result('native-state-count-limit');
+  const nameIndexes = new Map(EffectArray.map(names, (name, index) => [name, index] as const));
+  const files = EffectArray.map(names, name => path.join(directory.value ?? '', name));
+  const initial = yield* Effect.forEach(files, corpusStateStat, {concurrency: 8});
   let remainingBytes = MAXIMUM_CORPUS_WORKFLOW_BYTES;
   for (const stat of initial) {
-    if (stat === undefined) return incomplete('native-state-unreadable');
-    if (stat.bytes > 16 * 1024 * 1024) return incomplete('native-state-file-limit');
-    if (stat.bytes > remainingBytes) return incomplete('native-state-byte-limit');
+    if (stat === undefined) return result('native-state-unreadable');
+    if (stat.bytes > 16 * 1024 * 1024) return result('native-state-file-limit');
+    if (stat.bytes > remainingBytes) return result('native-state-byte-limit');
     remainingBytes -= stat.bytes;
   }
-  for (let index = 0; index < runs.length; index += 1) {
-    const file = stateFiles[index];
+  for (const {id: runId, index} of runs) {
+    const file = files[index];
     const stat = initial[index];
-    if (stat === undefined) return incomplete('native-state-unreadable');
+    if (stat === undefined) return result('native-state-unreadable');
+    const closeoutIndex = nameIndexes.get(names[index] + '.closeout.json');
+    const closeoutFile = closeoutIndex === undefined ? undefined : files[closeoutIndex];
+    const signature = stat.signature + '/' + (closeoutIndex === undefined ? '' : initial[closeoutIndex]?.signature);
     const cached = corpusNativeOwnerCache.get(file);
-    let summary = cached?.signature === stat.signature ? cached : undefined;
+    let summary = cached?.signature === signature ? cached : undefined;
     if (summary === undefined) {
-      const observed = yield* readCorpusStateOwnership(config, runs[index], file, stat.signature);
+      const observed = yield* readCorpusStateOwnership(config, runId, file, signature, closeoutFile);
+      if (observed === undefined) return result('native-state-unreadable');
       const afterRead = yield* corpusStateStat(file);
-      if (afterRead?.signature !== stat.signature) return incomplete('native-registry-changed');
-      if (observed === undefined) return incomplete('native-state-unreadable');
+      if (
+        afterRead?.signature !== stat.signature ||
+        (closeoutIndex !== undefined &&
+          closeoutFile !== undefined &&
+          (yield* corpusStateStat(closeoutFile))?.signature !== initial[closeoutIndex]?.signature)
+      )
+        return result('native-registry-changed');
       summary = observed;
       const references = summary.uris.size + summary.ids.size;
-      if (references > MAXIMUM_CORPUS_WORKFLOW_REFERENCES) return incomplete('native-reference-limit');
+      if (references > MAXIMUM_CORPUS_WORKFLOW_REFERENCES) return result('native-reference-limit');
       const previous = corpusNativeOwnerCache.get(file);
       if (previous !== undefined) corpusNativeCachedReferences -= previous.uris.size + previous.ids.size;
       if (
@@ -382,19 +619,46 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
       corpusNativeOwnerCache.set(file, summary);
       corpusNativeCachedReferences += references;
     }
-    for (const uri of summary.uris) uris.add(uri);
-    for (const id of summary.ids) ids.add(id);
-    if (uris.size + ids.size > MAXIMUM_CORPUS_WORKFLOW_REFERENCES) return incomplete('native-reference-limit');
+    knownFeatures.add(summary.feature);
+    if (active.has(summary.feature)) activeRunIds.add(runId);
+    const onMain =
+      !active.has(summary.feature) &&
+      !summary.pending &&
+      !summary.closed &&
+      summary.delivery.length > 0 &&
+      policy?.onPrimary !== undefined &&
+      (yield* policy.onPrimary(summary.project, summary.delivery));
+    if (!active.has(summary.feature) && !summary.pending && (summary.closed || onMain)) {
+      if (summary.closed) workflows.closed++;
+      else workflows.main++;
+      for (const uri of summary.uris) historicalUris.add(uri);
+      for (const id of summary.ids) historicalIds.add(id);
+      for (const uri of summary.closeoutUris) uris.add(uri);
+      for (const id of summary.closeoutIds) ids.add(id);
+    } else {
+      workflows.protected++;
+      for (const uri of summary.uris) uris.add(uri);
+      for (const id of summary.ids) ids.add(id);
+      if (policy !== undefined && summary.family !== undefined) {
+        const families = activeFamilies.get(summary.project) ?? new Set<string>();
+        families.add(summary.family);
+        activeFamilies.set(summary.project, families);
+      }
+    }
+    if (uris.size + ids.size + historicalUris.size + historicalIds.size > MAXIMUM_CORPUS_WORKFLOW_REFERENCES)
+      return result('native-reference-limit');
   }
-  const final = yield* Effect.forEach(stateFiles, corpusStateStat, {concurrency: 8});
-  const currentRuns = yield* listRuns;
+  const final = yield* Effect.forEach(files, corpusStateStat, {concurrency: 8});
+  const currentNames = yield* listFiles;
   if (
-    currentRuns === undefined ||
-    EffectArray.join(currentRuns, '\0') !== EffectArray.join(runs, '\0') ||
+    currentNames === undefined ||
+    EffectArray.join(currentNames, '\0') !== EffectArray.join(names, '\0') ||
     EffectArray.some(final, (stat, index) => stat?.signature !== initial[index]?.signature)
   )
-    return incomplete('native-registry-changed');
-  return {uris, ids, complete: true} satisfies CorpusNativeOwners;
+    return result('native-registry-changed');
+  if (EffectArray.some(policy?.activeRunIds ?? [], runId => !activeRunIds.has(runId)))
+    return result('active-native-run-missing');
+  return result(undefined, sha256HexSync(JSON.stringify([names, EffectArray.map(initial, stat => stat?.signature)])));
 });
 
 /** Pure storage representation used by mutation-free transaction admission. */

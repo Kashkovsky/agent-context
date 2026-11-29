@@ -1,19 +1,27 @@
 import {Array as EffectArray} from 'effect';
-import {Effect, FileSystem, Schema} from 'effect';
+import {Effect, FileSystem, Path, Schema} from 'effect';
 import {withMemoryUriLocks} from '@threadnote/memory/lock';
 import {memoryIdentityLockKey} from '@threadnote/memory/identity-alias';
 import {recordMemoryRelocation, readMemoryWithRelocations} from '@threadnote/memory/relocation';
 import {parseMemoryDocument} from '@threadnote/memory/document';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {redactSensitiveText, scrubberBlocker} from '@threadnote/platform/scrubber';
+import {threadnoteStorageLayout} from '@threadnote/store/layout';
+import {parseResourceId} from '@threadnote/store/resource-id';
 import {ResourceStore, type ResourceStoreMutation} from '@threadnote/store/resource-store';
 import {uriSegment} from '@threadnote/store/resource-segment';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {resourceStoreLocation} from '../migrations.js';
+import {validatePreviewMemoryPath} from '../../manager/memory/read.js';
 
 const MAX_RECEIPT_BYTES = 2 * 1024 * 1024;
+const MAX_WORKFLOW_HISTORY_BYTES = 8 * 1024 * 1024;
 const encoder = new TextEncoder();
 const Digest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u));
 const Subject = Schema.Struct({uri: Schema.String, hash: Digest, memoryId: Schema.optionalKey(Schema.String)});
+const HistoryIndex = Schema.Array(Schema.Struct({uri: Schema.String, contentHash: Digest})).check(
+  Schema.isMaxLength(16),
+);
 const Write = Schema.Struct({
   uri: Schema.String,
   before: Schema.NullOr(Digest),
@@ -69,6 +77,104 @@ export const persistCorpusResource = Effect.fn('corpusChange.persistPrivate')(fu
   }
   if ((yield* readCorpusResource(config, uri)) !== content)
     return yield* corpusChangeError('The private receipt is missing or changed.');
+});
+
+function workflowHistoryName(uri: string, revision: string) {
+  return `history-${sha256HexSync(JSON.stringify([uri, revision]))}.md`;
+}
+
+function workflowHistoryUri(config: RuntimeConfig, uri: string, revision: string) {
+  return `threadnote://user/${uriSegment(config.user)}/private/corpus-maintenance/${workflowHistoryName(uri, revision)}`;
+}
+
+export const verifyCorpusWorkflowHistory = Effect.fn('corpusChange.verifyWorkflowHistory')(function* (
+  config: RuntimeConfig,
+  uri: string,
+  revision: string,
+) {
+  const raw = yield* readCorpusResource(config, workflowHistoryUri(config, uri, revision), MAX_WORKFLOW_HISTORY_BYTES);
+  return raw !== undefined && sha256HexSync(raw) === revision;
+});
+
+/** Preserve exact workflow bytes outside recall before any canonical change. */
+export const retainCorpusWorkflowHistory = Effect.fn('corpusChange.retainWorkflowHistory')(function* (
+  config: RuntimeConfig,
+  uri: string,
+  raw: string,
+) {
+  if (
+    encoder.encode(raw).byteLength > MAX_WORKFLOW_HISTORY_BYTES ||
+    scrubberBlocker(raw) ||
+    redactSensitiveText(raw) !== raw
+  )
+    return yield* corpusChangeError('The workflow preimage cannot be copied safely. Preserve the original memory.');
+  const revision = sha256HexSync(raw);
+  const target = workflowHistoryUri(config, uri, revision);
+  const store = yield* ResourceStore;
+  if (!(yield* verifyCorpusWorkflowHistory(config, uri, revision))) {
+    yield* store
+      .write(resourceStoreLocation(config), target, raw, {mode: 'create'})
+      .pipe(Effect.catchTag('ResourceAlreadyExists', () => Effect.void));
+    if (!(yield* verifyCorpusWorkflowHistory(config, uri, revision)))
+      return yield* corpusChangeError('The workflow history copy is missing or changed.');
+  }
+});
+
+export const readCorpusWorkflowHistoryLink = Effect.fn('corpusChange.workflowHistoryLink')(function* (
+  config: RuntimeConfig,
+  uri: string,
+  revision: string,
+) {
+  const user = uriSegment(config.user);
+  const source = yield* Effect.try(() => parseResourceId(uri)).pipe(Effect.orElseSucceed(() => undefined));
+  if (
+    source?.canonicalUri !== uri ||
+    source.namespace !== 'user' ||
+    source.anchor !== undefined ||
+    source.segments[0] !== user ||
+    source.segments[1] !== 'memories' ||
+    source.segments[2] === 'shared' ||
+    !/^.+\.md$/u.test(source.segments.at(-1) ?? '') ||
+    !/^[0-9a-f]{64}$/u.test(revision)
+  )
+    return yield* corpusChangeError('Use an exact private memory URI and its original SHA-256 revision.');
+  if (!(yield* verifyCorpusWorkflowHistory(config, uri, revision))) return;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const home = yield* fs.realPath(config.agentContextHome);
+  const root = threadnoteStorageLayout(path, home, config.account, user).accountRoot;
+  const file = path.join(root, 'user', user, 'private', 'corpus-maintenance', workflowHistoryName(uri, revision));
+  yield* validatePreviewMemoryPath(root, file);
+  return {title: 'Original workflow memory', path: file};
+});
+
+export function persistCorpusWorkflowHistoryIndex(
+  config: RuntimeConfig,
+  id: string,
+  subjects: readonly {readonly uri: string; readonly contentHash: string}[],
+) {
+  if (subjects.length === 0) return Effect.void;
+  return persistCorpusResource(
+    config,
+    `history-index-${id}`,
+    JSON.stringify(EffectArray.map(subjects, ({uri, contentHash}) => ({uri, contentHash}))),
+  );
+}
+
+export const readCorpusWorkflowHistoryIndex = Effect.fn('corpusChange.readWorkflowHistoryIndex')(function* (
+  config: RuntimeConfig,
+  id: string,
+) {
+  const raw = yield* readCorpusResource(config, corpusPrivateUri(config, `history-index-${id}`));
+  if (raw === undefined) return [];
+  const entries = yield* Schema.decodeEffect(Schema.fromJsonString(HistoryIndex))(raw);
+  return yield* Effect.forEach(entries, subject =>
+    Effect.gen(function* () {
+      const link = yield* readCorpusWorkflowHistoryLink(config, subject.uri, subject.contentHash);
+      if (!link) return yield* corpusChangeError('The exact workflow history is unavailable.');
+      return link;
+    }),
+  );
 });
 
 export const readCorpusChangePlan = Effect.fn('corpusChange.readPlan')(function* (

@@ -2,7 +2,7 @@ import {Array as EffectArray, DateTime, Effect, FileSystem, Option, Path, Schema
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import {buildContextHealthReport} from '@threadnote/context/health';
-import {resolveRepositoryIdentity} from '@threadnote/graph/repository';
+import {normalizeCredentialFreeRemote, resolveRepositoryIdentity} from '@threadnote/graph/repository';
 import {codeGraphCommittedContentHash, codeGraphFileContentHashMatchesBytes} from '@threadnote/graph/content_identity';
 import {localUserMemoriesRoot} from '@threadnote/memory/local-path';
 import type {MemoryCodeCitationV1} from '@threadnote/memory/code/citation';
@@ -28,7 +28,7 @@ import {guidanceHealthEvidence} from '../../guidance/index.js';
 import {readTeamsFile} from '../../share/core.js';
 import {resolveGitRemoteRepoName} from '../../utils.js';
 import {hasAuthoringTrailer} from '../../workflow_automation/authoring_trailer.js';
-import {readNativeCorpusWorkflowOwners} from '../../workflow_automation/store.js';
+import {readNativeCorpusWorkflowOwners, type CorpusPhaseDelivery} from '../../workflow_automation/store.js';
 import {readContextMaintenanceCanonicalRecord} from './maintenance_inventory.js';
 import {candidateStatusEvidence} from './health_commands.js';
 
@@ -36,6 +36,8 @@ export interface CorpusScope {
   readonly projects: readonly string[];
   readonly teams: readonly string[];
   readonly bodyTargetBytes?: number;
+  readonly activeFeatures?: readonly string[];
+  readonly activeRunIds?: readonly string[];
 }
 
 export interface CorpusRecord {
@@ -51,6 +53,7 @@ export interface CorpusRecord {
   readonly status: string;
   readonly sharedTeam?: string;
   readonly protected: boolean;
+  readonly historicalWorkflow?: boolean;
   readonly bodyBytes: number;
   readonly documentBytes: number;
   readonly archivedFrom?: string;
@@ -88,6 +91,7 @@ export interface CorpusInventory {
   readonly teamRevisions: Readonly<Record<string, string>>;
   readonly complete: boolean;
   readonly gaps: readonly string[];
+  readonly workflows?: {readonly main: number; readonly closed: number; readonly protected: number};
   readonly continuation?: string;
 }
 
@@ -148,7 +152,7 @@ const DirectoryCursor = Schema.Struct({
   offset: Schema.Int.check(Schema.isBetween({minimum: 0, maximum: MAXIMUM_DIRECTORY_NAMES})),
   namesHash: Schema.optionalKey(Schema.String),
 });
-const CORPUS_INVENTORY_VERSION = 2;
+const CORPUS_INVENTORY_VERSION = 3;
 const InventoryCursor = Schema.Struct({
   revision: Schema.String,
   directories: Schema.Array(DirectoryCursor).check(Schema.isMaxLength(17)),
@@ -175,28 +179,28 @@ const hash = (value: unknown) => sha256HexSync(JSON.stringify(value));
 const compare = (left: string, right: string) => (left < right ? -1 : left > right ? 1 : 0);
 const byUri = (left: {readonly uri: string}, right: {readonly uri: string}) => compare(left.uri, right.uri);
 
-/** Legacy artifact markers identify protected records independently of the writer. */
-export function isCorpusWorkflowProtected(record: MemoryRecord): boolean {
-  return (
-    record.metadata.visibility === 'external' ||
-    record.metadata.authority === 'external' ||
-    /^(?:workflow|dev-(?:spec|plan|cycle)|portable-(?:evidence|plan))(?:[-_.]|$)/iu.test(record.metadata.topic ?? '') ||
-    hasAuthoringTrailer(record.body)
-  );
-}
-
 export const checkCorpusWorkflowProtection = Effect.fn('corpus.checkWorkflowProtection')(function* (
   config: RuntimeConfig,
   records: readonly MemoryRecord[],
+  scope?: CorpusScope,
+  sources: readonly CorpusSource[] = [],
+  retainedHistorical?: ReadonlySet<string>,
 ) {
-  const ownership = yield* readNativeCorpusWorkflowOwners(config);
+  const ownership = yield* readCorpusOwners(config, scope, sources, true);
   if (!ownership.complete)
     return yield* CorpusInventoryError.make({
       message: `Workflow dependency proof is incomplete (${ownership.reason ?? 'unknown'}). Complete ownership proof before applying changes.`,
     });
   return new Set(
     EffectArray.map(
-      EffectArray.filter(records, record => workflowOwned(record, ownership)),
+      EffectArray.filter(
+        records,
+        record =>
+          workflowOwned(record, ownership) ||
+          (retainedHistorical !== undefined &&
+            !retainedHistorical.has(record.uri) &&
+            isHistoricalWorkflow(record, ownership)),
+      ),
       record => record.uri,
     ),
   );
@@ -204,12 +208,72 @@ export const checkCorpusWorkflowProtection = Effect.fn('corpus.checkWorkflowProt
 
 type WorkflowOwnership = Effect.Success<ReturnType<typeof readNativeCorpusWorkflowOwners>>;
 
-function workflowOwned(record: MemoryRecord, ownership: WorkflowOwnership): boolean {
+const readCorpusOwners = Effect.fn('corpus.readWorkflowOwners')(function* (
+  config: RuntimeConfig,
+  scope: CorpusScope | undefined,
+  sources: readonly CorpusSource[],
+  verifySources = false,
+) {
+  const byProject = new Map(EffectArray.map(sources, source => [source.project, source] as const));
+  const verified = new Map<string, boolean>();
+  let remainingSquashes = 32;
+  let primaryProofLimited = false;
+  const reserveSquash = () => {
+    if (remainingSquashes > 0) {
+      remainingSquashes--;
+      return true;
+    }
+    primaryProofLimited = true;
+    return false;
+  };
+  const ownership = yield* readNativeCorpusWorkflowOwners(config, {
+    activeFeatures: scope?.activeFeatures ?? [],
+    activeRunIds: scope?.activeRunIds,
+    onPrimary: (project, phases) =>
+      Effect.gen(function* () {
+        const source = byProject.get(project);
+        if (!source) return false;
+        if (verifySources) {
+          const cached = verified.get(project);
+          const current = cached ?? (yield* verifyCorpusSource(source));
+          verified.set(project, current);
+          if (!current) return false;
+        }
+        return yield* arePhasesOnPrimary(source, phases, reserveSquash);
+      }),
+  });
+  return {...ownership, primaryProofLimited};
+});
+
+function hasWorkflowPin(record: MemoryRecord, uris: ReadonlySet<string>, ids: ReadonlySet<string>): boolean {
+  return uris.has(record.uri) || (record.metadata.memoryId !== undefined && ids.has(record.metadata.memoryId));
+}
+
+function isHistoricalWorkflow(record: MemoryRecord, ownership: WorkflowOwnership): boolean {
   return (
-    isCorpusWorkflowProtected(record) ||
-    ownership.uris.has(record.uri) ||
-    (record.metadata.memoryId !== undefined && ownership.ids.has(record.metadata.memoryId))
+    ownership.complete &&
+    record.metadata.visibility === 'personal' &&
+    hasWorkflowPin(record, ownership.historicalUris, ownership.historicalIds)
   );
+}
+
+function workflowOwned(record: MemoryRecord, ownership: WorkflowOwnership): boolean {
+  const {visibility, authority, project, topic = ''} = record.metadata;
+  if (
+    visibility === 'external' ||
+    authority === 'external' ||
+    hasWorkflowPin(record, ownership.uris, ownership.ids) ||
+    /^(?:portable-(?:evidence|plan)(?:[-_.]|$)|workflow-.+-(?:state|manifest)$)/iu.test(topic)
+  )
+    return true;
+  const activeFamilies = project === undefined ? undefined : ownership.activeFamilies.get(project);
+  if (activeFamilies) {
+    for (const stem of activeFamilies) {
+      if (topic === stem || EffectString.startsWith(stem + '-')(topic)) return true;
+    }
+  }
+  if (isHistoricalWorkflow(record, ownership)) return false;
+  return /^(?:workflow|dev-(?:spec|plan|cycle))(?:[-_.]|$)/iu.test(topic) || hasAuthoringTrailer(record.body);
 }
 
 const gitBytes = Effect.fn('corpus.readLocalGit')(function* (
@@ -220,10 +284,28 @@ const gitBytes = Effect.fn('corpus.readLocalGit')(function* (
   const system = yield* SystemInfo;
   return yield* runBinaryCommandEffect(
     'git',
-    ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false', '-C', root, ...args],
+    [
+      '--no-optional-locks',
+      '--no-replace-objects',
+      '--literal-pathspecs',
+      '-c',
+      'core.fsmonitor=false',
+      '-c',
+      'advice.graftFileDeprecated=false',
+      '-C',
+      root,
+      ...args,
+    ],
     {
       allowFailure: true,
-      env: {...system.environment(), GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0'},
+      env: {
+        ...system.environment(),
+        GIT_NO_LAZY_FETCH: '1',
+        GIT_OPTIONAL_LOCKS: '0',
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_GRAFT_FILE: '/dev/null',
+        GIT_TEST_COMMIT_GRAPH: '0',
+      },
       maxOutputBytes: maximum,
       timeoutMs: 2_000,
       sensitiveOutput: true,
@@ -234,6 +316,110 @@ const gitBytes = Effect.fn('corpus.readLocalGit')(function* (
     ),
     Effect.option,
   );
+});
+
+interface CorpusPrimaryHistory {
+  readonly trees: ReadonlySet<string>;
+  readonly pulls: ReadonlyMap<string, string | undefined>;
+  readonly remote?: string;
+}
+
+const primaryHistoryCache = new Map<string, CorpusPrimaryHistory>();
+const readPrimaryHistory = Effect.fn('corpus.readPrimaryHistory')(function* (source: CorpusSource) {
+  const key = source.repositoryId + '/' + source.commit;
+  const cached = primaryHistoryCache.get(key);
+  if (cached !== undefined) return cached;
+  const trees = new Set<string>();
+  const pulls = new Map<string, string | undefined>();
+  const output = yield* gitBytes(source.root, [
+    '-c',
+    'core.commitGraph=false',
+    'log',
+    '--first-parent',
+    '--no-notes',
+    '--no-show-signature',
+    '--max-count=4096',
+    '--format=%H%x09%T%x09%s',
+    source.commit,
+    '--',
+  ]);
+  if (Option.isNone(output) || output.value.exitCode !== 0 || output.value.stderr.length !== 0) return {trees, pulls};
+  const decoded = yield* Effect.try(() => decoder.decode(output.value.stdout)).pipe(Effect.option);
+  if (Option.isNone(decoded)) return {trees, pulls};
+  for (const line of EffectString.split('\n')(decoded.value)) {
+    const [commit, tree, subject] = EffectString.split('\t')(line);
+    if (!PRIMARY_COMMIT.test(commit) || !tree || !PRIMARY_COMMIT.test(tree)) continue;
+    trees.add(tree);
+    const number = /\(#([1-9][0-9]*)\)$/u.exec(subject ?? '')?.[1];
+    if (number) pulls.set(number, pulls.has(number) ? undefined : commit);
+  }
+  const origin = yield* gitText(source.root, ['config', '--get', 'remote.origin.url']);
+  const history: CorpusPrimaryHistory = {trees, pulls, remote: origin && normalizeCredentialFreeRemote(origin)};
+  if (primaryHistoryCache.size >= 32) primaryHistoryCache.clear();
+  primaryHistoryCache.set(key, history);
+  return history;
+});
+
+const squashProofCache = new Map<string, boolean>();
+const matchesPrimarySquash = Effect.fn('corpus.matchesPrimarySquash')(function* (
+  source: CorpusSource,
+  phase: CorpusPhaseDelivery,
+  candidate: string,
+) {
+  const key = hash([source.repositoryId, source.commit, phase, candidate]);
+  const cached = squashProofCache.get(key);
+  if (cached !== undefined) return cached;
+  const match = yield* Effect.gen(function* () {
+    const tree = yield* gitText(source.root, ['rev-parse', '--verify', phase.head + '^{tree}']);
+    if (tree === undefined || EffectString.trim(tree) !== phase.tree) return false;
+    const parent = yield* commitAt(source.root, candidate + '^');
+    if (parent === undefined) return false;
+    const base = phase.scopeBase;
+    if (!base || !PRIMARY_COMMIT.test(base)) return false;
+    const ancestry = yield* gitBytes(source.root, ['merge-base', '--is-ancestor', base, parent]);
+    if (Option.isNone(ancestry) || ancestry.value.exitCode !== 0 || ancestry.value.stderr) return false;
+    const args = ['diff', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-z'];
+    const [reviewed, merged] = yield* Effect.all(
+      [
+        gitBytes(source.root, [...args, base, phase.head, '--']),
+        gitBytes(source.root, [...args, parent, candidate, '--']),
+      ],
+      {concurrency: 2},
+    );
+    return (
+      Option.isSome(reviewed) &&
+      Option.isSome(merged) &&
+      reviewed.value.exitCode === 0 &&
+      merged.value.exitCode === 0 &&
+      !reviewed.value.stderr &&
+      !merged.value.stderr &&
+      reviewed.value.stdout.length > 0 &&
+      sha256HexSync(reviewed.value.stdout) === sha256HexSync(merged.value.stdout)
+    );
+  }).pipe(Effect.timeoutOption('1 second'), Effect.map(Option.getOrElse(() => false)));
+  if (squashProofCache.size >= 512) squashProofCache.clear();
+  squashProofCache.set(key, match);
+  return match;
+});
+
+const arePhasesOnPrimary = Effect.fn('corpus.arePhasesOnPrimary')(function* (
+  source: CorpusSource,
+  phases: readonly CorpusPhaseDelivery[],
+  reserveSquash: () => boolean,
+) {
+  const history = yield* readPrimaryHistory(source);
+  for (const phase of phases) {
+    if (history.trees.has(phase.tree)) continue;
+    const pull = /^https:\/\/(github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)$/iu.exec(
+      phase.pr ?? '',
+    );
+    if (!pull || !history.remote || EffectString.toLowerCase(pull[1]) !== EffectString.toLowerCase(history.remote))
+      return false;
+    const candidate = history.pulls.get(pull[2]);
+    if (!candidate || !phase.scopeBase || !reserveSquash() || !(yield* matchesPrimarySquash(source, phase, candidate)))
+      return false;
+  }
+  return true;
 });
 
 const gitText = Effect.fn('corpus.readLocalGitText')(function* (root: string, args: readonly string[]) {
@@ -618,6 +804,7 @@ function summarize(entry: ScannedRecord, ownership: WorkflowOwnership): CorpusRe
   } = metadata;
   const title = heading ?? metadata.topic ?? 'Untitled memory';
   const protectedRecord = workflowOwned(record, ownership);
+  const historicalWorkflow = !protectedRecord && isHistoricalWorkflow(record, ownership);
   const relations =
     metadata.supersedes === undefined
       ? metadata.relations
@@ -637,6 +824,7 @@ function summarize(entry: ScannedRecord, ownership: WorkflowOwnership): CorpusRe
     status: metadata.status,
     ...(entry.sharedTeam === undefined ? {} : {sharedTeam: entry.sharedTeam}),
     protected: protectedRecord,
+    ...(historicalWorkflow ? {historicalWorkflow} : {}),
     ...(protectedRecord || entry.sharedTeam !== undefined || metadata.kind !== 'durable' || metadata.status !== 'active'
       ? {}
       : {overlapKeys: corpusOverlapKeys(title, metadata.topic ?? '', record.body)}),
@@ -717,6 +905,7 @@ function deriveCorpusCases(
     if (
       Option.isSome(entry) &&
       summary.sharedTeam === undefined &&
+      !summary.historicalWorkflow &&
       (entry.value.record.metadata.authority === 'user_approved' || entry.value.record.metadata.trust === 'approved')
     ) {
       for (const team of EffectRecord.keys(teamRevisions).sort(compare))
@@ -1146,17 +1335,19 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
     projects: [...new Set(input.scope.projects)].sort(compare),
     teams: [...new Set(input.scope.teams)].sort(compare),
     bodyTargetBytes: input.scope.bodyTargetBytes ?? DEFAULT_BODY_TARGET_BYTES,
+    activeFeatures: input.scope.activeFeatures,
+    activeRunIds: input.scope.activeRunIds,
   };
   if (scope.teams.length > 32)
     return yield* CorpusInventoryError.make({message: 'Select at most 32 teams for an inventory.'});
   const pinned = yield* repositorySources(config, input.callerCwd);
   const teams = yield* teamSnapshots(config, scope.teams);
-  const ownership = yield* readNativeCorpusWorkflowOwners(config);
+  const ownership = yield* readCorpusOwners(config, scope, pinned.sources);
   const teamRevisions = EffectRecord.fromEntries(
     EffectArray.map(teams.teams, team => [team.team, team.commit] as const),
   );
   const sourceRevisions = EffectArray.map(pinned.sources, ({ref: _ref, ...source}) => source);
-  // A cursor from the writer-based protection policy must rebuild its earlier pages.
+  // A cursor must not mix pages from different protection policies or owner sets.
   const revision = hash([
     CORPUS_INVENTORY_VERSION,
     config.account,
@@ -1165,6 +1356,7 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
     scope,
     sourceRevisions,
     teamRevisions,
+    ownership.revision,
   ]);
   const retained = input.continuation === undefined ? undefined : yield* decodeCursor(input.continuation);
   if (retained !== undefined && retained.revision !== revision)
@@ -1178,6 +1370,7 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
     ...pinned.gaps,
     ...teams.gaps,
     ...(ownership.complete ? [] : [`workflow-ownership-coverage:${ownership.reason ?? 'unknown'}`]),
+    ...(ownership.primaryProofLimited ? ['workflow-primary-proof-limit'] : []),
   ];
   let namesSeen = 0,
     pageBytes = 0,
@@ -1389,6 +1582,7 @@ export const buildCorpusInventory = Effect.fn('corpus.buildInventory')(function*
     sources: pinned.sources,
     teamRevisions,
     complete,
+    workflows: ownership.workflows,
     gaps: [...new Set([...gaps, ...health.gaps])].sort(compare),
     ...(complete
       ? {}

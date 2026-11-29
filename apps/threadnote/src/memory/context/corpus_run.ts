@@ -15,6 +15,7 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import {withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {SystemInfo} from '@threadnote/platform/system';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
+import {readNativeCorpusWorkflowOwners} from '../../workflow_automation/store.js';
 import {applyCorpusDecision, hasPendingCorpusMutation, readCorpusOperationDestinations} from './corpus_changes.js';
 import {
   CORPUS_MAX_DECISIONS_FILE_BYTES,
@@ -42,7 +43,7 @@ import {
   validateCorpusDecision,
 } from './corpus_judgment.js';
 import {corpusReportDetail, resolveCorpusMemoryLink} from './corpus_report.js';
-import {CorpusChangeError} from './corpus_change_journal.js';
+import {CorpusChangeError, readCorpusWorkflowHistoryIndex} from './corpus_change_journal.js';
 
 const MAX_JOURNAL_BYTES = 16 * 1024 * 1024;
 const AUDIT_NOTE_RESERVE_BYTES = 1024;
@@ -94,6 +95,7 @@ const CorpusInventorySchema = Schema.Struct({
       status: Schema.String,
       sharedTeam: Schema.optionalKey(Schema.String),
       protected: Schema.Boolean,
+      historicalWorkflow: Schema.optionalKey(Schema.Boolean),
       bodyBytes: Schema.Int,
       documentBytes: Schema.Int,
       archivedFrom: Schema.optionalKey(Schema.String),
@@ -129,6 +131,7 @@ const CorpusInventorySchema = Schema.Struct({
   teamRevisions: Schema.Record(Schema.String, Schema.String),
   complete: Schema.Boolean,
   gaps: StringList,
+  workflows: Schema.optionalKey(Schema.Struct({main: Schema.Int, closed: Schema.Int, protected: Schema.Int})),
   continuation: Schema.optionalKey(Schema.String),
 });
 const RunResult = Schema.Struct({
@@ -168,6 +171,8 @@ const Run = Schema.Struct({
     bodyTargetBytes: Schema.optionalKey(
       Schema.Int.check(Schema.isBetween({minimum: 1, maximum: MAX_BODY_TARGET_BYTES})),
     ),
+    activeFeatures: Schema.optionalKey(StringList.check(Schema.isMaxLength(64))),
+    activeRunIds: Schema.optionalKey(StringList.check(Schema.isMaxLength(512))),
   }),
   callerCwd: Schema.String,
   grant: Schema.optionalKey(CorpusProviderGrantSchema),
@@ -199,13 +204,33 @@ export function normalizeCorpusScope(
   projects: readonly string[],
   teams: readonly string[],
   bodyTargetBytes = DEFAULT_BODY_TARGET_BYTES,
+  activeFeatures: readonly string[] = [],
 ): CorpusScope {
   if (EffectArray.some([...projects, ...teams], name => !scopeName.test(name) || name === '.' || name === '..')) {
     throw runError('A corpus scope contains an invalid project or team name.');
   }
   if (!Number.isSafeInteger(bodyTargetBytes) || bodyTargetBytes < 1 || bodyTargetBytes > MAX_BODY_TARGET_BYTES)
     throw runError('Use a positive body size target of at most 96 KiB.');
-  return {projects: [...new Set(projects)].sort(), teams: [...new Set(teams)].sort(), bodyTargetBytes};
+  if (
+    activeFeatures.length > 64 ||
+    EffectArray.some(activeFeatures, selector => {
+      const [project, feature, extra] = EffectString.split('/')(selector);
+      return (
+        !scopeName.test(project) ||
+        !feature ||
+        !scopeName.test(feature) ||
+        extra !== undefined ||
+        (projects.length > 0 && !projects.includes(project))
+      );
+    })
+  )
+    throw runError('Select active workflows by exact project/feature in the corpus scope.');
+  return {
+    projects: [...new Set(projects)].sort(),
+    teams: [...new Set(teams)].sort(),
+    bodyTargetBytes,
+    ...(activeFeatures.length > 0 ? {activeFeatures: [...new Set(activeFeatures)].sort()} : {}),
+  };
 }
 
 const corpusRunPath = Effect.fn('corpus.runPath')(function* (config: RuntimeConfig, id: string) {
@@ -317,9 +342,24 @@ export const beginCorpusRun = Effect.fn('corpus.begin')(function* (
   const caller = options.sourceCwd ?? system.currentDirectory();
   if (!path.isAbsolute(caller)) return yield* runError('Use an absolute source checkout path.');
   const callerCwd = yield* fs.realPath(caller);
-  const scope = yield* Effect.try(() =>
-    normalizeCorpusScope(options.scope.projects, options.scope.teams, options.scope.bodyTargetBytes),
+  let scope = yield* Effect.try(() =>
+    normalizeCorpusScope(
+      options.scope.projects,
+      options.scope.teams,
+      options.scope.bodyTargetBytes,
+      options.scope.activeFeatures,
+    ),
   );
+  if (scope.activeFeatures) {
+    const ownership = yield* readNativeCorpusWorkflowOwners(config, {activeFeatures: scope.activeFeatures});
+    if (!ownership.complete)
+      return yield* runError(`The active workflow scope could not be verified (${ownership.reason}).`);
+    for (const feature of scope.activeFeatures) {
+      if (!ownership.knownFeatures.has(feature))
+        return yield* runError(`No verified workflow matches the active feature "${feature}".`);
+    }
+    scope = {...scope, activeRunIds: [...ownership.activeRunIds]};
+  }
   const grant = options.providerGrantFile
     ? yield* readBoundedJson(options.providerGrantFile, 16 * 1024).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(CorpusProviderGrantSchema, {onExcessProperty: 'error'})),
@@ -821,6 +861,31 @@ export const applyCorpusRun = Effect.fn('corpus.apply')(function* (
   );
 });
 
+function corpusResultHistory(config: RuntimeConfig, results: readonly CorpusRun['results'][number][]) {
+  const ids = [
+    ...new Set(
+      EffectArray.flatMap(results, result =>
+        result.status === 'applied' && result.operationId ? [result.operationId] : [],
+      ),
+    ),
+  ];
+  return Effect.forEach(ids, id => readCorpusWorkflowHistoryIndex(config, id), {concurrency: 4}).pipe(
+    Effect.map(EffectArray.flatten),
+  );
+}
+
+export const corpusCaseHistory = Effect.fn('corpus.history')(function* (
+  config: RuntimeConfig,
+  id: string,
+  caseId: string,
+) {
+  const run = yield* readCorpusRun(config, id);
+  return yield* corpusResultHistory(
+    config,
+    EffectArray.filter(run.results, result => result.caseId === caseId),
+  );
+});
+
 export const corpusRunStatus = Effect.fn('corpus.status')(function* (
   config: RuntimeConfig,
   id: string,
@@ -905,10 +970,12 @@ export const corpusRunStatus = Effect.fn('corpus.status')(function* (
                 bodyBytes: record?.bodyBytes,
                 documentBytes: record?.documentBytes,
                 protected: record?.protected,
+                historicalWorkflow: record?.historicalWorkflow,
               };
             }),
           {concurrency: 4},
         );
+        const workflowHistory = yield* corpusResultHistory(config, results).pipe(Effect.orElseSucceed(() => []));
         return {
           caseId: candidate.id,
           kind: candidate.kind,
@@ -917,6 +984,7 @@ export const corpusRunStatus = Effect.fn('corpus.status')(function* (
           destination: candidate.destination,
           details: candidate.details && EffectArray.map(candidate.details, corpusReportDetail),
           memories,
+          workflowHistory,
           proposedDecision: attempt?.result?.decision && {
             ...attempt.result.decision,
             targetUri: undefined,
@@ -959,7 +1027,12 @@ export const corpusRunStatus = Effect.fn('corpus.status')(function* (
   return {
     runId: id,
     mode: run.mode,
-    scope: run.scope,
+    scope: {
+      projects: run.scope.projects,
+      teams: run.scope.teams,
+      bodyTargetBytes: run.scope.bodyTargetBytes,
+      activeFeatures: run.scope.activeFeatures,
+    },
     inventoryRevision: inventory?.revision,
     complete: !run.auditNote && (inventory?.complete ?? false),
     auditNote: run.auditNote,
@@ -976,6 +1049,11 @@ export const corpusRunStatus = Effect.fn('corpus.status')(function* (
       record => record.bodyBytes > (run.scope.bodyTargetBytes ?? DEFAULT_BODY_TARGET_BYTES),
     ).length,
     protectedRecords: EffectArray.filter(inventory?.records ?? [], record => record.protected).length,
+    workflows: inventory?.workflows,
+    historicalWorkflowRecords: EffectArray.filter(
+      inventory?.records ?? [],
+      record => record.status === 'active' && record.historicalWorkflow === true,
+    ).length,
     caseCount: cases.length,
     matchedCaseCount: matches.length,
     caseCounts: [...counts.values()],

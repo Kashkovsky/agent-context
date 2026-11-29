@@ -49,9 +49,12 @@ import {
   corpusChangeError,
   corpusPrivateUri,
   persistCorpusResource,
+  persistCorpusWorkflowHistoryIndex,
   readCorpusChangePlan,
   readCorpusResource,
   replayCorpusChange,
+  retainCorpusWorkflowHistory,
+  verifyCorpusWorkflowHistory,
   verifyCorpusRecordProvenance,
   type CorpusChangePlan,
 } from './corpus_change_journal.js';
@@ -142,15 +145,34 @@ function verifiedRecord(config: RuntimeConfig, input: CorpusChangeInput, uri: st
   });
 }
 
-function checkProtection(config: RuntimeConfig, records: readonly MemoryRecord[]) {
+function checkProtection(config: RuntimeConfig, input: CorpusChangeInput, records: readonly MemoryRecord[]) {
   return Effect.gen(function* () {
-    const protectedUris = yield* checkCorpusWorkflowProtection(config, records);
+    const historical = new Set(
+      EffectArray.map(
+        EffectArray.filter(input.inventory.records, record => record.historicalWorkflow === true),
+        record => record.uri,
+      ),
+    );
+    const protectedUris = yield* checkCorpusWorkflowProtection(
+      config,
+      records,
+      input.scope,
+      input.inventory.sources,
+      historical,
+    );
     if (EffectArray.some(records, record => protectedUris.has(record.uri)))
       return yield* corpusChangeError('Workflow state protects a selected memory.');
     for (const record of records) {
       if (yield* hasDeferredCodeAnchorIntent(config, record.uri))
         return yield* corpusChangeError('A selected memory has pending code evidence.');
     }
+  });
+}
+
+function verifyHistory(config: RuntimeConfig, subject: CorpusInventory['records'][number]) {
+  return Effect.gen(function* () {
+    if (subject.historicalWorkflow && !(yield* verifyCorpusWorkflowHistory(config, subject.uri, subject.contentHash)))
+      return yield* corpusChangeError('The exact workflow history is unavailable.');
   });
 }
 
@@ -673,7 +695,7 @@ const applyRepair = Effect.fn('corpusChange.repair')(function* (config: RuntimeC
         const raw = yield* readCorpusResource(config, target);
         if (raw === undefined) return yield* corpusChangeError('The selected repair source is missing.');
         const {record} = yield* verifiedRecord(config, input, target, raw);
-        yield* checkProtection(config, [record]);
+        yield* checkProtection(config, input, [record]);
         let pinnedRelocation;
         if (missingCitation && source && input.case.citationId) {
           const citation = Option.getOrUndefined(
@@ -712,9 +734,14 @@ const applyRepair = Effect.fn('corpusChange.repair')(function* (config: RuntimeC
               : 'The current scoped health repair is ambiguous or requires judgment.',
           );
         proposal = proposals[0];
+        if (selected.historicalWorkflow) {
+          yield* retainCorpusWorkflowHistory(config, target, raw);
+          yield* persistCorpusWorkflowHistoryIndex(config, operationId, [selected]);
+        }
       }
       if (!scopedProposalMatches(config, input.case, proposal, target))
         return yield* corpusChangeError('The retained exact repair exceeds the original inventory case.');
+      yield* verifyHistory(config, selected);
       if (proposal.mutation.kind === 'replace-citation') {
         const replacement = proposal.mutation.replacement;
         if (
@@ -745,7 +772,8 @@ const applyRepair = Effect.fn('corpusChange.repair')(function* (config: RuntimeC
             if (record.uri === target && sha256HexSync(raw) !== selected.contentHash)
               return yield* corpusChangeError('A selected memory changed after inventory.', singleWrite);
             yield* verifiedRecord(config, input, record.uri, raw);
-            yield* checkProtection(config, [record]);
+            yield* checkProtection(config, input, [record]);
+            yield* verifyHistory(config, selected);
             yield* verifyCodeSource;
           }),
         current =>
@@ -786,6 +814,10 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
       : input.case.uris;
   if (!EffectArray.every(actionUris, uri => input.case.uris.includes(uri)))
     return yield* corpusChangeError('The selected source lies outside the reviewed case.');
+  const historicalSubjects = EffectArray.filter(
+    input.inventory.records,
+    entry => entry.historicalWorkflow === true && actionUris.includes(entry.uri),
+  );
   const readSelected = Effect.forEach(actionUris, uri =>
     Effect.gen(function* () {
       const source = Option.getOrUndefined(EffectArray.findFirst(input.inventory.records, entry => entry.uri === uri));
@@ -800,9 +832,11 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
     }),
   );
   if (action === 'propose-publication') {
+    if (historicalSubjects.length > 0) return yield* corpusChangeError('Historical workflow evidence stays private.');
     const records = yield* readSelected;
     yield* checkProtection(
       config,
+      input,
       EffectArray.map(records, entry => entry.record),
     );
     const evidence = yield* verifyCorpusEvidence(input, records);
@@ -822,6 +856,7 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
         const records = yield* readSelected;
         yield* checkProtection(
           config,
+          input,
           EffectArray.map(records, entry => entry.record),
         );
         const timestamp = DateTime.formatIso(yield* DateTime.now);
@@ -836,6 +871,11 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
           if (write.before === null && (yield* readCorpusResource(config, write.uri)) !== undefined)
             return yield* corpusChangeError('The destination was already occupied when the operation was prepared.');
         }
+        for (const entry of records) {
+          if (EffectArray.some(historicalSubjects, row => row.uri === entry.record.uri))
+            yield* retainCorpusWorkflowHistory(config, entry.record.uri, entry.raw);
+        }
+        yield* persistCorpusWorkflowHistoryIndex(config, operationId, historicalSubjects);
         if (planned.provenance) {
           yield* persistCorpusResource(
             config,
@@ -856,7 +896,8 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
             if (!record) return yield* corpusChangeError('A selected source cannot be verified.');
             records.push(record);
           }
-          yield* checkProtection(config, records);
+          yield* checkProtection(config, input, records);
+          for (const entry of historicalSubjects) yield* verifyHistory(config, entry);
           if (action === 'move') yield* checkSource(input, input.case.destination, input.case.project);
           if (action === 'rewrite' || action === 'consolidate') {
             if (input.case.sourcePath !== undefined) yield* checkSource(input, input.case.project);

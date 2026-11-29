@@ -14,6 +14,11 @@ import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-pol
 import {RuntimeEntrypoint} from '@threadnote/platform/runtime-entrypoint';
 import {SystemInfo} from '@threadnote/platform/system';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {
+  initializeNativeCycle,
+  recordNativeCycleDelivery,
+  validateNativeCyclePhase,
+} from '@threadnote/workflow-automations/cycle';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {ResourceRecallInvalidation} from '@threadnote/store/resource/recall-invalidation';
 import {
@@ -28,8 +33,13 @@ import {
   readCorpusTeamRecord,
   verifyCorpusSource,
   type CorpusInventory,
+  type CorpusScope,
 } from '../../src/memory/context/corpus_inventory.js';
-import {readNativeWorkflowState, writeNativeWorkflowState} from '../../src/workflow_automation/store.js';
+import {
+  readNativeCorpusWorkflowOwners,
+  readNativeWorkflowState,
+  writeNativeWorkflowState,
+} from '../../src/workflow_automation/store.js';
 import {encodeBoundedWorkflowJson} from '../../src/workflow_memory/journal_codec.js';
 import {applyCorpusDecision} from '../../src/memory/context/corpus_changes.js';
 import {readCorpusResource} from '../../src/memory/context/corpus_change_journal.js';
@@ -356,6 +366,262 @@ describe('corpus inventory', () => {
         const guard = yield* checkCorpusWorkflowProtection(f.config, [subject]).pipe(Effect.result);
         expect(Result.isFailure(guard) && guard.failure.message).toContain('native-state-unreadable');
       }).pipe(TestClock.withLive, provide),
+  );
+
+  effectIt.effect('protects active and pending owners when an incomplete closeout claims completion', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const digest = EffectString.repeat(64)('a');
+      const base = {
+        format: 'threadnote-native-workflow',
+        stateVersion: 2,
+        executorVersion: 1,
+        generation: 'test',
+        project: 'test',
+        profile: 'desktop',
+        bindingId: digest,
+      } as const;
+      const uri = (name: string) => `${f.root}/durable/projects/test/${name}.md`;
+      for (const name of ['old', 'live', 'pending', 'delivery', 'legacy']) {
+        yield* f.save(
+          `durable/projects/test/${name}.md`,
+          f.content(name, 'test', undefined, {topic: `workflow-${name}`, visibility: 'personal'}),
+        );
+      }
+      const operation = (
+        run: string,
+        name: string,
+        status: 'prepared' | 'verified',
+        role = 'spec',
+      ): NativeWorkflowState['operations'][number] => {
+        const intent = {
+          operationId: name,
+          artifactKey: name,
+          role,
+          bindingId: digest,
+          sourceRunId: run,
+          body: 'Workflow receipt.',
+          expectedRevision: null,
+          evidenceRefs: [{uri: uri(name), memoryId: `tn_${name}`, revision: digest}],
+        };
+        return {
+          status,
+          intent,
+          intentDigest: nativeWorkflowIntentDigest(intent),
+          ...(status === 'verified'
+            ? {
+                artifact: {
+                  uri: uri(name),
+                  memoryId: `tn_${name}`,
+                  revision: digest,
+                  body: intent.body,
+                  storageKind: 'durable',
+                  state: 'active',
+                },
+              }
+            : {}),
+        };
+      };
+      const older = {
+        ...base,
+        runId: 'older',
+        featureId: 'previous',
+        operations: [
+          operation('older', 'old', 'verified'),
+          operation('older', 'delivery', 'verified', 'closeout-summary'),
+        ],
+      };
+      const stored = yield* writeNativeWorkflowState(f.config, older, null);
+      yield* writeNativeWorkflowState(
+        f.config,
+        {
+          ...base,
+          runId: 'active',
+          featureId: 'current',
+          operations: [operation('active', 'live', 'verified')],
+        },
+        null,
+      );
+      yield* writeNativeWorkflowState(
+        f.config,
+        {
+          ...base,
+          runId: 'pending',
+          featureId: 'older-pending',
+          operations: [operation('pending', 'pending', 'prepared')],
+        },
+        null,
+      );
+      const activeFeatures = ['test/current'];
+      const owners = yield* readNativeCorpusWorkflowOwners(f.config, {activeFeatures});
+      expect(owners.workflows).toEqual({closed: 0, main: 0, protected: 3});
+      const selected = {...scope, activeFeatures, activeRunIds: [...owners.activeRunIds]};
+      const receipt = f.path.join(f.home, 'workflow-automations', 'native-v1', 'older.json.closeout.json');
+      yield* f.fs.writeFileString(
+        receipt,
+        JSON.stringify({
+          format: 'threadnote-native-closeout',
+          version: 1,
+          runId: 'older',
+          bindingId: digest,
+          generation: base.generation,
+          status: 'complete',
+          outputs: {summary: {uri: uri('delivery'), memoryId: 'tn_delivery', revision: digest}},
+        }),
+      );
+      const scanned = yield* buildCorpusInventory(f.config, {callerCwd: f.home, scope: selected});
+      expect(scanned.workflows).toEqual({closed: 0, main: 0, protected: 3});
+      expect(EffectArray.every(scanned.records, row => row.protected)).toBe(true);
+      const subject = parseMemoryDocument(
+        uri('old'),
+        f.content('old', 'test', undefined, {
+          topic: 'workflow-old',
+          visibility: 'personal',
+        }),
+      )!;
+      expect(
+        (yield* checkCorpusWorkflowProtection(f.config, [subject], {...scope, activeFeatures: ['test/previous']})).has(
+          subject.uri,
+        ),
+      ).toBe(true);
+      expect((yield* checkCorpusWorkflowProtection(f.config, [subject], selected)).has(subject.uri)).toBe(true);
+      yield* writeNativeWorkflowState(
+        f.config,
+        {
+          ...older,
+          operations: [...older.operations, operation('older', 'legacy', 'verified', 'authoring-root')],
+        },
+        stored.revision,
+      );
+      expect((yield* checkCorpusWorkflowProtection(f.config, [subject], selected)).has(subject.uri)).toBe(true);
+    }).pipe(TestClock.withLive, provide),
+  );
+
+  effectIt.effect('checks all delivered phase trees against committed main without a closeout', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture();
+      const repo = f.path.join(f.home, 'test');
+      yield* f.fs.makeDirectory(repo);
+      yield* initialize(repo);
+      yield* git(repo, ['remote', 'add', 'origin', 'https://github.com/team/test.git']);
+      yield* f.fs.writeFileString(f.path.join(repo, 'baseline.ts'), 'export const baseline = 1;\n');
+      yield* git(repo, ['add', '.']);
+      yield* git(repo, ['commit', '-qm', 'Main baseline']);
+      yield* git(repo, ['checkout', '-qb', 'feature']);
+      yield* f.fs.writeFileString(f.path.join(repo, 'work.ts'), 'export const feature = 1;\n');
+      yield* git(repo, ['add', '.']);
+      yield* git(repo, ['commit', '-qm', 'Finish feature']);
+      const head = EffectString.trim((yield* git(repo, ['rev-parse', 'HEAD'])).stdout);
+      const tree = EffectString.trim((yield* git(repo, ['rev-parse', 'HEAD^{tree}'])).stdout);
+      const document = f.content('plan', 'test', undefined, {topic: 'workflow-example-plan', visibility: 'personal'});
+      const uri = `${f.root}/durable/projects/test/plan.md`;
+      const root = {uri, memoryId: 'tn_plan', revision: sha256HexSync(document)};
+      yield* f.save('durable/projects/test/plan.md', document);
+      const task = {
+        runId: 'example',
+        bindingId: EffectString.repeat(64)('a'),
+        generation: 'main-test',
+        profile: 'desktop',
+      } as const;
+      const plan = {
+        format: 'threadnote-native-cycle-plan',
+        version: 1,
+        featureId: 'example',
+        project: 'test',
+        objective: 'Deliver the feature.',
+        delivery: 'pr',
+        source: {root, binding: task, documentHash: root.revision},
+        completion: {},
+        phases: [
+          {
+            id: 'implementation',
+            definitionHash: root.revision,
+            title: 'Implementation',
+            dependsOn: [],
+            allowedPaths: ['work.ts'],
+            acceptanceCriteria: ['Works'],
+            safeToMergeReason: 'Adds one module.',
+            branch: 'feature',
+            baseBranch: 'main',
+            status: 'pending',
+            acceptanceRefs: [{id: 'works', criterion: 'Works', requirements: ['requirement'], specScenarios: []}],
+          },
+        ],
+      } as const;
+      const validated = validateNativeCyclePhase(
+        initializeNativeCycle(plan),
+        'implementation',
+        {head, tree, files: ['work.ts']},
+        {
+          snapshotTree: tree,
+          status: 'passed',
+          productState: 'working',
+          checks: [{command: 'check', result: 'passed', evidence: 'No errors.'}],
+          acceptance: [{criterion: 'Works', result: 'passed', evidence: 'Works.'}],
+        },
+      );
+      const cycle = recordNativeCycleDelivery(validated, 'implementation', {
+        phaseId: 'implementation',
+        phaseHash: validated.phases.implementation.phaseHash,
+        delivery: 'pr',
+        headSha: head,
+        validatedTree: tree,
+        commitEvidence: 'Exact phase commit.',
+        pr: {
+          url: 'https://github.com/team/test/pull/42',
+          headSha: head,
+          branch: 'feature',
+          baseBranch: 'main',
+          state: 'merged',
+        },
+      });
+      const intent = {
+        operationId: 'plan',
+        artifactKey: 'author-root-plan',
+        sourceRunId: task.runId,
+        bindingId: task.bindingId,
+        expectedRevision: null,
+        role: 'authoring-root',
+        body: 'Plan.',
+      };
+      const directory = f.path.join(f.home, 'workflow-automations', 'native-v1');
+      yield* f.fs.makeDirectory(directory, {recursive: true});
+      yield* f.fs.writeFileString(
+        f.path.join(directory, 'example.json'),
+        JSON.stringify({
+          ...task,
+          format: 'threadnote-native-workflow',
+          stateVersion: 1,
+          executorVersion: 1,
+          project: 'test',
+          featureId: 'example',
+          cycle: {state: cycle, plans: [plan]},
+          operations: [
+            {
+              status: 'verified',
+              intent,
+              intentDigest: nativeWorkflowIntentDigest(intent),
+              artifact: {...root, body: intent.body, state: 'active', storageKind: 'durable'},
+            },
+          ],
+        }),
+      );
+      const inspect = (selected: CorpusScope = scope) =>
+        buildCorpusInventory(f.config, {callerCwd: repo, scope: selected});
+      expect((yield* inspect()).records[0]?.protected).toBe(true);
+      yield* git(repo, ['checkout', 'main']);
+      yield* git(repo, ['merge', '-s', 'ours', '--no-edit', '--no-ff', 'feature']);
+      expect((yield* inspect()).records[0]?.protected).toBe(true);
+      yield* git(repo, ['cherry-pick', head]);
+      expect((yield* inspect()).workflows).toEqual({main: 1, closed: 0, protected: 0});
+      expect((yield* inspect()).records[0]).toMatchObject({protected: false, historicalWorkflow: true});
+      expect((yield* inspect({...scope, activeFeatures: ['test/example']})).records[0]?.protected).toBe(true);
+      const pinned = yield* inspect();
+      const record = parseMemoryDocument(uri, document)!;
+      expect(
+        (yield* checkCorpusWorkflowProtection(f.config, [record], scope, pinned.sources, new Set())).has(uri),
+      ).toBe(true);
+    }).pipe(TestClock.withLive, provide),
   );
 
   effectIt.effect('resumes exact discovery, counts invalid documents, and protects uncertain workflow records', () =>

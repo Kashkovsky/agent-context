@@ -21,6 +21,7 @@ import {
   corpusChangeError,
   corpusPrivateUri,
   readCorpusResource,
+  readCorpusWorkflowHistoryLink,
 } from '../../src/memory/context/corpus_change_journal.js';
 import type {CorpusCase, CorpusInventory, CorpusRecord} from '../../src/memory/context/corpus_inventory.js';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
@@ -128,7 +129,8 @@ effectIt.effect('archives duplicate sources independently and replays the exact 
     const [first, second, third] = yield* Effect.forEach(['first', 'second', 'third'], topic =>
       fixtureState.seed(topic, 'The same verified detail.'),
     );
-    const input = fixtureState.createInput('duplicate', [first, second, third]);
+    const input = fixtureState.createInput('duplicate', [first, {...second, historicalWorkflow: true}, third]);
+    const original = yield* readCorpusResource(fixtureState.config, second.uri);
     const archive = (targetUri: string) =>
       applyCorpusDecision(fixtureState.config, {
         ...input,
@@ -147,6 +149,13 @@ effectIt.effect('archives duplicate sources independently and replays the exact 
     expect(one.uris).not.toEqual(two.uris);
     expect(yield* readCorpusResource(fixtureState.config, first.uri)).toContain('The same verified detail.');
     expect(yield* readCorpusResource(fixtureState.config, second.uri)).toBeUndefined();
+    const history = (yield* readCorpusWorkflowHistoryLink(fixtureState.config, second.uri, second.contentHash))!;
+    const fs = yield* FileSystem.FileSystem;
+    expect(yield* fs.readFileString(history.path)).toBe(original);
+    expect(yield* readCorpusWorkflowHistoryLink(fixtureState.config, third.uri, third.contentHash)).toBeUndefined();
+    yield* fs.writeFileString(history.path, 'Changed history.');
+    const rejected = yield* Effect.flip(archive(second.uri));
+    expect(rejected).toMatchObject({message: 'The exact workflow history is unavailable.'});
     const archived = (yield* readCorpusResource(fixtureState.config, one.uris[0]))!;
     expect(parseMemoryDocument(one.uris[0], archived)?.metadata).toMatchObject({
       memoryId: second.memoryId,
