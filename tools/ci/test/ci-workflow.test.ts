@@ -606,6 +606,20 @@ it('provisions one shared native TypeScript asset job per pinned host and restor
   expect(windowsNativeTypeScript?.if).toBe("runner.os == 'Windows'");
   expect(windowsNativeTypeScript?.run).toContain('projects diagram source order in a real native worker');
   expect(steps.indexOf(releaseRestore!)).toBeLessThan(steps.indexOf(windowsNativeTypeScript!));
+  const typescriptWriter = step(releaseJobs.build, 'Run one P11 TypeScript writer case on Windows');
+  const javascriptWriter = step(releaseJobs.build, 'Run one P11 JavaScript writer case on Windows');
+  expect(typescriptWriter).toMatchObject({
+    'timeout-minutes': 5,
+    shell: 'pwsh',
+    env: {WINDOWS_WRITER_LANGUAGE: 'typescript'},
+  });
+  expect(javascriptWriter).toMatchObject({
+    if: typescriptWriter?.if,
+    run: typescriptWriter?.run,
+    'timeout-minutes': 5,
+    shell: 'pwsh',
+    env: {...typescriptWriter?.env, WINDOWS_WRITER_LANGUAGE: 'javascript'},
+  });
   const ownership = step(releaseJobs.build, 'Semantic native ownership and safety components');
   expect(steps.indexOf(releaseRestore!)).toBeLessThan(steps.indexOf(ownership!));
   const semanticCli = 'apps/threadnote/test/unit/semantic-mcp-cli.test.ts';
