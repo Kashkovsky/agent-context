@@ -79,11 +79,11 @@ provider-eligible.
   repository, never a fork pull request, and the summary's `threadnoteCommit` must match that commit.
 - `THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR` names a raw `payload` for `bun run build`, which stages
   `dist/runtime/typescript` only for a reviewed host binary pin.
-- Every CI and publish job that builds a compiled payload on a reviewed-pin host (Linux GNU x64 and arm64, macOS
-  arm64 and x64) sets that variable on its build step to the `payload` output of the native TypeScript asset action.
-  The GNU container mounts the payload read-only. The native release smoke verifies the staged compiler.
-- Musl and Windows payloads build without a reviewed native asset. The self-contained smoke checks the default TypeScript
-  graph path on all hosts with bundled TypeScript 5.9.3.
+- Linux GNU and macOS CI and publish builds use the native TypeScript asset action's `payload` output.
+  The GNU container mounts this payload read-only. The native release smoke verifies the staged compiler.
+- The Windows x64 and ARM64 CI release smoke stages the reviewed unsigned compiler and tests the experimental graph path.
+  Public Windows builds omit the native asset until signed compiler admission is available. Musl builds omit the native asset.
+  The self-contained smoke checks the default graph path on every host with bundled TypeScript 5.9.3.
 - Set `THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER=native` on the Threadnote host to select the experimental graph parser.
   It requires the verified asset. A compiled executable uses only its staged `runtime/typescript` and
   ignores the variable below; it refuses with a distinct, value-free reason when the asset is missing, aliased,
@@ -132,14 +132,14 @@ native-typescript-construction.tar` (`-p` keeps the `0755` `tsc` mode that a uma
 
 - CI provisioning: `.github/actions/native-typescript-asset` restores `payload` and `prepared` from `actions/cache`
   under a key that digests every construction input: the recipe, the builder source, its ordered overlay patches, the
-  host's pinned Go archive, the host and the asset pins. Each workflow that needs the asset has one asset job per
-  reviewed-pin host it uses (`ci.yml`: `native-typescript-asset` for linux-x64 and
+  host's pinned Go archive, the host and the asset pins. Linux GNU and macOS workflows use one asset job per host
+  (`ci.yml`: `native-typescript-asset` for linux-x64 and
   `native-typescript-asset-linux-arm64`, `-darwin-arm64` and `-darwin-x64` for the other release hosts; the benchmark,
   production-ratchet and production-large workflows have their own). An asset job restores, constructs on a miss with
   the same steps as the construction workflow (`.github/actions/native-typescript-construct`, with the deadline
-  multiplier) and saves. Consumers (the Bazel shards whose targets inherit the native variables, recall quality, the
-  non-musl, non-Windows release smoke legs, and the benchmark and evidence captures that index TypeScript) only restore
-  it with `restore-only` and the producer job's `cache_key` output as `cache-key`, so a missing cache entry fails them.
+  multiplier) and saves. Bazel shards with the native test variables, recall quality, Linux GNU and macOS release smoke,
+  and applicable benchmark and evidence jobs restore the asset with `restore-only`.
+  They use the producer job's `cache_key` output as `cache-key`. A missing cache entry fails the job.
   They never re-derive the key from their own checkout: a pull request's merge commit can derive a different key than
   the head commit the producer built (each producer also exposes that `ref`, which recall quality checks out). Every
   consumer runs on its producer's exact runner image, and each pinned release leg depends only on its own host's asset
@@ -149,15 +149,14 @@ native-typescript-construction.tar` (`-p` keeps the `0755` `tsc` mode that a uma
   exists: the job fails closed with that reason instead of measuring a degraded control. Hit or miss, `--verify-prepared` re-checks the bytes before the action exports
   `THREADNOTE_TYPESCRIPT_NATIVE_PREPARED_ASSET_DIR` and `THREADNOTE_NATIVE_TYPESCRIPT_REQUIRED=1`, because cached bytes
   are untrusted. The asset lives at the fixed `$RUNNER_TEMP/threadnote-native-typescript/<host>`, so the exported path,
-  and the Bazel test action keys that inherit it, are identical on every runner of an image. Windows and unpinned hosts
-  provision and export nothing: their native tests skip with the stated reason, and the Windows benchmark lanes skip the
-  TypeScript-dependent quality evaluation with a visible notice. The musl release lane runs its semantic suites inside
-  an `env -i` musl userspace without the asset and records that documented skip. The code-graph evaluations and
-  benchmarks check for the asset up front and stop with `native TypeScript asset missing` on a reviewed-pin host
-  instead of reporting a misleading regression.
-- Platform support: `darwin-arm64`, `darwin-x64`, `linux-x64` and `linux-arm64` have reviewed binary pins. Windows
-  (`win32-x64`, `win32-arm64`) has no pin yet: it builds construction evidence only, its native tests skip, and its
-  product build has no TypeScript asset.
+  and the Bazel test action keys that inherit it, are identical on every runner of an image. The Windows release smoke
+  restores or constructs the reviewed unsigned compiler on its runner. Windows benchmark lanes use the bundled parser.
+  They report the omitted native TypeScript evaluation. Unpinned hosts export no asset.
+  The musl release lane runs its semantic suites inside an `env -i` musl userspace and records the native compiler skip.
+  Native code graph evaluations check for the asset before they index any files.
+  If the asset is missing on a reviewed host, the evaluation stops with `native TypeScript asset missing`.
+- Platform support: `darwin-arm64`, `darwin-x64`, `linux-x64` and `linux-arm64` have reviewed binary pins.
+  The `win32-x64` and `win32-arm64` pins cover unsigned compiler builds for CI. Windows runtime qualification is pending.
 - To label a local stage, set `THREADNOTE_DEVELOPMENT_BUILD_VERSION` to a SHA-bound version such as
   `6.0.0-local.g<40-hex commit>`.
 

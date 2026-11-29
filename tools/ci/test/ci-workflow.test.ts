@@ -15,6 +15,8 @@ import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 
+const RELEASE_ASSET_TIMEOUT = "${{ runner.os == 'Windows' && 60 || 15 }}";
+
 interface Step {
   readonly env?: Readonly<Record<string, string>>;
   readonly id?: string;
@@ -22,7 +24,7 @@ interface Step {
   readonly name?: string;
   readonly run?: string;
   readonly shell?: string;
-  readonly 'timeout-minutes'?: number;
+  readonly 'timeout-minutes'?: number | typeof RELEASE_ASSET_TIMEOUT;
   readonly uses?: string;
   readonly with?: Readonly<Record<string, unknown>>;
 }
@@ -59,7 +61,7 @@ const StepSchema = Schema.Struct({
   name: Schema.optionalKey(Schema.String),
   run: Schema.optionalKey(Schema.String),
   shell: Schema.optionalKey(Schema.String),
-  'timeout-minutes': Schema.optionalKey(Schema.Finite),
+  'timeout-minutes': Schema.optionalKey(Schema.Union([Schema.Finite, Schema.Literal(RELEASE_ASSET_TIMEOUT)])),
   uses: Schema.optionalKey(Schema.String),
   with: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
 });
@@ -554,7 +556,7 @@ it('provisions one shared native TypeScript asset job per pinned host and restor
       'native-asset-key': `\${{ needs.${leg.asset}.outputs.cache_key }}`,
     });
   }
-  // Unpinned legs (musl, Windows) never wait on an asset job.
+  // The Windows legs construct their own asset, and musl needs none.
   expect(jobs['self-contained-distribution']?.needs).toBe('bazel-plan');
   for (const [name, budget] of [
     ['bazel-shards', 60],
@@ -588,12 +590,17 @@ it('provisions one shared native TypeScript asset job per pinned host and restor
   expect(step(jobs['bazel-shards'], 'Restore the verified native TypeScript asset')?.if).toBe(
     'matrix.native_typescript',
   );
-  const releaseRestore = step(releaseJobs.build, 'Restore the verified native TypeScript asset');
+  const releaseRestore = step(releaseJobs.build, 'Provision the verified native TypeScript asset');
   expect(releaseRestore).toMatchObject({
-    with: {'restore-only': 'true', 'cache-key': '${{ inputs.native-asset-key }}'},
+    'timeout-minutes': RELEASE_ASSET_TIMEOUT,
+    with: {'restore-only': RELEASE_ASSET_RESTORE_ONLY, 'cache-key': '${{ inputs.native-asset-key }}'},
   });
-  expect(releaseRestore?.if).toBe("${{ !endsWith(inputs.target, '-musl') && runner.os != 'Windows' }}");
+  expect(releaseRestore?.if).toBe(PINNED_HOST_ASSET_GUARD);
   const steps = releaseJobs.build?.steps ?? [];
+  const windowsNativeTypeScript = step(releaseJobs.build, 'Verify Windows native TypeScript in the source worker');
+  expect(windowsNativeTypeScript?.if).toBe("runner.os == 'Windows'");
+  expect(windowsNativeTypeScript?.run).toContain('projects diagram source order in a real native worker');
+  expect(steps.indexOf(releaseRestore!)).toBeLessThan(steps.indexOf(windowsNativeTypeScript!));
   expect(steps.indexOf(releaseRestore!)).toBeLessThan(
     steps.indexOf(step(releaseJobs.build, 'Semantic native ownership and safety components')!),
   );
@@ -936,6 +943,7 @@ const AssetFlowWorkflowSchema = Schema.Struct({
         Schema.Array(
           Schema.Struct({
             id: Schema.optionalKey(Schema.String),
+            if: Schema.optionalKey(Schema.String),
             uses: Schema.optionalKey(Schema.String),
             with: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
           }),
@@ -959,6 +967,8 @@ it('restores every native TypeScript asset with the exact key its producer job s
     for (const [name, job] of EffectRecord.toEntries(fileJobs)) {
       for (const restore of EffectArray.filter(job.steps ?? [], restoreOnly)) {
         consumers++;
+        if (file === '.github/workflows/benchmarks.yml' && name === 'code-graph-10k')
+          expect(restore.if).toBe("runner.os != 'Windows'");
         const key = String(restore.with?.['cache-key'] ?? '');
         const producers = EffectArray.map(
           [...Effect.pipe(key, EffectString.matchAll(/needs\.([\w-]+)\.outputs\.cache_key/gu))],
@@ -981,7 +991,12 @@ it('restores every native TypeScript asset with the exact key its producer job s
     }
   }
   // The reusable release smoke takes the key from its caller instead of re-deriving it from its own checkout.
-  const releaseRestore = EffectArray.filter(releaseJobs.build?.steps ?? [], restoreOnly);
+  const releaseRestore = EffectArray.filter(
+    releaseJobs.build?.steps ?? [],
+    candidate =>
+      candidate.uses === './.github/actions/native-typescript-asset' &&
+      candidate.with?.['restore-only'] === RELEASE_ASSET_RESTORE_ONLY,
+  );
   expect(EffectArray.map(releaseRestore, candidate => candidate.with?.['cache-key'])).toEqual([
     '${{ inputs.native-asset-key }}',
   ]);
@@ -1013,7 +1028,7 @@ const COMPILED_BUILD =
 const PAYLOAD_REFERENCE = /^\$\{\{ steps\.([\w-]+)\.outputs\.payload \}\}$/u;
 // Compiled builds that need no native TypeScript asset, keyed `workflow job step`, each with its reason.
 const UNSTAGED_COMPILED_BUILDS = new Map([
-  ['publish.yml windows-build bun run build:release', 'Windows has no reviewed native TypeScript pin'],
+  ['publish.yml windows-build bun run build:release', 'Windows native TypeScript release qualification is pending'],
   ['benchmarks.yml recall-pr-10k Assemble the required source benchmark reader', 'assembles only the vector reader'],
   ['benchmarks.yml recall-vector-native Prepare one serial native-host capture driver', 'recall vector capture only'],
   [
@@ -1024,8 +1039,9 @@ const UNSTAGED_COMPILED_BUILDS = new Map([
 ]);
 // Musl has no reviewed pin, so its container builds never stage the asset.
 const MUSL_BUILD = /--musl-container/u;
-// The release-smoke restore runs on every reviewed-pin leg; it skips only musl and Windows, which have no pin.
-const PINNED_HOST_ASSET_GUARD = "${{ !endsWith(inputs.target, '-musl') && runner.os != 'Windows' }}";
+// Windows constructs on its tested image. Other reviewed hosts restore by the caller's exact key.
+const RELEASE_ASSET_RESTORE_ONLY = "${{ runner.os == 'Windows' && 'false' || 'true' }}";
+const PINNED_HOST_ASSET_GUARD = "${{ !endsWith(inputs.target, '-musl') }}";
 
 it('stages the native TypeScript payload in every compiled build on a reviewed-pin host', () => {
   // Every workflow file: a new compiled build must either stage the payload or be listed above with its reason.
@@ -1143,8 +1159,29 @@ it('constructs every reviewed binary pin on the runner image its CI producer use
       EffectArray.map(job.strategy?.matrix?.include ?? [], row => [row.host, row.os] as const),
     ),
   );
+  const releaseMatrix = Schema.decodeUnknownSync(
+    Schema.Struct({
+      jobs: Schema.Struct({
+        'self-contained-distribution': Schema.Struct({
+          strategy: Schema.Struct({
+            matrix: Schema.Struct({
+              include: Schema.Array(Schema.Struct({os: Schema.String, target: Schema.String})),
+            }),
+          }),
+        }),
+      }),
+    }),
+  )(rawWorkflow).jobs['self-contained-distribution'].strategy.matrix.include;
+  const windowsLegs = EffectArray.filter(releaseMatrix, leg => EffectString.startsWith('windows-')(leg.target));
+  const windowsHosts = EffectArray.map(windowsLegs, leg => {
+    const host = EffectString.replace('windows-', 'win32-')(leg.target);
+    expect(images.get(host), host).toBe(leg.os);
+    return host;
+  });
   const pinnedHosts = EffectArray.map(nativeTypeScriptAssetPins.reviewedHostBinaries, pin => pin.host);
-  expect([...pinnedHosts].sort()).toEqual(EffectArray.map(PINNED_RELEASE_LEGS, leg => leg.target).sort());
+  expect([...pinnedHosts].sort()).toEqual(
+    [...EffectArray.map(PINNED_RELEASE_LEGS, leg => leg.target), ...windowsHosts].sort(),
+  );
   for (const leg of PINNED_RELEASE_LEGS) {
     expect(images.get(leg.target), leg.target).toBe(leg.os);
     expect(jobs[leg.asset]?.['runs-on'], leg.target).toBe(images.get(leg.target));

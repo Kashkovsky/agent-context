@@ -39,7 +39,7 @@ describe('native TypeScript test gate', () => {
         expect(result.exitCode).not.toBe(0);
         expect(result.stderr.toString()).toContain(`must provide ${NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV}`);
       } else {
-        // Windows and unpinned hosts have nothing to provision, so they still skip visibly.
+        // Unpinned hosts skip visibly.
         expect(result.exitCode, result.stderr.toString()).toBe(0);
         expect(result.stdout.toString()).toContain('no reviewed native TypeScript pin');
       }

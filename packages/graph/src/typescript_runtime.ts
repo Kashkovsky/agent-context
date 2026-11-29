@@ -532,6 +532,13 @@ const nativeStatKey = (stat: NativeStat) =>
  */
 const verifiedNativeTrees = new Map<string, ReadonlyMap<string, string>>();
 const verifiedNativeFiles = new Map<string, string>();
+function assertWindowsNativeAssetPath(native: NativePlatform, path: string, kind: 'file' | 'directory'): void {
+  try {
+    native.runtimeAssertPrivateProviderPath(path, {kind});
+  } catch {
+    throw nativeApiError('unsafe-asset');
+  }
+}
 /** POSIX assets must be owned by the current user or root and not shared-writable, setuid or setgid. */
 function assertPrivateNativeMember(native: NativePlatform, stat: NativeStat, executable = false): void {
   if (native.runtimePlatform === 'win32') return;
@@ -559,7 +566,10 @@ function assertPrivateNativeMember(native: NativePlatform, stat: NativeStat, exe
  */
 const verifiedNativeRoots = new Map<string, string>();
 function assertNativeAssetRoot(native: NativePlatform, root: string): void {
-  if (native.runtimePlatform === 'win32') return;
+  if (native.runtimePlatform === 'win32') {
+    assertWindowsNativeAssetPath(native, root, 'directory');
+    return;
+  }
   const path = native.platformPathFor(native.runtimePlatform);
   const fs = native.runtimeNativeDescriptorOperations();
   const stat = fs.lstatSync(root, {bigint: true});
@@ -594,6 +604,7 @@ async function verifyNativeFile(native: NativePlatform, file: string, sha256: st
   const fs = native.runtimeNativeDescriptorOperations();
   const stat = fs.lstatSync(file, {bigint: true});
   if ((stat.mode & 0o170000n) !== 0o100000n) throw nativeApiError('unsafe-asset');
+  if (native.runtimePlatform === 'win32') assertWindowsNativeAssetPath(native, file, 'file');
   const key = `${sha256}:${nativeStatKey(stat)}`;
   if (verifiedNativeFiles.get(file) === key) return;
   assertPrivateNativeMember(native, stat, executable);
@@ -610,9 +621,11 @@ async function walkNativeTree(native: NativePlatform, root: string, bundle: bool
   const keys = new Map<string, string>([['', nativeStatKey(fs.lstatSync(root, {bigint: true}))]]);
   let count = 0;
   let bytes = 0;
+  const checkWindowsCode = bundle && native.runtimePlatform === 'win32';
   const visit = async (directory: string): Promise<void> => {
     const before = fs.lstatSync(directory, {bigint: true});
     if ((before.mode & 0o170000n) !== 0o040000n) throw nativeApiError('unsafe-asset');
+    if (checkWindowsCode) assertWindowsNativeAssetPath(native, directory, 'directory');
     if (hash) assertPrivateNativeMember(native, before);
     const directories: string[] = [];
     const names = fs.readdirSync(directory).sort();
@@ -633,6 +646,7 @@ async function walkNativeTree(native: NativePlatform, root: string, bundle: bool
           } else {
             if ((stat.mode & 0o170000n) !== 0o100000n || stat.size > (bundle ? 1n : 32n) * 1_048_576n)
               throw nativeApiError('unsafe-asset');
+            if (checkWindowsCode) assertWindowsNativeAssetPath(native, file, 'file');
             if (hash) assertPrivateNativeMember(native, stat);
             bytes += Number(stat.size);
             if (bytes > (bundle ? 1 : 256) * 1_048_576) throw pinMismatch('tree-bytes');

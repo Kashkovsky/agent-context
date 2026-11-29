@@ -4,7 +4,7 @@ description: >-
   THREADNOTE_TYPESCRIPT_NATIVE_PREPARED_ASSET_DIR. Restores payload+prepared from actions/cache, keyed on every
   construction input; constructs once on a miss. Cached bytes are untrusted and always re-verified. Also exports
   THREADNOTE_NATIVE_TYPESCRIPT_REQUIRED=1, so a native test that then lacks the asset fails instead of skipping (Bazel
-  forwards both names). Windows and unpinned hosts provision and export nothing. Requires a checkout, Bun and
+  forwards both names). Unpinned hosts provision and export nothing. Requires a checkout, Bun and
   `bun install --frozen-lockfile` first.
 inputs:
   restore-only:

@@ -14,6 +14,6 @@ import {
 export const nativeTypeScriptSourceModeRefused =
   platform() === 'darwin' && arch() === 'arm64' && Number(EffectString.split('.')(release())[0]) <= 24;
 
-/** A host without a reviewed compiler pin (Windows today) builds its payload without native TypeScript. */
+/** A host without a reviewed compiler pin builds its payload without native TypeScript. */
 export const nativeTypeScriptHostUnpinned =
   nativeTypeScriptReviewedBinarySha256(nativeTypeScriptHostKey(platform(), arch())) === undefined;

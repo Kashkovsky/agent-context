@@ -6,6 +6,8 @@ import {NativeTypeScriptUnavailable} from '@threadnote/graph/typescript_runtime'
 // C toolchain): the ubuntu-24.04 image every linux-x64 consumer runs on, and the ubuntu-26.04 image of the old pin.
 const UBUNTU_2404_LINUX_X64 = '0faa85f91e05a506f9a5d61ce643a565960d3e332d55aeb2c28bdbf6372af026';
 const UBUNTU_2604_LINUX_X64 = 'e822fbf40a9454e0f3dcb2e088d7b8b3dabf59f7d857c258a2c255abc305dfda';
+const WINDOWS_X64 = '9c2422ffa6fef2b11dd8b92034fd75713f712bfb1fd258d7cd55f64cb17193bf';
+const WINDOWS_ARM64 = '917afcec788d40117ddb83d3de626e41e573c30ed394bc222a26e876be7060c7';
 
 describe('native TypeScript reviewed-binary admission', () => {
   it('admits only the linux-x64 binary built on the consumer image and names any refused check', () => {
@@ -25,6 +27,19 @@ describe('native TypeScript reviewed-binary admission', () => {
     expect(
       nativeTypeScriptManifestPinFailure({sha256: UBUNTU_2404_LINUX_X64, executable: 'tsc'}, 'linux', 'riscv64'),
     ).toBe('no-reviewed-pin');
+  });
+
+  it.each([
+    {arch: 'x64', pinned: WINDOWS_X64, foreign: WINDOWS_ARM64},
+    {arch: 'arm64', pinned: WINDOWS_ARM64, foreign: WINDOWS_X64},
+  ])('admits the reviewed Windows $arch compiler by digest and executable name', ({arch, pinned, foreign}) => {
+    expect(nativeTypeScriptManifestPinFailure({sha256: pinned, executable: 'tsc.exe'}, 'win32', arch)).toBeUndefined();
+    expect(nativeTypeScriptManifestPinFailure({sha256: foreign, executable: 'tsc.exe'}, 'win32', arch)).toBe(
+      'manifest-binary',
+    );
+    expect(nativeTypeScriptManifestPinFailure({sha256: pinned, executable: 'tsc'}, 'win32', arch)).toBe(
+      'manifest-executable',
+    );
   });
 
   it('reports the failing pin check in a value-free message', () => {

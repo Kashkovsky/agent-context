@@ -10,7 +10,7 @@ on:
         required: true
         type: string
       native-asset-key:
-        # The caller's per-host asset job cache_key output; required on a reviewed-pin (non-musl, non-Windows) leg.
+        # The caller's per-host asset job cache_key output; required on Linux GNU and macOS legs.
         required: false
         type: string
         default: ''
@@ -120,17 +120,21 @@ jobs:
           bun --bun vitest run
           packages/workflow-automations/test/inventory.test.ts
           packages/workflow-automations/test/baseline.test.ts
-      - name: Restore the verified native TypeScript asset
-        # semantic-mcp-cli and the semantic TypeScript provider need it on every reviewed-pin host; this is also the only
-        # test coverage of the darwin-x64 and arm64 pins. The ci.yml per-host asset job saved it; a miss fails here.
-        # Windows has no reviewed pin yet (the action exports nothing); musl targets run these tests in musl-native.
-        if: ${{ !endsWith(inputs.target, '-musl') && runner.os != 'Windows' }}
+      - name: Provision the verified native TypeScript asset
+        # Windows constructs on its own runner image on a cache miss. Linux GNU and macOS restore the caller's asset.
+        # Musl targets run their platform tests in musl-native.
+        if: ${{ !endsWith(inputs.target, '-musl') }}
         id: native-typescript
-        timeout-minutes: 15
+        timeout-minutes: ${{ runner.os == 'Windows' && 60 || 15 }}
         uses: ./.github/actions/native-typescript-asset
         with:
-          restore-only: 'true'
+          restore-only: ${{ runner.os == 'Windows' && 'false' || 'true' }}
           cache-key: ${{ inputs.native-asset-key }}
+      - name: Verify Windows native TypeScript in the source worker
+        if: runner.os == 'Windows'
+        run: >-
+          bun --bun vitest run apps/threadnote/test/unit/code-graph.parser-worker.test.ts
+          -t 'projects diagram source order in a real native worker'
       - name: Semantic native ownership and safety components
         if: ${{ !endsWith(inputs.target, '-musl') && runner.os != 'Windows' }}
         run: >-
@@ -198,7 +202,7 @@ jobs:
         run: bun run build:release
         env:
           THREADNOTE_BUILD_TARGET: ${{ inputs.target == 'windows-x64' && 'bun-windows-x64-baseline' || format('bun-{0}', inputs.target) }}
-          # Stages runtime/typescript on a reviewed-pin host; empty on Windows, which builds without native TypeScript.
+          # Stages runtime/typescript from the verified native TypeScript payload.
           THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR: ${{ steps.native-typescript.outputs.payload }}
       - name: Build GNU payload at the preserved libc floor
         if: runner.os == 'Linux' && !endsWith(inputs.target, '-musl')

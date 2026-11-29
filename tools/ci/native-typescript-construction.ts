@@ -91,8 +91,8 @@ const assetRoot = (host: string) => `${portable(required('RUNNER_TEMP'))}/thread
 
 async function provisionInputs(): Promise<void> {
   const host = nativeTypeScriptHostKey(process.platform, process.arch);
-  // Windows and every host without a reviewed binary pin provision nothing; native tests there skip visibly.
-  if (process.platform === 'win32' || nativeTypeScriptReviewedBinarySha256(host) === undefined) {
+  // Hosts without a reviewed binary pin provision nothing; native tests there skip visibly.
+  if (nativeTypeScriptReviewedBinarySha256(host) === undefined) {
     await writeOutputs({enabled: 'false', host});
     return;
   }

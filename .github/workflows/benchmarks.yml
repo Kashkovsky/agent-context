@@ -369,12 +369,12 @@ jobs:
       - run: bun install --frozen-lockfile
 
       - name: Skip the native TypeScript graph quality gate on Windows
-        # eval:code-graph indexes TypeScript fixtures through the native TypeScript asset, which has no reviewed Windows
-        # pin yet; the fixed replica capture below still runs (its TypeScript files extract as degraded metadata).
+        # Windows native TypeScript runtime qualification runs in the release smoke workflow. Keep this
+        # benchmark on its existing capture path until that qualification passes.
         shell: bash
         run: >-
-          echo '::notice title=Native graph quality skipped on Windows::eval:code-graph needs the native TypeScript
-          asset, which has no reviewed Windows pin; the replica capture still runs.'
+          echo '::notice title=Native graph quality skipped on Windows::Windows native TypeScript runtime qualification
+          is pending; the replica capture still runs.'
 
       - name: Capture fixed native graph replica
         env:
@@ -706,8 +706,8 @@ jobs:
       - run: bun install --frozen-lockfile
 
       - name: Restore the verified native TypeScript asset
-        # Restored from this workflow's per-host asset job and re-verified; a miss fails here, never a misleading
-        # regression. Windows has no reviewed pin: the action exports nothing there.
+        # The producer supplies the asset for Linux and macOS. Windows qualification runs in the release smoke.
+        if: runner.os != 'Windows'
         timeout-minutes: 15
         uses: ./.github/actions/native-typescript-asset
         with:
@@ -718,8 +718,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: >-
-          echo '::notice title=Native TypeScript unavailable on Windows::No reviewed Windows pin; TypeScript files in this
-          capture extract as degraded metadata.'
+          echo '::notice title=Native TypeScript unavailable for this Windows capture::Windows native TypeScript runtime
+          qualification is pending.'
 
       - name: Gate 10k-symbol indexing and queries
         env:

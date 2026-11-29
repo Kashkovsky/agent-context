@@ -549,7 +549,7 @@ jobs:
       # Without THREADNOTE_BUILD_TARGET the script cross-compiles every BUN_STANDALONE_TARGETS entry.
       - run: bun run compile:targets
 
-  # Legs without a reviewed pin (musl, Windows) need no asset, so a failed asset job never skips them.
+  # Musl legs need no native TypeScript asset. Windows legs provision it on their own runner images.
   self-contained-distribution:
     name: Self-contained Bun release · ${{ matrix.os }}
     needs: bazel-plan

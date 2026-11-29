@@ -25,6 +25,10 @@ export const nativeTypeScriptAssetPins = {
     // the ubuntu-26.04 image that ubuntu-latest selected on 2026-11-20 and never matched an ubuntu-24.04 build.
     {host: 'linux-x64', sha256: '0faa85f91e05a506f9a5d61ce643a565960d3e332d55aeb2c28bdbf6372af026'},
     {host: 'linux-arm64', sha256: '294a3396080820b44e223d741eb040dfbd2d4c9b36855497f7df6ccdaaebacee'},
+    // Trusted construction runs 46244377804 and 46249265301 reproduced each compiler on its runner image
+    // (windows-latest x64 and windows-11-arm). Runtime qualification is pending.
+    {host: 'win32-x64', sha256: '9c2422ffa6fef2b11dd8b92034fd75713f712bfb1fd258d7cd55f64cb17193bf'},
+    {host: 'win32-arm64', sha256: '917afcec788d40117ddb83d3de626e41e573c30ed394bc222a26e876be7060c7'},
   ],
   frontend: {
     baseSdkTreeSha256: '359158a40b603029094ae95804af12820ef1e90187300b12bdf6d3b50da5e568',

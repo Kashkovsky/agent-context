@@ -10,7 +10,7 @@ import {
 /**
  * Up-front check for an evaluation or benchmark that indexes TypeScript through the native TypeScript asset.
  * On a reviewed-pin host a missing asset is a setup failure, never a measured quality or performance regression.
- * On a host without a reviewed pin (Windows today) TypeScript files extract as degraded metadata; that is reported
+ * On a host without a reviewed pin TypeScript files extract as degraded metadata; that is reported
  * visibly and the run continues. Full byte verification still happens when the first native session starts.
  */
 export function requireNativeTypeScriptAsset(purpose: string): 'available' | 'unsupported-host' | 'not-indexing' {
@@ -25,7 +25,8 @@ export function requireNativeTypeScriptAsset(purpose: string): 'available' | 'un
     return 'unsupported-host';
   }
   const prepared = process.env[NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV];
-  if (!prepared || !existsSync(join(prepared, 'manifest.json')) || !existsSync(join(prepared, 'tsc')))
+  const executable = process.platform === 'win32' ? 'tsc.exe' : 'tsc';
+  if (!prepared || !existsSync(join(prepared, 'manifest.json')) || !existsSync(join(prepared, executable)))
     throw new Error(
       `native TypeScript asset missing: ${purpose} indexes TypeScript fixtures on ${host}, which has a reviewed pin. ` +
         `Set ${NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV} to a prepared asset directory (see "Native TypeScript 7.1 source asset" in docs/releasing.md).`,

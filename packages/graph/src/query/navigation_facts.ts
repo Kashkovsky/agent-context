@@ -6,7 +6,7 @@ import {navigationProofEdgeSpan} from '../navigation_facts.js';
 import type {CodeGraphNavigationFacts, CodeGraphQueryResult, CodeGraphSpan} from '../types.js';
 
 /** The reviewed native TypeScript pack. A parser change requires renewed proof checks before admission. */
-export const NAVIGATION_PROOF_CACHE_IDENTITY = '19a4741eee82154d74ac4b2c934c4f2371fd38bff5c38488cc3fc3d3c2a175a4';
+export const NAVIGATION_PROOF_CACHE_IDENTITY = '740ddd5393d122ccf95a5eb0c6f7a89a174df4737e18f580980d1bd7c4414fad';
 /** The reviewed bundled TypeScript 5.9.3 pack. Its facts have separate provenance from the native pack. */
 export const BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY =
   'c0c804fc92d06fc9b10212f83892c43a20bdce1a0fc5c2478980796bc73ddbc9';

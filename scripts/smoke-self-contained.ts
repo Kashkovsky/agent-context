@@ -67,7 +67,7 @@ const checkStandaloneRelease = Effect.fn('smoke.checkStandaloneRelease')(functio
     });
   const hasNativeTypeScript = release.typescriptNativeAsset !== undefined;
   const pinned =
-    !/musl|windows/u.test(release.target) &&
+    !/musl/u.test(release.target) &&
     nativeTypeScriptReviewedBinarySha256(nativeTypeScriptHostKey(process.platform, process.arch)) !== undefined;
   if (pinned && !hasNativeTypeScript)
     return yield* ScriptError.make({
