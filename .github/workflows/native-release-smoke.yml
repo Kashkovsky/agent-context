@@ -150,6 +150,7 @@ jobs:
         if: ${{ !endsWith(inputs.target, '-musl') && runner.os != 'Windows' }}
         run: >-
           bun --bun vitest run
+          ${{ inputs.target == 'darwin-x64' && '--no-file-parallelism' || '' }}
           packages/platform/test/system-stable-read.test.ts
           packages/platform/test/writer-system/linux-acl.test.ts
           packages/platform/test/writer-system/provider-process.test.ts
@@ -178,6 +179,7 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.native-typescript.outcome == 'success' }}
         run: >-
           bun --bun vitest run
+          ${{ inputs.target == 'darwin-x64' && '--no-file-parallelism' || '' }}
           packages/platform/test/writer-system/provider-darwin-image.test.ts
           tools/ci/test/macho-code-identity.test.ts
           tools/ci/test/signed-native-typescript.test.ts

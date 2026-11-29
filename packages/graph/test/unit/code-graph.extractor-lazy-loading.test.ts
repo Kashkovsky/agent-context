@@ -554,6 +554,9 @@ native(it)(
         deadline: Date.now() + 30_000,
       });
     };
+    const closeCleanly = (session, stage) => session.close().catch(cause => {
+      throw new Error('Native TypeScript cleanup failed during ' + stage, {cause});
+    });
     // A large response streams for a while, so a late close can land while a frame is only partly received. The
     // close delays scale with the measured duration; a larger text only makes slow runners exceed the 30 s borrow.
     const text = Array.from({length: 30_000}, (_, index) =>
@@ -564,8 +567,8 @@ native(it)(
     const started = Date.now();
     await measured.withSourceFile({fileName: 'measure.ts', text}, () => 'parsed');
     const duration = Date.now() - started;
-    await measured.close();
-    await measuredOwner.close();
+    await closeCleanly(measured, 'calibration borrower close');
+    await closeCleanly(measuredOwner, 'calibration owner close');
     // Early, mid-response, and just before the response completes (the owner's FIN then races the lease release).
     for (const delay of [20, Math.floor(duration * 0.9), Math.floor(duration * 0.95), Math.floor(duration * 0.98)]) {
       const owner = await open();
@@ -579,7 +582,7 @@ native(it)(
     }
     const third = await open();
     await third.withSourceFile({fileName: 'third.ts', text: 'export const third = 1;'}, () => 'parsed');
-    await third.close();
+    await closeCleanly(third, 'final owner close');
   `;
     const started = Date.now();
     const result = Bun.spawnSync([process.execPath, '--eval', script], {

@@ -452,7 +452,7 @@ describe('whole native Context Brief read boundary', () => {
         const realGit = EffectString.trim((yield* runCommandEffect('which', ['git'])).stdout);
         yield* f.fs.writeFileString(
           gitPath,
-          `#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "ls-tree" ]; then exec ${JSON.stringify(system.executablePath)} -e 'for (;;) {}'; fi\ndone\nexec ${JSON.stringify(realGit)} "$@"\n`,
+          `#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "ls-tree" ]; then exec ${JSON.stringify(system.executablePath)} -e 'setInterval(() => {}, 1000)'; fi\ndone\nexec ${JSON.stringify(realGit)} "$@"\n`,
         );
         yield* f.fs.chmod(gitPath, 0o700);
         const slow = yield* withNativeContextBriefReadSources(f.config, sources).pipe(

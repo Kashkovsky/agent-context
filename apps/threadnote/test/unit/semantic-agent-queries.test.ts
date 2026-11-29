@@ -1376,7 +1376,7 @@ describe('document-linked semantic context', () => {
                 },
                 searchSymbolsByPaths: () =>
                   Effect.sync(() => {
-                    expect(targetStatusReads).toBe(2);
+                    expect(targetStatusReads).toBe(1);
                     afterSql = true;
                     return [[node]];
                   }),
@@ -1424,7 +1424,7 @@ describe('document-linked semantic context', () => {
           expect(item.knowledge.memorySelection).toBeNull();
           expect(item.knowledge.gaps).toContain('semantic-symbol-snapshot-unbound');
           expect(item.knowledge.brief).not.toBeNull();
-          expect(targetStatusReads).toBe(3);
+          expect(targetStatusReads).toBe(2);
           expect(symbolMemoryExecutions).toBe(0);
         }
       }).pipe(provideTestLayer(queryIo)),

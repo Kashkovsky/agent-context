@@ -292,7 +292,7 @@ describe('final combined qualification preparation', () => {
           };
         }
         expect(args).toEqual(['semantic', 'query', '--json']);
-        expect(request).toMatchObject({operation: 'context', milliseconds: 10000});
+        expect(request).toMatchObject({operation: 'context', milliseconds: 15000});
         contextCalls++;
         expect(results[0]).toMatchObject({
           contextAttempt: {

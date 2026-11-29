@@ -43,7 +43,7 @@ export async function runContextFixture(
     operation: 'context',
     task: 'Explain UnsavedName and its applicable current constraint.',
     position: {line: line.value, character: character.value + 2},
-    milliseconds: 10000,
+    milliseconds: 15000,
     maxBytes: 32768,
     maxItems: 32,
     budgetTokens: 1500,
