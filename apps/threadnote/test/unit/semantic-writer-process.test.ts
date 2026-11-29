@@ -193,7 +193,7 @@ const protectedFixtureRoot = (parent: string): string => {
     kernel.close();
   }
 };
-const fixture = Effect.gen(function* () {
+const makeFixture = Effect.fnUntraced(function* (extraSource?: string) {
   const markWriterPhase = yield* observeNativeWriterFaults('writer-fixture');
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -235,6 +235,7 @@ const fixture = Effect.gen(function* () {
     yield* fs.writeFileString(path.join(home, 'semantic', 'profiles', principal + '.json'), profile, {mode: 0o600});
   }
   const sources = ['export const old = 1;\r\n', 'export const old = 2;\n'];
+  if (extraSource !== undefined) sources.push(extraSource);
   const targets = [];
   for (const [index, beforeText] of sources.entries()) {
     const file = path.join(sourceRoot, `${index}.ts`);
@@ -402,6 +403,7 @@ const fixture = Effect.gen(function* () {
     markWriterPhase,
   };
 });
+const fixture = makeFixture();
 
 effectIt.effect.skipIf(!supported)(
   'public admission decoding preserves native writer authentication through retirement',
@@ -1022,7 +1024,17 @@ effectIt.effect.skipIf(!supported)(
   () =>
     TestClock.withLive(
       Effect.gen(function* () {
-        const f = yield* fixture;
+        const f = yield* makeFixture('export const old = 3;\n');
+        const files = EffectArray.map(f.sources, (_, index) => f.path.join(f.sourceRoot, `${index}.ts`));
+        const snapshot = Effect.forEach(files, file =>
+          Effect.gen(function* () {
+            const {dev, ino, mtimeNs, ctimeNs} = yield* Effect.promise(() => Native.runtimeLstat(file));
+            const bytes = new Uint8Array(yield* f.fs.readFile(file));
+            return {dev, ino, mtimeNs, ctimeNs, bytes};
+          }),
+        );
+        const original = yield* snapshot;
+        const concurrentBytes = 'concurrent user bytes';
         const handle = yield* f.admit();
         const record = yield* f.writer.resolve(f.scope, handle);
         let first = true;
@@ -1035,11 +1047,11 @@ effectIt.effect.skipIf(!supported)(
               Effect.tap(() => {
                 if (!first || claim.canonicalUri !== f.proposal.targets[0].observation.uri) return Effect.void;
                 // Initial preflight also enters target gates. Wait until real bytes prove target1 was applied.
-                return f.fs.readFileString(f.path.join(f.sourceRoot, '0.ts')).pipe(
+                return f.fs.readFileString(files[0]).pipe(
                   Effect.flatMap(content => {
                     if (content !== f.proposal.targets[0].afterText) return Effect.void;
                     first = false;
-                    return f.fs.writeFileString(f.path.join(f.sourceRoot, '1.ts'), 'concurrent user bytes');
+                    return f.fs.writeFileString(files[1], concurrentBytes);
                   }),
                 );
               }),
@@ -1048,11 +1060,14 @@ effectIt.effect.skipIf(!supported)(
         const writer = yield* makeSemanticHostWriterFromAuthority(interposed);
         const receipt = yield* writer.apply(f.scope, handle, record, f.refresh);
         expect(receipt.status).toBe('partial');
-        expect(receipt.targets[0].state).toBe('applied');
-        expect(receipt.targets[1].state).toBe('conflict');
-        expect(yield* f.fs.readFileString(f.path.join(f.sourceRoot, '1.ts'))).toBe('concurrent user bytes');
-        yield* writer.recover(f.scope, handle, record);
-        expect(yield* f.fs.readFileString(f.path.join(f.sourceRoot, '1.ts'))).toBe('concurrent user bytes');
+        expect(EffectArray.map(receipt.targets, target => target.state)).toEqual(['applied', 'conflict', 'unwritten']);
+        const applied = yield* snapshot;
+        expect(applied[0].bytes).toEqual(new TextEncoder().encode(f.proposal.targets[0].afterText));
+        expect(applied[1].bytes).toEqual(new TextEncoder().encode(concurrentBytes));
+        expect(applied[2]).toEqual(original[2]);
+        const recovered = yield* writer.recover(f.scope, handle, record);
+        expect(recovered.status).toBe('partial');
+        expect(yield* snapshot).toEqual(applied);
       }),
     ).pipe(Effect.provide(layer)),
 );
