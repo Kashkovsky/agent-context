@@ -24,6 +24,7 @@ interface Step {
   readonly name?: string;
   readonly run?: string;
   readonly shell?: string;
+  readonly 'continue-on-error'?: boolean | string;
   readonly 'timeout-minutes'?: number | typeof RELEASE_ASSET_TIMEOUT;
   readonly uses?: string;
   readonly with?: Readonly<Record<string, unknown>>;
@@ -61,6 +62,7 @@ const StepSchema = Schema.Struct({
   name: Schema.optionalKey(Schema.String),
   run: Schema.optionalKey(Schema.String),
   shell: Schema.optionalKey(Schema.String),
+  'continue-on-error': Schema.optionalKey(Schema.Union([Schema.Boolean, Schema.String])),
   'timeout-minutes': Schema.optionalKey(Schema.Union([Schema.Finite, Schema.Literal(RELEASE_ASSET_TIMEOUT)])),
   uses: Schema.optionalKey(Schema.String),
   with: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
@@ -429,6 +431,21 @@ it('requires native admission tests and isolates the real worker deadline suite 
   expect(callers?.run).toContain(admission);
   expect(callers?.run).not.toContain(boundary);
   expect(child?.run).toBe(`bun --bun vitest run --maxWorkers=1 --no-file-parallelism ${boundary}`);
+  expect(callers).toMatchObject({
+    id: 'production-ready-read',
+    'continue-on-error':
+      "${{ runner.os == 'Windows' && inputs.target == 'windows-x64' && runner.arch == 'X64' && " +
+      "github.event_name == 'pull_request' && github.event.pull_request.draft && " +
+      "github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == '6.0.0' && github.base_ref == 'main' }}",
+  });
+  const enforced = step(releaseJobs.build, 'Enforce the production ready-read result');
+  expect(enforced?.if).toBe(
+    "${{ !cancelled() && steps.production-ready-read.outcome == 'failure' && steps.production-ready-read.conclusion == 'success' }}",
+  );
+  expect(enforced?.run).toContain('exit 1');
+  const steps = releaseJobs.build?.steps ?? [];
+  const receipts = step(releaseJobs.build, 'Preserve installed E2E timings');
+  expect(steps.indexOf(enforced!)).toBeGreaterThan(steps.indexOf(receipts!));
   for (const candidate of [callers, child]) {
     expect(candidate?.if).toBe("runner.os != 'Linux'");
     expect(candidate?.env?.THREADNOTE_NATIVE_VECTOR_READER_REQUIRED).toBe('1');
@@ -608,6 +625,7 @@ it('provisions one shared native TypeScript asset job per pinned host and restor
   expect(steps.indexOf(releaseRestore!)).toBeLessThan(steps.indexOf(windowsNativeTypeScript!));
   const typescriptWriter = step(releaseJobs.build, 'Run one P11 TypeScript writer case on Windows');
   const javascriptWriter = step(releaseJobs.build, 'Run one P11 JavaScript writer case on Windows');
+  expect(typescriptWriter?.if).toContain("steps.windows-extracted-release.outcome == 'success'");
   expect(typescriptWriter).toMatchObject({
     'timeout-minutes': 5,
     shell: 'pwsh',

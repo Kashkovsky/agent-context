@@ -267,6 +267,12 @@ jobs:
         run: bun scripts/verify-native-vector-reader.ts --required
       - name: Exercise Rust through the production ready-read worker
         if: runner.os != 'Linux'
+        id: production-ready-read
+        continue-on-error: >-
+          ${{ runner.os == 'Windows' && inputs.target == 'windows-x64' && runner.arch == 'X64' &&
+          github.event_name == 'pull_request' && github.event.pull_request.draft &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == '6.0.0' && github.base_ref == 'main' }}
         run: >-
           bun --bun vitest run
           packages/recall/test/unit/native-vector-reader.test.ts
@@ -875,6 +881,14 @@ jobs:
           path: .context/release-artifact/
           include-hidden-files: true
           if-no-files-found: ignore
+      - name: Enforce the production ready-read result
+        if: >-
+          ${{ !cancelled() && steps.production-ready-read.outcome == 'failure' &&
+          steps.production-ready-read.conclusion == 'success' }}
+        shell: bash
+        run: |
+          echo "::error::Production ready-read worker tests failed."
+          exit 1
       - name: Remove owned Linux temporary storage
         if: always() && runner.os == 'Linux' && env.THREADNOTE_CI_TEST_TMPDIR != ''
         shell: bash
