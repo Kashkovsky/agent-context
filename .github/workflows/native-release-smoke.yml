@@ -744,6 +744,22 @@ jobs:
               $summary.fixtureRetained = $report.cleanup.fixtureRetained -is [string]
               $summary.fixtureRemoved = $report.cleanup.fixtureRemoved -eq $true
               $summary.semanticDrained = $report.cleanup.semantic.drained -eq $true
+              if (-not $summary.semanticDrained) {
+                $semantic = $report.cleanup.semantic
+                $closeFailure = $report.cleanup.closeFailure
+                $summary.semanticCleanupResult = if ($null -eq $semantic) {
+                  if ($closeFailure -is [string] -and $closeFailure -ceq 'Unknown fixture admission') { 'admission-unreadable' }
+                  elseif ($closeFailure -is [string] -and $closeFailure -ceq 'Unknown fixture coordinator proof') { 'endpoint-unreadable' }
+                  elseif ($report.cleanup.ownedProcessesGone -eq $false) { 'request-producer-present' }
+                  elseif ($report.cleanup.mcpCloseCompleted -ne $true -or $report.cleanup.mcpCloseObserved -ne $true) { 'mcp-close-unconfirmed' }
+                  else { 'shutdown-unobserved' }
+                } elseif (@($semantic.workers | Where-Object { $_.absent -ne $true }).Count -gt 0) { 'worker-present' }
+                elseif (@($semantic.providers | Where-Object { $_.absent -ne $true }).Count -gt 0) { 'provider-present' }
+                elseif ($semantic.endpointsReleased -ne $true) { 'endpoint-unreleased' }
+                elseif ($semantic.admission.resolved -ne $true) { 'admission-unresolved' }
+                elseif (-not $semantic.providers) { 'provider-witness-absent' }
+                else { 'job-release-unconfirmed' }
+              }
               if ($summary.exitCode -eq 2 -and $report.status -ceq 'passed' -and $report.branch -ceq 'pinned-provider-authorized-writer-fixture' -and
                   $report.manifestSha256 -ceq $summary.manifestSha256 -and $report.provider.artifact.manifestSha256 -ceq $summary.providerInputsSha256 -and
                   $summary.applyConfirmed -and $summary.retireConfirmed -and $summary.fixtureRemoved -and $summary.semanticDrained) {
