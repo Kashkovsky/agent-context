@@ -3,8 +3,8 @@ import ReactMarkdown, {type Components} from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import * as EffectString from 'effect/String';
 
-function MermaidDiagram({source}: {readonly source: string}) {
-  const id = `post-diagram-${EffectString.replace(/[^a-zA-Z0-9_-]/gu, '')(useId())}`;
+export function MermaidDiagram({source}: {readonly source: string}) {
+  const id = `mermaid-diagram-${EffectString.replace(/[^a-zA-Z0-9_-]/gu, '')(useId())}`;
   const [result, setResult] = useState<{readonly svg?: string; readonly failed?: boolean}>({});
   useEffect(() => {
     let active = true;
