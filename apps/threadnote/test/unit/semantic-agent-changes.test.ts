@@ -10,6 +10,7 @@ import {
   semanticAgentChangeDefaultMilliseconds,
   semanticAgentChangeLimits,
   SemanticChangeTimeoutObservation,
+  SemanticProposalHandle,
 } from '../../src/semantic/agent_change_protocol.js';
 import {
   Array as EffectArray,
@@ -731,15 +732,7 @@ it.effect.skipIf(process.platform === 'win32')('closes Java proposal status with
         position: {line: 0, character: 8},
         newName: 'Renamed',
       })
-      .pipe(
-        Effect.flatMap(
-          Schema.decodeUnknownEffect(
-            Schema.Struct({
-              handle: Schema.Struct({id: Schema.String, capability: Schema.String, digest: Schema.String}),
-            }),
-          ),
-        ),
-      );
+      .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.Struct({handle: SemanticProposalHandle}))));
     const {handle} = yield* prepare;
     const status = {...common, action: 'status' as const, handle};
     observations.length = 0;
