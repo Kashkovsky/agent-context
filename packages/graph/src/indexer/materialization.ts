@@ -577,7 +577,9 @@ export function cacheContentBatch(options: {
             // Native TypeScript groups run only on native lanes, and general groups only on general lanes, so a native
             // lane holds the scarce native slot only for native work. A role without slots hands its groups to the other.
             const nativeGroup = (group: ExtractionReuseGroup) =>
-              EffectArray.some(group.files, file => isNativeTypeScriptSource(file.path));
+              EffectArray.some(group.files, file =>
+                isNativeTypeScriptSource(file.path, options.languagePacks.typeScriptBackend ?? 'bundled'),
+              );
             const nativeGroups = EffectArray.filter(groupWindow, nativeGroup);
             const generalGroups = EffectArray.filter(groupWindow, group => !nativeGroup(group));
             let nextNativeGroupIndex = 0,
@@ -601,7 +603,6 @@ export function cacheContentBatch(options: {
               : 0;
             const generalCapacity = parserCapacity - nativeCapacity;
             const takeNativeFirst = () => takeNativeGroup() ?? takeGeneralGroup();
-            // Only the general lanes the planned work needs run beside native lanes: each keeps a resident worker.
             const generalLanes = Math.min(
               windowGeneralParserLanes({nativeCapacity, generalCapacity}, cumulativeContext.parserLaneWork),
               nativeCapacity === 0 ? groupWindow.length : generalGroups.length,

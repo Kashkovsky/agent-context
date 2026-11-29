@@ -3,16 +3,21 @@ import {
   CodeGraphSourceSequenceOutcomeSchema,
   CodeGraphSourceSequenceRequestSchema,
   projectCodeGraphSourceSequence,
+  projectBundledCodeGraphSourceSequence,
   type CodeGraphSourceSequenceOutcome,
   type CodeGraphSourceSequenceRequest,
 } from './query/diagram_sequence.js';
-import {boundedNativeTypeScriptSession, type NativeTypeScriptExtractionSession} from './typescript_runtime.js';
+import {
+  boundedNativeTypeScriptSession,
+  type CodeGraphTypeScriptBackend,
+  type NativeTypeScriptExtractionSession,
+} from './typescript_runtime.js';
 
 /** The parser worker line protocol, shared by file extraction and diagram source order. */
 export const PARSER_WORKER_PROTOCOL_VERSION = 1;
 type Protocol = typeof PARSER_WORKER_PROTOCOL_VERSION;
 
-/** A diagram's source-order projection, run where the worker's borrowed native TypeScript session lives. */
+/** A diagram's source-order projection, run inside the selected parser worker. */
 export interface ParserWorkerSourceSequenceRequest {
   readonly id: string;
   readonly protocol: Protocol;
@@ -33,17 +38,22 @@ export type ParserWorkerSourceSequenceResponse =
 
 export const sourceSequenceUnavailable: CodeGraphSourceSequenceOutcome = {status: 'unavailable'};
 
-/** Projects with the borrowed session until `deadline`; every session failure or refusal is `unavailable`. */
+/** The worker leaves interruption and source bounds to the existing request exchange. */
 export function projectParserWorkerSourceSequence(
   request: ParserWorkerSourceSequenceRequest,
-  session: NativeTypeScriptExtractionSession,
+  session: NativeTypeScriptExtractionSession | undefined,
   deadline: number,
   observe: <A>(operation: Promise<A>) => Promise<A>,
+  backend: CodeGraphTypeScriptBackend,
 ): Promise<CodeGraphSourceSequenceOutcome> {
-  return projectCodeGraphSourceSequence(
-    request.sequence,
-    boundedNativeTypeScriptSession(session, Math.min(request.deadline, deadline), observe),
-  ).then(
+  const expires = Math.min(request.deadline, deadline);
+  if (expires <= Date.now() || (backend === 'native' && session === undefined))
+    return Promise.resolve(sourceSequenceUnavailable);
+  const projected =
+    backend === 'bundled' || session === undefined
+      ? Promise.resolve().then(() => projectBundledCodeGraphSourceSequence(request.sequence))
+      : projectCodeGraphSourceSequence(request.sequence, boundedNativeTypeScriptSession(session, expires, observe));
+  return projected.then(
     (sequence): CodeGraphSourceSequenceOutcome =>
       sequence === undefined ? {status: 'projected'} : {status: 'projected', sequence},
     () => sourceSequenceUnavailable,

@@ -114,12 +114,14 @@ If you purge the vector database, the purge also removes its refresh history.
 
 ## Threadnote 6.0: citation validation receipts
 
-Threadnote 6.0 re-derives TypeScript and JavaScript symbol signatures with its packaged native TypeScript 7.1 asset.
-When that extraction is unavailable (an unsupported host or a degraded extraction), a citation receipt records the
-new reason `extraction-unavailable` instead of verifying the citation. The receipt stays version 2 and the reason is
-retryable. Readers older than 6.0 validate receipt reasons against a closed list, so they reject a V2 receipt carrying
-`extraction-unavailable` rather than misreading it; let a 6.0 or later release produce and read those receipts, and
-do not hand-edit the reason to satisfy an older reader.
+Threadnote 6.0 uses bundled TypeScript 5.9.3 for TypeScript and JavaScript graphs and citation signatures.
+Set `THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER=native` on the Threadnote host to use a verified native TypeScript 7.1 asset.
+Restart the Threadnote host after you change this setting. Refresh the graph to use the selected parser.
+Each parser uses its own graph identity and fact cache.
+The live semantic provider requires its own explicit host profile.
+
+If Threadnote cannot re-derive a citation signature, its V2 receipt records the retryable reason `extraction-unavailable`.
+Use Threadnote 6.0 or later to read these receipts. Older versions reject this reason.
 
 ## Release-engineering reference: 4.7 to 5.0 evidence comparison
 

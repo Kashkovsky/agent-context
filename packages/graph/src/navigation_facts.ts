@@ -1,7 +1,7 @@
 import * as EffectRecord from 'effect/Record';
 import type * as ts from 'typescript/ast';
 import {Array as EffectArray, Predicate} from 'effect';
-import {collectBindingNames, spanFor} from './extractor_syntax.js';
+import {collectBindingNames, isTypeOnlyImport, spanFor} from './extractor_syntax.js';
 import type {
   CodeGraphEdge,
   CodeGraphNavigationFacts,
@@ -29,7 +29,7 @@ export function createNavigationFactCollector(
     const clause = statement.importClause;
     if (
       !clause ||
-      clause.phaseModifier === compiler.SyntaxKind.TypeKeyword ||
+      isTypeOnlyImport(compiler, clause) ||
       !clause.namedBindings ||
       !compiler.isNamedImports(clause.namedBindings)
     )

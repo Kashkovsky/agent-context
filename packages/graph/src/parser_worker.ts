@@ -11,7 +11,6 @@ import {
   runtimeObserveOwnedProviderResources,
   runtimeTerminateOwnedProviderTree,
   runtimeCloseOwnedProviderTree,
-  platformPathFor,
   type SystemInfoShape,
 } from '@threadnote/platform/system';
 import {
@@ -36,6 +35,8 @@ import {
   type NativeTypeScriptSession,
   NativeTypeScriptUnavailable,
   boundedNativeTypeScriptSession,
+  codeGraphTypeScriptBackend,
+  type CodeGraphTypeScriptBackend,
 } from './typescript_runtime.js';
 import type {CodeGraphSourceSequenceOutcome, CodeGraphSourceSequenceRequest} from './query/diagram_sequence.js';
 import {
@@ -47,7 +48,7 @@ import {
   type ParserWorkerSourceSequenceRequest,
   type ParserWorkerSourceSequenceResponse,
 } from './parser_worker_sequence.js';
-import {NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV} from './typescript_native_asset_pins.js';
+import {parserWorkerSpawnOptions} from './parser_worker_launch.js';
 import {
   currentHardwareConcurrency,
   explicitParserWorkerCapacity,
@@ -200,6 +201,8 @@ export interface CodeGraphParserPoolOptions {
   readonly maxStderrBytes?: number;
   readonly requestTimeoutMilliseconds?: number;
   readonly spawnWorker?: ParserWorkerSpawner;
+  /** Isolated parser tests can select a backend without changing the application host setting. */
+  readonly typeScriptBackend?: CodeGraphTypeScriptBackend;
 }
 
 interface ParserWorkerRequest {
@@ -259,6 +262,7 @@ export class ParserWorkerConfigurationError extends Schema.TaggedError<
 /** A native lane may run a native TypeScript compiler pair; a general lane never does. */
 export type CodeGraphParserLane = 'native' | 'general';
 export interface CodeGraphParserPoolShape {
+  readonly typeScriptBackend?: CodeGraphTypeScriptBackend;
   readonly capacity: number;
   /** Slots that may own a native TypeScript compiler; native TypeScript work runs only on them. */
   readonly nativeCapacity: number;
@@ -321,6 +325,8 @@ export function codeGraphParserPoolLayer(
         const path = yield* Path.Path;
         const system = yield* SystemInfo;
         const environment = system.environment();
+        const typeScriptBackend = options.typeScriptBackend ?? codeGraphTypeScriptBackend;
+        const needsNativeTypeScript = (path: string) => isNativeTypeScriptSource(path, typeScriptBackend);
         const explicitCapacity = explicitParserWorkerCapacity(environment, options.capacity);
         const capacity =
           explicitCapacity ??
@@ -349,7 +355,7 @@ export function codeGraphParserPoolLayer(
         );
         const maxStderrBytes = positiveInteger(options.maxStderrBytes, STDERR_BYTES_LIMIT);
         const spawnWorker = options.spawnWorker ?? spawnBunParserWorker;
-        const nativeCapacity = nativeParserWorkerCapacity(capacity, environment);
+        const nativeCapacity = typeScriptBackend === 'native' ? nativeParserWorkerCapacity(capacity, environment) : 0;
         const generalCapacity = capacity - nativeCapacity;
         const slots = Array.from(
           {length: capacity},
@@ -363,12 +369,13 @@ export function codeGraphParserPoolLayer(
               maxProtocolLineBytes,
               maxStderrBytes,
               spawnWorker,
+              typeScriptBackend,
             ),
         );
         const nativeAvailable = yield* Queue.unbounded<ParserWorkerSlot>();
         const generalAvailable = yield* Queue.unbounded<ParserWorkerSlot>();
         const queueFor = (lane: CodeGraphParserLane) =>
-          lane === 'general' && generalCapacity > 0 ? generalAvailable : nativeAvailable;
+          nativeCapacity === 0 || (lane === 'general' && generalCapacity > 0) ? generalAvailable : nativeAvailable;
         // A slot always returns to the queue of its own role.
         const release = (slot: ParserWorkerSlot) => Queue.offer(queueFor(slot.role), slot);
         // Lowest index first, so a lane reuses the worker it started instead of starting one per idle slot.
@@ -449,10 +456,7 @@ export function codeGraphParserPoolLayer(
           const planned = {
             required: workerFiles > 0,
             warm: capacity > 1 && workerFiles > capacity,
-            nativeTypeScript: EffectArray.some(
-              files,
-              file => requiresWorker(file) && isNativeTypeScriptSource(file.path),
-            ),
+            nativeTypeScript: EffectArray.some(files, file => requiresWorker(file) && needsNativeTypeScript(file.path)),
           };
           workPlans.set(files, planned);
           return planned;
@@ -477,7 +481,7 @@ export function codeGraphParserPoolLayer(
           const budgeted = sourceBudgetResult(file);
           if (budgeted !== undefined) return Effect.succeed(budgeted);
           return Effect.acquireUseRelease(
-            takeLowest(isNativeTypeScriptSource(file.path) ? 'native' : 'general'),
+            takeLowest(needsNativeTypeScript(file.path) ? 'native' : 'general'),
             slot =>
               globalSlot(slot, threadnoteHome, extractFromSlot(slot, file, threadnoteHome)).pipe(
                 Effect.catch(cause => Effect.succeed(degradedResult(file, cause))),
@@ -488,6 +492,7 @@ export function codeGraphParserPoolLayer(
 
         return {
           service: CodeGraphParserPool.of({
+            typeScriptBackend,
             capacity,
             nativeCapacity,
             extract,
@@ -513,7 +518,7 @@ export function codeGraphParserPoolLayer(
                           ).pipe(
                             Effect.flatMap(nativeWarmFailure =>
                               use(file =>
-                                !isNativeTypeScriptSource(file.path)
+                                !needsNativeTypeScript(file.path)
                                   ? extractFromSlot(slot, file, threadnoteHome)
                                   : slot.role === 'general'
                                     ? // A native slot never waits for a general one, so this delegation cannot deadlock.
@@ -566,7 +571,7 @@ export function codeGraphParserPoolLayer(
               Date.now() >= deadline || Buffer.byteLength(request.text, 'utf8') > maxSourceBytes
                 ? Effect.succeed(sourceSequenceUnavailable)
                 : Effect.acquireUseRelease(
-                    takeLowest('native'),
+                    takeLowest(typeScriptBackend === 'native' ? 'native' : 'general'),
                     slot =>
                       globalSlot(slot, threadnoteHome, slot.projectSourceSequence(request, threadnoteHome, deadline)),
                     release,
@@ -655,6 +660,7 @@ class ParserWorkerSlot {
     private readonly maxProtocolLineBytes: number,
     private readonly maxStderrBytes: number,
     private readonly spawnWorker: ParserWorkerSpawner,
+    private readonly typeScriptBackend: CodeGraphTypeScriptBackend,
   ) {}
 
   withSdkScope<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | ParserWorkerSdkFenceFailure, R> {
@@ -702,7 +708,7 @@ class ParserWorkerSlot {
   extract(file: CodeGraphInventoryFile, threadnoteHome: string): Effect.Effect<CodeGraphParserResult, Error> {
     return this.exchange(
       threadnoteHome,
-      isNativeTypeScriptSource(file.path),
+      isNativeTypeScriptSource(file.path, this.typeScriptBackend),
       undefined,
       async (active, id, signal) => {
         const response = await active.request({file, id, protocol: PROTOCOL_VERSION}, this.timeoutMilliseconds, signal);
@@ -732,7 +738,7 @@ class ParserWorkerSlot {
     threadnoteHome: string,
     deadline: number,
   ): Effect.Effect<CodeGraphSourceSequenceOutcome, Error> {
-    return this.exchange(threadnoteHome, true, deadline, async (active, id, signal) => {
+    return this.exchange(threadnoteHome, this.typeScriptBackend === 'native', deadline, async (active, id, signal) => {
       const response = await active.requestSourceSequence(
         {deadline, id, protocol: PROTOCOL_VERSION, sequence},
         Math.min(this.timeoutMilliseconds, Math.max(1, deadline - Date.now())),
@@ -875,7 +881,7 @@ class ParserWorkerSlot {
     try {
       worker = await this.spawnWorker(
         {
-          ...parserWorkerSpawnOptions(this.system, threadnoteHome),
+          ...parserWorkerSpawnOptions(this.system, threadnoteHome, this.typeScriptBackend),
           nativeTypeScript,
           startupDeadline: deadline,
         },
@@ -1265,56 +1271,6 @@ async function spawnBunParserWorker(
   return worker;
 }
 
-/**
- * A compiled executable only ever uses its packaged `runtime/typescript`; the source-mode prepared-asset variable is
- * ignored there. Source mode reads that variable through SystemInfo and has no other fallback.
- */
-function nativeTypeScriptAssetDirectory(
-  system: SystemInfoShape,
-  script: Option.Option<string>,
-): {readonly compilerAssetDirectory?: string} {
-  if (Option.isNone(script)) {
-    const path = platformPathFor(system.platform);
-    return {compilerAssetDirectory: path.join(path.dirname(system.executablePath), 'runtime', 'typescript')};
-  }
-  const prepared = system.environment()[NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV];
-  return prepared ? {compilerAssetDirectory: prepared} : {};
-}
-
-function parserWorkerSpawnOptions(system: SystemInfoShape, threadnoteHome: string): ParserWorkerSpawnOptions {
-  const script = developmentStandaloneScript(system);
-  return {
-    arguments: [...Option.toArray(script), CODE_GRAPH_PARSER_WORKER_ARGUMENT],
-    cwd: system.currentDirectory(),
-    ...nativeTypeScriptAssetDirectory(system, script),
-    environment: {
-      ...system.intendedChildEnvironment(system.environment(), 'parser-worker'),
-      THREADNOTE_NATIVE_TYPESCRIPT_PIPE: undefined,
-      THREADNOTE_NATIVE_TYPESCRIPT_DIRECTORY: undefined,
-      THREADNOTE_NATIVE_TYPESCRIPT_SDK: undefined,
-      THREADNOTE_HOME: threadnoteHome,
-      THREADNOTE_CODE_GRAPH_PARSER_WORKER: '1',
-    },
-    executable: system.executablePath,
-  };
-}
-
-function developmentStandaloneScript(system: SystemInfoShape): Option.Option<string> {
-  const executableName = Effect2.pipe(
-    system.executablePath,
-    EffectString.replaceAll('\\', '/'),
-    EffectString.split('/'),
-  ).at(-1);
-  if (executableName !== 'bun' && executableName !== 'bun.exe') return Option.none();
-  const candidate = system.processArguments[1];
-  if (candidate && /(?:^|[/\\])(?:standalone\.(?:js|ts)|threadnote\.cjs)$/i.test(candidate)) {
-    return Option.some(candidate);
-  }
-  // Test and library callers do not run through standalone.ts themselves, but
-  // Bun can execute the source entrypoint directly for an isolated worker.
-  return Option.some(system.developmentEntrypoint);
-}
-
 async function raceWorkerResponse<A>(
   response: Promise<A>,
   timeoutMilliseconds: number,
@@ -1379,6 +1335,7 @@ export const codeGraphParserWorkerServer: Effect.Effect<
   const endpointDirectory = environment.THREADNOTE_NATIVE_TYPESCRIPT_DIRECTORY;
   const sdkDirectory = environment.THREADNOTE_NATIVE_TYPESCRIPT_SDK;
   if (
+    (pipe !== undefined && codeGraphTypeScriptBackend !== 'native') ||
     (pipe === undefined) !== (endpointDirectory === undefined) ||
     (pipe === undefined) !== (sdkDirectory === undefined)
   )
@@ -1537,14 +1494,13 @@ function handleSourceSequenceRequest(
   nativeState: {failed: boolean},
 ): Effect.Effect<ParserWorkerSourceSequenceResponse, never> {
   if (request === undefined) return Effect.succeed(protocolFailure('invalid', 'Invalid parser worker request.'));
-  // The parent sends source order only to a native worker; a worker without the session cannot answer it.
-  if (nativeSession === undefined)
+  if (codeGraphTypeScriptBackend === 'native' && nativeSession === undefined)
     return Effect.succeed(protocolFailure(request.id, 'Native TypeScript is unavailable.'));
   const resourceBefore = parserWorkerResourceSnapshot(system);
   const deadline = Date.now() + parserWorkerTimeout(system.environment());
   const observe = observeNativeSessionFailure(nativeState);
   return fromPromise('project diagram source order', () =>
-    projectParserWorkerSourceSequence(request, nativeSession, deadline, observe),
+    projectParserWorkerSourceSequence(request, nativeSession, deadline, observe, codeGraphTypeScriptBackend),
   ).pipe(
     Effect.orElseSucceed(() => sourceSequenceUnavailable),
     Effect.map((outcome): ParserWorkerSourceSequenceResponse => {

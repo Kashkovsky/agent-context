@@ -358,45 +358,47 @@ describe('code graph parser worker pool', () => {
     }).pipe(TestClock.withLive, provideTestLayer(parserLayer({capacity: 1})), Effect.scoped),
   );
 
-  native(it.effect)('projects diagram source order in a real worker that borrows its native session', () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const home = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-parser-worker-sequence-'});
-      const pool = yield* CodeGraphParserPool;
-      const text = 'export function run() {\n  if (ready) first();\n  second();\n}\n';
-      const call = (name: string, line: number, column: number) => ({
-        id: `edge_${name}`,
-        relation: 'calls' as const,
-        sourceId: 'run',
-        sourceName: 'run',
-        targetId: name,
-        targetName: name,
-        evidencePath: 'src/run.ts',
-        evidenceSpan: {line, column, endLine: line, endColumn: column + name.length + 2},
-      });
-      const request: Parameters<CodeGraphParserPoolShape['projectSourceSequence']>[0] = {
-        subject: {path: 'src/run.ts', span: {line: 1, column: 1, endLine: 4, endColumn: 2}, qualifiedName: 'run'},
-        text,
-        calls: [call('first', 2, 14), call('second', 3, 3)],
-        nodes: [
-          {id: 'run', path: 'src/run.ts', qualifiedName: 'run'},
-          {id: 'first', path: 'src/work.ts', qualifiedName: 'first'},
-          {id: 'second', path: 'src/work.ts', qualifiedName: 'second'},
-        ],
-        gaps: [],
-      };
-      const now = yield* Clock.currentTimeMillis;
-      const projected = yield* pool.projectSourceSequence(request, home, now + 60_000);
-      expect(projected).toMatchObject({
-        status: 'projected',
-        sequence: {orderedCalls: 2, unorderedCalls: 0, hasControls: true},
-      });
-      if (projected.status !== 'projected' || projected.sequence === undefined) return;
-      expect(projected.sequence.source).toContain('opt ready condition at line 2');
-      // An expired diagram budget is unavailable before any worker request.
-      expect(yield* pool.projectSourceSequence(request, home, now - 1)).toEqual({status: 'unavailable'});
-    }).pipe(TestClock.withLive, provideTestLayer(parserLayer({capacity: 1})), Effect.scoped),
-  );
+  for (const typeScriptBackend of ['bundled', 'native'] as const) {
+    const test = typeScriptBackend === 'native' ? native(it.effect) : it.effect;
+    test(`projects diagram source order in a real ${typeScriptBackend} worker`, () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const home = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-parser-worker-sequence-'});
+        const pool = yield* CodeGraphParserPool;
+        const text = 'export function run() {\n  if (ready) first();\n  second();\n}\n';
+        const call = (name: string, line: number, column: number) => ({
+          id: `edge_${name}`,
+          relation: 'calls' as const,
+          sourceId: 'run',
+          sourceName: 'run',
+          targetId: name,
+          targetName: name,
+          evidencePath: 'src/run.ts',
+          evidenceSpan: {line, column, endLine: line, endColumn: column + name.length + 2},
+        });
+        const request: Parameters<CodeGraphParserPoolShape['projectSourceSequence']>[0] = {
+          subject: {path: 'src/run.ts', span: {line: 1, column: 1, endLine: 4, endColumn: 2}, qualifiedName: 'run'},
+          text,
+          calls: [call('first', 2, 14), call('second', 3, 3)],
+          nodes: [
+            {id: 'run', path: 'src/run.ts', qualifiedName: 'run'},
+            {id: 'first', path: 'src/work.ts', qualifiedName: 'first'},
+            {id: 'second', path: 'src/work.ts', qualifiedName: 'second'},
+          ],
+          gaps: [],
+        };
+        const now = yield* Clock.currentTimeMillis;
+        const projected = yield* pool.projectSourceSequence(request, home, now + 60_000);
+        expect(projected).toMatchObject({
+          status: 'projected',
+          sequence: {orderedCalls: 2, unorderedCalls: 0, hasControls: true},
+        });
+        if (projected.status !== 'projected' || projected.sequence === undefined) return;
+        expect(projected.sequence.source).toContain('opt ready condition at line 2');
+        // An expired diagram budget is unavailable before any worker request.
+        expect(yield* pool.projectSourceSequence(request, home, now - 1)).toEqual({status: 'unavailable'});
+      }).pipe(TestClock.withLive, provideTestLayer(parserLayer({capacity: 1, typeScriptBackend})), Effect.scoped));
+  }
 
   native(it.effect)('degrades and recycles a real worker that exceeds its RSS budget', () =>
     Effect.gen(function* () {
@@ -1574,7 +1576,7 @@ function parserLayer(
   fileSystem?: FileSystem.FileSystem,
 ) {
   const dependencies = Layer.mergeAll(BunServices.layer, systemLayer);
-  return codeGraphParserPoolLayer(options).pipe(
+  return codeGraphParserPoolLayer({typeScriptBackend: 'native', ...options}).pipe(
     Layer.provideMerge(
       fileSystem === undefined
         ? dependencies

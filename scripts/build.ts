@@ -526,6 +526,11 @@ const stageCodeGraphPackageAssets = Effect.fn('build.stageCodeGraphPackageAssets
       }
     }
   }
+  const bundledCompiler = path.join(root, 'node_modules', 'typescript-compiler');
+  const bundledNotices = path.join(outputRoot, 'assets', 'code-graph', 'licenses', 'typescript-compiler');
+  yield* fs.makeDirectory(bundledNotices, {recursive: true});
+  for (const name of ['LICENSE.txt', 'ThirdPartyNoticeText.txt'])
+    yield* fs.copyFile(path.join(bundledCompiler, name), path.join(bundledNotices, name));
 });
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

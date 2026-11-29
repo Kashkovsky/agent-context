@@ -10,6 +10,8 @@ import {readCodeGraphDiagram, readCodeGraphDiagramForStatus} from '../../src/que
 import {extractRepositoryFacts, resolveExtractedRepositoryFacts} from '../../src/extractor.js';
 import {codeGraphCommittedContentHash} from '../../src/content_identity.js';
 import {extractBazelFacts} from '../../src/languages/bazel/extractor.js';
+import {CodeGraphLanguagePackRegistry, createCodeGraphLanguagePackRegistry} from '../../src/languages/registry.js';
+import {typeScriptLanguagePack} from '../../src/languages/typescript/pack.js';
 import {codeGraphLayout} from '../../src/layout.js';
 import {CodeGraphStore} from '../../src/store.js';
 import {resolveRepositoryIdentity} from '../../src/repository.js';
@@ -28,6 +30,7 @@ import {NativeTypeScriptSessionService} from '../../src/typescript_runtime.js';
 import {native, nativeTypeScriptTestSession} from '../helpers/native-typescript-session.js';
 
 const span = (line: number) => ({line, column: 2, endLine: line, endColumn: 12});
+const nativeTypeScriptPacks = createCodeGraphLanguagePackRegistry([typeScriptLanguagePack('native')]);
 
 function symbol(
   name: string,
@@ -227,7 +230,10 @@ effectIt.layer(diagramStoreLayer)(it => {
           store,
           {databasePath, identity, freshness: 'stale', languagePacks: [], readySnapshot: snapshot, stale: true},
           {question: `How does ${subject} work?`, diagramType: 'sequence'},
-        ).pipe(Effect.provideService(NativeTypeScriptSessionService, session));
+        ).pipe(
+          Effect.provideService(NativeTypeScriptSessionService, session),
+          Effect.provideService(CodeGraphLanguagePackRegistry, nativeTypeScriptPacks),
+        );
       const result = requireDiagram(yield* run('runPipeline'));
       expect(result.scope.commit).toBe(snapshot.commit);
       expect(result.source).toMatch(/->>[^\n]+openInput[^\n]*\n[^]*?->>[^\n]+publishOutput/u);
@@ -282,7 +288,7 @@ effectIt.layer(diagramStoreLayer)(it => {
             diagramType: 'sequence',
             ...(threadnoteHome === undefined ? {} : {threadnoteHome}),
           },
-        );
+        ).pipe(Effect.provideService(CodeGraphLanguagePackRegistry, nativeTypeScriptPacks));
         expect(result).toMatchObject({
           status: 'incomplete',
           coverage: {

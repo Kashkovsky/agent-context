@@ -1,5 +1,5 @@
 import type * as ts from 'typescript/ast';
-import {Array as EffectArray} from 'effect';
+import {Array as EffectArray, Predicate} from 'effect';
 import * as Effect from 'effect';
 import * as EffectString from 'effect/String';
 import type {CodeGraphSpan, CodeGraphSymbol} from './types.js';
@@ -51,10 +51,21 @@ export function declarationKind(compiler: typeof ts, node: ts.Node): string {
 }
 
 export function hasExportModifier(compiler: typeof ts, node: ts.Node): boolean {
+  if ('modifierFlags' in node && typeof node.modifierFlags === 'number')
+    return (node.modifierFlags & compiler.ModifierFlags.Export) !== 0;
   return (
-    'modifierFlags' in node &&
-    typeof node.modifierFlags === 'number' &&
-    (node.modifierFlags & compiler.ModifierFlags.Export) !== 0
+    'modifiers' in node &&
+    EffectArray.isArray(node.modifiers) &&
+    EffectArray.some(
+      node.modifiers,
+      modifier => Predicate.isObject(modifier) && modifier.kind === compiler.SyntaxKind.ExportKeyword,
+    )
+  );
+}
+
+export function isTypeOnlyImport(compiler: typeof ts, clause: ts.ImportClause): boolean {
+  return (
+    clause.phaseModifier === compiler.SyntaxKind.TypeKeyword || ('isTypeOnly' in clause && clause.isTypeOnly === true)
   );
 }
 

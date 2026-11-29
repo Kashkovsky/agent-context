@@ -1380,7 +1380,12 @@ const readCommittedFiles = Effect.fn('codeGraph.readCommittedFiles')(function* (
   const parserLaneWork = codeGraphParserLaneWork(
     EffectArray.flatMap(orderedNeedsContent, entry =>
       entry.parse
-        ? [{...committedInventoryFile(identity, entry, languagePacks), native: isNativeTypeScriptSource(entry.path)}]
+        ? [
+            {
+              ...committedInventoryFile(identity, entry, languagePacks),
+              native: isNativeTypeScriptSource(entry.path, languagePacks.typeScriptBackend ?? 'bundled'),
+            },
+          ]
         : [],
     ),
   );

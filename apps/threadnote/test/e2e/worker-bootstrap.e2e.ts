@@ -39,7 +39,7 @@ describe('standalone worker bootstrap', () => {
     expect(factsDigest(packaged.facts)).toBe(factsDigest(source.facts));
   });
 
-  it('refuses TypeScript in a bare worker without a parent-owned compiler', async () => {
+  it('extracts TypeScript with the bundled worker and refuses native mode without an owner', async () => {
     const request = parserRequest(
       'worker-bootstrap-typescript-e2e',
       'src/worker-bootstrap-e2e.ts',
@@ -56,9 +56,16 @@ describe('standalone worker bootstrap', () => {
     );
     const [source, packaged] = await runParserWorkers(request);
 
-    expect(source).toMatchObject({id: request.id, ok: false, protocol: 1});
-    expect(packaged).toMatchObject({id: request.id, ok: false, protocol: 1});
-    expect(packaged).toEqual(source);
+    expect(source).toMatchObject({
+      id: request.id,
+      ok: true,
+      protocol: 1,
+      facts: {symbols: expect.arrayContaining([expect.objectContaining({name: 'parseThroughWorker', exported: true})])},
+    });
+    expect(packaged).toMatchObject({id: request.id, ok: true, protocol: 1});
+    expect(packaged.facts).toEqual(source.facts);
+    const rejected = await runParserWorkers(request, 'native');
+    for (const response of rejected) expect(response).toMatchObject({id: request.id, ok: false, protocol: 1});
   });
 
   it('preserves the local-model failure protocol without loading a model', async () => {
@@ -95,15 +102,16 @@ function parserRequest(id: string, path: string, language: string, content: stri
   };
 }
 
-function runParserWorkers(request: ReturnType<typeof parserRequest>) {
+function runParserWorkers(request: ReturnType<typeof parserRequest>, backend?: 'native') {
   return Promise.all([
     runWorker(
       `source-parser-${request.id}`,
       process.execPath,
       [join(root, 'apps', 'threadnote', 'src', 'standalone.ts'), CODE_GRAPH_PARSER_WORKER_ARGUMENT],
       request,
+      backend,
     ),
-    runWorker(`compiled-parser-${request.id}`, compiled, [CODE_GRAPH_PARSER_WORKER_ARGUMENT], request),
+    runWorker(`compiled-parser-${request.id}`, compiled, [CODE_GRAPH_PARSER_WORKER_ARGUMENT], request, backend),
   ]);
 }
 
@@ -120,11 +128,14 @@ async function runWorker(
   executable: string,
   arguments_: readonly string[],
   request: unknown,
+  backend?: 'native',
 ): Promise<WorkerResponse> {
   const child = spawn(executable, arguments_, {
     cwd: root,
     env: {
       ...process.env,
+      THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER: backend,
+      THREADNOTE_TYPESCRIPT_NATIVE_PREPARED_ASSET_DIR: undefined,
       THREADNOTE_HOME: join(temporaryRoot, homeName),
       THREADNOTE_USER: 'worker-bootstrap-e2e',
     },

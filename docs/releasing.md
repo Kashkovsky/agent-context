@@ -81,17 +81,16 @@ provider-eligible.
   `dist/runtime/typescript` only for a reviewed host binary pin.
 - Every CI and publish job that builds a compiled payload on a reviewed-pin host (Linux GNU x64 and arm64, macOS
   arm64 and x64) sets that variable on its build step to the `payload` output of the native TypeScript asset action.
-  The GNU container mounts the payload read-only. The self-contained smoke then requires the TypeScript graph path, and
-  it fails a pinned payload that has no `runtime/typescript`.
-- Musl and Windows payloads have no reviewed pin. They build without the asset, and TypeScript extraction is not
-  available in those releases: TypeScript files index as degraded modules. The smoke skips its TypeScript graph check
-  there and prints the reason.
-- The product requires the verified asset. A compiled executable uses only its staged `runtime/typescript` and
+  The GNU container mounts the payload read-only. The native release smoke verifies the staged compiler.
+- Musl and Windows payloads build without a reviewed native asset. The self-contained smoke checks the default TypeScript
+  graph path on all hosts with bundled TypeScript 5.9.3.
+- Set `THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER=native` on the Threadnote host to select the experimental graph parser.
+  It requires the verified asset. A compiled executable uses only its staged `runtime/typescript` and
   ignores the variable below; it refuses with a distinct, value-free reason when the asset is missing, aliased,
   lacks a valid manifest, is not owner-private, or its binary is not this host's reviewed pin (in a notarized macOS
   release, the compiled-in signed digest; see "Signed native TypeScript identity"). There is no fallback.
 - `THREADNOTE_TYPESCRIPT_NATIVE_PREPARED_ASSET_DIR` names a prepared asset (the `prepared` sibling of `payload`) for
-  source-mode TypeScript extraction and for the native tests. Repository tooling never reads it: Bazel generation,
+  experimental source-mode TypeScript extraction and for the native tests. Repository tooling never reads it. Bazel generation,
   `check:workspaces`, `check:self-contained` and the syntax-only repository tests parse with the official npm
   `typescript` package after `bun install`.
 - Native tests need that asset: the graph native runtime, session, extractor and navigation tests, the semantic native

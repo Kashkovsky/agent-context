@@ -1,10 +1,11 @@
 import {Array as Arr, Schema, String as Str} from 'effect';
 import type * as ts from 'typescript/ast';
-import {collectLocalBindings, relationshipExpressionName, spanFor} from '../extractor_syntax.js';
+import {collectLocalBindings, isTypeOnlyImport, relationshipExpressionName, spanFor} from '../extractor_syntax.js';
 import {
   NativeTypeScriptUnavailable,
   TYPESCRIPT_FULL_TRAVERSAL_CHARACTER_LIMIT,
   withNativeTypeScriptExtractionSource,
+  readBundledTypeScriptSource,
   type NativeTypeScriptAst,
   type NativeTypeScriptExtractionSession,
 } from '../typescript_runtime.js';
@@ -89,7 +90,7 @@ function effectImports(compiler: Compiler, file: ts.SourceFile): ReadonlySet<str
   for (const statement of file.statements) {
     if (!compiler.isImportDeclaration(statement) || !compiler.isStringLiteral(statement.moduleSpecifier)) continue;
     const bindings = statement.importClause;
-    if (!bindings || bindings.phaseModifier === compiler.SyntaxKind.TypeKeyword || !bindings.namedBindings) continue;
+    if (!bindings || isTypeOnlyImport(compiler, bindings) || !bindings.namedBindings) continue;
     if (statement.moduleSpecifier.text === 'effect' && compiler.isNamedImports(bindings.namedBindings)) {
       for (const specifier of bindings.namedBindings.elements) {
         if (!specifier.isTypeOnly && (specifier.propertyName ?? specifier.name).text === 'Effect')
@@ -184,6 +185,13 @@ export async function projectCodeGraphSourceSequence(
     if (Schema.is(NativeTypeScriptUnavailable)(error)) throw error;
     return undefined;
   }
+}
+
+export function projectBundledCodeGraphSourceSequence(
+  request: CodeGraphSourceSequenceRequest,
+): SourceSequence | undefined {
+  const {file, ast, diagnostics} = readBundledTypeScriptSource(request.subject.path, request.text);
+  return diagnostics.length ? undefined : projectSource(request, ast, file);
 }
 
 /** In-process form for callers that already hold verified bytes and a borrowed session. */

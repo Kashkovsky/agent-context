@@ -44,6 +44,7 @@ let repository = '';
 const environment = (): NodeJS.ProcessEnv => ({
   ...process.env,
   CI: '1',
+  THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER: 'native',
   HOME: userHome,
   USERPROFILE: userHome,
   THREADNOTE_HOME: home,

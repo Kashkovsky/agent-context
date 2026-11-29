@@ -662,6 +662,9 @@ export async function runCandidateChecks(
       THREADNOTE_MCP_TOOLSET: 'full',
       THREADNOTE_MODEL_SETUP: 'off',
       THREADNOTE_EFFECT_AI: 'off',
+      ...(provider && ['typescript', 'javascript'].includes(provider.input.language)
+        ? {THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER: 'native'}
+        : {}),
     };
     if (provider && !writerFixture) {
       // Seal the repository identity before the provider binds its configuration to this worktree.

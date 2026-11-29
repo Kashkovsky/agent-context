@@ -14,7 +14,7 @@ import type {
 
 /** Coverage gap when no native TypeScript session parsed the verified subject source within the diagram budget. */
 export const DIAGRAM_SOURCE_ORDER_UNAVAILABLE =
-  'Native TypeScript parsing did not complete. The diagram does not show the source order of calls.';
+  'TypeScript parsing did not complete. The diagram does not show the source order of calls.';
 export const DIAGRAM_PROJECT_RETRY =
   'Retry the same question in a graph view or configured project that includes the implementation.';
 

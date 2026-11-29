@@ -1,4 +1,5 @@
 import type * as ts from 'typescript/ast';
+import type bundled from 'typescript-compiler';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {randomUuidV4} from '@threadnote/platform/uuid';
 import {Array as EffectArray, Context, String as EffectString} from 'effect';
@@ -17,6 +18,53 @@ import {Schema} from 'effect';
 export const TYPESCRIPT_FULL_TRAVERSAL_CHARACTER_LIMIT = 2 * 1_024 * 1_024;
 // One UTF-16 code unit needs at most three UTF-8 bytes. Allow an optional BOM.
 export const TYPESCRIPT_FULL_TRAVERSAL_UTF8_BYTE_LIMIT = TYPESCRIPT_FULL_TRAVERSAL_CHARACTER_LIMIT * 3 + 3;
+export const EXPERIMENTAL_TYPESCRIPT_PARSER_ENV = 'THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER';
+export type CodeGraphTypeScriptBackend = 'bundled' | 'native';
+/** Resolve once per graph host process. Prepared assets alone cannot select a compiler. */
+export const codeGraphTypeScriptBackend: CodeGraphTypeScriptBackend =
+  process.env[EXPERIMENTAL_TYPESCRIPT_PARSER_ENV] === 'native' ? 'native' : 'bundled';
+
+export interface CodeGraphTypeScriptSource {
+  readonly file: ts.SourceFile;
+  readonly ast: NativeTypeScriptAst;
+  readonly diagnostics: readonly string[];
+}
+
+let bundledRuntime: {readonly compiler: typeof bundled; readonly ast: NativeTypeScriptAst} | undefined;
+
+/** Parse one exact in-memory source with main's bundled compiler. Never create a program or load a project. */
+export function readBundledTypeScriptSource(path: string, content: string): CodeGraphTypeScriptSource {
+  if (bundledRuntime === undefined) {
+    // oxlint-disable-next-line eslint/no-undef, typescript/no-require-imports -- Bun must retain this lazy literal package load.
+    const compiler: typeof bundled = require('typescript-compiler');
+    const predicates = {
+      ...compiler,
+      isFunctionLikeDeclaration: compiler.isFunctionLike,
+      isMethodSignatureDeclaration: compiler.isMethodSignature,
+      isParameterDeclaration: compiler.isParameter,
+      isStringLiteralLikeNode: compiler.isStringLiteralLike,
+    };
+    // Graph traversal uses the predicates and enum values that match the source's own compiler.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Isolate the versioned AST predicate bridge.
+    bundledRuntime = {compiler, ast: predicates as unknown as NativeTypeScriptAst};
+  }
+  const {compiler, ast} = bundledRuntime;
+  const file = compiler.createSourceFile(
+    path,
+    content,
+    compiler.ScriptTarget.Latest,
+    true,
+    typeScriptKindForPath(compiler, path),
+  );
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The pinned compiler exposes parser diagnostics on SourceFile at runtime.
+  const parsed = file as bundled.SourceFile & {readonly parseDiagnostics: readonly bundled.DiagnosticWithLocation[]};
+  const diagnostics = EffectArray.map(parsed.parseDiagnostics, diagnostic => {
+    const line = file.getLineAndCharacterOfPosition(diagnostic.start).line + 1;
+    return `${path}:${line}: ${compiler.flattenDiagnosticMessageText(diagnostic.messageText, ' ')}`;
+  });
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The paired bundled compiler interprets these nodes in graph traversal.
+  return {file: file as unknown as ts.SourceFile, ast, diagnostics};
+}
 
 /** Synchronous parser-only loading; the literal module specifier stays visible to Bun's bundler. */
 export function loadTypeScriptExtractionRuntime(compiler: NativeTypeScriptAst): {
@@ -34,7 +82,10 @@ export function loadTypeScriptExtractionRuntime(compiler: NativeTypeScriptAst): 
   return {compiler, declarationKinds};
 }
 
-export function typeScriptKindForPath(compiler: typeof ts, path: string): ts.ScriptKind {
+export function typeScriptKindForPath<Kind>(
+  compiler: {readonly ScriptKind: {readonly TSX: Kind; readonly JSX: Kind; readonly JS: Kind; readonly TS: Kind}},
+  path: string,
+): Kind {
   if (/\.tsx$/i.test(path)) return compiler.ScriptKind.TSX;
   if (/\.jsx$/i.test(path)) return compiler.ScriptKind.JSX;
   if (/\.(?:js|mjs|cjs)$/i.test(path)) return compiler.ScriptKind.JS;
@@ -127,8 +178,11 @@ export function nativeTypeScriptSessionOwnership(session: NativeTypeScriptSessio
   if (!owned) throw nativeApiError();
   return owned;
 }
-export function isNativeTypeScriptSource(path: string): boolean {
+export function isTypeScriptSource(path: string): boolean {
   return /\.(?:[cm]?[jt]s|[jt]sx)$/iu.test(path);
+}
+export function isNativeTypeScriptSource(path: string, backend = codeGraphTypeScriptBackend): boolean {
+  return backend === 'native' && isTypeScriptSource(path);
 }
 
 const nativeApiRequestMaximum = 60_000;

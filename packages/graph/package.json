@@ -474,6 +474,7 @@
     "jose": "6.2.17",
     "js-yaml": "^5.5.0",
     "typescript": "7.1.0-beta",
+    "typescript-compiler": "npm:typescript@5.9.3",
     "unpdf": "1.9.1",
     "web-tree-sitter": "0.27.1"
   },

@@ -10,7 +10,7 @@ import {codeGraphFileContentHashMatchesBytes} from '@threadnote/graph/content_id
 import {TreeSitterRuntime} from '@threadnote/graph/tree_sitter/runtime';
 import {CodeGraphLanguagePackRegistry} from '@threadnote/graph/languages/registry';
 import {CodeGraphParserPool} from '@threadnote/graph/parser_worker';
-import {isNativeTypeScriptSource} from '@threadnote/graph/typescript_runtime';
+import {isTypeScriptSource} from '@threadnote/graph/typescript_runtime';
 import type {CodeGraphCitationEvidenceSourceV1} from '@threadnote/graph/citation/capsule';
 import {decodeUtf8} from '@threadnote/graph/inventory/content';
 import {sha256HexSync} from '@threadnote/platform/sha256';
@@ -117,18 +117,23 @@ export function historicalSnapshotCitationMatches(
  */
 export type HistoricalCitationBytesCheckV1 = 'verified' | 'mismatch' | 'extraction-unavailable';
 
-/** Native TypeScript facts come from a parser worker that borrows the pool's native session, as indexing does. */
+/** Production TypeScript citation extraction uses the same bounded worker exchange as indexing. */
 const extractHistoricalCitationFacts = Effect.fn('contextHealth.extractHistoricalCitationFacts')(function* (
   file: CodeGraphInventoryFile,
   bytes: Uint8Array,
   threadnoteHome: string,
 ) {
   const packs = yield* CodeGraphLanguagePackRegistry;
-  if (isNativeTypeScriptSource(file.path)) {
+  if (isTypeScriptSource(file.path)) {
+    if (Option.isNone(packs.match(file.path))) return undefined;
+    const backend = packs.typeScriptBackend ?? 'bundled';
     const pool = yield* Effect.serviceOption(CodeGraphParserPool);
-    if (Option.isNone(pool)) return undefined;
-    const parsed = yield* pool.value.extract(file, threadnoteHome);
-    return parsed.degraded ? undefined : packs.postprocessFile(file, parsed.facts);
+    if (Option.isSome(pool)) {
+      if (pool.value.typeScriptBackend !== backend) return undefined;
+      const parsed = yield* pool.value.extract(file, threadnoteHome);
+      return parsed.degraded ? undefined : packs.postprocessFile(file, parsed.facts);
+    }
+    if (backend === 'native') return undefined;
   }
   const runtime = yield* Effect.serviceOption(TreeSitterRuntime);
   if (Option.isNone(runtime)) return undefined;

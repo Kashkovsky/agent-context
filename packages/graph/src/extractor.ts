@@ -26,7 +26,10 @@ import {
   TYPESCRIPT_FULL_TRAVERSAL_CHARACTER_LIMIT,
   withNativeTypeScriptExtractionSource,
   typeScriptDiagnosticMessages,
+  readBundledTypeScriptSource,
+  isNativeTypeScriptSource,
   NativeTypeScriptUnavailable,
+  type CodeGraphTypeScriptSource,
   type NativeTypeScriptExtractionSession,
 } from './typescript_runtime.js';
 import {documentLookupTiers, resolveLegacyDocumentReference, resolveLookupTiers} from './resolution/lookup.js';
@@ -137,7 +140,7 @@ export async function extractRepositoryFileFacts(
   for (const file of files) {
     if (!(acceptedPaths?.has(file.path) ?? true)) continue;
     const options = {packageName: packageForPath(file.path, packages)};
-    if (TYPESCRIPT_EXTENSIONS.test(file.path)) {
+    if (isNativeTypeScriptSource(file.path) || (nativeSession && TYPESCRIPT_EXTENSIONS.test(file.path))) {
       if (!nativeSession) throw NativeTypeScriptUnavailable.of('missing-asset');
       output.push(await extractNativeFileFacts(file, nativeSession, options));
     } else output.push(extractFileFacts(file, options));
@@ -576,11 +579,7 @@ export function extractFileFacts(
   file: CodeGraphInventoryFile,
   options: {
     readonly packageName?: string;
-    readonly nativeSource?: {
-      readonly file: ts.SourceFile;
-      readonly ast: import('./typescript_runtime.js').NativeTypeScriptAst;
-      readonly diagnostics?: readonly import('typescript/async').Diagnostic[];
-    };
+    readonly source?: CodeGraphTypeScriptSource;
   } = {},
 ): CodeGraphFileFacts {
   if (file.content === undefined) {
@@ -593,15 +592,9 @@ export function extractFileFacts(
     path: file.path,
   };
   if (TYPESCRIPT_EXTENSIONS.test(file.path)) {
-    if (!options.nativeSource || options.nativeSource.file.text !== file.content)
-      throw new Error('Native TypeScript source lease required.');
-    return extractTypeScript(
-      file.content,
-      context,
-      options.nativeSource.file,
-      options.nativeSource.ast,
-      options.nativeSource.diagnostics ?? [],
-    );
+    const {file: source, ast, diagnostics} = options.source ?? readBundledTypeScriptSource(file.path, file.content);
+    if (source.text !== file.content) throw new Error('TypeScript source does not match inventory bytes.');
+    return extractTypeScript(file.content, context, source, ast, diagnostics);
   }
   if (/package\.json$/i.test(file.path)) return extractPackageManifest(file.content, context);
   if (/go\.mod$/i.test(file.path)) return extractGoManifest(file.content, context);
@@ -619,7 +612,10 @@ export async function extractNativeFileFacts(
     {path: file.path, content: file.content},
     session,
     (source, diagnostics) =>
-      extractFileFacts(file, {...options, nativeSource: {file: source, ast: session.ast, diagnostics}}),
+      extractFileFacts(file, {
+        ...options,
+        source: {file: source, ast: session.ast, diagnostics: typeScriptDiagnosticMessages(file.path, diagnostics)},
+      }),
   );
 }
 
@@ -628,7 +624,7 @@ function extractTypeScript(
   context: ExtractionContext,
   sourceFile: ts.SourceFile,
   ast: import('./typescript_runtime.js').NativeTypeScriptAst,
-  parseDiagnostics: readonly import('typescript/async').Diagnostic[],
+  parseDiagnostics: readonly string[],
 ): CodeGraphFileFacts {
   // Bind to the AST module of the session that produced this source; a later session never reuses another's binding.
   if (compilerAst !== ast) {
@@ -771,7 +767,7 @@ function extractTypeScript(
   };
   sourceFile.forEachChild(visit);
 
-  facts.diagnostics.push(...typeScriptDiagnosticMessages(context.path, parseDiagnostics));
+  facts.diagnostics.push(...parseDiagnostics);
   if (dynamicRelationshipsBounded) {
     facts.diagnostics.push(
       surfaceOnly

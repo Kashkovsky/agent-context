@@ -21,7 +21,9 @@ Direct runtime software and packages bundled into the published JavaScript retai
 - `three` (MIT), used for GPU-accelerated manager graph rendering
 - `js-yaml` (MIT)
 - `yaml` 2.9.1 (ISC), used for comment-preserving Manager Workset manifest updates
-- Microsoft TypeScript 7.1.0-beta (Apache-2.0), used for TypeScript/JavaScript graph extraction and the semantic
+- Microsoft TypeScript 5.9.3 (Apache-2.0), bundled as `typescript-compiler` for default TypeScript and JavaScript graphs
+  and citation signature checks. The package retains both notices in `assets/code-graph/licenses/typescript-compiler/`.
+- Microsoft TypeScript 7.1.0-beta (Apache-2.0), used for experimental TypeScript/JavaScript graph extraction and the semantic
   TypeScript provider: a private source-overlay `tsc` built from the pinned upstream commit with the Go toolchain
   runtime (BSD-3-Clause) linked in, plus the published `typescript` 7.1.0-beta API/AST frontend with a reviewed patch.
   It is not the official npm binary. Staged assets retain `TYPESCRIPT_LICENSE.txt`, `TSC_LICENSE.txt`,

@@ -5,8 +5,10 @@ import {compareCodeUnits} from '../ordering.js';
 import {withCodeGraphReadTransaction} from '../store/session.js';
 import type {CodeGraphStoreShape} from '../store.js';
 import {CodeGraphParserPool} from '../parser_worker.js';
+import {CodeGraphLanguagePackRegistry} from '../languages/registry.js';
 import {
   boundedNativeTypeScriptSession,
+  codeGraphTypeScriptBackend,
   NativeTypeScriptSessionService,
   TYPESCRIPT_FULL_TRAVERSAL_UTF8_BYTE_LIMIT,
 } from '../typescript_runtime.js';
@@ -47,6 +49,7 @@ import {CODE_GRAPH_DIAGRAM_QUESTION_MAXIMUM_LENGTH} from './diagram_contract.js'
 import {
   codeGraphSourceSequenceRequest,
   projectCodeGraphSourceSequence,
+  type CodeGraphSourceSequence,
   type CodeGraphSourceSequenceOutcome,
   type CodeGraphSourceSequenceRequest,
 } from './diagram_sequence.js';
@@ -341,9 +344,8 @@ const readVerifiedSequenceSource = Effect.fn('codeGraph.readVerifiedSequenceSour
 const sourceOrderUnavailable: CodeGraphSourceSequenceOutcome = {status: 'unavailable'};
 
 /**
- * Source order needs native TypeScript parsing within the diagram budget: a native session already provided to this
- * process, else a worker of the shared parser pool that borrows one. A missing session, a refusal or the deadline is
- * `unavailable`, which the diagram reports as a gap instead of guessing the order.
+ * Project source order in the selected worker, or an already borrowed native session.
+ * The bounded exchange owns cancellation for both parsers.
  */
 const readSourceOrder = Effect.fn('codeGraph.readDiagramSourceOrder')(function* (
   request: CodeGraphSourceSequenceRequest,
@@ -351,20 +353,23 @@ const readSourceOrder = Effect.fn('codeGraph.readDiagramSourceOrder')(function* 
   remainingMilliseconds: number,
 ) {
   const deadline = (yield* Clock.currentTimeMillis) + remainingMilliseconds;
+  const packs = yield* Effect.serviceOption(CodeGraphLanguagePackRegistry);
+  const backend = Option.getOrUndefined(packs)?.typeScriptBackend ?? codeGraphTypeScriptBackend;
   const borrowed = yield* Effect.serviceOption(NativeTypeScriptSessionService);
   const pool = yield* Effect.serviceOption(CodeGraphParserPool);
-  const projected: Effect.Effect<CodeGraphSourceSequenceOutcome> = Option.isSome(borrowed)
-    ? fromPromise('project diagram source order', () =>
-        projectCodeGraphSourceSequence(request, boundedNativeTypeScriptSession(borrowed.value, deadline)),
-      ).pipe(
-        Effect.map((sequence): CodeGraphSourceSequenceOutcome =>
-          sequence === undefined ? {status: 'projected'} : {status: 'projected', sequence},
-        ),
-        Effect.orElseSucceed(() => sourceOrderUnavailable),
-      )
-    : Option.isSome(pool) && threadnoteHome !== undefined
-      ? pool.value.projectSourceSequence(request, threadnoteHome, deadline)
-      : Effect.succeed(sourceOrderUnavailable);
+  const outcome = (sequence: CodeGraphSourceSequence | undefined): CodeGraphSourceSequenceOutcome =>
+    sequence === undefined ? {status: 'projected'} : {status: 'projected', sequence};
+  const projected: Effect.Effect<CodeGraphSourceSequenceOutcome> =
+    backend === 'native' && Option.isSome(borrowed)
+      ? fromPromise('project diagram source order', () =>
+          projectCodeGraphSourceSequence(request, boundedNativeTypeScriptSession(borrowed.value, deadline)),
+        ).pipe(
+          Effect.map(outcome),
+          Effect.orElseSucceed(() => sourceOrderUnavailable),
+        )
+      : Option.isSome(pool) && pool.value.typeScriptBackend === backend && threadnoteHome !== undefined
+        ? pool.value.projectSourceSequence(request, threadnoteHome, deadline)
+        : Effect.succeed(sourceOrderUnavailable);
   return Option.getOrElse(
     yield* projected.pipe(Effect.timeoutOption(remainingMilliseconds)),
     () => sourceOrderUnavailable,

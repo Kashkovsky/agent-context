@@ -175,7 +175,13 @@ const checkSelfContained = Effect.gen(function* () {
   if (allDependencies.typescript !== EXPECTED_TYPESCRIPT_VERSION) {
     failures.push(`typescript must be pinned to ${EXPECTED_TYPESCRIPT_VERSION}`);
   }
-  if (allDependencies['typescript-compiler']) failures.push('Legacy typescript-compiler alias must not remain.');
+  if (allDependencies['typescript-compiler']) failures.push('The bundled compiler alias belongs to packages/graph.');
+  const graphManifest: unknown = JSON.parse(yield* fs.readFileString(path.join(root, 'packages/graph/package.json')));
+  if (
+    !isPackageManifest(graphManifest) ||
+    graphManifest.dependencies?.['typescript-compiler'] !== 'npm:typescript@5.9.3'
+  )
+    failures.push('packages/graph must pin its bundled typescript-compiler alias to TypeScript 5.9.3.');
   if (manifest.dependencies?.['web-tree-sitter'] !== EXPECTED_WEB_TREE_SITTER_VERSION) {
     failures.push(`web-tree-sitter must be pinned to ${EXPECTED_WEB_TREE_SITTER_VERSION}`);
   }
@@ -286,6 +292,8 @@ const checkSelfContained = Effect.gen(function* () {
       path.join(root, 'dist', 'assets', 'code-graph', 'licenses', 'tree-sitter-kotlin.LICENSE'),
       path.join(root, 'dist', 'assets', 'code-graph', 'licenses', 'tree-sitter-swift.LICENSE'),
       path.join(root, 'dist', 'assets', 'code-graph', 'licenses', 'web-tree-sitter.LICENSE'),
+      path.join(root, 'dist', 'assets', 'code-graph', 'licenses', 'typescript-compiler', 'LICENSE.txt'),
+      path.join(root, 'dist', 'assets', 'code-graph', 'licenses', 'typescript-compiler', 'ThirdPartyNoticeText.txt'),
       ...EffectArray.map(REMOTE_MEMORY_MIGRATIONS, name =>
         path.join(root, 'dist', 'remote-memory', 'migrations', name),
       ),

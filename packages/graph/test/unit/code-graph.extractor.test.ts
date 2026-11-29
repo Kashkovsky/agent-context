@@ -3,7 +3,7 @@ import {readFileSync, readdirSync, statSync} from '@threadnote/testing/node-fs';
 import {join, relative} from '@threadnote/testing/node-path';
 import * as FC from 'fast-check';
 import {beforeAll, describe, expect, it, afterAll} from 'vitest';
-import {isNativeTypeScriptSource, type NativeTypeScriptSession} from '@threadnote/graph/typescript_runtime';
+import {isTypeScriptSource, type NativeTypeScriptSession} from '@threadnote/graph/typescript_runtime';
 import {native, createNativeTypeScriptTestSession} from '../helpers/native-typescript-session.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {
@@ -37,13 +37,13 @@ const extractRepositoryFacts = async (
   nativeRepositoryFacts(
     files,
     observer,
-    EffectArray.some(files, file => isNativeTypeScriptSource(file.path)) ? await currentSession() : undefined,
+    EffectArray.some(files, file => isTypeScriptSource(file.path)) ? await currentSession() : undefined,
   );
 const extractRepositoryFileFacts = async (files: readonly CodeGraphInventoryFile[]) =>
   nativeRepositoryFileFacts(
     files,
     undefined,
-    EffectArray.some(files, file => isNativeTypeScriptSource(file.path)) ? await currentSession() : undefined,
+    EffectArray.some(files, file => isTypeScriptSource(file.path)) ? await currentSession() : undefined,
   );
 const REPOSITORY = join(
   import.meta.dirname,
