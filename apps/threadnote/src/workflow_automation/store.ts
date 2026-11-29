@@ -1,6 +1,6 @@
 import {SecureRandom} from 'effect/crypto';
 import {Array as EffectArray, Context, Effect, FileSystem, Option, Path, Result, Schema} from 'effect';
-import {fromPromiseInterruptible} from '@threadnote/platform/errors';
+import {fromPromise, fromPromiseInterruptible} from '@threadnote/platform/errors';
 import {runtimeLstat} from '@threadnote/platform/system';
 import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {FileLockTimeout, fileLockBusyMessage, withExclusiveFileLock} from '@threadnote/platform/file/lock';
@@ -174,7 +174,7 @@ const corpusNativeOwnerCache = new Map<string, CorpusNativeOwnerSummary>();
 let corpusNativeCachedReferences = 0;
 
 const corpusStateStat = Effect.fn('workflowAutomation.corpusStateStat')(function* (file: string) {
-  const info = yield* Effect.tryPromise(() => runtimeLstat(file)).pipe(Effect.option);
+  const info = yield* fromPromise('workflowAutomation.corpusStateStat', () => runtimeLstat(file)).pipe(Effect.option);
   if (Option.isNone(info) || !info.value.isFile() || info.value.isSymbolicLink()) return undefined;
   const {dev, ino, size, mtimeNs, ctimeNs, birthtimeNs} = info.value;
   return {bytes: Number(size), signature: `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}:${birthtimeNs}`};

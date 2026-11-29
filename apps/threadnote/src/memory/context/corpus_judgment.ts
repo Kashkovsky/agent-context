@@ -1,5 +1,4 @@
-import {Array as EffectArray, Clock, Effect, Layer, Option, Schema, Semaphore, String as EffectString} from 'effect';
-import {LanguageModel} from 'effect/ai';
+import {Array as EffectArray, Clock, Effect, Option, Schema, Semaphore, String as EffectString} from 'effect';
 import {resolveSelectedLocalModel} from '@threadnote/inference/models/inference';
 import {LocalModelRuntime} from '@threadnote/inference/engine/local-model-runtime';
 import {parseMemoryDocument} from '@threadnote/memory/document';
@@ -8,7 +7,7 @@ import {redactSensitiveText, scrubberBlocker} from '@threadnote/platform/scrubbe
 import {SystemInfo} from '@threadnote/platform/system';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
-import {effectAiConfiguration, effectAiLanguageModelLayer} from '../../effect/ai/consolidator.js';
+import {effectAiConfiguration, runEffectAiCorpusDecision} from '../../effect/ai/consolidator.js';
 import {
   CORPUS_MAX_OUTPUT_TOKENS,
   CORPUS_MAX_PACKET_BYTES,
@@ -188,33 +187,15 @@ export function corpusJudgmentProvider(config: RuntimeConfig, grant?: CorpusProv
             allowed: allowedRemote,
             allowsCode: source => corpusCodeGrantAllows(grant, {endpoint, model: remote.model}, source),
             judge: packet =>
-              Effect.scoped(
-                Layer.build(
-                  effectAiLanguageModelLayer(
-                    {...remote, apiUrl: endpoint},
-                    CORPUS_MAX_OUTPUT_TOKENS,
-                    {},
-                    {
-                      rejectRedirects: true,
-                    },
-                  ),
-                ).pipe(
-                  Effect.flatMap(context =>
-                    Effect.gen(function* () {
-                      const model = yield* LanguageModel.LanguageModel;
-                      const response = yield* model.generateObject({
-                        objectName: 'threadnote_corpus_decision',
-                        prompt: `${workerSystem}\n${JSON.stringify(packet)}`,
-                        schema: CorpusDecisionSchema,
-                      });
-                      return {
-                        value: parseWorkerJson(response.text),
-                        inputTokens: response.usage.inputTokens.total,
-                        outputTokens: response.usage.outputTokens.total,
-                      };
-                    }).pipe(Effect.provide(context)),
-                  ),
-                ),
+              runEffectAiCorpusDecision(`${workerSystem}\n${JSON.stringify(packet)}`, {
+                ...remote,
+                apiUrl: endpoint,
+              }).pipe(
+                Effect.map(({text, inputTokens, outputTokens}) => ({
+                  value: parseWorkerJson(text),
+                  inputTokens,
+                  outputTokens,
+                })),
               ),
           }
         : undefined;
