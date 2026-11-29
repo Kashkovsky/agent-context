@@ -2488,24 +2488,23 @@ setTimeout(()=>{},6000);
           projectEpoch: 1,
         };
         const source = {...basis, language: 'go' as const, profile: expected, principal: expected};
+        const verify = runSemanticSelectedVerification(
+          path.join(root, 'private-fixture.json'),
+          'gopls',
+          expected,
+          false,
+          false,
+        ).pipe(
+          Effect.provideService(SystemInfo, {
+            ...system,
+            platform: owner === 'native' ? 'win32' : system.platform,
+            executablePath: process.execPath,
+            developmentEntrypoint: entrypoint,
+          }),
+        );
         const jobs = yield* makeSemanticReadinessJobs({
           worktree: source.worktree,
-          prepare: () =>
-            runSemanticSelectedVerification(
-              path.join(root, 'private-fixture.json'),
-              'gopls',
-              expected,
-              false,
-              false,
-            ).pipe(
-              Effect.provideService(SystemInfo, {
-                ...system,
-                platform: owner === 'native' ? 'win32' : system.platform,
-                executablePath: process.execPath,
-                developmentEntrypoint: entrypoint,
-              }),
-              Effect.as(basis),
-            ),
+          prepare: () => verify.pipe(Effect.as(basis)),
           current: () => Effect.succeed(true),
           close: () => Effect.void,
         });
@@ -2535,6 +2534,12 @@ setTimeout(()=>{},6000);
         expect(system.isProcessRunning(child.pid)).toBe(false);
         expect(system.isProcessRunning(child.descendant)).toBe(false);
         if (owner === 'group') expect(system.isProcessGroupRunning?.(child.pid)).toBe(false);
+        if (owner === 'native') {
+          yield* fs.writeFileString(entrypoint, "process.stderr.write('x'.repeat(2049));setTimeout(()=>{},6000);");
+          const overflowStarted = yield* Clock.monotonicTimeNanos;
+          expect(yield* Effect.flip(verify)).toMatchObject({_tag: 'LspFault', code: 'protocol'});
+          expect(Number((yield* Clock.monotonicTimeNanos) - overflowStarted) / 1_000_000).toBeLessThan(5000);
+        }
       }).pipe(TestClock.withLive),
   );
 });

@@ -552,8 +552,12 @@ const runWindowsSelectedVerifier = Effect.fn('semantic.windowsSelectedVerifier')
         // The native launcher can quarantine failed creation internally. There is no handle to confirm its drain.
         catch: () => unconfirmed,
       });
+      const stopReaders = new Set<() => void>();
+      let outputExceeded = false;
       const collect = async (stream: ReadableStream<Uint8Array>, capture: boolean) => {
         const reader = stream.getReader();
+        const stop = () => void reader.cancel().catch(() => undefined);
+        stopReaders.add(stop);
         const captured = new Uint8Array(capture ? verifierOutputLimit : 0);
         let bytes = 0;
         try {
@@ -562,11 +566,13 @@ const runWindowsSelectedVerifier = Effect.fn('semantic.windowsSelectedVerifier')
             if (chunk.done) break;
             if (capture && bytes + chunk.value.byteLength <= verifierOutputLimit) captured.set(chunk.value, bytes);
             bytes = Math.min(verifierOutputLimit + 1, bytes + chunk.value.byteLength);
+            outputExceeded ||= bytes > verifierOutputLimit;
           }
           return bytes <= verifierOutputLimit ? new TextDecoder().decode(captured.subarray(0, bytes)) : undefined;
         } catch {
           return undefined;
         } finally {
+          stopReaders.delete(stop);
           reader.releaseLock();
         }
       };
@@ -580,6 +586,7 @@ const runWindowsSelectedVerifier = Effect.fn('semantic.windowsSelectedVerifier')
         Effect.gen(function* () {
           let observation = yield* observe;
           while (observation.state === 'running') {
+            if (cleanupDeadline === undefined && outputExceeded) return yield* outputFault();
             const interval =
               cleanupDeadline === undefined ? 20 : Math.min(20, yield* readDeadlineRemaining(cleanupDeadline));
             if (interval <= 0) return yield* unconfirmed;
@@ -619,6 +626,7 @@ const runWindowsSelectedVerifier = Effect.fn('semantic.windowsSelectedVerifier')
           yield* Effect.try({try: () => runtimeCloseOwnedProviderTree(child.handle), catch: () => unconfirmed});
         }),
       );
+      for (const stop of stopReaders) stop();
       if (Exit.isFailure(clean)) {
         if (Exit.isFailure(completed) && Cause.hasInterrupts(completed.cause))
           return yield* Effect.failCause(Cause.combine(completed.cause, clean.cause));
