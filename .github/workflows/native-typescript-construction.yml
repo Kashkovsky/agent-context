@@ -157,7 +157,9 @@ jobs:
             assert.equal(observation.state, "drained");
             assert.equal(observation.leaderExitCode, 0);
             assert.equal(observation.stdioClosed, true);
-            assert.deepEqual(await output, ["v24.19.0\n", ""]);
+            const captured = await output;
+            if (captureFailure) throw captureFailure;
+            assert.deepEqual(captured, ["v24.19.0\n", ""]);
             console.log(JSON.stringify({version: "24.19.0", ...observation, closed: true}));
           '
           OWNER
