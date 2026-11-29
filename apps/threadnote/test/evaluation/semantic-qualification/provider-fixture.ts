@@ -1195,6 +1195,34 @@ const JavaSettingsChoice = Schema.Struct({
   disabled: Schema.Literal('This complete action requires an unqualified source or resource operation'),
   blocker: Schema.Literal('disabled'),
 });
+const DisabledJavaSettingsSelection = Schema.Struct({
+  status: Schema.Literal('unsupported'),
+  reason: Schema.Literal('disabled'),
+  applicable: Schema.Literal(false),
+  writerAuthorityRequired: Schema.Literal(true),
+  choices: Schema.Array(Schema.Union([Choice, JavaSettingsChoice])).check(
+    Schema.isMaxLength(semanticActionChoiceLimits.maxChoices),
+  ),
+  supportedAlternatives: Schema.optionalKey(
+    Schema.Struct({
+      qualifiedInline: Schema.Array(Choice).check(Schema.isMaxLength(semanticActionChoiceLimits.maxChoices)),
+    }),
+  ),
+});
+
+export function assertDisabledJavaSettingsSelection(value: unknown) {
+  const refusal = Schema.decodeUnknownSync(DisabledJavaSettingsSelection)(value);
+  const previewCount = refusal.choices.length + (refusal.supportedAlternatives?.qualifiedInline.length ?? 0);
+  // Each decoded preview contributes one required choiceHandle at its declared path.
+  assert.ok(
+    isJsonObject(value) &&
+      !('handle' in value) &&
+      !('page' in value) &&
+      !('writer' in value) &&
+      protocolCapabilities(value).length === previewCount,
+    'Disabled Java settings choice must refuse selection without a proposal',
+  );
+}
 
 /** The product returns the complete bounded listing or refuses it. */
 export function readFixtureActionListing(
@@ -1355,19 +1383,7 @@ export async function runProviderActionPreview(
       const selected = await prepare({...request, choiceHandle: choice.choiceHandle});
       if (!choice.qualified) {
         record.clients.push({channel, stage: 'disabled-settings-selection', result: redactCapabilities(selected)});
-        assert.ok(
-          isJsonObject(selected) &&
-            selected.status === 'unsupported' &&
-            selected.reason === 'disabled' &&
-            selected.applicable === false &&
-            selected.writerAuthorityRequired === true &&
-            EffectArray.isArray(selected.choices) &&
-            selected.choices.length === 0 &&
-            !('handle' in selected) &&
-            !('page' in selected) &&
-            protocolCapabilities(selected).length === 0,
-          'Disabled Java settings choice must refuse selection without a proposal',
-        );
+        assertDisabledJavaSettingsSelection(selected);
         await unchanged();
         continue;
       }

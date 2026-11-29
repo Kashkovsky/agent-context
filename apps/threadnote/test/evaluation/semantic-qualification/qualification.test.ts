@@ -5,6 +5,7 @@ import {
   providerCatalog,
   providerEnvironment,
   assertProviderFixtureBranch,
+  assertDisabledJavaSettingsSelection,
   selectedFixture,
   fixtureSymbolPosition,
   readProviderInputs,
@@ -389,6 +390,23 @@ describe('final combined qualification preparation', () => {
       ),
     ).toThrow();
     expect(() => readFixtureActionListing({...listing, choices: [choice, settingsChoice]})).toThrow();
+    const refusal = {
+      ...listing,
+      status: 'unsupported',
+      reason: 'disabled',
+      choices: [choice, settingsChoice],
+      supportedAlternatives: {qualifiedInline: [choice]},
+    };
+    expect(() => assertDisabledJavaSettingsSelection(refusal)).not.toThrow();
+    for (const extra of [
+      {handle: {capability: choice.choiceHandle}},
+      {page: {}},
+      {writer: {capability: choice.choiceHandle}},
+      {other: {choiceHandle: choice.choiceHandle}},
+    ])
+      expect(() => assertDisabledJavaSettingsSelection({...refusal, ...extra})).toThrow(
+        'Disabled Java settings choice must refuse selection without a proposal',
+      );
     expect(protocolCapabilities(listing)).toEqual([choice.choiceHandle]);
     expect(JSON.stringify(redactCapabilities(listing))).not.toContain(choice.choiceHandle);
     expect(expectedFixtureSources({'a.py': 'UnsavedName'})).toEqual({'a.py': 'RenamedName'});
