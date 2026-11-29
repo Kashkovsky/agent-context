@@ -256,7 +256,9 @@ const hasCorpusCloseout = Effect.fn('workflowAutomation.corpusCloseout')(functio
   file: string,
   state: typeof CorpusOwnershipState.Type,
   operations: NativeWorkflowState['operations'],
+  cycle: NativeCycleState | undefined,
 ) {
+  if (!cycle) return false;
   const bytes = yield* stateBytes(file);
   if (bytes === undefined) return false;
   const stored = yield* fromPromiseInterruptible(
@@ -267,7 +269,9 @@ const hasCorpusCloseout = Effect.fn('workflowAutomation.corpusCloseout')(functio
     stored.status !== 'complete' ||
     stored.runId !== state.runId ||
     stored.bindingId !== state.bindingId ||
-    stored.generation !== state.generation
+    stored.generation !== state.generation ||
+    stableJson(stored.cycle.plan) !== stableJson(cycle.plan) ||
+    stableJson(stored.cycle.phases) !== stableJson(cycle.phases)
   )
     return false;
   const prefix = 'closeout-' + EffectString.slice(0, 24)(stored.transactionId) + '-';
@@ -323,7 +327,7 @@ function corpusStateOwnership(
     const closed =
       closeoutFile === undefined
         ? false
-        : yield* hasCorpusCloseout(closeoutFile, state, operations).pipe(Effect.orElseSucceed(() => false));
+        : yield* hasCorpusCloseout(closeoutFile, state, operations, cycle).pipe(Effect.orElseSucceed(() => false));
     return summarizeCorpusOwnership(
       state,
       operations,
