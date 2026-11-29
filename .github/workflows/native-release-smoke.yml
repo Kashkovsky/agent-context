@@ -691,6 +691,24 @@ jobs:
                 $summary.lastCliOperation = $lastCli.args[1]
                 $lastResult = $lastCli.canonical.status ?? $lastCli.canonical.state
                 if ($lastResult -cin @('configured', 'ok', 'accepted', 'ready', 'unavailable', 'unsupported', 'timeout', 'conflict', 'stale', 'invalid-request', 'admitted', 'applied', 'retired')) { $summary.lastCliResult = $lastResult }
+                if ($lastCli.args[1] -ceq 'change' -and $lastResult -ceq 'timeout' -and $lastCli.args[2] -cin @('prepare', 'status')) {
+                  $change = [ordered]@{ action = $lastCli.args[2] }
+                  if ($change.action -ceq 'prepare') {
+                    if ($null -eq $lastCli.request.view -or $lastCli.request.view -ceq 'disk') { $change.view = 'disk' }
+                    elseif ($lastCli.request.view.kind -ceq 'buffer') { $change.view = 'buffer' }
+                  }
+                  $diagnostic = $lastCli.canonical.diagnostic
+                  if (($diagnostic.origin -ceq 'host' -and $diagnostic.phase -cin @('validate-request', 'host-scope', 'source-scope', 'endpoint-connect', 'endpoint-request', 'host-publication')) -or
+                      ($diagnostic.origin -ceq 'service' -and $diagnostic.phase -cin @('scope-check', 'source-attach', 'choice-binding', 'provider-use', 'source-currentness', 'retain-result', 'publication', 'retained-proposal-check'))) {
+                    $change.origin = $diagnostic.origin
+                    $change.phase = $diagnostic.phase
+                    foreach ($field in @('elapsedMilliseconds', 'phaseElapsedMilliseconds', 'budgetMilliseconds', 'remainingMilliseconds')) {
+                      $value = $diagnostic.$field
+                      if (($value -is [long] -or $value -is [int]) -and $value -ge 0 -and $value -le 300000) { $change[$field] = $value }
+                    }
+                  }
+                  $summary.lastChangeTimeout = $change
+                }
               }
               $readiness = $report.providerChecks.navigation.branches | Where-Object { $_.operation -ceq 'explicit-saved-disk-readiness' } | Select-Object -First 1
               if ($null -ne $readiness) {
