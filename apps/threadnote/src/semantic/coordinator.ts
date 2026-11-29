@@ -343,7 +343,7 @@ export const verifyNativeSemanticCandidate = Effect.fn('semantic.verifyNativeCan
       if ((yield* boundedFileDigest(tool, 64 * 1024 * 1024)) !== digest)
         return yield* nativeSetupFault(id, 'incompatible', 'sdk');
     }
-    if ((yield* semanticSdkDigest(candidate.sdkDirectory)) !== candidate.sdkTreeDigest)
+    if ((yield* semanticSdkDigest(candidate.sdkDirectory, id)) !== candidate.sdkTreeDigest)
       return yield* nativeSetupFault(id, 'incompatible', 'sdk');
   }).pipe(
     Effect.mapError(error =>

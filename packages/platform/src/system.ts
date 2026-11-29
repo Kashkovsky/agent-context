@@ -8,6 +8,15 @@ export {
   type TimedProcessResourceCounters,
   type ProcessResourceCounters,
 } from './process-resources.js';
+import {sameStableRegularFile, stableRegularFile, type RuntimeBigIntStats} from './file/stable-regular-read.js';
+export {
+  runtimeReadBoundedRegularFileAttempt,
+  runtimeReadBoundedStableRegularFile,
+  runtimeSha256BoundedStableRegularFile,
+  type RuntimeBigIntStats,
+  type RuntimeRegularFileReadAttempt,
+} from './file/stable-regular-read.js';
+import {SystemOperationError} from './errors.js';
 import {RuntimeEntrypoint} from './runtime-entrypoint.js';
 import {
   Config,
@@ -37,14 +46,6 @@ import {
 } from './windows-disk-worker-contract.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
-
-class SystemOperationError extends Schema.TaggedError<SystemOperationError, {readonly brand: unique symbol}>()(
-  'SystemOperationError',
-  {
-    cause: Schema.optionalKey(Schema.Defect()),
-    message: Schema.String,
-  },
-) {}
 
 function systemOperationError(cause: unknown): SystemOperationError {
   return Schema.is(SystemOperationError)(cause)
@@ -88,19 +89,6 @@ interface NativeOperatingSystemModuleShape {
   }[];
   readonly release: () => string;
   readonly totalmem: () => number;
-}
-
-export interface RuntimeBigIntStats {
-  readonly birthtimeNs: bigint;
-  readonly ctimeNs: bigint;
-  readonly dev: bigint;
-  readonly ino: bigint;
-  readonly mode: bigint;
-  readonly mtimeNs: bigint;
-  readonly size: bigint;
-  readonly isDirectory: () => boolean;
-  readonly isFile: () => boolean;
-  readonly isSymbolicLink: () => boolean;
 }
 
 export interface RuntimeNativeFileStat extends RuntimeBigIntStats {
@@ -348,147 +336,6 @@ export function runtimeLstat(path: string): Promise<RuntimeBigIntStats> {
   return nativeFileSystemPromises.lstat(path, {bigint: true});
 }
 
-export type RuntimeRegularFileReadAttempt =
-  {readonly status: 'read'; readonly bytes: Uint8Array} | {readonly status: 'replaced'} | {readonly status: 'missing'};
-
-/** One physical attempt; replacement evidence never carries accepted bytes. */
-export function runtimeReadBoundedRegularFileAttempt(
-  path: string,
-  maximumBytes: number,
-  options: {readonly signal?: AbortSignal; readonly replacement?: 'classify' | 'reject'} = {},
-): Promise<RuntimeRegularFileReadAttempt> {
-  return readBoundedRegularFile(path, maximumBytes, undefined, {
-    ...options,
-    allowInitialMissing: true,
-  });
-}
-
-/** Read one regular file without following a stable symbolic-link target and reject path/file races. */
-export async function runtimeReadBoundedStableRegularFile(
-  path: string,
-  maximumBytes: number,
-  expected?: RuntimeBigIntStats,
-): Promise<Uint8Array> {
-  const result = await readBoundedRegularFile(path, maximumBytes, expected, {replacement: 'reject'});
-  if (result.status !== 'read') throw SystemOperationError.make({message: 'Target changed during bounded read.'});
-  return result.bytes;
-}
-
-async function readBoundedRegularFile(
-  path: string,
-  maximumBytes: number,
-  expected: RuntimeBigIntStats | undefined,
-  options: {
-    readonly signal?: AbortSignal;
-    readonly replacement?: 'classify' | 'reject';
-    readonly allowInitialMissing?: boolean;
-  },
-): Promise<RuntimeRegularFileReadAttempt> {
-  const checkCancellation = () => options.signal?.throwIfAborted();
-  checkCancellation();
-  if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 0 || maximumBytes >= Number.MAX_SAFE_INTEGER) {
-    throw SystemOperationError.make({message: 'Invalid read bound.'});
-  }
-  let pathBefore: RuntimeBigIntStats;
-  try {
-    pathBefore = await nativeFileSystemPromises.lstat(path, {bigint: true});
-  } catch (error) {
-    checkCancellation();
-    if (options.allowInitialMissing && Predicate.isObject(error) && error.code === 'ENOENT') return {status: 'missing'};
-    throw error;
-  }
-  checkCancellation();
-  if (expected !== undefined && !sameStableRegularFile(expected, pathBefore)) {
-    throw SystemOperationError.make({message: 'Target changed since preparation.'});
-  }
-  if (!boundedRegularFile(pathBefore, maximumBytes)) {
-    throw SystemOperationError.make({message: 'Target is not a bounded stable regular file.'});
-  }
-  const flags =
-    nativeFileSystemModule.constants.O_RDONLY |
-    (nativeFileSystemModule.constants.O_NONBLOCK ?? 0) |
-    (runtimePlatform === 'win32' ? 0 : (nativeFileSystemModule.constants.O_NOFOLLOW ?? 0));
-  checkCancellation();
-  const opened = await nativeFileSystemPromises.open(path, flags);
-  try {
-    // Sequential probes ensure every issued operation settles before close,
-    // including interruption and a failing metadata probe.
-    checkCancellation();
-    const openedBefore = await opened.stat({bigint: true});
-    checkCancellation();
-    const pathOpened = await nativeFileSystemPromises.lstat(path, {bigint: true});
-    checkCancellation();
-    if (!sameStableRegularFile(pathBefore, openedBefore) || !sameStableRegularFile(pathBefore, pathOpened)) {
-      if (
-        options.replacement !== 'reject' &&
-        safeRegularFileReplacement([pathBefore, pathOpened], [openedBefore], maximumBytes)
-      )
-        return {status: 'replaced'};
-      throw SystemOperationError.make({message: 'Target changed while opening.'});
-    }
-    // The bound check above proves this size is within the bound, so memory follows the file, never the bound.
-    const expectedBytes = Number(openedBefore.size);
-    const bytes = new Uint8Array(expectedBytes);
-    let offset = 0;
-    while (offset < bytes.length) {
-      checkCancellation();
-      const {bytesRead} = await opened.read(bytes, offset, bytes.length - offset, null);
-      checkCancellation();
-      if (!Number.isSafeInteger(bytesRead) || bytesRead < 0 || bytesRead > bytes.length - offset) {
-        throw SystemOperationError.make({message: 'Target returned an invalid read size.'});
-      }
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-    }
-    // One probe byte past the observed size proves the file did not grow during the read.
-    const {bytesRead: grownBytes} = await opened.read(new Uint8Array(1), 0, 1, null);
-    checkCancellation();
-    if (!Number.isSafeInteger(grownBytes) || grownBytes < 0 || grownBytes > 1)
-      throw SystemOperationError.make({message: 'Target returned an invalid read size.'});
-    const openedAfter = await opened.stat({bigint: true});
-    checkCancellation();
-    const pathAfter = await nativeFileSystemPromises.lstat(path, {bigint: true});
-    checkCancellation();
-    if (
-      !sameStableRegularFile(pathBefore, openedAfter) ||
-      !sameStableRegularFile(pathBefore, pathAfter) ||
-      grownBytes > 0 ||
-      offset !== expectedBytes ||
-      BigInt(offset) !== pathBefore.size
-    ) {
-      if (
-        options.replacement !== 'reject' &&
-        safeRegularFileReplacement([pathBefore, pathOpened, pathAfter], [openedBefore, openedAfter], maximumBytes)
-      )
-        return {status: 'replaced'};
-      throw SystemOperationError.make({message: 'Target changed during bounded read.'});
-    }
-    return {status: 'read', bytes};
-  } finally {
-    await opened.close();
-    checkCancellation();
-  }
-}
-
-function boundedRegularFile(info: RuntimeBigIntStats, maximumBytes: number): boolean {
-  return stableRegularFile(info) && info.size >= 0n && info.size <= BigInt(maximumBytes);
-}
-
-function safeRegularFileReplacement(
-  paths: readonly RuntimeBigIntStats[],
-  descriptors: readonly RuntimeBigIntStats[],
-  maximumBytes: number,
-): boolean {
-  const observations = [...paths, ...descriptors];
-  const first = observations[0];
-  return (
-    first !== undefined &&
-    EffectArray.every(observations, info => boundedRegularFile(info, maximumBytes) && info.dev === first.dev) &&
-    EffectArray.every(descriptors, info => info.ino === descriptors[0]?.ino) &&
-    EffectArray.some(observations, info => info.ino !== first.ino)
-  );
-}
-
 /**
  * Refresh a lease through the verified file handle, never through a path that
  * could be swapped to a symbolic link between validation and the timestamp
@@ -665,23 +512,6 @@ function runtimePathAuthority(
 ): FileSystemPathAuthority | undefined {
   const identity = runtimeIdentity(info, expectedType);
   return identity === undefined ? undefined : {...identity, birthtimeNs: info.birthtimeNs, mode: info.mode};
-}
-
-function stableRegularFile(info: RuntimeBigIntStats): boolean {
-  return info.isFile() && !info.isSymbolicLink() && info.dev !== 0n && info.ino !== 0n;
-}
-
-function sameStableRegularFile(left: RuntimeBigIntStats, right: RuntimeBigIntStats): boolean {
-  return (
-    stableRegularFile(left) &&
-    stableRegularFile(right) &&
-    left.dev === right.dev &&
-    left.ino === right.ino &&
-    left.mode === right.mode &&
-    left.size === right.size &&
-    left.mtimeNs === right.mtimeNs &&
-    left.ctimeNs === right.ctimeNs
-  );
 }
 
 function sameRegularFileIdentity(left: RuntimeBigIntStats, right: RuntimeBigIntStats): boolean {

@@ -7,6 +7,7 @@ import {
   runtimeLstat,
   runtimeReadBoundedRegularFileAttempt,
   runtimeReadBoundedStableRegularFile,
+  runtimeSha256BoundedStableRegularFile,
   runtimeReadStableOsUserIdentity,
   runtimeOpenWriterRoot,
   runtimeOpenGuardedDiskTarget,
@@ -776,6 +777,17 @@ effectIt.layer(BunServices.layer)(it => {
       expect(new TextDecoder().decode(bytes)).toBe('abc');
       expect(bytes.byteLength).toBe(3);
       expect(bytes.buffer.byteLength).toBe(3);
+
+      const payload = EffectString.repeat(700_000)('abc');
+      yield* fs.writeFileString(filename, payload);
+      const signal = yield* Effect.abortSignal;
+      const expected = new Bun.CryptoHasher('sha256').update(payload).digest('hex');
+      const digest = (limit: number) =>
+        fromPromise('digest', () => runtimeSha256BoundedStableRegularFile(filename, limit, signal));
+      expect(yield* digest(payload.length)).toBe(expected);
+      expect(yield* digest(payload.length - 1).pipe(Effect.flip)).toMatchObject({
+        cause: {_tag: 'SystemOperationError', message: 'Target is not a bounded stable regular file.'},
+      });
     }),
   );
 });

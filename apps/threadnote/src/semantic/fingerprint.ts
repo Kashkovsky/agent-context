@@ -2,7 +2,11 @@ import {Digest as EffectDigest} from 'effect/crypto';
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
 import {Effect, FileSystem, Option, Path, Schema, Semaphore} from 'effect';
-import {runtimeReadBoundedStableRegularFile} from '@threadnote/platform/system';
+import {
+  runtimeNativePlatformTarget,
+  runtimeReadBoundedStableRegularFile,
+  runtimeSha256BoundedStableRegularFile,
+} from '@threadnote/platform/system';
 import {fromPromiseInterruptibleAwaiting} from '@threadnote/platform/errors';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {parse as parseJsonc, type ParseError} from 'jsonc-parser';
@@ -128,6 +132,7 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
   root: string,
   projectConfiguration: boolean,
   sdk: boolean,
+  allowArm64MuslRustDriver = false,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -161,12 +166,20 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
             entries.push([relative, 'directory']);
             return;
           }
-          if (before.type !== 'File' || Number(before.size) > (sdk ? 256 : 32) * 1024 * 1024)
+          const size = Number(before.size);
+          const rustDriver =
+            allowArm64MuslRustDriver && relative === 'lib/librustc_driver-1681c94ed593ebbc.so' && size === 297_151_936;
+          if (before.type !== 'File' || (!rustDriver && size > (sdk ? 256 : 32) * 1024 * 1024))
             return yield* LspFault.make({code: 'capacity'});
-          totalBytes += Number(before.size);
+          totalBytes += size;
           if (totalBytes > (sdk ? 1024 : 256) * 1024 * 1024) return yield* LspFault.make({code: 'capacity'});
-          const read = boundedFileDigest(file, Number(before.size));
-          const hash = yield* largeReads && Number(before.size) > 1024 * 1024 ? largeReads.withPermit(read) : read;
+          const read = rustDriver
+            ? fromPromiseInterruptibleAwaiting(
+                signal => runtimeSha256BoundedStableRegularFile(file, size, signal),
+                () => LspFault.make({code: 'rejected'}),
+              )
+            : boundedFileDigest(file, size);
+          const hash = yield* largeReads && size > 1024 * 1024 ? largeReads.withPermit(read) : read;
           if (projectConfiguration && /^(?:tsconfig|jsconfig)(?:\..+)?\.json$/u.test(name))
             yield* validateConfiguration(file);
           const after = yield* fs.stat(file);
@@ -220,4 +233,5 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
 export const semanticTreeDigest = (root: string, projectConfiguration = false) =>
   treeDigest(root, projectConfiguration, false);
 /** Fixed host SDK bound; repository requests cannot choose or widen source limits. */
-export const semanticSdkDigest = (root: string) => treeDigest(root, false, true);
+export const semanticSdkDigest = (root: string, provider?: 'gopls' | 'rust-analyzer') =>
+  treeDigest(root, false, true, provider === 'rust-analyzer' && runtimeNativePlatformTarget() === 'linux-arm64-musl');
