@@ -25,7 +25,8 @@ import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {observeCandidateTransport} from './transport-lifecycle.js';
 import {shutdownFixtureProviders} from './provider-shutdown.js';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
+import * as nativePlatform from '@threadnote/platform/system';
 import fc from 'fast-check';
 import {Array as EffectArray, Record as EffectRecord, Schema, String as EffectString} from 'effect';
 import {readFileSync} from 'node:fs';
@@ -796,6 +797,7 @@ describe('final combined qualification preparation', () => {
   it('seals an inert Java model from existing fixture bytes and verifies both SDKs without executing Java', async () => {
     const directory = await realpath(await mkdtemp(join(tmpdir(), 'tn11-java-inputs-')));
     const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+    const nativeTarget = vi.spyOn(nativePlatform, 'runtimeNativePlatformTarget').mockReturnValue('linux-arm64');
     try {
       const homes = [join(directory, 'runtime-sdk'), join(directory, 'project-sdk')];
       const sdkDigests: string[] = [];
@@ -824,8 +826,8 @@ describe('final combined qualification preparation', () => {
         );
       }
       const serverDirectory = join(directory, 'jdtls');
-      await mkdir(join(serverDirectory, 'config_mac_arm'), {recursive: true});
-      await writeFile(join(serverDirectory, 'config_mac_arm/config.ini'), 'inert JDT config');
+      await mkdir(join(serverDirectory, 'config_linux_arm'), {recursive: true});
+      await writeFile(join(serverDirectory, 'config_linux_arm/config.ini'), 'inert JDT config');
       const sourceNotice = join(directory, 'jdt-LICENSE');
       await writeFile(sourceNotice, 'JDT source notice fixture');
       const input = Schema.decodeSync(ProviderInputs)({
@@ -835,8 +837,8 @@ describe('final combined qualification preparation', () => {
         serverDirectory,
         serverTreeDigest: hash(
           JSON.stringify([
-            ['config_mac_arm', 'directory'],
-            ['config_mac_arm/config.ini', hash('inert JDT config')],
+            ['config_linux_arm', 'directory'],
+            ['config_linux_arm/config.ini', hash('inert JDT config')],
           ]),
         ),
         configurationDigest: hash('inert JDT config'),
@@ -907,7 +909,10 @@ describe('final combined qualification preparation', () => {
         expect(await readFile(join(project, name), 'utf8')).toBe(source);
       await writeFile(join(homes[1], 'lib/jrt-fs.jar'), 'changed JRT image');
       await expect(readProviderInputs(file)).rejects.toThrow('Complete Java SDK tree');
+      nativeTarget.mockReturnValue(undefined);
+      await expect(readProviderInputs(file)).rejects.toThrow('No reviewed JDT configuration for this native host');
     } finally {
+      nativeTarget.mockRestore();
       await rm(directory, {recursive: true, force: true});
     }
   });

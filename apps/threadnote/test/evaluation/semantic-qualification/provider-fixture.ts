@@ -29,7 +29,11 @@ import {LspFault} from '../../../src/semantic/lsp_transport.js';
 import {verifyNativeTypeScriptAsset} from '@threadnote/graph/typescript_runtime';
 import {nativeTypeScriptAssetPins} from '@threadnote/graph/typescript_native_asset_pins';
 import {makeJavaPreparation} from '../../../src/semantic/providers/java.js';
-import {makeJavaPreparationOwners, verifyJavaGradleInstallation} from '../../../src/semantic/providers/java_runtime.js';
+import {
+  javaRuntimePinsForHost,
+  makeJavaPreparationOwners,
+  verifyJavaGradleInstallation,
+} from '../../../src/semantic/providers/java_runtime.js';
 import {telemetryChildEnvironmentPolicyLayer} from '../../../src/telemetry/session.js';
 import {providerFixture} from '../../../../../tools/semantic/semantic_provider_fixture.js';
 import {checkProbeDefinition, checkProbeReferences} from '../../../../../tools/semantic/semantic_probe_assertions.js';
@@ -158,6 +162,8 @@ export async function readProviderInputs(file: string) {
       'Explicit Rust provider source and SDK notice objects',
     );
   } else if (input.language === 'java') {
+    const pins = javaRuntimePinsForHost();
+    assert.ok(pins, 'No reviewed JDT configuration for this native host');
     for (const [directory, expected, executable, version] of [
       [input.runtimeJavaHome, input.runtimeSdkDigest, input.runtimeExecutableDigest, input.runtimeVersion],
       [input.projectJavaHome, input.projectSdkDigest, input.projectExecutableDigest, input.projectVersion],
@@ -180,9 +186,9 @@ export async function readProviderInputs(file: string) {
       );
     assert.equal(await tree(input.serverDirectory, true), input.serverTreeDigest, 'Complete JDT provider tree');
     assert.equal(
-      hash(await readFile(join(input.serverDirectory, 'config_mac_arm/config.ini'))),
+      hash(await readFile(join(input.serverDirectory, pins.configurationDirectory, 'config.ini'))),
       input.configurationDigest,
-      'Pinned JDT Darwin arm64 configuration bytes',
+      'Pinned JDT host configuration bytes',
     );
     assert.ok(
       EffectArray.every(['jdtls-source', 'java-runtime-sdk', 'java-project-sdk'], component =>
