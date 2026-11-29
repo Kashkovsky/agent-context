@@ -17,6 +17,13 @@ const darwinArm64GoRuntimePins = Object.freeze({
   goExecutableDigest: goToolDigest,
   sdkTreeDigest: undefined as string | undefined,
 });
+// Official Go 1.27.3 Intel macOS SDK and a reproducible gopls v0.24.0 build.
+const darwinX64GoRuntimePins = Object.freeze({
+  provider: 'gopls' as const,
+  providerExecutableDigest: '0cc4bc97c4c4b21e61553e51a522aee53b58d01035d5fb4ea71403e38adc5ed1',
+  goExecutableDigest: 'f62e44b5709de476ee295cc34313302f614b79a9601a97534c13e792cda53d36',
+  sdkTreeDigest: 'c8e1457cdc652198374d717c3ffd4b3a2da4786e41be09951199cd1de22e37cb',
+});
 // Official Go 1.27.3 Linux ARM64 SDK and gopls v0.24.0 from the checksummed Go module.
 const linuxArm64GoRuntimePins = Object.freeze({
   provider: 'gopls' as const,
@@ -33,7 +40,8 @@ const linuxX64GoRuntimePins = Object.freeze({
 });
 export function goRuntimePinsForHost() {
   const target = runtimeNativePlatformTarget();
-  if (target === 'linux-arm64') return linuxArm64GoRuntimePins;
+  if (target === 'darwin-x64') return darwinX64GoRuntimePins;
+  if (target === 'linux-arm64' || target === 'linux-arm64-musl') return linuxArm64GoRuntimePins;
   if (target === 'linux-x64-baseline') return linuxX64GoRuntimePins;
   return target === 'darwin-arm64' ? darwinArm64GoRuntimePins : undefined;
 }
