@@ -5,6 +5,7 @@ import {isMemoryId, memoryIdFromIdentityAlias} from '@threadnote/memory/identity
 import {localUserMemoriesRoot} from '@threadnote/memory/local-path';
 import {memoryRelocationSourceCandidates, readMemoryWithRelocations} from '@threadnote/memory/relocation';
 import {runBinaryCommandEffect} from '@threadnote/platform/command';
+import {escapeRegExp} from '@threadnote/platform/glob';
 import {SystemInfo} from '@threadnote/platform/system';
 import {canonicalResourceUri, parseResourceId, resourceIdWithoutAnchor} from '@threadnote/store/resource-id';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
@@ -197,7 +198,7 @@ export function corpusHandoffCompletionHint(record: MemoryRecord, bodyBytes: num
     // A preparation topic can later be reused for the final publication handoff.
     if (EffectArray.some(lines, line => finalPublication.test(line))) return undefined;
     const digits = EffectArray.join(tag.slice(1), '.');
-    const escaped = EffectString.replace(/\./gu, '\\.')(digits);
+    const escaped = escapeRegExp(digits);
     const exactVersion = new RegExp(`(?:^|[^.0-9A-Za-z-])v?${escaped}(?:$|[^.0-9A-Za-z-]|\\.(?=\\s|$))`, 'u');
     const publishExactTag = new RegExp('^publish (?:the (?:stable )?release )?`?v' + escaped + '`?[.!]?$', 'iu');
     if (
