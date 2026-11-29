@@ -119,7 +119,7 @@ jobs:
           }
           INPUTS
           sudo install -m 600 -o 1000 -g 1000 "$work/candidate.json" "$work/inputs.json" "$rootfs/work/proof"
-          writer_exit=0
+          isolation_exit=0
           {
             sudo unshare --mount --propagation private --pid --net --fork --kill-child --mount-proc="$rootfs/proc" \
               bash -ec '
@@ -131,62 +131,83 @@ jobs:
                 done
                 exec setpriv --no-new-privs chroot "$1" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
                   HELPER_SHA256=fa7798e4a351f6b7c829604bd38bf681f17e24643184e9348add4e079a24b669 bash -se
-              ' bash "$rootfs" "$PWD" <<'FLOOR' || writer_exit=$?
+              ' bash "$rootfs" "$PWD" <<'FLOOR' || isolation_exit=$?
           test "$(uname -m)" = x86_64
           test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
-          uname -m
-          getconf GNU_LIBC_VERSION
           groupadd --gid 1000 threadnote
           useradd --uid 1000 --gid 1000 --no-create-home --home-dir /work/home threadnote
-          printf '%s  /work/candidate/runtime/linux-provider-launch\n' "$HELPER_SHA256" | sha256sum -c -
+          printf '%s  /work/candidate/runtime/linux-provider-launch\n' "$HELPER_SHA256" | sha256sum --status -c -
           cd /repo
           runuser -u threadnote -- env -i HOME=/work/home TMPDIR=/tmp PATH=/work/bin:/usr/local/bin:/usr/bin:/bin \
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/repo bash -se <<'OWNER'
           test "$(id -u):$(id -g):$(id -G)" = 1000:1000:1000
           test "$(bun --version)" = 1.4.4
           test "$(node --version)" = v24.19.0
-          /work/candidate/threadnote --version
+          /work/candidate/threadnote --version >/dev/null
+          writer_exit=0
           timeout 230 bun scripts/qualify-semantic-providers.ts \
             --candidate-manifest /work/proof/candidate.json \
             --provider-inputs /work/proof/inputs.json \
-            --writer-fixture --output /work/proof/receipt.json
+            --writer-fixture --output /work/proof/receipt.json >/dev/null 2>&1 || writer_exit=$?
+          WRITER_EXIT="$writer_exit" timeout 10 bun --eval '
+            import {runtimeReadBoundedStableRegularFile} from "@threadnote/platform/system";
+            import {sha256HexSync} from "@threadnote/platform/sha256";
+
+            const writerExit = Number(Bun.env.WRITER_EXIT);
+            const token = value => typeof value === "string" && /^[a-z0-9-]{1,80}$/u.test(value) ? value : null;
+            const hex = (value, length) =>
+              typeof value === "string" && value.length === length && !/[^a-f0-9]/u.test(value) ? value : null;
+            const boolean = value => typeof value === "boolean" ? value : null;
+            try {
+              const bytes = await runtimeReadBoundedStableRegularFile("/work/proof/receipt.json", 1024 * 1024);
+              const receipt = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(bytes));
+              if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) throw Error("Invalid receipt");
+              const startup = receipt.providerChecks?.navigation?.branches?.[0]?.observations?.at(-1)?.progress;
+              const source = receipt.candidate;
+              const provider = receipt.provider?.artifact;
+              const cleanup = receipt.cleanup;
+              const writerRecords = receipt.writerRecords;
+              console.log(JSON.stringify({
+                status: token(receipt.status), branch: token(receipt.branch),
+                fullScenarioQualified: boolean(receipt.fullScenarioQualified), receiptSha256: sha256HexSync(bytes), writerExit,
+                floor: {architecture: "x86_64", libc: "glibc 2.17"},
+                source: {
+                  sourceCommit: hex(source?.sourceCommit, 40), sourceTree: hex(source?.sourceTree, 40),
+                  binarySha256: hex(source?.binarySha256, 64), releaseSha256: hex(source?.releaseSha256, 64)
+                },
+                provider: {
+                  runtimeDigest: hex(provider?.input?.runtimeDigest, 64),
+                  serverTreeDigest: hex(provider?.input?.serverTreeDigest, 64)
+                },
+                inputsSha256: hex(provider?.manifestSha256, 64),
+                startup: {state: token(startup?.state), stage: token(startup?.stage), failureOrigin: token(startup?.failureOrigin)},
+                onlyExpectedAuthoredSourceChanges: boolean(receipt.checks?.onlyExpectedAuthoredSourceChanges),
+                writerRetired: Array.isArray(writerRecords) && writerRecords.length > 0 && writerRecords.every(record => record?.retired === true),
+                cleanup: {
+                  mcpCloseCompleted: boolean(cleanup?.mcpCloseCompleted),
+                  mcpCloseObserved: boolean(cleanup?.mcpCloseObserved),
+                  ownedProcessesGone: boolean(cleanup?.ownedProcessesGone),
+                  semanticDrained: boolean(cleanup?.semantic?.drained),
+                  admissionResolved: boolean(cleanup?.semantic?.admission?.resolved),
+                  endpointsReleased: boolean(cleanup?.semantic?.endpointsReleased),
+                  fixtureRemoved: boolean(cleanup?.fixtureRemoved)
+                }
+              }));
+            } catch {
+              console.log(JSON.stringify({status: "failed", phase: "receipt-unavailable", writerExit}));
+            }
+          '
           OWNER
           FLOOR
-          } > "$work/run.log" 2>&1
-          receipt="$rootfs/work/proof/receipt.json"
+          } > "$work/projected.json" 2>/dev/null
           summary="$RUNNER_TEMP/p11-gnu-x64-python-writer.json"
-          if ! sudo test -s "$receipt"; then
-            jq -n --argjson writerExit "$writer_exit" '{status:"failed",phase:"before-receipt",writerExit:$writerExit}' > "$summary"
-            cat "$summary"
-            tail -c 2048 "$work/run.log"
-            exit 1
+          if [ "$isolation_exit" -ne 0 ] || [ "$(wc -c < "$work/projected.json")" -gt 4096 ] ||
+            ! jq -ce -s 'select(length == 1 and (.[0] | type == "object")) | .[0]' "$work/projected.json" > "$summary" 2>/dev/null; then
+            jq -n --argjson isolationExit "$isolation_exit" '{status:"failed",phase:"before-receipt",isolationExit:$isolationExit}' > "$summary"
           fi
-          receipt_sha="$(sudo sha256sum "$receipt" | cut -d' ' -f1)"
-          sudo cat "$receipt" | jq -c --arg receiptSha256 "$receipt_sha" --argjson writerExit "$writer_exit" '
-            (.providerChecks.navigation.branches[0].observations[-1].progress // {}) as $startup |
-            {
-              status, branch, fullScenarioQualified, receiptSha256: $receiptSha256, writerExit: $writerExit,
-              floor: {architecture: "x86_64", libc: "glibc 2.17"},
-              source: (.candidate | {sourceCommit, sourceTree, binarySha256, releaseSha256}),
-              provider: (.provider.artifact.input | {runtimeDigest, serverTreeDigest}),
-              inputsSha256: .provider.artifact.manifestSha256,
-              startup: ($startup | {state, stage, failureOrigin}),
-              onlyExpectedAuthoredSourceChanges: .checks.onlyExpectedAuthoredSourceChanges,
-              writerRetired: ((.writerRecords // []) | (length > 0 and all(.[]; .retired == true))),
-              cleanup: {
-                mcpCloseCompleted: .cleanup.mcpCloseCompleted,
-                mcpCloseObserved: .cleanup.mcpCloseObserved,
-                ownedProcessesGone: .cleanup.ownedProcessesGone,
-                semanticDrained: .cleanup.semantic.drained,
-                admissionResolved: .cleanup.semantic.admission.resolved,
-                endpointsReleased: .cleanup.semantic.endpointsReleased,
-                fixtureRemoved: .cleanup.fixtureRemoved
-              }
-            }' > "$summary"
           cat "$summary"
-          test "$writer_exit" -eq 0
           jq -e '
-            .status == "passed" and .writerRetired and .onlyExpectedAuthoredSourceChanges and
+            .writerExit == 0 and .status == "passed" and .writerRetired and .onlyExpectedAuthoredSourceChanges and
             (.cleanup | all(.[]; . == true))
           ' "$summary" > /dev/null
       - name: Retain the bounded Python writer result
