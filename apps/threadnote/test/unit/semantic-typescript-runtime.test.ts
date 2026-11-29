@@ -12,7 +12,11 @@ import {cryptoLayer} from '@threadnote/platform/crypto';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import type {Observation} from '@threadnote/semantic/contracts';
 import {makeLspClient, spawnLspWire} from '../../src/semantic/lsp_transport.js';
-import {makeTypeScriptSession} from '../../src/semantic/providers/typescript.js';
+import {
+  decodeTypeScriptNavigation,
+  decodeTypeScriptRename,
+  makeTypeScriptSession,
+} from '../../src/semantic/providers/typescript.js';
 import {
   inspectNativeTypeScriptProject,
   verifyNativeTypeScriptCandidate,
@@ -24,6 +28,30 @@ import {
   typescriptNativeBuildRecipe,
 } from '../../../../tools/semantic/build-typescript-native.js';
 import {nativeTypeScriptTestCandidate, nativeTypeScriptUnavailable} from '../helpers/native-typescript-asset.js';
+
+effectIt.effect('normalizes native Windows navigation and rename URIs without accepting edit aliases', () =>
+  Effect.gen(function* () {
+    const nativeUri = 'file:///c%3A/Project/source%20%C3%A9.ts';
+    const uri = 'file:///C:/Project/source%20%C3%A9.ts';
+    const range = {start: {line: 0, character: 0}, end: {line: 0, character: 4}};
+    const edits = [{range, newText: 'renamed'}];
+    const link = {targetUri: nativeUri, targetRange: range, targetSelectionRange: range};
+    expect(yield* decodeTypeScriptNavigation([{uri: nativeUri, range}], true)).toEqual([{uri, range}]);
+    expect(yield* decodeTypeScriptNavigation([link], true)).toEqual([{...link, targetUri: uri}]);
+    expect(yield* decodeTypeScriptRename({changes: {[nativeUri]: edits}}, true)).toEqual({changes: {[uri]: edits}});
+    expect(
+      yield* Effect.flip(decodeTypeScriptRename({changes: {[nativeUri]: edits, [uri]: edits}}, true)),
+    ).toMatchObject({
+      reason: 'invalid',
+    });
+    expect(yield* Effect.flip(decodeTypeScriptNavigation([{uri: nativeUri, range}], false))).toMatchObject({
+      reason: 'invalid',
+    });
+    expect(
+      yield* Effect.flip(decodeTypeScriptRename({changes: {'file:///c%3A/Project%2Fsource.ts': edits}}, true)),
+    ).toMatchObject({reason: 'invalid'});
+  }),
+);
 
 effectIt.effect('decodes the native TypeScript snapshot Windows paths without broadening project membership', () =>
   Effect.gen(function* () {

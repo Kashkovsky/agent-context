@@ -3,7 +3,7 @@ import {isJsonObject} from '@threadnote/platform/json';
 import * as EffectRecord from 'effect/Record';
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
-import {Clock, Effect, Exit, Option, Path, Schema, Semaphore} from 'effect';
+import {Clock, Effect, Exit, Option, Path, Schema, SchemaGetter, Semaphore} from 'effect';
 import {inspectNativeTypeScriptProject} from './typescript_runtime.js';
 import {nativeTypeScriptAssetPins} from '@threadnote/graph/typescript_native_asset_pins';
 import {
@@ -47,7 +47,28 @@ const LocationLink = Schema.Struct({
   targetSelectionRange: Range,
   originSelectionRange: Schema.optional(Range),
 });
-const Navigation = Schema.NullOr(Schema.Union([Location, Schema.Array(Location), Schema.Array(LocationLink)]));
+// The pinned native provider lowercases the Windows drive and escapes its colon.
+const WindowsNativeFileUri = Schema.String.pipe(
+  Schema.decodeTo(FileUri, {
+    decode: SchemaGetter.transform(uri => {
+      const drive = /^file:\/\/\/([A-Za-z])%3A\//u.exec(uri);
+      return drive
+        ? 'file:///' + EffectString.toUpperCase(drive[1]) + ':/' + EffectString.slice(drive[0].length)(uri)
+        : uri;
+    }),
+    encode: SchemaGetter.passthrough(),
+  }),
+);
+const navigationSchema = (uri: typeof FileUri | typeof WindowsNativeFileUri) => {
+  const location = Schema.Struct({...Location.fields, uri});
+  const link = Schema.Struct({...LocationLink.fields, targetUri: uri});
+  return Schema.NullOr(Schema.Union([location, Schema.Array(location), Schema.Array(link)]));
+};
+const Navigation = navigationSchema(FileUri);
+const WindowsNativeNavigation = navigationSchema(WindowsNativeFileUri);
+const Edit = Schema.Struct({range: Range, newText: Schema.String});
+const Rename = Schema.Struct({changes: Schema.Record(FileUri, Schema.Array(Edit))});
+const WindowsNativeRename = Schema.Struct({changes: Schema.Record(Schema.String, Schema.Array(Edit))});
 const Diagnostic = Schema.Struct({
   message: Schema.String,
   start: Counter,
@@ -104,6 +125,22 @@ export interface TypeScriptSessionOptions {
 const invalid = () => SemanticSessionFault.make({reason: 'invalid'});
 const decode = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, input: unknown) =>
   Schema.decodeUnknownEffect(schema)(input).pipe(Effect.mapError(invalid));
+export const decodeTypeScriptNavigation = (input: unknown, windowsNative: boolean) =>
+  decode(windowsNative ? WindowsNativeNavigation : Navigation, input);
+export const decodeTypeScriptRename = (input: unknown, windowsNative: boolean) =>
+  Effect.gen(function* () {
+    const result = yield* Schema.decodeUnknownEffect(windowsNative ? WindowsNativeRename : Rename, {
+      onExcessProperty: 'error',
+    })(input).pipe(Effect.mapError(invalid));
+    if (!windowsNative) return result;
+    const changes = new Map<string, readonly (typeof Edit.Type)[]>();
+    for (const [uri, edits] of EffectRecord.toEntries(result.changes)) {
+      const canonical = yield* decode(WindowsNativeFileUri, uri);
+      if (changes.has(canonical)) return yield* invalid();
+      changes.set(canonical, edits);
+    }
+    return {changes: EffectRecord.fromEntries(changes)};
+  });
 const sameBasis = (a: Observation, b: Observation) =>
   observationKey({
     ...a,
@@ -118,6 +155,7 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
   options: TypeScriptSessionOptions,
 ) {
   const path = yield* Path.Path;
+  const windowsNative = options.native !== undefined && path.sep === '\\';
   const canonicalPath = (file: string): string | undefined => {
     const windows = path.sep === '\\';
     if (!path.isAbsolute(file) || /[\p{Cc}]/u.test(file) || (windows && !/^[A-Za-z]:[\\/]/u.test(file)))
@@ -511,7 +549,7 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
         } satisfies QueryOutcome;
       let items: Schema.Json[];
       if (operation === 'definition' || operation === 'references') {
-        const locations = yield* decode(Navigation, response);
+        const locations = yield* decodeTypeScriptNavigation(response, windowsNative);
         items = locations === null ? [] : Schema.is(Location)(locations) ? [locations] : [...locations];
         for (const item of items) {
           // Same-document links are bound to this exact retained observation.
@@ -733,8 +771,6 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
             if (left <= 0) return yield* LspFault.make({code: 'timeout'});
             return left;
           });
-          const Edit = Schema.Struct({range: Range, newText: Schema.String});
-          const Response = Schema.Struct({changes: Schema.Record(FileUri, Schema.Array(Edit))});
           const normalizeActionEdit = (raw: unknown) =>
             Effect.gen(function* () {
               const envelope = yield* Schema.decodeUnknownEffect(
@@ -974,9 +1010,7 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
                 yield* remaining,
               );
               if (raw === null) return yield* SemanticSessionFault.make({reason: 'invalid'});
-              return yield* Schema.decodeUnknownEffect(Response, {onExcessProperty: 'error'})(raw).pipe(
-                Effect.mapError(invalid),
-              );
+              return yield* decodeTypeScriptRename(raw, windowsNative);
             });
           // Discovery has no authority. All edits from it are discarded before the retained-source request.
           let discovered = yield* request();
