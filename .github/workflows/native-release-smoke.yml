@@ -580,6 +580,90 @@ jobs:
         run: >-
           bun --bun vitest run --config vitest.e2e.config.ts
           --reporter=default --reporter=json --outputFile=.context/installed-e2e/results.json
+      - name: Run one P11 TypeScript writer case on Windows x64
+        if: >-
+          !cancelled() && steps.windows-extracted-release.outcome == 'success' && inputs.target == 'windows-x64' &&
+          runner.os == 'Windows' && runner.arch == 'X64' && github.event_name == 'pull_request' &&
+          github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == '6.0.0' && github.base_ref == 'main'
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function File-Sha256($file) { (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() }
+          $summary = [ordered]@{ version = 1; scope = 'partial-writer-fixture'; target = 'windows-x64-baseline'; status = 'failed'; stage = 'source'; productionQualified = $false }
+          New-Item -ItemType Directory -Force .context/installed-e2e | Out-Null
+          try {
+            $commit = git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or $commit -cne $env:GITHUB_SHA -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid checkout commit' }
+            $tree = git rev-parse 'HEAD^{tree}'
+            if ($LASTEXITCODE -ne 0 -or $tree -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid checkout tree' }
+            $dirty = git status --porcelain=v1 --untracked-files=all
+            if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Checkout is not clean' }
+            $summary.sourceCommit = $commit
+            $summary.sourceTree = $tree
+            $summary.stage = 'package'
+            $binary = Join-Path $env:WINDOWS_SMOKE_RELEASE_DIR 'threadnote.exe'
+            $release = Join-Path $env:WINDOWS_SMOKE_RELEASE_DIR 'release.json'
+            $asset = Join-Path $env:WINDOWS_SMOKE_RELEASE_DIR 'runtime\typescript'
+            $metadata = Get-Content -LiteralPath $release -Raw | ConvertFrom-Json
+            if ($metadata.sourceIdentity.commit -cne $commit -or $metadata.sourceIdentity.tree -cne $tree -or
+                $metadata.target -cne 'bun-windows-x64-baseline' -or $metadata.sourceIdentity.target -cne $metadata.target -or
+                $metadata.typescriptNativeAsset.manifest -cne 'runtime/typescript/manifest.json') { throw 'Release source binding mismatch' }
+            $summary.binarySha256 = File-Sha256 $binary
+            $summary.releaseSha256 = File-Sha256 $release
+            $summary.providerSha256 = File-Sha256 (Join-Path $asset 'tsc.exe')
+            $summary.assetManifestSha256 = File-Sha256 (Join-Path $asset 'manifest.json')
+            $notice = Join-Path $asset 'TYPESCRIPT_NOTICE.txt'
+            $summary.noticeSha256 = File-Sha256 $notice
+            $manifest = Join-Path $env:WINDOWS_NATIVE_STAGE 'p11-writer-candidate.json'
+            $inputs = Join-Path $env:WINDOWS_NATIVE_STAGE 'p11-writer-provider.json'
+            $receipt = Join-Path $env:WINDOWS_NATIVE_STAGE 'p11-writer-receipt.json'
+            @{ binary = $binary; binarySha256 = $summary.binarySha256; releaseSha256 = $summary.releaseSha256; sourceCommit = $commit; sourceTree = $tree } |
+              ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
+            @{ version = 1; language = 'typescript'; providerVersion = $metadata.typescriptNativeAsset.version; assetDirectory = $asset;
+               notices = @(@{ component = 'typescript-native'; file = $notice; sha256 = $summary.noticeSha256 }) } |
+              ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $inputs -Encoding utf8
+            $summary.manifestSha256 = File-Sha256 $manifest
+            $summary.providerInputsSha256 = File-Sha256 $inputs
+            $summary.stage = 'writer'
+            & bun scripts/qualify-semantic-providers.ts --candidate-manifest $manifest --provider-inputs $inputs --writer-fixture --output $receipt *> (Join-Path $env:WINDOWS_NATIVE_STAGE 'p11-writer.log')
+            $summary.exitCode = $LASTEXITCODE
+            if (Test-Path -LiteralPath $receipt -PathType Leaf) {
+              $file = Get-Item -LiteralPath $receipt
+              if ($file.Length -gt 2097152 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid receipt file' }
+              $report = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+              $summary.receiptSha256 = File-Sha256 $receipt
+              if ($report.schemaVersion -ne 1 -or $report.kind -cne 'candidate-transport-branch') { throw 'Invalid receipt schema' }
+              $writer = $report.writerRecords | Select-Object -Last 1
+              if ($report.status -cin @('started', 'passed', 'failed')) { $summary.receiptStatus = $report.status }
+              if ($report.failureEvidence.code -cin @('protocol', 'write', 'exit', 'closing', 'capacity', 'timeout', 'rejected', 'prerequisite')) { $summary.failureCode = $report.failureEvidence.code }
+              if ($report.failure -cin @('Candidate source/release binding mismatch', 'Pinned provider setup refused', 'Deadline', 'Exact task and closed-disk authority must be admitted', 'Exact admitted operation applies')) { $summary.failure = $report.failure }
+              $summary.candidateVerified = $null -ne $report.candidate
+              $summary.providerVerified = $null -ne $report.provider.artifact
+              $summary.providerConfigured = $report.providerChecks.setup.state -ceq 'configured'
+              if ($writer.status -cin @('admitting', 'admitted', 'observed-application', 'retired-terminal', 'retired-unapplied')) { $summary.writerStatus = $writer.status }
+              $summary.applied = $writer.result.status -ceq 'applied'
+              $summary.retired = $writer.retired -eq $true
+              $summary.fixtureRetained = $report.cleanup.fixtureRetained -is [string]
+              $summary.fixtureRemoved = $report.cleanup.fixtureRemoved -eq $true
+              $summary.semanticDrained = $report.cleanup.semantic.drained -eq $true
+              if ($summary.exitCode -eq 2 -and $report.status -ceq 'passed' -and $report.branch -ceq 'pinned-provider-authorized-writer-fixture' -and
+                  $report.manifestSha256 -ceq $summary.manifestSha256 -and $report.provider.artifact.manifestSha256 -ceq $summary.providerInputsSha256 -and
+                  $summary.applied -and $summary.retired -and $summary.fixtureRemoved -and $summary.semanticDrained) {
+                $summary.status = 'partial-pass'
+              }
+            }
+          } catch {
+            # The stage and allowlisted results are the only diagnostics that leave the runner.
+          } finally {
+            $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath .context/installed-e2e/p11-windows-x64-writer.json -Encoding utf8
+          }
+          if ($summary.status -cne 'partial-pass') { throw 'Windows x64 writer trial did not pass. Inspect the bounded installed E2E summary.' }
+          exit 0
       - name: Preserve installed E2E timings
         if: ${{ always() && !endsWith(inputs.target, '-musl') }}
         uses: actions/upload-artifact@v7

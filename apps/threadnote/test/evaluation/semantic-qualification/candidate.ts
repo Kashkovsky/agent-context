@@ -4,12 +4,20 @@ import {Array as EffectArray, Record as EffectRecord, Schema, String as EffectSt
 import {isJsonObject} from '@threadnote/platform/json';
 import {javaRuntimePinsForHost} from '../../../src/semantic/providers/java_runtime.js';
 import {JavaPreparationDiagnostic, LspFault} from '../../../src/semantic/lsp_transport.js';
-import {runtimeNativePlatformTarget} from '@threadnote/platform/system';
+import {
+  runtimeAssertPrivateWriterDirectoryCurrent,
+  runtimeClosePrivateWriterDirectory,
+  runtimeNativePlatformTarget,
+  runtimeOpenPrivateWriterChild,
+  runtimeProvisionPrivateWriterDirectory,
+  runtimeReadStableOsUserIdentity,
+  type RuntimePrivateWriterDirectory,
+} from '@threadnote/platform/system';
 import {BUN_STANDALONE_TARGETS} from '../../../../../scripts/release-targets.js';
-import {createHash} from 'node:crypto';
+import {createHash, randomBytes} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {mkdtemp, mkdir, writeFile, readFile, realpath, readdir, rm} from 'node:fs/promises';
+import {mkdtemp, mkdir, writeFile, readFile, realpath, readdir, rm, lstat} from 'node:fs/promises';
 import {tmpdir, release} from 'node:os';
 import {dirname, isAbsolute, join, resolve, relative} from 'node:path';
 import {parseArgs} from 'node:util';
@@ -46,6 +54,39 @@ export const Candidate = Schema.Struct({
   sourceCommit: gitId,
   sourceTree: gitId,
 });
+
+const CandidateRelease = Schema.Struct({
+  version: Schema.String,
+  runtime: Schema.String,
+  target: Schema.String,
+  sourceIdentity: Schema.optionalKey(
+    Schema.Struct({
+      version: Schema.Literal(1),
+      commit: gitId,
+      tree: gitId,
+      bun: Schema.String.check(Schema.isMinLength(1)),
+      target: Schema.String,
+    }),
+  ),
+});
+
+/** Use the build identity when present. Only legacy metadata may use the local version suffix. */
+export function verifyCandidateRelease(
+  input: unknown,
+  candidate: Pick<typeof Candidate.Type, 'sourceCommit' | 'sourceTree'>,
+) {
+  const release = Schema.decodeUnknownSync(CandidateRelease)(input);
+  const identity = release.sourceIdentity;
+  const matches = identity
+    ? identity.commit === candidate.sourceCommit &&
+      identity.tree === candidate.sourceTree &&
+      identity.target === release.target &&
+      `bun-${identity.bun}` === release.runtime
+    : EffectString.endsWith(`.g${candidate.sourceCommit}`)(release.version);
+  if (!matches) throw new Error('Candidate source/release binding mismatch');
+  return release;
+}
+
 /** Compare exact release identities; unknown libc/CPU and non-baseline aliases cannot qualify a host. */
 export function candidateTargetMatchesHost(target: string, nativeHostTarget: string | undefined): boolean {
   return (
@@ -136,14 +177,8 @@ export async function verifiedJavaGradleCandidateCleanup(arguments_: readonly st
       hash(releaseBytes) !== candidate.releaseSha256
     )
       return undefined;
-    const release = Schema.decodeUnknownSync(Schema.Struct({version: Schema.String, target: Schema.String}))(
-      JSON.parse(releaseBytes.toString()),
-    );
-    if (
-      !EffectString.endsWith('.g' + candidate.sourceCommit)(release.version) ||
-      !candidateTargetMatchesHost(release.target, runtimeNativePlatformTarget())
-    )
-      return undefined;
+    const release = verifyCandidateRelease(JSON.parse(releaseBytes.toString()), candidate);
+    if (!candidateTargetMatchesHost(release.target, runtimeNativePlatformTarget())) return undefined;
     const verified = await readProviderInputs(values['provider-inputs']);
     if (verified.input.language !== 'java' || !verified.input.gradle) return undefined;
     await assertExactCandidateCheckout(candidate);
@@ -332,8 +367,10 @@ export async function runCandidateChecks(
   );
   const started = Date.now(),
     deadline = started + (cleanupPolicy?.workMilliseconds ?? (providerInputsPath ? 180_000 : 42_000));
+  const windows = process.platform === 'win32';
   let root = '',
     home = '';
+  let windowsRoot: RuntimePrivateWriterDirectory | undefined;
   let transport: StdioClientTransport | undefined, client: Client | undefined;
   let close: ReturnType<typeof observeCandidateTransport> | undefined;
   const privateCapabilities = new Set<string>();
@@ -449,17 +486,42 @@ export async function runCandidateChecks(
       const mcpCleanupKnown = close?.pid == null || (report.cleanup.mcpCloseCompleted && close.closeObserved);
       const javaImportKnown = javaImport.state === 'unused' || javaImport.state === 'sealed';
       if (!mcpCleanupKnown || !semanticDrained || !writerRetired || !javaImportKnown) report.status = 'failed';
-      if (
+      const canRemove =
         root &&
+        (!windows || windowsRoot !== undefined) &&
         report.cleanup.ownedProcessesGone &&
         mcpCleanupKnown &&
         semanticDrained &&
         writerRetired &&
-        javaImportKnown
-      ) {
-        await rm(root, {recursive: true, force: true});
-        report.cleanup.fixtureRemoved = true;
-      } else if (root) {
+        javaImportKnown;
+      try {
+        try {
+          if (canRemove) {
+            if (windowsRoot) runtimeAssertPrivateWriterDirectoryCurrent(windowsRoot);
+            await rm(root, {recursive: true, force: !windows});
+          }
+        } finally {
+          if (windowsRoot) runtimeClosePrivateWriterDirectory(windowsRoot);
+        }
+        if (canRemove && windows) {
+          const absent = await within(
+            lstat(root).then(
+              () => false,
+              (error: unknown) => {
+                if (isJsonObject(error) && error.code === 'ENOENT') return true;
+                throw error;
+              },
+            ),
+            500,
+          );
+          if (!absent) throw new Error('Windows fixture removal was not confirmed');
+        }
+        if (canRemove) report.cleanup.fixtureRemoved = true;
+      } catch (error) {
+        if (!windows) throw error;
+        report.cleanup.closeFailure ??= candidateFailure(error);
+      }
+      if (root && !report.cleanup.fixtureRemoved) {
         report.cleanup.fixtureRetained = root;
         report.status = 'failed';
       }
@@ -519,18 +581,13 @@ export async function runCandidateChecks(
       releaseBytes = await readFile(join(dirname(binary), 'release.json'));
     if (hash(await readFile(binary)) !== candidate.binarySha256 || hash(releaseBytes) !== candidate.releaseSha256)
       throw new Error('Candidate hash mismatch');
-    const built = Schema.decodeUnknownSync(
-      Schema.Struct({version: Schema.String, runtime: Schema.String, target: Schema.String}),
-    )(JSON.parse(releaseBytes.toString()));
+    const built = verifyCandidateRelease(JSON.parse(releaseBytes.toString()), candidate);
     const git = await execute('git', ['rev-parse', `${candidate.sourceCommit}^{tree}`], {
       cwd: repository,
       timeout: 5000,
       maxBuffer: 4096,
     });
-    if (
-      EffectString.trim(git.stdout) !== candidate.sourceTree ||
-      !EffectString.endsWith(`.g${candidate.sourceCommit}`)(built.version)
-    )
+    if (EffectString.trim(git.stdout) !== candidate.sourceTree)
       throw new Error('Candidate source/release binding mismatch');
     const nativeHostTarget = runtimeNativePlatformTarget();
     if (!candidateTargetMatchesHost(built.target, nativeHostTarget))
@@ -539,7 +596,9 @@ export async function runCandidateChecks(
       ...candidate,
       release: built,
       nativeHostTarget,
-      sourceBinding: 'operator-captured-build-manifest; git-tree-and-release-commit-verified',
+      sourceBinding: built.sourceIdentity
+        ? 'operator-captured-build-manifest; git-tree-and-release-source-identity-verified'
+        : 'operator-captured-build-manifest; git-tree-and-release-commit-verified',
       finalCombinedCandidate: false,
     };
     const provider = providerInputsPath ? await readProviderInputs(providerInputsPath) : undefined;
@@ -624,17 +683,27 @@ export async function runCandidateChecks(
       report.sourceHashes[path] = hash(await readFile(new URL(path, import.meta.url)));
     report.manifestSha256 = hash(manifestBytes);
     report.harnessSha256 = hash(await readFile(import.meta.path));
-    root = await realpath(
-      await mkdtemp(
-        join(
-          provider && process.platform === 'darwin' ? '/tmp' : tmpdir(),
-          provider ? 'tn11-provider-' : 'tn11-transport-',
+    if (windows) {
+      // The coordinator and the compiler require real NTFS privacy. Only the native account can supply that ancestry.
+      const account = runtimeReadStableOsUserIdentity();
+      root = join(account.accountHome, `tn11-${randomBytes(12).toString('hex')}`);
+      windowsRoot = runtimeProvisionPrivateWriterDirectory(root);
+      const privateHome = runtimeOpenPrivateWriterChild(windowsRoot, 'home', true);
+      home = privateHome.path;
+      runtimeClosePrivateWriterDirectory(privateHome);
+    } else {
+      root = await realpath(
+        await mkdtemp(
+          join(
+            provider && process.platform === 'darwin' ? '/tmp' : tmpdir(),
+            provider ? 'tn11-provider-' : 'tn11-transport-',
+          ),
         ),
-      ),
-    );
-    home = join(root, 'home');
+      );
+      home = join(root, 'home');
+      await mkdir(home, {mode: 0o700});
+    }
     const project = join(root, 'project');
-    await mkdir(home, {mode: 0o700});
     await mkdir(project, {mode: 0o700});
     const fixture = provider
       ? selectedFixture(provider.input, actionFixture)
@@ -652,8 +721,8 @@ export async function runCandidateChecks(
     const environment = {
       HOME: home,
       USERPROFILE: home,
-      PATH: process.platform === 'win32' ? (process.env.SystemRoot ?? 'C:\\Windows') + '\\System32' : '/usr/bin:/bin',
-      ...(process.platform === 'win32' ? {SystemRoot: process.env.SystemRoot ?? 'C:\\Windows'} : {}),
+      PATH: windows ? (process.env.SystemRoot ?? 'C:\\Windows') + '\\System32' : '/usr/bin:/bin',
+      ...(windows ? {SystemRoot: process.env.SystemRoot ?? 'C:\\Windows', TEMP: root, TMP: root} : {}),
       THREADNOTE_HOME: home,
       THREADNOTE_ACCOUNT: 'local',
       THREADNOTE_USER: 'synthetic-p11-smoke',

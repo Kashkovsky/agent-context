@@ -251,12 +251,14 @@ bun scripts/qualify-semantic-providers.ts --candidate-manifest /absolute/candida
 ```
 
 The candidate manifest contains exactly `binary` (absolute executable path), `binarySha256`, `releaseSha256`,
-`sourceCommit` and `sourceTree`. Digests use lowercase SHA-256; source identities use full Git object IDs. The adjacent
-`release.json` must identify a host-compatible local build whose version ends in `.g<sourceCommit>`, and the repository
-must contain that commit with the supplied tree. The runner verifies these values and hashes the manifest, runner,
-oracle, inventory, scenario contract, release-target source, qualification lock, dependency lock and SDK package
-metadata. Build provenance remains the operator-captured manifest; hashing a binary does not independently prove how
-it was built. A dirty harness never changes the compiled candidate's source attribution.
+`sourceCommit` and `sourceTree`. Digests use lowercase SHA-256. Source identities use full Git object IDs.
+The adjacent `release.json` must name the exact host target. If it includes a build identity, the runner checks its
+commit, tree, target and Bun version against the candidate and release metadata. Legacy metadata without a build
+identity requires the local `.g<sourceCommit>` version suffix. The repository must contain that commit and tree.
+
+The runner hashes the manifest, runner, oracle, inventory, scenario contract, release-target source, qualification lock,
+dependency lock and SDK package metadata. The operator-captured manifest supplies build provenance. Digests verify the
+bytes named in that manifest. A dirty harness never changes the compiled candidate's source attribution.
 
 Receipts record the app release/runtime, OS release/architecture, harness Bun, isolated environment, fixed fixture
 version and byte hashes, bounded transport output and cleanup. Without provider inputs, provider artifact and runtime

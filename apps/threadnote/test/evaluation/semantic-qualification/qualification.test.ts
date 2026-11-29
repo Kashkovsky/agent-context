@@ -34,7 +34,12 @@ import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {createHash} from 'node:crypto';
 import {Ledger, qualificationInventory} from './inventory.js';
-import {candidateTargetMatchesHost, runCandidateChecks, settleProviderShutdown} from './candidate.js';
+import {
+  candidateTargetMatchesHost,
+  runCandidateChecks,
+  settleProviderShutdown,
+  verifyCandidateRelease,
+} from './candidate.js';
 import {runContextFixture} from './context-fixture.js';
 import {checkMissingProfileTransportParity, checkProposalStatusTransportParity} from './transport-oracle.js';
 
@@ -937,6 +942,33 @@ describe('final combined qualification preparation', () => {
       for (const [, selected] of targets) expect(candidateTargetMatchesHost(selected, host)).toBe(false);
     expect(candidateTargetMatchesHost('bun-windows-x64', 'windows-x64-baseline')).toBe(false);
     expect(candidateTargetMatchesHost('bun-linux-x64-baseline-extra', 'linux-x64-baseline')).toBe(false);
+  });
+
+  it('binds packaged release metadata and only uses the suffix when the build identity is absent', () => {
+    const candidate = {sourceCommit: EffectString.repeat(40)('a'), sourceTree: EffectString.repeat(40)('b')};
+    const release = {version: '6.0.0', runtime: 'bun-1.4.4', target: 'bun-windows-x64-baseline'};
+    const identity = {
+      version: 1,
+      commit: candidate.sourceCommit,
+      tree: candidate.sourceTree,
+      bun: '1.4.4',
+      target: release.target,
+    };
+    const packaged = {...release, sourceIdentity: identity};
+    expect(verifyCandidateRelease(packaged, candidate)).toEqual(packaged);
+    expect(() => verifyCandidateRelease(release, candidate)).toThrow('Candidate source/release binding mismatch');
+    const local = {...release, version: `6.0.0-local.g${candidate.sourceCommit}`};
+    expect(verifyCandidateRelease(local, candidate)).toEqual(local);
+    for (const sourceIdentity of [
+      null,
+      {...identity, version: 2},
+      {...identity, commit: candidate.sourceTree},
+      {...identity, tree: candidate.sourceCommit},
+      {...identity, target: 'bun-windows-arm64'},
+      {...identity, bun: '1.4.3'},
+    ]) {
+      expect(() => verifyCandidateRelease({...local, sourceIdentity}, candidate)).toThrow();
+    }
   });
 
   it('preserves missing selected cells independently of historical qualification labels', () => {
