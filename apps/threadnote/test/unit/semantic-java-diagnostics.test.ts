@@ -1,4 +1,5 @@
 import {cryptoLayer} from '@threadnote/platform/crypto';
+import {CommandCleanupUnconfirmed} from '@threadnote/platform/command';
 /* oxlint-disable effecttsgo/strict-effect-provide -- OS-facing bundle tests provide only Bun filesystem/crypto services. */
 import {it as effectIt} from '@effect/vitest';
 import * as BunServices from '@effect/platform-bun/BunServices';
@@ -17,6 +18,7 @@ import {makeJavaAnalysis, type JavaAnalysisOptions} from '../../src/semantic/pro
 import {semanticTreeDigest} from '../../src/semantic/fingerprint.js';
 import * as fingerprints from '../../src/semantic/fingerprint.js';
 import {javaPreparedModelJson, loadJavaPreparedModel} from '../../src/semantic/providers/java_preparation.js';
+import {makeJavaPreparedProject} from '../../src/semantic/providers/java_project.js';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {SemanticActionChoice} from '../../src/semantic/action_choices.js';
@@ -423,7 +425,9 @@ describe('Java request diagnostics', () => {
           expectedDigest = pins.projectSdkDigest;
           const metadata = javaPreparedModelJson({...loaded.model, javaSdkDigest: expectedDigest});
           yield* f.fs.writeFileString(f.metadataFile, metadata);
-          const paired = yield* loadJavaPreparedModel({...modelInput, metadataDigest: sha256HexSync(metadata)});
+          const metadataDigest = sha256HexSync(metadata);
+          const paired = yield* loadJavaPreparedModel({...modelInput, metadataDigest});
+          let runtimeFailure: CommandCleanupUnconfirmed | undefined;
           const runtime = yield* javaRuntime
             .makeJavaRuntime({
               serverDirectory: f.project,
@@ -437,6 +441,7 @@ describe('Java request diagnostics', () => {
               Effect.provideService(SemanticJavaRuntimeVerifier, candidate =>
                 Effect.gen(function* () {
                   events.push('runtime');
+                  if (runtimeFailure) return yield* runtimeFailure;
                   if ((yield* fingerprints.semanticSdkDigest(candidate.projectJavaHome)) !== candidate.projectSdkDigest)
                     return yield* LspFault.make({code: 'rejected'});
                 }).pipe(
@@ -452,6 +457,27 @@ describe('Java request diagnostics', () => {
           events.length = 0;
           yield* paired.verifyWithRuntimeProjection(runtime, projection)!;
           expect(events).toEqual(['runtime', 'sdk', 'projection', 'sdk']);
+
+          const prepared = yield* makeJavaPreparedProject({
+            project: f.project,
+            worktree: f.project,
+            javaHome: f.javaHome,
+            privateDirectory: f.path.dirname(f.prepared.directory),
+            environment: {id: 'controlled-v2', metadataFile: f.metadataFile, metadataDigest},
+          });
+          events.length = 0;
+          const cleanupFailure = CommandCleanupUnconfirmed.make({
+            executable: 'fixture',
+            args: [],
+            message: 'Owned cleanup unconfirmed',
+          });
+          runtimeFailure = cleanupFailure;
+          expect(yield* Effect.flip(prepared.verifyWithRuntime(runtime)!)).toBe(cleanupFailure);
+          expect(events).toEqual(['runtime']);
+          runtimeFailure = undefined;
+          expect(
+            yield* Effect.flip(paired.verifyWithRuntimeProjection(runtime, Effect.fail(cleanupFailure))!),
+          ).toMatchObject({code: 'prerequisite'});
 
           events.length = 0;
           const replaceSdk = f.fs.writeFileString(f.path.join(f.javaHome, 'release'), 'changed SDK');

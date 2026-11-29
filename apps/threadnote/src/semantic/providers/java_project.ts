@@ -936,11 +936,10 @@ export const makeJavaPreparedProject = Effect.fn('semantic.makeJavaPreparedProje
         yield* source;
         yield* verifyOwnership;
       }).pipe(Effect.mapError(error => (Schema.is(LspFault)(error) ? error : fail())));
-    const verifyOwnedProjection = (check: typeof loaded.verify) =>
+    const verifyOwnedProjection = <E, R>(check: Effect.Effect<void, E, R>) =>
       check.pipe(
-        Effect.andThen(verifyOwnership),
+        Effect.andThen(verifyOwnership.pipe(Effect.mapError(error => (Schema.is(LspFault)(error) ? error : fail())))),
         Effect.asVoid,
-        Effect.mapError(error => (Schema.is(LspFault)(error) ? error : fail())),
       );
     const verify = verifyOwnedProjection(loaded.verifyWithOwnedProjection(inspectProjection));
     const verifySource = verifyUsing(loaded.verifySource);

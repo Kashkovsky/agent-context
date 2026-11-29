@@ -990,21 +990,17 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
     const verifySdk = Effect.gen(function* () {
       if ((yield* semanticSdkDigest(selected.javaHome)) !== projectSdkDigest) return yield* fail();
     }).pipe(Effect.asVoid);
-    type SdkCheck = Effect.Effect<void, unknown, EffectDigest.Digest | FileSystem.FileSystem | Path.Path>;
-    const verifyFingerprints = (sdk: SdkCheck) =>
+    const modelFault = (error: unknown) => (Schema.is(LspFault)(error) ? error : fail());
+    const verifySourceFingerprint = Effect.gen(function* () {
+      if ((yield* semanticTreeDigest(selected.worktree)) !== model.sourceDigest) return yield* fail();
+    });
+    const verifyOpening = Effect.gen(function* () {
+      for (const owner of owners) yield* owner.verify;
+      yield* verifyArtifacts;
+      yield* verifySourceFingerprint;
+    }).pipe(Effect.mapError(modelFault));
+    const verifyClosing = <E, R>(sdk: typeof verifySdk, inspectProjection: Effect.Effect<void, E, R>) =>
       Effect.gen(function* () {
-        if ((yield* semanticTreeDigest(selected.worktree)) !== model.sourceDigest) return yield* fail();
-        yield* sdk;
-      });
-    const verifyUsing = <E = never, R = never>(
-      sdk: typeof verifySdk,
-      inspectProjection: Effect.Effect<void, E, R> = Effect.void,
-      openingSdk: SdkCheck = sdk,
-    ) =>
-      Effect.gen(function* () {
-        for (const owner of owners) yield* owner.verify;
-        yield* verifyArtifacts;
-        yield* verifyFingerprints(openingSdk);
         for (const owner of rootOwners) yield* owner.verify;
         for (const root of absentSourceRoots) yield* absent(root);
         const encoding = yield* verifyJavaSourceEncoding(selected.project, sourceRoots);
@@ -1022,14 +1018,27 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
         // Owned projection inspection is enclosed by this same model's opening and closing proofs.
         yield* inspectProjection;
         yield* verifyArtifacts;
-        yield* verifyFingerprints(sdk);
+        yield* verifySourceFingerprint;
+        yield* sdk;
         for (const file of expected.keys()) yield* verifyFile(file);
         for (const owner of owners) yield* owner.verify;
         for (const owner of rootOwners) yield* owner.verify;
         for (const root of absentSourceRoots) yield* absent(root);
         yield* verifyInventory;
         return encoding.sources;
-      }).pipe(Effect.mapError(error => (Schema.is(LspFault)(error) ? error : fail())));
+      }).pipe(Effect.mapError(modelFault));
+    const verifyUsing = <E = never, R = never, RuntimeE = never>(
+      sdk: typeof verifySdk,
+      inspectProjection: Effect.Effect<void, E, R> = Effect.void,
+      openingSdk?: Effect.Effect<void, RuntimeE>,
+    ) =>
+      Effect.gen(function* () {
+        yield* verifyOpening;
+        // Let the host observe the original verifier failure, including unconfirmed cleanup.
+        if (openingSdk === undefined) yield* sdk.pipe(Effect.mapError(modelFault));
+        else yield* openingSdk;
+        return yield* verifyClosing(sdk, inspectProjection);
+      });
     const admitted = verifyUsing(verifySdk);
     const verify = admitted.pipe(Effect.asVoid);
     // Per-exchange source checks compose with the full SDK guards at public operation boundaries.

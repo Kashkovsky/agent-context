@@ -592,7 +592,7 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
       });
     let retire: Effect.Effect<void> = Effect.void;
     // Full SDK reads bound public operations; source and project checks also guard each transport exchange.
-    const checkSource = (check: typeof prepared.verify) =>
+    const checkSource = <E, R>(check: Effect.Effect<void, E, R>) =>
       Effect.all([check, options.bundle.verify]).pipe(
         Effect.asVoid,
         Effect.provideService(FileSystem.FileSystem, fs),
