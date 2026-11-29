@@ -42,7 +42,13 @@ export const inspectNativeTypeScriptProject = Effect.fn('semantic.inspectNativeT
   const contained = (name: string): string | undefined => {
     // The pinned API reports RootedFilePath values with '/' even on Windows.
     const windows = path.sep === '\\';
-    if (windows && (!/^[A-Za-z]:\/[^\\:<>"|?*]+$/u.test(name) || /[. ](?:\/|$)/u.test(name))) return undefined;
+    if (
+      windows &&
+      (!/^[A-Za-z]:\/[^\\:<>"|?*]+$/u.test(name) ||
+        /[. ](?:\/|$)/u.test(name) ||
+        /\/(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:[./]|$)/iu.test(name))
+    )
+      return undefined;
     const checked = canonical(windows ? EffectString.replaceAll('/', '\\')(name) : name);
     return checked !== undefined &&
       (EffectString.startsWith(worktree + path.sep)(checked) || EffectString.startsWith(sdkRoot + path.sep)(checked))

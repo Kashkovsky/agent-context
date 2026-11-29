@@ -71,6 +71,8 @@ effectIt.effect('decodes the native TypeScript snapshot Windows paths without br
       'C:/Worktree-neighbor/other.ts',
       'c:/Worktree/other.ts',
       'C:/Worktree/./other.ts',
+      'C:/Worktree/nUl.ts',
+      'C:/Worktree/nUl .ts',
       '//host/Worktree/other.ts',
     ]) {
       expect(yield* Effect.flip(inspect([source, name]))).toMatchObject({code: 'rejected'});
