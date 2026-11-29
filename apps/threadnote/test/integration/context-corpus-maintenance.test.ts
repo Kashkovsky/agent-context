@@ -4,13 +4,14 @@ import {tmpdir} from '@threadnote/testing/node-os';
 import {join} from '@threadnote/testing/node-path';
 import {formatMemoryDocument, parseMemoryDocument} from '@threadnote/memory/document';
 import {withoutGitEnvironment} from '@threadnote/platform/command';
+import {sha256HexSync} from '@threadnote/platform/sha256';
 import {Array as EffectArray, String as EffectString} from 'effect';
 import {promisify} from 'node:util';
 import {describe, expect, it} from 'vitest';
 
 const execute = promisify(execFile);
 
-function cli(home: string, args: readonly string[], cwd?: string) {
+function cli(home: string, args: readonly string[], cwd?: string, env?: NodeJS.ProcessEnv) {
   return execute(process.execPath, [join(process.cwd(), 'apps', 'threadnote', 'src', 'standalone.ts'), ...args], {
     timeout: 12_000,
     cwd,
@@ -22,11 +23,120 @@ function cli(home: string, args: readonly string[], cwd?: string) {
       THREADNOTE_USER: 'local',
       THREADNOTE_MANIFEST: undefined,
       THREADNOTE_MODEL_SETUP: 'off',
+      ...env,
     },
   });
 }
 
 describe('context corpus CLI', () => {
+  it('requires an exact preserved memory and ordinary recall before it archives a completed handoff', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'threadnote-corpus-preservation-'));
+    try {
+      const repo = join(home, 'repo');
+      const bin = join(home, 'bin');
+      await mkdir(repo);
+      await mkdir(bin);
+      const git = (args: readonly string[]) =>
+        execute('git', ['-C', repo, ...args], {env: withoutGitEnvironment(process.env), timeout: 12_000});
+      await git(['init', '--quiet', '--initial-branch=main']);
+      await git(['config', 'user.name', 'Corpus Test']);
+      await git(['config', 'user.email', 'test@example.invalid']);
+      await git(['config', 'commit.gpgsign', 'false']);
+      await git(['config', 'core.hooksPath', '.git/corpus-test-no-hooks']);
+      await git(['remote', 'add', 'origin', 'https://github.com/example/repo.git']);
+      await git(['commit', '--quiet', '--allow-empty', '-m', 'Record the baseline.']);
+      await git(['commit', '--quiet', '--allow-empty', '-m', 'Deliver the timeout fix.']);
+      const commit = EffectString.trim((await git(['rev-parse', 'HEAD'])).stdout);
+      await git(['update-ref', 'refs/remotes/origin/main', commit]);
+      const proof = {
+        data: {repository: {pullRequest: {state: 'MERGED', baseRefName: 'main', mergeCommit: {oid: commit}}}},
+      };
+      await writeFile(join(bin, 'gh'), `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(proof)}'\n`, {mode: 0o755});
+      const command = (args: readonly string[]) => cli(home, args, repo, {PATH: `${bin}:${process.env.PATH}`});
+      const common = ['--project', 'repo', '--topic', 'lease-timeout'];
+      const handoff = `Delivery: PR https://github.com/example/repo/pull/42 was admin squash merged to main at ${commit}.\nNext step: No task work remains.`;
+      const query = 'lease timeout retry jitter';
+      await command(['remember', ...common, '--kind', 'handoff', '--text', handoff]);
+      await command(['remember', ...common, '--text', 'The lease timeout retry uses bounded jitter.']);
+      await command([
+        'remember',
+        '--project',
+        'repo',
+        '--topic',
+        'lease-monitor',
+        '--text',
+        'Lease timeout retry jitter affects monitor sampling.',
+      ]);
+      const began = JSON.parse(
+        (await command(['context', 'corpus', 'begin', '--apply', '--project', 'repo', '--json'])).stdout,
+      );
+      const run = ['--run', began.runId, '--json'];
+      const audit = JSON.parse((await command(['context', 'corpus', 'audit', ...run])).stdout);
+      const completed = audit.cases.find((item: {category: string}) => item.category === 'completed-handoff');
+      expect(completed).toBeDefined();
+      const handoffPath = completed.memories[0].path;
+      const original = await readFile(handoffPath, 'utf8');
+      await command(['context', 'corpus', 'apply', ...run]);
+      expect(await readFile(handoffPath, 'utf8')).toBe(original);
+
+      const caseStatus = JSON.parse(
+        (await command(['context', 'corpus', 'status', '--case', completed.caseId, ...run])).stdout,
+      );
+      const [survivor] = caseStatus.cases[0].preservationCandidates;
+      const survivorContent = await readFile(survivor.path, 'utf8');
+      const other = 'threadnote://user/local/memories/durable/projects/repo/lease-monitor.md';
+      const otherContent = await readFile(
+        join(home, 'data', 'local', 'user', 'local', 'memories', 'durable', 'projects', 'repo', 'lease-monitor.md'),
+        'utf8',
+      );
+      expect((await command(['recall', '--project', 'repo', '--query', query])).stdout).toContain(other);
+      const decision = {
+        caseId: completed.caseId,
+        evidenceRevision: completed.evidenceRevision,
+        action: 'archive',
+        support: [caseStatus.evidence[0].id],
+        rationale: 'The durable lease memory preserves the retry behavior.',
+      };
+      const decisions = join(home, 'preservation.json');
+      const apply = async (preservation?: {uri: string; revision: string; query: string}) => {
+        await writeFile(decisions, JSON.stringify([{...decision, preservation}]));
+        const result = await command(['context', 'corpus', 'apply', '--decisions-file', decisions, ...run]);
+        const {cases} = JSON.parse(result.stdout);
+        return cases.find((item: {caseId: string}) => item.caseId === decision.caseId);
+      };
+      expect(await apply()).toMatchObject({
+        state: 'deferred',
+        results: [expect.objectContaining({detail: expect.stringContaining('requires an exact preservation memory')})],
+      });
+      const preservation = {uri: survivor.uri, revision: survivor.revision, query};
+      const deniedQuery = 'api_key=example-credential';
+      expect(await apply({...preservation, query: deniedQuery})).toMatchObject({state: 'deferred'});
+      expect(await readFile(join(home, 'threadnote', 'corpus-runs', `${began.runId}.json`), 'utf8')).not.toContain(
+        deniedQuery,
+      );
+      expect(await apply({uri: other, revision: sha256HexSync(otherContent), query})).toMatchObject({
+        state: 'deferred',
+        results: expect.arrayContaining([
+          expect.objectContaining({detail: expect.stringContaining('Select an eligible active feature memory')}),
+        ]),
+      });
+      expect(await apply({...preservation, query: 'unrelated guitar orchid nebula'})).toMatchObject({
+        state: 'deferred',
+        results: expect.arrayContaining([
+          expect.objectContaining({detail: expect.stringContaining('Scoped lexical recall')}),
+        ]),
+      });
+      expect(await readFile(handoffPath, 'utf8')).toBe(original);
+      const applied = await apply(preservation);
+      expect(applied).toMatchObject({state: 'applied'});
+      await expect(readFile(handoffPath, 'utf8')).rejects.toMatchObject({code: 'ENOENT'});
+      expect(await readFile(survivor.path, 'utf8')).toBe(survivorContent);
+      expect(await readFile(applied.workflowHistory[0].path, 'utf8')).toBe(original);
+    } finally {
+      await rm(home, {recursive: true, force: true});
+    }
+  }, 30_000);
+
   it('repairs only uniquely verified exact file renames on pinned main', async () => {
     const home = await mkdtemp(join(tmpdir(), 'threadnote-corpus-citation-'));
     try {

@@ -22,6 +22,7 @@ import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-pol
 import {RuntimeEntrypoint} from '@threadnote/platform/runtime-entrypoint';
 import {SystemInfo} from '@threadnote/platform/system';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {loadRecallIndex} from '@threadnote/recall/index';
 import {
   initializeNativeCycle,
   recordNativeCycleDelivery,
@@ -49,6 +50,7 @@ import {
   writeNativeWorkflowState,
 } from '../../src/workflow_automation/store.js';
 import {encodeBoundedWorkflowJson} from '../../src/workflow_memory/journal_codec.js';
+import {encodeAuthoringArtifact} from '../../src/workflow_automation/authoring_artifacts.js';
 import {applyCorpusDecision} from '../../src/memory/context/corpus_changes.js';
 import {
   readCorpusArchivedWorkflowOriginal,
@@ -152,6 +154,19 @@ const commit = Effect.fn('corpusTest.commit')(function* (directory: string) {
   return EffectString.trim((yield* git(directory, ['rev-parse', 'HEAD'])).stdout);
 });
 
+const preservationMemory = Effect.fn('corpusTest.preservationMemory')(function* (
+  f: Effect.Success<ReturnType<typeof fixture>>,
+  topic: string,
+  query: string,
+  body: string,
+) {
+  const path = 'durable/projects/test/preservation.md';
+  const document = f.content('preservation', 'test', body, {topic, visibility: 'personal'});
+  yield* f.save(path, document);
+  yield* loadRecallIndex(f.config, {forceRefresh: true, includeInactive: false});
+  return {uri: `${f.root}/${path}`, revision: sha256HexSync(document), query};
+});
+
 describe('corpus inventory', () => {
   effectIt.effect('archives an ordinary handoff only with current exact pull and completion evidence', () =>
     Effect.gen(function* () {
@@ -195,6 +210,12 @@ describe('corpus inventory', () => {
         'incidental',
         `${EffectString.replace('Delivery:', 'Delivery: Earlier related work.')(facts)}\n${completed}`,
       );
+      const preservation = yield* preservationMemory(
+        f,
+        'timeout',
+        'network timeout recovery',
+        '# Network timeout recovery\n\nRetry a timed-out request once after the connection recovers.',
+      );
       const command = yield* CommandExecutor;
       let pull = {state: 'MERGED', baseRefName: 'main', mergeCommit: {oid: head}};
       const mocked = {
@@ -229,6 +250,7 @@ describe('corpus inventory', () => {
           evidenceRevision: candidate.revision,
           action: 'archive',
           targetUri: uri,
+          preservation,
           support: [],
           rationale: 'Exact merged pull request.',
         },
@@ -242,7 +264,7 @@ describe('corpus inventory', () => {
       pull = {...pull, baseRefName: 'main'};
       expect(yield* apply).toMatchObject({status: 'applied'});
       expect(yield* readCorpusResource(f.config, uri)).toBeUndefined();
-    }).pipe(provide, TestClock.withLive),
+    }).pipe(TestClock.withLive, provideTestLayer(ApplicationLayer)),
   );
 
   effectIt.effect('requires published handoff proof and fences late inbound references before archive', () =>
@@ -347,6 +369,12 @@ describe('corpus inventory', () => {
         },
       };
       const scope = {projects: ['test'], teams: [], activeFeatures: ['test/release-1.2.3-preparation-pr']};
+      const preservation = yield* preservationMemory(
+        f,
+        'release-1.2.3-preparation',
+        'stable release publication',
+        '# Stable release publication\n\nVerify the publication and the tag commit before retirement of the release handoff.',
+      );
       const inspect = buildCorpusInventory(f.config, {callerCwd: repo, scope}).pipe(
         Effect.provideService(CommandExecutor, mocked),
       );
@@ -379,6 +407,7 @@ describe('corpus inventory', () => {
         evidenceRevision: candidate.revision,
         action: 'archive' as const,
         targetUri: releaseUri,
+        preservation,
         support: [],
         rationale: 'Exact release proof.',
       };
@@ -410,6 +439,7 @@ describe('corpus inventory', () => {
           'An out-of-scope memory references the release.',
         );
       const expectInboundHold = Effect.gen(function* () {
+        yield* loadRecallIndex(f.config, {forceRefresh: true, includeInactive: false});
         expect(yield* apply.pipe(Effect.flip)).toMatchObject({
           message: expect.stringContaining('links to this handoff'),
           staleBeforeWrite: true,
@@ -442,6 +472,7 @@ describe('corpus inventory', () => {
       yield* expectInboundHold;
       expect(yield* readCorpusResource(f.config, releaseUri)).toBe(release);
       yield* f.store.remove(f.location, `${f.root}/${inboundPath}`);
+      yield* loadRecallIndex(f.config, {forceRefresh: true, includeInactive: false});
       const result = yield* apply;
       expect(result.status).toBe('applied');
       expect(yield* readCorpusResource(f.config, releaseUri)).toBeUndefined();
@@ -825,7 +856,7 @@ describe('corpus inventory', () => {
     }).pipe(TestClock.withLive, provide),
   );
 
-  effectIt.effect('checks all delivered phase trees against committed main without a closeout', () =>
+  effectIt.effect('groups completed workflow records by exact feature and protects specification records', () =>
     Effect.gen(function* () {
       const f = yield* fixture();
       const repo = f.path.join(f.home, 'test');
@@ -843,7 +874,7 @@ describe('corpus inventory', () => {
       const tree = EffectString.trim((yield* git(repo, ['rev-parse', 'HEAD^{tree}'])).stdout);
       const childUri = `${f.root}/durable/projects/test/child.md`;
       const childDocument = f.content('child', 'test', 'Authoring child.', {
-        topic: 'workflow-example-child',
+        topic: 'runtime-behavior',
         visibility: 'personal',
         sourceAgentClient: 'threadnote',
         sourceSessionId: 'native-v1-example',
@@ -860,6 +891,16 @@ describe('corpus inventory', () => {
       const root = {uri, memoryId: 'tn_plan', revision: sha256HexSync(document)};
       yield* f.save('durable/projects/test/plan.md', document);
       yield* f.save('durable/projects/test/child.md', childDocument);
+      const featureUri = `${f.root}/durable/projects/test/example.md`;
+      yield* f.save(
+        'durable/projects/test/duplicate-child.md',
+        f.content('duplicate_child', 'test', 'Authoring child.', {
+          topic: 'runtime-behavior',
+          visibility: 'personal',
+          sourceAgentClient: 'threadnote',
+          sourceSessionId: 'native-v1-example',
+        }),
+      );
       const task = {
         runId: 'example',
         bindingId: EffectString.repeat(64)('a'),
@@ -934,6 +975,93 @@ describe('corpus inventory', () => {
         role: 'authoring-child',
         body: 'Authoring child.',
       };
+      const createArtifact = Effect.fn('test.corpusAuthoringArtifact')(function* (
+        name: string,
+        body: string,
+        options: {topic?: string; nameHint?: string; role?: string; artifactKey?: string} = {},
+      ) {
+        const path = `durable/projects/test/${name}.md`;
+        const artifactDocument = f.content(name, 'test', body, {
+          sourceAgentClient: 'threadnote',
+          sourceSessionId: 'native-v1-example',
+          visibility: 'personal',
+          topic: options.topic ?? name,
+        });
+        yield* f.save(path, artifactDocument);
+        const artifactIntent = {
+          ...childIntent,
+          operationId: name,
+          artifactKey: options.artifactKey ?? `author-${name}`,
+          role: options.role ?? 'authoring-child',
+          ...(options.nameHint ? {nameHint: options.nameHint} : {}),
+          body,
+        };
+        const artifact = {
+          uri: `${f.root}/${path}`,
+          memoryId: `tn_${name}`,
+          revision: sha256HexSync(artifactDocument),
+        };
+        return {
+          document: artifactDocument,
+          artifact,
+          operation: {
+            status: 'verified',
+            intent: artifactIntent,
+            intentDigest: nativeWorkflowIntentDigest(artifactIntent),
+            artifact: {...artifact, body, state: 'active', storageKind: 'durable'},
+          },
+        };
+      });
+      // The data and index have no spec title, topic or marker. Their exact root references establish ownership.
+      const specData = yield* createArtifact('source', 'Exact specification data.');
+      const specIndex = yield* createArtifact(
+        'index',
+        encodeAuthoringArtifact('Data index', 'Exact retained data.', {
+          format: 'threadnote-native-authoring-index',
+          version: 1,
+          depth: 1,
+          children: [specData.artifact],
+        }),
+        {nameHint: 'index'},
+      );
+      const specBody = {
+        format: 'threadnote-native-authoring-root',
+        version: 1,
+        kind: 'spec',
+        featureId: task.runId,
+        binding: task,
+        documentHash: root.revision,
+        intentHash: root.revision,
+        baseRevision: null,
+        readiness: 'ready',
+        data: specIndex.artifact,
+        dataHash: root.revision,
+        documents: [],
+      };
+      const specHistory = yield* createArtifact(
+        'history',
+        encodeAuthoringArtifact('Earlier requirements', 'Approved scope.', specBody),
+        {role: 'authoring-history'},
+      );
+      const specRoot = yield* createArtifact(
+        'requirements',
+        encodeAuthoringArtifact('Requirements', 'Current scope.', {...specBody, previous: specHistory.artifact}),
+        {role: 'authoring-root', artifactKey: 'author-root-spec'},
+      );
+      const featureDocument = f.content(
+        'feature_summary',
+        'test',
+        '# Observable request recovery\n\nThe implementation preserves complete request data during recovery.',
+        {
+          topic: 'example',
+          visibility: 'personal',
+          relations: [{type: 'references', uri: specRoot.artifact.uri}],
+        },
+      );
+      yield* f.save('durable/projects/test/example.md', featureDocument);
+      const legacySpec = yield* createArtifact('legacy', 'Original requirements.', {
+        topic: 'workflow-example-spec-overview-v4',
+      });
       const directory = f.path.join(f.home, 'workflow-automations', 'native-v1');
       yield* f.fs.makeDirectory(directory, {recursive: true});
       yield* f.fs.writeFileString(
@@ -947,6 +1075,11 @@ describe('corpus inventory', () => {
           featureId: 'example',
           cycle: {state: cycle, plans: [plan]},
           operations: [
+            specData.operation,
+            specIndex.operation,
+            specHistory.operation,
+            specRoot.operation,
+            legacySpec.operation,
             {
               status: 'verified',
               intent: childIntent,
@@ -964,17 +1097,93 @@ describe('corpus inventory', () => {
       );
       const inspect = (selected: CorpusScope = scope) =>
         buildCorpusInventory(f.config, {callerCwd: repo, scope: selected});
-      expect((yield* inspect()).records[0]?.protected).toBe(true);
+      const inspectChild = (inventory: CorpusInventory) => find(inventory.records, record => record.uri === childUri);
+      expect(inspectChild(yield* inspect())?.protected).toBe(true);
       yield* git(repo, ['checkout', 'main']);
       yield* git(repo, ['merge', '-s', 'ours', '--no-edit', '--no-ff', 'feature']);
-      expect((yield* inspect()).records[0]?.protected).toBe(true);
+      expect(inspectChild(yield* inspect())?.protected).toBe(true);
       yield* git(repo, ['cherry-pick', head]);
-      expect((yield* inspect()).workflows).toEqual({main: 1, closed: 0, protected: 0});
-      expect((yield* inspect()).records[0]).toMatchObject({protected: false, historicalWorkflow: true});
-      const active = yield* inspect({...scope, activeFeatures: ['test/example']});
-      expect(active.records[0]?.protected).toBe(true);
-      expect(find(active.cases, item => item.category === 'completed-workflow-scaffolding')).toBeUndefined();
+      const other = {runId: 'additional', featureId: 'additional'};
+      const otherDocument = f.content('additional_plan', 'test', 'Second completed plan.', {
+        topic: 'workflow-additional-plan',
+        visibility: 'personal',
+        sourceAgentClient: 'threadnote',
+        sourceSessionId: 'native-v1-additional',
+      });
+      const otherRoot = {
+        uri: `${f.root}/durable/projects/test/additional-plan.md`,
+        memoryId: 'tn_additional_plan',
+        revision: sha256HexSync(otherDocument),
+      };
+      const otherPlan = {
+        ...plan,
+        featureId: other.featureId,
+        source: {...plan.source, root: otherRoot, binding: {...task, runId: other.runId}},
+      };
+      const otherValidated = validateNativeCyclePhase(
+        initializeNativeCycle(otherPlan),
+        'implementation',
+        {head, tree, files: ['work.ts']},
+        validated.phases.implementation.validation!,
+      );
+      const otherCycle = recordNativeCycleDelivery(otherValidated, 'implementation', {
+        ...cycle.phases.implementation.delivery!,
+        phaseHash: otherValidated.phases.implementation.phaseHash,
+      });
+      const otherIntent = {...intent, sourceRunId: other.runId, body: 'Second completed plan.'};
+      yield* f.save('durable/projects/test/additional-plan.md', otherDocument);
+      yield* f.fs.writeFileString(
+        f.path.join(directory, 'additional.json'),
+        JSON.stringify({
+          ...task,
+          ...other,
+          format: 'threadnote-native-workflow',
+          stateVersion: 1,
+          executorVersion: 1,
+          project: 'test',
+          cycle: {state: otherCycle, plans: [otherPlan]},
+          operations: [
+            {
+              status: 'verified',
+              intent: otherIntent,
+              intentDigest: nativeWorkflowIntentDigest(otherIntent),
+              artifact: {...otherRoot, body: otherIntent.body, state: 'active', storageKind: 'durable'},
+            },
+          ],
+        }),
+      );
       const pinned = yield* inspect();
+      expect(pinned.workflows).toEqual({main: 2, closed: 0, protected: 0});
+      expect(inspectChild(pinned)).toMatchObject({
+        protected: false,
+        historicalWorkflow: true,
+        historicalFeature: 'test/example',
+      });
+      const active = yield* inspect({...scope, activeFeatures: ['test/example']});
+      expect(inspectChild(active)?.protected).toBe(true);
+      const completedCases = (inventory: CorpusInventory) =>
+        EffectArray.filter(inventory.cases, item => item.category === 'completed-workflow-scaffolding');
+      expect(completedCases(active)).toMatchObject([{feature: 'test/additional', uris: [otherRoot.uri]}]);
+      expect(completedCases(pinned)).toMatchObject([
+        {feature: 'test/additional', uris: [otherRoot.uri]},
+        {
+          feature: 'test/example',
+          uris: [uri, childUri],
+          specifications: [{uri: specRoot.artifact.uri, revision: specRoot.artifact.revision}],
+        },
+      ]);
+      expect(find(pinned.cases, item => item.kind === 'duplicate' && item.uris.includes(childUri))).toBeUndefined();
+      expect(find(pinned.records, record => record.uri === featureUri)?.protected).toBe(true);
+      const specifications = [specRoot, specHistory, specIndex, specData, legacySpec];
+      const specRecords = EffectArray.map(specifications, item =>
+        parseMemoryDocument(item.artifact.uri, item.document)!,
+      );
+      const protectedSpecs = yield* checkCorpusWorkflowProtection(f.config, specRecords, scope, pinned.sources);
+      for (const item of specifications) {
+        expect(find(pinned.records, record => record.uri === item.artifact.uri)).toMatchObject({protected: true});
+        expect(protectedSpecs.has(item.artifact.uri)).toBe(true);
+        expect(yield* readCorpusResource(f.config, item.artifact.uri)).toBe(item.document);
+      }
       const record = parseMemoryDocument(uri, document)!;
       expect(
         (yield* checkCorpusWorkflowProtection(f.config, [record], scope, pinned.sources, new Set())).has(uri),
@@ -991,44 +1200,77 @@ describe('corpus inventory', () => {
         requiredScaffolding,
       );
       expect(protectedUris.has(uri)).toBe(true);
-      const candidate = find(pinned.cases, item => item.category === 'completed-workflow-scaffolding')!;
-      expect(candidate.uris).toEqual([uri, childUri]);
-      const externalLink = `${f.root}/durable/projects/test/external-link.md`;
-      yield* f.save(
-        'durable/projects/test/external-link.md',
-        f.content('external-link', 'test', '# Current evidence', {
-          relations: [{type: 'depends_on', uri: childUri}],
-          visibility: 'personal',
-        }),
-      );
-      const archive = applyCorpusDecision(f.config, {
-        runId: 'pinned-archive',
+      expect(
+        yield* checkCorpusWorkflowProtection(
+          f.config,
+          [record],
+          scope,
+          pinned.sources,
+          new Set([uri]),
+          undefined,
+          requiredScaffolding,
+          {feature: 'test/additional'},
+        ),
+      ).toEqual(new Set([uri]));
+      const archiveCase = find(completedCases(pinned), item => item.feature === 'test/example')!;
+      const requiredSpecs = archiveCase.specifications;
+      expect(
+        yield* checkCorpusWorkflowProtection(
+          f.config,
+          [record],
+          scope,
+          pinned.sources,
+          new Set([uri]),
+          undefined,
+          requiredScaffolding,
+          {feature: 'test/example', specifications: requiredSpecs},
+        ),
+      ).toEqual(new Set());
+      yield* f.store.remove(f.location, specData.artifact.uri);
+      expect(
+        yield* checkCorpusWorkflowProtection(
+          f.config,
+          [record, parseMemoryDocument(featureUri, featureDocument)!],
+          scope,
+          pinned.sources,
+          new Set([uri]),
+          undefined,
+          requiredScaffolding,
+          {feature: 'test/example', specifications: requiredSpecs},
+        ),
+      ).toEqual(new Set([uri, featureUri]));
+      expect(completedCases(yield* inspect())).toMatchObject([{feature: 'test/additional', uris: [otherRoot.uri]}]);
+      yield* f.save('durable/projects/test/source.md', specData.document);
+      yield* loadRecallIndex(f.config, {forceRefresh: true, includeInactive: false});
+      const archived = yield* applyCorpusDecision(f.config, {
+        runId: 'native-feature-archive',
         scope,
         callerCwd: repo,
-        case: candidate,
+        case: archiveCase,
         inventory: pinned,
         decision: {
-          caseId: candidate.id,
-          evidenceRevision: candidate.revision,
+          caseId: archiveCase.id,
+          evidenceRevision: archiveCase.revision,
           action: 'archive',
-          rationale: 'Exact native completion proof.',
+          rationale: 'Preserve the feature behavior and its linked specification.',
           support: [],
+          preservation: {
+            uri: featureUri,
+            revision: sha256HexSync(featureDocument),
+            query: 'observable request recovery',
+          },
         },
       });
-      expect(yield* Effect.flip(archive)).toMatchObject({staleBeforeWrite: true});
-      expect(yield* readCorpusResource(f.config, uri)).toBe(document);
-      expect(yield* readCorpusArchivedWorkflowOriginal(f.config, root)).toBeUndefined();
-      yield* f.store.remove(f.location, externalLink);
-      const archived = yield* archive;
+      expect(archived).toMatchObject({status: 'applied'});
       expect(archived.uris).toHaveLength(2);
       expect(yield* readCorpusArchivedWorkflowOriginal(f.config, root)).toBe(document);
       expect(yield* readCorpusArchivedWorkflowOriginal(f.config, child)).toBe(childDocument);
       expect(yield* readCorpusResource(f.config, uri)).toBeUndefined();
       expect(yield* readCorpusResource(f.config, childUri)).toBeUndefined();
-      yield* f.store.remove(f.location, archived.uris[0]);
-      expect(yield* readCorpusArchivedWorkflowOriginal(f.config, root)).toBeUndefined();
-      expect(yield* readCorpusArchivedWorkflowOriginal(f.config, child)).toBe(childDocument);
-    }).pipe(TestClock.withLive, provide),
+      expect(yield* readCorpusResource(f.config, featureUri)).toBe(featureDocument);
+      for (const item of specifications)
+        expect(yield* readCorpusResource(f.config, item.artifact.uri)).toBe(item.document);
+    }).pipe(TestClock.withLive, provideTestLayer(ApplicationLayer)),
   );
 
   effectIt.effect('resumes exact discovery, counts invalid documents, and protects uncertain workflow records', () =>

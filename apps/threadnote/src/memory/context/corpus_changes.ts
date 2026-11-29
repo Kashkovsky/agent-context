@@ -22,10 +22,16 @@ import {isMemoryId, memoryIdFromIdentityAlias} from '@threadnote/memory/identity
 import {selectMemoryMarkdownSection} from '@threadnote/memory/read/projection';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {redactSensitiveText, scrubberBlocker} from '@threadnote/platform/scrubber';
+import {deriveRecallEligibilityPolicy, normalizeRecallProject} from '@threadnote/recall/eligibility';
+import {recallMemoryContentHash} from '@threadnote/recall/rank';
+import {exactRecallTerms} from '@threadnote/recall/results';
+import {readReadyRecallSections} from '@threadnote/recall/sections_read';
+import {recallScoreThresholdPolicy} from '@threadnote/recall/threshold';
 import {parseResourceId, validatePortableSegment} from '@threadnote/store/resource-id';
 import {uriSegment} from '@threadnote/store/resource-segment';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {stableJson} from '../../workflow_memory/protocol.js';
+import {projectMemoryScopeUris} from '../../mcp/server/common.js';
 import {memoryDirectoryUri} from '../migrations.js';
 import {hasDeferredCodeAnchorIntent} from '../deferred/code_anchor.js';
 import {
@@ -36,6 +42,7 @@ import {
 } from './health_repair_commands.js';
 import type {ContextHealthRepairProposalV1} from './health_repair.js';
 import {
+  canonicalCorpusFeatureUri,
   checkCorpusWorkflowProtection,
   isCorpusSourceFileMissing,
   locateExactCorpusFileRename,
@@ -48,9 +55,16 @@ import {
   verifyCorpusSource,
   type CorpusCase,
   type CorpusInventory,
+  type CorpusRecord,
   type CorpusScope,
 } from './corpus_inventory.js';
-import type {CorpusDecision, CorpusEvidence} from './corpus_contract.js';
+import {
+  CORPUS_LEGACY_ARCHIVE_HOLD,
+  corpusRequiresPreservation,
+  type CorpusDecision,
+  type CorpusEvidence,
+  type CorpusPreservation,
+} from './corpus_contract.js';
 import {corpusArchiveInboundState, corpusHandoffInboundState} from './corpus_handoffs.js';
 import {assembleCorpusDraft, claimsIn, validateCorpusDraft, type VerifiedCorpusEvidence} from './corpus_draft.js';
 import {
@@ -61,6 +75,7 @@ import {
   persistCorpusWorkflowHistoryIndex,
   readCorpusChangePlan,
   readCorpusResource,
+  readReusableWorkflowArchive,
   replayCorpusChange,
   retainCorpusOriginal,
   selectCorpusInlineCitations,
@@ -125,6 +140,151 @@ function canWrite(config: RuntimeConfig, uri: string): boolean {
   );
 }
 
+export function isCorpusPreservationCandidate(
+  config: RuntimeConfig,
+  candidate: CorpusCase,
+  record: CorpusRecord,
+  subjectTopic?: string,
+) {
+  const project = candidate.project;
+  if (!project || record.project !== project || record.kind !== 'durable' || record.status !== 'active') return false;
+  if (
+    record.sharedTeam !== undefined ||
+    !canWrite(config, record.uri) ||
+    !EffectString.startsWith(`${privateMemoryPrefix(config)}durable/projects/${project}/`)(record.uri) ||
+    candidate.uris.includes(record.uri)
+  )
+    return false;
+  if (candidate.feature === undefined)
+    return candidate.category === 'completed-handoff' && !!subjectTopic && record.topic === subjectTopic;
+  return (
+    candidate.feature === `${project}/${record.topic}` &&
+    record.uri === canonicalCorpusFeatureUri(config, project, record.topic)
+  );
+}
+
+function checkCorpusPreservation(
+  config: RuntimeConfig,
+  input: CorpusChangeInput,
+  preservation: CorpusPreservation,
+  beforeFirstWrite: boolean,
+) {
+  return Effect.gen(function* () {
+    const candidate = Option.getOrUndefined(
+      EffectArray.findFirst(input.inventory.records, record => record.uri === preservation.uri),
+    );
+    const subjectTopic = Option.getOrUndefined(
+      EffectArray.findFirst(input.inventory.records, record => record.uri === input.case.uris[0]),
+    )?.topic;
+    if (
+      !candidate ||
+      !isCorpusPreservationCandidate(config, input.case, candidate, subjectTopic) ||
+      candidate.contentHash !== preservation.revision
+    )
+      return yield* corpusChangeError(
+        'Select an eligible active feature memory and its exact revision from the current inventory.',
+        beforeFirstWrite,
+      );
+    const raw = yield* readCorpusResource(config, preservation.uri);
+    const record = raw === undefined ? undefined : parseMemoryDocument(preservation.uri, raw);
+    if (
+      raw === undefined ||
+      !record ||
+      sha256HexSync(raw) !== preservation.revision ||
+      record.metadata.kind !== 'durable' ||
+      record.metadata.status !== 'active' ||
+      record.metadata.visibility !== 'personal' ||
+      record.metadata.project === undefined ||
+      uriSegment(record.metadata.project) !== candidate.project ||
+      record.metadata.topic !== candidate.topic ||
+      !EffectString.trim(record.body)
+    )
+      return yield* corpusChangeError(
+        'The selected preservation memory is no longer eligible at the exact revision.',
+        beforeFirstWrite,
+      );
+    const links = new Set([
+      ...(record.metadata.references ?? []),
+      ...EffectArray.map(record.metadata.relations ?? [], relation => relation.uri),
+    ]);
+    for (const spec of input.case.specifications ?? []) {
+      if (!links.has(spec.uri) || !canWrite(config, spec.uri) || input.case.uris.includes(spec.uri))
+        return yield* corpusChangeError(
+          'The preservation memory must link each pinned specification by its exact active URI.',
+          beforeFirstWrite,
+        );
+      const content = yield* readCorpusResource(config, spec.uri);
+      const pinned = content === undefined ? undefined : parseMemoryDocument(spec.uri, content);
+      if (
+        content === undefined ||
+        !pinned ||
+        sha256HexSync(content) !== spec.revision ||
+        (pinned.metadata.kind !== 'durable' && pinned.metadata.kind !== 'handoff') ||
+        pinned.metadata.status !== 'active' ||
+        pinned.metadata.visibility !== 'personal' ||
+        pinned.metadata.project === undefined ||
+        uriSegment(pinned.metadata.project) !== candidate.project
+      )
+        return yield* corpusChangeError(
+          'An exact active specification changed or is unavailable. Refresh this case.',
+          beforeFirstWrite,
+        );
+    }
+    return record;
+  });
+}
+
+function verifyCorpusPreservationLexicalRecall(
+  config: RuntimeConfig,
+  record: MemoryRecord,
+  preservation: CorpusPreservation,
+) {
+  return Effect.gen(function* () {
+    const project = normalizeRecallProject(record.metadata.project);
+    const query = EffectString.trim(preservation.query);
+    if (!project || scrubberBlocker(query) || redactSensitiveText(query) !== query)
+      return yield* corpusChangeError('Use a topical recall query without sensitive data.');
+    const threshold = yield* recallScoreThresholdPolicy();
+    const scopes = projectMemoryScopeUris(config, project, false);
+    const recall = yield* readReadyRecallSections(config, {
+      allowedUriScopes: scopes,
+      preferredUriScopes: scopes,
+      query,
+      feedbackQuery: query,
+      project,
+      eligibility: deriveRecallEligibilityPolicy({explicitProject: project, originalQuery: query}),
+      includeInactive: false,
+      minimumScore: Number(threshold.value),
+      allowExactRescue: threshold.source === 'default',
+      allowSemanticRescue: false,
+      limit: 12,
+      exact: {terms: exactRecallTerms(query), uriScopes: scopes, limitPerTerm: 25},
+    });
+    const contentHash = recallMemoryContentHash(record.body);
+    if (
+      recall.operationalWarnings.length > 0 ||
+      !EffectArray.some(
+        recall.ranked,
+        hit => hit.uri === record.uri && hit.category === 'memories' && hit.identityConflict !== true,
+      ) ||
+      !EffectArray.some(
+        recall.expansionCandidates,
+        candidate =>
+          candidate.uri === record.uri &&
+          candidate.contentHash === contentHash &&
+          candidate.kind === 'durable' &&
+          candidate.status === 'active' &&
+          candidate.memoryId === record.metadata.memoryId &&
+          candidate.fields?.project === record.metadata.project &&
+          candidate.fields?.topic === record.metadata.topic,
+      )
+    )
+      return yield* corpusChangeError(
+        'Scoped lexical recall did not verify the selected preservation memory. Check recall and retry.',
+      );
+  });
+}
+
 function corpusArchiveUri(config: RuntimeConfig, metadata: MemoryMetadata, key: string, source: string) {
   const filename = EffectString.slice(0, 24)(sha256HexSync(key + source));
   return `${memoryDirectoryUri(config, metadata)}/corpus-${filename}.md`;
@@ -187,6 +347,13 @@ function checkProtection(config: RuntimeConfig, input: CorpusChangeInput, record
             ),
           )
         : undefined,
+      {
+        feature: input.case.feature,
+        specifications: input.case.specifications,
+        blockScaffolding:
+          !(input.decision.action === 'archive' && corpusRequiresPreservation(input.case.category)) &&
+          input.decision.action !== 'propose-publication',
+      },
     );
     if (EffectArray.some(records, record => protectedUris.has(record.uri)))
       return yield* corpusChangeError('Workflow state protects a selected memory.');
@@ -347,6 +514,11 @@ function planMatchesScope(
   for (const write of plan.writes) {
     const record = parseMemoryDocument(write.uri, write.content);
     if (!canWrite(config, write.uri) || !record || record.metadata.visibility !== 'personal') return false;
+    if (
+      write.reusedFrom !== undefined &&
+      (!workflowArchive || input.decision.preservation === undefined || write.reusedFrom === plan.id)
+    )
+      return false;
     if (record.metadata.status === 'archived') {
       const source = record.metadata.archivedFrom;
       if (
@@ -356,7 +528,7 @@ function planMatchesScope(
         action === 'move' ||
         write.before !== null ||
         record.metadata.memoryId !== byUri.get(source)?.memoryId ||
-        write.uri !== corpusArchiveUri(config, record.metadata, plan.id, source)
+        write.uri !== corpusArchiveUri(config, record.metadata, write.reusedFrom ?? plan.id, source)
       )
         return false;
       archivedSources.add(source);
@@ -625,7 +797,9 @@ function planWithFreshSources(
       return {
         plan: {
           ...base,
-          writes: EffectArray.map(records, entry => archive(entry, operationId, config, timestamp)),
+          writes: EffectArray.map(records, entry =>
+            archive(entry, operationId, config, timestamp, input.decision.preservation?.uri),
+          ),
           removes: inputs,
         },
       };
@@ -633,7 +807,7 @@ function planWithFreshSources(
       return {
         plan: {
           ...base,
-          writes: [archive(target, operationId, config, timestamp)],
+          writes: [archive(target, operationId, config, timestamp, input.decision.preservation?.uri)],
           removes: EffectArray.filter(inputs, entry => entry.uri === target.record.uri),
         },
       };
@@ -942,6 +1116,10 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
   const mutationUris =
     action === 'consolidate' || action === 'propose-publication' || workflowArchive ? actionUris : [target];
   const completedHandoff = action === 'archive' && input.case.category === 'completed-handoff';
+  const preservation = input.decision.preservation;
+  const gatedArchive = action === 'archive' && corpusRequiresPreservation(input.case.category);
+  if (preservation !== undefined && !gatedArchive)
+    return yield* corpusChangeError('Preservation applies to completed-workflow and completed-handoff archives.');
   const historicalSubjects = EffectArray.filter(
     input.inventory.records,
     entry => entry.historicalWorkflow === true && mutationUris.includes(entry.uri),
@@ -984,6 +1162,14 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
     Effect.gen(function* () {
       let plan: CorpusChangePlan | undefined = yield* readCorpusChangePlan(config, operationId);
       if (!plan) {
+        if (gatedArchive) {
+          if (preservation === undefined)
+            return yield* corpusChangeError(
+              'A lead archive decision requires an exact preservation memory and recall query.',
+            );
+          const record = yield* checkCorpusPreservation(config, input, preservation, true);
+          yield* verifyCorpusPreservationLexicalRecall(config, record, preservation);
+        }
         const records = yield* readSelected;
         yield* checkProtection(
           config,
@@ -999,8 +1185,20 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
           catch: error =>
             corpusChangeError(error instanceof Error ? error.message : 'The local change failed validation.'),
         });
-        for (const write of planned.plan.writes) {
-          if (write.before === null && (yield* readCorpusResource(config, write.uri)) !== undefined)
+        const writes: CorpusChangePlan['writes'] =
+          workflowArchive && preservation !== undefined
+            ? yield* Effect.forEach(planned.plan.removes, (source, index) =>
+                readReusableWorkflowArchive(config, source).pipe(
+                  Effect.map(reused => reused ?? planned.plan.writes[index]),
+                ),
+              )
+            : planned.plan.writes;
+        for (const write of writes) {
+          if (
+            write.reusedFrom === undefined &&
+            write.before === null &&
+            (yield* readCorpusResource(config, write.uri)) !== undefined
+          )
             return yield* corpusChangeError('The destination was already occupied when the operation was prepared.');
         }
         const originals = planned.provenance?.retainsOriginals
@@ -1025,10 +1223,10 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
             planned.provenance.receipt,
           );
         }
-        plan = planned.plan;
+        plan = {...planned.plan, writes};
         if (planned.provenance?.retainsOriginals) yield* verifyCorpusPlanProvenance(config, plan);
         yield* persistCorpusResource(config, `operation-${operationId}`, stableJson(plan));
-      } else if (completedHandoff) {
+      } else if (completedHandoff && preservation !== undefined) {
         const raw = yield* readCorpusResource(config, target);
         if (raw !== undefined) {
           const record = parseMemoryDocument(target, raw);
@@ -1043,6 +1241,19 @@ export const applyCorpusDecision = Effect.fn('corpusChange.apply')(function* (
         plan,
         (subjects, beforeFirstWrite) =>
           Effect.gen(function* () {
+            if (gatedArchive && (beforeFirstWrite || subjects.length > 0)) {
+              if (preservation !== undefined) {
+                yield* checkCorpusPreservation(config, input, preservation, beforeFirstWrite);
+              } else if (beforeFirstWrite) {
+                return yield* corpusChangeError(
+                  'A lead archive decision requires an exact preservation memory and recall query.',
+                  true,
+                );
+              } else {
+                // An exact archived copy cannot authorize removal of an original that still exists.
+                return yield* corpusChangeError(CORPUS_LEGACY_ARCHIVE_HOLD);
+              }
+            }
             const records = [];
             for (const subject of subjects) {
               const record = parseMemoryDocument(subject.uri, subject.raw);

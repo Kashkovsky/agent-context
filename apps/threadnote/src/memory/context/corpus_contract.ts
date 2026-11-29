@@ -4,6 +4,8 @@ export const CORPUS_MAX_PACKET_BYTES = 16 * 1024;
 export const CORPUS_MAX_OUTPUT_TOKENS = 2_048;
 export const CORPUS_MAX_SECTION_BYTES = 16 * 1024;
 export const CORPUS_MAX_DECISIONS_FILE_BYTES = 512 * 1024;
+export const CORPUS_LEGACY_ARCHIVE_HOLD =
+  'The legacy archive has live sources and no preservation proof. This run cannot accept new proof. Keep the journal and live sources. Use a fresh authorized run after you verify the active preservation memory.';
 
 function boundedText(bytes: number) {
   return Schema.String.check(
@@ -81,10 +83,22 @@ export const CorpusDecisionSchema = Schema.Struct({
   targetUri: Schema.optionalKey(boundedText(4_096)),
   destination: Schema.optionalKey(boundedText(256)),
   sizeException: Schema.optionalKey(boundedText(2_048)),
+  preservation: Schema.optionalKey(
+    Schema.Struct({
+      uri: boundedText(4_096),
+      revision: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+      query: boundedText(1_024),
+    }),
+  ),
 });
 
 export type CorpusDecision = typeof CorpusDecisionSchema.Type;
+export type CorpusPreservation = NonNullable<CorpusDecision['preservation']>;
 export type CorpusSectionEdit = typeof CorpusSection.Type;
+
+export function corpusRequiresPreservation(category: string | undefined): boolean {
+  return category === 'completed-workflow-scaffolding' || category === 'completed-handoff';
+}
 
 export interface CorpusEvidence {
   readonly id: string;

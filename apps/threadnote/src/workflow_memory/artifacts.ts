@@ -307,6 +307,10 @@ export const CurrentHistoricalCloseoutRead = Context.Reference<boolean>('threadn
   defaultValue: () => false,
 });
 
+export const CurrentWorkflowPreserveArchiveSource = Context.Reference<boolean>('threadnote/PreserveArchiveSource', {
+  defaultValue: () => false,
+});
+
 export const readWorkflowArtifact = Effect.fn('workflowMemory.readArtifact')(function* (
   config: RuntimeConfig,
   state: WorkflowJournal,
@@ -827,6 +831,8 @@ export const executeWorkflowOperation = Effect.fn('workflowMemory.executeOperati
             ]);
           if (isArchive) {
             const source = yield* readOptionalResource(config, operation.sourceUri!);
+            if ((yield* CurrentWorkflowPreserveArchiveSource) && source !== undefined)
+              return yield* workflowError('revision-conflict', 'The specification is active. Preserve its original.');
             if (source !== operation.before && !(source === undefined && current === operation.desired))
               return yield* workflowError(
                 'revision-conflict',

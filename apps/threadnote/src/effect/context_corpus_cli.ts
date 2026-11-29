@@ -309,6 +309,7 @@ function outputCorpusStatus(status: Effect.Success<ReturnType<typeof corpusRunSt
   if (status.evidenceNote) lines.push(status.evidenceNote);
   for (const row of status.cases) {
     lines.push(`- ${row.caseId} ${row.kind}${row.category ? ` ${row.category}` : ''} (${row.state})`);
+    if (row.feature) lines.push(`  - Workflow ${row.feature}.`);
     if (
       row.category === 'completed-handoff' ||
       row.category === 'completed-workflow-scaffolding' ||
@@ -317,6 +318,12 @@ function outputCorpusStatus(status: Effect.Success<ReturnType<typeof corpusRunSt
       for (const detail of row.details ?? []) lines.push(`  - ${detail}`);
     }
     for (const link of row.memories) lines.push(`  - ${renderCorpusMemoryLink(link)}`);
+    for (const link of row.preservationCandidates ?? []) {
+      lines.push(`  - Candidate feature memory ${renderCorpusMemoryLink(link)}`);
+    }
+    for (const link of row.specifications ?? []) {
+      lines.push(`  - Protected specification ${renderCorpusMemoryLink(link)}`);
+    }
     for (const link of row.workflowHistory) lines.push(`  - ${renderCorpusMemoryLink(link)}`);
     if (row.proposedDecision)
       lines.push(`  - Model recommendation: ${row.proposedDecision.action}. ${row.proposedDecision.rationale}`);

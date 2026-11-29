@@ -16,10 +16,17 @@ import {withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {SystemInfo} from '@threadnote/platform/system';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {readNativeCorpusWorkflowOwners} from '../../workflow_automation/store.js';
-import {applyCorpusDecision, hasPendingCorpusMutation, readCorpusOperationDestinations} from './corpus_changes.js';
 import {
+  applyCorpusDecision,
+  isCorpusPreservationCandidate,
+  hasPendingCorpusMutation,
+  readCorpusOperationDestinations,
+} from './corpus_changes.js';
+import {
+  CORPUS_LEGACY_ARCHIVE_HOLD,
   CORPUS_MAX_DECISIONS_FILE_BYTES,
   CorpusDecisionSchema,
+  corpusRequiresPreservation,
   type CorpusDecision,
   type CorpusEvidence,
 } from './corpus_contract.js';
@@ -99,6 +106,7 @@ const CorpusInventorySchema = Schema.Struct({
       protected: Schema.Boolean,
       historicalWorkflow: Schema.optionalKey(Schema.Boolean),
       historicalScaffolding: Schema.optionalKey(Schema.Boolean),
+      historicalFeature: Schema.optionalKey(Schema.String),
       handoffCompletionHint: Schema.optionalKey(Schema.String),
       handoffPullProof: Schema.optionalKey(HandoffPullProof),
       handoffLinks: Schema.optionalKey(StringList),
@@ -120,6 +128,10 @@ const CorpusInventorySchema = Schema.Struct({
       details: Schema.optionalKey(StringList),
       category: Schema.optionalKey(Schema.String),
       project: Schema.optionalKey(Schema.String),
+      feature: Schema.optionalKey(Schema.String),
+      specifications: Schema.optionalKey(
+        Schema.Array(Schema.Struct({uri: Schema.String, revision: Digest})).check(Schema.isMaxLength(8)),
+      ),
       sourcePath: Schema.optionalKey(Schema.String),
       citationId: Schema.optionalKey(Schema.String),
       releaseProof: Schema.optionalKey(Schema.Struct({tag: Schema.String, commit: Schema.String})),
@@ -425,7 +437,7 @@ export const auditCorpusRun = Effect.fn('corpus.audit')(function* (
     id,
     Effect.gen(function* () {
       let run = yield* readCorpusRun(config, id);
-      if (run.inFlight) return yield* runError(corpusRecoveryInstruction(id));
+      if (run.inFlight) return yield* runError(corpusRecoveryInstruction(run));
       let continuation = refresh ? undefined : run.inventory?.continuation;
       let restarted = false;
       const deadline = (yield* Clock.currentTimeMillis) + AUDIT_DRAIN_LIMIT.elapsedMs;
@@ -502,8 +514,16 @@ function corpusDecisionKey(decision: CorpusDecision) {
   return `${attemptKey(decision.caseId, decision.evidenceRevision)}:${sha256HexSync(JSON.stringify(decision))}`;
 }
 
-function corpusRecoveryInstruction(id: string) {
-  return `A private change needs recovery. Run threadnote context corpus apply --run ${id} --json before refreshing the audit.`;
+function corpusRecoveryInstruction(run: CorpusRun) {
+  const decisionKey = run.inFlight && corpusDecisionKey(run.inFlight);
+  if (
+    EffectArray.some(
+      run.results,
+      result => result.decisionKey === decisionKey && result.detail === CORPUS_LEGACY_ARCHIVE_HOLD,
+    )
+  )
+    return CORPUS_LEGACY_ARCHIVE_HOLD;
+  return `A private change needs recovery. Run threadnote context corpus apply --run ${run.id} --json before refreshing the audit.`;
 }
 
 function resultCaseKey(result: CorpusRun['results'][number]) {
@@ -522,10 +542,6 @@ function automaticCorpusDecisions(candidate: CorpusCase): readonly CorpusDecisio
   }
   if (candidate.kind === 'move' && candidate.destination)
     return [{...base, action: 'move', destination: candidate.destination}];
-  if (candidate.kind === 'health' && candidate.category === 'completed-handoff')
-    return [{...base, action: 'archive', targetUri: candidate.uris[0]}];
-  if (candidate.kind === 'health' && candidate.category === 'completed-workflow-scaffolding')
-    return [{...base, action: 'archive'}];
   if (candidate.kind === 'health' && candidate.category === 'handoff-completion-unverified')
     return [
       {...base, action: 'defer', rationale: candidate.details?.[0] ?? 'Exact completion evidence is unavailable.'},
@@ -836,9 +852,21 @@ export const applyCorpusRun = Effect.fn('corpus.apply')(function* (
         ),
       );
       const isWorkflowArchive = (candidate: CorpusCase) => candidate.category === 'completed-workflow-scaffolding';
+      const isOrdinaryHandoff = (candidate: CorpusCase) =>
+        candidate.category === 'completed-handoff' && candidate.feature === undefined;
       const workflowArchives = EffectArray.filter(inventory.cases, isWorkflowArchive);
-      const otherCases = EffectArray.filter(inventory.cases, candidate => !isWorkflowArchive(candidate));
-      for (const candidate of [...workflowArchives, ...otherCases]) {
+      const ordinaryHandoffs = EffectArray.filter(inventory.cases, isOrdinaryHandoff);
+      const otherCases = EffectArray.filter(
+        inventory.cases,
+        candidate => !isWorkflowArchive(candidate) && !isOrdinaryHandoff(candidate),
+      );
+      const ordinarySurvivors = new Set<string>();
+      for (const candidate of ordinaryHandoffs) {
+        const previous = existingLead.get(attemptKey(candidate.id, candidate.revision));
+        if (previous?.preservation !== undefined && completed.has(corpusDecisionKey(previous)))
+          ordinarySurvivors.add(previous.preservation.uri);
+      }
+      for (const candidate of [...workflowArchives, ...ordinaryHandoffs, ...otherCases]) {
         if (rejected.has(candidate.id)) continue;
         const key = attemptKey(candidate.id, candidate.revision);
         // All worker outcomes are recommendations. Exact operations use the CLI's own authority.
@@ -878,6 +906,33 @@ export const applyCorpusRun = Effect.fn('corpus.apply')(function* (
         for (const decision of decisions) {
           const decisionKey = corpusDecisionKey(decision);
           if (completed.has(decisionKey)) continue;
+          if (
+            decision.action !== 'keep' &&
+            decision.action !== 'defer' &&
+            decision.action !== 'propose-publication' &&
+            EffectArray.some(
+              decision.action === 'consolidate' || isWorkflowArchive(candidate)
+                ? candidate.uris
+                : [decision.targetUri ?? candidate.uris[0]],
+              uri => ordinarySurvivors.has(uri),
+            )
+          ) {
+            run = yield* executeCorpusAction(
+              config,
+              run,
+              inventory,
+              candidate,
+              {
+                caseId: candidate.id,
+                evidenceRevision: candidate.revision,
+                action: 'defer',
+                support: [],
+                rationale: 'This change affects a memory that preserves an archived handoff in this run.',
+              },
+              [],
+            );
+            continue;
+          }
           if (selected && existingLead.get(key) !== decision) {
             existingLead.set(key, decision);
             run = {...run, leadDecisions: [...existingLead.values()]};
@@ -885,6 +940,12 @@ export const applyCorpusRun = Effect.fn('corpus.apply')(function* (
           }
           run = yield* executeCorpusAction(config, run, inventory, candidate, decision, evidence);
           if (run.inFlight) return run;
+          if (
+            isOrdinaryHandoff(candidate) &&
+            decision.preservation !== undefined &&
+            run.results.at(-1)?.status === 'applied'
+          )
+            ordinarySurvivors.add(decision.preservation.uri);
         }
       }
       return run;
@@ -1009,14 +1070,37 @@ export const corpusRunStatus = Effect.fn('corpus.status')(function* (
           {concurrency: 4},
         );
         const workflowHistory = yield* corpusResultHistory(config, results).pipe(Effect.orElseSucceed(() => []));
+        const preservationCandidates =
+          selectedCase && inventory && corpusRequiresPreservation(candidate.category)
+            ? yield* Effect.forEach(
+                EffectArray.filter(inventory.records, record =>
+                  isCorpusPreservationCandidate(config, candidate, record, recordsByUri.get(candidate.uris[0])?.topic),
+                ).slice(0, 8),
+                record =>
+                  resolveCorpusMemoryLink(config, record.uri, record.title).pipe(
+                    Effect.map(link => ({...link, uri: record.uri, revision: record.contentHash})),
+                  ),
+              )
+            : undefined;
+        const specifications =
+          selectedCase && candidate.specifications
+            ? yield* Effect.forEach(candidate.specifications, spec =>
+                resolveCorpusMemoryLink(config, spec.uri, recordsByUri.get(spec.uri)?.title).pipe(
+                  Effect.map(link => ({...link, ...spec})),
+                ),
+              )
+            : undefined;
         return {
           caseId: candidate.id,
           kind: candidate.kind,
           evidenceRevision: candidate.revision,
           category: candidate.category,
+          feature: candidate.feature,
           destination: candidate.destination,
           details: candidate.details && EffectArray.map(candidate.details, corpusReportDetail),
           memories,
+          preservationCandidates,
+          specifications,
           workflowHistory,
           proposedDecision: attempt?.result?.decision && {
             ...attempt.result.decision,
@@ -1072,7 +1156,7 @@ export const corpusRunStatus = Effect.fn('corpus.status')(function* (
     recovery: run.inFlight && {
       caseId: run.inFlight.caseId,
       evidenceRevision: run.inFlight.evidenceRevision,
-      instruction: corpusRecoveryInstruction(id),
+      instruction: corpusRecoveryInstruction(run),
     },
     auditContinuation: Boolean(inventory?.continuation),
     records: inventory?.records.length ?? 0,

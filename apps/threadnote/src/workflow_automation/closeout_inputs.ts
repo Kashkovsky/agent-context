@@ -20,6 +20,7 @@ import {
   AuthoringReferenceSchema,
   AuthoringRootSchema,
   decodeAuthoringArtifact,
+  nativeSpecArtifacts,
   type NativeAuthoringCall,
 } from './authoring_artifacts.js';
 import {nativeWorkflowError} from './memory.js';
@@ -201,7 +202,11 @@ export const loadNativeCloseoutInputs = Effect.fn('workflowAutomation.closeout.l
       catch: nativeWorkflowError,
     });
     if (!validation.ready) return yield* fail('Stored authoring approval or readiness evidence is incomplete.');
-    return {document, root, journal: originalJournal.state, pin};
+    const specificationIds = new Set(
+      EffectArray.map(nativeSpecArtifacts(original.state.runId, original.state.operations), item => item.memoryId),
+    );
+    if (kind === 'spec') specificationIds.add(pin.root.memoryId);
+    return {document, root, journal: originalJournal.state, pin, specificationIds};
   });
   const loadedPlan = yield* load(cycle.plan.source, 'plan');
   const plan = loadedPlan.document;
@@ -226,6 +231,7 @@ export const loadNativeCloseoutInputs = Effect.fn('workflowAutomation.closeout.l
       if (
         artifact.state !== 'active' ||
         artifact.sourceRunId !== original.pin.binding.runId ||
+        original.specificationIds.has(artifact.memoryId) ||
         !Effect2.pipe(artifact.role, EffectString.startsWith('authoring-'))
       )
         continue;

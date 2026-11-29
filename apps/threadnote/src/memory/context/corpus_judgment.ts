@@ -21,6 +21,7 @@ import {
   CORPUS_MAX_OUTPUT_TOKENS,
   CORPUS_MAX_PACKET_BYTES,
   CorpusWorkerDecisionSchema,
+  corpusRequiresPreservation,
   corpusWorkerGrammar,
   decodeCorpusDecision,
   type CorpusDecision,
@@ -288,6 +289,7 @@ export function validateCorpusDecision(
 ): CorpusDecision | undefined {
   try {
     const decision = decodeCorpusDecision(input);
+    const query = decision.preservation === undefined ? undefined : EffectString.trim(decision.preservation.query);
     if (
       decision.caseId !== candidate.id ||
       decision.evidenceRevision !== candidate.revision ||
@@ -297,6 +299,15 @@ export function validateCorpusDecision(
     )
       return undefined;
     const supportIds = new Set(EffectArray.map(evidence, fragment => fragment.id));
+    if (
+      decision.preservation !== undefined &&
+      (decision.action !== 'archive' ||
+        !corpusRequiresPreservation(candidate.category) ||
+        query === undefined ||
+        scrubberBlocker(query) ||
+        redactSensitiveText(query) !== query)
+    )
+      return undefined;
     const edits = decision.sectionEdits ?? [];
     const needsEdit = decision.action === 'rewrite' || decision.action === 'consolidate';
     if (needsEdit && !edits.length) return undefined;
@@ -311,7 +322,9 @@ export function validateCorpusDecision(
       )
     )
       return undefined;
-    return decision;
+    return query === undefined || decision.preservation === undefined
+      ? decision
+      : {...decision, preservation: {...decision.preservation, query}};
   } catch {
     return undefined;
   }

@@ -41,6 +41,7 @@ const Write = Schema.Struct({
   uri: Schema.String,
   before: Schema.NullOr(Digest),
   content: Schema.String,
+  reusedFrom: Schema.optionalKey(Digest),
 });
 const ChangePlanSchema = Schema.Struct({
   version: Schema.Literal(1),
@@ -272,6 +273,49 @@ function workflowArchiveProofName(uri: string, revision: string) {
   return `workflow-archive-${sha256HexSync(JSON.stringify([uri, revision]))}`;
 }
 
+function readVerifiedWorkflowArchiveDestination(
+  config: RuntimeConfig,
+  plan: CorpusChangePlan,
+  source: CorpusChangePlan['removes'][number],
+) {
+  return Effect.gen(function* () {
+    const {uri, hash, memoryId} = source;
+    if (
+      !memoryId ||
+      !EffectArray.some(plan.removes, item => item.uri === uri && item.hash === hash && item.memoryId === memoryId)
+    )
+      return undefined;
+    for (const write of plan.writes) {
+      if (write.before !== null || !isExactPrivateMemoryUri(config, write.uri)) continue;
+      const archived = parseMemoryDocument(write.uri, write.content);
+      if (
+        archived?.metadata.status === 'archived' &&
+        archived.metadata.visibility === 'personal' &&
+        archived.metadata.archivedFrom === uri &&
+        archived.metadata.memoryId === memoryId
+      )
+        return (yield* readCorpusResource(config, write.uri)) === write.content ? write : undefined;
+    }
+    return undefined;
+  });
+}
+
+const unavailablePriorArchive =
+  'A prior archive proof no longer verifies its exact archive copy. Keep the live source.';
+
+export const readReusableWorkflowArchive = Effect.fn('corpusChange.readReusableWorkflowArchive')(function* (
+  config: RuntimeConfig,
+  source: CorpusChangePlan['removes'][number],
+) {
+  const pointer = corpusPrivateUri(config, workflowArchiveProofName(source.uri, source.hash));
+  const id = yield* readCorpusResource(config, pointer, 64);
+  if (id === undefined) return;
+  const plan = Schema.is(Digest)(id) ? yield* readCorpusChangePlan(config, id) : undefined;
+  const write = plan && (yield* readVerifiedWorkflowArchiveDestination(config, plan, source));
+  if (!write || write.reusedFrom !== undefined) return yield* corpusChangeError(unavailablePriorArchive, true);
+  return {...write, reusedFrom: id};
+});
+
 /** Read exact retired bytes for an owned workflow receipt, only while its archive remains verified. */
 export const readCorpusArchivedWorkflowOriginal = Effect.fn('corpusChange.readArchivedWorkflowOriginal')(function* (
   config: RuntimeConfig,
@@ -293,26 +337,10 @@ export const readCorpusArchivedWorkflowOriginal = Effect.fn('corpusChange.readAr
   const operation = yield* readCorpusResource(config, corpusPrivateUri(config, name), 64);
   if (operation === undefined || !/^[0-9a-f]{64}$/u.test(operation)) return;
   const plan = yield* readCorpusChangePlan(config, operation);
-  if (
-    !plan ||
-    !EffectArray.some(plan.removes, item => item.uri === uri && item.hash === revision && item.memoryId === memoryId)
-  )
-    return;
-  for (const write of plan.writes) {
-    if (write.before !== null || !isExactPrivateMemoryUri(config, write.uri)) continue;
-    const archived = parseMemoryDocument(write.uri, write.content);
-    if (
-      archived?.metadata.status !== 'archived' ||
-      archived.metadata.visibility !== 'personal' ||
-      archived.metadata.archivedFrom !== uri ||
-      archived.metadata.memoryId !== memoryId
-    )
-      continue;
-    if ((yield* readCorpusResource(config, write.uri)) !== write.content) return;
-    const original = yield* readCorpusOriginal(config, source);
-    if (original === undefined || (yield* live) !== undefined || (yield* generation) !== before) return;
-    return original;
-  }
+  if (!plan || !(yield* readVerifiedWorkflowArchiveDestination(config, plan, {uri, hash: revision, memoryId}))) return;
+  const original = yield* readCorpusOriginal(config, source);
+  if (original === undefined || (yield* live) !== undefined || (yield* generation) !== before) return;
+  return original;
 });
 
 export const readCorpusChangePlan = Effect.fn('corpusChange.readPlan')(function* (
@@ -588,10 +616,15 @@ export function replayCorpusChange<E, R>(
         // An interrupted copy is safe to resume only when it has the exact planned bytes.
         const pendingWrites: ResourceStoreMutation[] = [];
         const presentWrites: CorpusChangePlan['writes'][number][] = [];
+        let reusedArchiveChanged = false;
         for (const write of plan.writes) {
           const current = yield* read(write.uri);
           if (current === write.content) {
             presentWrites.push(write);
+            continue;
+          }
+          if (write.reusedFrom !== undefined) {
+            reusedArchiveChanged = true;
             continue;
           }
           if ((current === undefined ? null : sha256HexSync(current)) !== write.before)
@@ -603,6 +636,17 @@ export function replayCorpusChange<E, R>(
             options: write.before === null ? {mode: 'create'} : {mode: 'replace', expectedFingerprint: write.before},
           });
         }
+        let beforeFirstWrite = !EffectArray.some(presentWrites, entry => entry.reusedFrom === undefined);
+        if (
+          beforeFirstWrite &&
+          workflowArchive &&
+          EffectArray.some(plan.writes, entry => entry.reusedFrom !== undefined)
+        ) {
+          for (const source of plan.removes) {
+            if ((yield* read(source.uri)) === undefined) beforeFirstWrite = false;
+          }
+        }
+        if (reusedArchiveChanged) return yield* corpusChangeError(unavailablePriorArchive, beforeFirstWrite);
         // A missing source is evidence of replay only when every destination already exists.
         if (pendingWrites.length > 0) {
           for (const entry of plan.removes) {
@@ -628,14 +672,33 @@ export function replayCorpusChange<E, R>(
         }
         if (singleBatch) {
           const proofWrites: ResourceStoreMutation[] = [];
+          const reusedArchives: {
+            source: CorpusChangePlan['removes'][number];
+            write: CorpusChangePlan['writes'][number];
+          }[] = [];
           if (workflowArchive) {
-            for (const {uri, hash} of plan.removes) {
-              const proofUri = corpusPrivateUri(config, workflowArchiveProofName(uri, hash));
+            for (const source of plan.removes) {
+              const proofUri = corpusPrivateUri(config, workflowArchiveProofName(source.uri, source.hash));
+              const reused = Option.getOrUndefined(
+                EffectArray.findFirst(
+                  plan.writes,
+                  write =>
+                    write.reusedFrom !== undefined &&
+                    parseMemoryDocument(write.uri, write.content)?.metadata.archivedFrom === source.uri,
+                ),
+              );
+              if (reused !== undefined) {
+                reusedArchives.push({source, write: reused});
+                continue;
+              }
               const current = yield* readCorpusResource(config, proofUri, 64);
               if (current === undefined) {
                 proofWrites.push({type: 'write', uri: proofUri, content: plan.id, options: {mode: 'create'}});
               } else if (current !== plan.id) {
-                return yield* corpusChangeError('The exact workflow archive proof has a different operation.');
+                return yield* corpusChangeError(
+                  'The exact workflow archive proof has a different operation. Refresh this case.',
+                  beforeFirstWrite,
+                );
               }
             }
           }
@@ -644,8 +707,19 @@ export function replayCorpusChange<E, R>(
             location,
             [...pendingWrites, ...proofWrites, ...pendingRemoves],
             Effect.gen(function* () {
-              yield* validateCurrent(presentWrites.length === 0);
+              yield* validateCurrent(beforeFirstWrite);
               yield* verifyOutputs(presentWrites);
+              for (const {source, write} of reusedArchives) {
+                const prior = yield* readReusableWorkflowArchive(config, source).pipe(
+                  Effect.mapError(() => corpusChangeError(unavailablePriorArchive, beforeFirstWrite)),
+                );
+                if (
+                  prior?.uri !== write.uri ||
+                  prior.reusedFrom !== write.reusedFrom ||
+                  prior.content !== write.content
+                )
+                  return yield* corpusChangeError(unavailablePriorArchive, beforeFirstWrite);
+              }
             }),
           );
         } else {

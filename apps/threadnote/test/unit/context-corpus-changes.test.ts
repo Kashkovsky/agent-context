@@ -14,27 +14,40 @@ import {
   memoryHasPrivateEvidenceProvenance,
 } from '@threadnote/memory/code/citation-policy';
 import {corpusProvenanceBodyHash} from '@threadnote/memory/consolidation';
-import {formatMemoryDocument, parseMemoryDocument, type MemoryMetadata} from '@threadnote/memory/document';
+import {
+  formatMemoryDocument,
+  memoryArchiveBody,
+  memoryArchiveMetadata,
+  parseMemoryDocument,
+  type MemoryMetadata,
+} from '@threadnote/memory/document';
 import {selectMemoryMarkdownSection} from '@threadnote/memory/read/projection';
 import {CommandExecutor} from '@threadnote/platform/command';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {ResourceRecallInvalidation} from '@threadnote/store/resource/recall-invalidation';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
-import {applyCorpusDecision, hasPendingCorpusMutation} from '../../src/memory/context/corpus_changes.js';
+import {
+  applyCorpusDecision,
+  hasPendingCorpusMutation,
+  isCorpusPreservationCandidate,
+} from '../../src/memory/context/corpus_changes.js';
 import {validateCorpusDraft} from '../../src/memory/context/corpus_draft.js';
 import {
   corpusChangeError,
   corpusPrivateUri,
+  persistCorpusResource,
   persistCorpusWorkflowHistoryIndex,
   readCorpusCitationProvenance,
   readCorpusResource,
+  readReusableWorkflowArchive,
   readCorpusWorkflowHistoryIndex,
   readCorpusWorkflowHistoryLink,
   replayCorpusChange,
   retainCorpusOriginal,
 } from '../../src/memory/context/corpus_change_journal.js';
 import type {CorpusCase, CorpusInventory, CorpusRecord} from '../../src/memory/context/corpus_inventory.js';
+import {stableJson} from '../../src/workflow_memory/protocol.js';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 
@@ -172,6 +185,165 @@ effectIt.effect('archives duplicate sources independently and replays the exact 
       memoryId: second.memoryId,
       status: 'archived',
     });
+  }).pipe(provide),
+);
+
+effectIt.effect('accepts only the original native feature topic location as a preservation candidate', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const source = yield* f.seed('scaffolding', 'The completed work followed the archive design.');
+    const survivor = yield* f.seed('feature', 'The feature preserves exact history.');
+    const {case: selected} = f.createInput('health', [source]);
+    const candidate = {...selected, category: 'completed-workflow-scaffolding', feature: 'repo/feature'};
+    expect(isCorpusPreservationCandidate(f.config, candidate, survivor)).toBe(true);
+    expect(isCorpusPreservationCandidate(f.config, candidate, {...survivor, topic: 'feature-v2'})).toBe(false);
+    const parallelUri = `${survivor.uri}.copy.md`;
+    expect(isCorpusPreservationCandidate(f.config, candidate, {...survivor, uri: parallelUri})).toBe(false);
+    expect(isCorpusPreservationCandidate(f.config, candidate, {...survivor, status: 'archived'})).toBe(false);
+  }).pipe(provide),
+);
+
+effectIt.effect('keeps live originals when a legacy workflow archive has only copied its destinations', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const source = yield* f.seed('scaffolding', 'The workflow completed its plan.');
+    const selected = {...source, historicalWorkflow: true, historicalScaffolding: true};
+    const input = f.createInput('health', [selected]);
+    const candidate = {...input.case, category: 'completed-workflow-scaffolding'};
+    const decision = {
+      caseId: candidate.id,
+      evidenceRevision: candidate.revision,
+      action: 'archive' as const,
+      support: [],
+      rationale: 'Exact inventory evidence.',
+    };
+    const original = (yield* readCorpusResource(f.config, source.uri))!;
+    const record = parseMemoryDocument(source.uri, original)!;
+    const id = sha256HexSync(stableJson([input.runId, candidate.id, candidate.revision, decision]));
+    const archiveName = EffectString.slice(0, 24)(sha256HexSync(id + source.uri));
+    const archivedUri = `threadnote://user/tester/memories/durable/archived/repo/corpus-${archiveName}.md`;
+    const metadata = memoryArchiveMetadata(record.metadata, {
+      archivedFrom: source.uri,
+      sourceAgentClient: 'threadnote',
+      timestamp: '2026-01-02T00:00:00.000Z',
+    });
+    const content = formatMemoryDocument('MEMORY', metadata, memoryArchiveBody(record.body));
+    const subject = {uri: source.uri, hash: source.contentHash, memoryId: source.memoryId};
+    const proofName = `workflow-archive-${sha256HexSync(JSON.stringify([source.uri, source.contentHash]))}`;
+    yield* retainCorpusOriginal(f.config, source.uri, original);
+    yield* f.store.write(f.location, archivedUri, content, {mode: 'create'});
+    yield* persistCorpusResource(f.config, proofName, id);
+    yield* persistCorpusResource(
+      f.config,
+      `operation-${id}`,
+      stableJson({
+        version: 1,
+        id,
+        inputs: [subject],
+        writes: [{uri: archivedUri, before: null, content}],
+        removes: [subject],
+      }),
+    );
+    const apply = applyCorpusDecision(f.config, {...input, case: candidate, decision});
+    expect(yield* Effect.flip(apply)).toMatchObject({
+      message: expect.stringContaining('live sources and no preservation proof'),
+    });
+    expect(yield* readCorpusResource(f.config, source.uri)).toBe(original);
+    const retained = yield* readReusableWorkflowArchive(f.config, subject);
+    expect(retained?.uri).toBe(archivedUri);
+    yield* replayCorpusChange(
+      f.config,
+      {
+        version: 1,
+        id: sha256HexSync('fresh reviewed operation'),
+        inputs: [subject],
+        writes: [retained!],
+        removes: [subject],
+      },
+      () => Effect.void,
+      true,
+      true,
+    );
+    expect(yield* readCorpusResource(f.config, archivedUri)).toBe(content);
+    expect(yield* readCorpusResource(f.config, corpusPrivateUri(f.config, proofName))).toBe(id);
+    expect(yield* apply).toMatchObject({status: 'applied', uris: [archivedUri]});
+  }).pipe(provide),
+);
+
+effectIt.effect('rechecks the linked specification inside the canonical archive fence', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const source = yield* f.seed('scaffolding', 'The workflow completed its plan.');
+    const spec = yield* f.seed('specification', 'The approved specification keeps the full user contract.');
+    const wrong = yield* f.seed('other', 'The feature describes the retry mechanism.');
+    const survivor = yield* f.seed('feature', 'The feature describes the retry mechanism.', {references: [spec.uri]});
+    const selected = {...source, historicalWorkflow: true, historicalScaffolding: true};
+    const base = f.createInput('health', [selected]);
+    const candidate = {
+      ...base.case,
+      category: 'completed-workflow-scaffolding',
+      feature: 'repo/feature',
+      specifications: [{uri: spec.uri, revision: spec.contentHash}],
+    };
+    const input = {
+      ...base,
+      case: candidate,
+      inventory: {...base.inventory, records: [selected, spec, survivor, wrong]},
+    };
+    const decisionFor = (record: CorpusRecord) => ({
+      caseId: candidate.id,
+      evidenceRevision: candidate.revision,
+      action: 'archive' as const,
+      support: [],
+      rationale: 'Preserve the approved specification and the durable design.',
+      preservation: {uri: record.uri, revision: record.contentHash, query: 'retry mechanism'},
+    });
+    const withoutLink = {...candidate, specifications: [{uri: wrong.uri, revision: wrong.contentHash}]};
+    const decision = decisionFor(survivor);
+    expect(yield* Effect.flip(applyCorpusDecision(f.config, {...input, case: withoutLink, decision}))).toMatchObject({
+      message: expect.stringContaining('must link each pinned specification'),
+    });
+    const original = (yield* readCorpusResource(f.config, source.uri))!;
+    const record = parseMemoryDocument(source.uri, original)!;
+    const id = sha256HexSync(stableJson([input.runId, candidate.id, candidate.revision, decision]));
+    const archiveName = EffectString.slice(0, 24)(sha256HexSync(id + source.uri));
+    const archivedUri = `threadnote://user/tester/memories/durable/archived/repo/corpus-${archiveName}.md`;
+    const metadata = memoryArchiveMetadata(record.metadata, {
+      archivedFrom: source.uri,
+      sourceAgentClient: 'threadnote',
+      timestamp: '2026-01-02T00:00:00.000Z',
+    });
+    const content = formatMemoryDocument('MEMORY', metadata, memoryArchiveBody(record.body));
+    const subject = {uri: source.uri, hash: source.contentHash, memoryId: source.memoryId};
+    yield* retainCorpusOriginal(f.config, source.uri, original);
+    yield* persistCorpusResource(
+      f.config,
+      `operation-${id}`,
+      stableJson({
+        version: 1,
+        id,
+        inputs: [subject],
+        writes: [{uri: archivedUri, before: null, content}],
+        removes: [subject],
+      }),
+    );
+    const failure = yield* Effect.flip(
+      applyCorpusDecision(f.config, {...input, decision}).pipe(
+        Effect.provideService(ResourceStore, {
+          ...f.store,
+          mutateChecked: (location, changes, check) =>
+            f.store
+              .remove(location, spec.uri, {expectedFingerprint: spec.contentHash})
+              .pipe(Effect.andThen(f.store.mutateChecked(location, changes, check))),
+        }),
+      ),
+    );
+    expect(failure).toMatchObject({
+      message: expect.stringContaining('exact active specification changed'),
+      staleBeforeWrite: true,
+    });
+    expect(yield* readCorpusResource(f.config, source.uri)).toBe(original);
+    expect(yield* readCorpusResource(f.config, archivedUri)).toBeUndefined();
   }).pipe(provide),
 );
 

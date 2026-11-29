@@ -23,6 +23,7 @@ import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {decodeBoundedWorkflowJson, encodeBoundedWorkflowJson} from '../workflow_memory/journal_codec.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {CurrentWorkflowReadCache, immutableWorkflowImage} from '../workflow_memory/read_cache.js';
+import {nativeSpecArtifacts} from './authoring_artifacts.js';
 import {decodeCloseoutImage, decodeJournal} from './closeout_journal.js';
 import {nativeCycleLatestSnapshot, type NativeCycleRuntime} from '@threadnote/workflow-automations/cycle-runtime';
 import * as EffectString from 'effect/String';
@@ -167,7 +168,8 @@ interface CorpusNativeOwners {
   readonly ids: ReadonlySet<string>;
   readonly historicalUris: ReadonlySet<string>;
   readonly historicalIds: ReadonlySet<string>;
-  readonly historicalScaffolding: ReadonlyMap<string, readonly CorpusScaffoldingArtifact[]>;
+  readonly historicalArtifacts: ReadonlyMap<string, readonly CorpusHistoricalArtifact[]>;
+  readonly specifications: ReadonlyMap<string, readonly CorpusSpecificationPin[]>;
   readonly activeFamilies: ReadonlyMap<string, ReadonlySet<string>>;
   readonly knownFeatures: ReadonlySet<string>;
   readonly activeRunIds: ReadonlySet<string>;
@@ -187,16 +189,26 @@ interface CorpusNativeOwnerSummary {
   readonly delivery: readonly CorpusPhaseDelivery[];
   readonly uris: ReadonlySet<string>;
   readonly ids: ReadonlySet<string>;
-  readonly closeoutUris: ReadonlySet<string>;
-  readonly closeoutIds: ReadonlySet<string>;
-  readonly scaffolding: readonly CorpusScaffoldingArtifact[];
+  readonly retainedUris: ReadonlySet<string>;
+  readonly retainedIds: ReadonlySet<string>;
+  readonly artifacts: readonly CorpusHistoricalArtifact[];
+  readonly specifications: readonly CorpusSpecificationPin[];
 }
 
-interface CorpusScaffoldingArtifact {
+interface CorpusSpecificationPin {
+  readonly uri: string;
+  readonly memoryId: string;
+  readonly revision: string;
+  readonly artifacts?: readonly {readonly uri: string; readonly memoryId: string; readonly revision: string}[];
+}
+
+interface CorpusHistoricalArtifact {
   readonly uri: string;
   readonly memoryId: string;
   readonly revision: string;
   readonly sourceSessionId: string;
+  readonly feature: string;
+  readonly scaffolding: boolean;
 }
 
 export interface CorpusPhaseDelivery {
@@ -360,8 +372,9 @@ function summarizeCorpusOwnership(
 ): CorpusNativeOwnerSummary {
   const uris = new Set<string>();
   const ids = new Set<string>();
-  const closeoutUris = new Set<string>();
-  const closeoutIds = new Set<string>();
+  const retainedUris = new Set<string>();
+  const retainedIds = new Set<string>();
+  const specifications = new Map<string, CorpusSpecificationPin>();
   const latestArtifacts = new Map<string, NativeWorkflowState['operations'][number]>();
   const pinUri = (uri: string) => {
     uris.add(uri);
@@ -372,14 +385,25 @@ function summarizeCorpusOwnership(
     pinUri(reference.uri);
     ids.add(reference.memoryId);
   };
+  const retainSpecification = ({uri, memoryId, revision, artifacts}: CorpusSpecificationPin) => {
+    pin({uri, memoryId});
+    retainedUris.add(uri);
+    retainedIds.add(memoryId);
+    specifications.set(`${uri}\n${revision}`, {
+      uri,
+      memoryId,
+      revision,
+      ...(artifacts === undefined ? {} : {artifacts}),
+    });
+  };
   for (const operation of operations) {
     if (operation.artifact !== undefined) {
       pin(operation.artifact);
       latestArtifacts.set(operation.artifact.uri, operation);
       if (EffectString.startsWith('closeout-')(operation.intent.role)) {
         // Task views verify these outputs against their live canonical receipts.
-        closeoutUris.add(operation.artifact.uri);
-        closeoutIds.add(operation.artifact.memoryId);
+        retainedUris.add(operation.artifact.uri);
+        retainedIds.add(operation.artifact.memoryId);
       }
     }
     if (operation.intent.uri !== undefined) pinUri(operation.intent.uri);
@@ -393,32 +417,57 @@ function summarizeCorpusOwnership(
   if (state.cycle !== undefined) {
     for (const plan of [state.cycle.state.plan, ...state.cycle.plans]) {
       pin(plan.source.root);
-      if (plan.spec !== undefined) pin(plan.spec.root);
+      if (plan.spec !== undefined) retainSpecification(plan.spec.root);
       if (plan.decisions !== undefined) pin(plan.decisions);
       if (plan.completion?.root !== undefined) pin(plan.completion.root);
-      if (plan.completion?.specRoot !== undefined) pin(plan.completion.specRoot);
+      if (plan.completion?.specRoot !== undefined) retainSpecification(plan.completion.specRoot);
     }
     for (const admission of state.cycle.historicalAdmissions ?? []) {
       for (const uri of admission.evidenceRefs) pinUri(uri);
     }
   }
+  for (const artifact of nativeSpecArtifacts(state.runId, operations)) {
+    retainedUris.add(artifact.uri);
+    retainedIds.add(artifact.memoryId);
+  }
   const latestPlan = EffectArray.findLast(
     operations,
     operation => operation.status === 'verified' && operation.intent.artifactKey === 'author-root-plan',
   );
-  const scaffolding = EffectArray.flatMap([...latestArtifacts.values()], operation => {
+  const latestSpec = Option.getOrUndefined(
+    EffectArray.findLast(
+      operations,
+      operation => operation.status === 'verified' && operation.intent.artifactKey === 'author-root-spec',
+    ),
+  )?.artifact;
+  if (latestSpec !== undefined) {
+    const artifacts = nativeSpecArtifacts(state.runId, operations, latestSpec);
+    const {uri, memoryId, revision} = latestSpec;
+    retainSpecification({
+      uri,
+      memoryId,
+      revision,
+      ...(artifacts.length > 0
+        ? {
+            artifacts: EffectArray.map(artifacts, ({uri, memoryId, revision}) => ({uri, memoryId, revision})),
+          }
+        : {}),
+    });
+  }
+  const feature = state.project + '/' + state.featureId;
+  const artifacts = EffectArray.flatMap([...latestArtifacts.values()], operation => {
     const {artifact, intent, status} = operation;
-    return status === 'verified' &&
-      artifact?.state === 'active' &&
-      artifact.storageKind === 'durable' &&
-      intent.sourceRunId === state.runId &&
-      /^(?:authoring-child|authoring-history|authoring-root)$/u.test(intent.role)
+    return status === 'verified' && artifact?.state === 'active' && intent.sourceRunId === state.runId
       ? [
           {
             uri: artifact.uri,
             memoryId: artifact.memoryId,
             revision: artifact.revision,
             sourceSessionId: 'native-v1-' + state.runId,
+            feature,
+            scaffolding:
+              artifact.storageKind === 'durable' &&
+              /^(?:authoring-child|authoring-context|authoring-history|authoring-root)$/u.test(intent.role),
           },
         ]
       : [];
@@ -454,7 +503,7 @@ function summarizeCorpusOwnership(
   return {
     signature,
     project: state.project,
-    feature: state.project + '/' + state.featureId,
+    feature,
     family: state.naming ? workflowFamilyStem(state.naming) : 'workflow-' + state.bindingId,
     pending:
       closeoutPending ||
@@ -465,9 +514,10 @@ function summarizeCorpusOwnership(
     delivery,
     uris,
     ids,
-    closeoutUris,
-    closeoutIds,
-    scaffolding,
+    retainedUris,
+    retainedIds,
+    artifacts,
+    specifications: [...specifications.values()],
   };
 }
 
@@ -564,7 +614,8 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
   const ids = new Set<string>();
   const historicalUris = new Set<string>();
   const historicalIds = new Set<string>();
-  const historicalScaffolding = new Map<string, CorpusScaffoldingArtifact[]>();
+  const historicalArtifacts = new Map<string, CorpusHistoricalArtifact[]>();
+  const specifications = new Map<string, CorpusSpecificationPin[]>();
   const activeFamilies = new Map<string, Set<string>>();
   const knownFeatures = new Set<string>();
   const activeRunIds = new Set<string>();
@@ -575,7 +626,8 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
     ids,
     historicalUris,
     historicalIds,
-    historicalScaffolding,
+    historicalArtifacts,
+    specifications,
     activeFamilies,
     knownFeatures,
     activeRunIds,
@@ -655,6 +707,11 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
       corpusNativeCachedReferences += references;
     }
     knownFeatures.add(summary.feature);
+    if (summary.specifications.length > 0) {
+      const known = specifications.get(summary.feature) ?? [];
+      known.push(...summary.specifications);
+      specifications.set(summary.feature, known);
+    }
     if (active.has(summary.feature)) activeRunIds.add(runId);
     const onMain =
       !active.has(summary.feature) &&
@@ -668,13 +725,13 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
       else workflows.main++;
       for (const uri of summary.uris) historicalUris.add(uri);
       for (const id of summary.ids) historicalIds.add(id);
-      for (const artifact of summary.scaffolding) {
-        const versions = historicalScaffolding.get(artifact.uri) ?? [];
+      for (const artifact of summary.artifacts) {
+        const versions = historicalArtifacts.get(artifact.uri) ?? [];
         versions.push(artifact);
-        historicalScaffolding.set(artifact.uri, versions);
+        historicalArtifacts.set(artifact.uri, versions);
       }
-      for (const uri of summary.closeoutUris) uris.add(uri);
-      for (const id of summary.closeoutIds) ids.add(id);
+      for (const uri of summary.retainedUris) uris.add(uri);
+      for (const id of summary.retainedIds) ids.add(id);
     } else {
       workflows.protected++;
       for (const uri of summary.uris) uris.add(uri);
