@@ -49,6 +49,7 @@ jobs:
         env:
           SEMANTIC_SOURCE_COMMIT: ${{ github.sha }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
           New-Item -ItemType Directory -Force .context/semantic-platform | Out-Null
           # Account-home identity evidence for the cold setup check: SIDs and ACL ownership only, no file contents.
           $sid = [System.Security.Principal.SecurityIdentifier]
@@ -60,13 +61,16 @@ jobs:
           }
           $accountHome | ConvertTo-Json -Depth 4 | Tee-Object -FilePath .context/semantic-platform/windows-account-home.json
           bun --eval 'import {mkdirSync,readFileSync,writeFileSync} from "node:fs"; import {createHash} from "node:crypto"; import {release} from "node:os";
-          const paths=["packages/platform/src/system.ts","packages/platform/src/writer-system/provider.ts","packages/platform/src/writer-system/provider-windows.ts","packages/platform/src/writer-system/windows-native.ts","packages/platform/src/writer-system/windows-files.ts","packages/platform/src/writer_system.ts","packages/platform/src/writer-system/windows-writer.ts","packages/platform/src/writer-system/writer-transaction.ts","packages/platform/test/writer-system/windows-writer.test.ts","packages/platform/test/writer-system/provider-process.test.ts","packages/platform/test/writer-system/windows-native.test.ts","apps/threadnote/test/unit/semantic-writer-process.test.ts",".github/workflows/native-release-smoke.yml"];
+          const paths=["packages/platform/src/system.ts","packages/platform/src/writer-system/provider.ts","packages/platform/src/writer-system/provider-windows.ts","packages/platform/src/writer-system/windows-native.ts","packages/platform/src/writer-system/windows-files.ts","packages/platform/src/writer_system.ts","packages/platform/src/writer-system/windows-writer.ts","packages/platform/src/writer-system/writer-transaction.ts","packages/platform/test/writer-system/windows-writer.test.ts","packages/platform/test/writer-system/provider-process.test.ts","packages/platform/test/writer-system/windows-native.test.ts","apps/threadnote/test/unit/semantic-writer-process.test.ts","apps/threadnote/src/semantic/readiness_jobs.ts","apps/threadnote/test/unit/semantic-runtime.test.ts",".github/workflows/native-release-smoke.yml"];
           writeFileSync(".context/semantic-platform/windows-source.json",JSON.stringify({version:1,scope:"native-component-observation",sourceCommit:Bun.env.SEMANTIC_SOURCE_COMMIT,os:process.platform,osBuild:release(),architecture:process.arch,bun:Bun.version,productionQualified:false,sourceHashes:Object.fromEntries(paths.map(path=>[path,createHash("sha256").update(readFileSync(path)).digest("hex")]))}));'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           bun --bun vitest run packages/platform/test/writer-system/provider-process.test.ts packages/platform/test/writer-system/windows-native.test.ts packages/platform/test/writer-system/windows-writer.test.ts apps/threadnote/test/unit/semantic-writer-process.test.ts --reporter=default --reporter=json --outputFile=.context/semantic-platform/windows-components.json 2>&1 | Tee-Object -FilePath .context/semantic-platform/windows-components.log
           $semanticComponentExit = $LASTEXITCODE
-          @{ version = 1; scope = 'native-component-observation'; exitCode = $semanticComponentExit; productionQualified = $false } | ConvertTo-Json | Set-Content .context/semantic-platform/windows-component-status.json
-          exit $semanticComponentExit
+          bun --bun vitest run apps/threadnote/test/unit/semantic-runtime.test.ts -t 'keeps status and cancel responsive during real child hashing' --reporter=default --reporter=json --outputFile=.context/semantic-platform/windows-verifier.json 2>&1 | Tee-Object -FilePath .context/semantic-platform/windows-components.log -Append
+          $verifierExit = $LASTEXITCODE
+          $componentExit = if ($semanticComponentExit -ne 0) { $semanticComponentExit } else { $verifierExit }
+          @{ version = 1; scope = 'native-component-observation'; exitCode = $componentExit; verifierExitCode = $verifierExit; productionQualified = $false } | ConvertTo-Json | Set-Content .context/semantic-platform/windows-component-status.json
+          exit $componentExit
       - name: Require native semantic platform capability
         # Musl targets prove the native semantic platform in the musl-native job's own userspace.
         # The Windows private writer is declared unsupported until it is qualified: on Windows this step requires that
