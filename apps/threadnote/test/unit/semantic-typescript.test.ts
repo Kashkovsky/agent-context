@@ -19,7 +19,10 @@ import {extractRepositoryFileFacts} from '@threadnote/graph/extractor';
 import {selectSemanticContextSymbol} from '@threadnote/context/compiler';
 import {Observation, Position, observationKey} from '@threadnote/semantic/contracts';
 import {LspFault, makeLspClient, spawnLspWire, type LspClient} from '../../src/semantic/lsp_transport.js';
-import {verifyNativeTypeScriptCandidate} from '../../src/semantic/providers/typescript_runtime.js';
+import * as TypeScriptProviderRuntime from '../../src/semantic/providers/typescript_runtime.js';
+import * as NativeTypeScriptRuntime from '@threadnote/graph/typescript_runtime';
+import * as TypeScriptAst from 'typescript/ast';
+import {DiagnosticCategory} from 'typescript/async';
 import {
   makeTypeScriptSession as makeTypeScriptSessionWithPath,
   validTextPosition,
@@ -43,6 +46,8 @@ import {
   createNativeTypeScriptTestSession,
   nativeTypeScriptUnavailable,
 } from '@threadnote/graph/test/helpers/native-typescript-session';
+
+const {verifyNativeTypeScriptCandidate} = TypeScriptProviderRuntime;
 
 it('accepts the native TypeScript verifier identity without admitting arbitrary provider names', () => {
   const nativeReply = {
@@ -2069,87 +2074,128 @@ effectIt.effect(
     }),
 );
 
-effectIt.effect(
-  'compares the authentic TypeScript closing capture before associating the original prepared result',
-  () =>
-    Effect.gen(function* () {
-      for (const rejectClosing of [false, true]) {
-        const text = 'const target = 1;';
-        const basis = observation(text, {
-          documentVersion: null,
-          view: {kind: 'disk', id: 'disk', owner: 'host', epoch: 0},
-        });
-        const captures: object[] = [];
-        let associated: unknown;
-        const base = fakeClient(method =>
-          method === 'textDocument/rename'
-            ? Effect.succeed({
-                changes: {
-                  [basis.uri]: [
-                    {range: {start: {line: 0, character: 6}, end: {line: 0, character: 12}}, newText: 'renamed'},
-                  ],
-                },
-              })
+effectIt.effect('reuses only retained Windows native rename inputs and checks the closing source', () =>
+  Effect.gen(function* () {
+    const root = 'file:///C:/test';
+    const files = ['C:\\test\\a.ts', 'C:\\test\\b.ts'];
+    const configuration = 'C:\\test\\tsconfig.json';
+    const unsupported = async () => {
+      throw new Error('Unexpected native API request');
+    };
+    const connection = vi
+      .spyOn(NativeTypeScriptRuntime, 'connectNativeTypeScriptLanguageServerSession')
+      .mockResolvedValue({
+        identity: {},
+        ast: TypeScriptAst,
+        extractionOptions: {module: 0, jsx: 0},
+        diagnosticCategories: DiagnosticCategory,
+        withLanguageServerSnapshot: unsupported,
+        withSourceFile: unsupported,
+        withSourceFileAndTranspile: unsupported,
+        transpileModule: unsupported,
+        close: async () => {},
+      });
+    const snapshot = vi
+      .spyOn(TypeScriptProviderRuntime, 'inspectNativeTypeScriptProject')
+      .mockReturnValue(
+        Effect.succeed({configuration, files, fileCount: files.length, configurationFiles: [configuration]}),
+      );
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        connection.mockRestore();
+        snapshot.mockRestore();
+      }),
+    );
+    for (const failure of [undefined, 'closing-source', 'owner'] as const) {
+      const text = 'const target = 1;';
+      const basis = nativeObservation(text, {
+        worktree: root,
+        project: root,
+        uri: root + '/a.ts',
+        documentVersion: null,
+        view: {kind: 'disk', id: 'disk', owner: 'host', epoch: 0},
+      });
+      const captures: object[] = [];
+      const events: string[] = [];
+      let associated: unknown;
+      let ownerCurrent = true;
+      const edits = [{range: {start: {line: 0, character: 6}, end: {line: 0, character: 12}}, newText: 'renamed'}];
+      const base = fakeClient(method =>
+        method === 'custom/initializeAPISession'
+          ? Effect.succeed({sessionId: 'api-session-1', pipe: 'C:\\test\\native'})
+          : method === 'textDocument/rename'
+            ? Effect.succeed({changes: {[basis.uri]: edits, [root + '/b.ts']: edits}})
             : Effect.succeed(null),
-        );
-        const session = yield* makeTypeScriptSession(
-          {
-            ...base,
-            request: (method, params, milliseconds) => {
-              if (
-                method === 'workspace/executeCommand' &&
-                Schema.is(
-                  Schema.Struct({arguments: Schema.Tuple([Schema.Literal('projectInfo'), Schema.Json, Schema.Json])}),
-                )(params)
-              )
-                return Effect.succeed({
-                  success: true,
-                  body: {
-                    configFileName: '/test/tsconfig.json',
-                    fileNames: ['/test/example.ts'],
-                  },
-                });
-              return base.request(method, params, milliseconds);
+      );
+      const session = yield* makeTypeScriptSessionWithPath(
+        {
+          ...base,
+          notify: method => Effect.sync(() => events.push(method)).pipe(Effect.asVoid),
+        },
+        {
+          ...options(basis),
+          tsserver: 'C:\\sdk\\tsc.exe',
+          compiler: 'C:\\sdk\\tsc.exe',
+          sourceRoot: 'C:\\sdk',
+          verifyPolicy: Effect.sync(() => events.push('verify')).pipe(Effect.asVoid),
+          native: {
+            sdkRoot: 'C:\\sdk',
+            assertOriginalCurrent: () => {
+              events.push('owner');
+              if (!ownerCurrent) throw new Error('Original native owner exited');
             },
           },
-          {
-            ...options(basis),
-            captureEditSource: uri =>
-              Effect.sync(() => {
-                const captured = {uri, text, content: basis.content, identity: 'same-pair'};
-                captures.push(captured);
-                return captured;
-              }),
-          },
-        ).pipe(
-          Effect.provideService(SemanticPrivateSourceEvidence, {
-            beforeUpsert: () => Effect.void,
-            bind: captured =>
-              rejectClosing && captures.length === 3 && captured === captures[2]
-                ? Effect.fail(SemanticSessionFault.make({reason: 'stale'}))
-                : Effect.void,
-            prepared: (result, rows) =>
-              Effect.sync(() => {
-                associated = result;
-                expect(rows[0].capture).toBe(captures[0]);
-              }),
-          }),
+          captureEditSource: uri =>
+            Effect.sync(() => {
+              const captured = {uri, text, content: basis.content, identity: uri};
+              captures.push(captured);
+              return captured;
+            }),
+        },
+      ).pipe(
+        Effect.provideService(SemanticPrivateSourceEvidence, {
+          beforeUpsert: (_captured, previous) =>
+            Effect.sync(() => {
+              if (failure === 'owner' && previous) ownerCurrent = false;
+            }),
+          bind: captured =>
+            failure === 'closing-source' && captures.length === 4 && captured === captures[3]
+              ? Effect.fail(SemanticSessionFault.make({reason: 'stale'}))
+              : Effect.void,
+          prepared: (result, rows) =>
+            Effect.sync(() => {
+              associated = result;
+              expect(rows[0].capture).toBe(captures[0]);
+            }),
+        }),
+      );
+      const actual = yield* session.upsert(basis, text, 'typescript', 1000);
+      events.length = 0;
+      const result = yield* session
+        .prepare('rename', actual, {line: 0, character: 7}, 'renamed', 1000)
+        .pipe(Effect.exit);
+      if (failure === 'owner') expect(events).toEqual(['verify', 'owner']);
+      else {
+        expect(events).toEqual(
+          failure === 'closing-source'
+            ? ['verify', 'owner', 'verify', 'textDocument/didOpen', 'verify']
+            : ['verify', 'owner', 'verify', 'textDocument/didOpen', 'verify', 'verify'],
         );
-        const actual = yield* session.upsert(basis, text, 'typescript', 1000);
-        const result = yield* session
-          .prepare('rename', actual, {line: 0, character: 7}, 'renamed', 1000)
-          .pipe(Effect.exit);
-        expect(captures).toHaveLength(3);
-        if (rejectClosing) {
-          expect(result._tag).toBe('Failure');
-          expect(associated).toBeUndefined();
-          expect(yield* session.available).toBe(false);
-        } else {
-          expect(result._tag).toBe('Success');
-          if (result._tag === 'Success') expect(result.value).toBe(associated);
-        }
+        expect(captures).toHaveLength(failure === 'closing-source' ? 4 : 5);
       }
-    }),
+      if (failure) {
+        expect(result._tag).toBe('Failure');
+        expect(associated).toBeUndefined();
+        expect(yield* session.available).toBe(false);
+      } else {
+        expect(result._tag).toBe('Success');
+        if (result._tag === 'Success') expect(result.value).toBe(associated);
+      }
+    }
+  }).pipe(
+    // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Native ownership and file paths use the Windows protocol model.
+    Effect.provide(BunPath.layerWin32),
+  ),
 );
 
 effectIt.effect.prop(

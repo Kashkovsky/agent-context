@@ -240,11 +240,10 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
       ),
     );
   const native = options.native;
+  const originalCurrent = native
+    ? Effect.try({try: native.assertOriginalCurrent, catch: () => LspFault.make({code: 'exit'})})
+    : Effect.void;
   if (native) {
-    const originalCurrent = Effect.try({
-      try: native.assertOriginalCurrent,
-      catch: () => LspFault.make({code: 'exit'}),
-    });
     yield* originalCurrent;
     const issued = yield* decode(
       Schema.Struct({
@@ -378,7 +377,7 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
     text: string,
     language: OpenDocument['language'],
     milliseconds: number,
-    internalDisk = false,
+    internalDiskOperation?: 'rename' | 'code-action',
     suppliedCapture?: LspEditSource,
   ) =>
     Effect.gen(function* () {
@@ -393,7 +392,7 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
         text.length > 4 * 1024 * 1024 ||
         sha256HexSync(text) !== fixed.content ||
         !sameBasis(fixed, basis) ||
-        (internalDisk
+        (internalDiskOperation
           ? fixed.documentVersion !== null
           : fixed.view.kind === 'disk'
             ? fixed.documentVersion !== null
@@ -413,15 +412,27 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
           return yield* sourceGuard(SemanticSessionFault.make({reason: 'stale'}));
         yield* sourceGuard(sourceEvidence.beforeUpsert(diskCapture, previous?.observation));
       }
-      yield* policy(milliseconds);
-      if (
+      const unchanged =
         previous &&
         previous.ready &&
         previous.text === text &&
         previous.language === language &&
         observationKey({...fixed, projectEpoch: previous.observation.projectEpoch}) ===
-          observationKey(previous.observation)
+          observationKey(previous.observation);
+      if (
+        unchanged &&
+        internalDiskOperation === 'rename' &&
+        windowsNative &&
+        fixed.view.kind === 'disk' &&
+        sourceEvidence &&
+        diskCapture
       ) {
+        // Discovery and the final request each verify the candidate. This replay sends no provider message.
+        yield* sourceGuard(originalCurrent);
+        if (invalidated || !previous.ready || documents.get(fixed.uri) !== previous)
+          return yield* sourceGuard(SemanticSessionFault.make({reason: 'stale'}));
+      } else yield* policy(milliseconds);
+      if (unchanged && previous.ready) {
         if (sourceEvidence && diskCapture) yield* sourceGuard(sourceEvidence.bind(diskCapture, previous.observation));
         return structuredClone(previous.observation);
       }
@@ -1057,7 +1068,7 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
                 captured.text,
                 language,
                 yield* remaining,
-                true,
+                operation,
                 captured,
               );
             }
