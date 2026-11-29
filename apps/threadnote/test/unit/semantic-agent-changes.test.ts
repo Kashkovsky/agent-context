@@ -32,6 +32,7 @@ import {canonicalFileUri, type Observation, type QueryOutcome} from '@threadnote
 import {SemanticSessionFault, type SemanticSession} from '../../src/semantic/provider.js';
 import {makeSemanticAgentChanges, runSemanticAgentChangeWith} from '../../src/semantic/agent_changes.js';
 import {semanticHostProfileName} from '../../src/semantic/host_profile.js';
+import {semanticProposalStoreLimits} from '../../src/semantic/proposal_store.js';
 import type {SemanticAgentQueryHost} from '../../src/semantic/agent_queries.js';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 
@@ -630,6 +631,160 @@ it.effect.skipIf(process.platform === 'win32')(
       // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Narrow publication filesystem and coordinator seam.
       Effect.provide(io),
     ),
+);
+
+it.effect.skipIf(process.platform === 'win32')('closes Java proposal status with the current initiating target', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const text = 'class Target {}';
+    const targets = yield* Effect.forEach(['A.java', 'B.java'], name =>
+      Effect.gen(function* () {
+        const file = f.path.join(f.request.callerCwd, name);
+        yield* f.fs.writeFileString(file, text);
+        const stat = yield* f.fs.stat(file);
+        if (stat.ino._tag !== 'Some') return yield* Effect.die('Fixture requires a physical source file');
+        const observation: Observation = {
+          version: 1,
+          repository: 'repo',
+          worktree: f.worktree,
+          project: f.worktree,
+          uri: canonicalFileUri((yield* f.path.toFileUrl(file)).href),
+          configuration: sha256HexSync('configuration'),
+          toolchain: sha256HexSync('tools'),
+          provider: {id: 'jdtls', version: '1.63.0-SNAPSHOT', generation: 1},
+          view: {kind: 'disk', id: 'disk', owner: 'test', epoch: 0},
+          content: sha256HexSync(text),
+          documentVersion: null,
+          projectEpoch: 0,
+        };
+        return {
+          observation,
+          beforeText: text,
+          edits: [{range: {start: {line: 0, character: 6}, end: {line: 0, character: 12}}, newText: 'Renamed'}],
+          precondition: {
+            sourceKind: 'disk',
+            rawDigest: observation.content,
+            encoding: 'utf-8',
+            physicalIdentity: JSON.stringify([String(stat.dev), String(stat.ino.value)]),
+            owner: observation.view.owner,
+            documentVersion: null,
+          },
+        };
+      }),
+    );
+    const [initiating, other] = targets;
+    const observed = initiating.observation;
+    const observations: string[] = [];
+    let files = targets;
+    let rejectInitiating = false;
+    const changes = yield* makeSemanticAgentChanges(
+      {
+        attach: () => Effect.succeed({observation: observed}),
+        use: () => Effect.die('Unexpected provider query'),
+        usePrepared: () =>
+          Effect.succeed({
+            kind: 'ordinary',
+            outcome: {
+              version: 1,
+              status: 'ok',
+              evidence: {
+                basis: 'semantic',
+                observation: observed,
+                scope: 'project',
+                completeness: 'complete',
+                limitations: [],
+              },
+              items: [{kind: 'prepared-edit', operation: 'rename', sourceBasis: 'immutable-provider-input-v1', files}],
+            },
+          }),
+        observe: observation =>
+          Effect.suspend(() => {
+            observations.push(observation.uri);
+            return rejectInitiating && observation.uri === observed.uri
+              ? LspFault.make({code: 'rejected'})
+              : Effect.succeed(observation);
+          }),
+      },
+      {
+        directory: f.path.join(f.home, 'previews'),
+        profileHome: f.home,
+        worktree: f.worktree,
+        runtimeIdentity: sha256HexSync('runtime'),
+      },
+    );
+    const common = {
+      version: 1 as const,
+      worktree: f.worktree,
+      profile: sha256HexSync(JSON.stringify(f.profile)),
+      principal: EffectString.slice(0, -5)(semanticHostProfileName(f.config, f.worktree)),
+      milliseconds: 10000,
+      maxBytes: 8192,
+    };
+    const prepare = changes
+      .execute({
+        ...common,
+        action: 'prepare',
+        project: f.worktree,
+        uri: observed.uri,
+        language: 'java',
+        operation: 'rename',
+        position: {line: 0, character: 8},
+        newName: 'Renamed',
+      })
+      .pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(
+            Schema.Struct({
+              handle: Schema.Struct({id: Schema.String, capability: Schema.String, digest: Schema.String}),
+            }),
+          ),
+        ),
+      );
+    const {handle} = yield* prepare;
+    const status = {...common, action: 'status' as const, handle};
+    observations.length = 0;
+    expect(yield* changes.execute(status)).toMatchObject({
+      status: 'ok',
+      applicable: false,
+      writerAuthorityRequired: true,
+    });
+    expect(observations).toEqual([other.observation.uri, observed.uri]);
+
+    observations.length = 0;
+    expect(yield* changes.execute({...status, action: 'preflight'})).toMatchObject({status: 'ok'});
+    expect(observations).toEqual([observed.uri, other.observation.uri, observed.uri]);
+
+    observations.length = 0;
+    rejectInitiating = true;
+    expect(yield* changes.execute(status)).toMatchObject({
+      status: 'stale',
+      conflicts: [
+        {uri: observed.uri, reason: 'source-unavailable'},
+        {uri: observed.uri, reason: 'view-stale'},
+      ],
+    });
+    expect(observations).toEqual([other.observation.uri, observed.uri, observed.uri]);
+
+    rejectInitiating = false;
+    files = [other];
+    const absent = yield* prepare;
+    observations.length = 0;
+    expect(yield* changes.execute({...status, handle: absent.handle})).toMatchObject({status: 'ok'});
+    expect(observations).toEqual([other.observation.uri, observed.uri]);
+
+    yield* f.fs.writeFileString(f.path.join(f.request.callerCwd, 'B.java'), 'Changed');
+    expect(yield* changes.execute(status)).toMatchObject({
+      status: 'stale',
+      conflicts: [{uri: other.observation.uri, reason: 'source-changed'}],
+    });
+    yield* TestClock.adjust(semanticProposalStoreLimits.ttlMilliseconds);
+    observations.length = 0;
+    expect(yield* changes.execute(status)).toMatchObject({status: 'stale'});
+    expect(observations).toEqual([]);
+  }).pipe(
+    // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Narrow private-profile, proposal and coordinator test.
+    Effect.provide(io),
+  ),
 );
 
 it.effect('retains every ordered raw resource effect, refuses the whole preflight and rejects escaped targets', () =>

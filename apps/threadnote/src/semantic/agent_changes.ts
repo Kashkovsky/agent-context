@@ -719,11 +719,13 @@ export const makeSemanticAgentChanges = Effect.fn('semantic.agentChanges')(funct
       const initiatingView = retained.proposal.evidence.observation;
       const initiatingKey = observationKey(initiatingView);
       const targets = retained.proposal.targets;
+      const canCloseWithTarget =
+        (request.action === 'status' && initiatingView.provider.id === 'jdtls') ||
+        (Native.runtimePlatform === 'win32' &&
+          request.action === 'resolve-for-writer' &&
+          initiatingView.provider.id === 'typescript-native');
       const closingTarget =
-        Native.runtimePlatform === 'win32' &&
-        request.action === 'resolve-for-writer' &&
-        initiatingView.provider.id === 'typescript-native' &&
-        initiatingView.view.kind === 'disk'
+        canCloseWithTarget && initiatingView.view.kind === 'disk'
           ? Option.getOrUndefined(
               EffectArray.findFirst(
                 targets,
@@ -772,7 +774,7 @@ export const makeSemanticAgentChanges = Effect.fn('semantic.agentChanges')(funct
           else if (target === closingTarget) initiatingViewChecked = true;
         }
       }
-      // A successful full observation of the exact initiating target can close this private check.
+      // Reuse the full closing observation only after the exact initiating target passes every check.
       if (!initiatingViewChecked) {
         const finalView = yield* coordinator
           .observe(initiatingView, request.milliseconds)
