@@ -1586,10 +1586,10 @@ effectIt.layer(CoordinatorTestLayer, {buildPerTest: true})(layerIt => {
         };
         let {observation} = yield* disk.attachDisk(seed, text, 'typescript');
         if (paired) {
-          expect(yield* disk.observe(observation, 1000, 'disk-publication')).toEqual(observation);
+          expect(yield* coordinator.observe(observation, 1000, 'disk-publication')).toEqual(observation);
           events.length = 0;
           candidateChanges = true;
-          expect(yield* disk.observe(observation, 1000, 'disk-publication').pipe(Effect.flip)).toMatchObject({
+          expect(yield* coordinator.observe(observation, 1000, 'disk-publication').pipe(Effect.flip)).toMatchObject({
             code: 'rejected',
           });
           expect(events).toEqual(['candidate-then-configuration']);
@@ -1599,7 +1599,7 @@ effectIt.layer(CoordinatorTestLayer, {buildPerTest: true})(layerIt => {
         }
 
         events.length = 0;
-        expect(yield* disk.observe(observation, 1000, 'disk-publication')).toEqual(observation);
+        expect(yield* coordinator.observe(observation, 1000, 'disk-publication')).toEqual(observation);
         expect(events).toEqual(
           paired
             ? ['candidate-then-configuration', 'owner', 'observation']
@@ -1608,11 +1608,11 @@ effectIt.layer(CoordinatorTestLayer, {buildPerTest: true})(layerIt => {
 
         events.length = 0;
         expect(yield* disk.observe(observation, 1000)).toEqual(observation);
-        expect(events).toEqual(
-          paired
-            ? ['configuration-then-candidate', 'owner', 'candidate-then-configuration', 'owner', 'observation']
-            : ['configuration', 'candidate', 'candidate', 'configuration', 'observation'],
-        );
+        expect(events).toEqual(['configuration', 'candidate', 'candidate', 'configuration', 'observation']);
+
+        events.length = 0;
+        expect(yield* disk.observe(observation, 1000, 'context-close')).toEqual(observation);
+        expect(events).toEqual(['candidate', 'configuration', 'owner', 'observation']);
 
         if (paired) {
           events.length = 0;
@@ -1633,7 +1633,7 @@ effectIt.layer(CoordinatorTestLayer, {buildPerTest: true})(layerIt => {
 
         events.length = 0;
         configuration = sha256HexSync('changed configuration');
-        expect(yield* disk.observe(observation, 1000, 'disk-publication').pipe(Effect.flip)).toMatchObject({
+        expect(yield* coordinator.observe(observation, 1000, 'disk-publication').pipe(Effect.flip)).toMatchObject({
           code: 'rejected',
         });
         expect(events).toEqual(paired ? ['candidate-then-configuration'] : ['candidate', 'configuration']);
@@ -1643,7 +1643,9 @@ effectIt.layer(CoordinatorTestLayer, {buildPerTest: true})(layerIt => {
         const reattached = yield* disk.attachDisk(seed, text, 'typescript');
         events.length = 0;
         ownerCurrent = false;
-        expect(yield* disk.observe(reattached.observation, 1000, 'disk-publication').pipe(Effect.flip)).toMatchObject({
+        expect(
+          yield* coordinator.observe(reattached.observation, 1000, 'disk-publication').pipe(Effect.flip),
+        ).toMatchObject({
           code: 'exit',
         });
         expect(events).toEqual(

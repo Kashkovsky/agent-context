@@ -303,7 +303,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
         ),
       ),
     prune: store.prune,
-    observe: (observation: Observation, milliseconds: number, purpose?: 'disk-publication') =>
+    observe: (observation: Observation, milliseconds: number, purpose?: 'context-close') =>
       observation.worktree === worktree && observation.view.kind === 'disk' && observation.view.owner === owner
         ? coordinator.observe(observation, milliseconds, purpose)
         : Effect.fail(SemanticSessionFault.make({reason: 'conflict'})),

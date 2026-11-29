@@ -962,7 +962,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
     observation: Observation,
     milliseconds: number,
     f: (api: SemanticSession) => Effect.Effect<A, E, R>,
-    observationPurpose?: 'observe' | 'disk-publication',
+    purpose?: 'prepare' | 'observe' | 'disk-publication' | 'context-close',
   ) =>
     Effect.gen(function* () {
       if (!Number.isSafeInteger(milliseconds) || milliseconds < 1 || milliseconds > 45000)
@@ -981,7 +981,10 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               return yield* SemanticSessionFault.make({reason: 'stale'});
             if (session.sources) yield* validateSemanticSource(session.sources, fixed);
             const worktree = yield* path.fromFileUrl(new URL(fixed.worktree));
-            const verifyPair = fixed.view.kind === 'disk' ? session.verifyPair : undefined;
+            const verifyPair =
+              fixed.view.kind === 'disk' && (purpose === 'prepare' || purpose === 'disk-publication')
+                ? session.verifyPair
+                : undefined;
             const pair =
               verifyPair !== undefined
                 ? (mode: SemanticVerificationPairMode) =>
@@ -993,10 +996,9 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                 : (session.verifyNativeOwner ?? Effect.fail(LspFault.make({code: 'exit'}))),
             );
             // Read the saved observation after the final candidate, configuration and owner checks.
+            const diskPublication = purpose === 'disk-publication' || purpose === 'context-close';
             const nativeDiskPublication =
-              observationPurpose === 'disk-publication' &&
-              fixed.provider.id === 'typescript-native' &&
-              fixed.view.kind === 'disk';
+              diskPublication && fixed.provider.id === 'typescript-native' && fixed.view.kind === 'disk';
             const before = nativeDiskPublication
               ? session.diskBasis
               : yield* pair?.('configuration-then-candidate') ??
@@ -1036,7 +1038,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               if (pair && !nativeDiskPublication) yield* verifyOwner;
             });
             // A verified observation is published after the last asynchronous host fence.
-            if (observationPurpose) {
+            if (purpose === 'observe' || diskPublication) {
               yield* closing;
               if (nativeDiskPublication) {
                 if (session.sources?.poisoned()) return yield* SemanticSessionFault.make({reason: 'stale'});
@@ -1089,17 +1091,25 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
       milliseconds: number,
       f: (api: SemanticSession) => Effect.Effect<QueryOutcome, E, R>,
     ) =>
-      use(observation, milliseconds, api => {
-        const id = sessionIdentity(observation),
-          producer = sessions.get(id);
-        if (producer?.api !== api || producer.basis.provider.generation !== observation.provider.generation)
-          return SemanticSessionFault.make({reason: 'stale'});
-        return f(api).pipe(
-          Effect.flatMap(outcome => takeCurrentSemanticPrepared(outcome, producer, () => sessions.get(id))),
-        );
-      }),
-    observe: (observation: Observation, milliseconds: number, purpose: 'observe' | 'disk-publication' = 'observe') =>
-      use(observation, milliseconds, api => api.observation(observation.uri), purpose),
+      use(
+        observation,
+        milliseconds,
+        api => {
+          const id = sessionIdentity(observation),
+            producer = sessions.get(id);
+          if (producer?.api !== api || producer.basis.provider.generation !== observation.provider.generation)
+            return SemanticSessionFault.make({reason: 'stale'});
+          return f(api).pipe(
+            Effect.flatMap(outcome => takeCurrentSemanticPrepared(outcome, producer, () => sessions.get(id))),
+          );
+        },
+        'prepare',
+      ),
+    observe: (
+      observation: Observation,
+      milliseconds: number,
+      purpose: 'observe' | 'disk-publication' | 'context-close' = 'observe',
+    ) => use(observation, milliseconds, api => api.observation(observation.uri), purpose),
     status: admission.status.pipe(
       Effect.map(admission => ({
         ...admission,
@@ -1423,7 +1433,7 @@ export const serveSemanticEndpoint = Effect.fn('semantic.serveEndpoint')(functio
       if (body.operation === 'agent-observe') {
         if (!agentQueries) return yield* LspFault.make({code: 'prerequisite'});
         if (body.observation.view.kind === 'disk')
-          return yield* agentQueries.observe(body.observation, body.milliseconds, 'disk-publication');
+          return yield* agentQueries.observe(body.observation, body.milliseconds, 'context-close');
         if (!body.handle) return yield* SemanticSessionFault.make({reason: 'conflict'});
         const owned = yield* checkPublic(body.handle);
         return yield* owned.grant.gate.withPermit(
