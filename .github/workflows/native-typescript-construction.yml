@@ -28,7 +28,9 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          printf '%s\n' 'Check the native host architecture'
           test "$(uname -m)" = x86_64
+          printf '%s\n' 'Check the Docker server architecture'
           test "$(docker version --format '{{.Server.Arch}}')" = amd64
           work="$(mktemp -d "$RUNNER_TEMP/threadnote-gnu-go.XXXXXX")"
           trap 'chmod -R u+w "$work"; rm -r -- "$work"' EXIT
@@ -38,10 +40,12 @@ jobs:
           go_sha=5f5eb6d0b2fb6aa0bb5d5f8c5f1c944e0de955c925f0111af92a9d8f79680b5b
           gopls_sha=a8829565dffd1021b712ec40e26c6152f94786236b544633ffdf8b0a432bbc7c
           module_sha=a6e8f2c45e4c561d2322ef15088b20afd9ba08cf8b0b51077ad510591528fed2
+          printf '%s\n' 'Verify the Go SDK archive'
           curl -fsSLo go.tar.gz --proto '=https' --proto-redir '=https' --retry 2 --max-time 120 \
             https://go.dev/dl/go1.27.3.linux-amd64.tar.gz
           test "$(wc -c < go.tar.gz)" -eq 70588678
           printf '%s  go.tar.gz\n' "$sdk_sha" | sha256sum --status -c -
+          printf '%s\n' 'Verify the Go SDK executable'
           tar -xf go.tar.gz -C sdk
           go="$work/sdk/go/bin/go"
           printf '%s  %s\n' "$go_sha" "$go" | sha256sum --status -c -
@@ -50,13 +54,16 @@ jobs:
           export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
           export GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0
           cd build
+          printf '%s\n' 'Verify the gopls module sums'
           "$go" mod download -json golang.org/x/tools/gopls@v0.24.0 > "$work/module.json"
           jq -e '
             .Path == "golang.org/x/tools/gopls" and .Version == "v0.24.0" and
             .Sum == "h1:nPO/LffYa4sP62Ueuema5PPnZPGaZjGl+vZGvbTek4g=" and
-            .GoModSum == "h1:abHXJMs6FnwH1z/R1GrYVo/TBfxyDbSFMCKakBQURg0=" and
-            .Origin.Hash == "1f9922d1dcc5836d5c5bcb552c8fed230f885372"
+            .GoModSum == "h1:abHXJMs6FnwH1z/R1GrYVo/TBfxyDbSFMCKakBQURg0="
           ' "$work/module.json" >/dev/null
+          printf '%s\n' 'Verify the gopls source commit'
+          jq -e '.Origin.Hash == "1f9922d1dcc5836d5c5bcb552c8fed230f885372"' "$work/module.json" >/dev/null
+          printf '%s\n' 'Verify the gopls ZIP and lock files'
           printf '%s  %s\n' "$module_sha" "$GOMODCACHE/cache/download/golang.org/x/tools/gopls/@v/v0.24.0.zip" \
             | sha256sum --status -c -
           (
@@ -66,13 +73,16 @@ jobs:
               '7af6c5332302aed8c84992ed0752ee4e74bb4af5e132caff4dee2171c684c22b  go.sum' | sha256sum --status -c -
             cp go.mod go.sum "$work/module-deps"
             cd "$work/module-deps"
+            printf '%s\n' 'Verify the gopls dependencies'
             "$go" mod download all >/dev/null 2>&1
             "$go" mod verify >/dev/null
           )
+          printf '%s\n' 'Build gopls offline'
           # A versioned install also reads deprecation metadata from the local module cache.
           GOPROXY="file://$GOMODCACHE/cache/download" GOSUMDB=off \
             "$go" install -trimpath -buildvcs=false golang.org/x/tools/gopls@v0.24.0
           printf '%s  %s\n' "$gopls_sha" "$GOPATH/bin/gopls" | sha256sum --status -c -
+          printf '%s\n' 'Check versions on glibc 2.17'
           image=quay.io/pypa/manylinux2014_x86_64@sha256:62eeff30ef134a85ec0f97109e008a319b0315ca5e8a6d754ee771556c02622a
           docker run --quiet --rm --platform linux/amd64 --network none --read-only \
             --mount "type=bind,src=$work/sdk/go,dst=/sdk,readonly" \
