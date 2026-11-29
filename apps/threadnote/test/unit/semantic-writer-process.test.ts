@@ -58,7 +58,11 @@ import {
 } from '../../src/semantic/host_profile.js';
 import {makeSemanticAgentChanges} from '../../src/semantic/agent_changes.js';
 import type {SemanticRequest} from '../../src/semantic/coordinator.js';
-import {SemanticWriterAdmissionRequest, SemanticWriterProposal} from '../../src/semantic/agent_change_protocol.js';
+import {
+  SemanticProposalHandle,
+  SemanticWriterAdmissionRequest,
+  SemanticWriterProposal,
+} from '../../src/semantic/agent_change_protocol.js';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 
 const layer = Layer.mergeAll(BunServices.layer, TestSystemInfoLayer, cryptoLayer);
@@ -1461,7 +1465,7 @@ effectIt.effect.skipIf(process.platform !== 'win32')(
     Effect.gen(function* () {
       const f = yield* fixture;
       const target = f.proposal.targets[0],
-        observed = target.observation,
+        observed = {...target.observation, provider: {...target.observation.provider, id: 'typescript-native'}},
         text = f.sources[0];
       const sources = yield* makeWindowsSemanticSources(f.root, observed, text);
       const first = yield* sources.capture(observed.uri);
@@ -1469,7 +1473,9 @@ effectIt.effect.skipIf(process.platform !== 'win32')(
       yield* sources.port.bind(first, observed);
       let missing = true,
         rejectPublication = false,
-        assertions = 0;
+        assertions = 0,
+        observations = 0,
+        refuseObservation = false;
       const changes = yield* makeSemanticAgentChanges(
         {
           attach: () => Effect.succeed({observation: observed}),
@@ -1527,7 +1533,15 @@ effectIt.effect.skipIf(process.platform !== 'win32')(
                 },
               };
             }),
-          observe: () => Effect.succeed(observed),
+          observe: () =>
+            Effect.sync(() => {
+              observations++;
+              if (refuseObservation) {
+                refuseObservation = false;
+                return undefined;
+              }
+              return observed;
+            }),
         },
         {
           directory: f.path.join(f.home, 'native-publication-fixture'),
@@ -1564,6 +1578,19 @@ effectIt.effect.skipIf(process.platform !== 'win32')(
       expect(JSON.stringify(prepared)).not.toMatch(
         /privateSourceProof|fileId|volumeId|snapshot|native-publication-fixture/u,
       );
+      const {handle} = yield* Schema.decodeUnknownEffect(Schema.Struct({handle: SemanticProposalHandle}))(prepared);
+      const {version, worktree, principal, profile, milliseconds, maxBytes} = request;
+      const resolve = {version, worktree, principal, profile, milliseconds, maxBytes, handle};
+      observations = 0;
+      expect(yield* changes.execute({...resolve, action: 'resolve-for-writer'})).toMatchObject({
+        status: 'writer-proposal',
+      });
+      expect(observations).toBe(1);
+      refuseObservation = true;
+      expect(yield* changes.execute({...resolve, action: 'resolve-for-writer'})).toMatchObject({status: 'stale'});
+      expect(observations).toBe(3);
+      expect(yield* changes.execute({...resolve, action: 'preflight'})).toMatchObject({status: 'ok'});
+      expect(observations).toBe(5);
       expect(yield* f.fs.readFileString(f.path.join(f.sourceRoot, '0.ts'))).toBe(text);
     }).pipe(
       TestClock.withLive,

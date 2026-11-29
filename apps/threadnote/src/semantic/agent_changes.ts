@@ -716,8 +716,27 @@ export const makeSemanticAgentChanges = Effect.fn('semantic.agentChanges')(funct
       const conflicts: {uri: string; reason: string}[] = unsupportedSequence
         ? [{uri: retained.proposal.evidence.observation.uri, reason: 'unsupported-operation-sequence'}]
         : [];
+      const initiatingView = retained.proposal.evidence.observation;
+      const initiatingKey = observationKey(initiatingView);
+      const targets = retained.proposal.targets;
+      const closingTarget =
+        Native.runtimePlatform === 'win32' &&
+        request.action === 'resolve-for-writer' &&
+        initiatingView.provider.id === 'typescript-native' &&
+        initiatingView.view.kind === 'disk'
+          ? Option.getOrUndefined(
+              EffectArray.findFirst(
+                targets,
+                target =>
+                  target.precondition.sourceKind === 'disk' && observationKey(target.observation) === initiatingKey,
+              ),
+            )
+          : undefined;
+      let initiatingViewChecked = false;
       {
-        for (const target of retained.proposal.targets) {
+        for (const target of closingTarget
+          ? [...EffectArray.filter(targets, item => item !== closingTarget), closingTarget]
+          : targets) {
           const uri = target.observation.uri;
           const checked = yield* Effect.gen(function* () {
             if (target.precondition.sourceKind === 'disk') {
@@ -750,13 +769,17 @@ export const makeSemanticAgentChanges = Effect.fn('semantic.agentChanges')(funct
             return !current || observationKey(current) !== observationKey(target.observation) ? 'view-stale' : null;
           }).pipe(Effect.orElseSucceed(() => 'source-unavailable'));
           if (checked) conflicts.push({uri, reason: checked});
+          else if (target === closingTarget) initiatingViewChecked = true;
         }
       }
-      const finalView = yield* coordinator
-        .observe(retained.proposal.evidence.observation, request.milliseconds)
-        .pipe(Effect.orElseSucceed(() => undefined));
-      if (!finalView || observationKey(finalView) !== observationKey(retained.proposal.evidence.observation))
-        conflicts.push({uri: retained.proposal.evidence.observation.uri, reason: 'view-stale'});
+      // A successful full observation of the exact initiating target can close this private check.
+      if (!initiatingViewChecked) {
+        const finalView = yield* coordinator
+          .observe(initiatingView, request.milliseconds)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (!finalView || observationKey(finalView) !== initiatingKey)
+          conflicts.push({uri: initiatingView.uri, reason: 'view-stale'});
+      }
       const publicationTime = yield* Clock.currentTimeMillis;
       if (publicationTime >= retained.expiresAt || publicationTime < retained.createdAt)
         return changeRefusal('stale', 'Proposal lifetime expired before publication');
