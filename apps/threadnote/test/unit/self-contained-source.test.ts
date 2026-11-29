@@ -27,6 +27,7 @@ const semanticSources = EffectArray.map(
     'apps/threadnote/src/semantic/doctor.ts',
     'apps/threadnote/src/semantic/coordinator.ts',
     'apps/threadnote/src/semantic/provider.ts',
+    'apps/threadnote/src/semantic/readiness_jobs.ts',
     'apps/threadnote/src/semantic/providers/python.ts',
     'apps/threadnote/src/semantic/providers/python_project.ts',
     'apps/threadnote/src/semantic/providers/typescript.ts',

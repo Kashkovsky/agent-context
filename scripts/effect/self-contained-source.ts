@@ -31,6 +31,7 @@ const SEMANTIC_PYTHON_METADATA_SOURCES = new Set([
   'apps/threadnote/src/semantic/providers/python_project.ts',
 ]);
 const TYPESCRIPT_SEMANTIC_PROVIDER_SOURCE = 'apps/threadnote/src/semantic/providers/typescript.ts';
+const SEMANTIC_VERIFIER_SOURCE = 'apps/threadnote/src/semantic/readiness_jobs.ts';
 const PYTHON_PROJECT_SOURCE = 'apps/threadnote/src/semantic/providers/python_project.ts';
 const PYTHON_CAPSULE_SHA256 = '7741971d0fcd1dcf7944ddb2dc24346f874f6d7b3e1a58c871baf666fb8d9764';
 const PYTHON_IMPORTS = new Set([
@@ -262,6 +263,14 @@ export async function hasUndeclaredPythonRuntimeReference(
 ): Promise<boolean> {
   if (PYTHON_METADATA_SOURCES.has(relativePath)) return false;
   let source = Effect.pipe(content, EffectString.replaceAll('\r\n', '\n'));
+  if (relativePath === SEMANTIC_VERIFIER_SOURCE) {
+    // The verifier selects the configured Node server from the private catalog.
+    source = Effect.pipe(
+      source,
+      EffectString.replace("SemanticHostCatalog['nativeCandidate' | 'python' | 'go' | 'rust' | 'java']", ''),
+      EffectString.replace("id === 'basedpyright'\n        ? bootstrap.python", ''),
+    );
+  }
   if (relativePath === TYPESCRIPT_SEMANTIC_PROVIDER_SOURCE) {
     // Consume only the exact language-label rejection; keep the generic residual scan for commands.
     source = EffectString.replace("l === 'python'", '')(source);
