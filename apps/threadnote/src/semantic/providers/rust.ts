@@ -15,15 +15,26 @@ export const rustExecutableDigest = '29e8a7d408e7d6936c6d762f2982820812578d7f97a
 export const rustToolDigest = '1ba7bb8e273bd64125f4048d2ecce530e0a6470e565ab1b3aecf0b82b532f7b1';
 export const cargoToolDigest = '6d576d8058f8ca643e8fce55b64ee3c614ba64c9da2e536bae843e6a2e1f3951';
 // Only reviewed shipped bytes can enter this allowlist; ledger rows cannot grant execution.
-const rustRuntimePins = Object.freeze({
+const darwinArm64RustRuntimePins = Object.freeze({
   provider: 'rust-analyzer' as const,
   providerExecutableDigest: rustExecutableDigest,
   rustcExecutableDigest: rustToolDigest,
   cargoExecutableDigest: cargoToolDigest,
   sdkTreeDigest: undefined as string | undefined,
 });
+// Exact rust-analyzer release source built on glibc 2.17 with the official Rust 1.99.1 SDK.
+const linuxArm64RustRuntimePins = Object.freeze({
+  provider: 'rust-analyzer' as const,
+  providerExecutableDigest: 'adc24f24830a7de02484196bee952477572f5b10a0923ba263fd5b33def8e414',
+  rustcExecutableDigest: '08383c36a0893aa8bb95fd43ee4616b112a5b20a181683192ca4130c3d3d603c',
+  cargoExecutableDigest: '25b6901ec9ecffaa6a88591a77d3036a63a96ecffd1a45dd622a88385d0956af',
+  // The verified SDK tree excludes the generated installer log.
+  sdkTreeDigest: '1628d4a28ed74b865238ae631675acfbf6a30bd637f2fb18c503857dd00e603f',
+});
 export function rustRuntimePinsForHost() {
-  return runtimeNativePlatformTarget() === 'darwin-arm64' ? rustRuntimePins : undefined;
+  const target = runtimeNativePlatformTarget();
+  if (target === 'linux-arm64') return linuxArm64RustRuntimePins;
+  return target === 'darwin-arm64' ? darwinArm64RustRuntimePins : undefined;
 }
 const fail = () => LspFault.make({code: 'prerequisite'});
 const staticPath = (value: string) =>

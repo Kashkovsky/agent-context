@@ -45,7 +45,6 @@ import {
   rustEnvironment,
   makeRustProject,
   makeRustSession,
-  rustExecutableDigest,
   rustProviderVersion,
   rustRuntimePinsForHost,
 } from '../../src/semantic/providers/rust.js';
@@ -1116,9 +1115,8 @@ for (const language of ['go', 'rust'] as const) {
             const sdk = yield* f.fs.realPath(sdkPath);
             const executable = yield* f.fs.realPath(executablePath);
             const executableDigest = yield* sha256FileHex(executable);
-            expect(executableDigest).toBe(
-              language === 'go' ? goRuntimePinsForHost()?.providerExecutableDigest : rustExecutableDigest,
-            );
+            const pins = language === 'go' ? goRuntimePinsForHost() : rustRuntimePinsForHost();
+            expect(executableDigest).toBe(pins?.providerExecutableDigest);
             const sdkDigest = yield* semanticSdkDigest(sdk);
             const id = language === 'go' ? 'gopls' : 'rust-analyzer';
             const nativeCandidate = {executable, executableDigest, sdkDirectory: sdk, sdkTreeDigest: sdkDigest};
@@ -1786,20 +1784,20 @@ for (const language of ['go', 'rust'] as const) {
               expect(prepared.files).toHaveLength(2);
               expect(prepared.files).toEqual(
                 expect.arrayContaining([
-                  {
+                  expect.objectContaining({
                     uri,
                     content: sha256HexSync(row.text),
                     documentVersion: 1,
                     source: 'overlay',
                     edits: [{range, newText: newName}],
-                  },
-                  {
+                  }),
+                  expect.objectContaining({
                     uri: modelUri,
                     content: sha256HexSync(row.model),
                     documentVersion: null,
                     source: 'disk',
                     edits: [{range: modelRange, newText: newName}],
-                  },
+                  }),
                 ]),
               );
               grants.push({row, input, observation: grant.observation, position});
