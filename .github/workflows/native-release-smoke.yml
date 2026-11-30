@@ -1095,6 +1095,35 @@ jobs:
                 }
               }
               $branches = $report.providerChecks.navigation.branches
+              if ($language -ceq 'java') {
+                $navigation = [ordered]@{}
+                $queryStatuses = @('ok', 'unsupported', 'unavailable', 'timeout', 'cancelled', 'stale', 'conflict', 'invalid-request', 'invalid-cursor', 'budget-exceeded')
+                foreach ($operation in @('definition', 'references')) {
+                  $observed = $branches | Where-Object { $_.operation -is [string] -and $_.operation -ceq $operation } | Select-Object -First 1
+                  if ($null -eq $observed) { continue }
+                  $query = [ordered]@{}
+                  $cliStatus = $observed.canonical.status
+                  $mcpStatus = $observed.mcp.canonical.status
+                  if ($cliStatus -is [string] -and $cliStatus -cin $queryStatuses) { $query.cliStatus = $cliStatus }
+                  if ($mcpStatus -is [string] -and $mcpStatus -cin $queryStatuses) { $query.mcpStatus = $mcpStatus }
+                  if ($observed.mcp.isError -is [bool]) { $query.mcpIsError = $observed.mcp.isError }
+                  if ($query.Count -gt 0) { $navigation[$operation] = $query }
+                }
+                if ($navigation.Count -gt 0) { $summary.javaNavigation = $navigation }
+                $queryAction = $lastCli.request.operation
+                if ($lastCli.args -is [array] -and $lastCli.args.Count -gt 1 -and
+                    $lastCli.args[1] -is [string] -and $lastCli.args[1] -ceq 'query' -and $queryAction -is [string] -and
+                    $queryAction -cin @('definition', 'references', 'symbols', 'diagnostics')) {
+                  $summary.lastQueryAction = $queryAction
+                  $queryReason = $lastCli.canonical.reason
+                  if ($queryReason -is [string] -and $queryReason -cin @(
+                      'Semantic query deadline expired',
+                      'Semantic read prerequisites are unavailable; inspect the selected host profile and source view',
+                      'Source view or analysis prerequisites changed; start a new query',
+                      'Position or target is invalid for the selected source view',
+                      'Source view ownership conflicts with this query')) { $summary.lastQueryReason = $queryReason }
+                }
+              }
               $readiness = $branches | Where-Object {
                 $_.operation -is [string] -and $_.operation -cin @('explicit-saved-disk-readiness', 'explicit-owned-buffer-readiness')
               } | Select-Object -Last 1
