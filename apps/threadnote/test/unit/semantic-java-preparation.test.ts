@@ -3414,10 +3414,34 @@ it('selects the pinned platform Java images and refuses unpinned platforms', () 
     }
     expect(windowsArm64?.runtimeExecutableDigest).not.toBe(windowsX64?.runtimeExecutableDigest);
     expect(windowsArm64?.projectExecutableDigest).not.toBe(windowsX64?.projectExecutableDigest);
-    for (const target of ['linux-x64-baseline', 'linux-x64-baseline-musl', undefined]) {
-      selected.mockReturnValue(target);
-      expect(javaRuntime.javaRuntimePinsForHost()).toBeUndefined();
-    }
+    selected.mockReturnValue('linux-x64-baseline');
+    expect(javaRuntime.javaRuntimePinsForHost()).toMatchObject({
+      platform: 'linux-x64-baseline',
+      configurationDirectory: 'config_linux',
+      configurationDigest: 'c61a9d01b358ed6b38ce9cbc35cee1f8d83188bb87d783d722712b03c4b602d6',
+      serverVersion: javaRuntimeQualification.serverVersion,
+      runtimeVersion: javaRuntimeQualification.runtimeVersion,
+      projectVersion: javaRuntimeQualification.projectVersion,
+      runtimeSdkDigest: 'ed811c0a049c2fb3d81a2768842717132b318ac7300652f7a90fd056005e92f6',
+      runtimeExecutableDigest: '1bf1aaef01e4f8d7c85d913c60fb2ee4624cbe54d4053254c59657b7ea913b25',
+      projectSdkDigest: '26e03b00620cb93a938960f9f7c54d31208faca2b922c3ac9593ae6ea5d15663',
+      projectExecutableDigest: '9cad3f2620d3ef2ed10b26f922af7e773d54fdaa05f615d6d6df014f3fec4155',
+    });
+    selected.mockReturnValue('linux-x64-baseline-musl');
+    expect(javaRuntime.javaRuntimePinsForHost()).toMatchObject({
+      platform: 'linux-x64-baseline-musl',
+      configurationDirectory: 'config_linux',
+      configurationDigest: 'c61a9d01b358ed6b38ce9cbc35cee1f8d83188bb87d783d722712b03c4b602d6',
+      serverVersion: javaRuntimeQualification.serverVersion,
+      runtimeVersion: javaRuntimeQualification.runtimeVersion,
+      projectVersion: javaRuntimeQualification.projectVersion,
+      runtimeSdkDigest: '5b9ccc2a820910268a35e1590b257c77c038df60e91790c1bd7ce480338dc1e3',
+      runtimeExecutableDigest: '9ec25ec8e3e7b30a8deaffbff7ff875d1ebbca3cf188e4fd83e475f047fa1875',
+      projectSdkDigest: '31873358f59c5bfe6b7a7fd63e87bd204df22d3d012969bfc889724268760885',
+      projectExecutableDigest: '3ebc452dae73c83e495b1cccd84317fbfe6bdb320752ecbaeb04fef4c7023d7d',
+    });
+    selected.mockReturnValue(undefined);
+    expect(javaRuntime.javaRuntimePinsForHost()).toBeUndefined();
   } finally {
     selected.mockRestore();
   }

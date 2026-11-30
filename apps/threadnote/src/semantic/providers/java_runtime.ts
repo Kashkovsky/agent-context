@@ -227,6 +227,86 @@ const javaRuntimePlatformArtifacts: Readonly<Record<string, unknown>> = Object.f
     },
     productionQualified: false,
   },
+  'linux-x64-baseline': {
+    status: 'candidate-artifacts-verified',
+    artifacts: [
+      javaRuntimeProviderArtifact,
+      {
+        role: 'runtime-sdk',
+        version: javaRuntimeQualification.runtimeVersion,
+        url: 'https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5_8.tar.gz',
+        archiveSha256: '68982529869257d0ee6b824ec5aa270ff8b118bb438670da0b97ebdab178d7fb',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/openjdk/jdk25u/jdk-25.0.5%2B8/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+      {
+        role: 'project-sdk',
+        version: javaRuntimeQualification.projectVersion,
+        url: 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13_9.tar.gz',
+        archiveSha256: 'd7f5d5cf865a2902b70ff549b97586a7d3f234e016f041ab447ea740c7d66d1c',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/openjdk/jdk21u/jdk-21.0.13%2B9/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+    ],
+    runtimePins: {
+      serverTreeDigest: javaRuntimeQualification.serverTreeDigest,
+      configurationDirectory: 'config_linux',
+      configurationDigest: 'c61a9d01b358ed6b38ce9cbc35cee1f8d83188bb87d783d722712b03c4b602d6',
+      runtimeSdkDigest: 'ed811c0a049c2fb3d81a2768842717132b318ac7300652f7a90fd056005e92f6',
+      runtimeExecutableDigest: '1bf1aaef01e4f8d7c85d913c60fb2ee4624cbe54d4053254c59657b7ea913b25',
+      projectSdkDigest: '26e03b00620cb93a938960f9f7c54d31208faca2b922c3ac9593ae6ea5d15663',
+      projectExecutableDigest: '9cad3f2620d3ef2ed10b26f922af7e773d54fdaa05f615d6d6df014f3fec4155',
+    },
+    productionQualified: false,
+  },
+  'linux-x64-baseline-musl': {
+    status: 'candidate-artifacts-verified',
+    artifacts: [
+      javaRuntimeProviderArtifact,
+      {
+        role: 'runtime-sdk',
+        version: javaRuntimeQualification.runtimeVersion,
+        url: 'https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/OpenJDK25U-jdk_x64_alpine-linux_hotspot_25.0.5_8.tar.gz',
+        archiveSha256: 'efc86581260b73c340c313e7577c4c85d6a8a899edc3748d78bee5238fe44a4e',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/openjdk/jdk25u/jdk-25.0.5%2B8/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+      {
+        role: 'project-sdk',
+        version: javaRuntimeQualification.projectVersion,
+        url: 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_alpine-linux_hotspot_21.0.13_9.tar.gz',
+        archiveSha256: 'dc453842ee3f24710258f42a95bdfe5c2bfc0ca9d70c12f950ead82aee0c8361',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/openjdk/jdk21u/jdk-21.0.13%2B9/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+    ],
+    runtimePins: {
+      serverTreeDigest: javaRuntimeQualification.serverTreeDigest,
+      configurationDirectory: 'config_linux',
+      configurationDigest: 'c61a9d01b358ed6b38ce9cbc35cee1f8d83188bb87d783d722712b03c4b602d6',
+      runtimeSdkDigest: '5b9ccc2a820910268a35e1590b257c77c038df60e91790c1bd7ce480338dc1e3',
+      runtimeExecutableDigest: '9ec25ec8e3e7b30a8deaffbff7ff875d1ebbca3cf188e4fd83e475f047fa1875',
+      projectSdkDigest: '31873358f59c5bfe6b7a7fd63e87bd204df22d3d012969bfc889724268760885',
+      projectExecutableDigest: '3ebc452dae73c83e495b1cccd84317fbfe6bdb320752ecbaeb04fef4c7023d7d',
+    },
+    productionQualified: false,
+  },
   'windows-x64-baseline': {
     status: 'candidate-artifacts-verified',
     artifacts: [
