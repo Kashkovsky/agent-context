@@ -8,6 +8,7 @@ import * as BunServices from '@effect/platform-bun/BunServices';
 import {Deferred, Effect, Fiber, FileSystem, Layer, Path, Schema} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect, it} from 'vitest';
+import {statSync} from 'node:fs';
 import fc from 'fast-check';
 import {SemanticActionChoice} from '../../src/semantic/action_choices.js';
 import {Observation, Position} from '@threadnote/semantic/contracts';
@@ -833,12 +834,16 @@ import('node:child_process').then(esm=>{try{esm.spawn(process.execPath,[]);proce
         );
         const versionCode = EffectArray.join([...prefix, 'json.dump(tuple(sys.version_info), sys.stdout)'], '; ');
         const metadata = {path: [f.root], prefix: f.root, version: [3, 12, 13]};
-        if (protectedMarkers)
-          for (const marker of ['paths.ok', 'version.ok']) yield* f.fs.writeFileString(f.path.join(f.root, marker), '');
-        yield* f.fs.writeFileString(
-          bootstrap,
-          pythonProviderBootstrap(metadata, 'inert-marker', f.root, protectedMarkers),
-        );
+        const pathsMarker = f.path.join(f.root, 'paths.ok');
+        const versionMarker = f.path.join(f.root, 'version.ok');
+        if (protectedMarkers) {
+          yield* f.fs.writeFileString(pathsMarker, '');
+          yield* f.fs.writeFileString(versionMarker, '');
+        }
+        const identities = protectedMarkers
+          ? {paths: statSync(pathsMarker, {bigint: true}), version: statSync(versionMarker, {bigint: true})}
+          : undefined;
+        yield* f.fs.writeFileString(bootstrap, pythonProviderBootstrap(metadata, 'inert-marker', f.root, identities));
         yield* f.fs.writeFileString(
           server,
           `
@@ -857,7 +862,8 @@ process.stdout.write(JSON.stringify([JSON.parse(a),JSON.parse(b)]));
 `,
         );
         const command = yield* CommandExecutor;
-        const result = yield* command.execute(process.execPath, ['--require', bootstrap, server], {
+        const executable = node ?? process.execPath;
+        const result = yield* command.execute(executable, ['--require', bootstrap, server], {
           env: {},
           timeoutMs: 2000,
         });
@@ -873,6 +879,24 @@ process.stdout.write(JSON.stringify([JSON.parse(a),JSON.parse(b)]));
           'final',
           0,
         ]);
+        if (identities) {
+          yield* f.fs.writeFileString(pathsMarker, 'original marker bytes');
+          yield* f.fs.writeFileString(
+            bootstrap,
+            pythonProviderBootstrap(metadata, 'inert-marker', f.root, {
+              ...identities,
+              paths: {...identities.paths, ino: identities.paths.ino + 1n},
+            }),
+          );
+          const refused = yield* command.execute(executable, ['--require', bootstrap, server], {
+            env: {},
+            allowFailure: true,
+            timeoutMs: 2000,
+          });
+          expect(refused.exitCode).not.toBe(0);
+          expect(refused.stderr).toContain('Static Python marker identity differs');
+          expect(yield* f.fs.readFileString(pathsMarker)).toBe('original marker bytes');
+        }
       }).pipe(Effect.provide(Layer.merge(io, commands)), TestClock.withLive),
   );
   it('preserves native Windows path data while rejecting alternate streams and shell interpolation', () => {

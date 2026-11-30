@@ -9,6 +9,7 @@ import {
   runtimePublishPrivateWriterFile,
   runtimeRetainWindowsPrivateWriterFiles,
   type RuntimePrivateWriterDirectory,
+  type RuntimeWriterIdentity,
 } from '@threadnote/platform/system';
 import * as EffectArray from 'effect/Array';
 import * as EffectRecord from 'effect/Record';
@@ -55,24 +56,37 @@ const inside = (root: string, file: string, separator: string) =>
   file === root || EffectString.startsWith(root + separator)(file);
 const pathProbe = 'd8a7c87965c4ad49200fda06dd4fb09f6229e65c4a188553889562c01c615510';
 const versionProbe = '5811c668ec7eb72ffad07fa10823ada5a40e9392137033a876850ac30ebd1230';
+type PythonBootstrapMetadata = {
+  readonly path: readonly string[];
+  readonly prefix: string;
+  readonly version: readonly number[];
+};
+type PythonMarkerIdentity = Pick<RuntimeWriterIdentity, 'dev' | 'ino' | 'birthtimeNs'>;
+type ProtectedPythonMarkers = Readonly<Record<'paths' | 'version', PythonMarkerIdentity>>;
+const markerProjection = ({dev, ino, birthtimeNs}: PythonMarkerIdentity) => [
+  String(dev),
+  String(ino),
+  String(birthtimeNs),
+];
+
 /** Fixed trusted preload. It never delegates to an interpreter, shell, or another execution surface. */
 export function pythonProviderBootstrap(
-  metadata: {
-    path: readonly string[];
-    prefix: string;
-    version: readonly number[];
-  },
+  metadata: PythonBootstrapMetadata,
   marker: string,
   directory: string,
-  protectedMarkers = false,
+  protectedMarkers?: ProtectedPythonMarkers,
 ) {
+  const markerIdentities = protectedMarkers && {
+    paths: markerProjection(protectedMarkers.paths),
+    version: markerProjection(protectedMarkers.version),
+  };
   return `const cp=require('node:child_process');
 const {createHash}=require('node:crypto');
-const {writeFileSync}=require('node:fs');
+const {${markerIdentities ? 'openSync,fstatSync,closeSync,' : ''}writeFileSync}=require('node:fs');
 const {join}=require('node:path');
 const {syncBuiltinESMExports}=require('node:module');
 const metadata=${JSON.stringify(metadata)}, marker=${JSON.stringify(marker)}, directory=${JSON.stringify(directory)};
-const deny=()=>{throw new Error('Static Python profile denies process execution');};
+${markerIdentities ? `const markerIdentities=${JSON.stringify(markerIdentities)};\n` : ''}const deny=()=>{throw new Error('Static Python profile denies process execution');};
 const probe=(command,args,options)=>{
   if(command!==marker||!Array.isArray(args)||!options||options.encoding!=='utf8'||options.shell!==false||
     Reflect.ownKeys(options).some(k=>!['cwd','encoding','shell'].includes(k))||
@@ -82,7 +96,20 @@ const probe=(command,args,options)=>{
   if(args.length===3&&args[0]==='-I'&&args[1]==='-c'&&createHash('sha256').update(args[2]).digest('hex')==='${versionProbe}')kind='version';
   if(!kind)return deny();
   const value=JSON.stringify(kind==='paths'?{path:metadata.path,prefix:metadata.prefix}:[...metadata.version,'final',0]);
-  writeFileSync(join(directory,kind+'.ok'),value,{mode:0o600${protectedMarkers ? ",flag:'r+'" : ''}});
+${
+  markerIdentities
+    ? `  const fd=openSync(join(directory,kind+'.ok'),'r+');
+  try {
+    const file=fstatSync(fd,{bigint:true}), [dev,ino,birthtimeNs]=markerIdentities[kind];
+    if(!file.isFile()||file.nlink!==1n||file.ino===0n||
+      file.dev!==BigInt(dev)||file.ino!==BigInt(ino)||file.birthtimeNs!==BigInt(birthtimeNs))
+      throw new Error('Static Python marker identity differs');
+    writeFileSync(fd,value);
+  } finally {
+    closeSync(fd);
+  }`
+    : "  writeFileSync(join(directory,kind+'.ok'),value,{mode:0o600});"
+}
   return value;
 };
 for(const name of ['exec','execSync','execFile','execFileSync','spawn','spawnSync','fork'])
@@ -92,7 +119,11 @@ syncBuiltinESMExports();
 `;
 }
 
-function publishWindowsPythonFiles(scratch: RuntimePrivateWriterDirectory, source: string) {
+function publishWindowsPythonFiles(
+  scratch: RuntimePrivateWriterDirectory,
+  metadata: PythonBootstrapMetadata,
+  launcher: string,
+) {
   const publish = (name: string, bytes: Uint8Array, maximumBytes: number, allowWrite: boolean) => {
     const result = runtimePublishPrivateWriterFile(scratch, name, bytes, {
       mode: 'exclusive',
@@ -102,12 +133,15 @@ function publishWindowsPythonFiles(scratch: RuntimePrivateWriterDirectory, sourc
     if (result.status !== 'published') throw fail();
     return {name, identity: result.identity, maximumBytes, allowWrite};
   };
-  const read = runtimeRetainWindowsPrivateWriterFiles(scratch, [
-    publish('static-python.cjs', new TextEncoder().encode(source), 64 * 1024, false),
-    publish('paths.ok', new Uint8Array(), 64 * 1024, true),
-    publish('version.ok', new Uint8Array(), 256, true),
-  ]);
-  return (name: string) => Effect.try({try: () => read(name), catch: fail});
+  const paths = publish('paths.ok', new Uint8Array(), 64 * 1024, true);
+  const version = publish('version.ok', new Uint8Array(), 256, true);
+  const source = pythonProviderBootstrap(metadata, launcher, scratch.path, {
+    paths: paths.identity,
+    version: version.identity,
+  });
+  const preload = publish('static-python.cjs', new TextEncoder().encode(source), 64 * 1024, false);
+  const read = runtimeRetainWindowsPrivateWriterFiles(scratch, [preload, paths, version]);
+  return {source, read: (name: string) => Effect.try({try: () => read(name), catch: fail})};
 }
 
 /** Conservative static profile. Unsupported config/import-hook environments fail explicitly, without guessing. */
@@ -362,11 +396,12 @@ export const makePythonProject = Effect.fn('semantic.makePythonProject')(functio
   // An inert, nonexistent marker is consumed by the trusted preload before OS launch.
   const launcher = path.join(directory, 'python-static');
   const payload = {path: roots, prefix: metadata.prefix, version: metadata.version};
-  const source = pythonProviderBootstrap(payload, launcher, directory, native !== undefined);
-  const sourceDigest = sha256HexSync(source);
-  const readPrivate = native
-    ? yield* Effect.try({try: () => publishWindowsPythonFiles(native, source), catch: fail})
+  const protectedFiles = native
+    ? yield* Effect.try({try: () => publishWindowsPythonFiles(native, payload, launcher), catch: fail})
     : undefined;
+  const source = protectedFiles?.source ?? pythonProviderBootstrap(payload, launcher, directory);
+  const sourceDigest = sha256HexSync(source);
+  const readPrivate = protectedFiles?.read;
   if (!readPrivate) yield* fs.writeFileString(bootstrap, source, {flag: 'wx', mode: 0o600});
   const verifyBootstrap = Effect.gen(function* () {
     if (readPrivate) {
