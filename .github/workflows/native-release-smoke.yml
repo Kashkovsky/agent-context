@@ -652,6 +652,11 @@ jobs:
             if ($progress.stage -cin @('queued', 'verifying-inputs', 'preparing-project', 'acquiring-provider', 'initializing', 'synchronizing', 'checking-ready', 'finalizing')) { $result.stage = $progress.stage }
             if ($progress.cleanup -cin @('not-started', 'pending', 'drained', 'unknown', 'retained')) { $result.cleanup = $progress.cleanup }
             if ($progress.failureOrigin -cin @('deadline', 'cancelled', 'source', 'prerequisite', 'capacity', 'cleanup')) { $result.failureOrigin = $progress.failureOrigin }
+            $initializationCode = $progress.initializationFailureCode
+            if ($progress.state -ceq 'failed' -and $progress.stage -ceq 'initializing' -and
+                $initializationCode -is [string] -and $initializationCode -cin @('protocol', 'capacity', 'write', 'exit', 'timeout', 'closing', 'rejected', 'prerequisite')) {
+              $result.initializationFailureCode = $initializationCode
+            }
             return $result
           }
           $target = if ($env:WINDOWS_WRITER_TARGET -ceq 'windows-x64') { 'windows-x64-baseline' } else { $env:WINDOWS_WRITER_TARGET }

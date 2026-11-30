@@ -809,7 +809,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                     profile: pythonProject.profile,
                     environmentReady: pythonProject.ready,
                     startupMilliseconds: control ? yield* control.remaining : 10000,
-                  });
+                  }).pipe(Effect.tapError(startupBinding.pythonInitializationFailed));
                 } else if (nativeProject) {
                   api = yield* (language === 'go' ? makeGoSession : Rust.makeRustSession)(client, {
                     basis: fixed,

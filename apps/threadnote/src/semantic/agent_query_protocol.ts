@@ -3,6 +3,7 @@ import {Counter, Digest, Evidence, Observation, FileUri, Identifier, Position} f
 import {Continuation} from '@threadnote/semantic/views';
 import {SemanticLanguage, SemanticQuery} from './provider.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {LspFault} from './lsp_transport.js';
 
 const PathText = Schema.String.check(
   Schema.isMinLength(1),
@@ -89,6 +90,7 @@ export const SemanticReadinessProgress = Schema.Struct({
   failureOrigin: Schema.optionalKey(
     Schema.Literals(['deadline', 'cancelled', 'source', 'prerequisite', 'capacity', 'cleanup']),
   ),
+  initializationFailureCode: Schema.optionalKey(LspFault.fields.code),
 });
 export type SemanticReadinessProgress = typeof SemanticReadinessProgress.Type;
 export const SemanticReadinessResult = Schema.Union([

@@ -100,6 +100,7 @@ export interface SemanticStartupControl {
   readonly termination: (terminate: Effect.Effect<void>) => void;
   readonly cleanup: (disposition: 'drained' | 'unknown') => void;
   readonly cleanupUnknown: () => boolean;
+  readonly initializationFailure?: (code: LspFault['code']) => void;
 }
 /** A retained session owns the native callback; each authenticated attach binds its current startup observer. */
 export function makeSemanticStartupBinding(initial?: SemanticStartupControl) {
@@ -128,6 +129,10 @@ export function makeSemanticStartupBinding(initial?: SemanticStartupControl) {
           unknown = true;
           control?.cleanup('unknown');
         }
+      }),
+    pythonInitializationFailed: (error: unknown) =>
+      Effect.sync(() => {
+        if (runtimePlatform === 'win32' && Schema.is(LspFault)(error)) control?.initializationFailure?.(error.code);
       }),
     cleanupUnknown: () => unknown || control?.cleanupUnknown() === true,
   };
@@ -323,6 +328,7 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
             if (jobs.size >= semanticReadinessLimits.maxJobs) return refusal();
             jobs.set(id, job);
             adopted = true;
+            let initializationFailureCode: LspFault['code'] | undefined;
             const control: SemanticStartupControl = {
               deadline,
               remaining: readDeadlineRemaining(workDeadline),
@@ -340,6 +346,9 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
                 if (job.progress.cleanup !== 'unknown') job.progress = {...job.progress, cleanup: disposition};
               },
               cleanupUnknown: () => job.progress.cleanup === 'unknown',
+              initializationFailure: code => {
+                if (job.progress.stage === 'initializing') initializationFailureCode ??= code;
+              },
             };
             const program = withinReadDeadline(
               workDeadline,
@@ -395,6 +404,12 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
                               : sourceChanged
                                 ? ('source' as const)
                                 : ('prerequisite' as const),
+                            ...(!deadlineExpired &&
+                            !sourceChanged &&
+                            job.progress.stage === 'initializing' &&
+                            initializationFailureCode
+                              ? {initializationFailureCode}
+                              : {}),
                           }
                         : {}),
                   };

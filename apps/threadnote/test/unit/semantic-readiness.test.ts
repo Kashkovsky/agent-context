@@ -93,7 +93,11 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
     'retains termination and unknown cleanup when failed or interrupted preparation returns no observation',
     () =>
       Effect.gen(function* () {
-        for (const cancel of [false, true]) {
+        for (const [cancel, stage] of [
+          [false, 'initializing'],
+          [true, 'initializing'],
+          [false, 'preparing-project'],
+        ] as const) {
           const entered = yield* Deferred.make<void>();
           let terminations = 0;
           let closes = 0;
@@ -101,6 +105,8 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
             worktree: source.worktree,
             prepare: (_, __, control) =>
               Effect.gen(function* () {
+                yield* control.stage(stage);
+                control.initializationFailure?.('rejected');
                 control.termination(
                   Effect.sync(() => {
                     terminations++;
@@ -116,14 +122,16 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
                 closes++;
               }),
           });
-          const job = accepted(yield* jobs.start(source, observation.content));
+          const job = accepted(yield* jobs.start({...source, language: 'python'}, observation.content));
           yield* Deferred.await(entered);
           if (cancel) yield* jobs.cancel(job, ...scope);
           yield* Effect.yieldNow;
-          expect(progress(yield* jobs.status(job, ...scope))).toMatchObject({
+          const evidence = progress(yield* jobs.status(job, ...scope));
+          expect(evidence).toMatchObject({
             state: cancel ? 'cancelled' : 'failed',
             cleanup: 'pending',
           });
+          expect(evidence.initializationFailureCode).toBe(!cancel && stage === 'initializing' ? 'rejected' : undefined);
           expect(closes).toBe(0);
           yield* TestClock.adjust(2000);
           expect(terminations).toBe(1);
