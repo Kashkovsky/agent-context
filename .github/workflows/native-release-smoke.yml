@@ -1291,6 +1291,10 @@ jobs:
           status=failed
           manifest_sha=''
           inputs_sha=''
+          tree=''
+          writer_code=null
+          receipt_sha=''
+          receipt_details=null
           finish() {
             code=$?
             trap - EXIT
@@ -1303,9 +1307,11 @@ jobs:
             if [ "$code" -ne 0 ]; then status=failed; fi
             jq -n --arg status "$status" --arg stage "$stage" --arg commit "$GITHUB_SHA" \
               --arg manifestSha256 "$manifest_sha" --arg providerInputsSha256 "$inputs_sha" \
-              --argjson semanticDrained "$semantic_drained" \
+              --arg sourceTree "$tree" --arg receiptSha256 "$receipt_sha" --argjson receipt "$receipt_details" \
+              --argjson semanticDrained "$semantic_drained" --argjson writerExitCode "$writer_code" \
               '{version:1,scope:"partial-writer-fixture",target:"darwin-x64",language:"rust",productionQualified:false,
-                $status,$stage,$commit,$manifestSha256,$providerInputsSha256,$semanticDrained}' \
+                $status,$stage,$commit,$sourceTree,$manifestSha256,$providerInputsSha256,$semanticDrained,
+                $writerExitCode,$receiptSha256,$receipt}' \
               > .context/installed-e2e/p11-darwin-x64-rust-writer.json
             exit "$code"
           }
@@ -1393,6 +1399,52 @@ jobs:
           ' "$root/receipt.json" > /dev/null 2>&1; then
             remove_inputs=true
             semantic_drained=true
+          fi
+          if receipt_sha=$(sha "$root/receipt.json") &&
+            details=$(jq -ces --arg manifest "$manifest_sha" --arg inputs "$inputs_sha" \
+              --arg commit "$GITHUB_SHA" --arg tree "$tree" '
+              def allowed($values): . as $value |
+                if type == "string" and ($values | index($value)) != null then $value else null end;
+              select(length == 1) | .[0] |
+              select(.schemaVersion == 1 and .kind == "candidate-transport-branch" and
+                .manifestSha256 == $manifest and .provider.artifact.manifestSha256 == $inputs and
+                .candidate.sourceCommit == $commit and .candidate.sourceTree == $tree) |
+              [.providerChecks.navigation.branches[]? | select(.operation |
+                allowed(["explicit-saved-disk-readiness","explicit-owned-buffer-readiness"]))][-1] as $ready |
+              [.operations[]? | select(.args[0] == "semantic")][-1] as $last |
+              .writerRecords[-1] as $writer |
+              {
+                status: (.status | allowed(["passed","failed"])),
+                setup: ((.providerChecks.setup.setup.state // .providerChecks.setup.state) |
+                  allowed(["configured","disabled","preview","missing","incompatible","invalid","invalid-request",
+                    "untrusted","unsupported-platform","indeterminate","unavailable"])),
+                readiness: {
+                  operation: $ready.operation,
+                  status: ($ready.observations[-1].status | allowed(["ok","invalid-request","unavailable","stale"])),
+                  state: ($ready.observations[-1].progress.state |
+                    allowed(["accepted","running","cancelling","ready","failed","cancelled","stale"])),
+                  stage: ($ready.observations[-1].progress.stage |
+                    allowed(["queued","verifying-inputs","preparing-project","acquiring-provider","initializing",
+                      "synchronizing","checking-ready","finalizing"])),
+                  failureOrigin: ($ready.observations[-1].progress.failureOrigin |
+                    allowed(["deadline","cancelled","source","prerequisite","capacity","cleanup"]))
+                },
+                lastCli: {
+                  operation: ($last.args[1] | allowed(["setup","readiness","query","view","change"])),
+                  action: ((if $last.args[1] == "change" then $last.args[2] else
+                      $last.request.operation // $last.request.action end) |
+                    allowed(["start","status","cancel","definition","references","symbols","open","update","close",
+                      "prepare","admit","retire"])),
+                  result: (($last.canonical.status // $last.canonical.state) |
+                    allowed(["configured","ok","accepted","ready","unavailable","unsupported","timeout","conflict",
+                      "stale","invalid-request","admitted","applied","retired"]))
+                },
+                apply: ($writer.result.status |
+                  allowed(["applied","partial","conflict","indeterminate","invalid-request","unavailable","budget-exceeded"])),
+                retired: ($writer.retired | if type == "boolean" then . else null end)
+              }
+            ' "$root/receipt.json" 2>/dev/null) && test "$(sha "$root/receipt.json")" = "$receipt_sha"; then
+            receipt_details=$details
           fi
           test "$semantic_drained" = true
           test "$writer_code" -eq 2
