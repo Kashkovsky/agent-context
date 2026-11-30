@@ -10,6 +10,7 @@ import {
   openWindowsPrivateAuthority,
   provisionWindowsPrivateDirectory,
   type WindowsPrivateDirectory,
+  type WindowsPrivateFileRead,
   type WindowsPrivateLease,
   type WindowsWriterRoot,
   type WindowsWriterTarget,
@@ -677,6 +678,15 @@ export function runtimeReadPrivateWriterFile(
   } finally {
     native.closeSync(fd);
   }
+}
+/** Keep the exact published Windows files at their names until the private directory owner closes. */
+export function runtimeRetainWindowsPrivateWriterFiles(
+  directory: RuntimePrivateWriterDirectory,
+  files: readonly WindowsPrivateFileRead[],
+): (name: string) => Uint8Array {
+  const windows = windowsDirectories.get(directory);
+  if (!windows) return fail('unsupported-platform');
+  return windows.retainPublishedFiles(files);
 }
 export type RuntimePrivatePublishResult =
   {readonly status: 'published'; readonly identity: RuntimeWriterIdentity} | {readonly status: 'unknown'};

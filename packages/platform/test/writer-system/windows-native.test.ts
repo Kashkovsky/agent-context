@@ -19,6 +19,7 @@ import {
   runtimeOpenPrivateWriterChild,
   runtimeReadPrivateWriterFile,
   runtimePublishPrivateWriterFile,
+  runtimeRetainWindowsPrivateWriterFiles,
   runtimeAssertPrivateWriterDirectoryCurrent,
   runtimeRemovePrivateWriterFile,
   runtimeClosePrivateWriterDirectory,
@@ -1048,21 +1049,33 @@ it.skipIf(!windows)(
           const markerPath = path.join(scratch.path, 'cache', 'ready.ok');
           const markers = runtimeOpenPrivateWriterDirectory(path.dirname(markerPath));
           try {
-            const published = runtimePublishPrivateWriterFile(markers, 'ready.ok', new Uint8Array(), {
-              mode: 'exclusive',
-              nonce: EffectString.repeat(32)('e'),
-              assertCurrentSync: () => runtimeAssertPrivateWriterDirectoryCurrent(markers),
-            });
-            expect(published.status).toBe('published');
-            if (published.status !== 'published') throw new Error('Expected a protected ready marker');
+            const publish = (name: string, bytes: Uint8Array, allowWrite: boolean) => {
+              const published = runtimePublishPrivateWriterFile(markers, name, bytes, {
+                mode: 'exclusive',
+                nonce: sha256HexSync(name),
+                assertCurrentSync: () => runtimeAssertPrivateWriterDirectoryCurrent(markers),
+              });
+              if (published.status !== 'published') throw new Error('Expected a protected scratch file');
+              return {name, identity: published.identity, maximumBytes: 256, allowWrite};
+            };
+            const preload = publish('preload.cjs', new TextEncoder().encode('exact preload bytes'), false);
+            const marker = publish('ready.ok', new Uint8Array(), true);
+            const read = runtimeRetainWindowsPrivateWriterFiles(markers, [preload, marker]);
+            const preloadPath = path.join(path.dirname(markerPath), preload.name);
+            expect(native.readFileSync(preloadPath, 'utf8')).toBe('exact preload bytes');
+            expect(() => native.writeFileSync(preloadPath, 'different bytes', {flag: 'r+'})).toThrow();
+            expect(() => native.renameSync(preloadPath, preloadPath + '-moved')).toThrow();
+            expect(() => native.renameSync(markerPath, markerPath + '-moved')).toThrow();
+            expect(() => native.renameSync(scratch.path, scratch.path + '-moved')).toThrow();
             native.writeFileSync(markerPath, 'exact ready bytes', {flag: 'r+'});
+            expect(read(marker.name)).toEqual(new TextEncoder().encode('exact ready bytes'));
             const selected = runtimeReadPrivateWriterFile(markers, 'ready.ok', 256);
             expect(selected).toMatchObject({
               bytes: new TextEncoder().encode('exact ready bytes'),
               identity: {
-                dev: published.identity.dev,
-                ino: published.identity.ino,
-                birthtimeNs: published.identity.birthtimeNs,
+                dev: marker.identity.dev,
+                ino: marker.identity.ino,
+                birthtimeNs: marker.identity.birthtimeNs,
               },
             });
           } finally {

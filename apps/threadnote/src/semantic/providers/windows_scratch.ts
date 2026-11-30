@@ -20,6 +20,18 @@ export const releaseWindowsProviderScratch = (close: () => void) =>
     Effect.catchDefect(cause => (Schema.is(RuntimeWriterFault)(cause) ? Effect.void : Effect.die(cause))),
   );
 
+export const windowsProviderScratchDrained = Effect.fn('semantic.windowsProviderScratchDrained')(function* (
+  owner: WindowsProviderScratchOwner | undefined,
+) {
+  const wire = owner?.wireState.finish;
+  const receipt = wire ? yield* wire : undefined;
+  return (
+    owner !== undefined &&
+    !owner.unknown() &&
+    (receipt ? receipt.drained && receipt.stdioClosed : !owner.wireState.attempted)
+  );
+});
+
 export const makeWindowsProviderScratch = Effect.fn('semantic.makeWindowsProviderScratch')(function* (
   path: string,
   prefix: 'go' | 'python',
@@ -37,15 +49,10 @@ export const makeWindowsProviderScratch = Effect.fn('semantic.makeWindowsProvide
   const scratch = yield* Effect.acquireRelease(
     Effect.try({try: () => runtimeCreateWindowsPrivateScratch(parent, name, children), catch: fail}),
     directory =>
-      Effect.gen(function* () {
-        const wire = owner?.wireState.finish;
-        const receipt = wire ? yield* wire : undefined;
-        const drained =
-          owner !== undefined &&
-          !owner.unknown() &&
-          (receipt ? receipt.drained && receipt.stdioClosed : !owner.wireState.attempted);
-        yield* releaseWindowsProviderScratch(() => directory.close(drained));
-      }).pipe(Effect.ensuring(releaseWindowsProviderScratch(() => directory.close(false)))),
+      windowsProviderScratchDrained(owner).pipe(
+        Effect.flatMap(drained => releaseWindowsProviderScratch(() => directory.close(drained))),
+        Effect.ensuring(releaseWindowsProviderScratch(() => directory.close(false))),
+      ),
   );
   return scratch.path;
 });

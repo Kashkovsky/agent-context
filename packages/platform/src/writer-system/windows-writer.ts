@@ -201,6 +201,7 @@ class Resources {
     writable = false,
     privateAccess: boolean | 'scratch-delete' = false,
     allowMissing = false,
+    sharedWithoutDelete?: 'read' | 'read-write',
   ): HandleResource {
     this.assertActive();
     if (parent.state !== 'owned') return fail('identity');
@@ -245,7 +246,13 @@ class Resources {
         io,
         null,
         0,
-        scratchDelete ? 3 : writable && !privateAccess ? 1 : 7,
+        sharedWithoutDelete === 'read'
+          ? 1
+          : sharedWithoutDelete === 'read-write' || scratchDelete
+            ? 3
+            : writable && !privateAccess
+              ? 1
+              : 7,
         1, // FILE_OPEN: acquisition never creates, overwrites, or truncates.
         0x00200000 | 0x20 | (directory ? 1 : 0x40),
         null,
@@ -883,6 +890,7 @@ export interface WindowsPrivateDirectory {
   ): WindowsPrivateDirectory;
   scratch(name: string, directories: readonly string[]): WindowsPrivateScratch;
   read(name: string, bound: number): {identity: RuntimeWriterIdentity; bytes: Uint8Array} | undefined;
+  retainPublishedFiles(files: readonly WindowsPrivateFileRead[]): (name: string) => Uint8Array;
   publish(
     name: string,
     bytes: Uint8Array,
@@ -891,6 +899,12 @@ export interface WindowsPrivateDirectory {
   remove(name: string, expected: RuntimeWriterIdentity, assertCurrentSync: () => void): void;
   acquireLease(name: string, token: string): WindowsPrivateLease | undefined;
   close(): void;
+}
+export interface WindowsPrivateFileRead {
+  readonly name: string;
+  readonly identity: RuntimeWriterIdentity;
+  readonly maximumBytes: number;
+  readonly allowWrite: boolean;
 }
 export interface WindowsPrivateScratch {
   readonly path: string;
@@ -976,6 +990,7 @@ function privateDirectory(root: RootState, strict: boolean): WindowsPrivateDirec
     parent = root.chain[root.chain.length - 1];
   const issued = new WeakMap<RuntimeWriterIdentity, NativeFileIdentity>();
   let stopped = false;
+  let retainedFiles = false;
   const check = () => {
     checkRoot(root);
     const security = windowsReadFileSecurity(
@@ -1402,6 +1417,61 @@ function privateDirectory(root: RootState, strict: boolean): WindowsPrivateDirec
         return readEdge(edge, bound);
       } finally {
         resources.release(edge.resource);
+      }
+    },
+    retainPublishedFiles(files) {
+      const names = EffectArray.map(files, file => file.name);
+      if (
+        !strict ||
+        stopped ||
+        retainedFiles ||
+        names.length < 1 ||
+        names.length > 8 ||
+        new Set(names).size !== names.length
+      )
+        return fail('private-storage');
+      check();
+      const held: HandleResource[] = [];
+      const retain = (parent: HandleResource, name: string, directory: boolean, allowWrite: boolean) => {
+        const handle = resources.openAt(
+          parent,
+          name,
+          directory,
+          false,
+          false,
+          false,
+          allowWrite ? 'read-write' : 'read',
+        );
+        held.push(handle);
+        return handle;
+      };
+      try {
+        // Bind each original component below the fixed drive root. Node opens these files by absolute name.
+        for (let index = 1; index < root.chain.length; index++) {
+          const edge = root.chain[index];
+          const handle = retain(root.chain[index - 1].resource, edge.name, true, true);
+          if (!sameCritical(edge.identity, windowsFileIdentity(resources.kernel, handle.handle)))
+            return fail('source-changed');
+        }
+        const guarded = new Map<string, {edge: Edge; bound: number}>();
+        for (const {name, identity, maximumBytes: bound, allowWrite} of files) {
+          const original = issued.get(identity);
+          if (!original) return fail('identity');
+          const edge = privateEdge(retain(parent.resource, name, false, allowWrite), name);
+          if (!stable(original, edge.identity)) return fail('source-changed');
+          readEdge(edge, bound); // Check the absolute name against the held native object.
+          guarded.set(name, {edge, bound});
+        }
+        // These guards belong to the directory ledger and remain open until its owner closes it.
+        retainedFiles = true;
+        return name => {
+          const file = guarded.get(name);
+          if (!file || stopped) return fail('identity');
+          return readEdge(file.edge, file.bound).bytes;
+        };
+      } catch (error) {
+        for (const handle of EffectArray.reverse(held)) resources.release(handle);
+        throw error;
       }
     },
     publish(name, bytes, input) {

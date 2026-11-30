@@ -7,7 +7,7 @@ import {
   runtimeCurrentPlatform,
   runtimeOpenPrivateWriterDirectory,
   runtimePublishPrivateWriterFile,
-  runtimeReadPrivateWriterFile,
+  runtimeRetainWindowsPrivateWriterFiles,
   type RuntimePrivateWriterDirectory,
 } from '@threadnote/platform/system';
 import * as EffectArray from 'effect/Array';
@@ -22,6 +22,7 @@ import {LspFault} from '../lsp_transport.js';
 import {
   makeWindowsProviderScratch,
   releaseWindowsProviderScratch,
+  windowsProviderScratchDrained,
   type WindowsProviderScratchOwner,
 } from './windows_scratch.js';
 export const PythonEnvironment = Schema.Struct({id: Identifier, metadataFile: Schema.String, metadataDigest: Digest});
@@ -92,36 +93,21 @@ syncBuiltinESMExports();
 }
 
 function publishWindowsPythonFiles(scratch: RuntimePrivateWriterDirectory, source: string) {
-  const publish = (name: string, bytes: Uint8Array) => {
+  const publish = (name: string, bytes: Uint8Array, maximumBytes: number, allowWrite: boolean) => {
     const result = runtimePublishPrivateWriterFile(scratch, name, bytes, {
       mode: 'exclusive',
       nonce: sha256HexSync(scratch.path + '\0' + name),
       assertCurrentSync: () => runtimeAssertPrivateWriterDirectoryCurrent(scratch),
     });
     if (result.status !== 'published') throw fail();
-    return result.identity;
+    return {name, identity: result.identity, maximumBytes, allowWrite};
   };
-  const files = {
-    'static-python.cjs': publish('static-python.cjs', new TextEncoder().encode(source)),
-    'paths.ok': publish('paths.ok', new Uint8Array()),
-    'version.ok': publish('version.ok', new Uint8Array()),
-  };
-  return (name: keyof typeof files, maximum: number) =>
-    Effect.try({
-      try: () => {
-        const original = files[name];
-        const file = runtimeReadPrivateWriterFile(scratch, name, maximum);
-        if (
-          !file ||
-          file.identity.dev !== original.dev ||
-          file.identity.ino !== original.ino ||
-          file.identity.birthtimeNs !== original.birthtimeNs
-        )
-          throw fail();
-        return file.bytes;
-      },
-      catch: fail,
-    });
+  const read = runtimeRetainWindowsPrivateWriterFiles(scratch, [
+    publish('static-python.cjs', new TextEncoder().encode(source), 64 * 1024, false),
+    publish('paths.ok', new Uint8Array(), 64 * 1024, true),
+    publish('version.ok', new Uint8Array(), 256, true),
+  ]);
+  return (name: string) => Effect.try({try: () => read(name), catch: fail});
 }
 
 /** Conservative static profile. Unsupported config/import-hook environments fail explicitly, without guessing. */
@@ -348,15 +334,17 @@ export const makePythonProject = Effect.fn('semantic.makePythonProject')(functio
   let directory: string;
   let native: RuntimePrivateWriterDirectory | undefined;
   if (runtimeCurrentPlatform() === 'win32') {
-    const scratch = yield* makeWindowsProviderScratch(
-      options.privateDirectory,
-      'python',
-      ['profile'],
-      options.windowsOwner,
-    );
+    const owner = options.windowsOwner;
+    if (!owner) return yield* fail();
+    const scratch = yield* makeWindowsProviderScratch(options.privateDirectory, 'python', ['profile'], owner);
     native = yield* Effect.acquireRelease(
       Effect.try({try: () => runtimeOpenPrivateWriterDirectory(path.join(scratch, 'profile')), catch: fail}),
-      handle => releaseWindowsProviderScratch(() => runtimeClosePrivateWriterDirectory(handle)),
+      handle =>
+        windowsProviderScratchDrained(owner).pipe(
+          Effect.flatMap(drained =>
+            drained ? releaseWindowsProviderScratch(() => runtimeClosePrivateWriterDirectory(handle)) : Effect.void,
+          ),
+        ),
     );
     directory = native.path;
   } else {
@@ -382,7 +370,7 @@ export const makePythonProject = Effect.fn('semantic.makePythonProject')(functio
   if (!readPrivate) yield* fs.writeFileString(bootstrap, source, {flag: 'wx', mode: 0o600});
   const verifyBootstrap = Effect.gen(function* () {
     if (readPrivate) {
-      if (sha256HexSync(yield* readPrivate('static-python.cjs', 64 * 1024)) !== sourceDigest) return yield* fail();
+      if (sha256HexSync(yield* readPrivate('static-python.cjs')) !== sourceDigest) return yield* fail();
       return;
     }
     if (
@@ -394,7 +382,7 @@ export const makePythonProject = Effect.fn('semantic.makePythonProject')(functio
   });
   const readMarker = (name: 'paths.ok' | 'version.ok', maximum: number) =>
     readPrivate
-      ? readPrivate(name, maximum).pipe(
+      ? readPrivate(name).pipe(
           Effect.flatMap(bytes =>
             Effect.try({try: () => new TextDecoder('utf-8', {fatal: true}).decode(bytes), catch: fail}),
           ),
