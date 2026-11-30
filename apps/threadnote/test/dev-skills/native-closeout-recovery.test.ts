@@ -14,9 +14,21 @@ import {describe, expect} from 'vitest';
 
 import {ResourceIoFailed, ResourceStore} from '@threadnote/store/resource-store';
 
-import {readNativeWorkflowState} from '../../src/workflow_automation/store.js';
+import {
+  readNativeWorkflowState,
+  withNativeWorkflowLock,
+  writeNativeWorkflowState,
+} from '../../src/workflow_automation/store.js';
+import {decodeJournal} from '../../src/workflow_automation/closeout_journal.js';
+import {
+  readNativeCloseoutJournal,
+  withNativeCloseoutLock,
+  writeNativeCloseoutJournal,
+} from '../../src/workflow_automation/closeout_store.js';
 
 import {decodeBoundedWorkflowJson} from '../../src/workflow_memory/journal_codec.js';
+import {sha256HexSync} from '../../src/workflow_memory/native_digest.js';
+import {stableJson} from '../../src/workflow_memory/protocol.js';
 
 import {nativeCloseoutFixture} from './native-closeout-fixture.js';
 
@@ -95,7 +107,7 @@ describe('native closeout lifecycle', () => {
   );
 
   // prettier-ignore
-  effectIt.effect('recovers spec-backed archive interruption when authoring and controller share one native run', () =>
+  effectIt.effect('recovers an interrupted older closeout and retains its active specification', () =>
     Effect.gen(function* () {
       const f = yield* nativeCloseoutFixture(true, 'desktop', 'plan-run');
       const loaded = yield* f.load();
@@ -103,6 +115,8 @@ describe('native closeout lifecycle', () => {
       const planState = yield* readNativeWorkflowState(f.config, 'plan-run');
       expect(planState).toBeDefined();
       expect(f.controllerRunId).toBe('plan-run');
+      if (f.plan.kind !== 'plan' || f.plan.spec === undefined) return yield* Effect.die('Expected a linked spec.');
+      const {root: originalSpec, binding: specBinding} = f.plan.spec;
 
       const {proposal} = yield* prepare(f);
       const refreshes = closeoutSpanDiagnostics();
@@ -151,8 +165,40 @@ describe('native closeout lifecycle', () => {
       const interruptedImage = yield* journalImage(f);
       expect(interruptedImage.status).toBe('archiving');
 
+      // Keep the interrupted transaction and model an old admission that included the active spec root.
+      const oldDestination = EffectString.replace('/projects/', '/archived/')(originalSpec.uri);
+      const legacy = yield* withNativeCloseoutLock(f.config, f.controllerRunId, Effect.gen(function* () {
+        const saved = yield* readNativeCloseoutJournal(f.config, f.controllerRunId, decodeJournal);
+        if (!saved) return yield* Effect.die('Expected an interrupted closeout.');
+        return yield* writeNativeCloseoutJournal(f.config, f.controllerRunId, {
+          ...saved.state,
+          owned: [...saved.state.owned, {
+            ...originalSpec,
+            runId: specBinding.runId,
+            generation: specBinding.generation,
+            bindingId: specBinding.bindingId,
+            artifactKey: 'author-root-spec',
+            role: 'authoring-root',
+            sourceRunId: specBinding.runId,
+            operationId: 'legacy-spec-archive',
+            destination: oldDestination,
+          }],
+        }, saved.revision, decodeJournal);
+      }));
+      yield* withNativeWorkflowLock(f.config, f.controllerRunId, false, Effect.gen(function* () {
+        const saved = yield* readNativeWorkflowState(f.config, f.controllerRunId);
+        if (!saved?.state.closeoutSave) return yield* Effect.die('Expected an active closeout reservation.');
+        const {transactionId, documents, proposal, owned} = legacy.state;
+        const intentDigest = sha256HexSync(stableJson({transactionId, plannedDocuments: documents, codeRefs: proposal.architecture.codeRefs, owned}));
+        yield* writeNativeWorkflowState(f.config, {
+          ...saved.state,
+          closeoutSave: {...saved.state.closeoutSave, intentDigest},
+        }, saved.revision);
+      }));
+
       const resumed = object(yield* f.closeout('finish'));
-      expect(resumed.closeout).toMatchObject({state: 'complete', archived: loaded.owned.length});
+      expect(resumed.closeout).toMatchObject({state: 'complete', archived: loaded.owned.length, retainedSpecifications: 1});
+      expect(yield* readArtifact(f, originalSpec.uri, specBinding.runId)).toMatchObject({...originalSpec, state: 'active'});
       const complete = yield* journalImage(f);
       expect(complete.status).toBe('complete');
       expect(EffectRecord.keys(complete.archives)).toHaveLength(loaded.owned.length);

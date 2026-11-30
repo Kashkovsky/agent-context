@@ -303,13 +303,13 @@ effectIt.effect('admits clean current source and only active original authoring-
   }).pipe(run),
 );
 
-effectIt.effect('loads approved linked spec from its separate original authoring binding', () =>
+effectIt.effect('loads the linked spec without admitting its artifacts for retirement', () =>
   Effect.gen(function* () {
     const f = yield* setup(true);
     const result = yield* f.load();
     expect(result.spec).toEqual(specDocument());
-    expect(new Set(EffectArray.map(result.owned, item => item.runId))).toEqual(new Set(['plan-run', 'spec-run']));
-    expect(new Set(EffectArray.map(result.owned, item => item.bindingId)).size).toBe(2);
+    expect(new Set(EffectArray.map(result.owned, item => item.runId))).toEqual(new Set(['plan-run']));
+    expect(new Set(EffectArray.map(result.owned, item => item.bindingId)).size).toBe(1);
   }).pipe(run),
 );
 

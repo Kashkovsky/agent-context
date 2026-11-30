@@ -24,6 +24,7 @@ import {
   topicDraftModelSchema,
   topicDraftNativeJsonSchema,
 } from '../../manager/topic_draft_schema.js';
+import {CORPUS_MAX_OUTPUT_TOKENS, CorpusWorkerDecisionSchema} from '../../memory/context/corpus_contract.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
@@ -253,11 +254,14 @@ export function effectAiLanguageModelLayer(
   config: EffectAiConfiguration,
   maxOutputTokens: number,
   generationConfig: {readonly seed?: number; readonly temperature?: number} = {},
+  options: {readonly rejectRedirects?: boolean} = {},
 ) {
   const clientLayer = OpenAiClient.layer({
     apiKey: config.apiKey ? Redacted.make(config.apiKey) : undefined,
     apiUrl: config.apiUrl,
-  }).pipe(Layer.provide(BunHttpClient.layer));
+  }).pipe(
+    Layer.provide(options.rejectRedirects ? BunHttpClient.layerOptions({redirect: 'error'}) : BunHttpClient.layer),
+  );
   return OpenAiLanguageModel.layer({
     config: {max_output_tokens: maxOutputTokens, strictJsonSchema: true, ...generationConfig},
     model: config.model,
@@ -268,6 +272,28 @@ export function runEffectAiConsolidation(prompt: string, config: EffectAiConfigu
   return Effect.scoped(
     Layer.build(aiConsolidatorLayer(config, objectName)).pipe(
       Effect.flatMap(context => consolidateWithAiEffect(prompt).pipe(Effect.provide(context))),
+    ),
+  );
+}
+
+export function runEffectAiCorpusDecision(prompt: string, config: EffectAiConfiguration) {
+  return Effect.scoped(
+    Layer.build(effectAiLanguageModelLayer(config, CORPUS_MAX_OUTPUT_TOKENS, {}, {rejectRedirects: true})).pipe(
+      Effect.flatMap(context =>
+        Effect.gen(function* () {
+          const model = yield* LanguageModel.LanguageModel;
+          const response = yield* model.generateObject({
+            objectName: 'threadnote_corpus_decision',
+            prompt,
+            schema: CorpusWorkerDecisionSchema,
+          });
+          return {
+            text: response.text,
+            inputTokens: response.usage.inputTokens.total,
+            outputTokens: response.usage.outputTokens.total,
+          };
+        }).pipe(Effect.provide(context)),
+      ),
     ),
   );
 }

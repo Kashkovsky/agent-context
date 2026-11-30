@@ -9,7 +9,12 @@ import {it as effectIt} from '@effect/vitest';
 import {Effect, FileSystem, Schema} from 'effect';
 import {TestClock} from 'effect/testing';
 import {afterEach, beforeEach, describe, expect, it} from 'vitest';
-import {createMemoryCodeCitation, MEMORY_SCHEMA_VERSION} from '@threadnote/memory/code/citation';
+import {
+  createMemoryCodeCitation,
+  MAX_SUPPORTED_MEMORY_SCHEMA_VERSION,
+  MEMORY_SCHEMA_VERSION,
+} from '@threadnote/memory/code/citation';
+import {corpusProvenanceBodyHash} from '@threadnote/memory/consolidation';
 import {formatMemoryDocument, parseMemoryDocument} from '@threadnote/memory/document';
 import {
   clearAutoShareStateForTest,
@@ -1337,6 +1342,29 @@ describe('share sync git handling', () => {
         push: false,
       }),
     ).rejects.toThrow('malformed code citation metadata');
+    const historicalBody = 'A merge with private historical citations.';
+    const historical = formatMemoryDocument(
+      'MEMORY',
+      {
+        kind: 'durable',
+        schemaVersion: MAX_SUPPORTED_MEMORY_SCHEMA_VERSION,
+        sourceAgentClient: 'codex',
+        status: 'active',
+        timestamp: '2026-08-26T20:00:00.000Z',
+        visibility: 'personal',
+        corpusProvenance: {
+          version: 1,
+          bodyHash: corpusProvenanceBodyHash(historicalBody),
+          receiptHash: EffectString.repeat(64)('a'),
+          privateCitations: true,
+        },
+      },
+      historicalBody,
+    );
+    await writeFile(mergedPath, historical, 'utf8');
+    await expect(resolveShareConflict(config, id, {fromFile: mergedPath, push: false})).rejects.toThrow(
+      'corpus history contains code evidence that cannot be shared',
+    );
 
     await expect(readFile(join(worktree, relativePath), 'utf8')).resolves.toBe(`${sharedContent}\n`);
     await expect(readFile(pendingPath, 'utf8')).resolves.toContain(relativePath);

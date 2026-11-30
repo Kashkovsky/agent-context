@@ -104,6 +104,8 @@ export const collectContextHealthEvidence = Effect.fn('memory.contextHealth.coll
     /** Only the complete Manager health resource registers live source coverage. */
     readonly liveObservation?: boolean;
     readonly relationCorpus?: Parameters<typeof buildContextHealthReport>[0]['records'];
+    /** Exact record-only repairs do not need a code graph, candidate queue, or repository guidance. */
+    readonly recordOnly?: boolean;
   } = {},
 ) {
   const now = yield* DateTime.nowAsDate;
@@ -123,8 +125,9 @@ export const collectContextHealthEvidence = Effect.fn('memory.contextHealth.coll
       metadata: {...record.metadata, codeCitations: currentMemoryCodeCitations(record)},
     }));
   const workerEvidence = options.workerEvidence;
-  const citationResult =
-    options.evidenceMode === 'worker' && workerEvidence !== undefined
+  const citationResult = options.recordOnly
+    ? Result.succeed([])
+    : options.evidenceMode === 'worker' && workerEvidence !== undefined
       ? Result.succeed(
           EffectArray.flatMap(citationRecords, (record, __effectArrayIndex4) =>
             __effectArrayIndex4 in citationRecords ? maintenanceWorkerRecordValidations(workerEvidence, record) : [],
@@ -156,10 +159,12 @@ export const collectContextHealthEvidence = Effect.fn('memory.contextHealth.coll
     options.includeFindingCategories?.includes('relation-target-conflicted') === true ? records : evidenceRecords,
     options.relationCorpus,
   );
-  const candidateEvidence = yield* candidateStatusEvidence(config, project);
-  const guidanceEvidence = yield* guidanceHealthEvidence(config, project, cwd);
+  const candidateEvidence = options.recordOnly ? undefined : yield* candidateStatusEvidence(config, project);
+  const guidanceEvidence = options.recordOnly ? undefined : yield* guidanceHealthEvidence(config, project, cwd);
   const report = buildContextHealthReport({
-    reviewedSemanticContradictionIds: yield* reviewedSemanticContradictionIds(config, project, records),
+    reviewedSemanticContradictionIds: options.recordOnly
+      ? undefined
+      : yield* reviewedSemanticContradictionIds(config, project, records),
     after: options.after,
     candidateEvidence,
     guidanceEvidence,
@@ -313,7 +318,7 @@ const relationStatusEvidence = Effect.fn('memory.contextHealth.relationEvidence'
   );
 });
 
-const candidateStatusEvidence = Effect.fn('memory.contextHealth.candidateEvidence')(function* (
+export const candidateStatusEvidence = Effect.fn('memory.contextHealth.candidateEvidence')(function* (
   config: RuntimeConfig,
   project: string,
 ) {

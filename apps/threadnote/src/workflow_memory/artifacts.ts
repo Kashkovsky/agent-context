@@ -28,6 +28,7 @@ import {refreshWorkflowRecall, trackPotentialWorkflowMutation} from './recall_re
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {preparePersonalMemoryWrite} from '../mcp/server/memory.js';
 import {captureMemoryCodeCitationsForMcp} from '../mcp/memory_code_citation.js';
+import {readCorpusArchivedWorkflowOriginal} from '../memory/context/corpus_change_journal.js';
 import {workflowGraphProjectHint} from './graph_scope.js';
 import {
   assertNativeJobLiveSource,
@@ -300,18 +301,55 @@ const strictRead = Effect.fn('workflowMemory.strictRead')(function* (
     return yield* workflowError('identity-conflict', 'The owned artifact changed memory identity.');
   return {live, record, owned};
 });
+
+/** Only closeout may read the immutable original after a corpus archive retires a source. */
+export const CurrentHistoricalCloseoutRead = Context.Reference<boolean>('threadnote/HistoricalCloseoutRead', {
+  defaultValue: () => false,
+});
+
+export const CurrentWorkflowPreserveArchiveSource = Context.Reference<boolean>('threadnote/PreserveArchiveSource', {
+  defaultValue: () => false,
+});
+
 export const readWorkflowArtifact = Effect.fn('workflowMemory.readArtifact')(function* (
   config: RuntimeConfig,
   state: WorkflowJournal,
   uri: string,
   evidenceRefs: readonly WorkflowEvidenceReference[] = [],
 ) {
-  const result = yield* strictRead(config, state, uri, evidenceRefs).pipe(
+  const current = yield* strictRead(config, state, uri, evidenceRefs).pipe(
     Effect.catchIf(
       error => Schema.is(MemoryPointerNotFound)(error) || Schema.is(ResourceNotFound)(error),
       () => Effect.void,
     ),
   );
+  let result:
+    | {
+        live: {canonicalUri: string; content: string};
+        record: NonNullable<ReturnType<typeof parseMemoryDocument>>;
+        owned: ReturnType<typeof ownedArtifact>;
+      }
+    | undefined = current || undefined;
+  const original = state.artifacts[uri];
+  if (
+    result === undefined &&
+    original?.state === 'active' &&
+    EffectString.startsWith('native-v1-')(state.binding.workflowRunId) &&
+    evidenceRefs.length === 0 &&
+    (yield* CurrentHistoricalCloseoutRead)
+  ) {
+    // Read the exact original image for native pins. Mutation admission still requires the live source.
+    const content = yield* readCorpusArchivedWorkflowOriginal(config, {
+      uri,
+      revision: original.revision,
+      memoryId: original.memoryId,
+    }).pipe(Effect.orElseSucceed(() => undefined));
+    if (content !== undefined) {
+      const record = parseMemoryDocument(uri, content);
+      if (record?.metadata.status === 'active' && record.metadata.memoryId === original.memoryId)
+        result = {live: {canonicalUri: uri, content}, record, owned: original};
+    }
+  }
   if (!result) return {protocolVersion: 1 as const, status: 'not-found' as const, requestedUri: uri};
   const {live, record, owned} = result;
   const archivePreface = 'Archived original Threadnote memory.\n\n';
@@ -868,6 +906,8 @@ export const executeWorkflowOperation = Effect.fn('workflowMemory.executeOperati
             ]);
           if (isArchive) {
             const source = yield* readOptionalResource(config, operation.sourceUri!);
+            if ((yield* CurrentWorkflowPreserveArchiveSource) && source !== undefined)
+              return yield* workflowError('revision-conflict', 'The specification is active. Preserve its original.');
             if (source !== operation.before && !(source === undefined && current === operation.desired))
               return yield* workflowError(
                 'revision-conflict',

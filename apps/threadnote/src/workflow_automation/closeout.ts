@@ -20,6 +20,7 @@ import {prepareNativeCloseout, NativeCloseoutProposalSchema} from '@threadnote/w
 import {renderNativeDocument} from '@threadnote/workflow-automations/documents';
 import {planNativeCloseoutDocuments} from './closeout_documents.js';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
+import {CurrentWorkflowPreserveArchiveSource} from '../workflow_memory/artifacts.js';
 import {runWorkflowMemory} from '../workflow_memory/index.js';
 import {inspectWorkflowJournal, readOptionalResource, withWorkflowLock} from '../workflow_memory/journal.js';
 import {assertWorkflowPublicationVerified, CurrentWorkflowArchivePublication} from '../workflow_memory/publication.js';
@@ -49,7 +50,7 @@ import {
 import {decodeJournal, nativeCloseoutRequestSchema, type Journal} from './closeout_request_schema.js';
 export {nativeCloseoutRequestSchema} from './closeout_request_schema.js';
 import {assertNativeJobLiveSource, CurrentNativeJobBoundary, CurrentNativeJobSourceView} from './native_jobs.js';
-import {encodeAuthoringDocument, type NativeAuthoringCall} from './authoring_artifacts.js';
+import {encodeAuthoringDocument, nativeSpecArtifacts, type NativeAuthoringCall} from './authoring_artifacts.js';
 import {nativeWorkflowError} from './memory.js';
 import {loadNativeCloseoutInputs} from './closeout_inputs.js';
 import {
@@ -156,6 +157,9 @@ const summary = (journal: Journal, revision: string) => ({
     retainedAdmissions: journal.history?.length ?? 0,
     owned: journal.owned.length,
     archived: EffectRecord.keys(journal.archives).length,
+    ...(journal.status === 'complete' && journal.owned.length > EffectRecord.keys(journal.archives).length
+      ? {retainedSpecifications: journal.owned.length - EffectRecord.keys(journal.archives).length}
+      : {}),
     outputs: EffectArray.map(
       EffectArray.filter(EffectRecord.toEntries(journal.outputs), ([key]) =>
         ['architecture', 'behavior', 'handoff', 'decisions-0', 'history-0'].includes(key),
@@ -755,6 +759,23 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
           yield* clearNativeCloseoutCapacity(config, request.runId, journal.transactionId);
           return summary(journal, saved.revision);
         }
+        const specificationIds = new Set<string>();
+        if (journal.plan.kind === 'plan' && journal.plan.spec) specificationIds.add(journal.plan.spec.root.memoryId);
+        for (const runId of new Set(EffectArray.map(journal.owned, item => item.runId))) {
+          const original = yield* readNativeWorkflowState(config, runId);
+          if (!original) return yield* fail('closeout-owned-drift', 'An original authoring run is unavailable.');
+          for (const item of nativeSpecArtifacts(runId, original.state.operations)) specificationIds.add(item.memoryId);
+        }
+        // Older admissions can list specs for retirement. Keep their admission and any outputs already written.
+        const retainedSpecUris = new Set<string>();
+        for (const item of journal.owned) {
+          if (!specificationIds.has(item.memoryId) || journal.archives[item.uri]) continue;
+          const original = yield* readOptionalResource(config, item.uri);
+          if (original === undefined) continue;
+          if (sha256HexSync(original) !== item.revision)
+            return yield* fail('closeout-owned-drift', 'An admitted specification changed. Preserve its active copy.');
+          retainedSpecUris.add(item.uri);
+        }
         const source = yield* captureNativeCycleSource(journal.source.repo, journal.source.head);
         if (source.head !== journal.source.head || source.tree !== journal.source.tree)
           return yield* fail(
@@ -768,6 +789,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
           journal.documents,
           journal.proposal.architecture.codeRefs,
           journal.owned,
+          retainedSpecUris,
         );
         const admission = yield* attempt(() =>
           prepareNativeCloseout(
@@ -797,6 +819,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
           yield* verifyNativeCloseoutSource(journal.source.repo, journal.source.head);
         });
         for (const item of journal.owned) {
+          if (retainedSpecUris.has(item.uri)) continue;
           const archived = journal.archives[item.uri];
           const owner = yield* withWorkflowLock(config, item.bindingId, inspectWorkflowJournal(config, item.bindingId));
           if (!archived && journal.status === 'archiving' && owner.state.operations[item.operationId]) continue;
@@ -1106,7 +1129,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
         for (const item of journal.owned) {
           const boundary = yield* CurrentNativeJobBoundary;
           if (boundary) yield* boundary;
-          if (journal.archives[item.uri]) continue;
+          if (journal.archives[item.uri] || retainedSpecUris.has(item.uri)) continue;
           const observed = yield* withWorkflowLock(
             config,
             item.bindingId,
@@ -1114,6 +1137,14 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
           );
           const operation = observed.state.operations[item.operationId];
           if (!operation) continue;
+          if (
+            specificationIds.has(item.memoryId) &&
+            (yield* readOptionalResource(config, item.destination)) === undefined
+          )
+            return yield* fail(
+              'closeout-owned-drift',
+              'An admitted specification and its previous archive are unavailable.',
+            );
           if (
             journal.status !== 'archiving' ||
             operation.request.action !== 'archive' ||
@@ -1132,7 +1163,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
             action: 'recover',
             bindingId: item.bindingId,
             operationId: item.operationId,
-          });
+          }).pipe(Effect.provideService(CurrentWorkflowPreserveArchiveSource, specificationIds.has(item.memoryId)));
           const independentlyRead = yield* read(item.bindingId, recovered.uri);
           if (
             independentlyRead.uri !== item.destination ||
@@ -1145,6 +1176,15 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
         }
         // Check every preimage before the first retirement; retries check all remaining ones.
         for (const item of journal.owned) {
+          if (retainedSpecUris.has(item.uri)) {
+            const original = yield* readOptionalResource(config, item.uri);
+            if (original === undefined || sha256HexSync(original) !== item.revision)
+              return yield* fail(
+                'closeout-owned-drift',
+                'An admitted specification changed. Preserve its active copy.',
+              );
+            continue;
+          }
           const archived = journal.archives[item.uri];
           const observed = yield* read(item.bindingId, archived?.uri ?? item.uri);
           if (
@@ -1160,7 +1200,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
           config,
           Effect.gen(function* () {
             for (const item of journal.owned) {
-              if (journal.archives[item.uri]) continue;
+              if (journal.archives[item.uri] || specificationIds.has(item.memoryId)) continue;
               yield* fresh;
               const archived = yield* archiveCall({
                 protocolVersion: 1,

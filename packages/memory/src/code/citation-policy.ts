@@ -10,6 +10,7 @@ export type MemoryCodeCitationSharingBlocker =
   | 'dirty-source'
   | 'local-repository-identity'
   | 'malformed-citation'
+  | 'private-corpus-citation-evidence'
   | 'private-obsidian-evidence'
   | 'private-source-evidence';
 
@@ -28,9 +29,19 @@ export function memoryCodeCitationSharingBlocker(
     | 'sourceEvidenceError'
   > &
     Partial<
-      Pick<MemoryMetadata, 'topicMaintenanceError' | 'topicMaintenance' | 'reviewedSupport' | 'reviewedSupportError'>
+      Pick<
+        MemoryMetadata,
+        | 'topicMaintenanceError'
+        | 'topicMaintenance'
+        | 'reviewedSupport'
+        | 'reviewedSupportError'
+        | 'corpusProvenance'
+        | 'corpusProvenanceError'
+      >
     >,
 ): MemoryCodeCitationSharingBlocker | undefined {
+  if (metadata.corpusProvenanceError) return 'malformed-citation';
+  if (metadata.corpusProvenance?.privateCitations) return 'private-corpus-citation-evidence';
   if (metadata.reviewedSupportError) return 'malformed-citation';
   if (metadata.reviewedSupport) {
     const blocker = reviewedSupportSharingBlocker(metadata.reviewedSupport);
@@ -78,6 +89,7 @@ export function memoryCodeCitationContentSharingBlocker(
   const sourceEvidenceHeader = inspectEvidenceHeaderShape(content, 'source_evidence');
   const topicMaintenanceHeader = inspectEvidenceHeaderShape(content, 'topic_maintenance');
   const reviewedSupportHeader = inspectEvidenceHeaderShape(content, 'reviewed_support');
+  const corpusHeader = inspectEvidenceHeaderShape(content, 'corpus_provenance');
   const parsed = parseMemoryDocument(uri, content);
   if (parsed) {
     const blocker = memoryCodeCitationSharingBlocker(parsed.metadata);
@@ -86,7 +98,8 @@ export function memoryCodeCitationContentSharingBlocker(
       evidenceHeader.hasNonCanonical ||
       sourceEvidenceHeader.hasNonCanonical ||
       topicMaintenanceHeader.hasNonCanonical ||
-      reviewedSupportHeader.hasNonCanonical
+      reviewedSupportHeader.hasNonCanonical ||
+      corpusHeader.hasNonCanonical
       ? 'malformed-citation'
       : sourceEvidenceHeader.hasCitationShape
         ? 'private-source-evidence'
@@ -98,7 +111,8 @@ export function memoryCodeCitationContentSharingBlocker(
     evidenceHeader.hasCitationShape ||
     sourceEvidenceHeader.hasCitationShape ||
     topicMaintenanceHeader.hasCitationShape ||
-    reviewedSupportHeader.hasCitationShape
+    reviewedSupportHeader.hasCitationShape ||
+    corpusHeader.hasCitationShape
     ? 'malformed-citation'
     : undefined;
 }
@@ -110,6 +124,10 @@ export function memoryHasPrivateEvidenceProvenance(uri: string, content: string)
     inspectEvidenceHeaderShape(content, 'source_evidence').hasCitationShape
   )
     return true;
+  if (inspectEvidenceHeaderShape(content, 'corpus_provenance').hasCitationShape) {
+    const record = parseMemoryDocument(uri, content);
+    if (!record?.metadata.corpusProvenance || record.metadata.corpusProvenance.privateCitations) return true;
+  }
   const reviewedHeader = inspectEvidenceHeaderShape(content, 'reviewed_support');
   if (reviewedHeader.hasCitationShape) {
     const record = parseMemoryDocument(uri, content);
@@ -141,6 +159,8 @@ export function memoryCodeCitationSharingBlockerMessage(blocker: MemoryCodeCitat
       return 'code citations without a portable remote repository identity cannot be shared';
     case 'malformed-citation':
       return 'malformed code citation metadata must be repaired or recaptured before sharing';
+    case 'private-corpus-citation-evidence':
+      return 'corpus history contains code evidence that cannot be shared';
     case 'private-obsidian-evidence':
       return 'memories with private Obsidian evidence cannot be shared without an approved evidence publication path';
     case 'private-source-evidence':
@@ -157,7 +177,7 @@ function inspectObsidianEvidenceHeaderShape(content: string): {
 
 function inspectEvidenceHeaderShape(
   content: string,
-  name: 'obsidian_evidence' | 'source_evidence' | 'topic_maintenance' | 'reviewed_support',
+  name: 'obsidian_evidence' | 'source_evidence' | 'topic_maintenance' | 'reviewed_support' | 'corpus_provenance',
 ): {
   readonly hasCitationShape: boolean;
   readonly hasNonCanonical: boolean;

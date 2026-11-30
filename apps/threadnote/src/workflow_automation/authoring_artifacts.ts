@@ -9,6 +9,7 @@ import {
   type NativeAuthoringPlanDocumentSchema,
 } from '@threadnote/workflow-automations/authoring';
 import type {NativeCyclePlan} from '@threadnote/workflow-automations/cycle';
+import type {NativeWorkflowState} from '@threadnote/workflow-automations/native';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {nativeWorkflowError} from './memory.js';
 import {authoringMarker, authoringTrailerStart} from './authoring_trailer.js';
@@ -125,6 +126,68 @@ export function decodeAuthoringArtifact<A>(body: string, schema: Schema.Constrai
   } catch {
     throw failure('The native authoring artifact is malformed. No legacy record was imported.');
   }
+}
+
+/** Protect each spec revision and its exact owned navigation receipts. */
+export function nativeSpecArtifacts(
+  runId: string,
+  operations: NativeWorkflowState['operations'],
+  exactRoot?: AuthoringReference,
+): readonly WorkflowArtifact[] {
+  const owned = EffectArray.flatMap(operations, operation =>
+    operation.status === 'verified' &&
+    operation.intent.sourceRunId === runId &&
+    EffectString.startsWith('authoring-')(operation.intent.role) &&
+    operation.artifact !== undefined
+      ? [{artifact: operation.artifact, intent: operation.intent}]
+      : [],
+  );
+  const key = ({uri, memoryId, revision}: AuthoringReference) => `${uri}\n${memoryId}\n${revision}`;
+  const byReference = new Map(EffectArray.map(owned, entry => [key(entry.artifact), entry] as const));
+  const contextByUri = new Map(
+    EffectArray.flatMap(owned, entry =>
+      entry.intent.role === 'authoring-context' ? [[entry.artifact.uri, entry] as const] : [],
+    ),
+  );
+  const fallback = () => (exactRoot === undefined ? EffectArray.map(owned, entry => entry.artifact) : []);
+  const pending = EffectArray.filter(
+    owned,
+    entry =>
+      entry.intent.artifactKey === 'author-root-spec' &&
+      (exactRoot === undefined || key(entry.artifact) === key(exactRoot)),
+  );
+  const protectedArtifacts = new Map<string, WorkflowArtifact>();
+  for (let index = 0; index < pending.length; index++) {
+    const {artifact, intent} = pending[index];
+    if (protectedArtifacts.has(key(artifact))) continue;
+    protectedArtifacts.set(key(artifact), artifact);
+    try {
+      let links: readonly AuthoringReference[] = [];
+      if (intent.role === 'authoring-root' || intent.role === 'authoring-history') {
+        const root = decodeAuthoringArtifact(artifact.body, AuthoringRootSchema);
+        if (root.kind !== 'spec' || root.binding.runId !== runId) return fallback();
+        links = [
+          root.data,
+          ...EffectArray.map(root.documents, item => item.reference),
+          ...(root.previous ? [root.previous] : []),
+        ];
+      } else if (intent.nameHint === 'index') {
+        links = decodeAuthoringArtifact(artifact.body, indexPage).children;
+      }
+      for (const link of links) {
+        const entry = byReference.get(key(link));
+        if (entry === undefined) return fallback();
+        pending.push(entry);
+      }
+      for (const {uri} of intent.relations ?? []) {
+        const context = contextByUri.get(uri);
+        if (context !== undefined) pending.push(context);
+      }
+    } catch {
+      return fallback();
+    }
+  }
+  return [...protectedArtifacts.values()];
 }
 /** The root of this kind the run last wrote, read from its own verified write receipt. */
 export function verifiedAuthoringRoot(

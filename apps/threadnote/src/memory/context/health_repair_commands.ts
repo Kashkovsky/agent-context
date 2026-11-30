@@ -19,7 +19,8 @@ import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {memoryIdentityLockKey, memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {validateContextHealthMemoryCitations} from '@threadnote/context/citation_validation';
 import {captureMemoryCodeCitations} from '@threadnote/context/citation/capture';
-import type {ContextHealthReportV1} from '@threadnote/context/health';
+import {buildContextHealthReport, type ContextHealthReportV1} from '@threadnote/context/health';
+import {CONTEXT_BRIEF_CITATION_VALIDATOR_VERSION} from '@threadnote/context/types';
 import type {ContextHealthFindingCategoryV1} from '@threadnote/context/health';
 import type {MemoryCodeCitationV1} from '@threadnote/memory/code/citation';
 import {collectContextHealth} from './health_commands.js';
@@ -220,11 +221,21 @@ interface ContextHealthRepairJournalV1 {
   readonly version: typeof REPAIR_JOURNAL_VERSION;
 }
 
+interface PinnedCitationRelocation {
+  readonly citation: MemoryCodeCitationV1;
+  readonly commit: string;
+  readonly subjectUri: string;
+  readonly exactFilePath?: string;
+}
+
 export const previewContextHealthRepairs = Effect.fn('memory.contextHealthRepair.preview')(function* (
   config: RuntimeConfig,
   projectInput: string,
   cwd: string,
-  directionInput: Omit<RunContextHealthRepairPreviewOptionsV1, 'json' | 'project'> = {},
+  directionInput: Omit<RunContextHealthRepairPreviewOptionsV1, 'json' | 'project'> & {
+    readonly recordOnly?: boolean;
+    readonly pinnedRelocation?: PinnedCitationRelocation;
+  } = {},
 ) {
   const project = Effect2.pipe(projectInput, EffectString.trim);
   if (!project) return yield* repairError('Provide --project for scoped context repair.');
@@ -235,21 +246,54 @@ export const previewContextHealthRepairs = Effect.fn('memory.contextHealthRepair
   );
   const selector = normalizeContextHealthSelector(directionInput);
   const selectedRecords = projectContextHealthRecords(activeRecords, selector);
-  const report = yield* collectContextHealth(config, project, selectedRecords, cwd, {
-    after: selector?.after,
-    duplicateCorpus: activeRecords,
-    ...(selector === undefined ? {} : {includeFindingCombination: 'all' as const}),
-    ...(directionInput.findingCategories === undefined
-      ? selector?.findingCategory === undefined
-        ? {}
-        : {includeFindingCategories: [selector.findingCategory]}
-      : {includeFindingCategories: directionInput.findingCategories}),
-    ...(contextHealthSelectorFindingUris(selector, selectedRecords) === undefined
-      ? {}
-      : {includeFindingUris: contextHealthSelectorFindingUris(selector, selectedRecords)}),
-    relationCorpus: records,
-    limit: directionInput.limit,
-  });
+  const pinned = directionInput.pinnedRelocation;
+  const observedAt = pinned ? yield* DateTime.now : undefined;
+  // Native current evidence treats relocations as healthy. Preserve the pinned path finding for the repair plan.
+  const report =
+    pinned && observedAt
+      ? buildContextHealthReport({
+          now: DateTime.toDateUtc(observedAt),
+          project,
+          records: selectedRecords,
+          includeFindingCategories: ['citation-missing'],
+          citationValidations: [
+            {
+              uri: pinned.subjectUri,
+              receipts: [
+                {
+                  candidateCount: 0,
+                  citationId: pinned.citation.id,
+                  coverage: 'current-complete',
+                  kind: pinned.citation.target.kind,
+                  observedAt: DateTime.formatIso(observedAt),
+                  reason: 'source-deleted',
+                  repositoryId: pinned.citation.repositoryId,
+                  snapshotCommit: pinned.commit,
+                  sourcePath: pinned.citation.path,
+                  status: 'deleted',
+                  strategy: 'file-path',
+                  validatorVersion: CONTEXT_BRIEF_CITATION_VALIDATOR_VERSION,
+                },
+              ],
+            },
+          ],
+        })
+      : yield* collectContextHealth(config, project, selectedRecords, cwd, {
+          after: selector?.after,
+          duplicateCorpus: activeRecords,
+          ...(selector === undefined ? {} : {includeFindingCombination: 'all' as const}),
+          ...(directionInput.findingCategories === undefined
+            ? selector?.findingCategory === undefined
+              ? {}
+              : {includeFindingCategories: [selector.findingCategory]}
+            : {includeFindingCategories: directionInput.findingCategories}),
+          ...(contextHealthSelectorFindingUris(selector, selectedRecords) === undefined
+            ? {}
+            : {includeFindingUris: contextHealthSelectorFindingUris(selector, selectedRecords)}),
+          relationCorpus: records,
+          recordOnly: directionInput.recordOnly,
+          limit: directionInput.limit,
+        });
   const repairTargetUris = EffectArray.flatMap(report.findings, finding =>
     finding.category === 'relation-target-missing' &&
     finding.repair.subjectUri !== undefined &&
@@ -269,7 +313,14 @@ export const previewContextHealthRepairs = Effect.fn('memory.contextHealthRepair
     }),
   ];
   const semanticDirection = semanticDirectionFromInput(directionInput);
-  const citationReplacements = yield* captureCitationReplacements(config, project, cwd, records, report);
+  const citationReplacements = yield* captureCitationReplacements(
+    config,
+    project,
+    cwd,
+    records,
+    report,
+    directionInput.pinnedRelocation,
+  );
   return previewContextHealthRepairPlanV1(report, records, {
     absentTargetUris,
     citationReplacements,
@@ -285,6 +336,7 @@ export const captureCitationReplacements = Effect.fn('memory.contextHealthRepair
   cwd: string,
   records: readonly MemoryRecord[],
   report: ContextHealthReportV1,
+  pinnedRelocation?: PinnedCitationRelocation,
 ) {
   const recordsByUri = new Map(EffectArray.map(records, record => [record.uri, record]));
   const candidates = EffectArray.flatMap(report.findings, finding => {
@@ -312,63 +364,77 @@ export const captureCitationReplacements = Effect.fn('memory.contextHealthRepair
         Option.getOrUndefined(EffectArray.findFirst(__effectArrayReceiver, item => item.id === citationId)),
       ),
     );
-    if (current === undefined) return [];
+    if (current === undefined || (pinnedRelocation && current.id !== pinnedRelocation.citation.id)) return [];
     return [{current, subjectUri, findingId: finding.id, reference: citationReference(current)}];
   });
   if (candidates.length === 0) return new Map<string, MemoryCodeCitationV1>();
-  const validations = yield* validateContextHealthMemoryCitations(
-    config,
-    {callerCwd: cwd, kind: 'repository', project},
-    EffectArray.map(
-      EffectArray.flatMap(records, record => {
-        const kind = record.metadata.kind;
-        if (
-          (kind !== 'durable' && kind !== 'handoff') ||
-          !EffectArray.some(candidates, candidate => candidate.subjectUri === record.uri)
-        )
-          return [];
-        return [
-          {
-            uri: record.uri,
-            excerpt: '',
-            kind,
-            memoryId: record.metadata.memoryId,
-            project: record.metadata.project,
-            codeCitations: EffectArray.filter(record.metadata.codeCitations ?? [], citation =>
-              EffectArray.some(
-                candidates,
-                candidate => candidate.subjectUri === record.uri && candidate.current.id === citation.id,
-              ),
-            ),
-            citationErrorCount: record.metadata.citationErrors?.length ?? 0,
-          },
-        ];
-      }),
-      (record, rank) => ({...record, rank}),
-    ),
-  ).pipe(Effect.orElseSucceed(() => []));
+  const exactFile = pinnedRelocation?.exactFilePath;
+  const validations =
+    exactFile === undefined
+      ? yield* validateContextHealthMemoryCitations(
+          config,
+          {callerCwd: cwd, kind: 'repository', project},
+          EffectArray.map(
+            EffectArray.flatMap(records, record => {
+              const kind = record.metadata.kind;
+              if (
+                (kind !== 'durable' && kind !== 'handoff') ||
+                !EffectArray.some(candidates, candidate => candidate.subjectUri === record.uri)
+              )
+                return [];
+              return [
+                {
+                  uri: record.uri,
+                  excerpt: '',
+                  kind,
+                  memoryId: record.metadata.memoryId,
+                  project: record.metadata.project,
+                  codeCitations: EffectArray.filter(record.metadata.codeCitations ?? [], citation =>
+                    EffectArray.some(
+                      candidates,
+                      candidate => candidate.subjectUri === record.uri && candidate.current.id === citation.id,
+                    ),
+                  ),
+                  citationErrorCount: record.metadata.citationErrors?.length ?? 0,
+                },
+              ];
+            }),
+            (record, rank) => ({...record, rank}),
+          ),
+        ).pipe(Effect.orElseSucceed(() => []))
+      : [];
   const receipts = new Map(
     EffectArray.flatMap(validations, validation =>
       EffectArray.map(validation.receipts, receipt => [receipt.citationId, receipt] as const),
     ),
   );
   const verifiedCandidates = EffectArray.filter(candidates, candidate => {
+    if (exactFile !== undefined)
+      return candidate.current.target.kind === 'file' && candidate.subjectUri === pinnedRelocation?.subjectUri;
     const receipt = receipts.get(candidate.current.id);
     return (
       receipt !== undefined &&
       (receipt.status === 'exact' || receipt.status === 'relocated') &&
       receipt.coverage === 'current-complete' &&
-      receipt.provenance !== 'historical-verified'
+      receipt.provenance !== 'historical-verified' &&
+      (!pinnedRelocation ||
+        (receipt.status === 'relocated' &&
+          receipt.provenance === 'current-verified' &&
+          receipt.candidateCount === 1 &&
+          receipt.snapshotCommit === pinnedRelocation.commit &&
+          receipt.sourcePath === candidate.current.path &&
+          receipt.observedPath !== undefined &&
+          receipt.observedPath !== candidate.current.path))
     );
   });
   const captures = yield* Effect.forEach(
     verifiedCandidates,
     candidate =>
       Effect.gen(function* () {
-        const receipt = receipts.get(candidate.current.id)!;
-        const reference = receipt.observedNodeId ?? receipt.observedPath ?? candidate.reference;
+        const receipt = receipts.get(candidate.current.id);
+        const reference = exactFile ?? receipt?.observedNodeId ?? receipt?.observedPath ?? candidate.reference;
         const captured = yield* captureMemoryCodeCitations(config, {
-          callerCwd: receipt.recovery?.callerCwd ?? cwd,
+          callerCwd: receipt?.recovery?.callerCwd ?? cwd,
           omitUnresolved: true,
           project,
           refs: [reference],
@@ -378,13 +444,19 @@ export const captureCitationReplacements = Effect.fn('memory.contextHealthRepair
           replacement === undefined ||
           replacement.id === candidate.current.id ||
           replacement.repositoryId !== candidate.current.repositoryId ||
-          replacement.repositoryIdentityKind !== candidate.current.repositoryIdentityKind
+          replacement.repositoryIdentityKind !== candidate.current.repositoryIdentityKind ||
+          (pinnedRelocation &&
+            (replacement.path !== (exactFile ?? receipt?.observedPath) ||
+              replacement.target.kind !== candidate.current.target.kind ||
+              replacement.sourceCommit !== pinnedRelocation.commit ||
+              replacement.sourceDirty))
         )
           return undefined;
         const unchangedSupport =
-          replacement.target.kind === 'symbol' && candidate.current.target.kind === 'symbol'
+          exactFile !== undefined ||
+          (replacement.target.kind === 'symbol' && candidate.current.target.kind === 'symbol'
             ? replacement.target.fragmentHash.value === candidate.current.target.fragmentHash.value
-            : replacement.fileContentHash.value === candidate.current.fileContentHash.value;
+            : replacement.fileContentHash.value === candidate.current.fileContentHash.value);
         return unchangedSupport ? ([candidate.findingId, replacement] as const) : undefined;
       }),
     {concurrency: 4},
@@ -518,6 +590,81 @@ export const applyAutomaticContextHealthArchive = Effect.fn('memory.contextHealt
   );
 });
 
+/** The corpus coordinator establishes run authority before it calls this exact repair path. */
+export const applyScopedContextHealthRepair = Effect.fn('memory.contextHealthRepair.scopedCorpus')(function* <
+  E,
+  R,
+  P = never,
+  Q = never,
+>(
+  config: RuntimeConfig,
+  proposal: ContextHealthRepairProposalV1,
+  cwd: string,
+  subjectGuard: (source: MemoryRecord) => Effect.Effect<void, E, R>,
+  prepared?: (proposal: ContextHealthRepairProposalV1) => Effect.Effect<void, P, Q>,
+) {
+  if (proposal.mutation.kind === 'review-only') return yield* repairError('This finding requires a decision.');
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const journalPath = repairJournalPath(path, config.agentContextHome, proposal.proposalId, proposal.revision);
+  return yield* withExclusiveFileLock(
+    fs,
+    `${journalPath}.lock`,
+    REPAIR_LOCK_OPTIONS,
+    applyLocked(config, {
+      cwd,
+      journalPath,
+      project: proposal.project,
+      proposalId: proposal.proposalId,
+      revision: proposal.revision,
+      selector: proposal.selector,
+      automaticProposal: proposal,
+      archiveGuard: subjectGuard,
+      prepared,
+    }),
+  );
+});
+
+/** Read the exact previously prepared proposal without opening a fresh preview. */
+export const readScopedContextHealthRepair = Effect.fn('memory.contextHealthRepair.readScopedCorpus')(function* (
+  config: RuntimeConfig,
+  proposalId: string,
+  revision: string,
+) {
+  if (!/^health-repair-[0-9a-f]{40}$/u.test(proposalId) || !/^[0-9a-f]{64}$/u.test(revision))
+    return yield* repairError('Invalid retained repair reference.');
+  const path = yield* Path.Path;
+  const journal = yield* readRepairJournal(repairJournalPath(path, config.agentContextHome, proposalId, revision));
+  if (!journal || journal.proposal.proposalId !== proposalId || journal.proposal.revision !== revision)
+    return yield* repairError('The exact retained repair journal is missing or changed.');
+  return journal.proposal;
+});
+
+export const verifyScopedContextHealthRepair = Effect.fn('memory.contextHealthRepair.verifyScopedCorpus')(function* (
+  config: RuntimeConfig,
+  proposal: ContextHealthRepairProposalV1,
+) {
+  const path = yield* Path.Path;
+  const journal = yield* readRepairJournal(
+    repairJournalPath(path, config.agentContextHome, proposal.proposalId, proposal.revision),
+  );
+  const mutation = proposal.mutation;
+  if (!journal || journal.state !== 'applied' || mutation.kind === 'review-only')
+    return yield* repairError('The retained corpus repair has no verified result.');
+  if (mutation.kind === 'archive-memory') {
+    const archiveUri = journal.archive?.uri;
+    if (!archiveUri) return yield* repairError('The retained repair has no archive destination.');
+    const records = yield* readMemoryRecordsByUri(config, [mutation.subjectUri, archiveUri]);
+    if (!recoveredArchiveReceipt(config, proposal, journal, records))
+      return yield* repairError('The retained archive bytes or source disposition changed.');
+    return [archiveUri];
+  }
+  const [record] = yield* readMemoryRecordsByUri(config, [mutation.subjectUri]);
+  if (!record || memoryContentHash(record.content) !== mutation.expectedResultContentHash)
+    return yield* repairError('The retained repair outcome changed.');
+  return [mutation.subjectUri];
+});
+
 export const runContextHealthRepairApply = Effect.fn('memory.contextHealthRepair.applyCommand')(function* (
   config: RuntimeConfig,
   options: RunContextHealthRepairApplyOptionsV1,
@@ -527,7 +674,7 @@ export const runContextHealthRepairApply = Effect.fn('memory.contextHealthRepair
   yield* writeFinalCliOutput(options.json ? JSON.stringify(result) : renderContextHealthRepairApply(result));
 });
 
-function applyLocked<E = never, R = never>(
+function applyLocked<E = never, R = never, P = never, Q = never>(
   config: RuntimeConfig,
   input: {
     readonly cwd: string;
@@ -535,6 +682,7 @@ function applyLocked<E = never, R = never>(
     readonly automaticProposal?: ContextHealthRepairProposalV1;
     readonly archiveTimestamp?: string;
     readonly archiveGuard?: (source: MemoryRecord) => Effect.Effect<void, E, R>;
+    readonly prepared?: (proposal: ContextHealthRepairProposalV1) => Effect.Effect<void, P, Q>;
     readonly project: string;
     readonly proposalId: string;
     readonly revision: string;
@@ -632,6 +780,7 @@ function applyLocked<E = never, R = never>(
       return publicApplyResult(planned, proposal);
     }
 
+    if (input.prepared !== undefined) yield* input.prepared(proposal);
     yield* executeRepairMutation(config, proposal, journal, input.archiveGuard);
     yield* writeRepairJournal(input.journalPath, {...journal, receipt: planned.receipt, state: 'applied'});
     return publicApplyResult(planned, proposal);
@@ -767,6 +916,7 @@ function executeRepairMutation<E = never, R = never>(
           EffectArray.findFirst(lockedPlan.records, record => record.uri === mutation.subjectUri),
         );
         if (!source || !updated) return yield* repairError(`Repair did not produce ${mutation.subjectUri}.`);
+        if (archiveGuard !== undefined) yield* archiveGuard(source);
         const result = yield* writeMemoryContentWithExpectedHash(
           config,
           'threadnote-native',
@@ -786,11 +936,13 @@ export function contextHealthRepairLockScopeV1(proposal: ContextHealthRepairProp
   readonly recordUris: readonly string[];
 } {
   const recordUris = [
-    ...EffectArray.map(proposal.preconditions, precondition => precondition.uri),
-    ...(proposal.mutation.kind === 'remove-relations' &&
-    memoryIdFromIdentityAlias(proposal.mutation.targetUri) === undefined
-      ? [proposal.mutation.targetUri]
-      : []),
+    ...new Set([
+      ...EffectArray.map(proposal.preconditions, precondition => precondition.uri),
+      ...(proposal.mutation.kind === 'remove-relations' &&
+      memoryIdFromIdentityAlias(proposal.mutation.targetUri) === undefined
+        ? [proposal.mutation.targetUri]
+        : []),
+    ]),
   ];
   const targetIdentityLockKey =
     proposal.mutation.kind === 'remove-relations'

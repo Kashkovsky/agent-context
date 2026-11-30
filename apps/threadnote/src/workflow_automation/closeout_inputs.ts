@@ -9,6 +9,8 @@ import {
   validateNativeAuthoring,
 } from '@threadnote/workflow-automations/authoring';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
+import {readCorpusArchivedWorkflowOriginal} from '../memory/context/corpus_change_journal.js';
+import {CurrentHistoricalCloseoutRead} from '../workflow_memory/artifacts.js';
 import {inspectWorkflowJournal, withWorkflowLock} from '../workflow_memory/journal.js';
 import {runWorkflowMemory} from '../workflow_memory/index.js';
 import {stableJson} from '../workflow_memory/protocol.js';
@@ -18,6 +20,7 @@ import {
   AuthoringReferenceSchema,
   AuthoringRootSchema,
   decodeAuthoringArtifact,
+  nativeSpecArtifacts,
   type NativeAuthoringCall,
 } from './authoring_artifacts.js';
 import {nativeWorkflowError} from './memory.js';
@@ -118,7 +121,10 @@ export const loadNativeCloseoutInputs = Effect.fn('workflowAutomation.closeout.l
       command: 'load',
       uri: pin.root.uri,
       detail: 'document',
-    }).pipe(Effect.flatMap(value => parse(loadedSchema, value)));
+    }).pipe(
+      Effect.provideService(CurrentHistoricalCloseoutRead, true),
+      Effect.flatMap(value => parse(loadedSchema, value)),
+    );
     const loaded = response.authoring;
     const document = yield* Effect.try({
       try: () => decodeNativeAuthoringDocument(loaded.document),
@@ -163,7 +169,9 @@ export const loadNativeCloseoutInputs = Effect.fn('workflowAutomation.closeout.l
       originalBinding.repo !== binding.repo
     )
       return yield* fail('Original authoring journal authority differs from this controller.');
-    const rootArtifact = yield* read(pin.binding.bindingId, pin.root.uri);
+    const rootArtifact = yield* read(pin.binding.bindingId, pin.root.uri).pipe(
+      Effect.provideService(CurrentHistoricalCloseoutRead, true),
+    );
     if (
       rootArtifact.memoryId !== pin.root.memoryId ||
       rootArtifact.revision !== pin.root.revision ||
@@ -194,7 +202,11 @@ export const loadNativeCloseoutInputs = Effect.fn('workflowAutomation.closeout.l
       catch: nativeWorkflowError,
     });
     if (!validation.ready) return yield* fail('Stored authoring approval or readiness evidence is incomplete.');
-    return {document, root, journal: originalJournal.state, pin};
+    const specificationIds = new Set(
+      EffectArray.map(nativeSpecArtifacts(original.state.runId, original.state.operations), item => item.memoryId),
+    );
+    if (kind === 'spec') specificationIds.add(pin.root.memoryId);
+    return {document, root, journal: originalJournal.state, pin, specificationIds};
   });
   const loadedPlan = yield* load(cycle.plan.source, 'plan');
   const plan = loadedPlan.document;
@@ -219,12 +231,22 @@ export const loadNativeCloseoutInputs = Effect.fn('workflowAutomation.closeout.l
       if (
         artifact.state !== 'active' ||
         artifact.sourceRunId !== original.pin.binding.runId ||
+        original.specificationIds.has(artifact.memoryId) ||
         !Effect2.pipe(artifact.role, EffectString.startsWith('authoring-'))
       )
         continue;
       const key = original.pin.binding.bindingId + '\n' + artifact.canonicalUri;
       if (seen.has(key)) continue;
       if (owned.length >= 4096) return yield* fail('Closeout owned authoring inventory exceeds its bounded limit.');
+      const archived = yield* readCorpusArchivedWorkflowOriginal(config, {
+        uri: artifact.canonicalUri,
+        memoryId: artifact.memoryId,
+        revision: artifact.revision,
+      }).pipe(Effect.mapError(nativeWorkflowError));
+      if (archived !== undefined) {
+        seen.add(key);
+        continue;
+      }
       const current = yield* read(original.pin.binding.bindingId, artifact.canonicalUri);
       if (
         current.canonicalUri !== artifact.canonicalUri ||
