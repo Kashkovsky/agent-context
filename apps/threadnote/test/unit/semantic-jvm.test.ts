@@ -16,6 +16,7 @@ import {semanticSdkDigest, semanticTreeDigest} from '../../src/semantic/fingerpr
 import {Position, type Observation} from '@threadnote/semantic/contracts';
 import {LspFault, type LspClient} from '../../src/semantic/lsp_transport.js';
 import {makeSemanticNotifications} from '../../src/semantic/provider.js';
+import {SemanticPrivateSourceEvidence} from '../../src/semantic/source_evidence.js';
 import {
   makeJavaSession,
   makeJavaSourceUri,
@@ -2021,6 +2022,83 @@ describe('Java session source targets', () => {
 });
 
 describe('Java immutable prepared source qualification', () => {
+  effectIt.effect('reuses an exact saved Java attachment without repeating the query runtime checks', () =>
+    Effect.gen(function* () {
+      const f = yield* preparedSessionFixture();
+      const text = f.texts['Main.java'];
+      let captures = 0,
+        bindings = 0,
+        ownerChecks = 0,
+        verifications = 0;
+      let pauseCapture = false;
+      const captureStarted = yield* Deferred.make<void>();
+      const made = yield* f
+        .create([], options => {
+          Reflect.set(options, 'basis', {...f.basis, view: {...f.basis.view, kind: 'disk'}, documentVersion: null});
+          Reflect.set(options, 'assertOriginalCurrent', () => {
+            ownerChecks++;
+          });
+          Reflect.set(options, 'runtime', {
+            projectJavaHome: f.javaHome,
+            verify: Effect.sync(() => {
+              verifications++;
+            }),
+          });
+          Reflect.set(options, 'captureEditSource', (uri: string) =>
+            Effect.gen(function* () {
+              captures++;
+              if (pauseCapture) {
+                yield* Deferred.succeed(captureStarted, undefined);
+                return yield* Effect.never;
+              }
+              const file = yield* f.path.fromFileUrl(new URL(uri));
+              const content = yield* f.fs.readFileString(file);
+              return {uri, text: content, content: sha256HexSync(content), identity: file};
+            }),
+          );
+        })
+        .pipe(
+          Effect.provideService(SemanticPrivateSourceEvidence, {
+            beforeUpsert: () => Effect.void,
+            bind: () =>
+              Effect.sync(() => {
+                bindings++;
+              }),
+            prepared: () => Effect.void,
+          }),
+        );
+      const session = yield* made.result;
+      const current = yield* session.upsert(made.options.basis, text, 'java', 10000);
+      const calls = made.calls.length;
+      verifications = captures = bindings = ownerChecks = 0;
+      expect(yield* session.upsertForSavedDiskQuery(current, text, 'java', 10000)).toEqual(current);
+      expect({captures, bindings, ownerChecks, verifications}).toEqual({
+        captures: 1,
+        bindings: 1,
+        ownerChecks: 2,
+        verifications: 0,
+      });
+      expect(made.calls).toHaveLength(calls);
+      expect(yield* session.query('definition', current, range.start, 10000)).toMatchObject({status: 'ok'});
+      expect(verifications).toBe(2);
+      expect(EffectArray.map(made.calls.slice(calls), call => call.method)).toEqual(['textDocument/definition']);
+      const other = f.texts['Included.java'];
+      const first = {...current, uri: f.uris['Included.java'], content: sha256HexSync(other)};
+      yield* session.upsertForSavedDiskQuery(first, other, 'java', 10000);
+      expect(EffectArray.map(made.calls.slice(calls + 1), call => call.method)).toContain('textDocument/didOpen');
+      const beforeTimeout = made.calls.length;
+      pauseCapture = true;
+      const timed = yield* Effect.forkChild(
+        session.upsertForSavedDiskQuery(current, text, 'java', 10000).pipe(Effect.flip),
+      );
+      yield* Deferred.await(captureStarted);
+      yield* TestClock.adjust(10000);
+      expect(yield* Fiber.join(timed)).toMatchObject({code: 'timeout'});
+      expect(made.calls).toHaveLength(beforeTimeout);
+      expect(yield* session.available).toBe(false);
+    }).pipe(Effect.provide(Layer.merge(BunServices.layer, cryptoLayer))),
+  );
+
   for (const discovery of ['closed', 'owned', 'mixed'] as const) {
     effectIt.effect(`qualifies sealed closed input and refuses unversioned owned buffers: ${discovery}`, () =>
       Effect.gen(function* () {

@@ -525,6 +525,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
     control?: SemanticStartupControl,
     existingOnly = false,
     queryRemaining?: Effect.Effect<number, LspFault>,
+    reuseReadyJavaDisk = false,
   ) =>
     startup.withPermit(
       Effect.gen(function* () {
@@ -921,23 +922,25 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           }
           fixed = {...fixed, provider: session.basis.provider, projectEpoch: session.basis.projectEpoch};
           const active = session;
-          fixed = yield* active.api
-            .upsert(fixed, text, language, yield* control?.remaining ?? queryRemaining ?? Effect.succeed(10000))
-            .pipe(
-              Effect.onError(cause =>
-                active.startup
-                  .failed(cause)
-                  .pipe(
-                    Effect.andThen(
-                      control || active.sources?.poisoned()
-                        ? retire(id, active).pipe(Effect.ignore)
-                        : active.api.available.pipe(
-                            Effect.flatMap(ready => (ready ? Effect.void : retire(id, active).pipe(Effect.ignore))),
-                          ),
-                    ),
+          const upsert = reuseReadyJavaDisk
+            ? (active.api.upsertForSavedDiskQuery ?? active.api.upsert)
+            : active.api.upsert;
+          const budget = yield* control?.remaining ?? queryRemaining ?? Effect.succeed(10000);
+          fixed = yield* upsert(fixed, text, language, budget).pipe(
+            Effect.onError(cause =>
+              active.startup
+                .failed(cause)
+                .pipe(
+                  Effect.andThen(
+                    control || active.sources?.poisoned()
+                      ? retire(id, active).pipe(Effect.ignore)
+                      : active.api.available.pipe(
+                          Effect.flatMap(ready => (ready ? Effect.void : retire(id, active).pipe(Effect.ignore))),
+                        ),
                   ),
-              ),
-            );
+                ),
+            ),
+          );
         }
         const active = session;
         const projectInfo = yield* Effect.gen(function* () {

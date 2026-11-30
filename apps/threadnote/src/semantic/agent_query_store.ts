@@ -62,6 +62,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
     expectedContent?: string,
     existingOnly = false,
     queryRemaining?: Effect.Effect<number, LspFault>,
+    reuseReadyJavaDisk = false,
   ) {
     const project = yield* path.fromFileUrl(new URL(request.project));
     if (
@@ -107,6 +108,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       control,
       existingOnly,
       queryRemaining,
+      reuseReadyJavaDisk,
     );
   });
   const query = Effect.fn('semantic.agentDiskQuery')(function* (
@@ -168,9 +170,17 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       };
     const attached =
       existing ??
-      (yield* attachDisk(request, file, undefined, undefined, request.attachOnly === true, queryRemaining).pipe(
-        Effect.catchIf(Schema.is(SemanticProviderNotRunning), () => Effect.succeed(null)),
-      ));
+      (yield* attachDisk(
+        request,
+        file,
+        undefined,
+        undefined,
+        request.attachOnly === true,
+        queryRemaining,
+        request.language === 'java' &&
+          !request.attachOnly &&
+          (request.operation === 'definition' || request.operation === 'references'),
+      ).pipe(Effect.catchIf(Schema.is(SemanticProviderNotRunning), () => Effect.succeed(null))));
     if (attached === null) return structuredClone(semanticProviderNotRunning);
     const operationBudget = queryRemaining ?? Effect.succeed(request.milliseconds);
     const outcome = yield* coordinator.use(attached.observation, yield* operationBudget, api => {

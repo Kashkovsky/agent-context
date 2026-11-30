@@ -101,6 +101,8 @@ export interface SemanticSession {
     language: SemanticLanguage,
     milliseconds: number,
   ) => Effect.Effect<Observation, unknown>;
+  /** Host-only proof for an immediate checked read. This path can never synchronize a document. */
+  readonly upsertForSavedDiskQuery?: SemanticSession['upsert'];
   readonly query: (
     operation: SemanticQuery,
     observation: Observation,
@@ -586,6 +588,7 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
         }),
       ),
     );
+  const diskReuseMiss = Symbol('diskReuseMiss');
   const upsertUnlocked = (
     observation: Observation,
     text: string,
@@ -593,6 +596,7 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
     milliseconds: number,
     internalDisk = false,
     suppliedCapture?: LspEditSource,
+    beforeReuse?: Effect.Effect<void, unknown>,
   ) =>
     Effect.gen(function* () {
       let fixed = structuredClone(yield* decode(Observation, observation));
@@ -607,6 +611,15 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
       )
         return yield* invalid();
       const previous = documents.get(fixed.uri);
+      const unchanged = () =>
+        previous?.ready &&
+        previous.text === text &&
+        observationKey({...fixed, projectEpoch: previous.observation.projectEpoch}) ===
+          observationKey(previous.observation);
+      if (beforeReuse) {
+        if (!sourceEvidence || fixed.view.kind !== 'disk' || !unchanged()) return yield* Effect.fail(diskReuseMiss);
+        yield* beforeReuse;
+      }
       const diskCapture =
         sourceEvidence && fixed.documentVersion === null
           ? (suppliedCapture ??
@@ -628,15 +641,11 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
         totalTextLength > maxTotalTextLength
       )
         return yield* LspFault.make({code: 'capacity'});
-      if (
-        previous?.ready &&
-        previous.text === text &&
-        observationKey({...fixed, projectEpoch: previous.observation.projectEpoch}) ===
-          observationKey(previous.observation)
-      ) {
+      if (previous && unchanged()) {
         if (sourceEvidence && diskCapture) yield* sourceGuard(sourceEvidence.bind(diskCapture, previous.observation));
         return structuredClone(previous.observation);
       }
+      if (beforeReuse) return yield* Effect.fail(diskReuseMiss);
       if (
         previous &&
         fixed.documentVersion !== null &&
@@ -1714,6 +1723,18 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
   };
   return {
     upsert,
+    reuseAttachedDisk: (
+      observation: Observation,
+      text: string,
+      language: SemanticLanguage,
+      beforeReuse: Effect.Effect<void, unknown>,
+    ) =>
+      mutations.withPermit(upsertUnlocked(observation, text, language, 1, false, undefined, beforeReuse)).pipe(
+        Effect.catchIf(
+          error => error === diskReuseMiss,
+          () => Effect.void,
+        ),
+      ),
     query,
     diagnostics,
     prepare,

@@ -11,6 +11,12 @@ import {
   type QueryOutcome,
 } from '@threadnote/semantic/contracts';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {
+  makeReadDeadline,
+  ReadDeadlineExceeded,
+  readDeadlineRemaining,
+  withinReadDeadline,
+} from '@threadnote/platform/read_deadline';
 import {LspFault, makeLspClient, type LspClient, type WireStop} from '../lsp_transport.js';
 import {
   makeLspSession,
@@ -20,6 +26,7 @@ import {
   wellFormed,
   type LspSessionClient,
   type LspSessionOptions,
+  type SemanticLanguage,
   type SemanticSession,
 } from '../provider.js';
 import {readBounded} from '../fingerprint.js';
@@ -306,6 +313,7 @@ export const makeJavaAnalysis = Effect.fn('semantic.makeJavaAnalysis')(
         diagnosticModel,
         runtime,
         isActive,
+        ...(path.sep === '\\' ? {assertOriginalCurrent: launched.wire.assertOriginalCurrent} : {}),
         ...(captureEditSource ? {captureEditSource} : {}),
       });
       return {
@@ -516,6 +524,8 @@ export const mapJavaSourceResponse = Effect.fn('semantic.mapJavaSourceResponse')
 export interface JavaSessionOptions extends Omit<LspSessionOptions, 'policy' | 'ready'> {
   /** Synchronous host lifecycle predicate; it performs no I/O and cannot authorize setup. */
   readonly isActive?: () => boolean;
+  /** Original native provider ownership for a saved-disk replay that sends no wire message. */
+  readonly assertOriginalCurrent?: () => void;
   readonly prepared:
     Effect.Success<ReturnType<typeof makeJavaProject>> | Effect.Success<ReturnType<typeof makeJavaPreparedProject>>;
   readonly bundle: Effect.Success<ReturnType<typeof materializeJavaDiagnosticBundle>>;
@@ -529,6 +539,7 @@ export interface JavaSessionOptions extends Omit<LspSessionOptions, 'policy' | '
 export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
   function* (client: LspClient, options: JavaSessionOptions) {
     const isActive = options.isActive ?? (() => true);
+    const assertOriginalCurrent = options.assertOriginalCurrent;
     const prepared = options.prepared;
     const preparedModel = 'model' in prepared ? prepared : undefined;
     const diagnosticModel = captureJavaSnapshotModel(options.diagnosticModel);
@@ -638,7 +649,7 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
           ),
     };
     yield* verify;
-    const session = yield* makeLspSession(mapped, {
+    const {reuseAttachedDisk, ...session} = yield* makeLspSession(mapped, {
       ...options,
       basis,
       ready: sourceVerify,
@@ -781,8 +792,73 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
           Option.isSome(result) ? Effect.succeed(result.value) : LspFault.make({code: 'timeout'}),
         ),
       );
+    const reuseSavedDisk = (fixed: Observation, text: string, language: SemanticLanguage, assertOwner: () => void) =>
+      Effect.gen(function* () {
+        const owner = Effect.try({
+          try: () => {
+            if (!isActive()) throw LspFault.make({code: 'exit'});
+            assertOwner();
+          },
+          catch: () => LspFault.make({code: 'exit'}),
+        }).pipe(Effect.onError(() => retire));
+        const reused = yield* reuseAttachedDisk(fixed, text, language, owner.pipe(Effect.andThen(sourceVerify)));
+        if (!reused) return undefined;
+        yield* sourceVerify;
+        yield* owner;
+        const current = yield* session.observation(reused.uri);
+        if (!current || observationKey(current) !== observationKey(reused))
+          return yield* SemanticSessionFault.make({reason: 'stale'});
+        // The immediate query still opens and closes full runtime and source verification.
+        return current;
+      });
+    const upsert = (...args: Parameters<typeof session.upsert>) =>
+      Effect.gen(function* () {
+        const fixed = structuredClone(args[0]);
+        yield* verify;
+        const completed = yield* Effect.exit(
+          Effect.gen(function* () {
+            let uri = fixed.uri;
+            if (preparedModel) {
+              if (!Schema.is(FileUri)(uri)) return yield* SemanticSessionFault.make({reason: 'invalid'});
+              uri = yield* sourceUri(uri).pipe(
+                Effect.catchIf(Schema.is(JavaSourceTargetFault), () => SemanticSessionFault.make({reason: 'invalid'})),
+              );
+              yield* sourceVerify;
+            }
+            return yield* session.upsert({...fixed, uri}, args[1], args[2], args[3]);
+          }),
+        );
+        yield* verify;
+        const result = yield* completed;
+        const current = yield* session.observation(result.uri);
+        if (!current || observationKey(current) !== observationKey(result))
+          return yield* SemanticSessionFault.make({reason: 'stale'});
+        return result;
+      }).pipe(
+        Effect.timeoutOption(args[3]),
+        Effect.flatMap(result =>
+          Option.isSome(result) ? Effect.succeed(result.value) : LspFault.make({code: 'timeout'}),
+        ),
+      );
+    const upsertForSavedDiskQuery: SemanticSession['upsert'] = (observation, text, language, milliseconds) =>
+      Effect.gen(function* () {
+        if (!preparedModel || !assertOriginalCurrent) return yield* upsert(observation, text, language, milliseconds);
+        const deadline = yield* makeReadDeadline(milliseconds);
+        return yield* withinReadDeadline(
+          deadline,
+          Effect.gen(function* () {
+            const reused = yield* reuseSavedDisk(observation, text, language, assertOriginalCurrent);
+            if (reused) return reused;
+            const remaining = yield* readDeadlineRemaining(deadline);
+            if (remaining <= 0) return yield* LspFault.make({code: 'timeout'});
+            return yield* upsert(observation, text, language, remaining);
+          }),
+        ).pipe(Effect.catchIf(Schema.is(ReadDeadlineExceeded), () => LspFault.make({code: 'timeout'})));
+      });
     return {
       ...session,
+      upsert,
+      upsertForSavedDiskQuery,
       observation: (uri: string) =>
         Effect.gen(function* () {
           yield* verify;
@@ -791,37 +867,6 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
           const current = yield* session.observation(uri);
           return captured && current && observationKey(captured) === observationKey(current) ? current : undefined;
         }),
-      upsert: (...args: Parameters<typeof session.upsert>) =>
-        Effect.gen(function* () {
-          const fixed = structuredClone(args[0]);
-          yield* verify;
-          const completed = yield* Effect.exit(
-            Effect.gen(function* () {
-              let uri = fixed.uri;
-              if (preparedModel) {
-                if (!Schema.is(FileUri)(uri)) return yield* SemanticSessionFault.make({reason: 'invalid'});
-                uri = yield* sourceUri(uri).pipe(
-                  Effect.catchIf(Schema.is(JavaSourceTargetFault), () =>
-                    SemanticSessionFault.make({reason: 'invalid'}),
-                  ),
-                );
-                yield* sourceVerify;
-              }
-              return yield* session.upsert({...fixed, uri}, args[1], args[2], args[3]);
-            }),
-          );
-          yield* verify;
-          const result = yield* completed;
-          const current = yield* session.observation(result.uri);
-          if (!current || observationKey(current) !== observationKey(result))
-            return yield* SemanticSessionFault.make({reason: 'stale'});
-          return result;
-        }).pipe(
-          Effect.timeoutOption(args[3]),
-          Effect.flatMap(result =>
-            Option.isSome(result) ? Effect.succeed(result.value) : LspFault.make({code: 'timeout'}),
-          ),
-        ),
       diagnostics: (...args: Parameters<typeof session.diagnostics>) =>
         Effect.gen(function* () {
           const fixed = structuredClone(args[0]);
