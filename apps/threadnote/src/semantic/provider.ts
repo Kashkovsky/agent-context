@@ -552,12 +552,18 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
   options.notifications.subscribe((method, params) => {
     options.policy.receive?.(method, params);
     if (
-      !options.policy.pullDiagnostics &&
-      !options.policy.requestDiagnostics &&
-      method === 'textDocument/publishDiagnostics' &&
-      Schema.is(Published)(params)
+      options.policy.pullDiagnostics ||
+      options.policy.requestDiagnostics ||
+      method !== 'textDocument/publishDiagnostics'
     )
-      ingestDiagnostics(params);
+      return;
+    let published = params;
+    if (windowsReplyProvider === 'python' && isJsonObject(params)) {
+      const uri = Schema.decodeUnknownOption(WindowsReplyFileUris.python)(params.uri);
+      if (Option.isNone(uri)) return;
+      published = {...params, uri: uri.value};
+    }
+    if (Schema.is(Published)(published)) ingestDiagnostics(published);
   });
   yield* client.notify('initialized', {});
   const sameBasis = (a: Observation, b: Observation) =>

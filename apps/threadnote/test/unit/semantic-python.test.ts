@@ -376,36 +376,63 @@ describe('Python session fences and preparation', () => {
       }).pipe(Effect.provide(io)),
     {arbitrary: {runs: 30}},
   );
-  effectIt.effect('retains string diagnostic codes and original observations in resolved deltas', () =>
-    Effect.gen(function* () {
-      const f = yield* fixture;
-      const session = yield* makePythonSession(fake(), f.options);
-      const first = yield* session.upsert(f.basis, f.text, 'python', 1000);
-      f.notifications.receive('textDocument/publishDiagnostics', {uri: f.uri, version: 1, diagnostics: [diagnostic]});
-      const a = yield* session.diagnostics(first, 1000);
-      expect(EffectArray.map(a.added, item => item.code)).toEqual(['reportAssignmentType']);
-      const same = yield* session.diagnostics(first, 1000);
-      expect(same.remaining).toEqual(a.items);
-      expect(same.added).toEqual([]);
-      expect(same.resolved).toEqual([]);
-      const nextText = f.text + '# fixed\n';
-      const next = yield* session.upsert(
-        {...f.basis, content: sha256HexSync(nextText), documentVersion: 2},
-        nextText,
-        'python',
-        1000,
-      );
-      for (const version of [undefined, 0, 1, 3])
-        f.notifications.receive('textDocument/publishDiagnostics', {uri: f.uri, version, diagnostics: [diagnostic]});
-      const pending = yield* Effect.forkChild(session.diagnostics(next, 1000));
-      yield* Effect.yieldNow;
-      f.notifications.receive('textDocument/publishDiagnostics', {uri: f.uri, version: 2, diagnostics: []});
-      const b = yield* Fiber.join(pending);
-      expect(b.items).toEqual([]);
-      expect(b.resolved).toMatchObject([{item: {code: diagnostic.code}, observation: first, resolvedIn: next}]);
-      expect((yield* session.query('hover', first, {line: 0, character: 1}, 1000)).status).toBe('stale');
-    }).pipe(Effect.provide(io)),
-  );
+  for (const windows of [false, true]) {
+    effectIt.effect(
+      windows
+        ? 'retains diagnostic versions and observations for Windows Basedpyright replies'
+        : 'retains string diagnostic codes and original observations in resolved deltas',
+      () =>
+        Effect.gen(function* () {
+          const f = yield* fixture;
+          const basis = windows ? initial('file:///C:/Project/main.py', f.text, 'file:///C:/Project') : f.basis;
+          const wireUri = windows ? 'file:///c%3A/Project/main.py' : basis.uri;
+          const session = yield* makePythonSession(fake(), {...f.options, basis}).pipe(
+            Effect.provideService(Path.Path, windows ? {...f.path, sep: '\\'} : f.path),
+          );
+          if (windows)
+            expect(yield* Effect.flip(session.upsert({...basis, uri: wireUri}, f.text, 'python', 1000))).toMatchObject({
+              reason: 'invalid',
+            });
+          const first = yield* session.upsert(basis, f.text, 'python', 1000);
+          f.notifications.receive('textDocument/publishDiagnostics', {
+            uri: wireUri,
+            version: 1,
+            diagnostics: [diagnostic],
+          });
+          const a = yield* session.diagnostics(first, 1000);
+          expect(EffectArray.map(a.added, item => item.code)).toEqual(['reportAssignmentType']);
+          const same = yield* session.diagnostics(first, 1000);
+          expect(same.remaining).toEqual(a.items);
+          expect(same.added).toEqual([]);
+          expect(same.resolved).toEqual([]);
+          const nextText = f.text + '# fixed\n';
+          const next = yield* session.upsert(
+            {...basis, content: sha256HexSync(nextText), documentVersion: 2},
+            nextText,
+            'python',
+            1000,
+          );
+          for (const version of [undefined, 0, 1, 3])
+            f.notifications.receive('textDocument/publishDiagnostics', {
+              uri: wireUri,
+              version,
+              diagnostics: [diagnostic],
+            });
+          f.notifications.receive('textDocument/publishDiagnostics', {
+            uri: EffectString.replace('/main.py', '/other.py')(wireUri),
+            version: 2,
+            diagnostics: [diagnostic],
+          });
+          const pending = yield* Effect.forkChild(session.diagnostics(next, 1000));
+          yield* Effect.yieldNow;
+          f.notifications.receive('textDocument/publishDiagnostics', {uri: wireUri, version: 2, diagnostics: []});
+          const b = yield* Fiber.join(pending);
+          expect(b.items).toEqual([]);
+          expect(b.resolved).toMatchObject([{item: {code: diagnostic.code}, observation: first, resolvedIn: next}]);
+          expect((yield* session.query('hover', first, {line: 0, character: 1}, 1000)).status).toBe('stale');
+        }).pipe(Effect.provide(io)),
+    );
+  }
   effectIt.effect('rejects delayed reads when another document changes and resynchronizes diagnostic versions', () =>
     Effect.gen(function* () {
       const f = yield* fixture;

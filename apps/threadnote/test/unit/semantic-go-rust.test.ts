@@ -2115,7 +2115,7 @@ effectIt.effect('normalizes exact Windows provider replies without permitting al
       expect(yield* decodeLspEditEntries({changes: {[native]: edits}}, provider)).toEqual([
         {uri, version: null, edits},
       ]);
-      for (const strictProvider of [undefined, otherProvider]) {
+      for (const strictProvider of [undefined, otherProvider] as const) {
         expect(yield* Effect.flip(decodeLspNavigation(location, strictProvider))).toMatchObject({reason: 'invalid'});
         expect(yield* Effect.flip(decodeLspEditEntries(documents, strictProvider))).toMatchObject({reason: 'invalid'});
       }
