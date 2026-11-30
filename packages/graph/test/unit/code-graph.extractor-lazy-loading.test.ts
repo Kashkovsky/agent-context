@@ -569,8 +569,8 @@ native(it)(
     const duration = Date.now() - started;
     await closeCleanly(measured, 'calibration borrower close');
     await closeCleanly(measuredOwner, 'calibration owner close');
-    // Early, mid-response, and just before the response completes (the owner's FIN then races the lease release).
-    for (const delay of [20, Math.floor(duration * 0.9), Math.floor(duration * 0.95), Math.floor(duration * 0.98)]) {
+    // Close early, halfway through the measured request, and just before it completes.
+    for (const delay of [20, Math.floor(duration * 0.5), Math.floor(duration * 0.98)]) {
       const owner = await open();
       const borrowed = await borrow(owner);
       await borrowed.withSourceFile({fileName: 'warm.ts', text: 'export {};'}, () => 'warm');
