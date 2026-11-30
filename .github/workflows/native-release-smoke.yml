@@ -696,6 +696,13 @@ jobs:
                   try { console.log(child.path); } finally { runtimeClosePrivateWriterDirectory(child); }
                 } finally { runtimeClosePrivateWriterDirectory(stage); }' $env:WINDOWS_NATIVE_STAGE
               if ($LASTEXITCODE -ne 0 -or !$goRoot) { throw 'Go private stage failed' }
+              # The native parent has a noninheriting ACL. Give the extracted and built files a private inheritable ACL.
+              $goRoot = Join-Path $goRoot 'artifacts'
+              if (Test-Path -LiteralPath $goRoot) { throw 'The Go artifact directory must be new' }
+              $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+              $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+              $acl.SetSecurityDescriptorSddlForm("O:${user}D:P(A;OICI;FA;;;${user})")
+              [System.IO.FileSystemAclExtensions]::CreateDirectory($acl, $goRoot) | Out-Null
               $summary.goArtifactStage = 'sdk-archive'
               $archive = Join-Path $goRoot 'go1.27.3.windows-amd64.zip'
               Invoke-WebRequest -Uri 'https://go.dev/dl/go1.27.3.windows-amd64.zip' -OutFile $archive -TimeoutSec 120
@@ -704,7 +711,6 @@ jobs:
               $summary.goArtifactStage = 'sdk-extract'
               Expand-Archive -LiteralPath $archive -DestinationPath $goRoot
               $summary.goArtifactStage = 'sdk-owner'
-              $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
               $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
               & $icacls (Join-Path $goRoot 'go') /setowner "*$user" /T /L /Q *> (Join-Path $goRoot 'owner.log')
               if ($LASTEXITCODE -ne 0) { throw 'Go SDK ownership failed' }
@@ -776,6 +782,9 @@ jobs:
               $go = Get-Content -LiteralPath $inputs -Raw | ConvertFrom-Json
               & $icacls $go.executable /setowner "*$user" /L /Q *> (Join-Path $goRoot 'provider-owner.log')
               if ($LASTEXITCODE -ne 0) { throw 'Go provider ownership failed' }
+              & bun --eval 'import {runtimeAssertPrivateProviderPath} from "@threadnote/platform/system";
+                runtimeAssertPrivateProviderPath(Bun.argv[1], {kind: "file"});' $go.executable *> (Join-Path $goRoot 'provider-path.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Go provider private path refused' }
               $summary.providerSha256 = $go.executableDigest
               $summary.goExecutableSha256 = $go.goExecutableDigest
               $summary.sdkTreeSha256 = $go.sdkTreeDigest
