@@ -1,33 +1,34 @@
-import {NativeCloseoutProposalSchema, type NativeCloseoutProposal} from '@threadnote/workflow-automations/closeout';
+import {
+  NativeCloseoutProposalSchema,
+  NativeCloseoutWatchWorkSchema,
+  type NativeCloseoutProposal,
+} from '@threadnote/workflow-automations/closeout';
 import {nextNativeCycle} from '@threadnote/workflow-automations/cycle';
 import {decodeNativeTaskActionRef, encodeNativeTaskActionRef} from '@threadnote/workflow-automations/task';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
-import {nativeNext, nativeRefusal, nativeWatchNext} from '@threadnote/workflow-automations/gates';
-import type {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
-import {Clock, Effect, Array as EffectArray, Predicate, Schema} from 'effect';
+import {Effect, Array as EffectArray, Option, Predicate, Schema} from 'effect';
 import * as EffectString from 'effect/String';
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {decodeJournal} from './closeout_request_schema.js';
 import {readNativeCloseoutJournal} from './closeout_store.js';
-import {verifyNativeMergedPhaseHead} from './cycle_delivery.js';
+import {
+  CurrentNativeCloseoutMerge,
+  hasCanonicalNativeMergeProof,
+  verifyNativeMergedPhaseHead,
+} from './cycle_delivery.js';
 import {runWorkflowAutomation} from './index.js';
-import {nativeJobId} from './native_jobs.js';
+import {nativeJobId, readNativeCloseoutJobProposal} from './native_jobs.js';
 import {
   readNativeTaskPhaseWatchIds,
   readNativeTaskPhaseWatch,
-  resolveNativeTaskPrWatch,
   nativeTaskWatchIdentityForConsumer,
 } from './task_pr_watch.js';
-import {nativeWatchCollectorAlive} from './watch_process.js';
 import {nativeWorkflowError} from './memory.js';
 import {readNativeWorkflowState} from './store.js';
-import {nativeTaskPhaseWatchRefs} from './task.js';
-import {mergedWatchProof, receiptCitesMergedWatchProof} from './task_watched_merge_proof.js';
-import {runNativeTaskPrWatch, watchSourcesComplete, watchWorkDrained} from './task_delivery_actions.js';
 
 import type {NativeTaskCycleRuntime, NativeTaskStoredState} from './task_action_helpers.js';
-import {fail, inCheckout} from './task_action_helpers.js';
+import {cycleRequest, fail, inCheckout, unwrapCycle} from './task_action_helpers.js';
 import type {NativeTaskActionRequest} from './task_actions.js';
 
 const closeoutValidationInputSchema = Schema.Struct({
@@ -69,34 +70,20 @@ const taskJobSummary = (value: unknown): Record<string, unknown> => {
   };
 };
 
-type PhaseWatch = NonNullable<Effect.Success<ReturnType<typeof resolveNativeTaskPrWatch>>['watch']>;
-type PhaseWatchState = PhaseWatch['envelope']['state'];
-const leaseExpiredWithWork = (state: PhaseWatchState, now: number) =>
-  state.consumer !== null && state.consumer.leaseUntil <= now && !watchWorkDrained(state);
+type PhaseWatchState = Effect.Success<ReturnType<typeof readNativeTaskPhaseWatch>>['watch']['envelope']['state'];
 type CloseoutWatchWork = NonNullable<NativeCloseoutProposal['watchWork']>[number];
 const closeoutUndeliveredRowLimit = 16;
-const closeoutWatchWorkRowLimit = 128;
-/** Well under the 60,000-byte closeout document limit, so watch work never crowds out the closeout itself. */
-const closeoutWatchWorkByteBudget = 30_000;
+const closeoutWatchWorkByteBudget = 4_000;
 const exceedsWatchWorkBudget = (rows: readonly CloseoutWatchWork[]) =>
-  rows.length > closeoutWatchWorkRowLimit ||
   Buffer.byteLength(JSON.stringify(rows, null, 2)) > closeoutWatchWorkByteBudget;
+const decodeCloseoutWatchWork = Schema.decodeUnknownEffect(NativeCloseoutWatchWorkSchema, {onExcessProperty: 'error'});
 
-const stoppedWatchWorkSummary = (
-  watchId: string,
-  pr: string,
-  firstRow: CloseoutWatchWork,
-  open: number,
-  pending: number,
-): CloseoutWatchWork => {
-  const {url: _url, ...event} = firstRow.event;
-  return {
-    ...firstRow,
-    reason: `Stopped watch ${watchId} retains ${open} open work rows${pending ? ` and ${pending} pending events` : ''} in its original state.`,
-    evidence: pr,
-    event,
-  };
-};
+const closeoutIntentDigest = ({
+  watchWork: _watchWork,
+  watchWorkIncomplete: _coverage,
+  ...proposal
+}: NativeCloseoutProposal) => sha256HexSync(stableJson(proposal));
+
 /** Actionable events only; CI progress, head moves, source errors and watcher lifecycle are not work. */
 const actionableUndelivered = (event: PhaseWatchState['events'][number]) =>
   event.source === 'comments' || event.source === 'reviews' || event.source === 'threads'
@@ -114,7 +101,7 @@ const closeoutEvent = ({summary: _summary, ...event}: PhaseWatchState['events'][
  * Open and blocked work, plus each actionable event that has no disposition yet, so closeout never drops an event that
  * was still undelivered at merge. A long backlog keeps its first rows and one aggregate row for the rest.
  */
-const closeoutWorkOf = (state: PhaseWatchState): {rows: CloseoutWatchWork[]; undelivered: number} => {
+const closeoutWorkOf = (state: PhaseWatchState): CloseoutWatchWork[] => {
   const disposed = new Set(EffectArray.map(state.work, item => item.eventId));
   const undelivered = EffectArray.filter(
     state.events,
@@ -131,7 +118,7 @@ const closeoutWorkOf = (state: PhaseWatchState): {rows: CloseoutWatchWork[]; und
   const excess = undelivered.slice(closeoutUndeliveredRowLimit);
   const first = excess[0];
   const last = excess.at(-1);
-  const rows: CloseoutWatchWork[] = [
+  return [
     ...EffectArray.flatMap(state.work, item =>
       item.status === 'open' || item.status === 'blocked'
         ? [
@@ -158,86 +145,38 @@ const closeoutWorkOf = (state: PhaseWatchState): {rows: CloseoutWatchWork[]; und
         ]
       : []),
   ];
-  return {rows, undelivered: undelivered.length};
 };
 
-/**
- * Record the terminal receipt of each merged phase watch that is ready, so finish needs no separate watch complete.
- * The collector never writes canonical workflow receipts; finish runs the same checkout-bound complete route, which
- * keeps every merged-PR, terminal-watch, consumer and host-receipt gate. A plain renew first refreshes an expired
- * lease of the same consumer; on a merged watch it neither restarts collection nor changes the PR binding.
- */
-const settleMergedPhaseWatches = <R>(
-  config: RuntimeConfig,
-  runId: string,
-  stored: NativeTaskStoredState,
-  checkout: string,
-  state: NativeTaskCycleRuntime['state'],
-  validateIntent: Effect.Effect<void, WorkflowAutomationError, R>,
-) =>
+/** Snapshot readable watch work for the report. The watch remains the record of every omitted row. */
+const collectCloseoutWatchWork = (config: RuntimeConfig, runId: string, state: NativeTaskCycleRuntime['state']) =>
   Effect.gen(function* () {
-    const failures = new Map<string, WorkflowAutomationError>();
-    let advanced = false;
-    let intentValidated = false;
-    for (const planPhase of state.plan.phases) {
-      const receipt = state.phases[planPhase.id]?.delivery;
-      if (
-        receipt?.delivery !== 'pr' ||
-        receipt.pr?.state !== 'open' ||
-        receipt.watch?.state !== 'active' ||
-        !receipt.watch.consumerId
-      )
-        continue;
-      const resolved = yield* resolveNativeTaskPrWatch(
-        config,
-        runId,
-        planPhase.id,
-        receipt.pr.url,
-        receipt.watch.consumerId,
-      ).pipe(Effect.option);
-      const watch = resolved._tag === 'Some' ? resolved.value.watch : undefined;
-      const refs = nativeTaskPhaseWatchRefs(stored, planPhase.id);
-      if (
-        !watch ||
-        !refs ||
-        watch.envelope.state.prState !== 'merged' ||
-        watch.envelope.collector?.status !== 'terminal' ||
-        !watchSourcesComplete(watch.envelope.state) ||
-        !mergedWatchProof(watch.envelope)
-      )
-        continue;
-      if (!intentValidated) {
-        yield* validateIntent;
-        intentValidated = true;
+    const rows: CloseoutWatchWork[] = [];
+    let incomplete = false;
+    for (const phase of state.plan.phases) {
+      const proof = state.phases[phase.id];
+      const inventory = yield* readNativeTaskPhaseWatchIds(config, runId, phase.id).pipe(Effect.option);
+      if (Option.isNone(inventory)) incomplete = true;
+      const ids = new Set(Option.getOrElse(inventory, () => []));
+      for (const prior of [proof, ...(proof.history ?? [])]) {
+        const receipt = prior.delivery;
+        if (receipt?.delivery !== 'pr' || !receipt.pr || !receipt.watch?.consumerId) continue;
+        const identity = nativeTaskWatchIdentityForConsumer(runId, phase.id, receipt.pr.url, receipt.watch.consumerId);
+        if (identity) ids.add(identity.watchId);
       }
-      const route: Pick<
-        Extract<NativeTaskActionRequest, {command: 'watch-pr'}>,
-        'command' | 'callerCwd' | 'validationRef' | 'deliveryRef'
-      > & {runId: string} = {
-        command: 'watch-pr',
-        runId,
-        callerCwd: checkout,
-        validationRef: refs.validationRef,
-        deliveryRef: refs.deliveryRef,
-      };
-      if (leaseExpiredWithWork(watch.envelope.state, yield* Clock.currentTimeMillis)) {
-        const renewed = yield* runNativeTaskPrWatch(config, {...route, operation: 'renew'}, stored, checkout).pipe(
-          Effect.result,
-        );
-        if (renewed._tag === 'Failure') {
-          failures.set(planPhase.id, nativeWorkflowError(renewed.failure));
+      for (const id of ids) {
+        const retained = yield* readNativeTaskPhaseWatch(config, runId, phase.id, id).pipe(Effect.option);
+        if (Option.isNone(retained)) {
+          incomplete = true;
           continue;
         }
+        for (const row of closeoutWorkOf(retained.value.watch.envelope.state)) {
+          const decoded = yield* decodeCloseoutWatchWork(row).pipe(Effect.option);
+          if (Option.isNone(decoded) || exceedsWatchWorkBudget([...rows, decoded.value])) incomplete = true;
+          else rows.push(decoded.value);
+        }
       }
-      const current = yield* readNativeWorkflowState(config, runId);
-      if (!current) continue;
-      const completed = yield* runNativeTaskPrWatch(config, {...route, operation: 'complete'}, current, checkout).pipe(
-        Effect.result,
-      );
-      if (completed._tag === 'Failure') failures.set(planPhase.id, nativeWorkflowError(completed.failure));
-      else advanced = true;
     }
-    return {advanced, failures};
+    return {watchWork: rows, ...(incomplete ? {watchWorkIncomplete: true as const} : {})};
   });
 
 export const runNativeTaskFinish = (
@@ -250,26 +189,6 @@ export const runNativeTaskFinish = (
   Effect.gen(function* () {
     let stored = initialStored;
     let state = initialState;
-    /** A watch operation with the phase's current references, or the task card when the phase has none. */
-    const phaseWatchNext = (
-      phaseId: string,
-      operation: 'inspect' | 'renew' | 'work' | 'relay' | 'complete',
-      watchId?: string,
-    ) => {
-      const refs = nativeTaskPhaseWatchRefs(stored, phaseId, watchId);
-      return refs
-        ? nativeWatchNext(
-            {
-              runId: request.runId,
-              callerCwd: checkout,
-              validationRef: refs.validationRef,
-              deliveryRef: refs.deliveryRef,
-            },
-            operation,
-          )
-        : nativeNext.view({runId: request.runId, callerCwd: checkout});
-    };
-    // Cheap request-shape refusals come first, so they never settle a watch.
     if (request.prepareRef && request.finishRef)
       return yield* fail('invalid-request', 'Continue one closeout reference at a time.');
     if (request.resume && !request.prepareRef && !request.finishRef)
@@ -380,7 +299,9 @@ export const runNativeTaskFinish = (
       });
     const phase = state.plan.phases[0];
     const phaseReceipt = phase ? state.phases[phase.id]?.delivery : undefined;
-    let closeoutWatchWork: NativeCloseoutProposal['watchWork'] | undefined;
+    const journal = yield* readNativeCloseoutJournal(config, request.runId, decodeJournal);
+    const retainedProposal = journal?.state.status !== 'superseded' ? journal?.state.proposal : undefined;
+    let watchEvidence: Pick<NativeCloseoutProposal, 'watchWork' | 'watchWorkIncomplete'> | undefined;
     if (state.plan.delivery === 'local') {
       if (!phase || phaseReceipt?.delivery !== 'local')
         return yield* fail('finish-scope', 'Local closeout requires its exact canonical local delivery receipt.');
@@ -395,224 +316,66 @@ export const runNativeTaskFinish = (
     } else {
       if (state.plan.delivery !== 'pr')
         return yield* fail('finish-scope', 'PR closeout requires a canonical PR delivery plan.');
-      // A continuation only recovers an existing closeout. It never records delivery or renews a lease.
-      const settlement =
-        request.prepareRef || request.finishRef
-          ? undefined
-          : yield* settleMergedPhaseWatches(config, request.runId, stored, checkout, state, validateIntent(proposed!));
-      if (settlement?.advanced) {
-        const fresh = yield* readNativeWorkflowState(config, request.runId);
-        if (!fresh?.state.cycle) return yield* fail('cycle-not-found', 'This run no longer has its canonical cycle.');
-        stored = fresh;
-        state = fresh.state.cycle.state;
-      }
-      const autoFailures = settlement?.failures;
-      const watchWork: CloseoutWatchWork[] = [];
-      const stoppedWork: CloseoutWatchWork[] = [];
-      const stoppedSummaries: CloseoutWatchWork[] = [];
-      let stoppedWatchCount = 0;
-      let stoppedRowCount = 0;
-      let stoppedOpen = 0;
-      let stoppedPending = 0;
-      let overflowRoute: ReturnType<typeof phaseWatchNext> | undefined;
-      for (const planPhase of state.plan.phases) {
-        const proof = state.phases[planPhase.id];
-        const receipt = proof?.delivery;
-        const pr = receipt?.pr;
-        const resolved =
-          pr?.url && receipt?.watch?.consumerId
-            ? yield* resolveNativeTaskPrWatch(config, request.runId, planPhase.id, pr.url, receipt.watch.consumerId)
-            : undefined;
-        const watch = resolved?.watch;
-        const notification = watch?.envelope.notification;
-        const consumer = watch?.envelope.state.consumer;
-        const hasMergeProof =
-          watch !== undefined && receiptCitesMergedWatchProof(receipt?.watch?.evidence, watch.envelope);
-        const completeSources = watch !== undefined && watchSourcesComplete(watch.envelope.state);
-        if (
-          !proof ||
-          !receipt ||
-          receipt.delivery !== 'pr' ||
-          receipt.phaseId !== planPhase.id ||
-          receipt.phaseHash !== proof.phaseHash ||
-          receipt.headSha !== proof.head ||
-          receipt.validatedTree !== proof.tree ||
-          pr?.state !== 'merged' ||
-          receipt.watch?.state !== 'terminal' ||
-          receipt.watch.prUrl !== pr.url ||
-          !watch ||
-          watch.envelope.state.pr !== pr.url ||
-          watch.envelope.state.prState !== 'merged' ||
-          watch.envelope.state.head !== receipt.watch.headSha ||
-          watch.envelope.collector?.status !== 'terminal' ||
-          !completeSources ||
-          !notification ||
-          !consumer ||
-          receipt.watch.consumerId !== consumer.id ||
-          notification.consumerId !== consumer.id ||
-          notification.wakeupId !== consumer.wakeupId ||
-          !hasMergeProof
-        ) {
-          const now = yield* Clock.currentTimeMillis;
-          const watchState = watch?.envelope.state;
-          const autoFailure = autoFailures?.get(planPhase.id);
-          const [message, operation]: readonly [string, 'inspect' | 'renew' | 'complete'] = !watchState
-            ? [
-                `Phase ${planPhase.id} has no canonical PR watch; reload the task card for its watch references.`,
-                'inspect',
-              ]
-            : watchState.prState === 'open'
-              ? [
-                  `The PR of phase ${planPhase.id} is not merged yet; the watch must observe the merge before finish.`,
-                  'inspect',
-                ]
-              : watchState.prState !== 'merged'
-                ? [`The PR of phase ${planPhase.id} closed without a merge.`, 'inspect']
-                : watch?.envelope.collector?.status !== 'terminal' || !completeSources
-                  ? [
-                      `The watch of phase ${planPhase.id} has not finished its terminal merged sweep with every source complete; wait for that sweep.`,
-                      'inspect',
-                    ]
-                  : !watch.envelope.stopRequested && leaseExpiredWithWork(watchState, now)
-                    ? [
-                        `The watch consumer lease of phase ${planPhase.id} expired while merged-watch events or open work remain. Renew the watch${autoFailure ? ` (automatic renew refused: ${autoFailure.message})` : ''}.`,
-                        'renew',
-                      ]
-                    : !mergedWatchProof(watch.envelope)
-                      ? [
-                          `The merged watch notice of phase ${planPhase.id} has no host receipt or consumer ACK yet. Wait for the wakeup or handle the exact merged event.`,
-                          'inspect',
-                        ]
-                      : receipt?.watch?.state !== 'terminal' || pr?.state !== 'merged'
-                        ? [
-                            `The merged PR receipt of phase ${planPhase.id} is not recorded: ${autoFailure?.message ?? 'watch complete has not run'}`,
-                            'complete',
-                          ]
-                        : [
-                            'PR closeout requires each exact merged PR, terminal source-complete watch, matching consumer record, and proof for the exact merged event.',
-                            'inspect',
-                          ];
-          return yield* nativeRefusal('finish-scope', message, {next: phaseWatchNext(planPhase.id, operation)});
-        }
-        // Later phases or maintenance can merge the PR above this phase's own delivered head.
-        yield* verifyNativeMergedPhaseHead(checkout, pr.headSha, receipt.watch.headSha);
-        const watchIds = new Set(yield* readNativeTaskPhaseWatchIds(config, request.runId, planPhase.id));
-        if (!resolved) return yield* fail('finish-scope', 'The canonical watch identity is unavailable.');
-        watchIds.add(resolved.watchId);
-        for (const prior of [proof, ...(proof.history ?? [])]) {
-          const receipt = prior.delivery;
-          if (receipt?.delivery !== 'pr' || !receipt.pr || !receipt.watch?.consumerId) continue;
-          const identity = nativeTaskWatchIdentityForConsumer(
-            request.runId,
-            planPhase.id,
-            receipt.pr.url,
-            receipt.watch.consumerId,
-          );
-          if (!identity) return yield* fail('finish-scope', 'A retained PR receipt has another watch consumer.');
-          watchIds.add(identity.watchId);
-        }
-        for (const watchId of watchIds) {
-          const retained = yield* readNativeTaskPhaseWatch(config, request.runId, planPhase.id, watchId);
-          if (watchId === resolved.watchId && retained.watch.revision !== watch.revision)
-            return yield* fail('watch-inventory-changed', 'The canonical watch changed during closeout discovery.');
-          const {
-            state: retainedState,
-            notification: retainedNotification,
-            collector,
-            stopRequested,
-          } = retained.watch.envelope;
-          const retainedOutbox = retainedNotification?.outbox;
-          const prior = watchId !== resolved.watchId;
-          const expired =
-            retainedState.consumer !== null && retainedState.consumer.leaseUntil <= (yield* Clock.currentTimeMillis);
-          if (
-            prior &&
-            (retainedState.prState === 'open' ||
-              !collector ||
-              !['terminal', 'stopped'].includes(collector.status) ||
-              (yield* nativeWatchCollectorAlive(collector)) ||
-              retainedState.delivery !== null ||
-              retainedState.acknowledged !== retainedState.nextSequence - 1 ||
-              !retainedNotification ||
-              retainedNotification.recoveryRequested ||
-              !(retainedNotification.lastReceipt || retainedOutbox?.receipt) ||
-              (retainedOutbox && ['pending', 'sending', 'failed'].includes(retainedOutbox.status)) ||
-              !watchSourcesComplete(retainedState))
-          )
-            return yield* nativeRefusal(
-              'finish-scope',
-              `Prior watch ${watchId} for ${retainedState.pr} still has unsettled collection or delivery. Inspect its exact route before finish.`,
-              {next: phaseWatchNext(planPhase.id, 'inspect', watchId)},
-            );
-          const carried = closeoutWorkOf(retainedState);
-          if (!carried.rows.length) continue;
-          // An expired, explicitly stopped watch cannot renew or change work dispositions.
-          // If its rows exceed the closeout budget, leave them in the original watch and retain an audit row.
-          if (expired && stopRequested) {
-            stoppedWatchCount += 1;
-            stoppedRowCount += carried.rows.length;
-            const open = EffectArray.filter(
-              retainedState.work,
-              item => item.status === 'open' || item.status === 'blocked',
-            ).length;
-            stoppedOpen += open;
-            stoppedPending += retainedState.events.length;
-            if (stoppedRowCount <= closeoutWatchWorkRowLimit) stoppedWork.push(...carried.rows);
-            if (stoppedWatchCount <= closeoutWatchWorkRowLimit)
-              stoppedSummaries.push(
-                stoppedWatchWorkSummary(watchId, retainedState.pr, carried.rows[0], open, retainedState.events.length),
-              );
+      if (!request.prepareRef && !request.finishRef) {
+        yield* validateIntent(proposed!);
+        for (const planPhase of state.plan.phases) {
+          const receipt = state.phases[planPhase.id]?.delivery;
+          if (receipt?.delivery !== 'pr' || !receipt.pr)
+            return yield* fail('finish-scope', `Phase ${planPhase.id} needs a canonical PR delivery receipt.`);
+          if (hasCanonicalNativeMergeProof(receipt)) {
+            // Existing guarded terminal receipts already passed delivery verification.
+            if (!receipt.mergedSource && receipt.watch?.state === 'terminal')
+              yield* verifyNativeMergedPhaseHead(checkout, receipt.headSha, receipt.watch.headSha);
             continue;
           }
-          watchWork.push(...carried.rows);
-          overflowRoute = phaseWatchNext(
-            planPhase.id,
-            expired ? 'renew' : carried.undelivered ? 'relay' : 'work',
-            watchId,
+          // Preserve the exact cycle hash of a legacy admission. The finish worker rechecks its merged receipt.
+          if (retainedProposal && receipt.pr.state === 'merged') continue;
+          const result = yield* inCheckout(
+            runWorkflowAutomation(
+              config,
+              cycleRequest(stored, {
+                command: 'record-delivery',
+                phaseId: planPhase.id,
+                delivery: receipt,
+                expectedRevision: stored.revision,
+              }),
+            ).pipe(Effect.provideService(CurrentNativeCloseoutMerge, true)),
+            checkout,
           );
-          if (exceedsWatchWorkBudget(watchWork))
-            return yield* nativeRefusal(
-              'closeout-watch-work-overflow',
-              `Closeout would carry ${watchWork.length} open watch work rows after watch ${watchId}, more than its bounded budget. ${expired ? 'Renew the watch first. ' : ''}Resolve or ignore open watch work.`,
-              {next: overflowRoute},
-            );
+          yield* Effect.try({try: () => unwrapCycle(result), catch: nativeWorkflowError});
+          const fresh = yield* readNativeWorkflowState(config, request.runId);
+          if (!fresh?.state.cycle) return yield* fail('cycle-not-found', 'This run no longer has its canonical cycle.');
+          stored = fresh;
+          state = fresh.state.cycle.state;
         }
+        watchEvidence = retainedProposal
+          ? {
+              ...(retainedProposal.watchWork === undefined ? {} : {watchWork: retainedProposal.watchWork}),
+              ...(retainedProposal.watchWorkIncomplete ? {watchWorkIncomplete: true} : {}),
+            }
+          : yield* collectCloseoutWatchWork(config, request.runId, state);
       }
-      if (stoppedWatchCount) {
-        const detailed = [...watchWork, ...stoppedWork];
-        if (stoppedRowCount === stoppedWork.length && !exceedsWatchWorkBudget(detailed)) {
-          closeoutWatchWork = detailed;
-        } else {
-          const summaries = [...watchWork, ...stoppedSummaries];
-          const first = stoppedSummaries[0];
-          const aggregate = {
-            ...first,
-            reason: `${stoppedWatchCount} stopped watches retain ${stoppedOpen} open work rows and ${stoppedPending} pending events in their original states. First event ${first.eventId}.`,
-          };
-          const bounded =
-            stoppedWatchCount === stoppedSummaries.length && !exceedsWatchWorkBudget(summaries)
-              ? summaries
-              : [...watchWork, aggregate];
-          if (exceedsWatchWorkBudget(bounded))
-            return yield* nativeRefusal(
-              'closeout-watch-work-overflow',
-              'Resolve open work in the live watch to leave room for the audit row for stopped watches.',
-              {next: overflowRoute!},
-            );
-          closeoutWatchWork = bounded;
-        }
-      } else closeoutWatchWork = watchWork;
     }
-    const closeoutProposal =
-      proposed === undefined
+    const continuedProposal =
+      state.plan.delivery !== 'pr'
         ? undefined
-        : yield* Schema.decodeEffect(NativeCloseoutProposalSchema, {onExcessProperty: 'error'})({
-            ...proposed,
-            ...(closeoutWatchWork === undefined ? {} : {watchWork: closeoutWatchWork}),
-          }).pipe(Effect.mapError(() => invalidProposal));
+        : proposed && prepareRef?.jobId
+          ? yield* readNativeCloseoutJobProposal(config, stored.state, prepareRef.jobId)
+          : proposed && decodedFinishRef
+            ? retainedProposal
+            : undefined;
+    if (continuedProposal && closeoutIntentDigest(continuedProposal) !== closeoutIntentDigest(proposed!))
+      return yield* fail('closeout-intent-conflict', 'The closeout reference is bound to different proposal content.');
+    let closeoutProposal = continuedProposal;
+    if (!closeoutProposal && proposed) {
+      const {watchWork: _callerWatchWork, watchWorkIncomplete: _callerCoverage, ...proposedIntent} = proposed;
+      closeoutProposal = yield* Schema.decodeEffect(NativeCloseoutProposalSchema, {onExcessProperty: 'error'})({
+        ...(state.plan.delivery === 'pr' ? proposedIntent : proposed),
+        ...watchEvidence,
+      }).pipe(Effect.mapError(() => invalidProposal));
+    }
     let proposalDigest = closeoutProposal ? sha256HexSync(stableJson(closeoutProposal)) : undefined;
     let expectedPreparedRevision: string | undefined;
-    const journal = yield* readNativeCloseoutJournal(config, request.runId, decodeJournal);
     const jobRequest = (command: 'submit' | 'result' | 'resume', jobId?: string, work?: unknown) =>
       runWorkflowAutomation(config, {
         protocolVersion: 1,

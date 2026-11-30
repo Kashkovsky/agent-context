@@ -29,6 +29,7 @@ import {
 import {readNativeCloseoutJournal} from '../../src/workflow_automation/closeout_store.js';
 
 import {freshCloseoutChangedPathCoverage} from '../../src/workflow_automation/closeout.js';
+import {CurrentNativeCloseoutMerge} from '../../src/workflow_automation/cycle_delivery.js';
 
 import {decodeJournal} from '../../src/workflow_automation/closeout_request_schema.js';
 import * as Effect2 from 'effect';
@@ -59,9 +60,10 @@ const verifiedFixtureDelivery = <A, E, R>(
   Effect.gen(function* () {
     const delivery = object(fields.delivery);
     const pr = object(delivery.pr);
-    if (typeof fields.phaseId !== 'string') throw new Error('Expected the delivered fixture phase.');
-    const stored = yield* readNativeWorkflowState(f.config, f.controllerRunId);
-    const existing = stored?.state.cycle?.state.phases[fields.phaseId]?.delivery;
+    const phaseId = fields.phaseId;
+    if (typeof phaseId !== 'string') throw new Error('Expected the delivered fixture phase.');
+    const readController = () => readNativeWorkflowState(f.config, f.controllerRunId);
+    let stored = yield* readController();
     const identity = {
       url: String(pr.url),
       number: Number(EffectString.split(String(pr.url), '/').at(-1)),
@@ -70,45 +72,65 @@ const verifiedFixtureDelivery = <A, E, R>(
       baseBranch: String(pr.baseBranch),
       headBranch: String(pr.branch),
       headSha: String(pr.headSha),
-      state: pr.state === 'merged' ? 'merged' : 'open',
     };
-    const admitted = existing
-      ? delivery
-      : {
-          ...delivery,
-          userAuthority: 'The fixture user approved delivery of this exact repaired source.',
-          providerIdentity: identity,
-        };
     const executor = yield* CommandExecutor;
-    const provider = CommandExecutor.of({
-      ...executor,
-      execute: (executable, args, options) => {
-        // Scope remote metadata to the verifier so unrelated code citations retain their fixture identity.
-        if (executable === 'git' && args.includes('--no-optional-locks')) {
-          const stdout =
-            args.at(-1) === 'remote'
-              ? 'origin'
-              : args.at(-1) === 'origin'
-                ? 'https://github.com/example/private-fixture.git'
-                : args.at(-1) === 'remote.origin.fetch'
-                  ? '+refs/heads/*:refs/remotes/origin/*'
-                  : undefined;
-          if (stdout !== undefined) return Effect.succeed({exitCode: 0, stderr: '', stdout});
-        }
-        return executable === 'gh' && args.includes('--jq')
-          ? Effect.succeed({
-              exitCode: 0,
-              stderr: '',
-              stdout: JSON.stringify({
-                ...identity,
-                state: pr.state === 'merged' ? 'closed' : 'open',
-                merged: pr.state === 'merged',
-              }),
-            })
-          : executor.execute(executable, args, options);
-      },
-    });
-    return yield* perform({...fields, delivery: admitted}).pipe(Effect.provideService(CommandExecutor, provider));
+    const provider = (merged: boolean) =>
+      CommandExecutor.of({
+        ...executor,
+        execute: (executable, args, options) => {
+          // Scope remote metadata to the verifier so unrelated code citations retain their fixture identity.
+          if (executable === 'git' && args.includes('--no-optional-locks')) {
+            const stdout =
+              args.at(-1) === 'remote'
+                ? 'origin'
+                : args.at(-1) === 'origin'
+                  ? 'https://github.com/example/private-fixture.git'
+                  : args.at(-1) === 'remote.origin.fetch'
+                    ? '+refs/heads/*:refs/remotes/origin/*'
+                    : undefined;
+            if (stdout !== undefined) return Effect.succeed({exitCode: 0, stderr: '', stdout});
+          }
+          return executable === 'gh' && args.includes('--jq')
+            ? Effect.succeed({
+                exitCode: 0,
+                stderr: '',
+                stdout: JSON.stringify({
+                  ...identity,
+                  state: merged ? 'closed' : 'open',
+                  merged,
+                  ...(merged ? {mergeCommit: identity.headSha} : {}),
+                }),
+              })
+            : executor.execute(executable, args, options);
+        },
+      });
+    if (!stored?.state.cycle?.state.phases[phaseId]?.delivery) {
+      yield* perform({
+        ...fields,
+        delivery: {
+          ...delivery,
+          pr: {...pr, state: 'open'},
+          userAuthority: 'The fixture user approved delivery of this exact repaired source.',
+          providerIdentity: {...identity, state: 'open'},
+          watch: {
+            prUrl: identity.url,
+            headSha: identity.headSha,
+            state: 'active',
+            stateDir: f.path.join(f.root, 'watch'),
+            consumerKind: 'orchestrator',
+            consumerId: 'fixture-repair',
+            evidence: 'Private repair fixture watch.',
+          },
+        },
+      }).pipe(Effect.provideService(CommandExecutor, provider(false)));
+      stored = yield* readController();
+    }
+    const receipt = stored?.state.cycle?.state.phases[phaseId]?.delivery;
+    if (!stored || receipt?.pr?.state !== 'open') throw new Error('Expected the canonical open PR receipt.');
+    return yield* perform({...fields, expectedRevision: stored.revision, delivery: receipt}).pipe(
+      Effect.provideService(CommandExecutor, provider(true)),
+      Effect.provideService(CurrentNativeCloseoutMerge, true),
+    );
   });
 
 const snapshotAuthoringStores = (f: CloseoutFixture) =>
@@ -294,15 +316,10 @@ describe('native closeout lifecycle', () => {
           !owner.delivery.watch
         )
           throw new Error('Expected the canonical open PR receipt and source proof.');
-        const mergedDelivery = {
-          ...owner.delivery,
-          pr: {...owner.delivery.pr, state: 'merged' as const},
-          watch: {...owner.delivery.watch, state: 'terminal' as const, evidence: 'The owned watch observed merge.'},
-        };
         yield* mutateCycle('record-delivery', {
           phaseId: 'one',
           publication: {exemption: 'maintenance', reason: 'Private merged predecessor fixture.'},
-          delivery: mergedDelivery,
+          delivery: owner.delivery,
         });
         expect(
           (yield* readNativeWorkflowState(f.config, f.controllerRunId))?.state.cycle?.state.phases.one.status,
@@ -426,7 +443,7 @@ describe('native closeout lifecycle', () => {
               headSha: changedHead,
               branch: 'fixture/reader',
               baseBranch: 'main',
-              state: 'merged',
+              state: 'open',
             },
           },
         });
@@ -491,7 +508,7 @@ describe('native closeout lifecycle', () => {
     'fences a pristine stale admission, requires new acceptance, and retains both histories',
     () =>
       Effect.gen(function* () {
-        const f = yield* nativeCloseoutFixture(false, 'desktop', 'controller', 'pr');
+        const f = yield* nativeCloseoutFixture(false, 'desktop', 'controller', 'local');
         const loaded = yield* f.load();
         const proposal = proposalFor(yield* f.closeout('validation-input'));
         const prepareWork = {...f.base('closeout', f.controllerRunId), command: 'prepare', proposal};
@@ -599,13 +616,10 @@ describe('native closeout lifecycle', () => {
         if (Result.isFailure(stale)) expect(object(stale.failure).code).toBe('closeout-acceptance-stale');
         const before = yield* readNativeWorkflowState(f.config, f.controllerRunId);
         if (!before?.state.cycle) throw new Error('Expected controller cycle.');
-        const cycle = (command: string, fields: Record<string, unknown> = {}) => {
-          const perform = (input: Record<string, unknown>) =>
-            f
-              .call({...f.base('cycle', f.controllerRunId), command, ...input})
-              .pipe(Effect.map(value => object(object(value).cycle)));
-          return command === 'record-delivery' ? verifiedFixtureDelivery(f, fields, perform) : perform(fields);
-        };
+        const cycle = (command: string, fields: Record<string, unknown> = {}) =>
+          f
+            .call({...f.base('cycle', f.controllerRunId), command, ...fields})
+            .pipe(Effect.map(value => object(object(value).cycle)));
         const mutateCycle = (command: string, fields: Record<string, unknown> = {}) =>
           Effect.gen(function* () {
             const inspected = object(yield* cycle('inspect'));
@@ -651,27 +665,8 @@ describe('native closeout lifecycle', () => {
             })),
           },
         });
-        yield* mutateCycle('record-delivery', {
-          phaseId: 'one',
-          publication: {exemption: 'maintenance', reason: 'Private merged receipt fixture.'},
-          delivery: {
-            phaseId: 'one',
-            phaseHash: snapshot.phaseHash,
-            delivery: 'pr',
-            headSha: newHead,
-            validatedTree: newTree,
-            commitEvidence: 'Private merged fixture commit.',
-            pr: {
-              url: 'https://github.com/example/private-fixture/pull/2',
-              headSha: newHead,
-              branch: 'fixture/reader',
-              baseBranch: 'main',
-              state: 'merged',
-            },
-          },
-        });
         const qualified = yield* readNativeWorkflowState(f.config, f.controllerRunId);
-        expect(qualified?.state.cycle?.state.phases.one.status).toBe('merged');
+        expect(qualified?.state.cycle?.state.phases.one.status).toBe('validated');
         let lostAdmission = false;
         let admissionWrites = 0;
         let observedAdmissionPath = '';
