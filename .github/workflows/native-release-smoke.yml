@@ -1095,8 +1095,11 @@ jobs:
                 }
               }
               $branches = $report.providerChecks.navigation.branches
-              $readiness = $branches | Where-Object { $_.operation -ceq 'explicit-saved-disk-readiness' } | Select-Object -First 1
+              $readiness = $branches | Where-Object {
+                $_.operation -is [string] -and $_.operation -cin @('explicit-saved-disk-readiness', 'explicit-owned-buffer-readiness')
+              } | Select-Object -Last 1
               if ($null -ne $readiness) {
+                $summary.readinessOperation = $readiness.operation
                 $observations = @($readiness.observations | Where-Object { $null -ne $_ })
                 $summary.readinessObservationCount = $observations.Count
                 if ($observations.Count -gt 0) {
