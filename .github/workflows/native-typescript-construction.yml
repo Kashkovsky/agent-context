@@ -1,272 +1,173 @@
-name: Native TypeScript construction
+name: Native Intel Rust query timing
 
-# This temporary branch checks one exact packaged GNU x64 Go writer with its original artifact.
 on:
   push:
-    branches: [codex/threadnote-6-p11-gnu-go-d1781730]
+    branches: [codex/threadnote-6-p11-intel-rust-d1781730]
 
 permissions:
   actions: read
   contents: read
 
 concurrency:
-  group: native-typescript-construction-${{ github.ref }}
+  group: p11-intel-rust-timing-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  go-writer:
-    name: Check the native GNU x64 Go writer
+  intel-rust:
+    name: Time the native Intel Rust writer
     if: >-
-      github.repository == 'threadnote/threadnote' &&
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/codex/threadnote-6-p11-gnu-go-d1781730' &&
-      !github.event.deleted
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+      github.repository == 'threadnote/threadnote' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/codex/threadnote-6-p11-intel-rust-d1781730' && !github.event.deleted
+    runs-on: macos-15-intel
+    timeout-minutes: 20
     env:
       SOURCE_COMMIT: d86d5aa37e6e8a25e986c73e7f01442a5efeb3b4
       SOURCE_TREE: 2dd0eafc9aa5b990b282734045fb06c4f8337d48
+      RELEASE_ARTIFACT: '15354740276'
       RELEASE_RUN: '46367783112'
       RELEASE_HEAD: d17817303b4758736c1aefa52157b7eedddead9f
-      RELEASE_ARTIFACT: '15353737318'
-      RELEASE_ZIP_SHA: 8817769d981c2a4d25e485645ce0f77e445a54edfa6fe340bcce0bfa7cb9f96e
+      RELEASE_ZIP_SHA: d61038c5a66c0b4752f124e979fcc87d439be68c1d1a99ab9e0d92b26694d535
     steps:
-      - name: Check out the exact release source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.SOURCE_COMMIT }}
           persist-credentials: false
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
-      - name: Install exact dependencies
-        timeout-minutes: 3
+      - name: Verify the source and install its locked dependencies
         run: |
+          test "$RUNNER_ENVIRONMENT:$RUNNER_OS:$RUNNER_ARCH" = github-hosted:macOS:X64
+          test "$(uname -m)" = x86_64
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
           bun install --frozen-lockfile --ignore-scripts
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
-      - name: Fetch the pinned release
+      - name: Verify and extract the exact hosted release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           umask 077
-          release="$RUNNER_TEMP/threadnote-gnu-go-release"
-          mkdir -m 700 "$release"
+          stage=$(mktemp -d "$RUNNER_TEMP/p11-intel-rust-release.XXXXXX")
+          trap 'cd /; rm -rf -- "$stage"' EXIT
           endpoint="repos/threadnote/threadnote/actions/artifacts/$RELEASE_ARTIFACT"
-          gh api "$endpoint" | jq -e \
-            --argjson id "$RELEASE_ARTIFACT" --argjson run "$RELEASE_RUN" \
-            --arg head "$RELEASE_HEAD" --arg digest "sha256:$RELEASE_ZIP_SHA" '
-              .id == $id and .name == "native-release-linux-x64" and .expired == false and .digest == $digest and
-              .size_in_bytes == 194076077 and
+          gh api "$endpoint" | jq -e --argjson id "$RELEASE_ARTIFACT"             --argjson run "$RELEASE_RUN" --arg head "$RELEASE_HEAD" --arg digest "sha256:$RELEASE_ZIP_SHA" '
+              .id == $id and .name == "native-release-darwin-x64" and .expired == false and
+              .size_in_bytes == 184822964 and .digest == $digest and
               .workflow_run.id == $run and .workflow_run.head_sha == $head and .workflow_run.head_branch == "6.0.0" and
               .workflow_run.repository_id == 1230070449 and .workflow_run.head_repository_id == 1230070449
-            ' >/dev/null
-          gh api "$endpoint/zip" > "$release/release.zip"
-          printf '%s  %s\n' "$RELEASE_ZIP_SHA" "$release/release.zip" | sha256sum --status -c -
-          cd "$release"
-          unzip -q release.zip threadnote-linux-x64.tar.gz threadnote-linux-x64.tar.gz.sha256
-          grep -Exq '[a-f0-9]{64}  threadnote-linux-x64\.tar\.gz' threadnote-linux-x64.tar.gz.sha256
-          sha256sum --status -c threadnote-linux-x64.tar.gz.sha256
-          tar -xOf threadnote-linux-x64.tar.gz ./release.json | jq -e --arg commit "$SOURCE_COMMIT" \
-            --arg tree "$SOURCE_TREE" '
-              .target == "bun-linux-x64-baseline" and (.nativeProviderLauncherSha256 | test("^[a-f0-9]{64}$")) and
-              .sourceIdentity == {version:1,$commit,$tree,bun:"1.4.4",target:.target}
-            ' >/dev/null
-      - name: Run the existing Go writer at the GNU floor
+            ' > /dev/null
+          mkdir -m 700 dist
+          destination="$PWD/dist"
+          cd "$stage"
+          gh api "$endpoint/zip" > release.zip
+          test "$(stat -f %z release.zip)" = 184822964
+          printf '%s  release.zip\n' "$RELEASE_ZIP_SHA" | shasum -a 256 -c - > /dev/null
+          unzip -q release.zip threadnote-darwin-x64.tar.gz threadnote-darwin-x64.tar.gz.sha256
+          grep -Exq '[a-f0-9]{64}  threadnote-darwin-x64\.tar\.gz' threadnote-darwin-x64.tar.gz.sha256
+          shasum -a 256 -c threadnote-darwin-x64.tar.gz.sha256 > /dev/null
+          tar -xf threadnote-darwin-x64.tar.gz -C "$destination"
+          jq -e --arg commit "$SOURCE_COMMIT" --arg tree "$SOURCE_TREE" '
+            .target == "bun-darwin-x64" and .sourceIdentity == {version:1,$commit,$tree,bun:"1.4.4",target:.target}
+          ' "$destination/release.json" > /dev/null
+      - name: Observe the existing Intel Rust writer
+        timeout-minutes: 15
         run: |
-          set -euo pipefail
-          umask 077
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$RUNNER_OS:$RUNNER_ARCH" = Linux:X64
-          test "$(uname -m)" = x86_64
-          test "$(docker version --format '{{.Server.Arch}}')" = amd64
-          repo="$PWD"
-          release="$RUNNER_TEMP/threadnote-gnu-go-release"
-          work="$(mktemp -d "$RUNNER_TEMP/threadnote-gnu-go.XXXXXX")"
-          seed=''
-          trap 'if [ -n "$seed" ]; then docker rm "$seed" >/dev/null || true; fi; sudo rm -rf --one-file-system -- "$work"; rm -rf -- "$release"' EXIT
-          cd "$work"
-          mkdir sdk home build module-deps
-          sdk_sha=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40
-          go_sha=5f5eb6d0b2fb6aa0bb5d5f8c5f1c944e0de955c925f0111af92a9d8f79680b5b
-          gopls_sha=a8829565dffd1021b712ec40e26c6152f94786236b544633ffdf8b0a432bbc7c
-          module_sha=a6e8f2c45e4c561d2322ef15088b20afd9ba08cf8b0b51077ad510591528fed2
-          printf '%s\n' 'Verify the Go SDK archive'
-          curl -fsSLo go.tar.gz --proto '=https' --proto-redir '=https' --retry 2 --max-time 120 \
-            https://go.dev/dl/go1.27.3.linux-amd64.tar.gz
-          test "$(wc -c < go.tar.gz)" -eq 70588678
-          printf '%s  go.tar.gz\n' "$sdk_sha" | sha256sum --status -c -
-          printf '%s\n' 'Verify the Go SDK executable'
-          tar -xf go.tar.gz -C sdk
-          go="$work/sdk/go/bin/go"
-          printf '%s  %s\n' "$go_sha" "$go" | sha256sum --status -c -
-          export HOME="$work/home" GOPATH="$work/gopath" GOCACHE="$work/cache" GOMODCACHE="$work/modules"
-          export GOTOOLCHAIN=local GOENV=off GOWORK=off GOTELEMETRY=off GOMAXPROCS=4
-          export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
-          export GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0
-          cd build
-          printf '%s\n' 'Verify the gopls module sums'
-          "$go" mod download -json golang.org/x/tools/gopls@v0.24.0 > "$work/module.json"
-          jq -e '
-            .Path == "golang.org/x/tools/gopls" and .Version == "v0.24.0" and
-            .Sum == "h1:nPO/LffYa4sP62Ueuema5PPnZPGaZjGl+vZGvbTek4g=" and
-            .GoModSum == "h1:abHXJMs6FnwH1z/R1GrYVo/TBfxyDbSFMCKakBQURg0="
-          ' "$work/module.json" >/dev/null
-          printf '%s\n' 'Verify the gopls source commit'
-          jq -e '.Origin.Hash == "1f9922d1dcc5836d5c5bcb552c8fed230f885372"' "$work/module.json" >/dev/null
-          printf '%s\n' 'Verify the gopls ZIP and lock files'
-          printf '%s  %s\n' "$module_sha" "$GOMODCACHE/cache/download/golang.org/x/tools/gopls/@v/v0.24.0.zip" \
-            | sha256sum --status -c -
-          (
-            cd "$GOMODCACHE/golang.org/x/tools/gopls@v0.24.0"
-            printf '%s\n' \
-              '35fa573842693c872d1f8f0a765f20110d2fcebbc65b4ae63d76e8a462c6b3af  go.mod' \
-              '7af6c5332302aed8c84992ed0752ee4e74bb4af5e132caff4dee2171c684c22b  go.sum' | sha256sum --status -c -
-            install -m 600 go.mod go.sum "$work/module-deps"
-            cd "$work/module-deps"
-            printf '%s\n' 'Download the gopls dependencies'
-            "$go" mod download all >/dev/null 2>&1
-            printf '%s\n' 'Verify the gopls dependency cache'
-            "$go" mod verify >/dev/null
-          )
-          printf '%s\n' 'Build gopls offline'
-          # A versioned install also reads deprecation metadata from the local module cache.
-          GOPROXY="file://$GOMODCACHE/cache/download" GOSUMDB=off \
-            "$go" install -trimpath -buildvcs=false golang.org/x/tools/gopls@v0.24.0
-          printf '%s  %s\n' "$gopls_sha" "$GOPATH/bin/gopls" | sha256sum --status -c -
-          provider="$GOPATH/bin/gopls"
-          notice_sha=911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
-          sdk_tree=bd6bb33254dfb1ac3500ee862c5f892ac75982759553cd9335093a8bc610f6e6
-          sdk="$work/sdk/go"
-          provider_notice="$GOMODCACHE/golang.org/x/tools/gopls@v0.24.0/LICENSE"
-          printf '%s  %s\n' "$notice_sha" "$provider_notice" "$notice_sha" "$sdk/LICENSE" | sha256sum --status -c -
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, tempfile, textwrap, time
 
-          cd "$work"
-          mkdir candidate rootfs
-          tar -xpf "$release/threadnote-linux-x64.tar.gz" --no-same-owner -C candidate
-          test "$(stat -c %a candidate/runtime/linux-provider-launch)" = 700
-          helper_sha="$(jq -er '.nativeProviderLauncherSha256' candidate/release.json)"
-          printf '%s  candidate/runtime/linux-provider-launch\n' "$helper_sha" | sha256sum --status -c -
-          curl -fsSLo bun.zip --proto '=https' --proto-redir '=https' --retry 1 --max-time 90 \
-            https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64-baseline.zip
-          printf '%s  bun.zip\n' e0446eb55995772eb9894bebae9a6be368d985a8b9271ee124486f9946eedd76 | sha256sum --status -c -
-          unzip -qp bun.zip bun-linux-x64-baseline/bun > bun
-          image=quay.io/pypa/manylinux2014_x86_64@sha256:62eeff30ef134a85ec0f97109e008a319b0315ca5e8a6d754ee771556c02622a
-          rootfs="$work/rootfs"
-          test "$(findmnt -n -o FSTYPE -T "$rootfs")" = ext4
-          seed="$(docker create --platform linux/amd64 "$image" /bin/true)"
-          docker export "$seed" | sudo tar --extract --preserve-permissions --file=- --directory="$rootfs"
-          sudo chown root:root "$rootfs"
-          sudo chmod 0755 "$rootfs"
-          sudo install -d -m 0755 "$rootfs"/{dev,proc,repo,work}
-          sudo install -d -m 0750 -o root -g 1000 "$rootfs/work/bindings"
-          sudo install -d -m 0700 -o 1000 -g 1000 "$rootfs"/work/{home,bin,candidate,go,proof,tmp}
-          sudo install -m 0700 -o 1000 -g 1000 bun "$rootfs/work/bin/bun"
-          sudo install -m 0700 -o 1000 -g 1000 "$provider" "$rootfs/work/go/gopls"
-          sudo install -m 0600 -o 1000 -g 1000 "$provider_notice" "$rootfs/work/go/gopls-LICENSE"
-          sudo cp -a candidate/. "$rootfs/work/candidate/"
-          sudo cp -a "$sdk" "$rootfs/work/go/sdk"
-          sudo chown -hR 1000:1000 "$rootfs"/work/{candidate,go}
-          sudo chmod 0700 "$rootfs"/work/{candidate,go/sdk,go/sdk/bin/go}
-          sudo chmod 0600 "$rootfs/work/go/sdk/LICENSE"
+          os.umask(0o077)
+          source = pathlib.Path(".github/workflows/native-release-smoke.yml").read_text()
+          start = "\n      - name: Run one P11 Rust writer case on Intel macOS\n"
+          end = "\n      - name: Preserve installed E2E timings\n"
+          header = "\n        run: |\n"
+          assert source.count(start) == 1 and source.count(end) == 1
+          step = source.split(start)[1].split(end)[0]
+          assert step.count(header) == 1
+          driver = (textwrap.dedent(step.split(header)[1]) + "\n").encode()
+          assert hashlib.sha256(driver).hexdigest() == "6af1ea94af4660d425514807998013eecfeebf9e12b219d770bde643762772c1"
 
-          jq -n --arg commit "$SOURCE_COMMIT" --arg tree "$SOURCE_TREE" \
-            --arg binary "$(sha256sum candidate/threadnote | cut -d' ' -f1)" \
-            --arg release "$(sha256sum candidate/release.json | cut -d' ' -f1)" '{
-              binary: "/work/candidate/threadnote", binarySha256: $binary, releaseSha256: $release,
-              sourceCommit: $commit, sourceTree: $tree
-            }' > candidate.json
-          jq -n --arg executable "$gopls_sha" --arg go "$go_sha" --arg tree "$sdk_tree" --arg notice "$notice_sha" '{
-            version: 1, language: "go", providerVersion: "v0.24.0",
-            executable: "/work/go/gopls", executableDigest: $executable,
-            goVersion: "1.27.3", goExecutableDigest: $go, sdkDirectory: "/work/go/sdk", sdkTreeDigest: $tree,
-            notices: [
-              {component:"gopls",file:"/work/go/gopls-LICENSE",sha256:$notice},
-              {component:"go-sdk",file:"/work/go/sdk/LICENSE",sha256:$notice}
-            ]
-          }' > inputs.json
-          sudo install -m 0640 -o root -g 1000 candidate.json inputs.json "$rootfs/work/bindings"
-          isolation_exit=0
-          {
-            sudo unshare --mount --propagation private --pid --net --fork --kill-child --mount-proc="$rootfs/proc" \
-              bash -ec '
-                mount --bind "$2" "$1/repo"
-                mount -o remount,bind,ro,nosuid,nodev "$1/repo"
-                for device in null zero random urandom; do
-                  touch "$1/dev/$device"
-                  mount --bind "/dev/$device" "$1/dev/$device"
-                done
-                exec setpriv --no-new-privs chroot "$1" /usr/bin/env -i \
-                  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -se
-              ' bash "$rootfs" "$repo" <<'FLOOR' || isolation_exit=$?
-          test "$(uname -m)" = x86_64
-          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
-          test "$(stat -f -c %t /work/tmp)" = ef53
-          groupadd --gid 1000 threadnote
-          useradd --uid 1000 --gid 1000 --no-create-home --home-dir /work/home threadnote
-          cd /repo
-          runuser -u threadnote -- env -i HOME=/work/home TMPDIR=/work/tmp PATH=/work/bin:/usr/local/bin:/usr/bin:/bin \
-            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/repo bash -se <<'OWNER'
-          test "$(id -u):$(id -g):$(id -G)" = 1000:1000:1000
-          test "$(bun --version)" = 1.4.4
-          /work/candidate/threadnote --version >/dev/null
-          writer_exit=0
-          timeout --kill-after=15 230 bun scripts/qualify-semantic-providers.ts \
-            --candidate-manifest /work/bindings/candidate.json --provider-inputs /work/bindings/inputs.json \
-            --writer-fixture --output /work/proof/receipt.json >/dev/null 2>&1 || writer_exit=$?
-          WRITER_EXIT="$writer_exit" timeout --kill-after=2 10 bun --eval '
-            import {runtimeReadBoundedStableRegularFile} from "@threadnote/platform/system";
-            import {sha256HexSync} from "@threadnote/platform/sha256";
-            const writerExit = Number(Bun.env.WRITER_EXIT);
-            const decode = bytes => JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(bytes));
-            const load = file => runtimeReadBoundedStableRegularFile("/work/" + file + ".json", 1048576);
-            const choose = (value, allowed) => allowed.includes(value) ? value : null;
-            try {
-              const candidate = await load("bindings/candidate"), inputs = await load("bindings/inputs");
-              const bytes = await load("proof/receipt");
-              const report = decode(bytes), artifact = report.provider?.artifact, source = report.candidate;
-              const expected = decode(candidate), provider = decode(inputs);
-              if (report.schemaVersion !== 1 || report.kind !== "candidate-transport-branch" ||
-                report.manifestSha256 !== sha256HexSync(candidate) || artifact?.manifestSha256 !== sha256HexSync(inputs) ||
-                source?.sourceCommit !== expected.sourceCommit || source.sourceTree !== expected.sourceTree ||
-                source.nativeHostTarget !== "linux-x64-baseline" || source.release?.target !== "bun-linux-x64-baseline" ||
-                source.binarySha256 !== expected.binarySha256 || source.releaseSha256 !== expected.releaseSha256 ||
-                artifact.input.language !== "go" || artifact.input.executableDigest !== provider.executableDigest ||
-                artifact.input.goExecutableDigest !== provider.goExecutableDigest || artifact.input.sdkTreeDigest !== provider.sdkTreeDigest)
-                throw Error("Unbound receipt");
-              const cleanup = report.cleanup, last = report.writerRecords?.at(-1);
-              const ready = report.providerChecks?.navigation?.branches?.[0]?.observations?.at(-1)?.progress;
-              const drained = cleanup?.mcpCloseCompleted === true && cleanup?.mcpCloseObserved === true &&
-                cleanup?.ownedProcessesGone === true && cleanup?.fixtureRemoved === true &&
-                cleanup?.semantic?.drained === true && cleanup.semantic.admission?.resolved === true &&
-                cleanup.semantic.endpointsReleased === true;
-              const applied = last?.result?.status === "applied", retired = last?.retired === true;
-              const changedOnlyExpected = report.checks?.onlyExpectedAuthoredSourceChanges === true;
-              const passed = writerExit === 2 && report.status === "passed" && report.fullScenarioQualified === false &&
-                report.branch === "pinned-provider-authorized-writer-fixture" && drained && applied && retired && changedOnlyExpected;
-              console.log(JSON.stringify({
-                status: passed ? "partial-pass" : "failed", writerExit, native: "linux-x64-baseline", libc: "glibc 2.17",
-                sourceCommit: expected.sourceCommit, sourceTree: expected.sourceTree, binarySha256: expected.binarySha256,
-                releaseSha256: expected.releaseSha256, inputsSha256: sha256HexSync(inputs), receiptSha256: sha256HexSync(bytes),
-                goSha256: provider.goExecutableDigest, goplsSha256: provider.executableDigest, sdkTreeSha256: provider.sdkTreeDigest,
-                readinessStage: choose(ready?.stage, ["queued","verifying-inputs","preparing-project","acquiring-provider",
-                  "initializing","synchronizing","checking-ready","finalizing"]),
-                readinessFailure: choose(ready?.failureOrigin, ["deadline","cancelled","source","prerequisite","capacity","cleanup"]),
-                drained, applied, retired, changedOnlyExpected, productionQualified: false
-              }));
-            } catch {
-              console.log(JSON.stringify({status: "failed", phase: "receipt-unavailable", writerExit}));
-            }
-          '
-          OWNER
-          FLOOR
-          } > "$work/projected.json" 2>/dev/null
-          if [ "$isolation_exit" -ne 0 ] || [ "$(wc -c < "$work/projected.json")" -gt 4096 ]; then
-            jq -cn --argjson isolationExit "$isolation_exit" '{status:"failed",phase:"floor-isolation",isolationExit:$isolationExit}'
-            exit 1
-          fi
-          jq -ces 'select(length == 1 and (.[0] | type == "object")) | .[0]' "$work/projected.json"
-          jq -e '.status == "partial-pass"' "$work/projected.json" >/dev/null
+          def query_timing(process, executable):
+              interval = 80
+              query = None
+              began = time.monotonic()
+              workers = {}
+              first_query = executable + " semantic query --json"
+              verifier = executable + " __semantic-coordinator --verify-config "
+              while time.monotonic() - began < 14 * 60 and process.poll() is None:
+                  snapshot = subprocess.run(
+                      ["/bin/ps", "-ww", "-axo", "pid=,command="],
+                      capture_output=True, text=True, timeout=2, check=True,
+                  ).stdout
+                  commands = dict(line.strip().split(None, 1) for line in snapshot.splitlines() if line.strip())
+                  now = round((time.monotonic() - began) * 1000)
+                  if query is None:
+                      queries = [pid for pid, command in commands.items()
+                                 if command == first_query or command.startswith(first_query + " ")]
+                      if len(queries) > 1:
+                          return None
+                      if queries:
+                          query = queries[0]
+                          began_query = now
+                  if query is not None:
+                      for pid, (role, started, ended, _) in tuple(workers.items()):
+                          if ended is None and pid not in commands:
+                              workers[pid] = (role, started, now, True)
+                      if query not in commands:
+                          return {
+                              "sampleIntervalMilliseconds": interval,
+                              "elapsedMilliseconds": now - began_query,
+                              "workers": [
+                                  {
+                                      "role": role,
+                                      "startAfterQueryMilliseconds": started - began_query,
+                                      "elapsedMilliseconds": (ended if ended is not None else now) - started,
+                                      "exitObserved": exited,
+                                  }
+                                  for role, started, ended, exited in workers.values()
+                              ],
+                          }
+                      for pid, command in commands.items():
+                          if pid not in workers and command.startswith(verifier) and " --provider rust-analyzer" in command:
+                              if len(workers) == 16:
+                                  return None
+                              role = "configuration" if command.endswith(" --configuration-only") else "candidate"
+                              workers[pid] = (role, now, None, False)
+                  time.sleep(interval / 1000)
+              return None
+
+          with tempfile.TemporaryDirectory(prefix="p11-intel-rust-", dir=os.environ["RUNNER_TEMP"]) as tmp:
+              script = pathlib.Path(tmp) / "driver.sh"
+              script.write_bytes(driver)
+              with subprocess.Popen(
+                  ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+                  env={**os.environ, "GITHUB_SHA": os.environ["SOURCE_COMMIT"]},
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+              ) as process:
+                  try:
+                      timing = query_timing(process, str(pathlib.Path("dist/threadnote").resolve(strict=True)))
+                  except (OSError, ValueError, subprocess.SubprocessError):
+                      timing = None
+                  code = process.wait()
+
+          summary = pathlib.Path(".context/installed-e2e/p11-darwin-x64-rust-writer.json")
+          receipt = None
+          if summary.is_file() and not summary.is_symlink():
+              with summary.open("rb") as output:
+                  data = output.read(4097)
+              if len(data) <= 4096:
+                  try:
+                      candidate = json.loads(data)
+                  except (ValueError, UnicodeError):
+                      candidate = {}
+                  if (isinstance(candidate, dict) and candidate.get("version") == 1
+                      and candidate.get("commit") == os.environ["SOURCE_COMMIT"]
+                      and candidate.get("sourceTree") == os.environ["SOURCE_TREE"]
+                      and candidate.get("target") == "darwin-x64" and candidate.get("language") == "rust"
+                      and candidate.get("productionQualified") is False):
+                      receipt = candidate
+          print(json.dumps({"driverExitCode": code, "writerSummary": receipt, "firstDefinition": timing},
+                           separators=(",", ":")))
+          raise SystemExit(0 if code == 0 and receipt and timing else 1)
+          PY
