@@ -63,19 +63,12 @@ test('S11 proposed memories require an explicit decision and survive defer/reope
   const preview = await manager.api('/api/reviews/preview', {project: 'manager-e2e', reviewId: identity.reviewId});
   if (!isJsonObject(preview.review) || !EffectArray.isArray(preview.review.auditEvents))
     throw new Error('Review audit is unavailable.');
-  let appliedUri: string | undefined;
-  for (const event of preview.review.auditEvents) {
-    if (
-      isJsonObject(event) &&
-      event.action === 'apply' &&
-      event.candidateId === identity.candidateId &&
-      typeof event.memoryUri === 'string'
-    )
-      appliedUri = event.memoryUri;
-  }
-  expect(appliedUri).toBe(expectedUri);
-  if (!appliedUri) throw new Error('The exact candidate has no applied-memory receipt.');
-  const applied = await manager.cli(['read', appliedUri]);
+  const applyEvents = EffectArray.filter(
+    preview.review.auditEvents,
+    event => isJsonObject(event) && event.action === 'apply' && event.candidateId === identity.candidateId,
+  );
+  expect(applyEvents).toEqual([expect.objectContaining({memoryUri: expectedUri})]);
+  const applied = await manager.cli(['read', expectedUri]);
   expect(applied).toContain('Keep the fixture approval explicit.');
   expect(applied).toContain('Preserve a reviewable approval boundary.');
   expect(applied).toContain('memory_id: tn_');
@@ -86,7 +79,7 @@ test('S11 proposed memories require an explicit decision and survive defer/reope
     .click();
   await page.getByRole('tab', {name: 'History', exact: true}).click();
   await expect(page.locator('.attention-card').filter({hasText: 'Review browser-review'})).toContainText('applied');
-  expect(await manager.cli(['read', appliedUri])).toBe(applied);
+  expect(await manager.cli(['read', expectedUri])).toBe(applied);
 });
 
 test('S11 an open review refuses a changed revision and rejection writes no memory', async ({page, manager}) => {
