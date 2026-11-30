@@ -859,7 +859,7 @@ export function makeNativeTaskActionCommands<E, R>(
     },
   ).pipe(
     Command.withDescription(
-      'Finish an eligible completed cycle; PR delivery requires a merged, source-complete terminal watch',
+      'Finish an eligible completed cycle after verified delivery. A verified PR merge can close out without a watch notification.',
     ),
   );
   const compactStart = Command.make(
