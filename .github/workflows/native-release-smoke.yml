@@ -1201,8 +1201,10 @@ jobs:
               if ($applyResult -is [string] -and $applyResult -cin @('applied', 'partial', 'conflict', 'indeterminate', 'invalid-request', 'unavailable', 'budget-exceeded')) {
                 $summary.applyResult = $applyResult
               }
-              $javaApplyReceipt = $isJavaApplyDiagnostic -and $report.branch -ceq 'pinned-provider-authorized-writer-fixture' -and
-                  $report.manifestSha256 -ceq $summary.manifestSha256 -and
+              $javaApplyReceipt = $isJavaApplyDiagnostic -and
+                  $report.branch -is [string] -and $report.branch -ceq 'pinned-provider-authorized-writer-fixture' -and
+                  $report.manifestSha256 -is [string] -and $report.manifestSha256 -ceq $summary.manifestSha256 -and
+                  $report.provider.artifact.manifestSha256 -is [string] -and
                   $report.provider.artifact.manifestSha256 -ceq $summary.providerInputsSha256
               if ((($language -cin @('go', 'typescript') -and $target -ceq 'windows-arm64') -or $javaApplyReceipt) -and
                   $summary.writerStatus -ceq 'observed-application' -and $summary.applyResult -ceq 'indeterminate') {
