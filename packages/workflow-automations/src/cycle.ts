@@ -225,11 +225,16 @@ export const NativeCycleDeliverySchema = Schema.Struct({
   commitEvidence: Schema.optionalKey(text()),
   pr: Schema.optionalKey(prSchema),
   watch: Schema.optionalKey(watchSchema),
+  mergedSource: Schema.optionalKey(
+    Schema.Struct({headSha: gitObject, mergeCommit: gitObject, advancedTree: Schema.optionalKey(gitObject)}),
+  ),
   publication: Schema.optionalKey(NativeCyclePublicationAuthoritySchema),
   userAuthority: Schema.optionalKey(text()),
   providerIdentity: Schema.optionalKey(providerIdentitySchema),
 }).check(
   Schema.makeFilter(delivery => {
+    if (delivery.mergedSource && (delivery.delivery !== 'pr' || delivery.pr?.state !== 'merged'))
+      return 'Verified merge source requires a merged PR receipt.';
     const identity = delivery.providerIdentity;
     if (!!identity !== !!delivery.userAuthority) return 'Retain both caller authority and provider identity.';
     if (!identity) return undefined;
@@ -556,17 +561,17 @@ export function decodeNativeCycleState(value: unknown): NativeCycleState {
           ))
       )
         err('Open PR receipt lacks matching watch evidence.');
-      // A terminal watch keeps the merged head; the application verifies it descends from the delivered head.
       if (
         pr.state === 'merged' &&
         r.delivery.watch &&
         (r.delivery.watch.prUrl !== pr.url ||
-          r.delivery.watch.state !== 'terminal' ||
+          (r.delivery.watch.state === 'active' &&
+            (!r.delivery.mergedSource || r.delivery.watch.headSha !== r.delivery.headSha)) ||
           !nativeCycleAbsolutePath(r.delivery.watch.stateDir) ||
           !Effect.pipe(r.delivery.watch.consumerId, EffectString.trim) ||
           !Effect.pipe(r.delivery.watch.evidence, EffectString.trim))
       )
-        err('Merged PR watch evidence is not a matching terminal readback.');
+        err('Merged PR watch evidence does not match the receipt.');
       if (pr.state === 'merged' && r.status !== 'merged') err('Merged receipt has an inconsistent phase status.');
       if (pr.state === 'open' && r.status !== 'published') err('Open PR has an inconsistent phase status.');
     }
@@ -843,6 +848,9 @@ export function recordNativeCycleDelivery(value: NativeCycleState, idValue: stri
   const d = decode(deliverySchema, input, 'Invalid delivery receipt.');
   if (r.status === 'merged') {
     if (canonical(r.delivery) === canonical(d)) return s;
+    const {mergedSource, ...legacyReceipt} = d;
+    if (mergedSource && r.delivery && !r.delivery.mergedSource && canonical(r.delivery) === canonical(legacyReceipt))
+      return decodeNativeCycleState({...s, phases: {...s.phases, [idValue]: {...r, delivery: d}}});
     err('Merged delivery history cannot be rewritten.');
   }
   if (!nativeCycleParentsReady(s, idValue)) err('Reconcile and deliver effective parents before phase delivery.');
@@ -899,10 +907,12 @@ export function recordNativeCycleDelivery(value: NativeCycleState, idValue: stri
       )
         err('Open PR requires a matching watch.');
     } else {
-      if (d.watch && (d.watch.state !== 'terminal' || d.watch.prUrl !== pr.url))
-        err('Merged PR watch evidence is not a matching terminal readback.');
       // Only a phase whose open PR had an active watch at its head saw the commits that later moved that head.
       const prior = r.delivery;
+      if (d.mergedSource && (prior?.pr?.state !== 'open' || canonical(prior.watch) !== canonical(d.watch)))
+        err('Provider-verified merge must preserve the published PR watch receipt.');
+      if (d.watch && (d.watch.prUrl !== pr.url || (d.watch.state !== 'terminal' && !d.mergedSource)))
+        err('Merged PR watch evidence does not match the receipt.');
       if (
         d.watch &&
         d.watch.headSha !== d.headSha &&

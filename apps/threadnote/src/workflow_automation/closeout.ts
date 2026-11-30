@@ -53,6 +53,7 @@ import {assertNativeJobLiveSource, CurrentNativeJobBoundary, CurrentNativeJobSou
 import {encodeAuthoringDocument, nativeSpecArtifacts, type NativeAuthoringCall} from './authoring_artifacts.js';
 import {nativeWorkflowError} from './memory.js';
 import {loadNativeCloseoutInputs} from './closeout_inputs.js';
+import {requireCanonicalNativeCloseoutMerges} from './cycle_delivery.js';
 import {
   assertNativeCloseoutJournalCapacity,
   readNativeCloseoutJournal,
@@ -395,6 +396,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
               const inputs = yield* loadNativeCloseoutInputs(config, request.runId, request.generation, call);
               if (hash(inputs.source) !== hash(saved.state.source) || hash(inputs.cycle) !== hash(saved.state.cycle))
                 return yield* fail('closeout-drift', 'The uncommitted readmission source or acceptance changed.');
+              yield* requireCanonicalNativeCloseoutMerges(inputs.cycle, inputs.source, true);
               yield* assertJobPrepareBasis(inputs.source, inputs.binding.bindingId);
               yield* assertJobPrepareLive;
               yield* reserveNativeCloseoutCapacity(
@@ -432,6 +434,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
               return yield* fail('closeout-capacity', 'Retained closeout admission history is full.');
           }
           const inputs = yield* loadNativeCloseoutInputs(config, request.runId, request.generation, call);
+          yield* requireCanonicalNativeCloseoutMerges(inputs.cycle, inputs.source);
           yield* assertJobPrepareBasis(inputs.source, inputs.binding.bindingId);
           if (saved?.state.status === 'superseded')
             yield* freshReadmission(
@@ -759,6 +762,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
           yield* clearNativeCloseoutCapacity(config, request.runId, journal.transactionId);
           return summary(journal, saved.revision);
         }
+        yield* requireCanonicalNativeCloseoutMerges(current.state.cycle.state, journal.source, true);
         const specificationIds = new Set<string>();
         if (journal.plan.kind === 'plan' && journal.plan.spec) specificationIds.add(journal.plan.spec.root.memoryId);
         for (const runId of new Set(EffectArray.map(journal.owned, item => item.runId))) {

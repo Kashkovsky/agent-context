@@ -10,6 +10,7 @@ import {
   type NativeCycleState,
 } from '@threadnote/workflow-automations/cycle';
 import {nativeWatchPullRequest, observeNativeWatchPullIdentity} from './watch_provider.js';
+import {hasMergedWatchProofMarker} from './task_watched_merge_proof.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 
 const invalid = (reason = 'the base reference could not be verified') =>
@@ -22,6 +23,62 @@ const fail = (code: string, message: string) => WorkflowAutomationError.make({co
 export const CurrentNativeTerminalDeliveryWatch = Context.Reference<
   ((delivery: NativeCycleDelivery) => Effect.Effect<void, WorkflowAutomationError>) | undefined
 >('threadnote/NativeTerminalDeliveryWatch', {defaultValue: () => undefined});
+
+/** Allows the native closeout route to promote the exact stored open receipt. */
+export const CurrentNativeCloseoutMerge = Context.Reference<boolean>('threadnote/NativeCloseoutMerge', {
+  defaultValue: () => false,
+});
+
+export const hasCanonicalNativeMergeProof = (receipt: NativeCycleDelivery | undefined) =>
+  receipt?.pr?.state === 'merged' &&
+  (receipt.mergedSource !== undefined ||
+    (receipt.watch?.state === 'terminal' && hasMergedWatchProofMarker(receipt.watch.evidence)));
+
+export const requireCanonicalNativeCloseoutMerges = (
+  cycle: NativeCycleState,
+  source: {readonly repo: string; readonly head: string; readonly tree: string},
+  legacyAdmission = false,
+) =>
+  Effect.gen(function* () {
+    if (cycle.plan.delivery !== 'pr') return;
+    for (const phase of cycle.plan.phases) {
+      const receipt = cycle.phases[phase.id]?.delivery;
+      let merge = receipt?.mergedSource;
+      if (!hasCanonicalNativeMergeProof(receipt)) {
+        if (!legacyAdmission || receipt?.pr?.state !== 'merged')
+          return yield* fail(
+            'finish-scope',
+            `Phase ${phase.id} needs a verified merged PR receipt. Use task finish to check delivery.`,
+          );
+        merge = (yield* verifyNativeCloseoutMerge(source.repo, cycle, receipt)).source;
+      }
+      if (merge) yield* requireNativeCloseoutSource(cycle, phase.id, merge, source);
+    }
+  });
+
+export const requireNativeCloseoutSource = (
+  cycle: NativeCycleState,
+  phaseId: string,
+  merge: NonNullable<NativeCycleDelivery['mergedSource']>,
+  source: {readonly repo: string; readonly head: string; readonly tree: string},
+) =>
+  Effect.gen(function* () {
+    if (merge.advancedTree) {
+      if (source.tree === merge.advancedTree && (source.head === merge.headSha || source.head === merge.mergeCommit))
+        return;
+      // An earlier merge can be part of the current source of a later, separately delivered phase.
+      if (
+        phaseId !== cycle.plan.phases.at(-1)?.id &&
+        (yield* nativeCommitDescends(source.repo, merge.mergeCommit, source.head))
+      )
+        return;
+    } else if (
+      (yield* nativeCommitDescends(source.repo, merge.headSha, source.head)) ||
+      (yield* nativeCommitDescends(source.repo, merge.mergeCommit, source.head))
+    )
+      return;
+    return yield* fail('closeout-source-drift', `Use the exact verified merged source of phase ${phaseId}.`);
+  });
 
 /** Internal authority prepared from canonical maintenance validation, never from a cycle request. */
 export const CurrentNativeMaintenanceProof = Context.Reference<
@@ -253,6 +310,23 @@ export const verifyNativeRetargetedBaseBinding = Effect.fn('workflowAutomation.c
   },
 );
 
+export const verifyNativeHistoricalDeliveryBase = (
+  repo: string,
+  comparisonRef: string,
+  delivery: NativeCycleDelivery,
+  retargeted: boolean,
+) =>
+  Effect.gen(function* () {
+    const pr = delivery.pr;
+    if (!pr) return;
+    if (retargeted) return yield* verifyNativeRetargetedBaseBinding(repo, comparisonRef, delivery);
+
+    const {baseRefBinding, ...unboundPr} = pr;
+    const rebound = yield* bindNativeCycleDeliveryBase(repo, comparisonRef, {...delivery, pr: unboundPr});
+    if (stableJson(rebound.pr?.baseRefBinding) !== stableJson(baseRefBinding))
+      return yield* fail('base-ref-unverified', 'The historical PR base no longer matches its canonical receipt.');
+  });
+
 /** Bind a monitor to a repository without requiring a workflow delivery receipt. */
 export const verifyNativePrRepository = Effect.fn('workflowAutomation.verifyPrRepository')(function* (
   repo: string,
@@ -369,6 +443,7 @@ const observeDeliveryIdentity = (
     readonly allowMerged?: boolean;
     readonly requireEvidence?: boolean;
     readonly allowRetarget?: boolean;
+    readonly expectedMergedHead?: string;
   },
 ) =>
   Effect.gen(function* () {
@@ -389,26 +464,31 @@ const observeDeliveryIdentity = (
     const target = nativeWatchPullRequest(receipt.pr.url);
     const mayRetarget = options.allowRetarget && identity.state === 'merged' && receipt.pr.state === 'merged';
 
-    // A merged PR reports its final head, which a terminal receipt keeps on its watch.
-    const providerHead =
-      allowMerged && identity.state === 'merged' && receipt.watch?.state === 'terminal'
-        ? receipt.watch.headSha
+    // The direct verifier checks the actual same-base head against reviewed ancestry and its merge tree.
+    // Other routes must match the exact expected head, including retargeted PRs.
+    const verifySameBaseAdvance =
+      allowMerged && identity.state === 'merged' && options.expectedMergedHead !== undefined && !retargeted;
+    const expectedHead =
+      allowMerged && identity.state === 'merged'
+        ? (options.expectedMergedHead ??
+          receipt.mergedSource?.headSha ??
+          (receipt.watch?.state === 'terminal' ? receipt.watch.headSha : receipt.headSha))
         : receipt.headSha;
     if (
+      EffectString.toLowerCase(identity.baseRepository) !==
+        EffectString.toLowerCase(`${target.owner}/${target.repo}`) ||
       EffectString.toLowerCase(identity.headRepository) !== EffectString.toLowerCase(identity.baseRepository) ||
-      identity.headSha !== providerHead ||
+      (!verifySameBaseAdvance && identity.headSha !== expectedHead) ||
       identity.headBranch !== receipt.pr.branch ||
-      (retargeted &&
-        (!mayRetarget ||
-          EffectString.toLowerCase(identity.baseRepository) !==
-            EffectString.toLowerCase(`${target.owner}/${target.repo}`))) ||
+      (retargeted && !mayRetarget) ||
       (identity.state !== receipt.pr.state && !(allowMerged && identity.state === 'merged'))
     )
       return yield* fail(
         'pr-source-mismatch',
         'The remote PR repository, branches, state and exact head must match the validated phase.',
       );
-    if (providerHead !== receipt.headSha) yield* verifyNativeMergedPhaseHead(checkout, receipt.headSha, providerHead);
+    if (identity.headSha !== receipt.headSha)
+      yield* verifyNativeMergedPhaseHead(checkout, receipt.headSha, identity.headSha);
     const retainedIdentity = receipt.providerIdentity;
     if (
       retainedIdentity &&
@@ -428,6 +508,54 @@ const unverifiedRetarget = (reason: string) =>
 
 const mergedObject = (value: string | undefined) =>
   value !== undefined && gitObjectId.test(value) ? value : undefined;
+
+/** Check a base-only tree advance without running Git merge drivers or changing the checkout. */
+const verifyNativeMergeTreeOnAdvancedBase = Effect.fn('workflowAutomation.cycle.verifyMergeTreeOnAdvancedBase')(
+  function* (checkout: string, head: string, mergeCommit: string) {
+    const mismatch = fail('pr-source-mismatch', 'The merge result tree does not preserve the verified PR changes.');
+    const read = (args: readonly string[], maxOutputBytes = 4096) =>
+      readNativeCycleGitProof(checkout, args, undefined, maxOutputBytes).pipe(
+        Effect.flatMap(result =>
+          result.exitCode === 0 && !EffectString.trim(result.stderr)
+            ? Effect.succeed(
+                EffectString.endsWith('\n')(result.stdout) ? EffectString.slice(0, -1)(result.stdout) : result.stdout,
+              )
+            : Effect.fail(mismatch),
+        ),
+      );
+    if ((yield* read(['rev-parse', '--is-shallow-repository'])) !== 'false') return yield* mismatch;
+    const target = mergedObject(yield* read(['rev-parse', '--verify', '--end-of-options', `${mergeCommit}^1`]));
+    if (!target) return yield* mismatch;
+    const base = mergedObject(yield* read(['merge-base', '--all', target, head]));
+    if (!base) return yield* mismatch;
+    // Quoted names are lossless and use the same escaping in every diff.
+    const paths = (from: string, to: string) =>
+      read(
+        [
+          '-c',
+          'core.quotePath=true',
+          'diff',
+          '--name-only',
+          '--no-renames',
+          '--no-ext-diff',
+          '--no-textconv',
+          '--ignore-submodules=none',
+          from,
+          to,
+          '--',
+        ],
+        64_000,
+      ).pipe(Effect.map(value => (value ? EffectString.split(value, '\n') : [])));
+    const prPaths = new Set(yield* paths(base, head));
+    const changedFromHead = yield* paths(head, mergeCommit);
+    const changedFromTarget = yield* paths(target, mergeCommit);
+    if (
+      EffectArray.some(changedFromHead, path => prPaths.has(path)) ||
+      EffectArray.some(changedFromTarget, path => !prPaths.has(path))
+    )
+      return yield* mismatch;
+  },
+);
 
 const requireRetargetCommit = (checkout: string, commit: string) =>
   readNativeCycleGitProof(
@@ -480,27 +608,69 @@ const mergedPredecessor = (state: NativeCycleState, current: NativeCycleDelivery
   return Effect.succeed({...delivery, pr: delivery.pr});
 };
 
-export const verifyNativeCyclePrDeliveryIdentity = (
+const verifyNativeCyclePrDelivery = (
   checkout: string,
   receipt: NativeCycleDelivery | undefined,
   options: {
     readonly allowMerged?: boolean;
     readonly requireEvidence?: boolean;
     readonly maintenance?: {readonly head: string; readonly tree: string};
+    readonly expectedMerge?: {readonly headSha: string; readonly tree: string};
     /** Canonical state, supplied only while closing a previously published PR. */
     readonly historicalState?: NativeCycleState;
   } = {},
 ) =>
   Effect.gen(function* () {
     const state = options.historicalState;
-    const observed = yield* observeDeliveryIdentity(checkout, receipt, {...options, allowRetarget: !!state});
+    const observed = yield* observeDeliveryIdentity(checkout, receipt, {
+      ...options,
+      allowRetarget: !!state,
+      expectedMergedHead: options.expectedMerge?.headSha,
+    });
     const {identity} = observed;
+    if (options.expectedMerge && !observed.retargeted) {
+      let expectedTree = options.expectedMerge.tree;
+      if (identity.headSha !== options.expectedMerge.headSha) {
+        if (options.expectedMerge.headSha !== receipt?.headSha)
+          yield* verifyNativeMergedPhaseHead(checkout, options.expectedMerge.headSha, identity.headSha);
+        const headTree = yield* readNativeCycleGitProof(checkout, [
+          'rev-parse',
+          '--verify',
+          '--end-of-options',
+          `${identity.headSha}^{commit}^{tree}`,
+        ]);
+        const advancedTree = mergedObject(EffectString.trim(headTree.stdout));
+        if (headTree.exitCode !== 0 || EffectString.trim(headTree.stderr) || !advancedTree)
+          return yield* fail('merged-head-unavailable', 'Git could not read the final PR head tree.');
+        expectedTree = advancedTree;
+      }
+      const commit = mergedObject(observed.mergeCommit);
+      if (!commit) return yield* fail('pr-source-mismatch', 'GitHub did not return the exact merge commit.');
+      const tree = yield* readNativeCycleGitProof(checkout, [
+        'rev-parse',
+        '--verify',
+        '--end-of-options',
+        `${commit}^{commit}^{tree}`,
+      ]);
+      if (tree.exitCode !== 0 || EffectString.trim(tree.stderr))
+        return yield* fail(
+          'merged-head-unavailable',
+          `Git could not read merge commit ${commit}; run git fetch, then retry.`,
+        );
+      const advancedTree = expectedTree !== options.expectedMerge.tree ? expectedTree : undefined;
+      if (EffectString.trim(tree.stdout) !== expectedTree) {
+        if (advancedTree)
+          return yield* fail('pr-source-mismatch', 'The merge result tree differs from the exact PR head tree.');
+        yield* verifyNativeMergeTreeOnAdvancedBase(checkout, identity.headSha, commit);
+      }
+      return {...observed, advancedTree};
+    }
     if (!receipt?.pr || !state || !observed.retargeted) {
       if (options.maintenance)
         return yield* nativeMaintenanceProofError(
           'Maintenance evidence applies only to terminal retargeted PR delivery.',
         );
-      return identity;
+      return observed;
     }
     const targetBranch = identity.baseBranch;
     const targetRepository = EffectString.toLowerCase(identity.baseRepository);
@@ -517,7 +687,7 @@ export const verifyNativeCyclePrDeliveryIdentity = (
         return yield* nativeMaintenanceProofError(
           'The retargeted merge result must match the exact reviewed maintenance head and tree and differ from the original tree.',
         );
-    } else if (mergeTree !== receipt.validatedTree) {
+    } else if (mergeTree !== (options.expectedMerge?.tree ?? receipt.validatedTree)) {
       return yield* unverifiedRetarget('the merge result tree differs from the validated phase tree');
     }
 
@@ -562,5 +732,45 @@ export const verifyNativeCyclePrDeliveryIdentity = (
       return yield* unverifiedRetarget(
         `predecessor ${predecessor.phaseId} merge is absent from the merge result’s target-side history`,
       );
-    return identity;
+    return observed;
+  });
+
+export const verifyNativeCyclePrDeliveryIdentity = (
+  checkout: string,
+  receipt: NativeCycleDelivery | undefined,
+  options: Omit<NonNullable<Parameters<typeof verifyNativeCyclePrDelivery>[2]>, 'expectedMerge'> = {},
+) => verifyNativeCyclePrDelivery(checkout, receipt, options).pipe(Effect.map(observed => observed.identity));
+
+export const verifyNativeCloseoutMerge = (checkout: string, state: NativeCycleState, receipt: NativeCycleDelivery) =>
+  Effect.gen(function* () {
+    const pr = receipt.pr;
+    if (!pr) return yield* fail('invalid-pr-receipt', 'PR delivery evidence is missing.');
+    const phaseIndex = EffectArray.findFirstIndex(state.plan.phases, phase => phase.id === receipt.phaseId);
+    if (Option.isNone(phaseIndex)) return yield* fail('invalid-pr-receipt', 'The PR receipt is outside this plan.');
+    const last = Option.getOrUndefined(
+      EffectArray.findLast(state.plan.phases.slice(phaseIndex.value), phase => {
+        const other = state.phases[phase.id]?.delivery?.pr;
+        return other?.url === pr.url && other.branch === pr.branch && other.baseBranch === pr.baseBranch;
+      }),
+    );
+    const final = (last && state.phases[last.id]?.delivery) || receipt;
+    const observed = yield* verifyNativeCyclePrDelivery(
+      checkout,
+      {...receipt, pr: {...pr, state: 'merged'}},
+      {
+        allowMerged: true,
+        historicalState: state,
+        expectedMerge: {headSha: final.headSha, tree: final.validatedTree},
+      },
+    );
+    const mergeCommit = mergedObject(observed.mergeCommit);
+    if (!mergeCommit) return yield* fail('pr-source-mismatch', 'GitHub did not return the exact merge commit.');
+    return {
+      source: {
+        headSha: observed.identity.headSha,
+        mergeCommit,
+        ...('advancedTree' in observed && observed.advancedTree ? {advancedTree: observed.advancedTree} : {}),
+      },
+      retargeted: observed.retargeted,
+    };
   });

@@ -807,6 +807,25 @@ const readInput = Effect.fn('nativeJobs.readInput')(function* (config: RuntimeCo
     catch: () => fail('invalid-job-state', 'The exact admitted input failed independent readback.'),
   });
 });
+
+/** Return the immutable proposal for the task adapter's exact prepare continuation. */
+export const readNativeCloseoutJobProposal = Effect.fn('nativeJobs.readCloseoutJobProposal')(function* (
+  config: RuntimeConfig,
+  run: Pick<NativeWorkflowState, 'runId' | 'generation' | 'bindingId'>,
+  jobId: string,
+) {
+  const receipt = yield* read(config, run.runId, jobId);
+  if (receipt?.state.bindingId !== run.bindingId || receipt.state.generation !== run.generation)
+    return yield* fail('closeout-intent-conflict', 'The prepare job is outside the current workflow binding.');
+  const input = yield* readInput(config, receipt.state);
+  const work = yield* Schema.decodeUnknownEffect(nativeCloseoutRequestSchema, {onExcessProperty: 'error'})(
+    input.work,
+  ).pipe(Effect.mapError(() => fail('invalid-job-state', 'The admitted closeout proposal could not be verified.')));
+  if (work.runId !== run.runId || work.generation !== run.generation || work.command !== 'prepare' || !work.proposal)
+    return yield* fail('closeout-intent-conflict', 'The admitted job does not prepare this closeout.');
+  return work.proposal;
+});
+
 const writeInput = Effect.fn('nativeJobs.writeInput')(function* (
   config: RuntimeConfig,
   receipt: Envelope,

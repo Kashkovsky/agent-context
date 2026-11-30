@@ -88,12 +88,15 @@ import {
 } from './cycle_merge.js';
 import {
   bindNativeCycleDeliveryBase,
+  CurrentNativeCloseoutMerge,
   CurrentNativeMaintenanceProof,
   CurrentNativeTerminalDeliveryWatch,
   nativeCommitDescends,
   nativeMaintenanceProofError,
+  requireNativeCloseoutSource,
+  verifyNativeCloseoutMerge,
   verifyNativeCyclePrDeliveryIdentity,
-  verifyNativeRetargetedBaseBinding,
+  verifyNativeHistoricalDeliveryBase,
 } from './cycle_delivery.js';
 import {verifyNativeCycleSnapshotEvidence, verifyNativeCycleUnreviewedRebase} from './cycle_recovery.js';
 import {nativeLegacyPathOnlyPhases, type NativeAuthoringCall} from './authoring_artifacts.js';
@@ -1642,13 +1645,22 @@ const runNativeCycleRequest = <R>(
         if (request.command === 'publication-ready' || request.command === 'record-delivery') {
           const selected = yield* from(getPhase);
           const proof = state.phases[selected.id];
+          const closeoutMerge = request.command === 'record-delivery' && (yield* CurrentNativeCloseoutMerge);
           if (
             request.command === 'record-delivery' &&
+            !closeoutMerge &&
             proof.delivery &&
             stableJson(request.delivery) === stableJson(proof.delivery)
           )
             return {status: 'ok', revision: stored.revision, next: nextNativeCycle(state)};
-          if (request.command === 'record-delivery' && proof.status === 'merged') {
+          if (
+            request.command === 'record-delivery' &&
+            !closeoutMerge &&
+            Predicate.isObject(request.delivery) &&
+            request.delivery.mergedSource !== undefined
+          )
+            return yield* fail('invalid-pr-receipt', 'Only native closeout can record provider merge proof.');
+          if (request.command === 'record-delivery' && proof.status === 'merged' && !closeoutMerge) {
             const replay = yield* from(() => recordNativeCycleDelivery(state, selected.id, request.delivery));
             return {status: 'ok', revision: stored.revision, next: nextNativeCycle(replay)};
           }
@@ -1660,10 +1672,14 @@ const runNativeCycleRequest = <R>(
               'delivery-pending',
               nativeCycleDeliveryPendingMessage(pending.phaseId, `delivering phase ${selected.id}`),
             );
-          if (!proof.validation || !proof.tree)
+          if (!proof.validation || !proof.tree || !proof.head)
             return yield* fail('not-ready', 'Current phase validation is required.');
 
           const priorDelivery = proof.delivery;
+          if (closeoutMerge && (!priorDelivery?.pr || stableJson(priorDelivery) !== stableJson(request.delivery)))
+            return yield* fail('delivery-conflict', 'Closeout requires the exact canonical PR delivery receipt.');
+          const verifiedMerge =
+            closeoutMerge && priorDelivery ? yield* verifyNativeCloseoutMerge(repo, state, priorDelivery) : undefined;
           const historicalMergeCandidate =
             request.command === 'record-delivery' &&
             proof.status === 'published' &&
@@ -1673,7 +1689,21 @@ const runNativeCycleRequest = <R>(
           let currentTree: string;
           let historicalMergedHead: string | undefined;
           let incomingDelivery: NativeCycleDelivery | undefined;
-          if (historicalMergeCandidate) {
+          if (verifiedMerge && priorDelivery?.pr) {
+            const merge = verifiedMerge.source;
+            const source = yield* captureNativeCycleSource(repo, 'HEAD');
+            if (source.tree !== source.baseTree)
+              return yield* fail('closeout-source-drift', 'Use a clean checkout to verify merged PR source.');
+            yield* requireNativeCloseoutSource(state, selected.id, merge, source);
+            currentHead = proof.head;
+            currentTree = proof.tree;
+            historicalMergedHead = verifiedMerge.source.headSha;
+            incomingDelivery = {
+              ...priorDelivery,
+              pr: {...priorDelivery.pr, state: 'merged'},
+              mergedSource: verifiedMerge.source,
+            };
+          } else if (historicalMergeCandidate) {
             if (priorDelivery?.delivery !== 'pr' || priorDelivery.pr?.state !== 'open' || !priorDelivery.pr)
               return yield* fail(
                 'delivery-conflict',
@@ -1799,7 +1829,7 @@ const runNativeCycleRequest = <R>(
             },
           };
           let delivery: NativeCycleDelivery;
-          if (historicalMergeCandidate) {
+          if (historicalMergeCandidate || verifiedMerge) {
             if (!incomingDelivery)
               return yield* fail('delivery-conflict', 'The historical PR completion receipt was not verified.');
             delivery = incomingDelivery;
@@ -1826,8 +1856,8 @@ const runNativeCycleRequest = <R>(
             return yield* nativeMaintenanceProofError(
               'Terminal maintenance evidence requires the verified workflow task route.',
             );
-          let retargeted = false;
-          if (delivery.delivery === 'pr') {
+          let retargeted = verifiedMerge?.retargeted ?? false;
+          if (delivery.delivery === 'pr' && !verifiedMerge) {
             const identity = yield* verifyNativeCyclePrDeliveryIdentity(repo, delivery, {
               requireEvidence: priorDelivery === undefined,
               allowMerged: delivery.pr?.state === 'merged',
@@ -1835,22 +1865,8 @@ const runNativeCycleRequest = <R>(
             });
             retargeted = identity.baseBranch !== delivery.pr?.baseBranch;
           }
-          if (historicalMergeCandidate && delivery.pr) {
-            if (retargeted) {
-              yield* verifyNativeRetargetedBaseBinding(repo, selected.baseBranch, delivery);
-            } else {
-              const {baseRefBinding: _baseRefBinding, ...unboundPr} = delivery.pr;
-              const rebound = yield* bindNativeCycleDeliveryBase(repo, selected.baseBranch, {
-                ...delivery,
-                pr: unboundPr,
-              });
-              if (stableJson(rebound.pr?.baseRefBinding) !== stableJson(delivery.pr.baseRefBinding))
-                return yield* fail(
-                  'base-ref-unverified',
-                  'The historical PR base no longer matches its canonical receipt.',
-                );
-            }
-          }
+          if (historicalMergeCandidate || verifiedMerge)
+            yield* verifyNativeHistoricalDeliveryBase(repo, selected.baseBranch, delivery, retargeted);
           if (historicalMergedHead !== undefined) {
             // After the merge, the local branch can stand at any commit from the reviewed head to the merged head.
             const branchHead = Effect2.pipe(

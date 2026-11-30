@@ -1007,6 +1007,7 @@ export const runNativeTaskPrWatch = (
             ...canonicalReceipt,
             pr: canonicalPr ? {...canonicalPr, state: 'open' as const, baseRefBinding: undefined} : undefined,
             watch: undefined,
+            mergedSource: undefined,
           };
           const suppliedIdentity = {
             ...embeddedDelivery,
@@ -1014,6 +1015,7 @@ export const runNativeTaskPrWatch = (
               ? {...embeddedDelivery.pr, state: 'open' as const, baseRefBinding: undefined}
               : undefined,
             watch: undefined,
+            mergedSource: undefined,
           };
           if (stableJson(canonicalIdentity) !== stableJson(suppliedIdentity))
             return yield* fail(
@@ -1088,7 +1090,12 @@ export const runNativeTaskPrWatch = (
           watch: watchEvidence,
         }).pipe(Effect.mapError(() => fail('invalid-watch-receipt', 'The canonical watch evidence is malformed.')));
         if (canonicalPr?.state === 'merged') {
-          if (stableJson(canonicalReceipt) !== stableJson(finalReceipt))
+          const mergedSource = canonicalReceipt?.mergedSource;
+          if (
+            mergedSource
+              ? !terminal || mergedSource.headSha !== head
+              : stableJson(canonicalReceipt) !== stableJson(finalReceipt)
+          )
             return yield* fail(
               'delivery-conflict',
               'The merged PR watch receipt is immutable and does not match this terminal readback.',
