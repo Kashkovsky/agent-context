@@ -89,11 +89,12 @@ jobs:
           assert hashlib.sha256(driver).hexdigest() == "6af1ea94af4660d425514807998013eecfeebf9e12b219d770bde643762772c1"
 
           def query_timing(process, executable):
-              interval = 80
+              poll_delay = 80
               query = None
               began = time.monotonic()
               workers = {}
-              first_query = executable + " semantic query --json"
+              before_query = set()
+              query_prefix = executable + " semantic query --json"
               verifier = executable + " __semantic-coordinator --verify-config "
               while time.monotonic() - began < 14 * 60 and process.poll() is None:
                   snapshot = subprocess.run(
@@ -101,40 +102,65 @@ jobs:
                       capture_output=True, text=True, timeout=2, check=True,
                   ).stdout
                   commands = dict(line.strip().split(None, 1) for line in snapshot.splitlines() if line.strip())
+                  verifiers = {
+                      pid: "configuration" if command.endswith(" --configuration-only") else "candidate"
+                      for pid, command in commands.items()
+                      if command.startswith(verifier) and " --provider rust-analyzer" in command
+                  }
                   now = round((time.monotonic() - began) * 1000)
-                  if query is None:
+                  first_sample = query is None
+                  if first_sample:
                       queries = [pid for pid, command in commands.items()
-                                 if command == first_query or command.startswith(first_query + " ")]
+                                 if command == query_prefix or command.startswith(query_prefix + " ")]
                       if len(queries) > 1:
                           return None
                       if queries:
                           query = queries[0]
                           began_query = now
+                      else:
+                          before_query = set(verifiers)
                   if query is not None:
-                      for pid, (role, started, ended, _) in tuple(workers.items()):
-                          if ended is None and pid not in commands:
-                              workers[pid] = (role, started, now, True)
+                      for pid, (role, first_seen, overlap_start, exit_seen) in tuple(workers.items()):
+                          if exit_seen is None and pid not in commands:
+                              workers[pid] = (role, first_seen, overlap_start, now)
                       if query not in commands:
                           return {
-                              "sampleIntervalMilliseconds": interval,
-                              "elapsedMilliseconds": now - began_query,
-                              "workers": [
+                              "pollDelayMilliseconds": poll_delay,
+                              "sampledElapsedMilliseconds": now - began_query,
+                              "sampledVerifierOverlap": [
                                   {
                                       "role": role,
-                                      "startAfterQueryMilliseconds": started - began_query,
-                                      "elapsedMilliseconds": (ended if ended is not None else now) - started,
-                                      "exitObserved": exited,
+                                      "firstSeen": first_seen,
+                                      "sampledOverlapMilliseconds": (exit_seen or now) - overlap_start,
+                                      "exitObserved": exit_seen is not None,
                                   }
-                                  for role, started, ended, exited in workers.values()
+                                  for role, first_seen, overlap_start, exit_seen in workers.values()
                               ],
                           }
-                      for pid, command in commands.items():
-                          if pid not in workers and command.startswith(verifier) and " --provider rust-analyzer" in command:
-                              if len(workers) == 16:
-                                  return None
-                              role = "configuration" if command.endswith(" --configuration-only") else "candidate"
-                              workers[pid] = (role, now, None, False)
-                  time.sleep(interval / 1000)
+                      for pid, role in verifiers.items():
+                          if pid in workers:
+                              continue
+                          if len(workers) == 16:
+                              return None
+                          first_seen = ("before-query" if pid in before_query
+                                        else "same-sample" if first_sample else "after-query")
+                          workers[pid] = (role, first_seen, now, None)
+                  time.sleep(poll_delay / 1000)
+              return None
+
+          def bound_operation(timing, receipt):
+              if timing is None or not receipt or receipt.get("writerExitCode") != 1:
+                  return None
+              details = receipt.get("receipt")
+              if not isinstance(details, dict) or details.get("status") != "failed":
+                  return None
+              ready = details.get("readiness")
+              if not isinstance(ready, dict):
+                  return None
+              # On this exact fixture the first definition timeout ends the sequence.
+              if (ready.get("operation") == "explicit-saved-disk-readiness" and ready.get("state") == "ready"
+                  and details.get("lastCli") == {"operation": "query", "action": "definition", "result": "timeout"}):
+                  return "definition"
               return None
 
           with tempfile.TemporaryDirectory(prefix="p11-intel-rust-", dir=os.environ["RUNNER_TEMP"]) as tmp:
@@ -167,7 +193,11 @@ jobs:
                       and candidate.get("target") == "darwin-x64" and candidate.get("language") == "rust"
                       and candidate.get("productionQualified") is False):
                       receipt = candidate
-          print(json.dumps({"driverExitCode": code, "writerSummary": receipt, "firstDefinition": timing},
-                           separators=(",", ":")))
+          print(json.dumps({
+              "driverExitCode": code,
+              "writerSummary": receipt,
+              "firstObservedCliQuery": timing,
+              "observedQueryOperation": bound_operation(timing, receipt),
+          }, separators=(",", ":")))
           raise SystemExit(0 if code == 0 and receipt and timing else 1)
           PY
