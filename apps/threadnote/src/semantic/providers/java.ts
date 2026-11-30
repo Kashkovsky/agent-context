@@ -524,7 +524,7 @@ export const mapJavaSourceResponse = Effect.fn('semantic.mapJavaSourceResponse')
 export interface JavaSessionOptions extends Omit<LspSessionOptions, 'policy' | 'ready'> {
   /** Synchronous host lifecycle predicate; it performs no I/O and cannot authorize setup. */
   readonly isActive?: () => boolean;
-  /** Original native provider ownership for a saved-disk replay that sends no wire message. */
+  /** Original native provider ownership for immediate saved-disk navigation. */
   readonly assertOriginalCurrent?: () => void;
   readonly prepared:
     Effect.Success<ReturnType<typeof makeJavaProject>> | Effect.Success<ReturnType<typeof makeJavaPreparedProject>>;
@@ -792,15 +792,22 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
           Option.isSome(result) ? Effect.succeed(result.value) : LspFault.make({code: 'timeout'}),
         ),
       );
-    const reuseSavedDisk = (fixed: Observation, text: string, language: SemanticLanguage, assertOwner: () => void) =>
-      Effect.gen(function* () {
-        const owner = Effect.try({
+    const verifyOriginalOwner = assertOriginalCurrent
+      ? Effect.try({
           try: () => {
             if (!isActive()) throw LspFault.make({code: 'exit'});
-            assertOwner();
+            assertOriginalCurrent();
           },
           catch: () => LspFault.make({code: 'exit'}),
-        }).pipe(Effect.onError(() => retire));
+        }).pipe(Effect.onError(() => retire))
+      : undefined;
+    const reuseSavedDisk = (
+      fixed: Observation,
+      text: string,
+      language: SemanticLanguage,
+      owner: NonNullable<typeof verifyOriginalOwner>,
+    ) =>
+      Effect.gen(function* () {
         const reused = yield* reuseAttachedDisk(fixed, text, language, owner.pipe(Effect.andThen(sourceVerify)));
         if (!reused) return undefined;
         yield* sourceVerify;
@@ -811,10 +818,14 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
         // The immediate query still opens and closes full runtime and source verification.
         return current;
       });
-    const upsert = (...args: Parameters<typeof session.upsert>) =>
+    const upsertWithFence = (
+      args: Parameters<typeof session.upsert>,
+      queryOwner?: NonNullable<typeof verifyOriginalOwner>,
+    ) =>
       Effect.gen(function* () {
         const fixed = structuredClone(args[0]);
         yield* verify;
+        if (queryOwner) yield* queryOwner;
         const completed = yield* Effect.exit(
           Effect.gen(function* () {
             let uri = fixed.uri;
@@ -828,7 +839,8 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
             return yield* session.upsert({...fixed, uri}, args[1], args[2], args[3]);
           }),
         );
-        yield* verify;
+        // Immediate navigation opens and closes its own full runtime checks.
+        yield* queryOwner && Exit.isSuccess(completed) ? sourceVerify.pipe(Effect.andThen(queryOwner)) : verify;
         const result = yield* completed;
         const current = yield* session.observation(result.uri);
         if (!current || observationKey(current) !== observationKey(result))
@@ -840,18 +852,22 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
           Option.isSome(result) ? Effect.succeed(result.value) : LspFault.make({code: 'timeout'}),
         ),
       );
+    const upsert: SemanticSession['upsert'] = (...args) => upsertWithFence(args);
     const upsertForSavedDiskQuery: SemanticSession['upsert'] = (observation, text, language, milliseconds) =>
       Effect.gen(function* () {
-        if (!preparedModel || !assertOriginalCurrent) return yield* upsert(observation, text, language, milliseconds);
+        if (!preparedModel || !verifyOriginalOwner || observation.view.kind !== 'disk')
+          return yield* upsert(observation, text, language, milliseconds);
         const deadline = yield* makeReadDeadline(milliseconds);
         return yield* withinReadDeadline(
           deadline,
           Effect.gen(function* () {
-            const reused = yield* reuseSavedDisk(observation, text, language, assertOriginalCurrent);
+            const reused = yield* reuseSavedDisk(observation, text, language, verifyOriginalOwner);
             if (reused) return reused;
             const remaining = yield* readDeadlineRemaining(deadline);
             if (remaining <= 0) return yield* LspFault.make({code: 'timeout'});
-            return yield* upsert(observation, text, language, remaining);
+            return yield* upsertWithFence([observation, text, language, remaining], verifyOriginalOwner).pipe(
+              Effect.onExit(exit => (Exit.isFailure(exit) ? retire : Effect.void)),
+            );
           }),
         ).pipe(Effect.catchIf(Schema.is(ReadDeadlineExceeded), () => LspFault.make({code: 'timeout'})));
       });

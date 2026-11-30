@@ -2084,8 +2084,17 @@ describe('Java immutable prepared source qualification', () => {
       expect(EffectArray.map(made.calls.slice(calls), call => call.method)).toEqual(['textDocument/definition']);
       const other = f.texts['Included.java'];
       const first = {...current, uri: f.uris['Included.java'], content: sha256HexSync(other)};
-      yield* session.upsertForSavedDiskQuery(first, other, 'java', 10000);
-      expect(EffectArray.map(made.calls.slice(calls + 1), call => call.method)).toContain('textDocument/didOpen');
+      const attached = yield* session.upsertForSavedDiskQuery(first, other, 'java', 10000);
+      expect(verifications).toBe(3);
+      expect(ownerChecks).toBe(4);
+      expect(EffectArray.map(made.calls.slice(calls + 1), call => call.method)).toEqual([
+        'textDocument/didOpen',
+        'textDocument/didChange',
+        'textDocument/documentSymbol',
+      ]);
+      expect(yield* session.query('references', attached, range.start, 10000)).toMatchObject({status: 'ok'});
+      expect(verifications).toBe(5);
+      expect(made.calls.at(-1)?.method).toBe('textDocument/references');
       const beforeTimeout = made.calls.length;
       pauseCapture = true;
       const timed = yield* Effect.forkChild(
@@ -2096,6 +2105,30 @@ describe('Java immutable prepared source qualification', () => {
       expect(yield* Fiber.join(timed)).toMatchObject({code: 'timeout'});
       expect(made.calls).toHaveLength(beforeTimeout);
       expect(yield* session.available).toBe(false);
+
+      let loseOwnerAfterSymbols = false;
+      let ownerLost = false;
+      const replacement = yield* f.create(
+        [],
+        options => {
+          Reflect.set(options, 'basis', made.options.basis);
+          Reflect.set(options, 'assertOriginalCurrent', () => {
+            if (ownerLost) throw new Error('Original provider exited');
+          });
+        },
+        method =>
+          Effect.sync(() => {
+            if (loseOwnerAfterSymbols && method === 'textDocument/documentSymbol') ownerLost = true;
+          }),
+      );
+      const closing = yield* replacement.result;
+      yield* closing.upsert(replacement.options.basis, text, 'java', 10000);
+      loseOwnerAfterSymbols = true;
+      expect(yield* closing.upsertForSavedDiskQuery(first, other, 'java', 10000).pipe(Effect.flip)).toMatchObject({
+        code: 'exit',
+      });
+      expect(ownerLost).toBe(true);
+      expect(yield* closing.available).toBe(false);
     }).pipe(Effect.provide(Layer.merge(BunServices.layer, cryptoLayer))),
   );
 
