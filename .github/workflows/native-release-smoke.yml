@@ -1,6 +1,9 @@
 name: Native release smoke
 
 on:
+  push:
+    branches:
+      - codex/threadnote-6-p11-windows-x64-java-timing-fdcc4923
   workflow_call:
     inputs:
       runner:
@@ -25,7 +28,9 @@ jobs:
   build:
     name: Build and qualify native release
     needs: musl-native
-    if: ${{ !cancelled() && (!endsWith(inputs.target, '-musl') || needs.musl-native.result == 'success') }}
+    if: >-
+      github.ref != 'refs/heads/codex/threadnote-6-p11-windows-x64-java-timing-fdcc4923' && !cancelled() &&
+      (!endsWith(inputs.target, '-musl') || needs.musl-native.result == 'success')
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     steps:
@@ -667,10 +672,66 @@ jobs:
           $caseName = if ($language -ceq 'typescript') { 'writer' } else { "$language-writer" }
           $summaryPath = ".context/installed-e2e/p11-${env:WINDOWS_WRITER_TARGET}-$caseName.json"
           $summary = [ordered]@{ version = 1; scope = 'partial-writer-fixture'; target = $target; language = $language; status = 'failed'; stage = 'source'; productionQualified = $false }
+          function Java-ReferenceTiming($report, $starts, $stops) {
+            $timing = [ordered]@{ status = 'unattributed' }
+            if ($starts.Count -ge 256 -or $stops.Count -ge 256) { return $timing }
+            function Process-Window($processId) {
+              $started = @($starts | Where-Object ProcessID -eq $processId)
+              $stopped = @($stops | Where-Object ProcessID -eq $processId)
+              if ($started.Count -eq 1 -and $stopped.Count -eq 1 -and $started[0].TIME_CREATED -lt $stopped[0].TIME_CREATED) {
+                return [ordered]@{ processId = $processId; start = $started[0].TIME_CREATED; stop = $stopped[0].TIME_CREATED }
+              }
+            }
+            function Elapsed-Milliseconds($start, $stop) {
+              [int][Math]::Floor(([decimal]$stop - [decimal]$start) / 10000)
+            }
+            $reference = @($report.providerChecks.navigation.branches | Where-Object {
+              $_.operation -is [string] -and $_.operation -ceq 'references'
+            })
+            if ($reference.Count -ne 1 -or $reference[0].cli.pid -isnot [long] -or $reference[0].cli.pid -le 0) { return $timing }
+            $cli = Process-Window $reference[0].cli.pid
+            if ($null -eq $cli) { return $timing }
+            $cliMilliseconds = Elapsed-Milliseconds $cli.start $cli.stop
+            if ($cliMilliseconds -lt 1 -or $cliMilliseconds -gt 30000) { return $timing }
+            $timing.cliMilliseconds = $cliMilliseconds
+            $owners = @(
+              foreach ($owner in $report.cleanup.semantic.workers) {
+                if ($owner.pid -isnot [long] -or $owner.pid -le 0 -or $owner.absent -isnot [bool] -or !$owner.absent) { continue }
+                $lifetime = Process-Window $owner.pid
+                if ($null -ne $lifetime -and $lifetime.start -lt $cli.start -and $lifetime.stop -gt $cli.stop) { $lifetime }
+              }
+            )
+            if ($owners.Count -ne 1) { return $timing }
+            $children = @($starts | Where-Object {
+              $_.ParentProcessID -eq $owners[0].processId -and $_.TIME_CREATED -ge $cli.start -and $_.TIME_CREATED -lt $cli.stop
+            } | Sort-Object TIME_CREATED)
+            if ($children.Count -eq 0 -or $children.Count -gt 16) { return $timing }
+            $timing.coordinatorChildStarts = $children.Count
+            $timing.coordinatorChildIntervals = @(
+              foreach ($child in $children) {
+                $lifetime = Process-Window $child.ProcessID
+                if ($null -eq $lifetime -or $lifetime.stop -gt $owners[0].stop) { continue }
+                $stop = [Math]::Min([uint64]$lifetime.stop, [uint64]$cli.stop)
+                [ordered]@{
+                  startMilliseconds = Elapsed-Milliseconds $cli.start $lifetime.start
+                  withinCliMilliseconds = Elapsed-Milliseconds $lifetime.start $stop
+                }
+              }
+            )
+            if ($timing.coordinatorChildIntervals.Count -eq $children.Count) { $timing.status = 'observed' }
+            return $timing
+          }
           New-Item -ItemType Directory -Force .context/installed-e2e | Out-Null
           try {
+            $expectedCommit = $env:GITHUB_SHA
+            $diagnostic = $env:GITHUB_REPOSITORY -ceq 'threadnote/threadnote' -and $env:GITHUB_EVENT_NAME -ceq 'push' -and
+                $env:GITHUB_REF -ceq 'refs/heads/codex/threadnote-6-p11-windows-x64-java-timing-fdcc4923' -and
+                $target -ceq 'windows-x64-baseline' -and $language -ceq 'java'
+            if ($diagnostic) {
+              $expectedCommit = '7b1375489a72eadb16bf29a6be5aab03293c1873'
+            }
             $commit = git rev-parse HEAD
-            if ($LASTEXITCODE -ne 0 -or $commit -cne $env:GITHUB_SHA -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid checkout commit' }
+            if ($LASTEXITCODE -ne 0 -or $commit -cne $expectedCommit -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid checkout commit' }
             $tree = git rev-parse 'HEAD^{tree}'
             if ($LASTEXITCODE -ne 0 -or $tree -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid checkout tree' }
             $dirty = git status --porcelain=v1 --untracked-files=all
@@ -687,6 +748,10 @@ jobs:
                 $metadata.typescriptNativeAsset.manifest -cne 'runtime/typescript/manifest.json') { throw 'Release source binding mismatch' }
             $summary.binarySha256 = File-Sha256 $binary
             $summary.releaseSha256 = File-Sha256 $release
+            if ($diagnostic -and ($summary.binarySha256 -cne '87ecfa2fd177eb4f6d7899394b2c35fdd13431a37081c3fc499d3955e4d923db' -or
+                $summary.releaseSha256 -cne '320ff465b5f6745a509eae444027b6517b2c7c71d382893d5435259a421ee1f2')) {
+              throw 'Staged hosted binary or release metadata differs'
+            }
             $manifest = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-candidate.json"
             $inputs = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-provider.json"
             $receipt = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-receipt.json"
@@ -1041,14 +1106,46 @@ jobs:
             $summary.manifestSha256 = File-Sha256 $manifest
             $summary.providerInputsSha256 = File-Sha256 $inputs
             $summary.stage = 'writer'
-            & bun scripts/qualify-semantic-providers.ts --candidate-manifest $manifest --provider-inputs $inputs --writer-fixture --output $receipt *> (Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName.log")
-            $summary.exitCode = $LASTEXITCODE
+            $observing = $false
+            if ($diagnostic) {
+              $summary.javaReferenceTiming = @{ status = 'observation-unavailable' }
+              $trace = 'p11-java-' + [guid]::NewGuid().ToString('N')
+              $session = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+            }
+            try {
+              if ($diagnostic) {
+                try {
+                  foreach ($kind in @('Start', 'Stop')) {
+                    $query = "SELECT * FROM Win32_Process${kind}Trace WHERE ProcessName = 'threadnote.exe' AND SessionID = $session"
+                    Register-CimIndicationEvent -Query $query -SourceIdentifier "$trace-$kind" -MaxTriggerCount 256 -ErrorAction Stop | Out-Null
+                  }
+                  $observing = $true
+                } catch { }
+              }
+              & bun scripts/qualify-semantic-providers.ts --candidate-manifest $manifest --provider-inputs $inputs --writer-fixture --output $receipt *> (Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName.log")
+              $summary.exitCode = $LASTEXITCODE
+            } finally {
+              if ($diagnostic) {
+                foreach ($kind in @('Start', 'Stop')) {
+                  Unregister-Event -SourceIdentifier "$trace-$kind" -ErrorAction SilentlyContinue
+                }
+                $starts = @(Get-Event -SourceIdentifier "$trace-Start" -ErrorAction SilentlyContinue | ForEach-Object { $_.SourceEventArgs.NewEvent })
+                $stops = @(Get-Event -SourceIdentifier "$trace-Stop" -ErrorAction SilentlyContinue | ForEach-Object { $_.SourceEventArgs.NewEvent })
+                foreach ($kind in @('Start', 'Stop')) {
+                  Remove-Event -SourceIdentifier "$trace-$kind" -ErrorAction SilentlyContinue
+                }
+              }
+            }
             if (Test-Path -LiteralPath $receipt -PathType Leaf) {
               $file = Get-Item -LiteralPath $receipt
               if ($file.Length -gt 2097152 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid receipt file' }
               $report = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
               $summary.receiptSha256 = File-Sha256 $receipt
               if ($report.schemaVersion -ne 1 -or $report.kind -cne 'candidate-transport-branch') { throw 'Invalid receipt schema' }
+              if ($observing) {
+                try { $summary.javaReferenceTiming = Java-ReferenceTiming $report $starts $stops }
+                catch { $summary.javaReferenceTiming = @{ status = 'unattributed' } }
+              }
               $writer = $report.writerRecords | Select-Object -Last 1
               if ($report.status -cin @('started', 'passed', 'failed')) { $summary.receiptStatus = $report.status }
               if ($report.failureEvidence.code -cin @('protocol', 'write', 'exit', 'closing', 'capacity', 'timeout', 'rejected', 'prerequisite')) { $summary.failureCode = $report.failureEvidence.code }
@@ -1745,3 +1842,91 @@ jobs:
           path: .context/semantic-platform/
           include-hidden-files: true
           if-no-files-found: error
+
+  java-x64-timing:
+    name: P11 Java query timing on Windows x64
+    if: >-
+      github.repository == 'threadnote/threadnote' && github.event_name == 'push' && !github.event.deleted &&
+      github.ref == 'refs/heads/codex/threadnote-6-p11-windows-x64-java-timing-fdcc4923'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 7b1375489a72eadb16bf29a6be5aab03293c1873
+          persist-credentials: false
+      - name: Restore the exact hosted release
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
+              $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $PSVersionTable.PSVersion -lt [version]'7.4') {
+            throw 'Native Windows x64 artifact restore unavailable'
+          }
+          $commit = '7b1375489a72eadb16bf29a6be5aab03293c1873'
+          $tree = 'b055c5c21b3357a77e2d47e879d5994e910269bf'
+          if ((git rev-parse HEAD) -cne $commit -or $LASTEXITCODE -ne 0 -or
+              (git rev-parse 'HEAD^{tree}') -cne $tree -or $LASTEXITCODE -ne 0) {
+            throw 'Hosted release checkout differs'
+          }
+          $endpoint = 'repos/threadnote/threadnote/actions/artifacts/15364557662'
+          $artifactJson = gh api $endpoint 2>$null
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted release metadata unavailable' }
+          $artifact = $artifactJson | ConvertFrom-Json
+          $zipHash = '95ebdfa9bd60805346cff2846338906838d799773d85f96da9d8a94a155cbfb3'
+          if ($artifact.id -ne 15364557662 -or $artifact.name -cne 'native-release-windows-x64' -or
+              $artifact.expired -ne $false -or $artifact.size_in_bytes -ne 195899211 -or $artifact.digest -cne "sha256:$zipHash" -or
+              $artifact.workflow_run.id -ne 46391515610 -or $artifact.workflow_run.repository_id -ne 1230070449 -or
+              $artifact.workflow_run.head_repository_id -ne 1230070449 -or $artifact.workflow_run.head_branch -cne '6.0.0' -or
+              $artifact.workflow_run.head_sha -cne 'fdcc4923d00270980b93c989a8df836f800076bb') {
+            throw 'Hosted release metadata differs'
+          }
+          function File-Sha256($file) { (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() }
+          $download = Join-Path $env:RUNNER_TEMP ('p11-java-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $download | Out-Null
+          $zip = Join-Path $download 'release.zip'
+          gh api "$endpoint/zip" > $zip 2>$null
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $zip).Length -ne 195899211 -or
+              (File-Sha256 $zip) -cne $zipHash) { throw 'Hosted release ZIP differs' }
+          $files = Join-Path $download 'files'
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $files)
+          $archive = Join-Path $files 'threadnote-windows-x64.tar.gz'
+          $digest = (Get-Content -LiteralPath "$archive.sha256" -Raw).Trim()
+          $archiveHash = '6722e78749ef3fb23c0bbec044412431828a0440d8253d7696e60abaa972887b'
+          if ($digest -cne "$archiveHash  threadnote-windows-x64.tar.gz" -or
+              (File-Sha256 $archive) -cne $archiveHash) { throw 'Hosted release archive differs' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+          & $tar -xzf $archive -C dist *> $null
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted release extraction failed' }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - name: Stage the verified release in native private storage
+        id: windows-extracted-release
+        shell: pwsh
+        run: ./tools/ci/stage-windows-native-typescript.ps1 -Source dist -Name extracted-release
+      - name: Run one P11 Java writer case on Windows
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-extracted-release.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: windows-x64
+          WINDOWS_WRITER_LANGUAGE: java
+        run: *windows-writer-case
+      - name: Preserve the bounded Java result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: p11-java-writer-windows-x64
+          path: .context/installed-e2e/p11-windows-x64-java-writer.json
+          include-hidden-files: true
+          if-no-files-found: ignore
