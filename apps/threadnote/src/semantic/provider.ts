@@ -241,11 +241,11 @@ export const windowsProviderFileUri = (spelling: 'escaped-colon' | 'lowercase-dr
     }),
   );
 };
-type WindowsReplyProvider = 'rust' | 'python';
 const WindowsReplyFileUris = {
   rust: windowsProviderFileUri('lowercase-drive'),
   python: windowsProviderFileUri('escaped-colon'),
 };
+type WindowsReplyProvider = keyof typeof WindowsReplyFileUris;
 const navigationSchema = (uri: typeof FileUri | ReturnType<typeof windowsProviderFileUri>) => {
   const location = Schema.Struct({...Location.fields, uri});
   const link = Schema.Struct({...LocationLink.fields, targetUri: uri});
@@ -560,7 +560,7 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
     )
       return;
     let published = params;
-    if (windowsReplyProvider === 'python' && isJsonObject(params)) {
+    if (windowsReplyProvider && language === 'python' && isJsonObject(params)) {
       const uri = Schema.decodeUnknownOption(WindowsReplyFileUris.python)(params.uri);
       if (Option.isNone(uri)) return;
       published = {...params, uri: uri.value};
