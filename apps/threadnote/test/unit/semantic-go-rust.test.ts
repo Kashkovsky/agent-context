@@ -17,6 +17,7 @@ import {Observation} from '@threadnote/semantic/contracts';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {sha256FileHex} from '@threadnote/platform/digest';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
+import * as nativePlatform from '@threadnote/platform/system';
 import * as composedGoTransport from '../../src/semantic/lsp_transport.js';
 import {LspFault, makeLspClient, spawnLspWire, type LspClient} from '../../src/semantic/lsp_transport.js';
 import {
@@ -1957,7 +1958,7 @@ describe('backend-owned synchronized rename source closure', () => {
   }
 });
 
-it('uses native Windows executable and cache paths without inherited tool hooks', () => {
+it('uses native Windows executable and cache paths and selects only the x64 Go pin', () => {
   const go = goEnvironment('C:\\SDK Space\\go', 'C:\\private Ω', 'C:\\source\\go.work', 'win32');
   expect(go.PATH).toBe('C:\\SDK Space\\go\\bin');
   expect(go.GOWORK).toBe('C:\\source\\go.work');
@@ -1972,6 +1973,20 @@ it('uses native Windows executable and cache paths without inherited tool hooks'
   expect(rust.RUSTDOC).toBe('D:\\Rust SDK\\bin\\rustdoc.exe');
   expect(rust.CARGO_BUILD_RUSTC_WRAPPER).toBe('');
   expect(rust.CARGO_NET_OFFLINE).toBe('true');
+  const target = vi.spyOn(nativePlatform, 'runtimeNativePlatformTarget');
+  try {
+    target.mockReturnValue('windows-x64-baseline');
+    expect(goRuntimePinsForHost()).toEqual({
+      provider: 'gopls',
+      providerExecutableDigest: 'df2f78d456011cc1618ced854769ff8a07914549291cc519ac4293dbcadb4e14',
+      goExecutableDigest: '83b7ba66215e696414fa49462d0db2da4f4cf15c7bebd42f0b189fa04866999d',
+      sdkTreeDigest: '9a6a46f4703cc21cf3a527951d43e4b07677259ba0adced0cbb07c297b2e4b23',
+    });
+    target.mockReturnValue('windows-arm64');
+    expect(goRuntimePinsForHost()).toBeUndefined();
+  } finally {
+    target.mockRestore();
+  }
 });
 
 describe('public native quickfix selection', () => {
