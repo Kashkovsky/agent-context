@@ -2000,11 +2000,20 @@ describe('Java immutable prepared source qualification', () => {
             [target]: [
               {range: {start: {line: 0, character: 6}, end: {line: 0, character: closed ? 14 : 10}}, newText: 'Next'},
             ],
+            ...(closed
+              ? {}
+              : {
+                  [f.uris['Included.java']]: [
+                    {range: {start: {line: 0, character: 6}, end: {line: 0, character: 14}}, newText: 'Next'},
+                  ],
+                }),
           },
         };
+        const captures: string[] = [];
         const made = yield* f.create(edit, options => {
           Reflect.set(options, 'captureEditSource', (uri: string) =>
             Effect.gen(function* () {
+              captures.push(uri);
               const file = yield* f.path.fromFileUrl(new URL(uri));
               const bytes = yield* f.fs.readFile(file);
               return {
@@ -2022,6 +2031,14 @@ describe('Java immutable prepared source qualification', () => {
         const view = yield* session.upsert(f.basis, f.texts['Main.java'], 'java', 1000);
         const result = yield* Effect.exit(session.prepare('rename', view, {line: 0, character: 15}, 'Next', 1000));
         expect(result._tag).toBe(closed ? 'Success' : 'Failure');
+        if (!closed && result._tag === 'Failure') {
+          expect(result.cause.reasons).toEqual([
+            expect.objectContaining({error: expect.objectContaining({_tag: 'SemanticSessionFault', reason: 'stale'})}),
+          ]);
+          expect(EffectArray.filter(made.calls, call => call.method === 'textDocument/rename')).toHaveLength(1);
+          expect(captures).toEqual([]);
+          expect(yield* session.observation(view.uri)).toEqual(view);
+        }
         if (closed && result._tag === 'Success')
           expect(result.value).toMatchObject({
             status: 'ok',
