@@ -425,6 +425,10 @@ describe('self-contained source Python boundary', () => {
         '  const {Path} = options;\n  const path = yield* Path.Path;',
       )(source),
       EffectString.replace(
+        '  const path = yield* Path.Path;',
+        '  const path = yield* Path.Path;\n  path.join = (...segments: string[]) => segments[0];',
+      )(source),
+      EffectString.replace(
         'prefix: metadata.prefix, version: metadata.version};',
         'prefix: String(metadata.prefix), version: metadata.version};',
       )(source),

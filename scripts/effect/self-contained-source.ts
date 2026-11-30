@@ -37,8 +37,8 @@ const WINDOWS_PROVIDER_SCRATCH_SOURCE = 'apps/threadnote/src/semantic/providers/
 const PYTHON_CAPSULE_SHA256 = '5ab754fcb4b17d6af3f9a04274a8da38caa9e9643ca57c188f5f673b3d7d4abf';
 // Bind marker allocation, descriptor identities, preload publication and retained readback.
 const PYTHON_WINDOWS_PUBLISHER_SHA256 = 'f63be134b8e9d5648fd92b66b4e7284937400781a81d3e47883c375d7932ee54';
-// Bind both scratch routes through the complete launch and readiness return object.
-const PYTHON_PUBLICATION_ROUTE_SHA256 = 'e634f18243df5c2a750d8d10bb7352ea8cc662f7ad6838487624bf9d8878c12e';
+// Bind the complete project declaration, including path acquisition, publication and launch.
+const PYTHON_PROJECT_DECLARATION_SHA256 = '8ee0bde2daf9070f358d63eadd69d8f6a64e28e0ca08ed1210a9e59c97160b79';
 const PYTHON_EFFECT_IMPORT = "import {Effect, FileSystem, Option, Path, Schema} from 'effect';";
 const PYTHON_IMPORTS = new Set([
   "import {Digest as EffectDigest} from 'effect/crypto';",
@@ -188,6 +188,11 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
         make[0].initializer.arguments.length !== 1
       )
         return undefined;
+      const projectStart = make[0].getStart(file),
+        projectEnd = make[0].end;
+      if (sha256HexSync(EffectString.slice(projectStart, projectEnd)(source)) !== PYTHON_PROJECT_DECLARATION_SHA256)
+        return undefined;
+      const insideProject = (node: ts.Node) => node.pos >= projectStart && node.end <= projectEnd;
       const program = make[0].initializer.arguments[0];
       if (
         !program ||
@@ -227,7 +232,6 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
         )
       )
         return undefined;
-      const pathBindingStart = pathBinding.getStart(file);
       const generation = EffectArray.filter(calls, node => node.expression.getText(file) === 'pythonProviderBootstrap');
       const posixGeneration = generated[0].initializer;
       const windowsGeneration = EffectArray.findFirst(
@@ -284,18 +288,8 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
         returnPosition = statementPosition(runtimeArguments[0].parent.parent);
       if (sourcePosition < 0 || publicationPosition <= sourcePosition || returnPosition <= publicationPosition)
         return undefined;
-      const directory = EffectArray.filter(named('directory'), directDeclaration);
-      if (directory.length !== 1) return undefined;
-      const routeStart = directory[0].parent.parent.getStart(file),
-        routeEnd = runtimeArguments[0].parent.end;
-      if (
-        routeStart <= pathBinding.end ||
-        sha256HexSync(EffectString.slice(routeStart, routeEnd)(source)) !== PYTHON_PUBLICATION_ROUTE_SHA256
-      )
-        return undefined;
-      const insideRoute = (node: ts.Node) => node.pos >= routeStart && node.end <= routeEnd;
       const scratch = EffectArray.filter(calls, node => node.expression.getText(file) === 'makeWindowsProviderScratch');
-      const prefix = scratch.length === 1 && insideRoute(scratch[0]) ? scratch[0].arguments[1] : undefined;
+      const prefix = scratch.length === 1 && insideProject(scratch[0]) ? scratch[0].arguments[1] : undefined;
       if (!prefix || !ts.isStringLiteral(prefix) || prefix.text !== 'python') return undefined;
       const concreteName = (expression: ts.Expression): string | undefined => {
         if (ts.isParenthesizedExpression(expression)) return concreteName(expression.expression);
@@ -321,24 +315,11 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
           if (
             PYTHON_PRIVATE_PUBLICATION_BINDINGS.has(node.text) &&
             !ts.isImportSpecifier(node.parent) &&
-            !insideRoute(node) &&
+            !insideProject(node) &&
             (node.pos < publisherStart || node.end > windowsPublisher.end)
           )
             invalid = true;
-          if (
-            node.text === 'Path' &&
-            !ts.isImportSpecifier(node.parent) &&
-            !insideRoute(node) &&
-            (node.pos < pathBindingStart || node.end > pathBinding.end)
-          ) {
-            const tag = node.parent;
-            if (
-              !ts.isPropertyAccessExpression(tag) ||
-              !ts.isCallExpression(tag.parent) ||
-              tag.parent.getText(file) !== 'Effect.provideService(Path.Path, path)'
-            )
-              invalid = true;
-          }
+          if (node.text === 'Path' && !ts.isImportSpecifier(node.parent) && !insideProject(node)) invalid = true;
           // This closed owner has no global-object dependency outside the pinned capsule.
           // Reject aliases as well as direct replacement of its JSON intrinsic.
           if (['globalThis', 'global', 'self', 'window'].includes(node.text)) invalid = true;
