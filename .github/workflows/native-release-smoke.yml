@@ -656,7 +656,8 @@ jobs:
           }
           $target = if ($env:WINDOWS_WRITER_TARGET -ceq 'windows-x64') { 'windows-x64-baseline' } else { $env:WINDOWS_WRITER_TARGET }
           $language = $env:WINDOWS_WRITER_LANGUAGE
-          if ($language -cnotin @('typescript', 'javascript', 'go') -or ($language -ceq 'go' -and $target -cne 'windows-x64-baseline')) { throw 'Invalid Windows writer language or target' }
+          if ($language -cnotin @('typescript', 'javascript', 'go') -or
+              ($language -ceq 'go' -and $target -cnotin @('windows-arm64', 'windows-x64-baseline'))) { throw 'Invalid Windows writer language or target' }
           $caseName = if ($language -ceq 'typescript') { 'writer' } else { "$language-writer" }
           $summaryPath = ".context/installed-e2e/p11-${env:WINDOWS_WRITER_TARGET}-$caseName.json"
           $summary = [ordered]@{ version = 1; scope = 'partial-writer-fixture'; target = $target; language = $language; status = 'failed'; stage = 'source'; productionQualified = $false }
@@ -704,10 +705,15 @@ jobs:
               $acl.SetSecurityDescriptorSddlForm("O:${user}D:P(A;OICI;FA;;;${user})")
               [System.IO.FileSystemAclExtensions]::CreateDirectory($acl, $goRoot) | Out-Null
               $summary.goArtifactStage = 'sdk-archive'
-              $archive = Join-Path $goRoot 'go1.27.3.windows-amd64.zip'
-              Invoke-WebRequest -Uri 'https://go.dev/dl/go1.27.3.windows-amd64.zip' -OutFile $archive -TimeoutSec 120
-              if ((Get-Item -LiteralPath $archive).Length -ne 79010309 -or
-                  (File-Sha256 $archive) -cne 'f26081f438319757f8a1b46d7d0b2c5ec7583d4038e485e0aa725cfde7885fff') { throw 'Go SDK archive differs' }
+              $sdkArchive = if ($target -ceq 'windows-arm64') {
+                @{ name = 'go1.27.3.windows-arm64.zip'; size = 75113075; sha256 = 'c507872ff21f8a7cd3c1c217b059c6f7271a4a9d8e692810ef9dd3e1f601197c' }
+              } else {
+                @{ name = 'go1.27.3.windows-amd64.zip'; size = 79010309; sha256 = 'f26081f438319757f8a1b46d7d0b2c5ec7583d4038e485e0aa725cfde7885fff' }
+              }
+              $archive = Join-Path $goRoot $sdkArchive.name
+              Invoke-WebRequest -Uri ("https://go.dev/dl/" + $sdkArchive.name) -OutFile $archive -TimeoutSec 120
+              if ((Get-Item -LiteralPath $archive).Length -ne $sdkArchive.size -or
+                  (File-Sha256 $archive) -cne $sdkArchive.sha256) { throw 'Go SDK archive differs' }
               $summary.goArtifactStage = 'sdk-extract'
               Expand-Archive -LiteralPath $archive -DestinationPath $goRoot
               $summary.goArtifactStage = 'sdk-owner'
@@ -726,12 +732,13 @@ jobs:
                 import {semanticSdkDigest} from "./apps/threadnote/src/semantic/fingerprint.ts";
                 import {goEnvironment, goRuntimePinsForHost, goToolPath} from "./apps/threadnote/src/semantic/providers/go.ts";
                 import {runNativeSdkConstructionCommand} from "./tools/semantic/build-typescript-native.ts";
-                const [root, inputs] = Bun.argv.slice(1);
+                const [root, inputs, target] = Bun.argv.slice(1);
                 const sdkDirectory = join(root, "go");
                 const tool = goToolPath(sdkDirectory);
                 const pins = goRuntimePinsForHost();
-                if (runtimeNativePlatformTarget() !== "windows-x64-baseline" || !pins?.sdkTreeDigest || !Bun.env.SystemRoot)
-                  throw new Error("Windows x64 Go source pin unavailable");
+                if ((target !== "windows-arm64" && target !== "windows-x64-baseline") ||
+                    runtimeNativePlatformTarget() !== target || !pins?.sdkTreeDigest || !Bun.env.SystemRoot)
+                  throw new Error("Windows Go source pin unavailable");
                 const {providerExecutableDigest: executableDigest, goExecutableDigest, sdkTreeDigest} = pins;
                 console.log("sdk-private-path");
                 runtimeAssertPrivateProviderPath(tool, {kind: "file"});
@@ -741,8 +748,9 @@ jobs:
                     || await Effect.runPromise(sha256FileHex(tool).pipe(Effect.provide(io))) !== goExecutableDigest)
                   throw new Error("Native Go SDK or tool digest differs");
                 console.log("gopls-module");
+                const architecture = target === "windows-arm64" ? {GOARCH: "arm64", GOARM64: "v8.0"} : {GOARCH: "amd64", GOAMD64: "v1"};
                 const env = {...goEnvironment(sdkDirectory, root, "off"), SystemRoot: Bun.env.SystemRoot, GOFLAGS: "",
-                  GOOS: "windows", GOARCH: "amd64", GOAMD64: "v1", GOMAXPROCS: "2", GOBIN: join(root, "bin")};
+                  ...architecture, GOOS: "windows", GOMAXPROCS: "2", GOBIN: join(root, "bin")};
                 const online = {...env, GOPROXY: "https://proxy.golang.org", GOSUMDB: "sum.golang.org"};
                 await Promise.all([env.HOME, env.TEMP, env.GOCACHE].map(path => mkdir(path, {recursive: true})));
                 const moduleName = "golang.org/x/tools/gopls";
@@ -771,7 +779,7 @@ jobs:
                 const notices = [{component: "gopls", file: join(source, "LICENSE"), sha256},
                   {component: "go-sdk", file: join(sdkDirectory, "LICENSE"), sha256}];
                 await writeFile(inputs, JSON.stringify({version: 1, language: "go", providerVersion: "v0.24.0", executable,
-                  executableDigest, goVersion: "1.27.3", goExecutableDigest, sdkDirectory, sdkTreeDigest, notices}));' $goRoot $inputs 2> (Join-Path $goRoot 'construction.log') |
+                  executableDigest, goVersion: "1.27.3", goExecutableDigest, sdkDirectory, sdkTreeDigest, notices}));' $goRoot $inputs $target 2> (Join-Path $goRoot 'construction.log') |
                 ForEach-Object {
                   if ($_ -is [string] -and $_ -cin @('sdk-private-path', 'sdk-digest', 'gopls-module', 'gopls-build', 'gopls-digest')) {
                     $summary.goArtifactStage = $_
@@ -954,12 +962,8 @@ jobs:
           WINDOWS_WRITER_TARGET: ${{ inputs.target }}
           WINDOWS_WRITER_LANGUAGE: javascript
         run: *windows-writer-case
-      - name: Run one P11 Go writer case on Windows x64
-        if: >-
-          !cancelled() && steps.windows-extracted-release.outcome == 'success' && runner.os == 'Windows' &&
-          inputs.target == 'windows-x64' && runner.arch == 'X64' && github.event_name == 'pull_request' &&
-          github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository &&
-          github.head_ref == '6.0.0' && github.base_ref == 'main'
+      - name: Run one P11 Go writer case on Windows
+        if: *windows-writer-guard
         timeout-minutes: 15
         shell: pwsh
         env:

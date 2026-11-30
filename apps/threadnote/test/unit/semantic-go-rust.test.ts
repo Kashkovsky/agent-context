@@ -1958,7 +1958,7 @@ describe('backend-owned synchronized rename source closure', () => {
   }
 });
 
-it('uses native Windows executable and cache paths and selects only the x64 Go pin', () => {
+it('uses native Windows executable and cache paths and selects each Windows Go pin', () => {
   const go = goEnvironment('C:\\SDK Space\\go', 'C:\\private Ω', 'C:\\source\\go.work', 'win32');
   expect(go.PATH).toBe('C:\\SDK Space\\go\\bin');
   expect(go.GOWORK).toBe('C:\\source\\go.work');
@@ -1983,7 +1983,12 @@ it('uses native Windows executable and cache paths and selects only the x64 Go p
       sdkTreeDigest: '9a6a46f4703cc21cf3a527951d43e4b07677259ba0adced0cbb07c297b2e4b23',
     });
     target.mockReturnValue('windows-arm64');
-    expect(goRuntimePinsForHost()).toBeUndefined();
+    expect(goRuntimePinsForHost()).toEqual({
+      provider: 'gopls',
+      providerExecutableDigest: '51c433911c408d558e469cb0b2303fca18a2d9ec3967028a3ce17edce8ef65d9',
+      goExecutableDigest: '5ca12f45abffda7f36d860be74022617a03a16aecf6ceeb65e925ef528209eb0',
+      sdkTreeDigest: 'd5a19119b6b2661cd547eb9d165f6d15c2b00095c078c413002a85c31078d56b',
+    });
   } finally {
     target.mockRestore();
   }

@@ -57,12 +57,20 @@ const windowsX64GoRuntimePins = Object.freeze({
   goExecutableDigest: '83b7ba66215e696414fa49462d0db2da4f4cf15c7bebd42f0b189fa04866999d',
   sdkTreeDigest: '9a6a46f4703cc21cf3a527951d43e4b07677259ba0adced0cbb07c297b2e4b23',
 });
+// Official Go 1.27.3 Windows ARM64 SDK and reproducible gopls v0.24.0. Native qualification is pending.
+const windowsArm64GoRuntimePins = Object.freeze({
+  provider: 'gopls' as const,
+  providerExecutableDigest: '51c433911c408d558e469cb0b2303fca18a2d9ec3967028a3ce17edce8ef65d9',
+  goExecutableDigest: '5ca12f45abffda7f36d860be74022617a03a16aecf6ceeb65e925ef528209eb0',
+  sdkTreeDigest: 'd5a19119b6b2661cd547eb9d165f6d15c2b00095c078c413002a85c31078d56b',
+});
 export function goRuntimePinsForHost() {
   const target = runtimeNativePlatformTarget();
   if (target === 'darwin-x64') return darwinX64GoRuntimePins;
   if (target === 'linux-arm64' || target === 'linux-arm64-musl') return linuxArm64GoRuntimePins;
   if (target === 'linux-x64-baseline') return linuxX64GoRuntimePins;
   if (target === 'windows-x64-baseline') return windowsX64GoRuntimePins;
+  if (target === 'windows-arm64') return windowsArm64GoRuntimePins;
   return target === 'darwin-arm64' ? darwinArm64GoRuntimePins : undefined;
 }
 const fail = () => LspFault.make({code: 'prerequisite'});
