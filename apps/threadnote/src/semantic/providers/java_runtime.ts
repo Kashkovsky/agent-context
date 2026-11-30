@@ -6,7 +6,12 @@ import * as EffectRecord from 'effect/Record';
 import {Cause, Clock, Deferred, Effect, Exit, Fiber, FileSystem, Option, Path, Result, Schema} from 'effect';
 import {Digest} from '@threadnote/semantic/contracts';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {runtimeNativePlatformTarget, runtimePlatform, platformPathFor} from '@threadnote/platform/system';
+import {
+  platformPathFor,
+  runtimeCurrentPlatform,
+  runtimeNativePlatformTarget,
+  runtimePlatform,
+} from '@threadnote/platform/system';
 import {boundedFileDigest, readBounded, semanticSdkDigest} from '../fingerprint.js';
 import {
   LspFault,
@@ -385,7 +390,7 @@ export const provisionJavaAnalysisDirectory = Effect.fn('semantic.provisionJavaA
   const path = yield* Path.Path;
   const parent = path.dirname(directory);
   if ((yield* fs.realPath(parent)) !== parent || (yield* fs.stat(parent)).type !== 'Directory') return yield* fail();
-  if (runtimePlatform === 'win32') return yield* verifyWindowsJavaDirectory(directory, true);
+  if (runtimeCurrentPlatform() === 'win32') return yield* verifyWindowsJavaDirectory(directory, true);
   if (!(yield* fs.exists(directory))) yield* fs.makeDirectory(directory, {mode: 0o700});
   if ((yield* fs.realPath(directory)) !== directory || (yield* fs.stat(directory)).mode & 0o077) return yield* fail();
 });
