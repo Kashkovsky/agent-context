@@ -661,7 +661,7 @@ jobs:
           }
           $target = if ($env:WINDOWS_WRITER_TARGET -ceq 'windows-x64') { 'windows-x64-baseline' } else { $env:WINDOWS_WRITER_TARGET }
           $language = $env:WINDOWS_WRITER_LANGUAGE
-          if ($language -cnotin @('typescript', 'javascript', 'go', 'python', 'rust') -or
+          if ($language -cnotin @('typescript', 'javascript', 'go', 'python', 'rust', 'java') -or
               $target -cnotin @('windows-arm64', 'windows-x64-baseline')) { throw 'Invalid Windows writer language or target' }
           $caseName = if ($language -ceq 'typescript') { 'writer' } else { "$language-writer" }
           $summaryPath = ".context/installed-e2e/p11-${env:WINDOWS_WRITER_TARGET}-$caseName.json"
@@ -691,7 +691,7 @@ jobs:
             $receipt = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-receipt.json"
             @{ binary = $binary; binarySha256 = $summary.binarySha256; releaseSha256 = $summary.releaseSha256; sourceCommit = $commit; sourceTree = $tree } |
               ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
-            if ($language -cin @('go', 'python', 'rust')) {
+            if ($language -cin @('go', 'python', 'rust', 'java')) {
               $summary.stage = "$language-artifacts"
               $summary["${language}ArtifactStage"] = 'private-stage'
               if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Provider provisioning requires a disposable GitHub runner' }
@@ -953,6 +953,81 @@ jobs:
               $summary.providerArchiveSha256 = $rust.analyzer.sha256
               $summary.sdkTreeSha256 = $provider.sdkTreeDigest
               $summary.rustArtifactStage = 'ready'
+            } elseif ($language -ceq 'java') {
+              $summary.javaArtifactStage = 'archives'
+              $sdks = if ($target -ceq 'windows-arm64') {
+                @(
+                  @{ name = 'jdk-25.0.5.1+2'; size = 216477474; sha256 = '7d1489ade6ba540211efe5a288c73e8315584d5023da1d2a341428ad15640c9c';
+                     url = 'https://download.visualstudio.microsoft.com/download/pr/b06e42d9-c16f-439b-b399-bd37144ef051/26dca4ea7402509840edf0f7b4233963/microsoft-jdk-25.0.5.1-windows-aarch64.zip' },
+                  @{ name = 'jdk-21.0.13.1+2'; size = 197401379; sha256 = '3545c14d3706dbea3165e8ab9bcc157f62ebed0da917b984cc02f577597ec991';
+                     url = 'https://download.visualstudio.microsoft.com/download/pr/8655481c-e073-4a0f-9299-24a100f77097/623bab66c9ef9833fc352762ae9e09cf/microsoft-jdk-21.0.13.1-windows-aarch64.zip' }
+                )
+              } else {
+                @(
+                  @{ name = 'jdk-25.0.5.1+2'; size = 221478876; sha256 = '0c5f4cbd780990d48727d7b65a7be042936548938b286587748f1c71415cf8ee';
+                     url = 'https://download.visualstudio.microsoft.com/download/pr/b06e42d9-c16f-439b-b399-bd37144ef051/cea72822a5cf5535da447377d52f9da7/microsoft-jdk-25.0.5.1-windows-x64.zip' },
+                  @{ name = 'jdk-21.0.13.1+2'; size = 202060375; sha256 = '206e1fff36e6651cf3317901f185b66e755b4a4cbac916260b3595444deb5452';
+                     url = 'https://download.visualstudio.microsoft.com/download/pr/8655481c-e073-4a0f-9299-24a100f77097/b06c72832c1cb5c16bd85a1fba2c309d/microsoft-jdk-21.0.13.1-windows-x64.zip' }
+                )
+              }
+              $serverArchive = Join-Path $artifactRoot 'jdtls.tar.gz'
+              $serverArchiveSha256 = 'b1f2abe0b3cccb462cf64fb4a5587c7d09df60cf8be7748b152cbd89d018bdc4'
+              Invoke-WebRequest -Uri 'https://download.eclipse.org/jdtls/milestones/1.63.0/jdt-language-server-1.63.0-202610191322.tar.gz' -OutFile $serverArchive -TimeoutSec 120
+              if ((Get-Item -LiteralPath $serverArchive).Length -ne 51143565 -or
+                  (File-Sha256 $serverArchive) -cne $serverArchiveSha256) { throw 'JDT LS archive differs' }
+              foreach ($sdk in $sdks) {
+                $archive = Join-Path $artifactRoot ($sdk.name + '.zip')
+                Invoke-WebRequest -Uri $sdk.url -OutFile $archive -TimeoutSec 120
+                if ((Get-Item -LiteralPath $archive).Length -ne $sdk.size -or
+                    (File-Sha256 $archive) -cne $sdk.sha256) { throw 'Java SDK archive differs' }
+              }
+              $summary.javaArtifactStage = 'extract'
+              foreach ($sdk in $sdks) {
+                [System.IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $artifactRoot ($sdk.name + '.zip')), $artifactRoot)
+              }
+              $server = Join-Path $artifactRoot 'jdtls'
+              New-Item -ItemType Directory -Path $server | Out-Null
+              $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+              & $tar -xf $serverArchive -C $server *> (Join-Path $artifactRoot 'jdtls-extract.log')
+              if ($LASTEXITCODE -ne 0) { throw 'JDT LS archive extraction failed' }
+              $notice = Join-Path $artifactRoot 'jdtls-source.LICENSE'
+              Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/eclipse-jdtls/eclipse.jdt.ls/d98abba8f04cf041542d9ebb6df0d472a1395606/LICENSE' -OutFile $notice -TimeoutSec 120
+              $summary.javaArtifactStage = 'owner'
+              $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+              & $icacls $artifactRoot /setowner "*$user" /T /L /Q *> (Join-Path $artifactRoot 'owner.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Java artifact ownership failed' }
+              $summary.javaArtifactStage = 'byte-preflight'
+              & bun --eval 'import {writeFile} from "node:fs/promises";
+                import {join} from "node:path";
+                import {runtimeAssertPrivateProviderPath, runtimeNativePlatformTarget} from "@threadnote/platform/system";
+                import {javaExecutable, javaRuntimePinsForHost} from "./apps/threadnote/src/semantic/providers/java_runtime.ts";
+                import {readProviderInputs} from "./apps/threadnote/test/evaluation/semantic-qualification/provider-fixture.ts";
+                const [inputs, target, serverDirectory, runtimeJavaHome, projectJavaHome, notice] = Bun.argv.slice(1);
+                const pins = javaRuntimePinsForHost();
+                if (runtimeNativePlatformTarget() !== target || pins?.configurationDirectory !== "config_win")
+                  throw new Error("Java native host differs");
+                const sdkNotice = "4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726";
+                const notices = [
+                  {component: "jdtls-source", file: notice, sha256: "209fe24bf55677bbf81c2b0481c1403201fab57b3b4c609971eba4ec8162b99c"},
+                  {component: "java-runtime-sdk", file: join(runtimeJavaHome, "legal", "java.base", "LICENSE"), sha256: sdkNotice},
+                  {component: "java-project-sdk", file: join(projectJavaHome, "legal", "java.base", "LICENSE"), sha256: sdkNotice}
+                ];
+                for (const directory of [serverDirectory, runtimeJavaHome, projectJavaHome])
+                  runtimeAssertPrivateProviderPath(directory, {kind: "directory"});
+                for (const file of [javaExecutable(runtimeJavaHome), javaExecutable(projectJavaHome),
+                  join(serverDirectory, pins.configurationDirectory, "config.ini"), ...notices.map(notice => notice.file)])
+                  runtimeAssertPrivateProviderPath(file, {kind: "file"});
+                const {serverVersion: providerVersion, configurationDigest, serverTreeDigest,
+                  runtimeVersion, runtimeSdkDigest, runtimeExecutableDigest, projectVersion, projectSdkDigest, projectExecutableDigest} = pins;
+                await writeFile(inputs, JSON.stringify({version: 1, language: "java", providerVersion, serverDirectory,
+                  configurationDigest, serverTreeDigest, runtimeVersion, runtimeJavaHome, runtimeSdkDigest, runtimeExecutableDigest,
+                  projectVersion, projectJavaHome, projectSdkDigest, projectExecutableDigest, notices}), {flag: "wx"});
+                await readProviderInputs(inputs);' $inputs $target $server (Join-Path $artifactRoot $sdks[0].name) (Join-Path $artifactRoot $sdks[1].name) $notice *> (Join-Path $artifactRoot 'preflight.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Java artifact preflight failed' }
+              $provider = Get-Content -LiteralPath $inputs -Raw | ConvertFrom-Json
+              $summary.providerSha256 = $provider.serverTreeDigest
+              $summary.providerArchiveSha256 = $serverArchiveSha256
+              $summary.javaArtifactStage = 'ready'
             } else {
               $summary.providerSha256 = File-Sha256 (Join-Path $asset 'tsc.exe')
               $summary.assetManifestSha256 = File-Sha256 (Join-Path $asset 'manifest.json')
@@ -1176,6 +1251,16 @@ jobs:
           WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
           WINDOWS_WRITER_TARGET: ${{ inputs.target }}
           WINDOWS_WRITER_LANGUAGE: rust
+        run: *windows-writer-case
+      - name: Run one P11 Java writer case on Windows
+        if: *windows-writer-guard
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: ${{ inputs.target }}
+          WINDOWS_WRITER_LANGUAGE: java
         run: *windows-writer-case
       - name: Preserve installed E2E timings
         if: ${{ always() && !endsWith(inputs.target, '-musl') }}
