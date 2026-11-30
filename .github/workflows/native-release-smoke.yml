@@ -687,6 +687,7 @@ jobs:
               ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
             if ($language -ceq 'go') {
               $summary.stage = 'go-artifacts'
+              $summary.goArtifactStage = 'private-stage'
               if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Go writer provisioning requires a disposable GitHub runner' }
               $goRoot = & bun --eval 'import {runtimeClosePrivateWriterDirectory, runtimeOpenPrivateWriterChild, runtimeProvisionPrivateWriterDirectory} from "@threadnote/platform/system";
                 const stage = runtimeProvisionPrivateWriterDirectory(Bun.argv[1]);
@@ -695,15 +696,19 @@ jobs:
                   try { console.log(child.path); } finally { runtimeClosePrivateWriterDirectory(child); }
                 } finally { runtimeClosePrivateWriterDirectory(stage); }' $env:WINDOWS_NATIVE_STAGE
               if ($LASTEXITCODE -ne 0 -or !$goRoot) { throw 'Go private stage failed' }
+              $summary.goArtifactStage = 'sdk-archive'
               $archive = Join-Path $goRoot 'go1.27.3.windows-amd64.zip'
               Invoke-WebRequest -Uri 'https://go.dev/dl/go1.27.3.windows-amd64.zip' -OutFile $archive -TimeoutSec 120
               if ((Get-Item -LiteralPath $archive).Length -ne 79010309 -or
                   (File-Sha256 $archive) -cne 'f26081f438319757f8a1b46d7d0b2c5ec7583d4038e485e0aa725cfde7885fff') { throw 'Go SDK archive differs' }
+              $summary.goArtifactStage = 'sdk-extract'
               Expand-Archive -LiteralPath $archive -DestinationPath $goRoot
+              $summary.goArtifactStage = 'sdk-owner'
               $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
               $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
               & $icacls (Join-Path $goRoot 'go') /setowner "*$user" /T /L /Q *> (Join-Path $goRoot 'owner.log')
               if ($LASTEXITCODE -ne 0) { throw 'Go SDK ownership failed' }
+              $summary.goArtifactStage = 'sdk-preflight'
               & bun --eval 'import {mkdir, readFile, writeFile} from "node:fs/promises";
                 import {join} from "node:path";
                 import {pathToFileURL} from "node:url";
@@ -722,11 +727,14 @@ jobs:
                 if (runtimeNativePlatformTarget() !== "windows-x64-baseline" || !pins?.sdkTreeDigest || !Bun.env.SystemRoot)
                   throw new Error("Windows x64 Go source pin unavailable");
                 const {providerExecutableDigest: executableDigest, goExecutableDigest, sdkTreeDigest} = pins;
+                console.log("sdk-private-path");
                 runtimeAssertPrivateProviderPath(tool, {kind: "file"});
+                console.log("sdk-digest");
                 const io = Layer.merge(BunServices.layer, cryptoLayer);
                 if (await Effect.runPromise(semanticSdkDigest(sdkDirectory, "gopls").pipe(Effect.provide(io))) !== sdkTreeDigest
                     || await Effect.runPromise(sha256FileHex(tool).pipe(Effect.provide(io))) !== goExecutableDigest)
                   throw new Error("Native Go SDK or tool digest differs");
+                console.log("gopls-module");
                 const env = {...goEnvironment(sdkDirectory, root, "off"), SystemRoot: Bun.env.SystemRoot, GOFLAGS: "",
                   GOOS: "windows", GOARCH: "amd64", GOAMD64: "v1", GOMAXPROCS: "2", GOBIN: join(root, "bin")};
                 const online = {...env, GOPROXY: "https://proxy.golang.org", GOSUMDB: "sum.golang.org"};
@@ -746,8 +754,10 @@ jobs:
                 for (const file of ["go.mod", "go.sum"])
                   await writeFile(join(graph, file), await readFile(join(source, file)), {flag: "wx"});
                 await run(["mod", "download", "all"], graph, online, 120000);
+                console.log("gopls-build");
                 await run(["install", "-trimpath", "-buildvcs=false", moduleName + "@v0.24.0"], root,
                   {...env, GOPROXY: pathToFileURL(proxy).href}, 240000);
+                console.log("gopls-digest");
                 const executable = join(env.GOBIN, "gopls.exe");
                 if (await Effect.runPromise(sha256FileHex(executable).pipe(Effect.provide(io))) !== executableDigest)
                   throw new Error("Native gopls executable differs");
@@ -755,14 +765,21 @@ jobs:
                 const notices = [{component: "gopls", file: join(source, "LICENSE"), sha256},
                   {component: "go-sdk", file: join(sdkDirectory, "LICENSE"), sha256}];
                 await writeFile(inputs, JSON.stringify({version: 1, language: "go", providerVersion: "v0.24.0", executable,
-                  executableDigest, goVersion: "1.27.3", goExecutableDigest, sdkDirectory, sdkTreeDigest, notices}));' $goRoot $inputs *> (Join-Path $goRoot 'construction.log')
+                  executableDigest, goVersion: "1.27.3", goExecutableDigest, sdkDirectory, sdkTreeDigest, notices}));' $goRoot $inputs 2> (Join-Path $goRoot 'construction.log') |
+                ForEach-Object {
+                  if ($_ -is [string] -and $_ -cin @('sdk-private-path', 'sdk-digest', 'gopls-module', 'gopls-build', 'gopls-digest')) {
+                    $summary.goArtifactStage = $_
+                  }
+                }
               if ($LASTEXITCODE -ne 0) { throw 'Go artifact verification or construction failed' }
+              $summary.goArtifactStage = 'gopls-owner'
               $go = Get-Content -LiteralPath $inputs -Raw | ConvertFrom-Json
               & $icacls $go.executable /setowner "*$user" /L /Q *> (Join-Path $goRoot 'provider-owner.log')
               if ($LASTEXITCODE -ne 0) { throw 'Go provider ownership failed' }
               $summary.providerSha256 = $go.executableDigest
               $summary.goExecutableSha256 = $go.goExecutableDigest
               $summary.sdkTreeSha256 = $go.sdkTreeDigest
+              $summary.goArtifactStage = 'ready'
             } else {
               $summary.providerSha256 = File-Sha256 (Join-Path $asset 'tsc.exe')
               $summary.assetManifestSha256 = File-Sha256 (Join-Path $asset 'manifest.json')
