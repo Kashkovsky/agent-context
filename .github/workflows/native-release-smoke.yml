@@ -978,6 +978,35 @@ jobs:
               if ($applyResult -is [string] -and $applyResult -cin @('applied', 'partial', 'conflict', 'indeterminate', 'invalid-request', 'unavailable', 'budget-exceeded')) {
                 $summary.applyResult = $applyResult
               }
+              if ($language -ceq 'go' -and $target -ceq 'windows-arm64' -and
+                  $summary.writerStatus -ceq 'observed-application' -and $summary.applyResult -ceq 'indeterminate') {
+                $apply = $writer.result
+                $detail = [ordered]@{ kind = 'unobserved' }
+                if ($apply.targets -is [array] -and $apply.targets.Count -gt 0 -and
+                    $apply.durability -is [string] -and $apply.durability -cin @('recorded', 'unconfirmed') -and
+                    $apply.invalidation -is [string] -and $apply.invalidation -cin @('pending', 'complete')) {
+                  $detail.kind = 'journal'
+                  $detail.durability = $apply.durability
+                  $detail.invalidation = $apply.invalidation
+                  $detail.targets = @(
+                    foreach ($row in ($apply.targets | Select-Object -First 4)) {
+                      if ($row.state -is [string] -and $row.state -cin @('unwritten', 'intent', 'unknown', 'applied', 'conflict')) {
+                        $item = [ordered]@{ state = $row.state }
+                        if ($row.observed -is [string] -and $row.observed -cin @('unavailable', 'intended', 'original', 'diverged')) { $item.observed = $row.observed }
+                        if ($row.ownership -is [string] -and $row.ownership -cin @('unavailable', 'same', 'changed')) { $item.ownership = $row.ownership }
+                        if ($row.state -ceq 'conflict' -and $row.reason -is [string] -and
+                            $row.reason -cin @('authorization', 'source-changed', 'ownership', 'path', 'readonly', 'unqualified-writer')) { $item.reason = $row.reason }
+                        $item
+                      }
+                    }
+                  )
+                } elseif ($null -eq $apply.PSObject.Properties['targets'] -and
+                    $apply.applicable -is [bool] -and !$apply.applicable -and
+                    $apply.recoveryRequired -is [bool] -and $apply.recoveryRequired) {
+                  $detail.kind = 'request-refusal'
+                }
+                $summary.indeterminateApply = $detail
+              }
               $summary.applyConfirmed = $summary.applyResult -ceq 'applied'
               $summary.retireConfirmed = $writer.retired -eq $true
               $summary.fixtureRetained = $report.cleanup.fixtureRetained -is [string]
