@@ -4,6 +4,7 @@ import {Array as EffectArray, Clock, Effect, FileSystem, Path, Schema, String as
 import {Evidence, Observation, observationKey, type QueryOutcome} from '@threadnote/semantic/contracts';
 import {createQuerySnapshot, queryPage, type Continuation, type QuerySnapshot} from '@threadnote/semantic/views';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {runtimePlatform} from '@threadnote/platform/system';
 import {
   makeReadDeadline,
   ReadDeadlineExceeded,
@@ -257,7 +258,21 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
         : api.query(request.operation, attached.observation, request.position, request.milliseconds);
     });
     if (outcome.status !== 'ok') return outcome;
-    if (existing?.kind === 'buffer' || request.view !== undefined) {
+    const javaBufferSymbols =
+      runtimePlatform === 'win32' &&
+      request.language === 'java' &&
+      request.operation === 'symbols' &&
+      existing?.kind === 'buffer' &&
+      request.view !== undefined &&
+      existing.observation.provider.id === 'jdtls' &&
+      existing.observation.view.kind === 'overlay';
+    if (
+      javaBufferSymbols &&
+      (outcome.evidence.basis !== 'semantic' ||
+        observationKey(outcome.evidence.observation) !== observationKey(existing.observation))
+    )
+      return stale();
+    if (!javaBufferSymbols && (existing?.kind === 'buffer' || request.view !== undefined)) {
       // Owned buffers also require a fresh coordinator observation; their bound view can outlive configuration drift.
       const now = yield* Clock.currentTimeMillis;
       const snapshot = yield* Effect.try({
@@ -274,7 +289,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
         };
       return yield* store.page(request.query, snapshot.id, budget, request.milliseconds);
     }
-    // Only the just-closed saved-disk result uses local retention and initial packing without another observation.
+    // Java closes the runtime and source checks before packing. The endpoint still checks the buffer grant.
     return yield* store.retainAndFirstPage(request.query, outcome, budget, clock.currentTimeMillisUnsafe());
   });
   return {

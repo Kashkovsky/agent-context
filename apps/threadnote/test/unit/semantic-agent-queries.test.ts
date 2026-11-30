@@ -32,6 +32,7 @@ import {describe, expect, it, vi} from 'vitest';
 import {canonicalFileUri, Counter, type Observation, type QueryOutcome} from '@threadnote/semantic/contracts';
 import type {Continuation} from '@threadnote/semantic/views';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import * as PlatformSystem from '@threadnote/platform/system';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {
   makeSemanticAgentDiskQueries,
@@ -1832,12 +1833,14 @@ describe('document-linked semantic context', () => {
 const agentEndpointFixture = Effect.fn('test.agentEndpointFixture')(function* (catalog?: SemanticHostCatalog) {
   const f = yield* profileFixture;
   const profile = {...f.profile, catalog: catalog ?? f.profile.catalog};
+  const language = catalog?.java ? 'java' : 'go';
   yield* f.write(profile);
   const runtime = sha256HexSync('owned-buffer-runtime');
   const current = new Map<string, Observation>();
   const texts = new Map<string, string>();
   let closes = 0;
   let attachments = 0;
+  let observations = 0;
   const attachedViews: Observation[] = [];
   let startupControls = 0;
   let failAttachment = false;
@@ -1884,7 +1887,11 @@ const agentEndpointFixture = Effect.fn('test.agentEndpointFixture')(function* (c
           }),
         ),
       ),
-    observe: observed => Effect.sync(() => current.get(observed.view.id)),
+    observe: observed =>
+      Effect.sync(() => {
+        observations++;
+        return current.get(observed.view.id);
+      }),
     use: (observed, _milliseconds, action) => {
       const api: SemanticSession = {
         upsert: () => Effect.die('Coordinator owns attachment'),
@@ -1924,7 +1931,7 @@ const agentEndpointFixture = Effect.fn('test.agentEndpointFixture')(function* (c
   };
   const lifecycle = (input: unknown) => runSemanticAgentViewWith(host, f.config, input);
   const open = (text: string) =>
-    lifecycle({action: 'open', callerCwd: f.root, file: 'source.ts', language: 'go', text}).pipe(
+    lifecycle({action: 'open', callerCwd: f.root, file: 'source.ts', language, text}).pipe(
       Effect.flatMap(Schema.decodeUnknownEffect(SemanticAgentViewSuccess)),
       Effect.filterOrElse(
         value => value.action === 'open',
@@ -1940,7 +1947,7 @@ const agentEndpointFixture = Effect.fn('test.agentEndpointFixture')(function* (c
     runSemanticAgentQueryWith(host, f.config, {
       callerCwd: f.root,
       file: 'source.ts',
-      language: 'go',
+      language,
       operation,
       ...(operation === 'context'
         ? {task: 'Explain this buffer', position: {line: 0, character: 0}, maxItems: 20}
@@ -1958,13 +1965,14 @@ const agentEndpointFixture = Effect.fn('test.agentEndpointFixture')(function* (c
     setPreparation: (implementation: NonNullable<SemanticSession['prepare']>) => {
       prepare = implementation;
     },
-    setQuery: (implementation: SemanticSession['query']) => {
+    setQuery: (implementation?: SemanticSession['query']) => {
       query = implementation;
     },
     open,
     lifecycle,
     readiness: (input: unknown) => runSemanticReadinessWith(host, f.config, input),
     attachments: () => attachments,
+    observations: () => observations,
     startupControls: () => startupControls,
     read,
     current,
@@ -2274,18 +2282,41 @@ describe('public owned semantic buffers', () => {
     'isolates conflicting text, verifies possession, fences updates/cursors and preserves compiler context',
     () =>
       Effect.gen(function* () {
-        const f = yield* ownedBufferFixture;
+        const digest = sha256HexSync('Java buffer profile');
+        const f = yield* agentEndpointFixture({
+          java: {
+            runtimeCandidate: {
+              serverDirectory: '/fixture/jdtls',
+              serverTreeDigest: digest,
+              runtimeJavaHome: '/fixture/jdk25',
+              runtimeSdkDigest: digest,
+              projectJavaHome: '/fixture/jdk21',
+              projectSdkDigest: digest,
+            },
+            environments: [{id: 'prepared', metadataFile: '/fixture/model.json', metadataDigest: digest}],
+          },
+        });
+        const windows = vi.spyOn(PlatformSystem, 'runtimePlatform', 'get').mockReturnValue('win32');
+        yield* Effect.addFinalizer(() => Effect.sync(() => windows.mockRestore()));
         const a = yield* f.open('export const answer = "owner A";');
         const b = yield* f.open('export const answer = "owner B";');
         expect(a.observation.view.id).not.toBe(b.observation.view.id);
-        const first = yield* f.read(a.handle, 1);
+        const observations = f.observations();
+        const first = yield* f.read(a.handle, 1, undefined, 'symbols');
         expect(first.status).toBe('ok');
         if (first.status !== 'ok' || !first.next) return yield* Effect.die('Expected retained continuation');
         expect(first.items).toEqual(['export const answer = "owner A";']);
         expect(JSON.stringify(first)).not.toContain(a.handle.capability);
+        expect(f.observations()).toBe(observations);
+        expect(yield* f.read(a.handle, 1, first.next, 'symbols')).toMatchObject({status: 'ok', items: [2]});
+        expect(f.observations()).toBe(observations + 1);
         expect(yield* f.read(b.handle, 1)).toMatchObject({status: 'ok', items: ['export const answer = "owner B";']});
+        expect(f.observations()).toBe(observations + 2);
+        f.setQuery((_operation, observed) => Effect.succeed(outcome([], {...observed, documentVersion: 2})));
+        expect(yield* f.read(a.handle, 1, undefined, 'symbols')).toMatchObject({status: 'stale', evidence: null});
+        f.setQuery();
         const wrong = {...a.handle, capability: b.handle.capability};
-        expect((yield* f.read(wrong, 1)).status).toBe('conflict');
+        expect((yield* f.read(wrong, 1, undefined, 'symbols')).status).toBe('conflict');
         expect(yield* f.observeOwned(wrong, a.observation)).toMatchObject({status: 'unavailable', reason: 'conflict'});
         expect(
           (yield* f.lifecycle({
@@ -2314,8 +2345,8 @@ describe('public owned semantic buffers', () => {
             text: 'stale A',
           })).status,
         ).toBe('conflict');
-        expect((yield* f.read(a.handle, 1, first.next)).status).toBe('conflict');
-        expect((yield* f.read(a.handle, 2, first.next)).status).toBe('stale');
+        expect((yield* f.read(a.handle, 1, first.next, 'symbols')).status).toBe('conflict');
+        expect((yield* f.read(a.handle, 2, first.next, 'symbols')).status).toBe('stale');
         const context = yield* f.read(a.handle, 2, undefined, 'context');
         expect(context.status).toBe('ok');
         if (context.status !== 'ok') return yield* Effect.die('Expected compiler context');
