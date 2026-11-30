@@ -906,11 +906,12 @@ export async function runProviderNavigation(
   const names = EffectRecord.keys(sources);
   const declaration = names[0],
     dependent = names[1];
+  const queryMilliseconds = input.language === 'rust' ? 15000 : 10000;
   const request = {
     callerCwd: project,
     language: input.language,
     ...providerEnvironment(input),
-    milliseconds: 10000,
+    milliseconds: queryMilliseconds,
     maxBytes: 8192,
     maxItems: 32,
   };
@@ -928,7 +929,7 @@ export async function runProviderNavigation(
     const cli = await run(['semantic', 'query', '--json'], selected);
     const mcp = await within(
       client.callTool({name: 'semantic_query', arguments: {request: selected, responseFormat: 'dual'}}, undefined, {
-        timeout: Math.max(1, Math.min(15000, deadline - Date.now())),
+        timeout: Math.max(1, Math.min(queryMilliseconds + 5000, deadline - Date.now())),
       }),
       deadline - Date.now(),
     );
