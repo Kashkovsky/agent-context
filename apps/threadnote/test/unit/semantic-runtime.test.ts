@@ -2721,6 +2721,20 @@ setTimeout(()=>{},6000);
         expect(child.digest).toBe(expected);
         expect(system.isProcessRunning(child.pid)).toBe(true);
         expect(system.isProcessRunning(child.descendant)).toBe(true);
+        const nativeLinux = owner === 'native' && system.platform === 'linux';
+        const leaderIdentity = fs.readFileString(`/proc/${child.pid}/stat`).pipe(
+          Effect.map(stat => {
+            const identity = platformSystem.parseLinuxProcessStartIdentity(stat);
+            if (!identity) throw new Error('Invalid verifier process start identity');
+            return identity;
+          }),
+          Effect.catchIf(
+            error => error.reason._tag === 'NotFound',
+            () => Effect.void,
+          ),
+        );
+        const originalLeader = nativeLinux ? yield* leaderIdentity : undefined;
+        if (nativeLinux) expect(originalLeader).toBeDefined();
         const scope = [source.profile, source.principal, source.worktree] as const;
         expect(yield* jobs.status(start.job, ...scope)).toMatchObject({status: 'ok', progress: {state: 'accepted'}});
         expect(system.isProcessRunning(child.descendant)).toBe(true);
@@ -2735,7 +2749,9 @@ setTimeout(()=>{},6000);
         );
         expect(Number((yield* Clock.monotonicTimeNanos) - before) / 1_000_000).toBeLessThanOrEqual(2000);
         expect(terminal).toMatchObject({status: 'ok', progress: {cleanup: 'drained'}});
-        expect(system.isProcessRunning(child.pid)).toBe(false);
+        // Native wait4 releases the PID reservation. Test the original Linux leader's start identity.
+        if (nativeLinux) expect(yield* leaderIdentity).not.toBe(originalLeader);
+        else expect(system.isProcessRunning(child.pid)).toBe(false);
         expect(system.isProcessRunning(child.descendant)).toBe(false);
         if (owner === 'group') expect(system.isProcessGroupRunning?.(child.pid)).toBe(false);
         if (owner === 'native') {
