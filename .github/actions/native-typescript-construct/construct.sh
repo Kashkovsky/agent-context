@@ -10,8 +10,16 @@ case "$1" in
     git -C "$SOURCE" config core.eol lf
     git -C "$SOURCE" config core.longpaths true
     git -C "$SOURCE" remote add origin "$REPOSITORY"
-    git -C "$SOURCE" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
-      fetch --quiet --depth=1 --no-tags --no-recurse-submodules origin "$COMMIT"
+    attempt=1
+    while ! git -C "$SOURCE" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
+      fetch --quiet --depth=1 --no-tags --no-recurse-submodules origin "$COMMIT"; do
+      if [ "$attempt" -ge 3 ]; then
+        exit 1
+      fi
+      echo "::warning::Official TypeScript fetch failed; retrying attempt $((attempt + 1))/3."
+      sleep "$attempt"
+      attempt=$((attempt + 1))
+    done
     git -C "$SOURCE" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD
     test "$(git -C "$SOURCE" rev-parse HEAD)" = "$COMMIT"
     test "$(git -C "$SOURCE" rev-parse 'HEAD^{tree}')" = "$TREE"
