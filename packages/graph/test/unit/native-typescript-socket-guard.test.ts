@@ -35,7 +35,7 @@ function liveSocket(error: Error, destroyable = true) {
 }
 
 it('turns a peer-loss write error on a not-yet-closed socket into transport loss without a callback error', () => {
-  for (const code of ['EPIPE', 'ECONNRESET', 'ERR_SOCKET_CLOSED', 'ECANCELED']) {
+  for (const code of ['EPIPE', 'ECONNRESET', 'ERR_SOCKET_CLOSED', 'ECANCELED', 'ENOTCONN']) {
     const {socket, write} = liveSocket(failure(code));
     expect(write(), code).toBeUndefined();
     expect(socket.destroys, code).toBe(1);
@@ -50,6 +50,6 @@ it('keeps every other write error on a live socket, and a peer-loss error the so
     expect(socket.destroys).toBe(0);
     expect(socket.destroyed).toBe(false);
   }
-  const epipe = failure('EPIPE');
-  expect(liveSocket(epipe, false).write()).toBe(epipe);
+  const disconnected = failure('ENOTCONN');
+  expect(liveSocket(disconnected, false).write()).toBe(disconnected);
 });

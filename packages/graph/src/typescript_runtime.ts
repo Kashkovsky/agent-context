@@ -278,12 +278,12 @@ function pinMismatch(check: NativeTypeScriptPinCheck): NativeTypeScriptUnavailab
  */
 const guardedNativeApiSockets = new WeakSet<object>();
 /** Write-callback codes that report peer loss; see `guardNativeApiSocket`. */
-const nativeApiPeerLossCodes = new Set(['EPIPE', 'ECONNRESET', 'ERR_SOCKET_CLOSED', 'ECANCELED']);
+const nativeApiPeerLossCodes = new Set(['EPIPE', 'ECONNRESET', 'ERR_SOCKET_CLOSED', 'ECANCELED', 'ENOTCONN']);
 const nativeApiPeerLoss = (error: unknown) =>
   typeof error === 'object' && error !== null && nativeApiPeerLossCodes.has(String(Reflect.get(error, 'code')));
 /**
  * Installs both transport guards on the published client's socket, once, as soon as the socket exists:
- * - Writes: a write still queued or attempted after the peer is gone fails with ECANCELED, ERR_SOCKET_CLOSED or EPIPE.
+ * - Writes: a write still queued or attempted after the peer is gone can fail before the socket observes its own close.
  *   The published JSON-RPC client rethrows that from an async promise executor, where no caller can handle it. The
  *   loss itself is reported through the socket's close/error events, so a write callback on a socket whose readable or
  *   writable side has ended, or that is destroyed, is completed without the error. node:net replaces `write` with
