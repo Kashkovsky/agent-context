@@ -1,7 +1,15 @@
 import {Digest as EffectDigest} from 'effect/crypto';
 import {isJsonObject} from '@threadnote/platform/json';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {runtimeCurrentPlatform} from '@threadnote/platform/system';
+import {
+  runtimeAssertPrivateWriterDirectoryCurrent,
+  runtimeClosePrivateWriterDirectory,
+  runtimeCurrentPlatform,
+  runtimeOpenPrivateWriterDirectory,
+  runtimePublishPrivateWriterFile,
+  runtimeReadPrivateWriterFile,
+  type RuntimePrivateWriterDirectory,
+} from '@threadnote/platform/system';
 import * as EffectArray from 'effect/Array';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
@@ -11,8 +19,14 @@ import {parse as parseToml} from 'smol-toml';
 import {Digest, Identifier} from '@threadnote/semantic/contracts';
 import {boundedFileDigest, readBoundedText, semanticTreeDigest} from '../fingerprint.js';
 import {LspFault} from '../lsp_transport.js';
+import {
+  makeWindowsProviderScratch,
+  releaseWindowsProviderScratch,
+  type WindowsProviderScratchOwner,
+} from './windows_scratch.js';
 export const PythonEnvironment = Schema.Struct({id: Identifier, metadataFile: Schema.String, metadataDigest: Digest});
 export type PythonEnvironment = typeof PythonEnvironment.Type;
+export const pythonScratchRoot = runtimeCurrentPlatform() === 'win32' ? 'python-scratch-v1' : 'environments';
 const Metadata = Schema.Struct({
   format: Schema.Literal('threadnote-static-python-environment-v1'),
   version: Schema.Tuple([Schema.Literal(3), Schema.Literal(12), Schema.Literal(13)]),
@@ -49,6 +63,7 @@ export function pythonProviderBootstrap(
   },
   marker: string,
   directory: string,
+  protectedMarkers = false,
 ) {
   return `const cp=require('node:child_process');
 const {createHash}=require('node:crypto');
@@ -66,7 +81,7 @@ const probe=(command,args,options)=>{
   if(args.length===3&&args[0]==='-I'&&args[1]==='-c'&&createHash('sha256').update(args[2]).digest('hex')==='${versionProbe}')kind='version';
   if(!kind)return deny();
   const value=JSON.stringify(kind==='paths'?{path:metadata.path,prefix:metadata.prefix}:[...metadata.version,'final',0]);
-  writeFileSync(join(directory,kind+'.ok'),value,{mode:0o600});
+  writeFileSync(join(directory,kind+'.ok'),value,{mode:0o600${protectedMarkers ? ",flag:'r+'" : ''}});
   return value;
 };
 for(const name of ['exec','execSync','execFile','execFileSync','spawn','spawnSync','fork'])
@@ -75,6 +90,40 @@ Object.defineProperty(cp.ChildProcess.prototype,'spawn',{value:deny,writable:fal
 syncBuiltinESMExports();
 `;
 }
+
+function publishWindowsPythonFiles(scratch: RuntimePrivateWriterDirectory, source: string) {
+  const publish = (name: string, bytes: Uint8Array) => {
+    const result = runtimePublishPrivateWriterFile(scratch, name, bytes, {
+      mode: 'exclusive',
+      nonce: sha256HexSync(scratch.path + '\0' + name),
+      assertCurrentSync: () => runtimeAssertPrivateWriterDirectoryCurrent(scratch),
+    });
+    if (result.status !== 'published') throw fail();
+    return result.identity;
+  };
+  const files = {
+    'static-python.cjs': publish('static-python.cjs', new TextEncoder().encode(source)),
+    'paths.ok': publish('paths.ok', new Uint8Array()),
+    'version.ok': publish('version.ok', new Uint8Array()),
+  };
+  return (name: keyof typeof files, maximum: number) =>
+    Effect.try({
+      try: () => {
+        const original = files[name];
+        const file = runtimeReadPrivateWriterFile(scratch, name, maximum);
+        if (
+          !file ||
+          file.identity.dev !== original.dev ||
+          file.identity.ino !== original.ino ||
+          file.identity.birthtimeNs !== original.birthtimeNs
+        )
+          throw fail();
+        return file.bytes;
+      },
+      catch: fail,
+    });
+}
+
 /** Conservative static profile. Unsupported config/import-hook environments fail explicitly, without guessing. */
 export const makePythonProject = Effect.fn('semantic.makePythonProject')(function* (options: {
   readonly project: string;
@@ -82,6 +131,7 @@ export const makePythonProject = Effect.fn('semantic.makePythonProject')(functio
   readonly privateDirectory: string;
   readonly runtime: string;
   readonly environment: PythonEnvironment;
+  readonly windowsOwner?: WindowsProviderScratchOwner;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -295,23 +345,46 @@ export const makePythonProject = Effect.fn('semantic.makePythonProject')(functio
     Effect.provideService(EffectDigest.Digest, digest),
   );
   yield* verify;
-  yield* fs.makeDirectory(options.privateDirectory, {recursive: true, mode: 0o700});
-  if (
-    (yield* fs.realPath(options.privateDirectory)) !== path.resolve(options.privateDirectory) ||
-    (yield* fs.stat(options.privateDirectory)).mode & 0o077
-  )
-    return yield* fail();
-  const directory = yield* fs.makeTempDirectoryScoped({directory: options.privateDirectory, prefix: 'python-'});
-  yield* fs.chmod(directory, 0o700);
-  if ((yield* fs.realPath(directory)) !== directory) return yield* fail();
+  let directory: string;
+  let native: RuntimePrivateWriterDirectory | undefined;
+  if (runtimeCurrentPlatform() === 'win32') {
+    const scratch = yield* makeWindowsProviderScratch(
+      options.privateDirectory,
+      'python',
+      ['profile'],
+      options.windowsOwner,
+    );
+    native = yield* Effect.acquireRelease(
+      Effect.try({try: () => runtimeOpenPrivateWriterDirectory(path.join(scratch, 'profile')), catch: fail}),
+      handle => releaseWindowsProviderScratch(() => runtimeClosePrivateWriterDirectory(handle)),
+    );
+    directory = native.path;
+  } else {
+    yield* fs.makeDirectory(options.privateDirectory, {recursive: true, mode: 0o700});
+    if (
+      (yield* fs.realPath(options.privateDirectory)) !== path.resolve(options.privateDirectory) ||
+      (yield* fs.stat(options.privateDirectory)).mode & 0o077
+    )
+      return yield* fail();
+    directory = yield* fs.makeTempDirectoryScoped({directory: options.privateDirectory, prefix: 'python-'});
+    yield* fs.chmod(directory, 0o700);
+    if ((yield* fs.realPath(directory)) !== directory) return yield* fail();
+  }
   const bootstrap = path.join(directory, 'static-python.cjs');
   // An inert, nonexistent marker is consumed by the trusted preload before OS launch.
   const launcher = path.join(directory, 'python-static');
   const payload = {path: roots, prefix: metadata.prefix, version: metadata.version};
-  const source = pythonProviderBootstrap(payload, launcher, directory);
+  const source = pythonProviderBootstrap(payload, launcher, directory, native !== undefined);
   const sourceDigest = sha256HexSync(source);
-  yield* fs.writeFileString(bootstrap, source, {flag: 'wx', mode: 0o600});
+  const readPrivate = native
+    ? yield* Effect.try({try: () => publishWindowsPythonFiles(native, source), catch: fail})
+    : undefined;
+  if (!readPrivate) yield* fs.writeFileString(bootstrap, source, {flag: 'wx', mode: 0o600});
   const verifyBootstrap = Effect.gen(function* () {
+    if (readPrivate) {
+      if (sha256HexSync(yield* readPrivate('static-python.cjs', 64 * 1024)) !== sourceDigest) return yield* fail();
+      return;
+    }
     if (
       (yield* fs.realPath(bootstrap)) !== bootstrap ||
       (yield* fs.stat(bootstrap)).type !== 'File' ||
@@ -319,19 +392,27 @@ export const makePythonProject = Effect.fn('semantic.makePythonProject')(functio
     )
       return yield* fail();
   });
+  const readMarker = (name: 'paths.ok' | 'version.ok', maximum: number) =>
+    readPrivate
+      ? readPrivate(name, maximum).pipe(
+          Effect.flatMap(bytes =>
+            Effect.try({try: () => new TextDecoder('utf-8', {fatal: true}).decode(bytes), catch: fail}),
+          ),
+        )
+      : readBoundedText(path.join(directory, name), maximum);
   // The actual server must successfully consume this responder; unsupported probes never become an empty-path ready state.
   const ready = Effect.gen(function* () {
-    const actual = yield* readBoundedText(path.join(directory, 'paths.ok'), 64 * 1024);
+    const actual = yield* readMarker('paths.ok', 64 * 1024);
     if (actual !== JSON.stringify({path: roots, prefix: metadata.prefix})) return yield* fail();
     if (
       !versionFromConfiguration &&
-      (yield* readBoundedText(path.join(directory, 'version.ok'), 256)) !==
-        JSON.stringify([...metadata.version, 'final', 0])
+      (yield* readMarker('version.ok', 256)) !== JSON.stringify([...metadata.version, 'final', 0])
     )
       return yield* fail();
   });
   return {
     verify: verify.pipe(Effect.andThen(verifyBootstrap)),
+    beforeLaunch: readPrivate ? verifyBootstrap : Effect.void,
     runtimeArguments: ['--require', bootstrap],
     ready: verifyBootstrap.pipe(
       Effect.andThen(ready),

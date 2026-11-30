@@ -812,29 +812,36 @@ import('node:child_process').then(esm=>{try{esm.spawn(process.execPath,[]);proce
       expect(yield* f.fs.exists(f.path.join(f.root, 'paths.ok'))).toBe(false);
     }).pipe(Effect.provide(Layer.merge(io, commands)), TestClock.withLive),
   );
-  effectIt.effect('answers only the two exact intrinsic probes and pins the private preload bytes', () =>
-    Effect.gen(function* () {
-      const f = yield* fixture;
-      const bootstrap = f.path.join(f.root, 'bootstrap.cjs');
-      const server = f.path.join(f.root, 'probe.cjs');
-      const prefix = [
-        'import os, os.path, sys',
-        'normalize = lambda p: os.path.normcase(os.path.normpath(p))',
-        'cwd = normalize(os.getcwd())',
-        'orig_sys_path = [p for p in sys.path if p != ""]',
-        'sys.path[:] = [p for p in sys.path if p != "" and normalize(p) != cwd]',
-        'import sys, json',
-      ];
-      const pathCode = EffectArray.join(
-        [...prefix, 'json.dump(dict(path=orig_sys_path, prefix=sys.prefix), sys.stdout)'],
-        '; ',
-      );
-      const versionCode = EffectArray.join([...prefix, 'json.dump(tuple(sys.version_info), sys.stdout)'], '; ');
-      const metadata = {path: [f.root], prefix: f.root, version: [3, 12, 13]};
-      yield* f.fs.writeFileString(bootstrap, pythonProviderBootstrap(metadata, 'inert-marker', f.root));
-      yield* f.fs.writeFileString(
-        server,
-        `
+  effectIt.effect.each([false, true])(
+    'answers only the two exact intrinsic probes with protected markers %s',
+    protectedMarkers =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        const bootstrap = f.path.join(f.root, 'bootstrap.cjs');
+        const server = f.path.join(f.root, 'probe.cjs');
+        const prefix = [
+          'import os, os.path, sys',
+          'normalize = lambda p: os.path.normcase(os.path.normpath(p))',
+          'cwd = normalize(os.getcwd())',
+          'orig_sys_path = [p for p in sys.path if p != ""]',
+          'sys.path[:] = [p for p in sys.path if p != "" and normalize(p) != cwd]',
+          'import sys, json',
+        ];
+        const pathCode = EffectArray.join(
+          [...prefix, 'json.dump(dict(path=orig_sys_path, prefix=sys.prefix), sys.stdout)'],
+          '; ',
+        );
+        const versionCode = EffectArray.join([...prefix, 'json.dump(tuple(sys.version_info), sys.stdout)'], '; ');
+        const metadata = {path: [f.root], prefix: f.root, version: [3, 12, 13]};
+        if (protectedMarkers)
+          for (const marker of ['paths.ok', 'version.ok']) yield* f.fs.writeFileString(f.path.join(f.root, marker), '');
+        yield* f.fs.writeFileString(
+          bootstrap,
+          pythonProviderBootstrap(metadata, 'inert-marker', f.root, protectedMarkers),
+        );
+        yield* f.fs.writeFileString(
+          server,
+          `
 const cp=require('node:child_process');
 const paths=${JSON.stringify(pathCode)},version=${JSON.stringify(versionCode)};
 const options={cwd:process.cwd(),encoding:'utf8',shell:false};
@@ -848,25 +855,25 @@ for(const options of [{encoding:'utf8',shell:true},{encoding:'utf8',shell:false,
 }
 process.stdout.write(JSON.stringify([JSON.parse(a),JSON.parse(b)]));
 `,
-      );
-      const command = yield* CommandExecutor;
-      const result = yield* command.execute(process.execPath, ['--require', bootstrap, server], {
-        env: {},
-        timeoutMs: 2000,
-      });
-      expect(JSON.parse(result.stdout)).toEqual([{path: [f.root], prefix: f.root}, [3, 12, 13, 'final', 0]]);
-      expect(JSON.parse(yield* f.fs.readFileString(f.path.join(f.root, 'paths.ok')))).toEqual({
-        path: [f.root],
-        prefix: f.root,
-      });
-      expect(JSON.parse(yield* f.fs.readFileString(f.path.join(f.root, 'version.ok')))).toEqual([
-        3,
-        12,
-        13,
-        'final',
-        0,
-      ]);
-    }).pipe(Effect.provide(Layer.merge(io, commands)), TestClock.withLive),
+        );
+        const command = yield* CommandExecutor;
+        const result = yield* command.execute(process.execPath, ['--require', bootstrap, server], {
+          env: {},
+          timeoutMs: 2000,
+        });
+        expect(JSON.parse(result.stdout)).toEqual([{path: [f.root], prefix: f.root}, [3, 12, 13, 'final', 0]]);
+        expect(JSON.parse(yield* f.fs.readFileString(f.path.join(f.root, 'paths.ok')))).toEqual({
+          path: [f.root],
+          prefix: f.root,
+        });
+        expect(JSON.parse(yield* f.fs.readFileString(f.path.join(f.root, 'version.ok')))).toEqual([
+          3,
+          12,
+          13,
+          'final',
+          0,
+        ]);
+      }).pipe(Effect.provide(Layer.merge(io, commands)), TestClock.withLive),
   );
   it('preserves native Windows path data while rejecting alternate streams and shell interpolation', () => {
     expect(staticPythonPath('C:\\Program Files\\Python Ω', true)).toBe(true);

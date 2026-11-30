@@ -111,7 +111,7 @@ import {
   type SdkHostCandidate,
 } from './provider.js';
 import {makePythonSession} from './providers/python.js';
-import {makePythonProject, PythonEnvironment} from './providers/python_project.js';
+import {makePythonProject, PythonEnvironment, pythonScratchRoot} from './providers/python_project.js';
 import {makeJavaAnalysis, verifyJavaOutputDirectories} from './providers/java.js';
 import {
   javaRuntimeQualification,
@@ -631,29 +631,28 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               startupMetadata !== undefined && candidateMetadata() === startupMetadata ? startupMetadata : undefined;
             if (control) yield* control.stage('preparing-project');
             diskBasis = yield* configurationBasis(providerId, worktree, startupBinding);
+            const projectScope = {project, worktree};
             const pythonProject =
               selected && 'runtime' in candidate
                 ? yield* makePythonProject({
-                    project,
-                    worktree,
-                    privateDirectory: path.join(home, 'semantic', 'environments'),
+                    ...projectScope,
+                    privateDirectory: path.join(home, 'semantic', pythonScratchRoot),
                     runtime: candidate.runtime,
                     environment: selected,
+                    windowsOwner: {wireState, unknown: startupBinding.cleanupUnknown},
                   })
                 : undefined;
             const nativeProject =
               'executable' in candidate && (language === 'go' || language === 'rust')
                 ? language === 'go'
                   ? yield* makeGoProject({
-                      project,
-                      worktree,
+                      ...projectScope,
                       sdk: candidate.sdkDirectory,
                       privateDirectory: path.join(home, 'semantic', goScratchRoot),
                       windowsOwner: {wireState, unknown: startupBinding.cleanupUnknown},
                     }).pipe(Effect.timeout(10000), Effect.provideService(CommandExecutor, command))
                   : yield* makeRustProject({
-                      project,
-                      worktree,
+                      ...projectScope,
                       sdk: candidate.sdkDirectory,
                       privateDirectory: path.join(home, 'semantic', 'environments'),
                     }).pipe(Effect.timeout(10000), Effect.provideService(CommandExecutor, command))
@@ -742,6 +741,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             const api = yield* Effect.gen(function* () {
               let api: SemanticSession;
               if (control) yield* control.stage('acquiring-provider');
+              if (pythonProject) yield* pythonProject.beforeLaunch;
               wireState.attempted = true;
               if ('runtimeCandidate' in candidate) {
                 if (!selected || !javaDirectory) return yield* LspFault.make({code: 'prerequisite'});

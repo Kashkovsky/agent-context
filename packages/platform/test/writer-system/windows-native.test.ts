@@ -19,6 +19,7 @@ import {
   runtimeOpenPrivateWriterChild,
   runtimeReadPrivateWriterFile,
   runtimePublishPrivateWriterFile,
+  runtimeAssertPrivateWriterDirectoryCurrent,
   runtimeRemovePrivateWriterFile,
   runtimeClosePrivateWriterDirectory,
 } from '../../src/writer_system.js';
@@ -1044,6 +1045,29 @@ it.skipIf(!windows)(
         const facade = runtimeOpenPrivateWriterDirectory(path.join(directory, 'private'));
         try {
           const scratch = runtimeCreateWindowsPrivateScratch(facade, 'go-scratch', ['cache']);
+          const markerPath = path.join(scratch.path, 'cache', 'ready.ok');
+          const markers = runtimeOpenPrivateWriterDirectory(path.dirname(markerPath));
+          try {
+            const published = runtimePublishPrivateWriterFile(markers, 'ready.ok', new Uint8Array(), {
+              mode: 'exclusive',
+              nonce: EffectString.repeat(32)('e'),
+              assertCurrentSync: () => runtimeAssertPrivateWriterDirectoryCurrent(markers),
+            });
+            expect(published.status).toBe('published');
+            if (published.status !== 'published') throw new Error('Expected a protected ready marker');
+            native.writeFileSync(markerPath, 'exact ready bytes', {flag: 'r+'});
+            const selected = runtimeReadPrivateWriterFile(markers, 'ready.ok', 256);
+            expect(selected).toMatchObject({
+              bytes: new TextEncoder().encode('exact ready bytes'),
+              identity: {
+                dev: published.identity.dev,
+                ino: published.identity.ino,
+                birthtimeNs: published.identity.birthtimeNs,
+              },
+            });
+          } finally {
+            runtimeClosePrivateWriterDirectory(markers);
+          }
           const scratchFile = path.join(scratch.path, 'cache', 'nested', 'data');
           native.mkdirSync(path.dirname(scratchFile));
           native.writeFileSync(scratchFile, 'disposable bytes');
