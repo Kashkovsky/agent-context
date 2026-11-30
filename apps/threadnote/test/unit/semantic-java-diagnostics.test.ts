@@ -408,6 +408,7 @@ describe('Java request diagnostics', () => {
             }),
           ),
         );
+        const tree = vi.spyOn(fingerprints, 'semanticTreeDigest');
         yield* Effect.gen(function* () {
           const projection = Effect.sync(() => void events.push('projection'));
           yield* loaded.verifyWithOwnedProjection(projection);
@@ -416,8 +417,10 @@ describe('Java request diagnostics', () => {
           yield* f.prepared.verify;
           expect(events).toEqual(['sdk', 'sdk']);
           events.length = 0;
+          tree.mockClear();
           yield* f.prepared.verifySource;
           expect(events).toEqual([]);
+          expect(tree.mock.calls).toEqual([[f.project], [f.project]]);
 
           const pins = javaRuntime.javaRuntimePinsForHost();
           if (!pins) return;
@@ -487,12 +490,25 @@ describe('Java request diagnostics', () => {
               .pipe(Effect.exit))._tag,
           ).toBe('Failure');
           expect(events).toEqual(['runtime', 'sdk', 'projection', 'sdk']);
-        }).pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())));
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              spy.mockRestore();
+              tree.mockRestore();
+            }),
+          ),
+        );
       }).pipe(Effect.provide(Layer.merge(BunServices.layer, cryptoLayer))),
     );
     effectIt.effect('rejects SDK, source and artifact mutation inside owned projection inspection', () =>
       Effect.gen(function* () {
-        for (const target of ['sdk', 'source', 'model', 'library'] as const) {
+        for (const [target, sourceOnly] of [
+          ['sdk', false],
+          ['source', false],
+          ['model', false],
+          ['library', false],
+          ['source', true],
+        ] as const) {
           yield* Effect.scoped(
             Effect.gen(function* () {
               const f = yield* preparedSessionFixture();
@@ -511,13 +527,12 @@ describe('Java request diagnostics', () => {
               }[target];
               const before = yield* f.fs.readFileString(file);
               let inspections = 0;
-              const result = yield* loaded
-                .verifyWithOwnedProjection(
-                  Effect.sync(() => {
-                    inspections++;
-                  }).pipe(Effect.andThen(f.fs.writeFileString(file, before + 'changed'))),
-                )
-                .pipe(Effect.exit);
+              const verify = sourceOnly ? loaded.verifySourceWithOwnedProjection : loaded.verifyWithOwnedProjection;
+              const result = yield* verify(
+                Effect.sync(() => {
+                  inspections++;
+                }).pipe(Effect.andThen(f.fs.writeFileString(file, before + 'changed'))),
+              ).pipe(Effect.exit);
               expect(result._tag).toBe('Failure');
               expect(inspections).toBe(1);
             }),

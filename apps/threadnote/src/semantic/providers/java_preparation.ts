@@ -1051,22 +1051,26 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
       yield* verifyArtifacts;
       yield* verifySourceFingerprint;
     }).pipe(Effect.mapError(modelFault));
+    const verifySourceEncoding = Effect.gen(function* () {
+      for (const owner of rootOwners) yield* owner.verify;
+      for (const root of absentSourceRoots) yield* absent(root);
+      const encoding = yield* verifyJavaSourceEncoding(selected.project, sourceRoots);
+      const image = javaSourceEncodingImage(
+        EffectArray.map(encoding.sources, source => ({
+          name: EffectArray.join(EffectString.split(path.sep)(path.relative(selected.project, source.file)), '/'),
+          digest: source.digest,
+        })),
+      );
+      if (
+        image.sourceCount !== model.sourceEncoding.sourceCount ||
+        image.sourceDigest !== model.sourceEncoding.sourceDigest
+      )
+        return yield* fail();
+      return encoding.sources;
+    });
     const verifyClosing = <E, R>(sdk: typeof verifySdk, inspectProjection: Effect.Effect<void, E, R>) =>
       Effect.gen(function* () {
-        for (const owner of rootOwners) yield* owner.verify;
-        for (const root of absentSourceRoots) yield* absent(root);
-        const encoding = yield* verifyJavaSourceEncoding(selected.project, sourceRoots);
-        const image = javaSourceEncodingImage(
-          EffectArray.map(encoding.sources, source => ({
-            name: EffectArray.join(EffectString.split(path.sep)(path.relative(selected.project, source.file)), '/'),
-            digest: source.digest,
-          })),
-        );
-        if (
-          image.sourceCount !== model.sourceEncoding.sourceCount ||
-          image.sourceDigest !== model.sourceEncoding.sourceDigest
-        )
-          return yield* fail();
+        const sources = yield* verifySourceEncoding;
         // Owned projection inspection is enclosed by this same model's opening and closing proofs.
         yield* inspectProjection;
         yield* verifyArtifacts;
@@ -1077,7 +1081,7 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
         for (const owner of rootOwners) yield* owner.verify;
         for (const root of absentSourceRoots) yield* absent(root);
         yield* verifyInventory;
-        return encoding.sources;
+        return sources;
       }).pipe(Effect.mapError(modelFault));
     const verifyUsing = <E = never, R = never, RuntimeE = never>(
       sdk: typeof verifySdk,
@@ -1093,8 +1097,6 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
       });
     const admitted = verifyUsing(verifySdk);
     const verify = admitted.pipe(Effect.asVoid);
-    // Per-exchange source checks compose with the full SDK guards at public operation boundaries.
-    const verifySource = verifyUsing(Effect.void).pipe(Effect.asVoid);
     // Retain the per-file byte image whose aggregate was checked against the sealed model.
     const sourceBasis = yield* admitted;
     return Object.freeze({
@@ -1103,7 +1105,11 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
       sourceRoots: Object.freeze(sourceRoots),
       absentSourceRoots: Object.freeze(absentSourceRoots),
       verify,
-      verifySource,
+      // Check source encoding on both sides of the projection inspection. Public operations still verify the SDK.
+      verifySourceWithOwnedProjection: <E, R>(inspection: Effect.Effect<void, E, R>) =>
+        verifyUsing(Effect.void, inspection.pipe(Effect.andThen(verifySourceEncoding), Effect.asVoid)).pipe(
+          Effect.asVoid,
+        ),
       verifyWithOwnedProjection: <E, R>(inspection: Effect.Effect<void, E, R>) =>
         verifyUsing(verifySdk, inspection).pipe(Effect.asVoid),
       verifyWithRuntimeProjection: <E, R>(runtime: object, inspection: Effect.Effect<void, E, R>) => {

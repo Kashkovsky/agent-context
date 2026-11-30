@@ -969,20 +969,13 @@ export const makeJavaPreparedProject = Effect.fn('semantic.makeJavaPreparedProje
         if (sha256HexSync(yield* readBounded(file, 2 * 1024 * 1024)) !== sha256HexSync(content)) return yield* fail();
       }
     });
-    const verifyUsing = (source: typeof loaded.verify) =>
-      Effect.gen(function* () {
-        yield* source;
-        yield* inspectProjection;
-        yield* source;
-        yield* verifyOwnership;
-      }).pipe(Effect.mapError(error => (Schema.is(LspFault)(error) ? error : fail())));
     const verifyOwnedProjection = <E, R>(check: Effect.Effect<void, E, R>) =>
       check.pipe(
         Effect.andThen(verifyOwnership.pipe(Effect.mapError(error => (Schema.is(LspFault)(error) ? error : fail())))),
         Effect.asVoid,
       );
     const verify = verifyOwnedProjection(loaded.verifyWithOwnedProjection(inspectProjection));
-    const verifySource = verifyUsing(loaded.verifySource);
+    const verifySource = verifyOwnedProjection(loaded.verifySourceWithOwnedProjection(inspectProjection));
     yield* verify;
     return Object.freeze({
       directory: workspace.directory,
