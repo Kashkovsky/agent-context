@@ -1023,7 +1023,7 @@ effectIt.effect.skipIf(!supported)('shared resource registry rejects an alternat
   ).pipe(Effect.provide(layer)),
 );
 
-effectIt.effect.skipIf(!supported)(
+effectIt.effect.skipIf(!supported && process.platform !== 'win32')(
   'actual target preflight and mid-apply conditional guards preserve concurrent bytes',
   () =>
     TestClock.withLive(
@@ -1065,12 +1065,14 @@ effectIt.effect.skipIf(!supported)(
         const receipt = yield* writer.apply(f.scope, handle, record, f.refresh);
         expect(receipt.status).toBe('partial');
         expect(EffectArray.map(receipt.targets, target => target.state)).toEqual(['applied', 'conflict', 'unwritten']);
+        expect(receipt.targets[1]).toMatchObject({reason: 'source-changed', observed: 'diverged'});
         const applied = yield* snapshot;
         expect(applied[0].bytes).toEqual(new TextEncoder().encode(f.proposal.targets[0].afterText));
         expect(applied[1].bytes).toEqual(new TextEncoder().encode(concurrentBytes));
         expect(applied[2]).toEqual(original[2]);
         const recovered = yield* writer.recover(f.scope, handle, record);
         expect(recovered.status).toBe('partial');
+        expect(recovered.targets[1]).toMatchObject({state: 'conflict', reason: 'source-changed', observed: 'diverged'});
         expect(yield* snapshot).toEqual(applied);
       }),
     ).pipe(Effect.provide(layer)),

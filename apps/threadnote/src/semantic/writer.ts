@@ -539,13 +539,13 @@ export const makeSemanticHostWriterFromAuthority = Effect.fn('semantic.makeHostW
         return yield* reject('unauthorized');
       return record;
     });
-  const assertNativeTarget = (
+  const nativeTargetState = (
     record: Admission,
     target: ApplyTarget,
     disk: Native.RuntimeGuardedDiskTarget,
-    recovery: boolean,
-  ) => {
-    if (Native.runtimePlatform !== 'win32') return;
+    witness: 'exact' | 'observe' | 'conditional',
+  ): 'current' | 'source-changed' => {
+    if (Native.runtimePlatform !== 'win32') return 'current';
     if (record.version !== 2 || record.windows?.proof.kind !== 'complete') throw reject('identity-conflict');
     const row = Option.getOrUndefined(
       EffectArray.findFirst(record.windows.proof.proof.targets, value => value.uri === target.before.observation.uri),
@@ -556,16 +556,26 @@ export const makeSemanticHostWriterFromAuthority = Effect.fn('semantic.makeHostW
       row.observationKey !== observationKey(target.before.observation)
     )
       throw reject('identity-conflict');
-    const matches = recovery
-      ? Native.runtimeGuardedDiskTargetObservesWindowsSourceObject(disk, row)
-      : Native.runtimeGuardedDiskTargetMatchesWindowsSourceWitness(disk, row);
-    if (!matches) throw reject('identity-conflict');
+    const matches =
+      witness === 'observe'
+        ? Native.runtimeGuardedDiskTargetObservesWindowsSourceObject(disk, row)
+        : Native.runtimeGuardedDiskTargetMatchesWindowsSourceWitness(disk, row);
+    if (matches) return 'current';
+    // A changed file can report a conflict only through the same admitted object and a stable read.
+    // This branch permits no mutation. The exact witness remains mandatory for every write.
+    if (
+      witness === 'conditional' &&
+      Native.runtimeGuardedDiskTargetObservesWindowsSourceObject(disk, row) &&
+      sha256HexSync(Native.runtimeInspectGuardedDiskTarget(disk).bytes) !== row.rawDigest
+    )
+      return 'source-changed';
+    throw reject('identity-conflict');
   };
   const withDisk = <A, E, R>(
     record: Admission,
     target: ApplyTarget,
-    use: (handle: Native.RuntimeGuardedDiskTarget) => Effect.Effect<A, E, R>,
-    recovery = false,
+    use: (handle: Native.RuntimeGuardedDiskTarget, state: 'current' | 'source-changed') => Effect.Effect<A, E, R>,
+    witness: 'exact' | 'observe' | 'conditional' = 'exact',
   ) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -599,8 +609,8 @@ export const makeSemanticHostWriterFromAuthority = Effect.fn('semantic.makeHostW
           ),
           value => Effect.sync(() => Native.runtimeCloseGuardedDiskTarget(value)),
         );
-        yield* attempt(() => assertNativeTarget(record, target, opened, recovery));
-        return yield* use(opened);
+        const state = yield* attempt(() => nativeTargetState(record, target, opened, witness));
+        return yield* use(opened, state);
       }),
     );
   const currentTask = (record: Admission) =>
@@ -653,7 +663,9 @@ export const makeSemanticHostWriterFromAuthority = Effect.fn('semantic.makeHostW
     maintenance?: {withOperation: ApplyPorts['withOperation']},
   ) => {
     let first = false;
-    let active: {claim: WriterResourceClaim; disk: Native.RuntimeGuardedDiskTarget} | undefined;
+    let active:
+      | {claim: WriterResourceClaim; disk: Native.RuntimeGuardedDiskTarget; state: 'current' | 'source-changed'}
+      | undefined;
     const proposal = createSemanticProposal(record.proposal, sha256HexSync);
     const planBinding = binding(record);
     const claimFor = (target: ApplyTarget) =>
@@ -680,10 +692,14 @@ export const makeSemanticHostWriterFromAuthority = Effect.fn('semantic.makeHostW
               };
             });
           }),
-        true,
+        'observe',
       );
-    const check = (target: ApplyTarget) =>
-      Effect.gen(function* () {
+    const check = (target: ApplyTarget) => {
+      if (active?.state === 'source-changed')
+        return authority
+          .assertTarget(active.claim)
+          .pipe(Effect.as({status: 'conflict', reason: 'source-changed'} as const));
+      return Effect.gen(function* () {
         const file = yield* path.fromFileUrl(new URL(target.before.observation.uri));
         if ((yield* fs.realPath(file)) !== file) return {status: 'conflict', reason: 'path'} as const;
         const info = yield* fs.stat(file);
@@ -712,6 +728,7 @@ export const makeSemanticHostWriterFromAuthority = Effect.fn('semantic.makeHostW
           ),
         );
       }).pipe(Effect.orElseSucceed(() => ({status: 'conflict', reason: 'ownership'}) as const));
+    };
     const ports: ApplyPorts = {
       withOperation: (operation, effect) => {
         const program = Effect.gen(function* () {
@@ -736,17 +753,21 @@ export const makeSemanticHostWriterFromAuthority = Effect.fn('semantic.makeHostW
       withTarget: (target, effect) =>
         authority.withTarget(
           claimFor(target),
-          withDisk(record, target, disk =>
-            Effect.acquireUseRelease(
-              Effect.sync(() => {
-                active = {claim: claimFor(target), disk};
-              }),
-              () => effect,
-              () =>
+          withDisk(
+            record,
+            target,
+            (disk, state) =>
+              Effect.acquireUseRelease(
                 Effect.sync(() => {
-                  active = undefined;
+                  active = {claim: claimFor(target), disk, state};
                 }),
-            ),
+                () => effect,
+                () =>
+                  Effect.sync(() => {
+                    active = undefined;
+                  }),
+              ),
+            'conditional',
           ),
         ),
       load: () =>
@@ -778,8 +799,9 @@ export const makeSemanticHostWriterFromAuthority = Effect.fn('semantic.makeHostW
           )
             return {status: 'conflict', reason: 'authorization'} as const;
           const selected = active;
+          if (selected.state === 'source-changed') return {status: 'conflict', reason: 'source-changed'} as const;
           const result = yield* attempt(() => {
-            assertNativeTarget(record, target, selected.disk, false);
+            nativeTargetState(record, target, selected.disk, 'exact');
             const before = Native.runtimeInspectGuardedDiskTarget(selected.disk);
             if (sha256HexSync(before.bytes) !== target.before.observation.content)
               return {status: 'conflict', reason: 'source-changed'} as const;
