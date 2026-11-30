@@ -18,7 +18,7 @@ export {
 } from './admission.js';
 import {SemanticAgentEndpointChange, semanticAgentChangeLimits} from './agent_change_protocol.js';
 import {makeSemanticAgentChanges} from './agent_changes.js';
-import {semanticCandidateMetadata, semanticCandidateRoots} from './candidate_fence.js';
+import {makeSemanticCandidateFence, semanticCandidateRoots} from './candidate_fence.js';
 import {Digest as EffectDigest, SecureRandom} from 'effect/crypto';
 import {
   JavaHostCandidate,
@@ -624,17 +624,9 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                 : reservation.release(!wireState.attempted && !startupBinding.cleanupUnknown()).pipe(Effect.ignore),
             );
             if (control) yield* control.stage('verifying-inputs');
-            const roots = semanticCandidateRoots(candidate);
-            const nativeSdk =
-              (providerId === 'gopls' || providerId === 'rust-analyzer') && 'sdkDirectory' in candidate
-                ? candidate.sdkDirectory
-                : undefined;
-            const candidateMetadata = () => semanticCandidateMetadata(roots, nativeSdk);
-            // Native startup and read-time verification use the same full verifier.
-            const startupMetadata = nativeSdk === undefined ? undefined : candidateMetadata();
-            yield* verifyCandidate(candidate, providerId, true);
-            let fence =
-              startupMetadata !== undefined && candidateMetadata() === startupMetadata ? startupMetadata : undefined;
+            const verifyCurrent = yield* makeSemanticCandidateFence(candidate, providerId, () =>
+              verifyCandidate(candidate, providerId, true),
+            );
             if (control) yield* control.stage('preparing-project');
             diskBasis = yield* configurationBasis(providerId, worktree, startupBinding);
             const windowsOwner = {wireState, unknown: startupBinding.cleanupUnknown};
@@ -690,24 +682,6 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             const nativeGuard: {
               current?: {readonly policy: Effect.Effect<void, unknown>; readonly owner: Effect.Effect<void, LspFault>};
             } = {};
-            // Later requests compare metadata from around the last complete verification.
-            const verifyCurrent = <A, E, R>(check: () => Effect.Effect<A, E, R>, cached?: Effect.Effect<A, E, R>) =>
-              Effect.suspend(() => {
-                const before = candidateMetadata();
-                if (cached !== undefined && before !== undefined && before === fence) return cached;
-                fence = undefined;
-                return check().pipe(
-                  Effect.tap(() =>
-                    Effect.suspend(() => {
-                      if (before === undefined) return Effect.void;
-                      const after = candidateMetadata();
-                      if (after !== before) return Effect.fail(LspFault.make({code: 'rejected'}));
-                      fence = after;
-                      return Effect.void;
-                    }),
-                  ),
-                );
-              });
             const candidateCurrent = Effect.suspend(() => {
               const policy = nativeGuard.current?.policy;
               if (providerId === 'typescript-native' && !policy)

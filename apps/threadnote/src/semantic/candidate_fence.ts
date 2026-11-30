@@ -1,6 +1,8 @@
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
 import * as Native from '@threadnote/platform/system';
+import {Effect} from 'effect';
+import {LspFault} from './lsp_transport.js';
 import type {
   JavaHostCandidate,
   NativeTypeScriptHostCandidate,
@@ -73,4 +75,43 @@ export function semanticCandidateMetadata(roots: readonly string[], nativeSdk?: 
     return undefined;
   }
   return hasher.digest('hex');
+}
+
+/** Bind full candidate verification and its metadata to one coordinator session. */
+export function makeSemanticCandidateFence<E, R>(
+  candidate: Candidate,
+  providerId: string,
+  verifyStartup: () => Effect.Effect<void, E, R>,
+) {
+  return Effect.gen(function* () {
+    const roots = semanticCandidateRoots(candidate);
+    const nativeSdk =
+      (providerId === 'gopls' || providerId === 'rust-analyzer') && 'sdkDirectory' in candidate
+        ? candidate.sdkDirectory
+        : undefined;
+    const candidateMetadata = () => semanticCandidateMetadata(roots, nativeSdk);
+    // Native startup and read-time verification use the same full verifier.
+    const startupMetadata = nativeSdk === undefined ? undefined : candidateMetadata();
+    yield* verifyStartup();
+    let fence = startupMetadata !== undefined && candidateMetadata() === startupMetadata ? startupMetadata : undefined;
+    // Later requests compare metadata from around the last complete verification.
+    const verifyCurrent = <A, E, R>(check: () => Effect.Effect<A, E, R>, cached?: Effect.Effect<A, E, R>) =>
+      Effect.suspend(() => {
+        const before = candidateMetadata();
+        if (cached !== undefined && before !== undefined && before === fence) return cached;
+        fence = undefined;
+        return check().pipe(
+          Effect.tap(() =>
+            Effect.suspend(() => {
+              if (before === undefined) return Effect.void;
+              const after = candidateMetadata();
+              if (after !== before) return Effect.fail(LspFault.make({code: 'rejected'}));
+              fence = after;
+              return Effect.void;
+            }),
+          ),
+        );
+      });
+    return verifyCurrent;
+  });
 }
