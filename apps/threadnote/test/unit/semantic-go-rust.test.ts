@@ -2097,37 +2097,46 @@ it('uses native Windows paths and selects each Go and Rust host pin', () => {
   }
 });
 
-effectIt.effect('normalizes Rust Windows locations and text edits without permitting aliases', () =>
+effectIt.effect('normalizes exact Windows provider replies without permitting aliases', () =>
   Effect.gen(function* () {
-    const native = 'file:///c:/Project/src/name%20%C3%A9%23.rs';
-    const uri = 'file:///C:/Project/src/name%20%C3%A9%23.rs';
     const range = {start: {line: 0, character: 0}, end: {line: 0, character: 1}};
     const edits = [{range, newText: 'value'}];
-    const documents = {documentChanges: [{textDocument: {uri: native, version: 1}, edits}]};
-    const link = {targetUri: native, targetRange: range, targetSelectionRange: range};
-    expect(yield* decodeLspNavigation([{uri: native, range}], true)).toEqual([{uri, range}]);
-    expect(yield* decodeLspNavigation([link], true)).toEqual([{...link, targetUri: uri}]);
-    expect(yield* decodeLspEditEntries(documents, true)).toEqual([{uri, version: 1, edits}]);
-    expect(yield* decodeLspEditEntries({changes: {[native]: edits}}, true)).toEqual([{uri, version: null, edits}]);
-    expect(yield* Effect.flip(decodeLspNavigation([{uri: native, range}], false))).toMatchObject({reason: 'invalid'});
-    expect(yield* Effect.flip(decodeLspEditEntries(documents, false))).toMatchObject({reason: 'invalid'});
-    expect(
-      yield* Effect.flip(
-        decodeLspEditEntries(
-          {
-            documentChanges: [...documents.documentChanges, {textDocument: {uri, version: 1}, edits}],
-          },
-          true,
+    for (const [provider, native, uri] of [
+      ['rust', 'file:///c:/Project/src/name%20%C3%A9%23.rs', 'file:///C:/Project/src/name%20%C3%A9%23.rs'],
+      ['python', 'file:///c%3A/Project/src/name%20%C3%A9%23.py', 'file:///C:/Project/src/name%20%C3%A9%23.py'],
+    ] as const) {
+      const otherProvider = provider === 'rust' ? 'python' : 'rust';
+      const documents = {documentChanges: [{textDocument: {uri: native, version: 1}, edits}]};
+      const location = [{uri: native, range}];
+      const link = {targetUri: native, targetRange: range, targetSelectionRange: range};
+      expect(yield* decodeLspNavigation(location, provider)).toEqual([{uri, range}]);
+      expect(yield* decodeLspNavigation([link], provider)).toEqual([{...link, targetUri: uri}]);
+      expect(yield* decodeLspEditEntries(documents, provider)).toEqual([{uri, version: 1, edits}]);
+      expect(yield* decodeLspEditEntries({changes: {[native]: edits}}, provider)).toEqual([
+        {uri, version: null, edits},
+      ]);
+      for (const strictProvider of [undefined, otherProvider]) {
+        expect(yield* Effect.flip(decodeLspNavigation(location, strictProvider))).toMatchObject({reason: 'invalid'});
+        expect(yield* Effect.flip(decodeLspEditEntries(documents, strictProvider))).toMatchObject({reason: 'invalid'});
+      }
+      expect(
+        yield* Effect.flip(
+          decodeLspEditEntries(
+            {
+              documentChanges: [...documents.documentChanges, {textDocument: {uri, version: 1}, edits}],
+            },
+            provider,
+          ),
         ),
-      ),
-    ).toMatchObject({reason: 'invalid'});
-    expect(yield* Effect.flip(decodeLspEditEntries({changes: {[native]: edits, [uri]: edits}}, true))).toMatchObject({
-      reason: 'invalid',
-    });
-    for (const alternate of [uri + '?', uri + '#', 'file:///c%3A/Project/source.rs', 'file:///c:/Project%2Fsource.rs'])
-      expect(yield* Effect.flip(decodeLspEditEntries({changes: {[alternate]: edits}}, true))).toMatchObject({
-        reason: 'invalid',
-      });
+      ).toMatchObject({reason: 'invalid'});
+      expect(
+        yield* Effect.flip(decodeLspEditEntries({changes: {[native]: edits, [uri]: edits}}, provider)),
+      ).toMatchObject({reason: 'invalid'});
+      for (const alternate of [uri + '?', uri + '#', EffectString.replace('/src/', '%2Fsrc/')(native)])
+        expect(yield* Effect.flip(decodeLspEditEntries({changes: {[alternate]: edits}}, provider))).toMatchObject({
+          reason: 'invalid',
+        });
+    }
   }),
 );
 

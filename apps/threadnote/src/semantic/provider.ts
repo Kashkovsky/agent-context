@@ -239,16 +239,23 @@ export const windowsProviderFileUri = (spelling: 'escaped-colon' | 'lowercase-dr
     }),
   );
 };
-const WindowsRustFileUri = windowsProviderFileUri('lowercase-drive');
-const navigationSchema = (uri: typeof FileUri | typeof WindowsRustFileUri) => {
+type WindowsReplyProvider = 'rust' | 'python';
+const WindowsReplyFileUris = {
+  rust: windowsProviderFileUri('lowercase-drive'),
+  python: windowsProviderFileUri('escaped-colon'),
+};
+const navigationSchema = (uri: typeof FileUri | ReturnType<typeof windowsProviderFileUri>) => {
   const location = Schema.Struct({...Location.fields, uri});
   const link = Schema.Struct({...LocationLink.fields, targetUri: uri});
   return Schema.NullOr(Schema.Union([location, Schema.Array(location), Schema.Array(link)]));
 };
 const Navigation = navigationSchema(FileUri);
-const WindowsRustNavigation = navigationSchema(WindowsRustFileUri);
-export const decodeLspNavigation = (response: unknown, windowsRust: boolean) =>
-  decode(windowsRust ? WindowsRustNavigation : Navigation, response);
+const WindowsReplyNavigation = {
+  rust: navigationSchema(WindowsReplyFileUris.rust),
+  python: navigationSchema(WindowsReplyFileUris.python),
+};
+export const decodeLspNavigation = (response: unknown, windowsProvider?: WindowsReplyProvider) =>
+  decode(windowsProvider ? WindowsReplyNavigation[windowsProvider] : Navigation, response);
 const workspaceEditSchema = (uri: typeof FileUri | typeof Schema.String) =>
   Schema.Struct({
     changes: Schema.optional(Schema.Record(uri, Schema.Array(TextEdit))),
@@ -262,12 +269,12 @@ const workspaceEditSchema = (uri: typeof FileUri | typeof Schema.String) =>
     ),
   });
 const WorkspaceEdit = workspaceEditSchema(FileUri);
-const WindowsRustWorkspaceEdit = workspaceEditSchema(Schema.String);
+const WindowsReplyWorkspaceEdit = workspaceEditSchema(Schema.String);
 export const decodeLspEditEntries = Effect.fn('semantic.decodeLspEditEntries')(function* (
   raw: unknown,
-  windowsRust: boolean,
+  windowsProvider?: WindowsReplyProvider,
 ) {
-  const edit = yield* Schema.decodeUnknownEffect(windowsRust ? WindowsRustWorkspaceEdit : WorkspaceEdit, {
+  const edit = yield* Schema.decodeUnknownEffect(windowsProvider ? WindowsReplyWorkspaceEdit : WorkspaceEdit, {
     onExcessProperty: 'error',
   })(raw).pipe(Effect.mapError(invalid));
   if (typeof raw !== 'object' || raw === null || (edit.changes !== undefined && edit.documentChanges !== undefined))
@@ -280,7 +287,8 @@ export const decodeLspEditEntries = Effect.fn('semantic.decodeLspEditEntries')(f
       }))
     : EffectArray.map(EffectRecord.toEntries(edit.changes ?? {}), ([uri, edits]) => ({uri, version: null, edits}));
   if (!entries.length || entries.length > 10000) return yield* invalid();
-  if (windowsRust) for (const entry of entries) entry.uri = yield* decode(WindowsRustFileUri, entry.uri);
+  if (windowsProvider)
+    for (const entry of entries) entry.uri = yield* decode(WindowsReplyFileUris[windowsProvider], entry.uri);
   if (new Set(EffectArray.map(entries, entry => entry.uri)).size !== entries.length) return yield* invalid();
   return entries;
 });
@@ -404,7 +412,9 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const windowsRust = options.policy.language === 'rust' && path.sep === '\\';
+  const {language} = options.policy;
+  const windowsReplyProvider =
+    path.sep === '\\' && (language === 'rust' || language === 'python') ? language : undefined;
   const sourceEvidence = yield* SemanticPrivateSourceEvidence;
   const basis = structuredClone(yield* decode(Observation, options.basis));
   const {maxDocuments, maxTextLength, maxTotalTextLength} = yield* decode(
@@ -746,7 +756,7 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
     });
   const checkedLocations = (response: unknown) =>
     Effect.gen(function* () {
-      const decoded = yield* decodeLspNavigation(response, windowsRust);
+      const decoded = yield* decodeLspNavigation(response, windowsReplyProvider);
       const items = decoded === null ? [] : Schema.is(Location)(decoded) ? [decoded] : [...decoded];
       for (const item of items) {
         const target = yield* source('targetUri' in item ? item.targetUri : item.uri);
@@ -1011,7 +1021,7 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
       if (commit) document.delivered = structuredClone(snapshot);
       return structuredClone(delta);
     });
-  const editEntries = (raw: unknown) => decodeLspEditEntries(raw, windowsRust);
+  const editEntries = (raw: unknown) => decodeLspEditEntries(raw, windowsReplyProvider);
   const prepareEdit = (raw: unknown) =>
     Effect.gen(function* () {
       const entries = yield* editEntries(raw);
