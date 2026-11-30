@@ -834,6 +834,13 @@ import('node:child_process').then(esm=>{try{esm.spawn(process.execPath,[]);proce
         );
         const versionCode = EffectArray.join([...prefix, 'json.dump(tuple(sys.version_info), sys.stdout)'], '; ');
         const metadata = {path: [f.root], prefix: f.root, version: [3, 12, 13]};
+        const launcher = protectedMarkers ? 'C:\\Private Root Ω\\python-static' : 'inert-marker';
+        const providerLauncher = protectedMarkers ? 'c:\\Private Root Ω\\python-static' : launcher;
+        const refusedLaunchers = [
+          'd:\\Private Root Ω\\python-static',
+          'c:\\private Root Ω\\python-static',
+          'c:/Private Root Ω/python-static',
+        ];
         const pathsMarker = f.path.join(f.root, 'paths.ok');
         const versionMarker = f.path.join(f.root, 'version.ok');
         if (protectedMarkers) {
@@ -843,20 +850,24 @@ import('node:child_process').then(esm=>{try{esm.spawn(process.execPath,[]);proce
         const identities = protectedMarkers
           ? {paths: statSync(pathsMarker, {bigint: true}), version: statSync(versionMarker, {bigint: true})}
           : undefined;
-        yield* f.fs.writeFileString(bootstrap, pythonProviderBootstrap(metadata, 'inert-marker', f.root, identities));
+        yield* f.fs.writeFileString(bootstrap, pythonProviderBootstrap(metadata, launcher, f.root, identities));
         yield* f.fs.writeFileString(
           server,
           `
 const cp=require('node:child_process');
 const paths=${JSON.stringify(pathCode)},version=${JSON.stringify(versionCode)};
 const options={cwd:process.cwd(),encoding:'utf8',shell:false};
-const a=cp.execFileSync('inert-marker',['-c',paths],options);
-const b=cp.execFileSync('inert-marker',['-I','-c',version],options);
+const launcher=${JSON.stringify(providerLauncher)};
+const a=cp.execFileSync(launcher,['-c',paths],options);
+const b=cp.execFileSync(${JSON.stringify(launcher)},['-I','-c',version],options);
+for(const alternate of ${JSON.stringify(refusedLaunchers)}){
+ let denied=false;try{cp.execFileSync(alternate,['-c',paths],options);}catch{denied=true;}if(!denied)process.exit(67);
+}
 for(const args of [['-c',paths+' '],['-c','"'+paths+'"'],['-B','-c',paths],['-c',version],['-I','-c',paths]]){
- let denied=false;try{cp.execFileSync('inert-marker',args,options);}catch{denied=true;}if(!denied)process.exit(65);
+ let denied=false;try{cp.execFileSync(launcher,args,options);}catch{denied=true;}if(!denied)process.exit(65);
 }
 for(const options of [{encoding:'utf8',shell:true},{encoding:'utf8',shell:false,env:{}},{encoding:'buffer',shell:false}]){
- let denied=false;try{cp.execFileSync('inert-marker',['-c',paths],options);}catch{denied=true;}if(!denied)process.exit(66);
+ let denied=false;try{cp.execFileSync(launcher,['-c',paths],options);}catch{denied=true;}if(!denied)process.exit(66);
 }
 process.stdout.write(JSON.stringify([JSON.parse(a),JSON.parse(b)]));
 `,
@@ -883,7 +894,7 @@ process.stdout.write(JSON.stringify([JSON.parse(a),JSON.parse(b)]));
           yield* f.fs.writeFileString(pathsMarker, 'original marker bytes');
           yield* f.fs.writeFileString(
             bootstrap,
-            pythonProviderBootstrap(metadata, 'inert-marker', f.root, {
+            pythonProviderBootstrap(metadata, launcher, f.root, {
               ...identities,
               paths: {...identities.paths, ino: identities.paths.ino + 1n},
             }),

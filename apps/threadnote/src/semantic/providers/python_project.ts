@@ -80,6 +80,14 @@ export function pythonProviderBootstrap(
     paths: markerProjection(protectedMarkers.paths),
     version: markerProjection(protectedMarkers.version),
   };
+  // The pinned server's Windows URI conversion lowercases only the drive letter.
+  const windowsMarker =
+    markerIdentities && /^[A-Z]:\\/u.test(marker)
+      ? EffectString.toLowerCase(EffectString.slice(0, 1)(marker)) + EffectString.slice(1)(marker)
+      : undefined;
+  const markerMismatch = windowsMarker
+    ? `(command!==marker&&command!==${JSON.stringify(windowsMarker)})`
+    : 'command!==marker';
   return `const cp=require('node:child_process');
 const {createHash}=require('node:crypto');
 const {${markerIdentities ? 'openSync,fstatSync,closeSync,' : ''}writeFileSync}=require('node:fs');
@@ -88,7 +96,7 @@ const {syncBuiltinESMExports}=require('node:module');
 const metadata=${JSON.stringify(metadata)}, marker=${JSON.stringify(marker)}, directory=${JSON.stringify(directory)};
 ${markerIdentities ? `const markerIdentities=${JSON.stringify(markerIdentities)};\n` : ''}const deny=()=>{throw new Error('Static Python profile denies process execution');};
 const probe=(command,args,options)=>{
-  if(command!==marker||!Array.isArray(args)||!options||options.encoding!=='utf8'||options.shell!==false||
+  if(${markerMismatch}||!Array.isArray(args)||!options||options.encoding!=='utf8'||options.shell!==false||
     Reflect.ownKeys(options).some(k=>!['cwd','encoding','shell'].includes(k))||
     !(options.cwd===undefined||typeof options.cwd==='string')||args.some(a=>typeof a!=='string'))return deny();
   let kind;

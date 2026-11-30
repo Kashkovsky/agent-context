@@ -34,7 +34,7 @@ const TYPESCRIPT_SEMANTIC_PROVIDER_SOURCE = 'apps/threadnote/src/semantic/provid
 const SEMANTIC_VERIFIER_SOURCE = 'apps/threadnote/src/semantic/readiness_jobs.ts';
 const PYTHON_PROJECT_SOURCE = 'apps/threadnote/src/semantic/providers/python_project.ts';
 const WINDOWS_PROVIDER_SCRATCH_SOURCE = 'apps/threadnote/src/semantic/providers/windows_scratch.ts';
-const PYTHON_CAPSULE_SHA256 = '5ab754fcb4b17d6af3f9a04274a8da38caa9e9643ca57c188f5f673b3d7d4abf';
+const PYTHON_CAPSULE_SHA256 = 'b7764ab7e86b453e41046a4fd3e147b26f638c0fee3624be4f43cfc8cf5b8fac';
 // Bind marker allocation, descriptor identities, preload publication and retained readback.
 const PYTHON_WINDOWS_PUBLISHER_SHA256 = 'f63be134b8e9d5648fd92b66b4e7284937400781a81d3e47883c375d7932ee54';
 // Bind the complete project declaration, including path acquisition, publication and launch.
