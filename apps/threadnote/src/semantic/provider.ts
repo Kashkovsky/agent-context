@@ -1452,13 +1452,14 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
             );
             if (retainedBytes > Math.min(8 * 1024 * 1024, maxTotalTextLength * 3))
               return yield* LspFault.make({code: 'capacity'});
-            // The pinned JDT rename returns no document versions, including after source synchronization.
+            // Pinned JDT rename edits have no versions. Mixed discovery still needs closed-source synchronization.
             if (
+              round === 0 &&
               operation === 'rename' &&
               options.policy.language === 'java' &&
               fixed.view.kind === 'overlay' &&
               options.policy.editSourceQualification === 'immutable-provider-input-v1' &&
-              EffectArray.some(
+              EffectArray.every(
                 discovered,
                 entry =>
                   entry.version === null && typeof documents.get(entry.uri)?.observation.documentVersion === 'number',

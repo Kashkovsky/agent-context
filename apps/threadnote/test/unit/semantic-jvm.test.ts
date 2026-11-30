@@ -1990,56 +1990,69 @@ describe('Java session source targets', () => {
 });
 
 describe('Java immutable prepared source qualification', () => {
-  for (const closed of [true, false]) {
-    effectIt.effect(`qualifies sealed closed input and refuses unversioned owned buffers: ${closed}`, () =>
+  for (const discovery of ['closed', 'owned', 'mixed'] as const) {
+    effectIt.effect(`qualifies sealed closed input and refuses unversioned owned buffers: ${discovery}`, () =>
       Effect.gen(function* () {
         const f = yield* preparedSessionFixture();
-        const target = closed ? f.uris['Included.java'] : f.uris['Main.java'];
+        const target = f.uris['Included.java'];
+        const closedChanges = {
+          [target]: [{range: {start: {line: 0, character: 6}, end: {line: 0, character: 14}}, newText: 'Next'}],
+        };
+        const ownedChanges = {
+          [f.uris['Main.java']]: [
+            {range: {start: {line: 0, character: 6}, end: {line: 0, character: 10}}, newText: 'Next'},
+          ],
+        };
         const edit = {
-          changes: {
-            [target]: [
-              {range: {start: {line: 0, character: 6}, end: {line: 0, character: closed ? 14 : 10}}, newText: 'Next'},
-            ],
-            ...(closed
-              ? {}
-              : {
-                  [f.uris['Included.java']]: [
-                    {range: {start: {line: 0, character: 6}, end: {line: 0, character: 14}}, newText: 'Next'},
-                  ],
-                }),
-          },
+          changes:
+            discovery === 'closed'
+              ? closedChanges
+              : discovery === 'owned'
+                ? ownedChanges
+                : {...ownedChanges, ...closedChanges},
         };
         const captures: string[] = [];
-        const made = yield* f.create(edit, options => {
-          Reflect.set(options, 'captureEditSource', (uri: string) =>
-            Effect.gen(function* () {
-              captures.push(uri);
-              const file = yield* f.path.fromFileUrl(new URL(uri));
-              const bytes = yield* f.fs.readFile(file);
-              return {
-                uri,
-                text: new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes),
-                content: sha256HexSync(bytes),
-                identity: file,
-              };
+        let renameRequests = 0;
+        const made = yield* f.create(
+          edit,
+          options => {
+            Reflect.set(options, 'captureEditSource', (uri: string) =>
+              Effect.gen(function* () {
+                captures.push(uri);
+                const file = yield* f.path.fromFileUrl(new URL(uri));
+                const bytes = yield* f.fs.readFile(file);
+                return {
+                  uri,
+                  text: new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes),
+                  content: sha256HexSync(bytes),
+                  identity: file,
+                };
+              }),
+            );
+          },
+          method =>
+            Effect.sync(() => {
+              if (method === 'textDocument/rename' && ++renameRequests === 2 && discovery === 'mixed')
+                edit.changes = closedChanges;
             }),
-          );
-        });
+        );
         expect(made.result._tag).toBe('Success');
         if (made.result._tag !== 'Success') return;
         const session = made.result.value;
         const view = yield* session.upsert(f.basis, f.texts['Main.java'], 'java', 1000);
         const result = yield* Effect.exit(session.prepare('rename', view, {line: 0, character: 15}, 'Next', 1000));
+        const closed = discovery !== 'owned';
         expect(result._tag).toBe(closed ? 'Success' : 'Failure');
+        expect(renameRequests).toBe(closed ? 2 : 1);
         if (!closed && result._tag === 'Failure') {
           expect(result.cause.reasons).toEqual([
             expect.objectContaining({error: expect.objectContaining({_tag: 'SemanticSessionFault', reason: 'stale'})}),
           ]);
-          expect(EffectArray.filter(made.calls, call => call.method === 'textDocument/rename')).toHaveLength(1);
           expect(captures).toEqual([]);
           expect(yield* session.observation(view.uri)).toEqual(view);
         }
-        if (closed && result._tag === 'Success')
+        if (closed && result._tag === 'Success') {
+          expect(captures).toContain(target);
           expect(result.value).toMatchObject({
             status: 'ok',
             evidence: {observation: {...view, projectEpoch: 1}},
@@ -2050,6 +2063,7 @@ describe('Java immutable prepared source qualification', () => {
               },
             ],
           });
+        }
       }).pipe(Effect.provide(Layer.merge(BunServices.layer, cryptoLayer))),
     );
   }
