@@ -1992,6 +1992,11 @@ it('uses native Windows paths and selects each Go and Rust host pin', () => {
   expect(rust.CARGO_NET_OFFLINE).toBe('true');
   const target = vi.spyOn(nativePlatform, 'runtimeNativePlatformTarget');
   try {
+    target.mockReturnValue('linux-x64-baseline');
+    const linuxX64Pins = goRuntimePinsForHost();
+    expect(linuxX64Pins).toBeDefined();
+    target.mockReturnValue('linux-x64-baseline-musl');
+    expect(goRuntimePinsForHost()).toBe(linuxX64Pins);
     target.mockReturnValue('windows-x64-baseline');
     expect(goRuntimePinsForHost()).toEqual({
       provider: 'gopls',

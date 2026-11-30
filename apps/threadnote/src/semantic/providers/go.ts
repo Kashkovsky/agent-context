@@ -58,7 +58,7 @@ export function goRuntimePinsForHost() {
   const target = runtimeNativePlatformTarget();
   if (target === 'darwin-x64') return darwinX64GoRuntimePins;
   if (target === 'linux-arm64' || target === 'linux-arm64-musl') return linuxArm64GoRuntimePins;
-  if (target === 'linux-x64-baseline') return linuxX64GoRuntimePins;
+  if (target === 'linux-x64-baseline' || target === 'linux-x64-baseline-musl') return linuxX64GoRuntimePins;
   if (target === 'windows-x64-baseline') return windowsX64GoRuntimePins;
   if (target === 'windows-arm64') return windowsArm64GoRuntimePins;
   return target === 'darwin-arm64' ? darwinArm64GoRuntimePins : undefined;
