@@ -634,11 +634,14 @@ it.effect.skipIf(process.platform === 'win32')(
     ),
 );
 
-it.effect.skipIf(process.platform === 'win32')('closes a saved Java proposal with the current initiating target', () =>
+const proveSavedProposalClosure = (language: 'java' | 'go') =>
   Effect.gen(function* () {
     const f = yield* fixture;
-    const text = 'class Target {}';
-    const targets = yield* Effect.forEach(['A.java', 'B.java'], name =>
+    const isJava = language === 'java';
+    const text = isJava ? 'class Target {}' : 'type Target struct{}';
+    const names = isJava ? ['A.java', 'B.java'] : ['a.go', 'b.go'];
+    const start = isJava ? 6 : 5;
+    const targets = yield* Effect.forEach(names, name =>
       Effect.gen(function* () {
         const file = f.path.join(f.request.callerCwd, name);
         yield* f.fs.writeFileString(file, text);
@@ -652,7 +655,9 @@ it.effect.skipIf(process.platform === 'win32')('closes a saved Java proposal wit
           uri: canonicalFileUri((yield* f.path.toFileUrl(file)).href),
           configuration: sha256HexSync('configuration'),
           toolchain: sha256HexSync('tools'),
-          provider: {id: 'jdtls', version: '1.63.0-SNAPSHOT', generation: 1},
+          provider: isJava
+            ? {id: 'jdtls', version: '1.63.0-SNAPSHOT', generation: 1}
+            : {id: 'gopls', version: 'v0.24.0', generation: 1},
           view: {kind: 'disk', id: 'disk', owner: 'test', epoch: 0},
           content: sha256HexSync(text),
           documentVersion: null,
@@ -661,7 +666,9 @@ it.effect.skipIf(process.platform === 'win32')('closes a saved Java proposal wit
         return {
           observation,
           beforeText: text,
-          edits: [{range: {start: {line: 0, character: 6}, end: {line: 0, character: 12}}, newText: 'Renamed'}],
+          edits: [
+            {range: {start: {line: 0, character: start}, end: {line: 0, character: start + 6}}, newText: 'Renamed'},
+          ],
           precondition: {
             sourceKind: 'disk',
             rawDigest: observation.content,
@@ -675,6 +682,8 @@ it.effect.skipIf(process.platform === 'win32')('closes a saved Java proposal wit
     );
     const [initiating, other] = targets;
     const observed = initiating.observation;
+    const closingOrder = [other.observation.uri, observed.uri];
+    const publicOrder = isJava ? closingOrder : [observed.uri, ...closingOrder];
     const observations: string[] = [];
     let files = targets;
     let rejectInitiating = false;
@@ -727,7 +736,7 @@ it.effect.skipIf(process.platform === 'win32')('closes a saved Java proposal wit
         action: 'prepare',
         project: f.worktree,
         uri: observed.uri,
-        language: 'java',
+        language,
         operation: 'rename',
         position: {line: 0, character: 8},
         newName: 'Renamed',
@@ -741,7 +750,7 @@ it.effect.skipIf(process.platform === 'win32')('closes a saved Java proposal wit
       applicable: false,
       writerAuthorityRequired: true,
     });
-    expect(observations).toEqual([other.observation.uri, observed.uri]);
+    expect(observations).toEqual(publicOrder);
 
     observations.length = 0;
     const preflight = {...status, action: 'preflight' as const};
@@ -750,21 +759,21 @@ it.effect.skipIf(process.platform === 'win32')('closes a saved Java proposal wit
       applicable: false,
       writerAuthorityRequired: true,
     });
-    expect(observations).toEqual([other.observation.uri, observed.uri]);
+    expect(observations).toEqual(publicOrder);
 
     const resolve = {...status, action: 'resolve-for-writer' as const};
     observations.length = 0;
     expect(yield* changes.execute(resolve)).toMatchObject({status: 'writer-proposal'});
-    expect(observations).toEqual([other.observation.uri, observed.uri]);
+    expect(observations).toEqual(closingOrder);
 
     observations.length = 0;
-    const initiatingFile = f.path.join(f.request.callerCwd, 'A.java');
+    const initiatingFile = f.path.join(f.request.callerCwd, names[0]);
     yield* f.fs.chmod(initiatingFile, 0o400);
     expect(yield* changes.execute(preflight)).toMatchObject({
       status: 'conflict',
       conflicts: [{uri: observed.uri, reason: 'readonly'}],
     });
-    expect(observations).toEqual([other.observation.uri, observed.uri]);
+    expect(observations).toEqual(closingOrder);
     yield* f.fs.chmod(initiatingFile, 0o600);
 
     observations.length = 0;
@@ -776,28 +785,43 @@ it.effect.skipIf(process.platform === 'win32')('closes a saved Java proposal wit
         {uri: observed.uri, reason: 'view-stale'},
       ],
     });
-    expect(observations).toEqual([other.observation.uri, observed.uri, observed.uri]);
+    expect(observations).toEqual(isJava ? [...closingOrder, observed.uri] : publicOrder);
+    observations.length = 0;
+    expect(yield* changes.execute(resolve)).toMatchObject({status: 'stale'});
+    expect(observations).toEqual([...closingOrder, observed.uri]);
 
     rejectInitiating = false;
     files = [other];
     const absent = yield* prepare;
     observations.length = 0;
     expect(yield* changes.execute({...status, handle: absent.handle})).toMatchObject({status: 'ok'});
-    expect(observations).toEqual([other.observation.uri, observed.uri]);
+    expect(observations).toEqual(closingOrder);
+    observations.length = 0;
+    expect(yield* changes.execute({...resolve, handle: absent.handle})).toMatchObject({status: 'writer-proposal'});
+    expect(observations).toEqual(closingOrder);
 
-    yield* f.fs.writeFileString(f.path.join(f.request.callerCwd, 'B.java'), 'Changed');
+    yield* f.fs.writeFileString(f.path.join(f.request.callerCwd, names[1]), 'Changed');
     expect(yield* changes.execute(status)).toMatchObject({
       status: 'stale',
       conflicts: [{uri: other.observation.uri, reason: 'source-changed'}],
     });
+    expect(yield* changes.execute(resolve)).toMatchObject({status: 'stale'});
     yield* TestClock.adjust(semanticProposalStoreLimits.ttlMilliseconds);
     observations.length = 0;
     expect(yield* changes.execute(status)).toMatchObject({status: 'stale'});
+    expect(yield* changes.execute(resolve)).toMatchObject({status: 'stale'});
     expect(observations).toEqual([]);
   }).pipe(
     // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Narrow private-profile, proposal and coordinator test.
     Effect.provide(io),
-  ),
+  );
+
+it.effect.skipIf(process.platform === 'win32')('closes a saved Java proposal with the current initiating target', () =>
+  proveSavedProposalClosure('java'),
+);
+it.effect.skipIf(process.platform === 'win32')(
+  'reuses the current Go initiating target only for private writer resolution',
+  () => proveSavedProposalClosure('go'),
 );
 
 it.effect('retains every ordered raw resource effect, refuses the whole preflight and rejects escaped targets', () =>

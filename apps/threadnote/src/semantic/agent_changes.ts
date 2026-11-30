@@ -721,7 +721,10 @@ export const makeSemanticAgentChanges = Effect.fn('semantic.agentChanges')(funct
       const targets = retained.proposal.targets;
       const windowsNativeTypeScript =
         Native.runtimePlatform === 'win32' && initiatingView.provider.id === 'typescript-native';
-      const canCloseWithTarget = initiatingView.provider.id === 'jdtls' || windowsNativeTypeScript;
+      const canCloseWithTarget =
+        initiatingView.provider.id === 'jdtls' ||
+        windowsNativeTypeScript ||
+        (initiatingView.provider.id === 'gopls' && request.action === 'resolve-for-writer');
       const closingTarget =
         canCloseWithTarget && initiatingView.view.kind === 'disk'
           ? Option.getOrUndefined(
