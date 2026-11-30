@@ -63,6 +63,26 @@ const mermaid = text().check(
     isNativeMermaidDiagram(value) ? undefined : 'Use a supported raw Mermaid declaration without fences.',
   ),
 );
+export const NativeCloseoutWatchWorkSchema = Schema.Struct({
+  eventId: text(384),
+  status: Schema.Literals(['open', 'blocked']),
+  reason: text(1024),
+  evidence: text(2048),
+  event: Schema.Struct({
+    sequence: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+    id: text(384),
+    source: Schema.Literals(['comments', 'reviews', 'threads', 'checks', 'statuses', 'watch']),
+    kind: text(64),
+    key: text(256),
+    version: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+    url: Schema.optionalKey(text(2048)),
+    head: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u))),
+    at: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    removed: Schema.Boolean,
+    ready: Schema.optionalKey(Schema.Literal(false)),
+  }),
+  at: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
 export const NativeCloseoutProposalSchema = Schema.Struct({
   architecture: Schema.Struct({
     summary: text(),
@@ -88,30 +108,8 @@ export const NativeCloseoutProposalSchema = Schema.Struct({
   ).check(Schema.isBetweenLength(1, 128)),
   scenarios: Schema.Array(Schema.Struct({id, evidence: text()})).check(Schema.isMaxLength(256)),
   behaviorVerification: Schema.optionalKey(text()),
-  watchWork: Schema.optionalKey(
-    Schema.Array(
-      Schema.Struct({
-        eventId: text(384),
-        status: Schema.Literals(['open', 'blocked']),
-        reason: text(1024),
-        evidence: text(2048),
-        event: Schema.Struct({
-          sequence: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
-          id: text(384),
-          source: Schema.Literals(['comments', 'reviews', 'threads', 'checks', 'statuses', 'watch']),
-          kind: text(64),
-          key: text(256),
-          version: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
-          url: Schema.optionalKey(text(2048)),
-          head: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u))),
-          at: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-          removed: Schema.Boolean,
-          ready: Schema.optionalKey(Schema.Literal(false)),
-        }),
-        at: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-      }),
-    ).check(Schema.isMaxLength(128)),
-  ),
+  watchWork: Schema.optionalKey(Schema.Array(NativeCloseoutWatchWorkSchema).check(Schema.isMaxLength(128))),
+  watchWorkIncomplete: Schema.optionalKey(Schema.Literal(true)),
   decisions: Schema.Array(Schema.Struct({id, implemented: text(), rationale: text()})).check(Schema.isMaxLength(64)),
 });
 export type NativeCloseoutProposal = typeof NativeCloseoutProposalSchema.Type;
@@ -266,7 +264,8 @@ export function prepareNativeCloseout(
     );
     // When the PR merged above this phase's reviewed head, the record names both ends of that range.
     const delivery = state.phases[phase.id]?.delivery;
-    const mergedHead = delivery?.pr?.state === 'merged' ? delivery.watch?.headSha : undefined;
+    const mergedHead =
+      delivery?.pr?.state === 'merged' ? (delivery.mergedSource?.headSha ?? delivery.watch?.headSha) : undefined;
     return {
       ...evidence,
       acceptance: EffectArray.map(phase.acceptanceCriteria, criterion => {
@@ -326,7 +325,7 @@ export function prepareNativeCloseout(
   const titleFor = (suffix: string) =>
     Effect.pipe(plan.title, EffectString.slice(0, 256 - suffix.length), EffectString.replace(/[\uD800-\uDBFF]$/u, '')) +
     suffix;
-  const architectureDocument = (dataFlowSuffix: string) =>
+  const architectureDocument = (dataFlowSuffix: string, watchWork: string) =>
     createNativeDocument({
       kind: 'architecture-current',
       title: titleFor(' — Implemented architecture'),
@@ -342,23 +341,11 @@ export function prepareNativeCloseout(
           '\n\nDeviations\n' +
           lines(proposal.architecture.deviations) +
           '\n\nRetained unresolved PR watch work\n' +
-          json(proposal.watchWork ?? []),
+          watchWork,
         ...(proposal.architecture.diagram === undefined ? {} : {diagram: proposal.architecture.diagram}),
         'data-flow': 'Source references\n' + lines(proposal.architecture.codeRefs) + dataFlowSuffix,
       },
     });
-  // The rows replace the `[]` placeholder, so they may use the room it leaves plus its own 2 bytes.
-  const changeRows =
-    actualChanges === undefined
-      ? undefined
-      : actualChangeRows(
-          state,
-          actualChanges,
-          nativeDocumentRenderLimitBytes +
-            2 -
-            utf8Bytes(renderNativeDocument(architectureDocument(actualChangesHeading + '[]'))),
-        );
-  const architecture = architectureDocument(changeRows ? actualChangesHeading + json(changeRows) : '');
   // Separate documents preserve complete original decisions; any individual overflow rejects before mutation.
   const decisionDocuments = EffectArray.map(decisions, item =>
     createNativeDocument({
@@ -401,48 +388,83 @@ export function prepareNativeCloseout(
           },
         })
       : undefined;
-  const handoff = createNativeDocument({
-    kind: 'handoff',
-    title: titleFor(' — Closeout handoff'),
-    sections: {
-      task:
-        'Feature: ' +
-        plan.title +
-        '\n\n' +
-        plan.objective +
-        '\n\nPlan document hash: ' +
-        state.plan.source.documentHash,
-      verification:
-        'Architecture verification\n' +
-        proposal.architectureVerification +
-        '\n\nCombined checks\n' +
-        json(proposal.combinedChecks) +
-        '\n\nPhase acceptance evidence\n' +
-        json(phaseEvidence) +
-        (waivers.length
-          ? '\n\nAudited waivers\n' +
-            json(
-              EffectArray.map(waivers, ({id, gate, phaseId, tree, reason, userAuthority}) => ({
-                gate,
-                phaseId,
-                tree,
-                reason,
-                userAuthority,
-                coversDeliveredTree: state.phases[phaseId]?.validation?.waiverId === id,
-              })),
-            )
-          : ''),
-      blockers:
-        'Unknowns\n' +
-        lines(proposal.architecture.unknowns) +
-        '\n\nDeviations\n' +
-        lines(proposal.architecture.deviations) +
-        '\n\nRetained unresolved PR watch work\n' +
-        json(proposal.watchWork ?? []),
-      'next-step':
-        'Application must verify current source and ready roots, then publish the admitted documents and retire only owned working artifacts.',
-    },
-  });
+  const handoffDocument = (watchWork: string) =>
+    createNativeDocument({
+      kind: 'handoff',
+      title: titleFor(' — Closeout handoff'),
+      sections: {
+        task:
+          'Feature: ' +
+          plan.title +
+          '\n\n' +
+          plan.objective +
+          '\n\nPlan document hash: ' +
+          state.plan.source.documentHash,
+        verification:
+          'Architecture verification\n' +
+          proposal.architectureVerification +
+          '\n\nCombined checks\n' +
+          json(proposal.combinedChecks) +
+          '\n\nPhase acceptance evidence\n' +
+          json(phaseEvidence) +
+          (waivers.length
+            ? '\n\nAudited waivers\n' +
+              json(
+                EffectArray.map(waivers, ({id, gate, phaseId, tree, reason, userAuthority}) => ({
+                  gate,
+                  phaseId,
+                  tree,
+                  reason,
+                  userAuthority,
+                  coversDeliveredTree: state.phases[phaseId]?.validation?.waiverId === id,
+                })),
+              )
+            : ''),
+        blockers:
+          'Unknowns\n' +
+          lines(proposal.architecture.unknowns) +
+          '\n\nDeviations\n' +
+          lines(proposal.architecture.deviations) +
+          '\n\nRetained unresolved PR watch work\n' +
+          watchWork,
+        'next-step':
+          'Application must verify current source and ready roots, then publish the admitted documents and retire only owned working artifacts.',
+      },
+    });
+  const documentsFor = (watchWork: string) => {
+    // The rows replace the `[]` placeholder, so they may use the room it leaves plus its own 2 bytes.
+    const changeRows =
+      actualChanges === undefined
+        ? undefined
+        : actualChangeRows(
+            state,
+            actualChanges,
+            nativeDocumentRenderLimitBytes +
+              2 -
+              utf8Bytes(renderNativeDocument(architectureDocument(actualChangesHeading + '[]', watchWork))),
+          );
+    const architecture = architectureDocument(changeRows ? actualChangesHeading + json(changeRows) : '', watchWork);
+    return {architecture, handoff: handoffDocument(watchWork), changeRows};
+  };
+  const coverageNote =
+    '\n\nSome watch work could not be included. Read available records through their original watch routes.';
+  const optionalWatchWork = proposal.watchWork?.length || proposal.watchWorkIncomplete;
+  const watchDocuments = () => {
+    if (optionalWatchWork) {
+      const work = json(proposal.watchWork ?? []) + (proposal.watchWorkIncomplete ? coverageNote : '');
+      try {
+        return documentsFor(work);
+      } catch {
+        try {
+          return documentsFor('[]' + coverageNote);
+        } catch {
+          // Render the semantic proposal without optional watch evidence.
+        }
+      }
+    }
+    return documentsFor('[]');
+  };
+  const {architecture, handoff, changeRows} = watchDocuments();
   return freeze(
     structuredClone({
       format: 'threadnote-native-closeout-admission' as const,

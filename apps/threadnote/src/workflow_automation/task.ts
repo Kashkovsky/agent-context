@@ -125,7 +125,9 @@ const canonicalPhaseWatchProof = (
     receipt.pr.headSha !== proof.head ||
     receipt.pr.branch !== phase.branch ||
     !receipt.watch ||
-    (receipt.pr.state === 'open' ? receipt.watch.state !== 'active' : receipt.watch.state !== 'terminal') ||
+    (receipt.pr.state === 'open' || receipt.mergedSource
+      ? receipt.watch.state !== 'active'
+      : receipt.watch.state !== 'terminal') ||
     receipt.watch.prUrl !== receipt.pr.url ||
     (receipt.pr.state === 'open' && receipt.watch.headSha !== proof.head) ||
     receipt.watch.consumerKind !== 'orchestrator' ||
@@ -172,7 +174,8 @@ const historicalPhaseProof = (
   phaseId: string,
 ) => {
   const proof = stored.state.cycle?.state.phases[phaseId];
-  return proof?.status === 'published' && proof.delivery?.pr?.state === 'open'
+  return (proof?.status === 'published' && proof.delivery?.pr?.state === 'open') ||
+    (proof?.status === 'merged' && proof.delivery?.mergedSource)
     ? canonicalPhaseWatchProof(stored, phaseId, proof)
     : undefined;
 };
@@ -201,8 +204,14 @@ const discoverHistoricalWatches = (
         ['rev-parse', '--verify', '--end-of-options', `refs/heads/${phase.branch}^{tree}`],
         checkout,
       );
-      if (branchHead !== candidate.sourceHead || branchTree !== candidate.sourceTree) continue;
-      const watch = yield* readNativeWatch(config, candidate.watchId);
+      if (
+        !candidate.delivery.mergedSource &&
+        (branchHead !== candidate.sourceHead || branchTree !== candidate.sourceTree)
+      )
+        continue;
+      const watch = yield* candidate.delivery.mergedSource
+        ? readNativeWatch(config, candidate.watchId).pipe(Effect.orElseSucceed(() => undefined))
+        : readNativeWatch(config, candidate.watchId);
       const consumer = watch?.envelope.state.consumer;
       const notification = watch?.envelope.notification;
       const activeOpenWatch =
@@ -214,8 +223,9 @@ const discoverHistoricalWatches = (
       if (
         !watch ||
         watch.envelope.state.pr !== candidate.prUrl ||
-        (!activeOpenWatch && !terminalMergedWatch) ||
-        watch.envelope.state.head !== candidate.sourceHead ||
+        (!candidate.delivery.mergedSource && !activeOpenWatch && !terminalMergedWatch) ||
+        (watch.envelope.state.head !== candidate.sourceHead &&
+          watch.envelope.state.head !== candidate.delivery.mergedSource?.headSha) ||
         !consumer ||
         consumer.id !== candidate.consumerId ||
         !notification ||
@@ -330,7 +340,8 @@ export const readNativeTaskNoticeView = (config: RuntimeConfig, input: unknown) 
         candidates,
         item =>
           state.pr === item.prUrl &&
-          (item.delivery.pr?.state !== 'merged' ||
+          (item.delivery.mergedSource !== undefined ||
+            item.delivery.pr?.state !== 'merged' ||
             (state.prState === 'merged' && state.head === item.delivery.watch?.headSha)),
       ),
     );
