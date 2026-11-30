@@ -662,6 +662,10 @@ it.skipIf(!supported)(
       stderr = new Response(provider.stderr).text();
     void stdout.catch(() => undefined);
     void stderr.catch(() => undefined);
+    const failures: unknown[] = [];
+    let first: ReturnType<typeof runtimeObserveOwnedProviderTree> | undefined;
+    let last: typeof first;
+    let stage = 'wait-resource-ready';
     try {
       await until(
         () => {
@@ -670,6 +674,7 @@ it.skipIf(!supported)(
         },
         text => text === 'RESOURCE_READY',
       );
+      stage = 'sample-live-resources';
       expect(() => Reflect.apply(runtimeObserveOwnedProviderResources, undefined, [Object.freeze({})])).toThrow();
       const live = runtimeObserveOwnedProviderResources(provider.handle);
       expect(live.state).toBe('known');
@@ -678,16 +683,19 @@ it.skipIf(!supported)(
       expect(live.currentRssBytes).toBeGreaterThan(0);
       expect(live.peakRssUpperBoundBytes).toBeGreaterThanOrEqual(live.currentRssBytes);
       expect(live.peakRssUpperBoundBytes).toBeGreaterThanOrEqual(32 * 1024 * 1024);
+      stage = 'finish-stdio';
       await provider.write(new Uint8Array([1]));
       await provider.closeInput();
       await stdout;
       expect(await stderr).toBe('');
+      stage = 'wait-job-drain';
       const final = await until(
         () => runtimeObserveOwnedProviderTree(provider.handle),
         value => value.state === 'drained',
       );
       expect(final.leaderExitCode).toBe(0);
       expect(final.stdioClosed).toBe(true);
+      stage = 'sample-terminal-resources';
       const terminal = runtimeObserveOwnedProviderResources(provider.handle);
       // Windows captures the complete Job tree, which can hold a console host beside the original process.
       expect(terminal).toMatchObject({
@@ -698,12 +706,36 @@ it.skipIf(!supported)(
       if (terminal.state === 'known') expect(terminal.capturedProcesses).toBeGreaterThanOrEqual(1);
       if (terminal.state !== 'known') throw new Error('Original terminal peak was not retained');
       expect(terminal.peakRssUpperBoundBytes).toBeGreaterThanOrEqual(live.peakRssUpperBoundBytes);
+      stage = 'close-owner';
       runtimeCloseOwnedProviderTree(provider.handle);
       expect(runtimeObserveOwnedProviderResources(provider.handle)).toEqual(terminal);
+      stage = 'complete';
+    } catch (error) {
+      failures.push(error);
     } finally {
-      await stop(provider);
-      await stdout;
-      await stderr;
+      try {
+        await stop(provider, observation => {
+          first ??= observation;
+          last = observation;
+        });
+        await stdout;
+        await stderr;
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length) {
+      const summary = (observation: typeof first) =>
+        observation === undefined
+          ? null
+          : {state: observation.state, stdioClosed: observation.stdioClosed, lossCategory: observation.lossCategory};
+      // Vitest reports the aggregate members, so include the bounded context as a member.
+      failures.push(
+        new Error(
+          `Native provider RSS fixture: ${JSON.stringify({stage, first: summary(first), last: summary(last)})}`,
+        ),
+      );
+      throw new AggregateError(failures);
     }
   },
 );
