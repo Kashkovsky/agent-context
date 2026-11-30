@@ -101,7 +101,7 @@ export interface SemanticSession {
     language: SemanticLanguage,
     milliseconds: number,
   ) => Effect.Effect<Observation, unknown>;
-  /** Host-only proof for an immediate checked read. This path can never synchronize a document. */
+  /** Host-only attachment for an immediate checked read. New or changed documents use ordinary synchronization. */
   readonly upsertForSavedDiskQuery?: SemanticSession['upsert'];
   readonly query: (
     operation: SemanticQuery,
@@ -1723,6 +1723,7 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
   };
   return {
     upsert,
+    /** Confirm the exact saved attachment under the mutation permit. This path never sends a provider message. */
     reuseAttachedDisk: (
       observation: Observation,
       text: string,
