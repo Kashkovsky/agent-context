@@ -1,8 +1,10 @@
-import {mkdtempSync, mkdirSync, rmSync, statSync, utimesSync, writeFileSync, realpathSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, realpathSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {it as effectIt} from '@effect/vitest';
+import {Effect} from 'effect';
 import {afterEach, expect, it} from 'vitest';
-import {semanticCandidateMetadata} from '../../src/semantic/candidate_fence.js';
+import {makeSemanticCandidateFence, semanticCandidateMetadata} from '../../src/semantic/candidate_fence.js';
 
 // The fence is synchronous host file metadata, so this is a plain operating-system file test.
 const roots: string[] = [];
@@ -46,3 +48,81 @@ it('does not fence a native SDK with Git metadata that may reference files outsi
   writeFileSync(join(sdk, '.git'), 'gitdir: ../external');
   expect(semanticCandidateMetadata(f.candidateRoots, sdk)).toBeUndefined();
 });
+
+effectIt.effect('reuses Java verification while candidate metadata stays unchanged', () =>
+  Effect.gen(function* () {
+    const f = fixture();
+    const projectSdk = join(f.root, 'project-sdk');
+    mkdirSync(projectSdk);
+    const candidate = {
+      runtimeCandidate: {
+        serverDirectory: f.candidateRoots[0],
+        serverTreeDigest: 'server',
+        runtimeJavaHome: f.candidateRoots[1],
+        runtimeSdkDigest: 'runtime',
+        projectJavaHome: projectSdk,
+        projectSdkDigest: 'project',
+      },
+      environments: [],
+    };
+    let proofs = 0;
+    const verifyCurrent = yield* makeSemanticCandidateFence(candidate, 'jdtls', () =>
+      Effect.sync(() => {
+        proofs++;
+      }),
+    );
+    const verify = () =>
+      verifyCurrent(
+        () =>
+          Effect.sync(() => {
+            proofs++;
+          }),
+        Effect.void,
+      );
+    expect(proofs).toBe(1);
+    yield* verify();
+    expect(proofs).toBe(1);
+    writeFileSync(join(projectSdk, 'changed'), 'candidate changed');
+    yield* verify();
+    expect(proofs).toBe(2);
+    yield* verify();
+    expect(proofs).toBe(2);
+  }),
+);
+
+effectIt.effect.skipIf(process.platform === 'win32')(
+  'does not reuse Java verification for a root behind a symlink ancestor',
+  () =>
+    Effect.gen(function* () {
+      const f = fixture();
+      const alias = join(f.root, 'alias');
+      symlinkSync(f.root, alias, 'dir');
+      const aliasedProjectSdk = join(alias, 'sdk');
+      const candidate = {
+        runtimeCandidate: {
+          serverDirectory: f.candidateRoots[0],
+          serverTreeDigest: 'server',
+          runtimeJavaHome: f.candidateRoots[1],
+          runtimeSdkDigest: 'runtime',
+          projectJavaHome: aliasedProjectSdk,
+          projectSdkDigest: 'project',
+        },
+        environments: [],
+      };
+      let proofs = 0;
+      const verifyCurrent = yield* makeSemanticCandidateFence(candidate, 'jdtls', () =>
+        Effect.sync(() => {
+          proofs++;
+        }),
+      );
+      expect(semanticCandidateMetadata([aliasedProjectSdk], undefined, true)).toBeUndefined();
+      yield* verifyCurrent(
+        () =>
+          Effect.sync(() => {
+            proofs++;
+          }),
+        Effect.void,
+      );
+      expect(proofs).toBe(2);
+    }),
+);

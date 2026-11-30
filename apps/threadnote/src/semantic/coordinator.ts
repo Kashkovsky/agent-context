@@ -638,10 +638,10 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             const verifyCurrent = yield* makeSemanticCandidateFence(candidate, providerId, () =>
               verifyCandidate(candidate, providerId, true),
             );
+            const failStartup = Effect.onError(startupBinding.failed);
             if (control) yield* control.stage('preparing-project');
             diskBasis = yield* configurationBasis(providerId, worktree, startupBinding);
-            const windowsOwner = {wireState, unknown: startupBinding.cleanupUnknown};
-            const projectScope = {project, worktree, windowsOwner};
+            const projectScope = {project, worktree, windowsOwner: {wireState, unknown: startupBinding.cleanupUnknown}};
             const pythonProject =
               selected && 'runtime' in candidate
                 ? yield* makePythonProject({
@@ -701,7 +701,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             });
             const verify = candidateCurrent.pipe(
               Effect.andThen(projectOptions?.verify ?? Effect.void),
-              Effect.onError(startupBinding.failed),
+              failStartup,
               Effect.provideService(FileSystem.FileSystem, fs),
               Effect.provideService(Path.Path, path),
               Effect.provideService(SecureRandom.SecureRandom, crypto),
@@ -714,7 +714,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               Schema.is(NativeTypeScriptHostCandidate)(candidate)
                 ? (mode: SemanticVerificationPairMode) =>
                     verifyCurrent(() => sdkVerification.withPermit(verifySelectedPair(candidate, mode))).pipe(
-                      Effect.onError(startupBinding.failed),
+                      failStartup,
                     )
                 : undefined;
             const captureEditSource = sources
@@ -749,7 +749,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                   Effect.provideService(SemanticJavaRuntimeVerifier, runtime =>
                     sha256HexSync(JSON.stringify(runtime)) !== sha256HexSync(JSON.stringify(candidate.runtimeCandidate))
                       ? Effect.fail(LspFault.make({code: 'rejected'}))
-                      : verifyCandidate(candidate, providerId).pipe(Effect.onError(startupBinding.failed)),
+                      : verifyCurrent(() => verifyJavaSemanticCandidate(candidate), Effect.void).pipe(failStartup),
                   ),
                 );
                 api = java.api;

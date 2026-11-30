@@ -35,7 +35,11 @@ export function semanticCandidateRoots(candidate: Candidate): readonly string[] 
  * modification time is reset, so an unchanged snapshot is the cheap per-request fence after one full digest.
  * Undefined means the snapshot could not be taken completely.
  */
-export function semanticCandidateMetadata(roots: readonly string[], nativeSdk?: string): string | undefined {
+export function semanticCandidateMetadata(
+  roots: readonly string[],
+  nativeSdk?: string,
+  requireCanonicalRoots = false,
+): string | undefined {
   const native = Native.runtimeNativeDescriptorOperations();
   const path = Native.platformPathFor(Native.runtimePlatform);
   const hasher = new Bun.CryptoHasher('sha256');
@@ -68,7 +72,7 @@ export function semanticCandidateMetadata(roots: readonly string[], nativeSdk?: 
   };
   try {
     for (const root of [...roots].sort()) {
-      if (nativeSdk !== undefined && native.realpathSync(root) !== root) return undefined;
+      if ((nativeSdk !== undefined || requireCanonicalRoots) && native.realpathSync(root) !== root) return undefined;
       if (!visit(root)) return undefined;
     }
   } catch {
@@ -89,9 +93,10 @@ export function makeSemanticCandidateFence<E, R>(
       (providerId === 'gopls' || providerId === 'rust-analyzer') && 'sdkDirectory' in candidate
         ? candidate.sdkDirectory
         : undefined;
-    const candidateMetadata = () => semanticCandidateMetadata(roots, nativeSdk);
+    const javaCandidate = providerId === 'jdtls' && 'runtimeCandidate' in candidate;
+    const candidateMetadata = () => semanticCandidateMetadata(roots, nativeSdk, javaCandidate);
     // Native startup and read-time verification use the same full verifier.
-    const startupMetadata = nativeSdk === undefined ? undefined : candidateMetadata();
+    const startupMetadata = nativeSdk === undefined && !javaCandidate ? undefined : candidateMetadata();
     yield* verifyStartup();
     let fence = startupMetadata !== undefined && candidateMetadata() === startupMetadata ? startupMetadata : undefined;
     // Later requests compare metadata from around the last complete verification.
