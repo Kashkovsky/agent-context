@@ -1718,10 +1718,28 @@ for (const language of ['go', 'rust'] as const) {
               sdkDirectory: sdk,
               sdkTreeDigest: yield* semanticSdkDigest(sdk, language === 'go' ? 'gopls' : 'rust-analyzer'),
             };
+            const intelRust = language === 'rust' && nativePlatform.runtimeNativePlatformTarget() === 'darwin-x64';
+            const digest = yield* EffectDigest.Digest;
+            const configuration = vi.fn(() => semanticTreeDigest(repo));
             const coordinator = yield* makeSemanticCoordinator({
               enabled: true,
               dataHome: home,
               ...(language === 'go' ? {go: candidate} : {rust: candidate}),
+              ...(intelRust
+                ? {
+                    verifySelected: (_id, _candidate, _runtime, configurationOnly) =>
+                      (configurationOnly
+                        ? configuration()
+                        : verifyNativeSemanticCandidate(candidate, 'rust-analyzer').pipe(
+                            Effect.as(candidate.sdkTreeDigest),
+                          )
+                      ).pipe(
+                        Effect.provideService(FileSystem.FileSystem, f.fs),
+                        Effect.provideService(Path.Path, f.path),
+                        Effect.provideService(EffectDigest.Digest, digest),
+                      ),
+                  }
+                : {}),
             });
             const root = (yield* f.path.toFileUrl(repo)).href;
             const scopes = new Set<string>();
@@ -1869,19 +1887,44 @@ for (const language of ['go', 'rust'] as const) {
             expect(yield* semanticTreeDigest(repo)).toBe(before);
             for (const grant of grants) yield* coordinator.closeView(grant.observation);
             const first = grants[0];
+            const configurationInput: Observation = {
+              ...first.input,
+              view: {...first.input.view, id: 'configuration', kind: intelRust ? 'disk' : 'overlay'},
+              documentVersion: intelRust ? null : first.input.documentVersion,
+            };
             const attach = (id: string) =>
               coordinator.attach({...first.input, view: {...first.input.view, id}}, first.row.text, language);
             const rejected = (observation: Observation) =>
               failureCode(
                 coordinator.use(observation, 45000, api => api.query('hover', observation, first.position, 30000)),
               );
-            const config = yield* attach('configuration');
+            const config = yield* coordinator.attach(configurationInput, first.row.text, language);
+            if (intelRust) {
+              configuration.mockClear();
+              const ready = yield* coordinator.attach(
+                configurationInput,
+                first.row.text,
+                'rust',
+                undefined,
+                undefined,
+                false,
+                undefined,
+                true,
+              );
+              expect(ready.observation).toEqual(config.observation);
+              expect(configuration).toHaveBeenCalledTimes(1);
+              const definition = yield* coordinator.use(ready.observation, 45000, api =>
+                api.query('definition', ready.observation, first.position, 30000),
+              );
+              expect(definition.status).toBe('ok');
+              expect(configuration).toHaveBeenCalledTimes(3);
+            }
             yield* f.fs.writeFileString(
               first.row.configFile,
               (yield* f.fs.readFileString(first.row.configFile)) + (language === 'go' ? '// changed\n' : '# changed\n'),
             );
             expect(yield* rejected(config.observation)).toBe('rejected');
-            const current = yield* attach('configuration');
+            const current = yield* coordinator.attach(configurationInput, first.row.text, language);
             expect(current.observation.configuration).not.toBe(config.observation.configuration);
             expect(current.observation.projectEpoch).toBeGreaterThan(config.observation.projectEpoch);
             yield* coordinator.closeView(current.observation);

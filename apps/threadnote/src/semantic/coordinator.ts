@@ -67,7 +67,7 @@ import {Cause, Clock, Deferred, Effect, Exit, FileSystem, Option, Order, Path, S
 import * as BunHttpServer from '@effect/platform-bun/BunHttpServer';
 import * as HttpServerRequest from 'effect/http/HttpServerRequest';
 import * as HttpServerResponse from 'effect/http/HttpServerResponse';
-import {SystemInfo, runtimePlatform} from '@threadnote/platform/system';
+import {SystemInfo, runtimeNativePlatformTarget, runtimePlatform} from '@threadnote/platform/system';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {
   Counter,
@@ -525,7 +525,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
     control?: SemanticStartupControl,
     existingOnly = false,
     queryRemaining?: Effect.Effect<number, LspFault>,
-    reuseReadyJavaDisk = false,
+    reuseReadyDiskQuery = false,
   ) =>
     startup.withPermit(
       Effect.gen(function* () {
@@ -591,6 +591,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           return yield* LspFault.make({code: 'rejected'});
         const id = sessionIdentity(fixed);
         let session = sessions.get(id);
+        let readyRustObservation: Observation | undefined;
         session?.startup.bind(control);
         let diskBasis = session ? yield* configurationBasis(providerId, worktree, session.startup) : '';
         fixed = {...fixed, configuration: diskBasis};
@@ -737,6 +738,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                   Effect.provideService(FileSystem.FileSystem, fs),
                   Effect.provideService(Path.Path, path),
                 );
+            let rustOwner: Effect.Effect<void, LspFault> | undefined;
             const api = yield* Effect.gen(function* () {
               let api: SemanticSession;
               if (control) yield* control.stage('acquiring-provider');
@@ -798,6 +800,14 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                 });
                 wireState.finish = wire.finish;
                 yield* reservation.bindProvider(wire.pid, wire.identity);
+                const assertOriginalCurrent = wire.assertOriginalCurrent;
+                if (
+                  language === 'rust' &&
+                  runtimeNativePlatformTarget() === 'darwin-x64' &&
+                  verifySelected &&
+                  assertOriginalCurrent
+                )
+                  rustOwner = Effect.try({try: assertOriginalCurrent, catch: () => LspFault.make({code: 'exit'})});
                 const notifications = makeSemanticNotifications();
                 const client = yield* makeLspClient(wire, notifications.receive, projectOptions?.settings);
                 if (control) yield* control.stage('initializing');
@@ -834,7 +844,6 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                   'sdkDirectory' in candidate &&
                   'sourceCommit' in candidate
                 ) {
-                  const assertOriginalCurrent = wire.assertOriginalCurrent;
                   if (!assertOriginalCurrent) return yield* LspFault.make({code: 'prerequisite'});
                   const ts = yield* makeTypeScriptSession(client, {
                     basis: fixed,
@@ -875,7 +884,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               api,
               verify,
               verifyPair,
-              verifyNativeOwner: nativeGuard.current?.owner,
+              verifyNativeOwner: nativeGuard.current?.owner ?? rustOwner,
               basis: fixed,
               diskBasis,
               reservation,
@@ -922,7 +931,16 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           }
           fixed = {...fixed, provider: session.basis.provider, projectEpoch: session.basis.projectEpoch};
           const active = session;
-          const upsert = reuseReadyJavaDisk
+          if (
+            reuseReadyDiskQuery &&
+            !control &&
+            !existingOnly &&
+            language === 'rust' &&
+            fixed.view.kind === 'disk' &&
+            active.verifyNativeOwner
+          )
+            readyRustObservation = yield* active.api.observation(fixed.uri);
+          const upsert = reuseReadyDiskQuery
             ? (active.api.upsertForSavedDiskQuery ?? active.api.upsert)
             : active.api.upsert;
           const budget = yield* control?.remaining ?? queryRemaining ?? Effect.succeed(10000);
@@ -945,11 +963,18 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
         const active = session;
         const projectInfo = yield* Effect.gen(function* () {
           const info = yield* active.api.project(fixed.uri);
-          if (
-            (fixed.view.kind === 'disk' && (yield* boundedFileDigest(file, 32 * 1024 * 1024)) !== fixed.content) ||
-            (yield* configurationBasis(providerId, worktree, active.startup)) !== diskBasis
-          )
+          if (fixed.view.kind === 'disk' && (yield* boundedFileDigest(file, 32 * 1024 * 1024)) !== fixed.content)
             return yield* LspFault.make({code: 'rejected'});
+          const key = observationKey(fixed);
+          if (readyRustObservation && active.verifyNativeOwner && observationKey(readyRustObservation) === key) {
+            // An unchanged attachment publishes no wire update. The immediate query still opens and closes its checks.
+            const current = yield* active.api.observation(fixed.uri);
+            if (!current || observationKey(current) !== key || active.closing || sessions.get(id) !== active)
+              return yield* SemanticSessionFault.make({reason: 'stale'});
+            yield* active.verifyNativeOwner;
+          } else if ((yield* configurationBasis(providerId, worktree, active.startup)) !== diskBasis) {
+            return yield* LspFault.make({code: 'rejected'});
+          }
           return info;
         }).pipe(Effect.onExit(exit => (Exit.isFailure(exit) ? retire(id, active).pipe(Effect.ignore) : Effect.void)));
         session.lastUsed = yield* Clock.currentTimeMillis;
