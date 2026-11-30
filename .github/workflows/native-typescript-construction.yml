@@ -1,9 +1,9 @@
-name: Native TypeScript construction
+name: P11 GNU x64 Python writer
 
-# This temporary branch checks the packaged GNU x64 TypeScript and JavaScript writers.
+# This temporary branch checks one packaged GNU x64 Python writer.
 on:
   push:
-    branches: [codex/threadnote-6-p11-gnu-ts-js-d1781730]
+    branches: [codex/threadnote-6-p11-gnu-python-d1781730]
 
 permissions:
   actions: read
@@ -14,15 +14,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  typescript-javascript-writers:
-    name: Check the native GNU x64 TypeScript and JavaScript writers
+  python-writer:
+    name: Check the native GNU x64 Python writer
     if: >-
       github.repository == 'threadnote/threadnote' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/codex/threadnote-6-p11-gnu-ts-js-d1781730' &&
+      github.ref == 'refs/heads/codex/threadnote-6-p11-gnu-python-d1781730' &&
       !github.event.deleted
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 12
     env:
       SOURCE_COMMIT: d86d5aa37e6e8a25e986c73e7f01442a5efeb3b4
       SOURCE_TREE: 2dd0eafc9aa5b990b282734045fb06c4f8337d48
@@ -53,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          release="$RUNNER_TEMP/threadnote-gnu-ts-js-release"
+          release="$RUNNER_TEMP/threadnote-gnu-python-release"
           mkdir -m 700 "$release"
           endpoint="repos/threadnote/threadnote/actions/artifacts/$RELEASE_ARTIFACT"
           gh api "$endpoint" | jq -e \
@@ -73,11 +73,9 @@ jobs:
           tar -xOf threadnote-linux-x64.tar.gz ./release.json | jq -e --arg commit "$SOURCE_COMMIT" \
             --arg tree "$SOURCE_TREE" '
               .target == "bun-linux-x64-baseline" and (.nativeProviderLauncherSha256 | test("^[a-f0-9]{64}$")) and
-              .typescriptNativeAsset.manifest == "runtime/typescript/manifest.json" and
-              .typescriptNativeAsset.version == "7.1.0-beta" and
               .sourceIdentity == {version:1,$commit,$tree,bun:"1.4.4",target:.target}
             ' >/dev/null
-      - name: Run the existing TypeScript and JavaScript writers at the GNU floor
+      - name: Run the existing Python writer at the GNU floor
         run: |
           set -euo pipefail
           umask 077
@@ -86,8 +84,8 @@ jobs:
           test "$(uname -m)" = x86_64
           test "$(docker version --format '{{.Server.Arch}}')" = amd64
           repo="$PWD"
-          release="$RUNNER_TEMP/threadnote-gnu-ts-js-release"
-          work="$(mktemp -d "$RUNNER_TEMP/threadnote-gnu-ts-js.XXXXXX")"
+          release="$RUNNER_TEMP/threadnote-gnu-python-release"
+          work="$(mktemp -d "$RUNNER_TEMP/threadnote-gnu-python.XXXXXX")"
           seed=''
           trap 'if [ -n "$seed" ]; then docker rm "$seed" >/dev/null || true; fi; sudo rm -rf --one-file-system -- "$work"; rm -rf -- "$release"' EXIT
           cd "$work"
@@ -96,14 +94,26 @@ jobs:
           test "$(stat -c %a candidate/runtime/linux-provider-launch)" = 700
           helper_sha="$(jq -er '.nativeProviderLauncherSha256' candidate/release.json)"
           printf '%s  candidate/runtime/linux-provider-launch\n' "$helper_sha" | sha256sum --status -c -
-          notice_sha=317cd4d9d8a4de4971222bd232bc45c010424bf0dae61be830e49532e62e4d33
-          printf '%s  candidate/runtime/typescript/TYPESCRIPT_NOTICE.txt\n' "$notice_sha" | sha256sum --status -c -
-          printf '%s  candidate/runtime/typescript/tsc\n' 301da05862e87d1a3e9ac025ff603da90f6cbf71f25a7f1b14e5cd6c0798914d \
-            | sha256sum --status -c -
           curl -fsSLo bun.zip --proto '=https' --proto-redir '=https' --retry 1 --max-time 90 \
             https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64-baseline.zip
           printf '%s  bun.zip\n' e0446eb55995772eb9894bebae9a6be368d985a8b9271ee124486f9946eedd76 | sha256sum --status -c -
           unzip -qp bun.zip bun-linux-x64-baseline/bun > bun
+          curl -fsSLo node.tar.xz --proto '=https' --proto-redir '=https' --retry 1 --max-time 90 \
+            https://unofficial-builds.nodejs.org/download/release/v24.19.0/node-v24.19.0-linux-x64-glibc-217.tar.xz
+          printf '%s\n' '0f4d977d7e0b25266f7bfe1fbfa3940aeb328fcb25e3d9a19fdbaac56669047a  node.tar.xz' | sha256sum --status -c -
+          tar -xOf node.tar.xz node-v24.19.0-linux-x64-glibc-217/bin/node > node
+          tar -xOf node.tar.xz node-v24.19.0-linux-x64-glibc-217/LICENSE > node-LICENSE.txt
+          node_sha=8f8c7dde3d8ee5484a71b2bbc2e89b1093538517b68f5ff6414da2ea83b7e425
+          node_notice=148eacf7863ef4329224a29398623077200a27194aa075569faf4a0a85566ca5
+          printf '%s  node\n%s  node-LICENSE.txt\n' "$node_sha" "$node_notice" | sha256sum --status -c -
+          curl -fsSLo basedpyright.whl --proto '=https' --proto-redir '=https' --retry 1 --max-time 90 \
+            https://files.pythonhosted.org/packages/de/53/0031b22e118264a57a3b64dfc0c8f0659b81af5bccd419ac62933013c601/basedpyright-1.40.2-py3-none-any.whl
+          printf '%s\n' '3a53aeb93a86675ded0e12bc27bd8476c1742356de07ad8cab67bff18110c690  basedpyright.whl' | sha256sum --status -c -
+          unzip -q basedpyright.whl 'basedpyright/*' 'basedpyright-1.40.2.dist-info/licenses/LICENSE.txt'
+          mv basedpyright-1.40.2.dist-info/licenses/LICENSE.txt basedpyright-LICENSE.txt
+          python_notice=f7c936bc43f132b08497ac952e9376cbc102e5eedb4bf6ec902ea8442bd9c68d
+          printf '%s  basedpyright-LICENSE.txt\n%s  basedpyright/dist/pyright-langserver.js\n' "$python_notice" \
+            3ff64ca89ba46d04a7e8410955f20fb5e02d6b76d9a76f92e57bf43c95635c33 | sha256sum --status -c -
           image=quay.io/pypa/manylinux2014_x86_64@sha256:62eeff30ef134a85ec0f97109e008a319b0315ca5e8a6d754ee771556c02622a
           rootfs="$work/rootfs"
           test "$(findmnt -n -o FSTYPE -T "$rootfs")" = ext4
@@ -113,8 +123,11 @@ jobs:
           sudo chmod 0755 "$rootfs"
           sudo install -d -m 0755 "$rootfs"/{dev,proc,repo,work}
           sudo install -d -m 0750 -o root -g 1000 "$rootfs/work/bindings"
-          sudo install -d -m 0700 -o 1000 -g 1000 "$rootfs"/work/{home,bin,candidate,proof,tmp}
-          sudo install -m 0700 -o 1000 -g 1000 bun "$rootfs/work/bin/bun"
+          sudo install -d -m 0700 -o 1000 -g 1000 "$rootfs"/work/{home,bin,candidate,python,proof,tmp}
+          sudo install -m 0700 -o 1000 -g 1000 bun node "$rootfs/work/bin"
+          sudo install -m 0600 -o 1000 -g 1000 node-LICENSE.txt basedpyright-LICENSE.txt "$rootfs/work/python"
+          sudo cp -R basedpyright "$rootfs/work/python"
+          sudo chown -hR 1000:1000 "$rootfs/work/python"
           sudo cp -a candidate/. "$rootfs/work/candidate/"
           sudo chown -hR 1000:1000 "$rootfs/work/candidate"
           sudo chmod 0700 "$rootfs/work/candidate"
@@ -125,14 +138,16 @@ jobs:
               binary: "/work/candidate/threadnote", binarySha256: $binary, releaseSha256: $release,
               sourceCommit: $commit, sourceTree: $tree
             }' > candidate.json
-          for language in typescript javascript; do
-            jq -n --arg language "$language" --arg notice "$notice_sha" '{
-              version: 1, $language, providerVersion: "7.1.0-beta",
-              assetDirectory: "/work/candidate/runtime/typescript",
-              notices: [{component:"typescript-native",file:"/work/candidate/runtime/typescript/TYPESCRIPT_NOTICE.txt",sha256:$notice}]
-            }' > "$language.json"
-          done
-          sudo install -m 0640 -o root -g 1000 candidate.json typescript.json javascript.json "$rootfs/work/bindings"
+          jq -n --arg runtimeDigest "$node_sha" --arg nodeNotice "$node_notice" --arg pythonNotice "$python_notice" '{
+            version: 1, language: "python", runtimeVersion: "24.19.0", runtime: "/work/bin/node", $runtimeDigest,
+            serverDirectory: "/work/python/basedpyright",
+            serverTreeDigest: "4c5cb52ea59fd5979870bfcbb58d83d3198ba42f34680f0e1580305e8048ea50",
+            notices: [
+              {component:"basedpyright-1.40.2",file:"/work/python/basedpyright-LICENSE.txt",sha256:$pythonNotice},
+              {component:"node-24.19.0",file:"/work/python/node-LICENSE.txt",sha256:$nodeNotice}
+            ]
+          }' > inputs.json
+          sudo install -m 0640 -o root -g 1000 candidate.json inputs.json "$rootfs/work/bindings"
           isolation_exit=0
           {
             sudo unshare --mount --propagation private --pid --net --fork --kill-child --mount-proc="$rootfs/proc" \
@@ -156,22 +171,22 @@ jobs:
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/repo bash -se <<'OWNER'
           test "$(id -u):$(id -g):$(id -G)" = 1000:1000:1000
           test "$(bun --version)" = 1.4.4
+          test "$(node --version)" = v24.19.0
           /work/candidate/threadnote --version >/dev/null
-          for language in typescript javascript; do
-            writer_exit=0
-            timeout --kill-after=15 230 bun scripts/qualify-semantic-providers.ts \
-              --candidate-manifest /work/bindings/candidate.json --provider-inputs "/work/bindings/$language.json" \
-              --writer-fixture --output "/work/proof/$language.json" >/dev/null 2>&1 || writer_exit=$?
-            LANGUAGE="$language" WRITER_EXIT="$writer_exit" timeout --kill-after=2 10 bun --eval '
+          writer_exit=0
+          timeout --kill-after=15 230 bun scripts/qualify-semantic-providers.ts \
+            --candidate-manifest /work/bindings/candidate.json --provider-inputs /work/bindings/inputs.json \
+            --writer-fixture --output /work/proof/receipt.json >/dev/null 2>&1 || writer_exit=$?
+          WRITER_EXIT="$writer_exit" timeout --kill-after=2 10 bun --eval '
             import {runtimeReadBoundedStableRegularFile} from "@threadnote/platform/system";
             import {sha256HexSync} from "@threadnote/platform/sha256";
-            const language = Bun.env.LANGUAGE, writerExit = Number(Bun.env.WRITER_EXIT);
+            const writerExit = Number(Bun.env.WRITER_EXIT);
             const decode = bytes => JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(bytes));
             const load = file => runtimeReadBoundedStableRegularFile("/work/" + file + ".json", 1048576);
             const choose = (value, allowed) => allowed.includes(value) ? value : null;
             try {
-              const candidate = await load("bindings/candidate"), inputs = await load("bindings/" + language);
-              const bytes = await load("proof/" + language);
+              const candidate = await load("bindings/candidate"), inputs = await load("bindings/inputs");
+              const bytes = await load("proof/receipt");
               const report = decode(bytes), artifact = report.provider?.artifact, source = report.candidate;
               const expected = decode(candidate), provider = decode(inputs);
               if (report.schemaVersion !== 1 || report.kind !== "candidate-transport-branch" ||
@@ -179,8 +194,8 @@ jobs:
                 source?.sourceCommit !== expected.sourceCommit || source.sourceTree !== expected.sourceTree ||
                 source.nativeHostTarget !== "linux-x64-baseline" || source.release?.target !== "bun-linux-x64-baseline" ||
                 source.binarySha256 !== expected.binarySha256 || source.releaseSha256 !== expected.releaseSha256 ||
-                provider.language !== language || artifact.input.language !== language ||
-                artifact.input.assetDirectory !== provider.assetDirectory || artifact.input.providerVersion !== provider.providerVersion)
+                provider.language !== "python" || artifact.input.language !== "python" ||
+                artifact.input.runtimeDigest !== provider.runtimeDigest || artifact.input.serverTreeDigest !== provider.serverTreeDigest)
                 throw Error("Unbound receipt");
               const cleanup = report.cleanup, last = report.writerRecords?.at(-1);
               const ready = report.providerChecks?.navigation?.branches?.[0]?.observations?.at(-1)?.progress;
@@ -188,28 +203,25 @@ jobs:
                 cleanup?.ownedProcessesGone === true && cleanup?.fixtureRemoved === true &&
                 cleanup?.semantic?.drained === true && cleanup.semantic.admission?.resolved === true &&
                 cleanup.semantic.endpointsReleased === true;
-              const applied = last?.result?.status === "applied", retired = last?.retired === true;
+              const applied = last?.result?.status === "applied" && last.result.targets?.length === 2;
+              const retired = last?.retired === true;
               const changedOnlyExpected = report.checks?.onlyExpectedAuthoredSourceChanges === true;
               const passed = writerExit === 2 && report.status === "passed" && report.fullScenarioQualified === false &&
                 report.branch === "pinned-provider-authorized-writer-fixture" && drained && applied && retired && changedOnlyExpected;
               console.log(JSON.stringify({
-                status: passed ? "partial-pass" : "failed", language, writerExit, native: "linux-x64-baseline", libc: "glibc 2.17",
+                status: passed ? "partial-pass" : "failed", language: "python", writerExit, native: "linux-x64-baseline", libc: "glibc 2.17",
                 sourceCommit: expected.sourceCommit, sourceTree: expected.sourceTree, binarySha256: expected.binarySha256,
                 releaseSha256: expected.releaseSha256, inputsSha256: sha256HexSync(inputs), receiptSha256: sha256HexSync(bytes),
-                assetManifestSha256: sha256HexSync(await load("candidate/runtime/typescript/manifest")),
-                noticeSha256: provider.notices[0].sha256,
+                nodeSha256: provider.runtimeDigest, serverTreeSha256: provider.serverTreeDigest,
                 readinessStage: choose(ready?.stage, ["queued","verifying-inputs","preparing-project","acquiring-provider",
                   "initializing","synchronizing","checking-ready","finalizing"]),
                 readinessFailure: choose(ready?.failureOrigin, ["deadline","cancelled","source","prerequisite","capacity","cleanup"]),
                 drained, applied, retired, changedOnlyExpected, productionQualified: false
               }));
-              if (!drained || ![1, 2].includes(writerExit)) process.exitCode = 2;
             } catch {
-              console.log(JSON.stringify({status: "failed", phase: "receipt-unavailable", language, writerExit}));
-              process.exitCode = 2;
+              console.log(JSON.stringify({status: "failed", phase: "receipt-unavailable", writerExit}));
             }
-            ' || { projection_exit=$?; if [ "$projection_exit" -eq 2 ]; then break; fi; exit "$projection_exit"; }
-          done
+          '
           OWNER
           FLOOR
           } > "$work/projected.json" 2>/dev/null
@@ -217,5 +229,5 @@ jobs:
             jq -cn --argjson isolationExit "$isolation_exit" '{status:"failed",phase:"floor-isolation",isolationExit:$isolationExit}'
             exit 1
           fi
-          jq -ces 'select(length <= 2 and all(.[]; type == "object"))' "$work/projected.json"
-          jq -es 'map(.language) == ["typescript","javascript"] and all(.[]; .status == "partial-pass")' "$work/projected.json" >/dev/null
+          jq -ces 'select(length == 1 and (.[0] | type == "object")) | .[0]' "$work/projected.json"
+          jq -e '.status == "partial-pass"' "$work/projected.json" >/dev/null
