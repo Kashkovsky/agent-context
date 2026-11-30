@@ -2,7 +2,7 @@ import {Digest as EffectDigest} from 'effect/crypto';
 import * as EffectArray from 'effect/Array';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
-import {Deferred, Effect, Exit, FileSystem, Option, Path, Schema, Scope} from 'effect';
+import {Context, Deferred, Effect, Exit, FileSystem, Option, Path, Schema, Scope} from 'effect';
 import {
   canonicalFileUri,
   FileUri,
@@ -535,6 +535,10 @@ export interface JavaSessionOptions extends Omit<LspSessionOptions, 'policy' | '
     readonly projectJavaHome: string;
   };
 }
+const SavedNavigationReadiness = Context.Reference<
+  {readonly verify: Effect.Effect<void, unknown>; verified: boolean} | undefined
+>('semantic/JavaSavedNavigationReadiness', {defaultValue: () => undefined});
+
 /** The shared session alone owns documents, versions and epochs; Java adds readiness and checked URI translation. */
 export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
   function* (client: LspClient, options: JavaSessionOptions) {
@@ -632,6 +636,10 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
               .pipe(Effect.flatMap(result => mapJavaSourceResponse(method, result, sourceUri))),
           );
           yield* sourceVerify;
+          if (method === 'textDocument/documentSymbol' && Exit.isSuccess(response)) {
+            const proof = yield* SavedNavigationReadiness;
+            if (proof?.verify === sourceVerify) proof.verified = true;
+          }
           return yield* response;
         }).pipe(
           Effect.timeoutOption(milliseconds),
@@ -652,7 +660,12 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
     const {reuseAttachedDisk, ...session} = yield* makeLspSession(mapped, {
       ...options,
       basis,
-      ready: sourceVerify,
+      ready: Effect.gen(function* () {
+        const proof = yield* SavedNavigationReadiness;
+        // Reuse the source check from this attachment's successful document-symbol reply once.
+        if (proof?.verify !== sourceVerify || !proof.verified) return yield* sourceVerify;
+        proof.verified = false;
+      }),
       policy: {
         language: 'java',
         ...(preparedModel
@@ -836,7 +849,10 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
               );
               yield* sourceVerify;
             }
-            return yield* session.upsert({...fixed, uri}, args[1], args[2], args[3]);
+            const update = session.upsert({...fixed, uri}, args[1], args[2], args[3]);
+            return yield* queryOwner
+              ? update.pipe(Effect.provideService(SavedNavigationReadiness, {verify: sourceVerify, verified: false}))
+              : update;
           }),
         );
         // Immediate navigation opens and closes its own full runtime checks.

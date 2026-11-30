@@ -2029,7 +2029,8 @@ describe('Java immutable prepared source qualification', () => {
       let captures = 0,
         bindings = 0,
         ownerChecks = 0,
-        verifications = 0;
+        verifications = 0,
+        sourceChecks = 0;
       let pauseCapture = false;
       const captureStarted = yield* Deferred.make<void>();
       const made = yield* f
@@ -2037,6 +2038,16 @@ describe('Java immutable prepared source qualification', () => {
           Reflect.set(options, 'basis', {...f.basis, view: {...f.basis.view, kind: 'disk'}, documentVersion: null});
           Reflect.set(options, 'assertOriginalCurrent', () => {
             ownerChecks++;
+          });
+          Reflect.set(options, 'prepared', {
+            ...f.prepared,
+            verifySource: f.prepared.verifySource.pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  sourceChecks++;
+                }),
+              ),
+            ),
           });
           Reflect.set(options, 'runtime', {
             projectJavaHome: f.javaHome,
@@ -2068,7 +2079,9 @@ describe('Java immutable prepared source qualification', () => {
           }),
         );
       const session = yield* made.result;
+      sourceChecks = 0;
       const current = yield* session.upsert(made.options.basis, text, 'java', 10000);
+      expect(sourceChecks).toBe(4);
       const calls = made.calls.length;
       verifications = captures = bindings = ownerChecks = 0;
       expect(yield* session.upsertForSavedDiskQuery(current, text, 'java', 10000)).toEqual(current);
@@ -2084,9 +2097,11 @@ describe('Java immutable prepared source qualification', () => {
       expect(EffectArray.map(made.calls.slice(calls), call => call.method)).toEqual(['textDocument/definition']);
       const other = f.texts['Included.java'];
       const first = {...current, uri: f.uris['Included.java'], content: sha256HexSync(other)};
+      sourceChecks = 0;
       const attached = yield* session.upsertForSavedDiskQuery(first, other, 'java', 10000);
       expect(verifications).toBe(3);
       expect(ownerChecks).toBe(4);
+      expect(sourceChecks).toBe(4);
       expect(EffectArray.map(made.calls.slice(calls + 1), call => call.method)).toEqual([
         'textDocument/didOpen',
         'textDocument/didChange',
