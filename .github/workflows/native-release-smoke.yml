@@ -1265,6 +1265,140 @@ jobs:
           WINDOWS_WRITER_TARGET: ${{ inputs.target }}
           WINDOWS_WRITER_LANGUAGE: java
         run: *windows-writer-case
+      - name: Run one P11 Rust writer case on Intel macOS
+        if: >-
+          !cancelled() && steps.restore.outcome == 'success' && runner.os == 'macOS' && runner.arch == 'X64' &&
+          inputs.target == 'darwin-x64' && inputs.runner == 'macos-15-intel' &&
+          github.event_name == 'pull_request' && github.event.pull_request.draft &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == '6.0.0' && github.base_ref == 'main'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -u
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = x86_64
+          test "$(sw_vers -productVersion | cut -d. -f1)" -ge 14
+          mkdir -p .context/installed-e2e
+          root=$(mktemp -d /private/tmp/threadnote-p11-rust-x64.XXXXXX)
+          root_id=$(stat -f '%d:%i' "$root")
+          sdk=/private/tmp/threadnote-p11-rust-sdk-1.99.1-x64
+          sdk_id=''
+          stage=source
+          remove_inputs=true
+          semantic_drained=false
+          status=failed
+          manifest_sha=''
+          inputs_sha=''
+          finish() {
+            code=$?
+            trap - EXIT
+            if [ "$remove_inputs" = true ]; then
+              if [ -n "$sdk_id" ]; then
+                test ! -L "$sdk" && test "$(stat -f '%d:%i' "$sdk")" = "$sdk_id" && rm -rf -- "$sdk" || code=1
+              fi
+              test ! -L "$root" && test "$(stat -f '%d:%i' "$root")" = "$root_id" && rm -rf -- "$root" || code=1
+            fi
+            if [ "$code" -ne 0 ]; then status=failed; fi
+            jq -n --arg status "$status" --arg stage "$stage" --arg commit "$GITHUB_SHA" \
+              --arg manifestSha256 "$manifest_sha" --arg providerInputsSha256 "$inputs_sha" \
+              --argjson semanticDrained "$semantic_drained" \
+              '{version:1,scope:"partial-writer-fixture",target:"darwin-x64",language:"rust",productionQualified:false,
+                $status,$stage,$commit,$manifestSha256,$providerInputsSha256,$semanticDrained}' \
+              > .context/installed-e2e/p11-darwin-x64-rust-writer.json
+            exit "$code"
+          }
+          trap finish EXIT
+          sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+          fetch() {
+            curl --fail --silent --show-error --location --max-time 120 "$1/$2" -o "$root/$2"
+            test "$(stat -f %z "$root/$2")" = "$3" && test "$(sha "$root/$2")" = "$4"
+          }
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          jq -e --arg commit "$GITHUB_SHA" --arg tree "$tree" '
+            .target == "bun-darwin-x64" and .sourceIdentity == {version:1,$commit,$tree,bun:.sourceIdentity.bun,target:.target}
+          ' dist/release.json > /dev/null
+          jq -n --arg binary "$PWD/dist/threadnote" --arg sourceCommit "$GITHUB_SHA" --arg sourceTree "$tree" \
+            --arg binarySha256 "$(sha dist/threadnote)" --arg releaseSha256 "$(sha dist/release.json)" \
+            '{$binary,$sourceCommit,$sourceTree,$binarySha256,$releaseSha256}' > "$root/candidate.json"
+          manifest_sha=$(sha "$root/candidate.json")
+          stage=archives
+          analyzer=rust-analyzer-x86_64-apple-darwin.gz
+          fetch https://github.com/rust-lang/rust-analyzer/releases/download/2026-10-26 "$analyzer" 14821659 \
+            b3e4904877bcf7013a4a342c449cff1bf0ea0b91d5a1a30ac8df3d32142519c0
+          gzip -dc "$root/$analyzer" > "$root/rust-analyzer"
+          chmod 500 "$root/rust-analyzer"
+          notice_source=https://raw.githubusercontent.com/rust-lang/rust-analyzer/0c4d74686b21f2b3bd8872b6d3cf36ad2e740d49
+          for notice in LICENSE-MIT LICENSE-APACHE; do
+            curl --fail --silent --show-error --location --max-time 120 "$notice_source/$notice" -o "$root/$notice"
+          done
+          stage=sdk
+          mkdir -m 700 "$sdk"
+          sdk_id=$(stat -f '%d:%i' "$sdk")
+          while read -r component size digest; do
+            archive="$component.tar.xz"
+            fetch https://static.rust-lang.org/dist/2026-10-15 "$archive" "$size" "$digest"
+            tar -xf "$root/$archive" -C "$root"
+            /bin/bash "$root/$component/install.sh" --prefix="$sdk" --disable-ldconfig > "$root/install.log" 2>&1
+          done <<'COMPONENTS'
+          rustc-1.99.1-x86_64-apple-darwin 61273988 203feef2c2165d7dda1f30ccf75590f72a6abc52ce259ed1c418de84a6887698
+          cargo-1.99.1-x86_64-apple-darwin 9610548 6636dabcec164909d1c6eb9e2c596148787c84f7d3a02ff68a141569077f80b5
+          rust-std-1.99.1-x86_64-apple-darwin 30578396 484d5b88b424ddd29df196e1eb9420c8335bb5fac90a3c37140253345a8c65c4
+          rust-src-1.99.1 5863216 e485a88c45db546b73571df7bebfcb4454ba4fb552c492e25fc5b00eeb5bf22d
+          COMPONENTS
+          rm -- "$sdk/lib/rustlib/install.log"
+          # The vendor installer sets public file modes even under a private prefix.
+          chmod go-rwx "$sdk/bin/rustc" "$sdk/bin/cargo" "$sdk/bin/rustdoc" \
+            "$sdk/share/doc/rust/COPYRIGHT.html" "$sdk/share/doc/cargo/LICENSE-THIRD-PARTY"
+          stage=byte-preflight
+          bun --eval '
+            import {writeFile} from "node:fs/promises";
+            import {join} from "node:path";
+            import {runtimeAssertPrivateProviderPath, runtimeNativePlatformTarget} from "@threadnote/platform/system";
+            import {rustProviderVersion, rustRuntimePinsForHost, rustToolPath} from "./apps/threadnote/src/semantic/providers/rust.ts";
+            import {readProviderInputs} from "./apps/threadnote/test/evaluation/semantic-qualification/provider-fixture.ts";
+            const [root, sdkDirectory, inputs] = Bun.argv.slice(1), pins = rustRuntimePinsForHost();
+            if (runtimeNativePlatformTarget() !== "darwin-x64" || !pins?.sdkTreeDigest) throw new Error("Rust native host differs");
+            const {providerExecutableDigest: executableDigest, rustcExecutableDigest, cargoExecutableDigest, sdkTreeDigest} = pins;
+            const executable = join(root, "rust-analyzer"), rustdocExecutableDigest = "97d571a2a7d11815bd1cbe74eca4af5cd998eed7bb85c90d036cbae3d7055282";
+            const notices = [
+              {component: "rust-analyzer-source-mit", file: join(root, "LICENSE-MIT"), sha256: "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"},
+              {component: "rust-analyzer-source-apache", file: join(root, "LICENSE-APACHE"), sha256: "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"},
+              {component: "rust-sdk-copyright", file: join(sdkDirectory, "share", "doc", "rust", "COPYRIGHT.html"), sha256: "d518ae2d76bc7a1f0cbf0069b8deafb56efc39c2614cab74a859ef0b467f8373"},
+              {component: "cargo-third-party", file: join(sdkDirectory, "share", "doc", "cargo", "LICENSE-THIRD-PARTY"), sha256: "cbc759b1f17a2ac38fe3eb9e9563b1a08ba0f900611c49faaf68b46907b6d898"}
+            ];
+            runtimeAssertPrivateProviderPath(sdkDirectory, {kind: "directory"});
+            for (const file of [executable, ...["rustc", "cargo", "rustdoc"].map(tool => rustToolPath(sdkDirectory, tool)), ...notices.map(notice => notice.file)])
+              runtimeAssertPrivateProviderPath(file, {kind: "file"});
+            await writeFile(inputs, JSON.stringify({version: 1, language: "rust", providerVersion: rustProviderVersion,
+              executable, executableDigest, rustVersion: "1.99.1", sdkDirectory, sdkTreeDigest,
+              rustcExecutableDigest, cargoExecutableDigest, rustdocExecutableDigest, notices}), {flag: "wx"});
+            await readProviderInputs(inputs);' "$root" "$sdk" "$root/inputs.json" > "$root/preflight.log" 2>&1
+          inputs_sha=$(sha "$root/inputs.json")
+          stage=writer
+          remove_inputs=false
+          writer_code=0
+          bun scripts/qualify-semantic-providers.ts --candidate-manifest "$root/candidate.json" \
+            --provider-inputs "$root/inputs.json" --writer-fixture --output "$root/receipt.json" > "$root/writer.log" 2>&1 || writer_code=$?
+          test -f "$root/receipt.json"
+          test ! -L "$root/receipt.json"
+          test "$(stat -f %z "$root/receipt.json")" -le 2097152
+          if jq -e --arg manifest "$manifest_sha" --arg inputs "$inputs_sha" '
+            .schemaVersion == 1 and .kind == "candidate-transport-branch" and .manifestSha256 == $manifest and
+            .provider.artifact.manifestSha256 == $inputs and .cleanup.fixtureRemoved == true and
+            .cleanup.ownedProcessesGone == true and .cleanup.semantic.drained == true
+          ' "$root/receipt.json" > /dev/null 2>&1; then
+            remove_inputs=true
+            semantic_drained=true
+          fi
+          test "$semantic_drained" = true
+          test "$writer_code" -eq 2
+          jq -e '.status == "passed" and .branch == "pinned-provider-authorized-writer-fixture" and
+            .writerRecords[-1].result.status == "applied" and .writerRecords[-1].retired == true' "$root/receipt.json" > /dev/null
+          status=partial-pass
       - name: Preserve installed E2E timings
         if: ${{ always() && !endsWith(inputs.target, '-musl') }}
         uses: actions/upload-artifact@v7

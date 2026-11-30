@@ -2020,6 +2020,14 @@ it('uses native Windows paths and selects each Go and Rust host pin', () => {
       cargoExecutableDigest: '8669ea8436131c0a75cb0179fdba719a3d63c3dd667ec2b35d2d9e5d2531dbdd',
       sdkTreeDigest: '790e5306e2f90465d24c59f0fb8e4b3324bafbaa81506fa5c7e818784a7f429d',
     });
+    target.mockReturnValue('darwin-x64');
+    expect(rustRuntimePinsForHost()).toEqual({
+      provider: 'rust-analyzer',
+      providerExecutableDigest: 'dcc2f1b8565b90f24f9b1109233a8aa41c77f77ee604a1805dc47aca2e710a53',
+      rustcExecutableDigest: 'bebf98c3c77ccd2c882306b248613221ccb179812aca1022262094ee48cf5834',
+      cargoExecutableDigest: '619be0e44ade112caf096d56f6e19c85a6316a8982696d4146fb9ee04d9a6311',
+      sdkTreeDigest: '49a5952c32fe71daddd5038255bfecd00d28acbf9bb48dd0bfe1471353bfc4be',
+    });
   } finally {
     target.mockRestore();
   }

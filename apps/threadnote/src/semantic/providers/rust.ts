@@ -39,6 +39,14 @@ const darwinArm64RustRuntimePins = Object.freeze({
   cargoExecutableDigest: cargoToolDigest,
   sdkTreeDigest: undefined as string | undefined,
 });
+// Official Intel release bytes. The pinned analyzer requires macOS 14 or later.
+const darwinX64RustRuntimePins = Object.freeze({
+  provider: 'rust-analyzer' as const,
+  providerExecutableDigest: 'dcc2f1b8565b90f24f9b1109233a8aa41c77f77ee604a1805dc47aca2e710a53',
+  rustcExecutableDigest: 'bebf98c3c77ccd2c882306b248613221ccb179812aca1022262094ee48cf5834',
+  cargoExecutableDigest: '619be0e44ade112caf096d56f6e19c85a6316a8982696d4146fb9ee04d9a6311',
+  sdkTreeDigest: '49a5952c32fe71daddd5038255bfecd00d28acbf9bb48dd0bfe1471353bfc4be',
+});
 // Exact rust-analyzer release source built on glibc 2.17 with the official Rust 1.99.1 SDK.
 const linuxArm64RustRuntimePins = Object.freeze({
   provider: 'rust-analyzer' as const,
@@ -73,6 +81,7 @@ const windowsArm64RustRuntimePins = Object.freeze({
 });
 export function rustRuntimePinsForHost() {
   const target = runtimeNativePlatformTarget();
+  if (target === 'darwin-x64') return darwinX64RustRuntimePins;
   if (target === 'windows-x64-baseline') return windowsX64RustRuntimePins;
   if (target === 'windows-arm64') return windowsArm64RustRuntimePins;
   if (target === 'linux-arm64') return linuxArm64RustRuntimePins;

@@ -660,6 +660,19 @@ it('provisions one shared native TypeScript asset job per pinned host and restor
     shell: 'pwsh',
     env: {...typescriptWriter?.env, WINDOWS_WRITER_LANGUAGE: 'java'},
   });
+  const intelRustWriter = step(releaseJobs.build, 'Run one P11 Rust writer case on Intel macOS');
+  expect(intelRustWriter).toMatchObject({
+    if:
+      "!cancelled() && steps.restore.outcome == 'success' && runner.os == 'macOS' && runner.arch == 'X64' && " +
+      "inputs.target == 'darwin-x64' && inputs.runner == 'macos-15-intel' && " +
+      "github.event_name == 'pull_request' && github.event.pull_request.draft && " +
+      "github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == '6.0.0' && github.base_ref == 'main'",
+    shell: 'bash',
+  });
+  expect(intelRustWriter?.run).toContain('--writer-fixture');
+  expect(steps.indexOf(intelRustWriter!)).toBeLessThan(
+    steps.indexOf(step(releaseJobs.build, 'Preserve installed E2E timings')!),
+  );
   const ownership = step(releaseJobs.build, 'Semantic native ownership and safety components');
   expect(steps.indexOf(releaseRestore!)).toBeLessThan(steps.indexOf(ownership!));
   const semanticCli = 'apps/threadnote/test/unit/semantic-mcp-cli.test.ts';
