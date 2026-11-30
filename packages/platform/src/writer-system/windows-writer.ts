@@ -1318,6 +1318,11 @@ function privateDirectory(root: RootState, strict: boolean): WindowsPrivateDirec
           child = privateDirectory(state, true);
           const reopened = state.chain[state.chain.length - 1];
           if (!sameCritical(identity, reopened.identity)) return fail('source-changed');
+          // The returned child must keep its own name after the original parent closes.
+          const childParent = state.chain[state.chain.length - 2].resource;
+          const childHold = state.resources.openAt(childParent, name, true, false, false, false, 'read-write');
+          if (!sameCritical(identity, windowsFileIdentity(state.resources.kernel, childHold.handle)))
+            return fail('source-changed');
         } else {
           child = openWindowsPrivateDirectory(selected);
           if (identity) {
@@ -1333,20 +1338,10 @@ function privateDirectory(root: RootState, strict: boolean): WindowsPrivateDirec
         check();
         child.assertCurrentSync();
         flush(parent.resource.handle);
-        const original = held,
-          directory = child;
-        return original
-          ? {
-              ...directory,
-              close() {
-                try {
-                  directory.close();
-                } finally {
-                  resources.release(original);
-                }
-              },
-            }
-          : directory;
+        const allocationHold = held;
+        held = undefined;
+        if (allocationHold) resources.release(allocationHold);
+        return child;
       } catch (error) {
         try {
           child?.close();

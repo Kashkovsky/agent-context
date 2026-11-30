@@ -1107,6 +1107,7 @@ it.skipIf(!windows)(
                 expect(() => native.renameSync(guarded.path, guarded.path + '-moved')).toThrow();
                 guarded.close(false);
                 expect(() => native.renameSync(config, config + '-moved')).toThrow();
+                runtimeClosePrivateWriterDirectory(parent);
                 expect(() => native.renameSync(child.path, child.path + '-moved')).toThrow();
                 runtimeAssertPrivateWriterDirectoryCurrent(child);
               } finally {
