@@ -70,7 +70,7 @@ export const measureP11JavaArmPhase = <A, E, R>(phase: Phase | undefined, work: 
     return yield* work.pipe(Effect.onExit(exit => Effect.sync(() => mark(exit.pipe(edge)))));
   });
 
-// Temporary CI only. Keep one trace per role outside the disposable fixture.
+// Temporary CI only. Each role keeps its own first query, which may come from a different request.
 export const traceP11JavaArmReferences = <A, E, R>(
   role: 'host' | 'coordinator',
   request: {language?: string; operation?: string; view?: unknown; cursor?: unknown},

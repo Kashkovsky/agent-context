@@ -1266,7 +1266,7 @@ jobs:
             # The stage and allowlisted results are the only diagnostics that leave the runner.
           } finally {
             if ($javaPhaseDiagnostic) {
-              $summary.javaPhases = [ordered]@{}
+              $summary.javaPhases = [ordered]@{ attribution = 'independent-first-per-role' }
               foreach ($role in @('host', 'coordinator')) {
                 $summary.javaPhases[$role] = @{ status = 'unobserved' }
                 try {
