@@ -31,6 +31,7 @@ const semanticSources = EffectArray.map(
     'apps/threadnote/src/semantic/providers/python.ts',
     'apps/threadnote/src/semantic/providers/python_project.ts',
     'apps/threadnote/src/semantic/providers/typescript.ts',
+    'apps/threadnote/src/semantic/providers/windows_scratch.ts',
   ],
   path => ({path, content: readFileSync(path, 'utf8')}),
 );
@@ -401,6 +402,16 @@ describe('self-contained source Python boundary', () => {
         "yield* fs.writeFileString(bootstrap, source, {flag: 'wx', mode: 0o600});\n  const verifyBootstrap =",
       )(source),
       EffectString.replace("['--require', bootstrap]", "[bootstrap, '--require']")(source),
+      EffectString.replace('paths: paths.identity,', 'paths: version.identity,')(source),
+      EffectString.replace(
+        "const paths = publish('paths.ok', new Uint8Array(), 64 * 1024, true);",
+        "const paths = publish('paths.ok', new Uint8Array(), 64 * 1024, false);",
+      )(source),
+      EffectString.replace('const readPrivate = protectedFiles?.read;', 'const readPrivate = undefined;')(source),
+      EffectString.replace(
+        'beforeLaunch: readPrivate ? verifyBootstrap : Effect.void,',
+        'beforeLaunch: Effect.void,',
+      )(source),
       EffectString.replace(
         'prefix: metadata.prefix, version: metadata.version};',
         'prefix: String(metadata.prefix), version: metadata.version};',
@@ -432,8 +443,8 @@ describe('self-contained source Python boundary', () => {
       'try {} catch (pythonProviderBootstrap) {}',
     ]) {
       const content = EffectString.replace(
-        '  const source = pythonProviderBootstrap(',
-        shadow + '\n  const source = pythonProviderBootstrap(',
+        '  const source = protectedFiles?.source ?? pythonProviderBootstrap(',
+        shadow + '\n  const source = protectedFiles?.source ?? pythonProviderBootstrap(',
       )(source);
       expect(await hasUndeclaredPythonRuntimeReference(await getSyntaxSession(), path, content), shadow).toBe(true);
     }

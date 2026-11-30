@@ -33,12 +33,26 @@ const SEMANTIC_PYTHON_METADATA_SOURCES = new Set([
 const TYPESCRIPT_SEMANTIC_PROVIDER_SOURCE = 'apps/threadnote/src/semantic/providers/typescript.ts';
 const SEMANTIC_VERIFIER_SOURCE = 'apps/threadnote/src/semantic/readiness_jobs.ts';
 const PYTHON_PROJECT_SOURCE = 'apps/threadnote/src/semantic/providers/python_project.ts';
-const PYTHON_CAPSULE_SHA256 = '7741971d0fcd1dcf7944ddb2dc24346f874f6d7b3e1a58c871baf666fb8d9764';
+const WINDOWS_PROVIDER_SCRATCH_SOURCE = 'apps/threadnote/src/semantic/providers/windows_scratch.ts';
+const PYTHON_CAPSULE_SHA256 = '5ab754fcb4b17d6af3f9a04274a8da38caa9e9643ca57c188f5f673b3d7d4abf';
+// Bind marker allocation, descriptor identities, preload publication and retained readback.
+const PYTHON_WINDOWS_PUBLISHER_SHA256 = 'f63be134b8e9d5648fd92b66b4e7284937400781a81d3e47883c375d7932ee54';
+// Bind both scratch routes and their selected generator, publication, verification and launch arguments.
+const PYTHON_PUBLICATION_ROUTE_SHA256 = 'ed13daec9af046f29f4b6c12c256df5e0c5bbd86846ee00db790cd24f90edb78';
 const PYTHON_IMPORTS = new Set([
   "import {Digest as EffectDigest} from 'effect/crypto';",
   "import {isJsonObject} from '@threadnote/platform/json';",
   "import {sha256HexSync} from '@threadnote/platform/sha256';",
-  "import {runtimeCurrentPlatform} from '@threadnote/platform/system';",
+  `import {
+  runtimeAssertPrivateWriterDirectoryCurrent,
+  runtimeClosePrivateWriterDirectory,
+  runtimeCurrentPlatform,
+  runtimeOpenPrivateWriterDirectory,
+  runtimePublishPrivateWriterFile,
+  runtimeRetainWindowsPrivateWriterFiles,
+  type RuntimePrivateWriterDirectory,
+  type RuntimeWriterIdentity,
+} from '@threadnote/platform/system';`,
   "import * as EffectArray from 'effect/Array';",
   "import * as EffectRecord from 'effect/Record';",
   "import * as EffectString from 'effect/String';",
@@ -48,7 +62,55 @@ const PYTHON_IMPORTS = new Set([
   "import {Digest, Identifier} from '@threadnote/semantic/contracts';",
   "import {boundedFileDigest, readBoundedText, semanticTreeDigest} from '../fingerprint.js';",
   "import {LspFault} from '../lsp_transport.js';",
+  `import {
+  makeWindowsProviderScratch,
+  releaseWindowsProviderScratch,
+  windowsProviderScratchDrained,
+  type WindowsProviderScratchOwner,
+} from './windows_scratch.js';`,
 ]);
+const PYTHON_PRIVATE_PUBLICATION_BINDINGS = new Set([
+  'markerProjection',
+  'publishWindowsPythonFiles',
+  'makeWindowsProviderScratch',
+  'releaseWindowsProviderScratch',
+  'windowsProviderScratchDrained',
+  'runtimeAssertPrivateWriterDirectoryCurrent',
+  'runtimeClosePrivateWriterDirectory',
+  'runtimeOpenPrivateWriterDirectory',
+  'runtimePublishPrivateWriterFile',
+  'runtimeRetainWindowsPrivateWriterFiles',
+  'native',
+  'protectedFiles',
+  'readPrivate',
+  'verifyBootstrap',
+  'readMarker',
+]);
+
+async function windowsScratchResidual(session: TypeScriptSyntaxSession, source: string): Promise<string> {
+  return session.withSourceFile({fileName: WINDOWS_PROVIDER_SCRATCH_SOURCE, text: source}, file => {
+    const declarations = EffectArray.flatMap(file.statements, statement =>
+      ts.isVariableStatement(statement) ? statement.declarationList.declarations : [],
+    );
+    const owners = EffectArray.filter(
+      declarations,
+      declaration => declaration.name.getText(file) === 'makeWindowsProviderScratch',
+    );
+    const call = owners.length === 1 ? owners[0].initializer : undefined;
+    if (
+      !call ||
+      !ts.isCallExpression(call) ||
+      call.expression.getText(file) !== "Effect.fn('semantic.makeWindowsProviderScratch')"
+    )
+      return source;
+    const program = call.arguments[0];
+    const prefix =
+      program && ts.isFunctionExpression(program) && program.asteriskToken ? program.parameters[1] : undefined;
+    if (!prefix?.type || prefix.name.getText(file) !== 'prefix' || prefix.type.getText(file) !== "'go' | 'python'")
+      return source;
+    return EffectString.slice(0, prefix.type.getStart(file))(source) + EffectString.slice(prefix.type.end)(source);
+  });
+}
 
 /** One reviewed generated program, not an exception for arbitrary code in this module. */
 async function pythonResidualSource(session: TypeScriptSyntaxSession, source: string): Promise<string | undefined> {
@@ -63,12 +125,15 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
         return undefined;
       const variables: ts.VariableDeclaration[] = [],
         functions: ts.FunctionDeclaration[] = [],
+        windowsPublishers: ts.FunctionDeclaration[] = [],
         calls: ts.CallExpression[] = [],
         runtimeArguments: ts.PropertyAssignment[] = [];
       let invalid = false;
       const visit = (node: ts.Node): void => {
         if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) variables.push(node);
         if (ts.isFunctionDeclaration(node) && node.name?.text === 'pythonProviderBootstrap') functions.push(node);
+        if (ts.isFunctionDeclaration(node) && node.name?.text === 'publishWindowsPythonFiles')
+          windowsPublishers.push(node);
         if (ts.isCallExpression(node)) calls.push(node);
         if (ts.isPropertyAssignment(node) && node.name.getText(file) === 'runtimeArguments')
           runtimeArguments.push(node);
@@ -79,10 +144,12 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
         EffectArray.filter(variables, node => ts.isIdentifier(node.name) && node.name.text === name);
       const path = named('pathProbe'),
         version = named('versionProbe');
-      if (path.length !== 1 || version.length !== 1 || functions.length !== 1) return undefined;
+      if (path.length !== 1 || version.length !== 1 || functions.length !== 1 || windowsPublishers.length !== 1)
+        return undefined;
       const pathStatement = path[0].parent.parent,
         versionStatement = version[0].parent.parent,
-        generator = functions[0];
+        generator = functions[0],
+        windowsPublisher = windowsPublishers[0];
       const position = EffectOption.getOrElse(
         EffectArray.findFirstIndex(file.statements, statement => statement === pathStatement),
         () => -1,
@@ -92,7 +159,8 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
         !ts.isVariableStatement(versionStatement) ||
         position < 0 ||
         file.statements[position + 1] !== versionStatement ||
-        file.statements[position + 2] !== generator ||
+        generator.parent !== file ||
+        windowsPublisher.parent !== file ||
         !(path[0].parent.flags & ts.NodeFlags.Const) ||
         !(version[0].parent.flags & ts.NodeFlags.Const)
       )
@@ -101,6 +169,12 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
       const start = pathStatement.getStart(file),
         end = generator.end;
       if (sha256HexSync(EffectString.slice(start, end)(source)) !== PYTHON_CAPSULE_SHA256) return undefined;
+      const publisherStart = windowsPublisher.getStart(file);
+      if (
+        sha256HexSync(EffectString.slice(publisherStart, windowsPublisher.end)(source)) !==
+        PYTHON_WINDOWS_PUBLISHER_SHA256
+      )
+        return undefined;
       const make = named('makePythonProject');
       if (make.length !== 1 || !make[0].initializer || !ts.isCallExpression(make[0].initializer)) return undefined;
       const makeStatement = make[0].parent.parent;
@@ -123,9 +197,13 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
         program.parameters[0].name.getText(file) !== 'options'
       )
         return undefined;
-      const generated = named('source'),
+      const directDeclaration = (node: ts.VariableDeclaration) =>
+        ts.isVariableStatement(node.parent.parent) && node.parent.parent.parent === program.body;
+      const allSources = named('source');
+      const generated = EffectArray.filter(allSources, directDeclaration),
         payload = named('payload');
       if (
+        allSources.length !== 2 ||
         generated.length !== 1 ||
         payload.length !== 1 ||
         !generated[0].initializer ||
@@ -134,17 +212,26 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
       )
         return undefined;
       const directConst = (node: ts.VariableDeclaration) =>
-        ts.isVariableStatement(node.parent.parent) &&
-        node.parent.parent.parent === program.body &&
-        !!(node.parent.flags & ts.NodeFlags.Const);
+        directDeclaration(node) && !!(node.parent.flags & ts.NodeFlags.Const);
       if (!directConst(generated[0]) || !directConst(payload[0])) return undefined;
       const generation = EffectArray.filter(calls, node => node.expression.getText(file) === 'pythonProviderBootstrap');
+      const posixGeneration = generated[0].initializer;
+      const windowsGeneration = EffectArray.findFirst(
+        generation,
+        node => node.pos >= publisherStart && node.end <= windowsPublisher.end,
+      );
       if (
-        generation.length !== 1 ||
-        generation[0] !== generated[0].initializer ||
-        generation[0].getText(file) !== 'pythonProviderBootstrap(payload, launcher, directory)'
+        generation.length !== 2 ||
+        !ts.isBinaryExpression(posixGeneration) ||
+        posixGeneration.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken ||
+        posixGeneration.left.getText(file) !== 'protectedFiles?.source' ||
+        !ts.isCallExpression(posixGeneration.right) ||
+        posixGeneration.right.getText(file) !== 'pythonProviderBootstrap(payload, launcher, directory)' ||
+        EffectOption.isNone(windowsGeneration)
       )
         return undefined;
+      const posixCall = posixGeneration.right,
+        windowsCall = windowsGeneration.value;
       const publications = EffectArray.filter(
         calls,
         node => ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'writeFileString',
@@ -153,8 +240,16 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
         publications.length !== 1 ||
         publications[0].getText(file) !== "fs.writeFileString(bootstrap, source, {flag: 'wx', mode: 0o600})" ||
         !ts.isYieldExpression(publications[0].parent) ||
-        !ts.isExpressionStatement(publications[0].parent.parent) ||
-        publications[0].parent.parent.parent !== program.body
+        !ts.isExpressionStatement(publications[0].parent.parent)
+      )
+        return undefined;
+      const publicationGuard = publications[0].parent.parent.parent;
+      if (
+        !ts.isIfStatement(publicationGuard) ||
+        publicationGuard.parent !== program.body ||
+        publicationGuard.expression.getText(file) !== '!readPrivate' ||
+        publicationGuard.thenStatement !== publications[0].parent.parent ||
+        publicationGuard.elseStatement
       )
         return undefined;
       if (
@@ -171,10 +266,22 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
           () => -1,
         );
       const sourcePosition = statementPosition(generated[0].parent.parent),
-        publicationPosition = statementPosition(publications[0].parent.parent),
+        publicationPosition = statementPosition(publicationGuard),
         returnPosition = statementPosition(runtimeArguments[0].parent.parent);
       if (sourcePosition < 0 || publicationPosition <= sourcePosition || returnPosition <= publicationPosition)
         return undefined;
+      const directory = EffectArray.filter(named('directory'), directDeclaration);
+      const ready = runtimeArguments[0].parent.properties[3];
+      if (directory.length !== 1 || !ready || !ts.isPropertyAssignment(ready) || ready.name.getText(file) !== 'ready')
+        return undefined;
+      const routeStart = directory[0].parent.parent.getStart(file),
+        routeEnd = ready.end;
+      if (sha256HexSync(EffectString.slice(routeStart, routeEnd)(source)) !== PYTHON_PUBLICATION_ROUTE_SHA256)
+        return undefined;
+      const insideRoute = (node: ts.Node) => node.pos >= routeStart && node.end <= routeEnd;
+      const scratch = EffectArray.filter(calls, node => node.expression.getText(file) === 'makeWindowsProviderScratch');
+      const prefix = scratch.length === 1 && insideRoute(scratch[0]) ? scratch[0].arguments[1] : undefined;
+      if (!prefix || !ts.isStringLiteral(prefix) || prefix.text !== 'python') return undefined;
       const concreteName = (expression: ts.Expression): string | undefined => {
         if (ts.isParenthesizedExpression(expression)) return concreteName(expression.expression);
         if (ts.isIdentifier(expression)) return expression.text;
@@ -189,7 +296,19 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
         if (ts.isImportDeclaration(node) && !PYTHON_IMPORTS.has(node.getText(file))) invalid = true;
         // Close only the reviewed generator/JSON dependencies. No alternative binding or alias is admitted.
         if (ts.isIdentifier(node)) {
-          if (node.text === 'pythonProviderBootstrap' && node !== generator.name && node !== generation[0].expression)
+          if (
+            node.text === 'pythonProviderBootstrap' &&
+            node !== generator.name &&
+            node !== posixCall.expression &&
+            node !== windowsCall.expression
+          )
+            invalid = true;
+          if (
+            PYTHON_PRIVATE_PUBLICATION_BINDINGS.has(node.text) &&
+            !ts.isImportSpecifier(node.parent) &&
+            !insideRoute(node) &&
+            (node.pos < publisherStart || node.end > windowsPublisher.end)
+          )
             invalid = true;
           // This closed owner has no global-object dependency outside the pinned capsule.
           // Reject aliases as well as direct replacement of its JSON intrinsic.
@@ -244,7 +363,12 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
         node.forEachChild(checkResidual);
       };
       checkResidual(file);
-      return invalid ? undefined : EffectString.slice(0, start)(source) + EffectString.slice(end)(source);
+      if (invalid) return undefined;
+      return (
+        EffectString.slice(0, start)(source) +
+        EffectString.slice(end, prefix.getStart(file))(source) +
+        EffectString.slice(prefix.end)(source)
+      );
     },
   );
 }
@@ -281,6 +405,7 @@ export async function hasUndeclaredPythonRuntimeReference(
     if (residual === undefined) return true;
     source = residual;
   }
+  if (relativePath === WINDOWS_PROVIDER_SCRATCH_SOURCE) source = await windowsScratchResidual(session, source);
   if (SEMANTIC_PYTHON_METADATA_SOURCES.has(relativePath)) {
     // These modules describe a language served by pinned Node, not an interpreter dependency.
     // Consume only the existing protocol literals; added interpreter command literals still fail.
