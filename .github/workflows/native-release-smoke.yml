@@ -1078,8 +1078,12 @@ jobs:
                 }
                 $lastResult = $lastCli.canonical.status ?? $lastCli.canonical.state
                 if ($lastResult -cin @('configured', 'ok', 'accepted', 'ready', 'unavailable', 'unsupported', 'timeout', 'conflict', 'stale', 'invalid-request', 'admitted', 'applied', 'retired')) { $summary.lastCliResult = $lastResult }
-                if ($lastCli.args[1] -ceq 'change' -and $lastResult -ceq 'timeout' -and $lastCli.args[2] -cin @('prepare', 'status')) {
-                  $change = [ordered]@{ action = $lastCli.args[2] }
+                if ($lastCli.args[1] -ceq 'change' -and $lastCli.args.Count -gt 2 -and $lastCli.args[2] -is [string] -and
+                    $lastCli.args[2] -cin @('prepare', 'status', 'preflight', 'admit', 'apply', 'recover', 'retire')) {
+                  $summary.lastCliAction = $lastCli.args[2]
+                }
+                if ($lastResult -ceq 'timeout' -and $summary.lastCliAction -cin @('prepare', 'status')) {
+                  $change = [ordered]@{ action = $summary.lastCliAction }
                   if ($change.action -ceq 'prepare') {
                     if ($null -eq $lastCli.request.view -or $lastCli.request.view -ceq 'disk') { $change.view = 'disk' }
                     elseif ($lastCli.request.view.kind -ceq 'buffer') { $change.view = 'buffer' }

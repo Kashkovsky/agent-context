@@ -26,11 +26,11 @@ import {
   checkProbeShutdown,
 } from '../tools/semantic/semantic_probe_assertions.js';
 if (process.argv.includes('--inventory') || process.argv.includes('--candidate-manifest')) {
-  const {verifiedJavaGradleCandidateCleanup, candidateDispatchInputBinding} =
+  const {verifiedJavaCandidateTiming, candidateDispatchInputBinding} =
     await import('@threadnote/threadnote/evaluation/semantic-qualification-candidate');
   const arguments_ = EffectArray.drop(process.argv, 2);
   const inputBinding = await candidateDispatchInputBinding(arguments_);
-  const cleanupPolicy = await verifiedJavaGradleCandidateCleanup(arguments_);
+  const timing = await verifiedJavaCandidateTiming(arguments_);
   if (JSON.stringify(await candidateDispatchInputBinding(arguments_)) !== JSON.stringify(inputBinding))
     throw new Error('Candidate inputs changed before dispatcher handoff');
   const child = spawn(
@@ -62,21 +62,21 @@ if (process.argv.includes('--inventory') || process.argv.includes('--candidate-m
     async signal => {
       group.signal(signal);
       try {
-        await withinProbeDeadline(exited, cleanupPolicy?.childJoinMilliseconds ?? 6000);
+        await withinProbeDeadline(exited, timing?.childJoinMilliseconds ?? 6000);
       } finally {
         const cleanup = await cleanupGroup();
         if (!cleanup.drained)
           process.stderr.write('Qualification dispatcher owned process group did not drain; outcome unknown.\n');
       }
     },
-    {milliseconds: cleanupPolicy?.dispatcherMilliseconds},
+    {milliseconds: timing?.dispatcherMilliseconds},
   );
   const providerBudget =
-    cleanupPolicy?.dispatcherSignalMilliseconds ?? (process.argv.includes('--provider-inputs') ? 200000 : 50000);
+    timing?.dispatcherSignalMilliseconds ?? (process.argv.includes('--provider-inputs') ? 200000 : 50000);
   const deadline = setTimeout(() => group.signal('SIGTERM'), providerBudget);
   let code = 1;
   try {
-    code = (await withinProbeDeadline(exited, providerBudget + (cleanupPolicy?.childJoinMilliseconds ?? 8000))) ?? 1;
+    code = (await withinProbeDeadline(exited, providerBudget + (timing?.childJoinMilliseconds ?? 8000))) ?? 1;
   } finally {
     clearTimeout(deadline);
     const cleanup = await cleanupGroup();

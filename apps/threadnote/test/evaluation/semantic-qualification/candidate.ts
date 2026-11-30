@@ -143,8 +143,19 @@ async function assertDispatchInputBinding(manifestPath: string, providerInputsPa
     throw new Error('Candidate metadata changed across dispatcher handoff');
 }
 
-/** Finite source-selected cleanup only; provider JSON and argv contain no deadline knob. */
-export async function verifiedJavaGradleCandidateCleanup(arguments_: readonly string[]) {
+interface JavaCandidateTiming {
+  readonly gradle: boolean;
+  readonly workMilliseconds: number;
+  readonly dispatcherSignalMilliseconds: number;
+  readonly candidateMilliseconds?: number;
+  readonly dispatcherMilliseconds?: number;
+  readonly childJoinMilliseconds?: number;
+}
+
+/** Finite source-selected timing. Provider JSON and argv supply no deadline. */
+export async function verifiedJavaCandidateTiming(
+  arguments_: readonly string[],
+): Promise<JavaCandidateTiming | undefined> {
   try {
     const {values} = candidateArguments(arguments_);
     if (
@@ -158,7 +169,11 @@ export async function verifiedJavaGradleCandidateCleanup(arguments_: readonly st
     const raw = Schema.decodeUnknownSync(ProviderInputs, {onExcessProperty: 'error'})(
       JSON.parse(await readFile(values['provider-inputs'], 'utf8')),
     );
-    if (raw.language !== 'java' || !raw.gradle) return undefined;
+    if (raw.language !== 'java') return undefined;
+    const host = runtimeNativePlatformTarget();
+    const gradle = raw.gradle !== undefined;
+    if (!gradle && (values['action-fixture'] || (host !== 'windows-x64-baseline' && host !== 'windows-arm64')))
+      return undefined;
     const pins = javaRuntimePinsForHost();
     if (
       !pins ||
@@ -179,11 +194,18 @@ export async function verifiedJavaGradleCandidateCleanup(arguments_: readonly st
     )
       return undefined;
     const release = verifyCandidateRelease(JSON.parse(releaseBytes.toString()), candidate);
-    if (!candidateTargetMatchesHost(release.target, runtimeNativePlatformTarget())) return undefined;
+    if (!candidateTargetMatchesHost(release.target, host)) return undefined;
     const verified = await readProviderInputs(values['provider-inputs']);
-    if (verified.input.language !== 'java' || !verified.input.gradle) return undefined;
+    if (verified.input.language !== 'java' || (verified.input.gradle !== undefined) !== gradle) return undefined;
     await assertExactCandidateCheckout(candidate);
+    if (!gradle)
+      return Object.freeze({
+        gradle,
+        workMilliseconds: 240000,
+        dispatcherSignalMilliseconds: 270000,
+      });
     return Object.freeze({
+      gradle,
       workMilliseconds: 960000,
       dispatcherSignalMilliseconds: 1010000,
       candidateMilliseconds: 40000,
@@ -191,7 +213,7 @@ export async function verifiedJavaGradleCandidateCleanup(arguments_: readonly st
       childJoinMilliseconds: 40000,
     } as const);
   } catch {
-    return undefined; // Unverified/other candidates keep the original defaults and actual dispatcher validation.
+    return undefined; // Apply the original defaults when verification fails.
   }
 }
 
@@ -345,14 +367,15 @@ export async function runCandidateChecks(
   actionFixture = false,
 ) {
   await assertDispatchInputBinding(manifestPath, providerInputsPath);
-  const cleanupPolicy =
+  const timing =
     providerInputsPath && writerFixture
-      ? await verifiedJavaGradleCandidateCleanup([
+      ? await verifiedJavaCandidateTiming([
           '--candidate-manifest',
           manifestPath,
           '--provider-inputs',
           providerInputsPath,
           '--writer-fixture',
+          ...(actionFixture ? ['--action-fixture'] : []),
           '--output',
           output,
         ])
@@ -364,12 +387,12 @@ export async function runCandidateChecks(
       schemaVersion: 1,
       kind: 'candidate-transport-branch',
       status: 'started',
-      ...(cleanupPolicy ? {cleanupPendingFile: output + '.cleanup-pending.json'} : {}),
+      ...(timing?.gradle ? {cleanupPendingFile: output + '.cleanup-pending.json'} : {}),
     }) + '\n',
     {mode: 0o600, flag: 'wx'},
   );
   const started = Date.now(),
-    deadline = started + (cleanupPolicy?.workMilliseconds ?? (providerInputsPath ? 180_000 : 42_000));
+    deadline = started + (timing?.workMilliseconds ?? (providerInputsPath ? 180_000 : 42_000));
   const windows = process.platform === 'win32';
   let root = '',
     home = '';
@@ -589,7 +612,7 @@ export async function runCandidateChecks(
       report.failure = `Interrupted: ${signal}`;
       await finish();
     },
-    {milliseconds: cleanupPolicy?.candidateMilliseconds},
+    {milliseconds: timing?.candidateMilliseconds},
   );
   try {
     if (actionFixture && (!providerInputsPath || !writerFixture))
@@ -865,7 +888,7 @@ export async function runCandidateChecks(
     if (provider) {
       let javaAuthority: JavaCandidateImportAuthority | undefined;
       if (provider.input.language === 'java' && provider.input.gradle) {
-        if (!cleanupPolicy) throw new Error('Verified production cleanup policy unavailable');
+        if (!timing?.gradle) throw new Error('Verified production cleanup policy unavailable');
         await assertDispatchInputBinding(manifestPath, providerInputsPath);
         const boundSourceHashes = {...report.sourceHashes};
         const verifyCandidateSource = async () => {

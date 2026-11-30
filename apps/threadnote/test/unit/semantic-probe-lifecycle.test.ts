@@ -15,7 +15,7 @@ import fc from 'fast-check';
 import {
   candidateFailure,
   candidateFailureEvidence,
-  verifiedJavaGradleCandidateCleanup,
+  verifiedJavaCandidateTiming,
   candidateDispatchInputBinding,
 } from '../evaluation/semantic-qualification/candidate.js';
 import {LspFault} from '../../src/semantic/lsp_transport.js';
@@ -413,11 +413,11 @@ it('refuses invalid cleanup policies without registering listeners', () => {
     {numRuns: 32},
   );
 });
-it('never lets raw argv select a longer candidate cleanup policy', async () => {
+it('never lets raw argv select a longer candidate timing policy', async () => {
   await fc.assert(
     fc.asyncProperty(fc.integer({min: -100000, max: 100000}), async milliseconds => {
       expect(
-        await verifiedJavaGradleCandidateCleanup([
+        await verifiedJavaCandidateTiming([
           '--candidate-manifest',
           '/not-a-candidate',
           '--provider-inputs',
@@ -432,7 +432,7 @@ it('never lets raw argv select a longer candidate cleanup policy', async () => {
     }),
     {numRuns: 24},
   );
-  expect(await verifiedJavaGradleCandidateCleanup(['--inventory', '--output', '/not-output'])).toBeUndefined();
+  expect(await verifiedJavaCandidateTiming(['--inventory', '--output', '/not-output'])).toBeUndefined();
 });
 
 it('conserves exact dispatcher metadata bytes and detects either input changing', async () => {
