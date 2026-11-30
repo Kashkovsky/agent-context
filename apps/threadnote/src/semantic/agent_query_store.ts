@@ -5,6 +5,12 @@ import {Evidence, Observation, observationKey, type QueryOutcome} from '@threadn
 import {createQuerySnapshot, queryPage, type Continuation, type QuerySnapshot} from '@threadnote/semantic/views';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {
+  makeReadDeadline,
+  ReadDeadlineExceeded,
+  readDeadlineRemaining,
+  withinReadDeadline,
+} from '@threadnote/platform/read_deadline';
+import {
   semanticAgentQueryKey,
   semanticProviderNotRunning,
   type SemanticAgentEndpointQuery,
@@ -55,6 +61,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
     control?: SemanticStartupControl,
     expectedContent?: string,
     existingOnly = false,
+    queryRemaining?: Effect.Effect<number, LspFault>,
   ) {
     const project = yield* path.fromFileUrl(new URL(request.project));
     if (
@@ -92,11 +99,20 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       documentVersion: null,
       projectEpoch: 0,
     };
-    return yield* coordinator.attach(seed, text, request.language, request.environment, control, existingOnly);
+    return yield* coordinator.attach(
+      seed,
+      text,
+      request.language,
+      request.environment,
+      control,
+      existingOnly,
+      queryRemaining,
+    );
   });
   const query = Effect.fn('semantic.agentDiskQuery')(function* (
     request: SemanticAgentEndpointQuery,
     existing?: AgentQueryAttachment,
+    queryRemaining?: Effect.Effect<number, LspFault>,
   ) {
     if (
       request.worktree !== worktree ||
@@ -152,11 +168,12 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       };
     const attached =
       existing ??
-      (yield* attachDisk(request, file, undefined, undefined, request.attachOnly === true).pipe(
+      (yield* attachDisk(request, file, undefined, undefined, request.attachOnly === true, queryRemaining).pipe(
         Effect.catchIf(Schema.is(SemanticProviderNotRunning), () => Effect.succeed(null)),
       ));
     if (attached === null) return structuredClone(semanticProviderNotRunning);
-    const outcome = yield* coordinator.use(attached.observation, request.milliseconds, api => {
+    const operationBudget = queryRemaining ?? Effect.succeed(request.milliseconds);
+    const outcome = yield* coordinator.use(attached.observation, yield* operationBudget, api => {
       if (reuse)
         return Effect.gen(function* () {
           const staleSource = () => SemanticSessionFault.make({reason: 'stale'});
@@ -187,9 +204,10 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
             return yield* staleSource();
           return result;
         });
-      return request.operation === 'diagnostics'
+      const operation = request.operation;
+      return operation === 'diagnostics'
         ? Effect.gen(function* () {
-            const snapshot = yield* api.diagnostics(attached.observation, request.milliseconds);
+            const snapshot = yield* api.diagnostics(attached.observation, yield* operationBudget);
             if (snapshot.evidence === undefined)
               return {
                 version: 1 as const,
@@ -226,7 +244,9 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
               })),
             };
           })
-        : api.query(request.operation, attached.observation, request.position, request.milliseconds);
+        : Effect.flatMap(operationBudget, milliseconds =>
+            api.query(operation, attached.observation, request.position, milliseconds),
+          );
     });
     if (outcome.status !== 'ok') return outcome;
     if (existing?.kind === 'buffer' || request.view !== undefined) {
@@ -289,8 +309,21 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
         return (yield* attachDisk(request, file, control, content)).observation;
       }),
     query: (request: SemanticAgentEndpointQuery, existing?: AgentQueryAttachment) =>
-      query(request, existing).pipe(
-        Effect.timeoutOption(request.milliseconds),
+      Effect.gen(function* () {
+        if (request.language !== 'java' || existing || request.view || request.cursor)
+          return yield* query(request, existing).pipe(Effect.timeoutOption(request.milliseconds));
+        const deadline = yield* makeReadDeadline(request.milliseconds);
+        const remaining = readDeadlineRemaining(deadline).pipe(
+          Effect.filterOrElse(
+            milliseconds => milliseconds > 0,
+            () => LspFault.make({code: 'timeout'}),
+          ),
+        );
+        return yield* withinReadDeadline(deadline, query(request, existing, remaining)).pipe(
+          Effect.asSome,
+          Effect.catchIf(Schema.is(ReadDeadlineExceeded), () => Effect.succeedNone),
+        );
+      }).pipe(
         Effect.map(result =>
           result._tag === 'Some'
             ? result.value

@@ -43,6 +43,7 @@ import {
 } from '../../src/semantic/readiness_jobs.js';
 import {makeReadDeadline} from '@threadnote/platform/read_deadline';
 import {makeSemanticAgentDiskQueries} from '../../src/semantic/agent_query_store.js';
+import {semanticAgentQueryKey} from '../../src/semantic/agent_query_protocol.js';
 import {
   makeWindowsSemanticSources,
   takeSemanticPrepared,
@@ -191,6 +192,8 @@ const javaCoordinatorFixture = Effect.fn('test.javaCoordinatorFixture')(function
   ])
     yield* fs.makeDirectory(directory, {mode: 0o700});
   const events: string[] = [];
+  const upsertMilliseconds: number[] = [];
+  const diagnosticMilliseconds: number[] = [];
   const upsertStarted = yield* Deferred.make<void>();
   const terminated = yield* Deferred.make<void>();
   const control: {
@@ -201,6 +204,7 @@ const javaCoordinatorFixture = Effect.fn('test.javaCoordinatorFixture')(function
     available: boolean;
     afterCommit: Effect.Effect<void, unknown>;
     blockUpsert: boolean;
+    beforeUpsert: Effect.Effect<void>;
     terminations: number;
     beforeSourceCapture: Effect.Effect<void>;
   } = {
@@ -211,6 +215,7 @@ const javaCoordinatorFixture = Effect.fn('test.javaCoordinatorFixture')(function
     available: true,
     afterCommit: Effect.void,
     blockUpsert: false,
+    beforeUpsert: Effect.void,
     terminations: 0,
     beforeSourceCapture: Effect.void,
   };
@@ -267,7 +272,7 @@ const javaCoordinatorFixture = Effect.fn('test.javaCoordinatorFixture')(function
         events.push('pid-bound');
         if (control.failAfterPid) return yield* LspFault.make({code: 'protocol'});
         const documents = new Map<string, Observation>();
-        const outcome = (observation: Observation): QueryOutcome => ({
+        const outcome = (observation: Observation): Extract<QueryOutcome, {status: 'ok'}> => ({
           version: 1,
           status: 'ok',
           items: [],
@@ -280,10 +285,12 @@ const javaCoordinatorFixture = Effect.fn('test.javaCoordinatorFixture')(function
           },
         });
         const api = {
-          upsert: (observation: Observation, _text: string, language: string) =>
+          upsert: (observation: Observation, _text: string, language: string, milliseconds: number) =>
             mutations.withPermit(
               Effect.gen(function* () {
                 events.push('source-upsert');
+                upsertMilliseconds.push(milliseconds);
+                yield* control.beforeUpsert;
                 if (control.blockUpsert) {
                   yield* Deferred.succeed(upsertStarted, undefined);
                   return yield* Effect.never.pipe(Effect.ensuring(Deferred.await(terminated)));
@@ -309,11 +316,19 @@ const javaCoordinatorFixture = Effect.fn('test.javaCoordinatorFixture')(function
               }
               return Effect.succeed(outcome(observation));
             }),
-          diagnostics: (observation: Observation) =>
+          diagnostics: (observation: Observation, milliseconds: number) =>
             Effect.gen(function* () {
               if (!isActive()) return yield* LspFault.make({code: 'closing'});
               events.push('diagnostic-committed');
-              const delta: DiagnosticDelta = {observation, items: [], added: [], remaining: [], resolved: []};
+              diagnosticMilliseconds.push(milliseconds);
+              const delta: DiagnosticDelta = {
+                observation,
+                evidence: outcome(observation).evidence,
+                items: [],
+                added: [],
+                remaining: [],
+                resolved: [],
+              };
               yield* control.afterCommit;
               return delta;
             }),
@@ -353,6 +368,8 @@ const javaCoordinatorFixture = Effect.fn('test.javaCoordinatorFixture')(function
     basis,
     candidate,
     events,
+    upsertMilliseconds,
+    diagnosticMilliseconds,
     control,
     upsertStarted,
     terminated,
@@ -739,6 +756,61 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
           expect(Schema.is(Observation)(result.observation)).toBe(true);
           yield* coordinator.closeView(result.observation);
         }).pipe(TestClock.withLive),
+    );
+    layerIt.effect('Java saved-disk diagnostics share the request deadline with the warm source attachment', () =>
+      Effect.gen(function* () {
+        const f = yield* javaCoordinatorFixture();
+        const coordinator = yield* f.make();
+        const secondFile = f.path.join(f.project, 'ActionCase.java');
+        const secondText = 'class ActionCase {}\n';
+        yield* f.fs.writeFileString(secondFile, secondText);
+        const secondUri = (yield* f.path.toFileUrl(secondFile)).href;
+        const runtime = sha256HexSync('runtime');
+        const profile = sha256HexSync('profile');
+        const disk = yield* makeSemanticAgentDiskQueries(coordinator, f.basis.worktree, runtime);
+        const request = {
+          worktree: f.basis.worktree,
+          project: f.basis.project,
+          uri: f.basis.uri,
+          language: 'java' as const,
+          environment: 'prepared-main',
+          operation: 'diagnostics' as const,
+          maxItems: 32,
+          maxBytes: 8192,
+          milliseconds: 45000,
+          profile,
+        };
+        const first = yield* disk.query({...request, query: semanticAgentQueryKey(runtime, profile, request)});
+        expect(first.status).toBe('ok');
+        expect(f.upsertMilliseconds).toEqual([10000]);
+        f.diagnosticMilliseconds.length = 0;
+
+        const clock = yield* Clock.Clock;
+        let elapsed = 0n;
+        const now = () => elapsed;
+        f.control.beforeUpsert = Effect.sync(() => {
+          elapsed = 12_000_000_000n;
+        });
+        const warm = {...request, uri: secondUri};
+        const diagnostic = yield* disk.query({...warm, query: semanticAgentQueryKey(runtime, profile, warm)}).pipe(
+          Effect.provideService(Clock.Clock, {
+            currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+            currentTimeMillis: clock.currentTimeMillis,
+            currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+            currentTimeNanos: clock.currentTimeNanos,
+            monotonicTimeNanosUnsafe: now,
+            monotonicTimeNanos: Effect.sync(now),
+            sleep: duration => clock.sleep(duration),
+          }),
+        );
+        expect(diagnostic).toMatchObject({
+          status: 'ok',
+          evidence: {observation: {uri: secondUri, content: sha256HexSync(secondText)}},
+        });
+        expect(f.upsertMilliseconds).toEqual([10000, 45000]);
+        expect(f.diagnosticMilliseconds).toEqual([33000]);
+        expect(f.constructions).toHaveLength(1);
+      }).pipe(TestClock.withLive),
     );
     layerIt.effect(
       'configuration verification cleanup uncertainty quarantines admitted creation with or without startup control',

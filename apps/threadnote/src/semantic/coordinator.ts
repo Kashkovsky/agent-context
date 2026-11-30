@@ -520,6 +520,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
     environment?: string,
     control?: SemanticStartupControl,
     existingOnly = false,
+    queryRemaining?: Effect.Effect<number, LspFault>,
   ) =>
     startup.withPermit(
       Effect.gen(function* () {
@@ -922,7 +923,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           fixed = {...fixed, provider: session.basis.provider, projectEpoch: session.basis.projectEpoch};
           const active = session;
           fixed = yield* active.api
-            .upsert(fixed, text, language, control ? yield* control.remaining : 10000)
+            .upsert(fixed, text, language, yield* control?.remaining ?? queryRemaining ?? Effect.succeed(10000))
             .pipe(
               Effect.onError(cause =>
                 active.startup
