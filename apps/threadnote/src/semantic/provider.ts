@@ -2,7 +2,19 @@ import * as EffectArray from 'effect/Array';
 import * as EffectOption from 'effect/Option';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
-import {Clock, Context, Deferred, Effect, Exit, FileSystem, Option, Path, Schema, Semaphore} from 'effect';
+import {
+  Clock,
+  Context,
+  Deferred,
+  Effect,
+  Exit,
+  FileSystem,
+  Option,
+  Path,
+  Schema,
+  SchemaGetter,
+  Semaphore,
+} from 'effect';
 import type {JavaRuntimeCandidate} from './providers/java_runtime.js';
 import {
   Counter,
@@ -212,6 +224,66 @@ const LocationLink = Schema.Struct({
   targetSelectionRange: Range,
   originSelectionRange: Schema.optional(Range),
 });
+/** Decode only the pinned provider's Windows drive spelling at the LSP reply boundary. */
+export const windowsProviderFileUri = (spelling: 'escaped-colon' | 'lowercase-drive') => {
+  const pattern = spelling === 'escaped-colon' ? /^file:\/\/\/([A-Za-z])%3A\//u : /^file:\/\/\/([a-z]):\//u;
+  return Schema.String.check(Schema.isPattern(/^[^?#]*$/u)).pipe(
+    Schema.decodeTo(FileUri, {
+      decode: SchemaGetter.transform(uri => {
+        const drive = pattern.exec(uri);
+        return drive
+          ? 'file:///' + EffectString.toUpperCase(drive[1]) + ':/' + EffectString.slice(drive[0].length)(uri)
+          : uri;
+      }),
+      encode: SchemaGetter.passthrough(),
+    }),
+  );
+};
+const WindowsRustFileUri = windowsProviderFileUri('lowercase-drive');
+const navigationSchema = (uri: typeof FileUri | typeof WindowsRustFileUri) => {
+  const location = Schema.Struct({...Location.fields, uri});
+  const link = Schema.Struct({...LocationLink.fields, targetUri: uri});
+  return Schema.NullOr(Schema.Union([location, Schema.Array(location), Schema.Array(link)]));
+};
+const Navigation = navigationSchema(FileUri);
+const WindowsRustNavigation = navigationSchema(WindowsRustFileUri);
+export const decodeLspNavigation = (response: unknown, windowsRust: boolean) =>
+  decode(windowsRust ? WindowsRustNavigation : Navigation, response);
+const workspaceEditSchema = (uri: typeof FileUri | typeof Schema.String) =>
+  Schema.Struct({
+    changes: Schema.optional(Schema.Record(uri, Schema.Array(TextEdit))),
+    documentChanges: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          textDocument: Schema.Struct({uri, version: Schema.NullOr(Counter)}),
+          edits: Schema.Array(TextEdit),
+        }),
+      ),
+    ),
+  });
+const WorkspaceEdit = workspaceEditSchema(FileUri);
+const WindowsRustWorkspaceEdit = workspaceEditSchema(Schema.String);
+export const decodeLspEditEntries = Effect.fn('semantic.decodeLspEditEntries')(function* (
+  raw: unknown,
+  windowsRust: boolean,
+) {
+  const edit = yield* Schema.decodeUnknownEffect(windowsRust ? WindowsRustWorkspaceEdit : WorkspaceEdit, {
+    onExcessProperty: 'error',
+  })(raw).pipe(Effect.mapError(invalid));
+  if (typeof raw !== 'object' || raw === null || (edit.changes !== undefined && edit.documentChanges !== undefined))
+    return yield* invalid();
+  const entries = edit.documentChanges
+    ? EffectArray.map(edit.documentChanges, change => ({
+        uri: change.textDocument.uri,
+        version: change.textDocument.version,
+        edits: change.edits,
+      }))
+    : EffectArray.map(EffectRecord.toEntries(edit.changes ?? {}), ([uri, edits]) => ({uri, version: null, edits}));
+  if (!entries.length || entries.length > 10000) return yield* invalid();
+  if (windowsRust) for (const entry of entries) entry.uri = yield* decode(WindowsRustFileUri, entry.uri);
+  if (new Set(EffectArray.map(entries, entry => entry.uri)).size !== entries.length) return yield* invalid();
+  return entries;
+});
 const Diagnostic = Schema.Struct({
   range: Range,
   message: Schema.String,
@@ -332,6 +404,7 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const windowsRust = options.policy.language === 'rust' && path.sep === '\\';
   const sourceEvidence = yield* SemanticPrivateSourceEvidence;
   const basis = structuredClone(yield* decode(Observation, options.basis));
   const {maxDocuments, maxTextLength, maxTotalTextLength} = yield* decode(
@@ -673,10 +746,7 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
     });
   const checkedLocations = (response: unknown) =>
     Effect.gen(function* () {
-      const decoded = yield* decode(
-        Schema.NullOr(Schema.Union([Location, Schema.Array(Location), Schema.Array(LocationLink)])),
-        response,
-      );
+      const decoded = yield* decodeLspNavigation(response, windowsRust);
       const items = decoded === null ? [] : Schema.is(Location)(decoded) ? [decoded] : [...decoded];
       for (const item of items) {
         const target = yield* source('targetUri' in item ? item.targetUri : item.uri);
@@ -941,42 +1011,7 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
       if (commit) document.delivered = structuredClone(snapshot);
       return structuredClone(delta);
     });
-  const editEntries = (raw: unknown) =>
-    Effect.gen(function* () {
-      const edit = yield* Schema.decodeUnknownEffect(
-        Schema.Struct({
-          changes: Schema.optional(Schema.Record(FileUri, Schema.Array(TextEdit))),
-          documentChanges: Schema.optional(
-            Schema.Array(
-              Schema.Struct({
-                textDocument: Schema.Struct({uri: FileUri, version: Schema.NullOr(Counter)}),
-                edits: Schema.Array(TextEdit),
-              }),
-            ),
-          ),
-        }),
-        {onExcessProperty: 'error'},
-      )(raw).pipe(Effect.mapError(invalid));
-      if (typeof raw !== 'object' || raw === null || (edit.changes !== undefined && edit.documentChanges !== undefined))
-        return yield* invalid();
-      const entries =
-        (effectOptionalValue =>
-          effectOptionalValue == null
-            ? undefined
-            : EffectArray.map(effectOptionalValue, change => ({
-                uri: change.textDocument.uri,
-                version: change.textDocument.version,
-                edits: change.edits,
-              })))(edit.documentChanges) ??
-        EffectArray.map(EffectRecord.toEntries(edit.changes ?? {}), ([uri, edits]) => ({uri, version: null, edits}));
-      if (
-        !entries.length ||
-        entries.length > 10000 ||
-        new Set(EffectArray.map(entries, entry => entry.uri)).size !== entries.length
-      )
-        return yield* invalid();
-      return entries;
-    });
+  const editEntries = (raw: unknown) => decodeLspEditEntries(raw, windowsRust);
   const prepareEdit = (raw: unknown) =>
     Effect.gen(function* () {
       const entries = yield* editEntries(raw);

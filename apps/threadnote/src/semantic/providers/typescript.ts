@@ -3,7 +3,7 @@ import {isJsonObject} from '@threadnote/platform/json';
 import * as EffectRecord from 'effect/Record';
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
-import {Clock, Effect, Exit, Option, Path, Schema, SchemaGetter, Semaphore} from 'effect';
+import {Clock, Effect, Exit, Option, Path, Schema, Semaphore} from 'effect';
 import {inspectNativeTypeScriptProject, nativeTypeScriptVerificationMilliseconds} from './typescript_runtime.js';
 import {nativeTypeScriptAssetPins} from '@threadnote/graph/typescript_native_asset_pins';
 import {
@@ -32,6 +32,7 @@ import {
   validTextPosition,
   validRange,
   wellFormed,
+  windowsProviderFileUri,
   type SemanticDiagnostic,
   type DiagnosticSnapshot,
   type DiagnosticDelta,
@@ -48,17 +49,7 @@ const LocationLink = Schema.Struct({
   originSelectionRange: Schema.optional(Range),
 });
 // The pinned native provider lowercases the Windows drive and escapes its colon.
-const WindowsNativeFileUri = Schema.String.check(Schema.isPattern(/^[^?#]*$/u)).pipe(
-  Schema.decodeTo(FileUri, {
-    decode: SchemaGetter.transform(uri => {
-      const drive = /^file:\/\/\/([A-Za-z])%3A\//u.exec(uri);
-      return drive
-        ? 'file:///' + EffectString.toUpperCase(drive[1]) + ':/' + EffectString.slice(drive[0].length)(uri)
-        : uri;
-    }),
-    encode: SchemaGetter.passthrough(),
-  }),
-);
+const WindowsNativeFileUri = windowsProviderFileUri('escaped-colon');
 const navigationSchema = (uri: typeof FileUri | typeof WindowsNativeFileUri) => {
   const location = Schema.Struct({...Location.fields, uri});
   const link = Schema.Struct({...LocationLink.fields, targetUri: uri});

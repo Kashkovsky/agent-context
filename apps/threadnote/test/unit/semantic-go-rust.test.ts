@@ -21,6 +21,8 @@ import * as nativePlatform from '@threadnote/platform/system';
 import * as composedGoTransport from '../../src/semantic/lsp_transport.js';
 import {LspFault, makeLspClient, spawnLspWire, type LspClient} from '../../src/semantic/lsp_transport.js';
 import {
+  decodeLspEditEntries,
+  decodeLspNavigation,
   SemanticPrivateSourceEvidence,
   makeSemanticNotifications,
   SemanticSessionFault,
@@ -2022,6 +2024,40 @@ it('uses native Windows paths and selects each Go and Rust host pin', () => {
     target.mockRestore();
   }
 });
+
+effectIt.effect('normalizes Rust Windows locations and text edits without permitting aliases', () =>
+  Effect.gen(function* () {
+    const native = 'file:///c:/Project/src/name%20%C3%A9%23.rs';
+    const uri = 'file:///C:/Project/src/name%20%C3%A9%23.rs';
+    const range = {start: {line: 0, character: 0}, end: {line: 0, character: 1}};
+    const edits = [{range, newText: 'value'}];
+    const documents = {documentChanges: [{textDocument: {uri: native, version: 1}, edits}]};
+    const link = {targetUri: native, targetRange: range, targetSelectionRange: range};
+    expect(yield* decodeLspNavigation([{uri: native, range}], true)).toEqual([{uri, range}]);
+    expect(yield* decodeLspNavigation([link], true)).toEqual([{...link, targetUri: uri}]);
+    expect(yield* decodeLspEditEntries(documents, true)).toEqual([{uri, version: 1, edits}]);
+    expect(yield* decodeLspEditEntries({changes: {[native]: edits}}, true)).toEqual([{uri, version: null, edits}]);
+    expect(yield* Effect.flip(decodeLspNavigation([{uri: native, range}], false))).toMatchObject({reason: 'invalid'});
+    expect(yield* Effect.flip(decodeLspEditEntries(documents, false))).toMatchObject({reason: 'invalid'});
+    expect(
+      yield* Effect.flip(
+        decodeLspEditEntries(
+          {
+            documentChanges: [...documents.documentChanges, {textDocument: {uri, version: 1}, edits}],
+          },
+          true,
+        ),
+      ),
+    ).toMatchObject({reason: 'invalid'});
+    expect(yield* Effect.flip(decodeLspEditEntries({changes: {[native]: edits, [uri]: edits}}, true))).toMatchObject({
+      reason: 'invalid',
+    });
+    for (const alternate of [uri + '?', uri + '#', 'file:///c%3A/Project/source.rs', 'file:///c:/Project%2Fsource.rs'])
+      expect(yield* Effect.flip(decodeLspEditEntries({changes: {[alternate]: edits}}, true))).toMatchObject({
+        reason: 'invalid',
+      });
+  }),
+);
 
 describe('public native quickfix selection', () => {
   for (const language of ['go', 'rust'] as const) {
