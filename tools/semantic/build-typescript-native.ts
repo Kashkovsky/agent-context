@@ -708,6 +708,8 @@ async function command(
   }
 }
 
+export {command as runNativeSdkConstructionCommand};
+
 /** Derives the shipped frontend from the exact installed SDK without changing that installation. */
 export async function stageNativeTypeScriptFrontendSdk(
   sourceDirectory: string,

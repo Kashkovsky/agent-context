@@ -656,8 +656,8 @@ jobs:
           }
           $target = if ($env:WINDOWS_WRITER_TARGET -ceq 'windows-x64') { 'windows-x64-baseline' } else { $env:WINDOWS_WRITER_TARGET }
           $language = $env:WINDOWS_WRITER_LANGUAGE
-          if ($language -cnotin @('typescript', 'javascript')) { throw 'Invalid Windows writer language' }
-          $caseName = if ($language -ceq 'typescript') { 'writer' } else { 'javascript-writer' }
+          if ($language -cnotin @('typescript', 'javascript', 'go') -or ($language -ceq 'go' -and $target -cne 'windows-x64-baseline')) { throw 'Invalid Windows writer language or target' }
+          $caseName = if ($language -ceq 'typescript') { 'writer' } else { "$language-writer" }
           $summaryPath = ".context/installed-e2e/p11-${env:WINDOWS_WRITER_TARGET}-$caseName.json"
           $summary = [ordered]@{ version = 1; scope = 'partial-writer-fixture'; target = $target; language = $language; status = 'failed'; stage = 'source'; productionQualified = $false }
           New-Item -ItemType Directory -Force .context/installed-e2e | Out-Null
@@ -680,18 +680,98 @@ jobs:
                 $metadata.typescriptNativeAsset.manifest -cne 'runtime/typescript/manifest.json') { throw 'Release source binding mismatch' }
             $summary.binarySha256 = File-Sha256 $binary
             $summary.releaseSha256 = File-Sha256 $release
-            $summary.providerSha256 = File-Sha256 (Join-Path $asset 'tsc.exe')
-            $summary.assetManifestSha256 = File-Sha256 (Join-Path $asset 'manifest.json')
-            $notice = Join-Path $asset 'TYPESCRIPT_NOTICE.txt'
-            $summary.noticeSha256 = File-Sha256 $notice
             $manifest = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-candidate.json"
             $inputs = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-provider.json"
             $receipt = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-receipt.json"
             @{ binary = $binary; binarySha256 = $summary.binarySha256; releaseSha256 = $summary.releaseSha256; sourceCommit = $commit; sourceTree = $tree } |
               ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
-            @{ version = 1; language = $language; providerVersion = $metadata.typescriptNativeAsset.version; assetDirectory = $asset;
-               notices = @(@{ component = 'typescript-native'; file = $notice; sha256 = $summary.noticeSha256 }) } |
-              ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $inputs -Encoding utf8
+            if ($language -ceq 'go') {
+              $summary.stage = 'go-artifacts'
+              if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Go writer provisioning requires a disposable GitHub runner' }
+              $goRoot = & bun --eval 'import {runtimeClosePrivateWriterDirectory, runtimeOpenPrivateWriterChild, runtimeProvisionPrivateWriterDirectory} from "@threadnote/platform/system";
+                const stage = runtimeProvisionPrivateWriterDirectory(Bun.argv[1]);
+                try {
+                  const child = runtimeOpenPrivateWriterChild(stage, "p11-go", true);
+                  try { console.log(child.path); } finally { runtimeClosePrivateWriterDirectory(child); }
+                } finally { runtimeClosePrivateWriterDirectory(stage); }' $env:WINDOWS_NATIVE_STAGE
+              if ($LASTEXITCODE -ne 0 -or !$goRoot) { throw 'Go private stage failed' }
+              $archive = Join-Path $goRoot 'go1.27.3.windows-amd64.zip'
+              Invoke-WebRequest -Uri 'https://go.dev/dl/go1.27.3.windows-amd64.zip' -OutFile $archive -TimeoutSec 120
+              if ((Get-Item -LiteralPath $archive).Length -ne 79010309 -or
+                  (File-Sha256 $archive) -cne 'f26081f438319757f8a1b46d7d0b2c5ec7583d4038e485e0aa725cfde7885fff') { throw 'Go SDK archive differs' }
+              Expand-Archive -LiteralPath $archive -DestinationPath $goRoot
+              $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+              $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+              & $icacls (Join-Path $goRoot 'go') /setowner "*$user" /T /L /Q *> (Join-Path $goRoot 'owner.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Go SDK ownership failed' }
+              & bun --eval 'import {mkdir, readFile, writeFile} from "node:fs/promises";
+                import {join} from "node:path";
+                import {pathToFileURL} from "node:url";
+                import {Effect, Layer} from "effect";
+                import * as BunServices from "@effect/platform-bun/BunServices";
+                import {cryptoLayer} from "@threadnote/platform/crypto";
+                import {sha256FileHex} from "@threadnote/platform/digest";
+                import {runtimeAssertPrivateProviderPath, runtimeNativePlatformTarget} from "@threadnote/platform/system";
+                import {semanticSdkDigest} from "./apps/threadnote/src/semantic/fingerprint.ts";
+                import {goEnvironment, goRuntimePinsForHost, goToolPath} from "./apps/threadnote/src/semantic/providers/go.ts";
+                import {runNativeSdkConstructionCommand} from "./tools/semantic/build-typescript-native.ts";
+                const [root, inputs] = Bun.argv.slice(1);
+                const sdkDirectory = join(root, "go");
+                const tool = goToolPath(sdkDirectory);
+                const pins = goRuntimePinsForHost();
+                if (runtimeNativePlatformTarget() !== "windows-x64-baseline" || !pins?.sdkTreeDigest || !Bun.env.SystemRoot)
+                  throw new Error("Windows x64 Go source pin unavailable");
+                const {providerExecutableDigest: executableDigest, goExecutableDigest, sdkTreeDigest} = pins;
+                runtimeAssertPrivateProviderPath(tool, {kind: "file"});
+                const io = Layer.merge(BunServices.layer, cryptoLayer);
+                if (await Effect.runPromise(semanticSdkDigest(sdkDirectory, "gopls").pipe(Effect.provide(io))) !== sdkTreeDigest
+                    || await Effect.runPromise(sha256FileHex(tool).pipe(Effect.provide(io))) !== goExecutableDigest)
+                  throw new Error("Native Go SDK or tool digest differs");
+                const env = {...goEnvironment(sdkDirectory, root, "off"), SystemRoot: Bun.env.SystemRoot, GOFLAGS: "",
+                  GOOS: "windows", GOARCH: "amd64", GOAMD64: "v1", GOMAXPROCS: "2", GOBIN: join(root, "bin")};
+                const online = {...env, GOPROXY: "https://proxy.golang.org", GOSUMDB: "sum.golang.org"};
+                await Promise.all([env.HOME, env.TEMP, env.GOCACHE].map(path => mkdir(path, {recursive: true})));
+                const moduleName = "golang.org/x/tools/gopls";
+                const source = join(env.GOMODCACHE, moduleName + "@v0.24.0");
+                const proxy = join(env.GOMODCACHE, "cache", "download");
+                const zip = join(proxy, moduleName, "@v", "v0.24.0.zip");
+                const run = (args, cwd, environment, milliseconds) =>
+                  runNativeSdkConstructionCommand(tool, args, cwd, environment, milliseconds, 2048);
+                await run(["mod", "download", moduleName + "@v0.24.0"], root, online, 90000);
+                if (await Effect.runPromise(sha256FileHex(zip).pipe(Effect.provide(io))) !== "a6e8f2c45e4c561d2322ef15088b20afd9ba08cf8b0b51077ad510591528fed2"
+                    || (await readFile(zip + "hash", "utf8")).trim() !== "h1:nPO/LffYa4sP62Ueuema5PPnZPGaZjGl+vZGvbTek4g=")
+                  throw new Error("Pinned gopls source differs");
+                const graph = join(root, "graph");
+                await mkdir(graph);
+                for (const file of ["go.mod", "go.sum"])
+                  await writeFile(join(graph, file), await readFile(join(source, file)), {flag: "wx"});
+                await run(["mod", "download", "all"], graph, online, 120000);
+                await run(["install", "-trimpath", "-buildvcs=false", moduleName + "@v0.24.0"], root,
+                  {...env, GOPROXY: pathToFileURL(proxy).href}, 240000);
+                const executable = join(env.GOBIN, "gopls.exe");
+                if (await Effect.runPromise(sha256FileHex(executable).pipe(Effect.provide(io))) !== executableDigest)
+                  throw new Error("Native gopls executable differs");
+                const sha256 = "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad";
+                const notices = [{component: "gopls", file: join(source, "LICENSE"), sha256},
+                  {component: "go-sdk", file: join(sdkDirectory, "LICENSE"), sha256}];
+                await writeFile(inputs, JSON.stringify({version: 1, language: "go", providerVersion: "v0.24.0", executable,
+                  executableDigest, goVersion: "1.27.3", goExecutableDigest, sdkDirectory, sdkTreeDigest, notices}));' $goRoot $inputs *> (Join-Path $goRoot 'construction.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Go artifact verification or construction failed' }
+              $go = Get-Content -LiteralPath $inputs -Raw | ConvertFrom-Json
+              & $icacls $go.executable /setowner "*$user" /L /Q *> (Join-Path $goRoot 'provider-owner.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Go provider ownership failed' }
+              $summary.providerSha256 = $go.executableDigest
+              $summary.goExecutableSha256 = $go.goExecutableDigest
+              $summary.sdkTreeSha256 = $go.sdkTreeDigest
+            } else {
+              $summary.providerSha256 = File-Sha256 (Join-Path $asset 'tsc.exe')
+              $summary.assetManifestSha256 = File-Sha256 (Join-Path $asset 'manifest.json')
+              $notice = Join-Path $asset 'TYPESCRIPT_NOTICE.txt'
+              $summary.noticeSha256 = File-Sha256 $notice
+              @{ version = 1; language = $language; providerVersion = $metadata.typescriptNativeAsset.version; assetDirectory = $asset;
+                 notices = @(@{ component = 'typescript-native'; file = $notice; sha256 = $summary.noticeSha256 }) } |
+                ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $inputs -Encoding utf8
+            }
             $summary.manifestSha256 = File-Sha256 $manifest
             $summary.providerInputsSha256 = File-Sha256 $inputs
             $summary.stage = 'writer'
@@ -847,6 +927,20 @@ jobs:
           WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
           WINDOWS_WRITER_TARGET: ${{ inputs.target }}
           WINDOWS_WRITER_LANGUAGE: javascript
+        run: *windows-writer-case
+      - name: Run one P11 Go writer case on Windows x64
+        if: >-
+          !cancelled() && steps.windows-extracted-release.outcome == 'success' && runner.os == 'Windows' &&
+          inputs.target == 'windows-x64' && runner.arch == 'X64' && github.event_name == 'pull_request' &&
+          github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == '6.0.0' && github.base_ref == 'main'
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: ${{ inputs.target }}
+          WINDOWS_WRITER_LANGUAGE: go
         run: *windows-writer-case
       - name: Preserve installed E2E timings
         if: ${{ always() && !endsWith(inputs.target, '-musl') }}
