@@ -41,7 +41,7 @@ import {
   makeSemanticStartupBinding,
   runSemanticSelectedVerification,
 } from '../../src/semantic/readiness_jobs.js';
-import {makeReadDeadline} from '@threadnote/platform/read_deadline';
+import {makeReadDeadline, ReadDeadlineContext} from '@threadnote/platform/read_deadline';
 import {makeSemanticAgentDiskQueries} from '../../src/semantic/agent_query_store.js';
 import {semanticAgentQueryKey} from '../../src/semantic/agent_query_protocol.js';
 import {
@@ -76,7 +76,7 @@ import {
   LspFault,
   encodeLspFrame,
   makeLspClient,
-  runWindowsOwnedOutput,
+  runWindowsProjectProbe,
   spawnLspWire,
   spawnSemanticProcess,
   SemanticWireStartup,
@@ -2290,10 +2290,15 @@ describe('semantic owned-tree uncertainty', () => {
       };
       observe.mockImplementation(() => observation(signals.length === 2 ? 'running' : 'unknown'));
       const startup = makeSemanticStartupBinding();
+      const projectDeadline = yield* makeReadDeadline(goProbe.milliseconds);
       const probe = yield* Effect.forkChild(
-        runWindowsOwnedOutput({...goProbe, cleanupUnknown: () => startup.wire.cleanup('unknown')}).pipe(
-          Effect.timeout(1000),
-        ),
+        runWindowsProjectProbe({
+          ...goProbe,
+          label: 'cargo',
+          executable: '/trusted/cargo',
+          args: ['metadata', '--offline', '--locked'],
+          deadline: projectDeadline,
+        }).pipe(Effect.provideService(SemanticWireStartup, startup.wire), Effect.timeout(1000)),
       );
       yield* SemanticTestClock.adjust(1000);
       expect((yield* Fiber.await(probe))._tag).toBe('Failure');
@@ -2304,7 +2309,12 @@ describe('semantic owned-tree uncertainty', () => {
       let afterKill = 0;
       observe.mockImplementation(() => observation(signals.length === 3 || afterKill++ === 0 ? 'running' : 'drained'));
       const deadline = yield* makeReadDeadline(3000);
-      const bounded = yield* Effect.forkChild(runWindowsOwnedOutput({...goProbe, deadline}).pipe(Effect.flip));
+      const bounded = yield* Effect.forkChild(
+        runWindowsProjectProbe({...goProbe, deadline: projectDeadline}).pipe(
+          Effect.provideService(ReadDeadlineContext, deadline),
+          Effect.flip,
+        ),
+      );
       yield* SemanticTestClock.adjust(1000);
       expect(signals).toEqual(['terminate', 'kill', 'kill', 'kill']);
       expect(closed).not.toHaveBeenCalled();

@@ -34,7 +34,7 @@ export const windowsProviderScratchDrained = Effect.fn('semantic.windowsProvider
 
 export const makeWindowsProviderScratch = Effect.fn('semantic.makeWindowsProviderScratch')(function* (
   path: string,
-  prefix: 'go' | 'python',
+  prefix: 'go' | 'python' | 'rust',
   children: readonly string[],
   owner: WindowsProviderScratchOwner | undefined,
 ) {

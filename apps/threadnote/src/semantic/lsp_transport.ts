@@ -8,6 +8,7 @@ import {CommandCleanupUnconfirmed} from '@threadnote/platform/command';
 import {
   hasReadCleanupUnconfirmed,
   makeReadDeadline,
+  ReadDeadlineContext,
   readDeadlineRemaining,
   type ReadDeadline,
 } from '@threadnote/platform/read_deadline';
@@ -457,9 +458,8 @@ export const spawnLspWire = Effect.fn('semantic.spawnLspWire')(function* (option
 
 export const windowsOwnedOutputCleanupReserve = 2000;
 
-/** Closed stdout is usable only after the original native Job confirms drain. */
-export const runWindowsOwnedOutput = Effect.fn('semantic.windowsOwnedOutput')(function* (options: {
-  readonly label: 'threadnote' | 'go';
+interface WindowsOwnedOutputOptions {
+  readonly label: 'threadnote' | 'go' | 'cargo';
   readonly executable: string;
   readonly args: readonly string[];
   readonly cwd: string;
@@ -468,7 +468,12 @@ export const runWindowsOwnedOutput = Effect.fn('semantic.windowsOwnedOutput')(fu
   readonly maxOutputBytes: number;
   readonly deadline?: ReadDeadline | undefined;
   readonly cleanupUnknown?: () => void;
-}) {
+}
+
+/** Closed stdout is usable only after the original native Job confirms drain. */
+export const runWindowsOwnedOutput = Effect.fn('semantic.windowsOwnedOutput')(function* (
+  options: WindowsOwnedOutputOptions,
+) {
   const {label, executable, args, cwd, environment, maxOutputBytes, deadline} = options;
   const runAllowance = deadline
     ? readDeadlineRemaining(deadline, windowsOwnedOutputCleanupReserve).pipe(
@@ -482,7 +487,9 @@ export const runWindowsOwnedOutput = Effect.fn('semantic.windowsOwnedOutput')(fu
     message:
       label === 'threadnote'
         ? 'The selected verifier Job did not confirm cleanup.'
-        : 'The Go probe Job did not confirm cleanup.',
+        : label === 'go'
+          ? 'The Go probe Job did not confirm cleanup.'
+          : 'The Cargo probe Job did not confirm cleanup.',
   });
   const outputFault = () => LspFault.make({code: 'protocol'});
   return yield* Effect.uninterruptibleMask(restore =>
@@ -582,6 +589,30 @@ export const runWindowsOwnedOutput = Effect.fn('semantic.windowsOwnedOutput')(fu
       }),
     ),
   );
+});
+
+/** Project probes retain their admission when the exact Windows Job cannot confirm drain. */
+export const runWindowsProjectProbe = Effect.fn('semantic.windowsProjectProbe')(function* (
+  options: Omit<WindowsOwnedOutputOptions, 'label' | 'deadline' | 'cleanupUnknown'> & {
+    readonly label: 'go' | 'cargo';
+    readonly deadline: ReadDeadline;
+  },
+) {
+  const inherited = yield* Effect.serviceOption(ReadDeadlineContext);
+  const deadline =
+    Option.isSome(inherited) && inherited.value.expiresAtNanos < options.deadline.expiresAtNanos
+      ? inherited.value
+      : options.deadline;
+  const policy = yield* Effect.serviceOption(ChildEnvironmentPolicy);
+  if (Option.isNone(policy)) return yield* LspFault.make({code: 'prerequisite'});
+  const startup = yield* SemanticWireStartup;
+  return yield* runWindowsOwnedOutput({
+    ...options,
+    environment: policy.value.sanitizeExternal(options.environment),
+    deadline,
+    // Set this before an outer project timeout can replace the cleanup fault.
+    cleanupUnknown: () => startup?.cleanup('unknown'),
+  });
 });
 
 export interface LspClient {

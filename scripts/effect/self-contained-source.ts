@@ -107,7 +107,11 @@ async function windowsScratchResidual(session: TypeScriptSyntaxSession, source: 
     const program = call.arguments[0];
     const prefix =
       program && ts.isFunctionExpression(program) && program.asteriskToken ? program.parameters[1] : undefined;
-    if (!prefix?.type || prefix.name.getText(file) !== 'prefix' || prefix.type.getText(file) !== "'go' | 'python'")
+    if (
+      !prefix?.type ||
+      prefix.name.getText(file) !== 'prefix' ||
+      prefix.type.getText(file) !== "'go' | 'python' | 'rust'"
+    )
       return source;
     return EffectString.slice(0, prefix.type.getStart(file))(source) + EffectString.slice(prefix.type.end)(source);
   });

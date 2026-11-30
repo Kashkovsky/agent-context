@@ -4,12 +4,29 @@ import * as EffectString from 'effect/String';
 import {Deferred, Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {parse as parseToml} from 'smol-toml';
 import {CommandExecutor} from '@threadnote/platform/command';
-import {runtimePlatform, runtimeNativePlatformTarget, platformPathFor} from '@threadnote/platform/system';
+import {makeReadDeadline} from '@threadnote/platform/read_deadline';
+import {
+  platformPathFor,
+  runtimeAssertPrivateWriterDirectoryCurrent,
+  runtimeClosePrivateWriterDirectory,
+  runtimeNativePlatformTarget,
+  runtimeOpenPrivateWriterDirectory,
+  runtimePlatform,
+  runtimePublishPrivateWriterFile,
+  runtimeRetainWindowsPrivateWriterFiles,
+  type RuntimePrivateWriterDirectory,
+} from '@threadnote/platform/system';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {LspFault, type LspClient} from '../lsp_transport.js';
+import {LspFault, runWindowsProjectProbe, type LspClient} from '../lsp_transport.js';
 import {boundedFileDigest, readBounded} from '../fingerprint.js';
 import {makeLspSession, type LspSessionOptions} from '../provider.js';
 import {isJsonObject} from '@threadnote/platform/json';
+import {
+  makeWindowsProviderScratch,
+  releaseWindowsProviderScratch,
+  windowsProviderScratchDrained,
+  type WindowsProviderScratchOwner,
+} from './windows_scratch.js';
 export const rustProviderVersion = '0.3.3097-standalone (0c4d74686b 2026-10-22)';
 export const rustExecutableDigest = '29e8a7d408e7d6936c6d762f2982820812578d7f97a3f5013789de6fc8a711d4';
 export const rustToolDigest = '1ba7bb8e273bd64125f4048d2ecce530e0a6470e565ab1b3aecf0b82b532f7b1';
@@ -94,15 +111,20 @@ export const rustEnvironment = (
       : {}),
   };
 };
+export const rustScratchRoot = runtimePlatform === 'win32' ? 'rust-scratch-v1' : 'environments';
+const privateChildren = ['home', 'cargo', 'cache', 'config', 'target', 'build', 'tmp'] as const;
 export const makeRustProject = Effect.fn('semantic.makeRustProject')(function* (options: {
   readonly project: string;
   readonly worktree: string;
   readonly sdk: string;
   readonly privateDirectory: string;
+  readonly windowsOwner?: WindowsProviderScratchOwner;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const command = yield* CommandExecutor;
+  const probeTimeout = 10000;
+  const windowsDeadline = runtimePlatform === 'win32' ? yield* makeReadDeadline(probeTimeout) : undefined;
   const inside = (file: string) =>
     file === options.worktree || EffectString.startsWith(options.worktree + path.sep)(file);
   const canonical = (file: string) =>
@@ -204,17 +226,34 @@ export const makeRustProject = Effect.fn('semantic.makeRustProject')(function* (
     ])
       if (target.path !== undefined) yield* addPath(directory, target.path, false);
   }
-  yield* fs.makeDirectory(options.privateDirectory, {recursive: true, mode: 0o700});
-  if (
-    (yield* fs.realPath(options.privateDirectory)) !== options.privateDirectory ||
-    (yield* fs.stat(options.privateDirectory)).mode & 0o077
-  )
-    return yield* fail();
-  const directory = yield* fs.makeTempDirectoryScoped({directory: options.privateDirectory, prefix: 'rust-'});
-  for (const child of ['home', 'cargo', 'cache', 'config', 'target', 'build', 'tmp'])
-    yield* fs.makeDirectory(path.join(directory, child), {mode: 0o700});
+  let directory: string;
+  let windowsConfig: RuntimePrivateWriterDirectory | undefined;
+  if (windowsDeadline) {
+    const owner = options.windowsOwner;
+    if (!owner) return yield* fail();
+    directory = yield* makeWindowsProviderScratch(options.privateDirectory, 'rust', privateChildren, owner);
+    windowsConfig = yield* Effect.acquireRelease(
+      Effect.try({try: () => runtimeOpenPrivateWriterDirectory(path.join(directory, 'config')), catch: fail}),
+      handle =>
+        windowsProviderScratchDrained(owner).pipe(
+          Effect.flatMap(drained =>
+            drained ? releaseWindowsProviderScratch(() => runtimeClosePrivateWriterDirectory(handle)) : Effect.void,
+          ),
+        ),
+    );
+  } else {
+    yield* fs.makeDirectory(options.privateDirectory, {recursive: true, mode: 0o700});
+    if (
+      (yield* fs.realPath(options.privateDirectory)) !== options.privateDirectory ||
+      (yield* fs.stat(options.privateDirectory)).mode & 0o077
+    )
+      return yield* fail();
+    directory = yield* fs.makeTempDirectoryScoped({directory: options.privateDirectory, prefix: 'rust-'});
+    for (const child of privateChildren) yield* fs.makeDirectory(path.join(directory, child), {mode: 0o700});
+  }
   const environment = rustEnvironment(options.sdk, directory);
-  const configFile = path.join(directory, 'cargo-policy.toml');
+  const configName = 'cargo-policy.toml';
+  const configFile = path.join(windowsConfig?.path ?? directory, configName);
   const policy = {
     build: {
       rustc: environment.RUSTC,
@@ -255,10 +294,33 @@ export const makeRustProject = Effect.fn('semantic.makeRustProject')(function* (
       'force = true',
     ]),
   ];
-  yield* fs.writeFileString(configFile, EffectArray.join(lines, '\n') + '\n', {flag: 'wx', mode: 0o600});
-  const configDigest = yield* boundedFileDigest(configFile, 64 * 1024);
+  const configText = EffectArray.join(lines, '\n') + '\n';
+  const configBound = 64 * 1024;
+  const ownedConfig = windowsConfig;
+  const retainedConfig = ownedConfig
+    ? yield* Effect.try({
+        try: () => {
+          const bytes = new TextEncoder().encode(configText);
+          if (bytes.length > configBound) throw fail();
+          const result = runtimePublishPrivateWriterFile(ownedConfig, configName, bytes, {
+            mode: 'exclusive',
+            nonce: sha256HexSync(configFile),
+            assertCurrentSync: () => runtimeAssertPrivateWriterDirectoryCurrent(ownedConfig),
+          });
+          if (result.status !== 'published') throw fail();
+          const read = runtimeRetainWindowsPrivateWriterFiles(ownedConfig, [
+            {name: configName, identity: result.identity, maximumBytes: configBound, allowWrite: false},
+          ]);
+          return Effect.try({try: () => sha256HexSync(read(configName)), catch: fail});
+        },
+        catch: fail,
+      })
+    : undefined;
+  if (!retainedConfig) yield* fs.writeFileString(configFile, configText, {flag: 'wx', mode: 0o600});
+  const currentConfigDigest = retainedConfig ?? boundedFileDigest(configFile, configBound);
+  const configDigest = retainedConfig ? sha256HexSync(configText) : yield* currentConfigDigest;
   const verify = Effect.gen(function* () {
-    if ((yield* boundedFileDigest(configFile, 64 * 1024)) !== configDigest) return yield* fail();
+    if ((yield* currentConfigDigest) !== configDigest) return yield* fail();
     for (const [file, digest] of manifests) {
       yield* configAncestry(path.dirname(file));
       if ((yield* boundedFileDigest(file, 1024 * 1024)) !== digest) return yield* fail();
@@ -266,12 +328,36 @@ export const makeRustProject = Effect.fn('semantic.makeRustProject')(function* (
   });
   yield* verify;
   const manifest = path.join(options.project, 'Cargo.toml');
-  const result = yield* command.execute(
-    environment.CARGO,
-    ['metadata', '--format-version', '1', '--offline', '--locked', '--manifest-path', manifest, '--config', configFile],
-    {cwd: options.project, env: environment, timeoutMs: 10000, maxOutputBytes: 4 * 1024 * 1024},
-  );
-  const metadata = yield* Effect.try({try: () => JSON.parse(result.stdout) as unknown, catch: fail}).pipe(
+  const args = [
+    'metadata',
+    '--format-version',
+    '1',
+    '--offline',
+    '--locked',
+    '--manifest-path',
+    manifest,
+    '--config',
+    configFile,
+  ];
+  const maxOutputBytes = 4 * 1024 * 1024;
+  const stdout = windowsDeadline
+    ? yield* runWindowsProjectProbe({
+        label: 'cargo',
+        executable: environment.CARGO,
+        args,
+        cwd: options.project,
+        environment,
+        milliseconds: probeTimeout,
+        maxOutputBytes,
+        deadline: windowsDeadline,
+      })
+    : (yield* command.execute(environment.CARGO, args, {
+        cwd: options.project,
+        env: environment,
+        timeoutMs: probeTimeout,
+        maxOutputBytes,
+      })).stdout;
+  const metadata = yield* Effect.try({try: () => JSON.parse(stdout) as unknown, catch: fail}).pipe(
     Effect.flatMap(
       Schema.decodeUnknownEffect(
         Schema.Struct({

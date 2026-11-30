@@ -575,9 +575,23 @@ describe('project execution policy', () => {
       let probes = 0;
       const commands = CommandExecutor.of({
         ...noCommands,
-        execute: (_exe, args) =>
-          Effect.sync(() => {
-            expect(args[0]).toBe('metadata');
+        execute: (exe, args, options) =>
+          Effect.gen(function* () {
+            expect(exe).toBe('/host/sdk/bin/cargo');
+            expect(args.slice(0, -1)).toEqual([
+              'metadata',
+              '--format-version',
+              '1',
+              '--offline',
+              '--locked',
+              '--manifest-path',
+              manifest,
+              '--config',
+            ]);
+            expect(options).toMatchObject({cwd: project, timeoutMs: 10000, maxOutputBytes: 4 * 1024 * 1024});
+            expect(yield* Effect.orDie(f.fs.readFileString(args[args.length - 1]))).toContain(
+              '[net]\noffline = true\n',
+            );
             probes++;
             return {
               exitCode: 0,

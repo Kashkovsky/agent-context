@@ -29,6 +29,7 @@ import {LspFault} from '../../../src/semantic/lsp_transport.js';
 import {verifyNativeTypeScriptAsset} from '@threadnote/graph/typescript_runtime';
 import {nativeTypeScriptAssetPins} from '@threadnote/graph/typescript_native_asset_pins';
 import {goToolPath} from '../../../src/semantic/providers/go.js';
+import {rustToolPath} from '../../../src/semantic/providers/rust.js';
 import {makeJavaPreparation} from '../../../src/semantic/providers/java.js';
 import {
   javaRuntimePinsForHost,
@@ -148,9 +149,9 @@ export async function readProviderInputs(file: string) {
       ['rustc', input.rustcExecutableDigest],
       ['cargo', input.cargoExecutableDigest],
       ['rustdoc', input.rustdocExecutableDigest],
-    ])
+    ] as const)
       assert.equal(
-        hash(await readFile(join(input.sdkDirectory, 'bin', tool))),
+        hash(await readFile(rustToolPath(input.sdkDirectory, tool))),
         expected,
         'Pinned Rust ' + tool + ' bytes',
       );

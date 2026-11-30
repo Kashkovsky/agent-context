@@ -120,7 +120,7 @@ import {
   makeJavaRuntime,
 } from './providers/java_runtime.js';
 import {makeGoProject, makeGoSession, goProviderVersion, goRuntimePinsForHost, goScratchRoot} from './providers/go.js';
-import {makeRustProject, makeRustSession, rustProviderVersion, rustRuntimePinsForHost} from './providers/rust.js';
+import * as Rust from './providers/rust.js';
 import {fromPromiseInterruptible} from '@threadnote/platform/errors';
 import {
   boundedFileDigest,
@@ -282,7 +282,7 @@ const nativeSetupFault = (
     providerId,
     reason,
     component,
-    requiredVersion: providerId === 'gopls' ? goProviderVersion : rustProviderVersion,
+    requiredVersion: providerId === 'gopls' ? goProviderVersion : Rust.rustProviderVersion,
     requiredSdkVersion: providerId === 'gopls' ? '1.27.3' : '1.99.1',
     nextAction:
       reason === 'unavailable'
@@ -299,7 +299,7 @@ export const verifyNativeSemanticCandidate = Effect.fn('semantic.verifyNativeCan
   if (!candidate) return yield* nativeSetupFault(id, 'missing', 'provider');
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const pins = id === 'gopls' ? goRuntimePinsForHost() : rustRuntimePinsForHost();
+  const pins = id === 'gopls' ? goRuntimePinsForHost() : Rust.rustRuntimePinsForHost();
   if (!pins) return yield* nativeSetupFault(id, 'incompatible', 'provider');
   const expected = pins.providerExecutableDigest;
   yield* Effect.gen(function* () {
@@ -479,7 +479,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
       : []),
     ...(catalog.python ? [{candidate: catalog.python, id: 'basedpyright', version: '1.40.2'}] : []),
     ...(catalog.go ? [{candidate: catalog.go, id: 'gopls', version: goProviderVersion}] : []),
-    ...(catalog.rust ? [{candidate: catalog.rust, id: 'rust-analyzer', version: rustProviderVersion}] : []),
+    ...(catalog.rust ? [{candidate: catalog.rust, id: 'rust-analyzer', version: Rust.rustProviderVersion}] : []),
     ...(catalog.java ? [{candidate: catalog.java, id: 'jdtls', version: javaRuntimeQualification.serverVersion}] : []),
   ];
   if (!configured.length) return yield* LspFault.make({code: 'prerequisite'});
@@ -631,7 +631,8 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               startupMetadata !== undefined && candidateMetadata() === startupMetadata ? startupMetadata : undefined;
             if (control) yield* control.stage('preparing-project');
             diskBasis = yield* configurationBasis(providerId, worktree, startupBinding);
-            const projectScope = {project, worktree};
+            const windowsOwner = {wireState, unknown: startupBinding.cleanupUnknown};
+            const projectScope = {project, worktree, windowsOwner};
             const pythonProject =
               selected && 'runtime' in candidate
                 ? yield* makePythonProject({
@@ -639,7 +640,6 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                     privateDirectory: path.join(home, 'semantic', pythonScratchRoot),
                     runtime: candidate.runtime,
                     environment: selected,
-                    windowsOwner: {wireState, unknown: startupBinding.cleanupUnknown},
                   })
                 : undefined;
             const nativeProject =
@@ -649,12 +649,11 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                       ...projectScope,
                       sdk: candidate.sdkDirectory,
                       privateDirectory: path.join(home, 'semantic', goScratchRoot),
-                      windowsOwner: {wireState, unknown: startupBinding.cleanupUnknown},
                     }).pipe(Effect.timeout(10000), Effect.provideService(CommandExecutor, command))
-                  : yield* makeRustProject({
+                  : yield* Rust.makeRustProject({
                       ...projectScope,
                       sdk: candidate.sdkDirectory,
-                      privateDirectory: path.join(home, 'semantic', 'environments'),
+                      privateDirectory: path.join(home, 'semantic', Rust.rustScratchRoot),
                     }).pipe(Effect.timeout(10000), Effect.provideService(CommandExecutor, command))
                 : undefined;
             const projectOptions = pythonProject ?? nativeProject;
@@ -812,7 +811,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                     startupMilliseconds: control ? yield* control.remaining : 10000,
                   });
                 } else if (nativeProject) {
-                  api = yield* (language === 'go' ? makeGoSession : makeRustSession)(client, {
+                  api = yield* (language === 'go' ? makeGoSession : Rust.makeRustSession)(client, {
                     basis: fixed,
                     notifications,
                     captureEditSource,
