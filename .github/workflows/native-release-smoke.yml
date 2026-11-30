@@ -1184,7 +1184,7 @@ jobs:
               if ($applyResult -is [string] -and $applyResult -cin @('applied', 'partial', 'conflict', 'indeterminate', 'invalid-request', 'unavailable', 'budget-exceeded')) {
                 $summary.applyResult = $applyResult
               }
-              if ($language -ceq 'go' -and $target -ceq 'windows-arm64' -and
+              if ($language -cin @('go', 'typescript') -and $target -ceq 'windows-arm64' -and
                   $summary.writerStatus -ceq 'observed-application' -and $summary.applyResult -ceq 'indeterminate') {
                 $apply = $writer.result
                 $detail = [ordered]@{ kind = 'unobserved' }
