@@ -685,11 +685,26 @@ jobs:
             function Elapsed-Milliseconds($start, $stop) {
               [int][Math]::Floor(([decimal]$stop - [decimal]$start) / 10000)
             }
-            $reference = @($report.providerChecks.navigation.branches | Where-Object {
-              $_.operation -is [string] -and $_.operation -ceq 'references'
+            $root = $report.fixture.root
+            if ($root -isnot [string] -or ![IO.Path]::IsPathFullyQualified($root)) { return $timing }
+            $project = [IO.Path]::Combine($root, 'project')
+            $declaration = [IO.Path]::Combine([string[]]@($project, 'src', 'main', 'java', 'demo', 'Subject.java'))
+            $reference = @($report.operations | Where-Object {
+              $request = $_.request
+              $_.args -is [array] -and $_.args.Count -eq 3 -and
+                $_.args[0] -is [string] -and $_.args[0] -ceq 'semantic' -and
+                $_.args[1] -is [string] -and $_.args[1] -ceq 'query' -and
+                $_.args[2] -is [string] -and $_.args[2] -ceq '--json' -and
+                $request -is [pscustomobject] -and
+                $request.operation -is [string] -and $request.operation -ceq 'references' -and
+                $request.language -is [string] -and $request.language -ceq 'java' -and
+                $request.environment -is [string] -and $request.environment -ceq 'p11-synthetic-java-environment' -and
+                $request.callerCwd -is [string] -and $request.callerCwd -ceq $project -and
+                $request.file -is [string] -and $request.file -ceq $declaration -and
+                $null -eq $request.PSObject.Properties['view'] -and $null -eq $request.PSObject.Properties['cursor']
             })
-            if ($reference.Count -ne 1 -or $reference[0].cli.pid -isnot [long] -or $reference[0].cli.pid -le 0) { return $timing }
-            $cli = Process-Window $reference[0].cli.pid
+            if ($reference.Count -ne 1 -or $reference[0].pid -isnot [long] -or $reference[0].pid -le 0) { return $timing }
+            $cli = Process-Window $reference[0].pid
             if ($null -eq $cli) { return $timing }
             $cliMilliseconds = Elapsed-Milliseconds $cli.start $cli.stop
             if ($cliMilliseconds -lt 1 -or $cliMilliseconds -gt 30000) { return $timing }
