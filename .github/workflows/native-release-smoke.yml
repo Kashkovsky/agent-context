@@ -275,6 +275,7 @@ jobs:
           github.head_ref == '6.0.0' && github.base_ref == 'main' }}
         run: >-
           bun --bun vitest run
+          ${{ inputs.target == 'windows-x64' && '--maxWorkers=1 --no-file-parallelism' || '' }}
           packages/recall/test/unit/native-vector-reader.test.ts
           packages/recall/test/background-vector-step.test.ts
           apps/threadnote/test/integration/recall-admission-budget.test.ts
