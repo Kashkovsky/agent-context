@@ -1065,7 +1065,10 @@ jobs:
               $summary.setupState = 'unobserved'
               if ($setup.state -cin @('configured', 'disabled', 'preview', 'missing', 'incompatible', 'invalid', 'invalid-request', 'untrusted', 'unsupported-platform', 'indeterminate', 'unavailable')) { $summary.setupState = $setup.state }
               $summary.providerConfigured = $summary.setupState -ceq 'configured'
-              $lastCli = $report.operations | Where-Object { $_.args -and $_.args[0] -ceq 'semantic' } | Select-Object -Last 1
+              $lastCli = $report.operations | Where-Object {
+                $_.args -is [array] -and $_.args.Count -gt 1 -and
+                $_.args[0] -is [string] -and $_.args[1] -is [string] -and $_.args[0] -ceq 'semantic'
+              } | Select-Object -Last 1
               if ($null -ne $lastCli -and $lastCli.args[1] -cin @('setup', 'readiness', 'query', 'view', 'change')) {
                 $summary.lastCliOperation = $lastCli.args[1]
                 $viewAction = $lastCli.request.action
@@ -1111,8 +1114,7 @@ jobs:
                 }
                 if ($navigation.Count -gt 0) { $summary.javaNavigation = $navigation }
                 $queryAction = $lastCli.request.operation
-                if ($lastCli.args -is [array] -and $lastCli.args.Count -gt 1 -and
-                    $lastCli.args[1] -is [string] -and $lastCli.args[1] -ceq 'query' -and $queryAction -is [string] -and
+                if ($null -ne $lastCli -and $lastCli.args[1] -ceq 'query' -and $queryAction -is [string] -and
                     $queryAction -cin @('definition', 'references', 'symbols', 'diagnostics')) {
                   $summary.lastQueryAction = $queryAction
                   $queryReason = $lastCli.canonical.reason
