@@ -455,11 +455,15 @@ describe('Java request diagnostics', () => {
               ),
             );
           expect(paired.verifyWithRuntimeProjection({...runtime}, projection)).toBeUndefined();
+          expect(paired.verifyWithRuntimeProjection({...runtime}, projection, 'closing')).toBeUndefined();
           expect(loaded.verifyWithRuntimeProjection(runtime, projection)).toBeUndefined();
           expect(javaRuntime.javaRuntimeProjectSdkCheck(runtime, f.project, expectedDigest)).toBeUndefined();
           events.length = 0;
           yield* paired.verifyWithRuntimeProjection(runtime, projection)!;
           expect(events).toEqual(['runtime', 'sdk', 'projection', 'sdk']);
+          events.length = 0;
+          yield* paired.verifyWithRuntimeProjection(runtime, projection, 'closing')!;
+          expect(events).toEqual(['projection', 'runtime', 'sdk']);
 
           const prepared = yield* makeJavaPreparedProject({
             project: f.project,
@@ -477,6 +481,9 @@ describe('Java request diagnostics', () => {
           runtimeFailure = cleanupFailure;
           expect(yield* Effect.flip(prepared.verifyWithRuntime(runtime)!)).toBe(cleanupFailure);
           expect(events).toEqual(['runtime']);
+          events.length = 0;
+          expect(yield* Effect.flip(prepared.verifyWithRuntime(runtime, 'closing')!)).toBe(cleanupFailure);
+          expect(events).toEqual(['runtime']);
           runtimeFailure = undefined;
           expect(
             yield* Effect.flip(paired.verifyWithRuntimeProjection(runtime, Effect.fail(cleanupFailure))!),
@@ -484,6 +491,16 @@ describe('Java request diagnostics', () => {
 
           events.length = 0;
           const replaceSdk = f.fs.writeFileString(f.path.join(f.javaHome, 'release'), 'changed SDK');
+          const sdkRelease = f.path.join(f.javaHome, 'release');
+          const sdkText = yield* f.fs.readFileString(sdkRelease);
+          expect(
+            (yield* paired
+              .verifyWithRuntimeProjection(runtime, projection.pipe(Effect.andThen(replaceSdk)), 'closing')!
+              .pipe(Effect.exit))._tag,
+          ).toBe('Failure');
+          expect(events).toEqual(['projection', 'runtime', 'sdk']);
+          yield* f.fs.writeFileString(sdkRelease, sdkText);
+          events.length = 0;
           expect(
             (yield* paired
               .verifyWithRuntimeProjection(runtime, projection.pipe(Effect.andThen(replaceSdk)))!

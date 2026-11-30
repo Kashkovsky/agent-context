@@ -1068,32 +1068,36 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
         return yield* fail();
       return encoding.sources;
     });
-    const verifyClosing = <E, R>(sdk: typeof verifySdk, inspectProjection: Effect.Effect<void, E, R>) =>
+    const verifyClosingSource = <E, R>(inspectProjection: Effect.Effect<void, E, R>) =>
       Effect.gen(function* () {
         const sources = yield* verifySourceEncoding;
         // Owned projection inspection is enclosed by this same model's opening and closing proofs.
         yield* inspectProjection;
         yield* verifyArtifacts;
         yield* verifySourceFingerprint;
-        yield* sdk;
-        for (const file of expected.keys()) yield* verifyFile(file);
-        for (const owner of owners) yield* owner.verify;
-        for (const owner of rootOwners) yield* owner.verify;
-        for (const root of absentSourceRoots) yield* absent(root);
-        yield* verifyInventory;
         return sources;
       }).pipe(Effect.mapError(modelFault));
+    const verifyClosingOwners = Effect.gen(function* () {
+      for (const file of expected.keys()) yield* verifyFile(file);
+      for (const owner of owners) yield* owner.verify;
+      for (const owner of rootOwners) yield* owner.verify;
+      for (const root of absentSourceRoots) yield* absent(root);
+      yield* verifyInventory;
+    }).pipe(Effect.mapError(modelFault));
     const verifyUsing = <E = never, R = never, RuntimeE = never>(
       sdk: typeof verifySdk,
       inspectProjection: Effect.Effect<void, E, R> = Effect.void,
-      openingSdk?: Effect.Effect<void, RuntimeE>,
+      runtime?: {readonly verify: Effect.Effect<void, RuntimeE>; readonly at: 'opening' | 'closing'},
     ) =>
       Effect.gen(function* () {
         yield* verifyOpening;
         // Let the host observe the original verifier failure, including unconfirmed cleanup.
-        if (openingSdk === undefined) yield* sdk.pipe(Effect.mapError(modelFault));
-        else yield* openingSdk;
-        return yield* verifyClosing(sdk, inspectProjection);
+        const localSdk = sdk.pipe(Effect.mapError(modelFault));
+        if (runtime?.at !== 'closing') yield* runtime?.verify ?? localSdk;
+        const sources = yield* verifyClosingSource(inspectProjection);
+        yield* runtime?.at === 'closing' ? runtime.verify : localSdk;
+        yield* verifyClosingOwners;
+        return sources;
       });
     const admitted = verifyUsing(verifySdk);
     const verify = admitted.pipe(Effect.asVoid);
@@ -1112,10 +1116,14 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
         ),
       verifyWithOwnedProjection: <E, R>(inspection: Effect.Effect<void, E, R>) =>
         verifyUsing(verifySdk, inspection).pipe(Effect.asVoid),
-      verifyWithRuntimeProjection: <E, R>(runtime: object, inspection: Effect.Effect<void, E, R>) => {
-        const opening = javaRuntimeProjectSdkCheck(runtime, selected.javaHome, projectSdkDigest);
-        // The runtime verifies the same project SDK at the opening boundary. The closing read stays independent.
-        return opening && verifyUsing(verifySdk, inspection, opening).pipe(Effect.asVoid);
+      verifyWithRuntimeProjection: <E, R>(
+        runtime: object,
+        inspection: Effect.Effect<void, E, R>,
+        at: 'opening' | 'closing' = 'opening',
+      ) => {
+        const verify = javaRuntimeProjectSdkCheck(runtime, selected.javaHome, projectSdkDigest);
+        // A late full verifier covers the exact project SDK after the read-only projection checks.
+        return verify && verifyUsing(verifySdk, inspection, {verify, at}).pipe(Effect.asVoid);
       },
     });
   },

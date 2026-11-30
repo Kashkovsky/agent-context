@@ -990,8 +990,8 @@ export const makeJavaPreparedProject = Effect.fn('semantic.makeJavaPreparedProje
       projectionDigest: projected.digest,
       verify,
       verifySource,
-      verifyWithRuntime: (runtime: object) => {
-        const check = loaded.verifyWithRuntimeProjection(runtime, inspectProjection);
+      verifyWithRuntime: (runtime: object, at?: 'opening' | 'closing') => {
+        const check = loaded.verifyWithRuntimeProjection(runtime, inspectProjection, at);
         return check && verifyOwnedProjection(check);
       },
       settings: {

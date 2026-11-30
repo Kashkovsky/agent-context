@@ -2032,6 +2032,7 @@ describe('Java immutable prepared source qualification', () => {
         verifications = 0,
         sourceChecks = 0;
       let pauseCapture = false;
+      const runtimeChecks: string[] = [];
       const captureStarted = yield* Deferred.make<void>();
       const made = yield* f
         .create([], options => {
@@ -2041,6 +2042,15 @@ describe('Java immutable prepared source qualification', () => {
           });
           Reflect.set(options, 'prepared', {
             ...f.prepared,
+            verifyWithRuntime: (_runtime: object, at: 'opening' | 'closing' = 'opening') =>
+              f.prepared.verify.pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    verifications++;
+                    runtimeChecks.push(at);
+                  }),
+                ),
+              ),
             verifySource: f.prepared.verifySource.pipe(
               Effect.tap(() =>
                 Effect.sync(() => {
@@ -2048,12 +2058,6 @@ describe('Java immutable prepared source qualification', () => {
                 }),
               ),
             ),
-          });
-          Reflect.set(options, 'runtime', {
-            projectJavaHome: f.javaHome,
-            verify: Effect.sync(() => {
-              verifications++;
-            }),
           });
           Reflect.set(options, 'captureEditSource', (uri: string) =>
             Effect.gen(function* () {
@@ -2094,12 +2098,14 @@ describe('Java immutable prepared source qualification', () => {
       expect(made.calls).toHaveLength(calls);
       expect(yield* session.query('definition', current, range.start, 10000)).toMatchObject({status: 'ok'});
       expect(verifications).toBe(2);
+      expect(runtimeChecks.slice(-2)).toEqual(['closing', 'opening']);
       expect(EffectArray.map(made.calls.slice(calls), call => call.method)).toEqual(['textDocument/definition']);
       const other = f.texts['Included.java'];
       const first = {...current, uri: f.uris['Included.java'], content: sha256HexSync(other)};
       sourceChecks = 0;
       const attached = yield* session.upsertForSavedDiskQuery(first, other, 'java', 10000);
       expect(verifications).toBe(3);
+      expect(runtimeChecks.at(-1)).toBe('opening');
       expect(ownerChecks).toBe(4);
       expect(sourceChecks).toBe(4);
       expect(EffectArray.map(made.calls.slice(calls + 1), call => call.method)).toEqual([
@@ -2109,6 +2115,7 @@ describe('Java immutable prepared source qualification', () => {
       ]);
       expect(yield* session.query('references', attached, range.start, 10000)).toMatchObject({status: 'ok'});
       expect(verifications).toBe(5);
+      expect(runtimeChecks.slice(-2)).toEqual(['closing', 'opening']);
       expect(made.calls.at(-1)?.method).toBe('textDocument/references');
       const beforeTimeout = made.calls.length;
       pauseCapture = true;

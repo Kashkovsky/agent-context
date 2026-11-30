@@ -616,15 +616,19 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
         Effect.onExit(exit => (Exit.isFailure(exit) ? retire : Effect.void)),
       );
     const sourceVerify = checkSource(preparedModel ? preparedModel.verifySource : prepared.verify);
+    const verifyActive = (check: Effect.Effect<void, unknown>) =>
+      check.pipe(
+        Effect.andThen(Effect.suspend(() => (isActive() ? Effect.void : LspFault.make({code: 'closing'})))),
+        Effect.onExit(exit => (Exit.isFailure(exit) ? retire : Effect.void)),
+      );
     const pairedVerification = preparedModel?.verifyWithRuntime(options.runtime);
-    const verify = (
+    const verify = verifyActive(
       pairedVerification
         ? checkSource(pairedVerification)
-        : options.runtime.verify.pipe(Effect.andThen(preparedModel ? checkSource(prepared.verify) : sourceVerify))
-    ).pipe(
-      Effect.andThen(Effect.suspend(() => (isActive() ? Effect.void : LspFault.make({code: 'closing'})))),
-      Effect.onExit(exit => (Exit.isFailure(exit) ? retire : Effect.void)),
+        : options.runtime.verify.pipe(Effect.andThen(preparedModel ? checkSource(prepared.verify) : sourceVerify)),
     );
+    const lateRuntime = assertOriginalCurrent && preparedModel?.verifyWithRuntime(options.runtime, 'closing');
+    const verifySavedNavigation = lateRuntime ? lateRuntime.pipe(checkSource, verifyActive) : verify;
     const mapped: LspSessionClient = {
       ...client,
       request: (method, params, milliseconds) =>
@@ -744,10 +748,11 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
       observation: Observation,
       milliseconds: number,
       operation: (fixed: Observation) => Effect.Effect<QueryOutcome, unknown>,
+      savedNavigation = false,
     ) =>
       Effect.gen(function* () {
         const fixed = structuredClone(observation);
-        yield* verify;
+        yield* savedNavigation && fixed.view.kind === 'disk' ? verifySavedNavigation : verify;
         const completed = yield* operation(fixed).pipe(
           Effect.catchIf(Schema.is(JavaSourceTargetFault), () =>
             Effect.gen(function* () {
@@ -916,7 +921,12 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
       query: (...args: Parameters<typeof session.query>) =>
         Effect.suspend(() => {
           const position = structuredClone(args[2]);
-          return targets(args[1], args[3], fixed => session.query(args[0], fixed, position, args[3]));
+          return targets(
+            args[1],
+            args[3],
+            fixed => session.query(args[0], fixed, position, args[3]),
+            args[0] === 'definition' || args[0] === 'references',
+          );
         }),
       actions: (...args: Parameters<typeof session.actions>) =>
         Effect.suspend(() => {
