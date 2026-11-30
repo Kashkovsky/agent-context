@@ -284,7 +284,9 @@ values are redacted; a transient private recovery credential is removed only aft
 outcome retains the fixture and credential for supported recovery. This option requires an exclusive real-user writer
 test window coordinated by the task owner; ordinary read-only runs create no writer admission.
 
-Provider branches have a 180-second overall budget; the provider-free branch has 42 seconds. Reports retain actual
+Provider branches normally have a 180-second overall budget. The provider-free branch has 42 seconds.
+The verified Windows Java writer without Gradle has a 240-second case budget. Its dispatcher signals after 270 seconds.
+Reports retain actual
 CLI/MCP/coordinator/provider cleanup observations. Cooperative bootstrap withdrawal and positive known-process/group
 absence precede fixture removal. An unknown process or writer outcome is a failure and retains scratch. This bounded
 fixture cleanup is not qualification of detached descendants or every platform backend. Reports are private operator artifacts created exclusively with mode 0600; an existing

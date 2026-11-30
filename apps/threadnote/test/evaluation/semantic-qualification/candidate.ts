@@ -166,9 +166,8 @@ export async function verifiedJavaCandidateTiming(
       !values.output
     )
       return undefined;
-    const raw = Schema.decodeUnknownSync(ProviderInputs, {onExcessProperty: 'error'})(
-      JSON.parse(await readFile(values['provider-inputs'], 'utf8')),
-    );
+    const rawBytes = await readFile(values['provider-inputs']);
+    const raw = Schema.decodeUnknownSync(ProviderInputs, {onExcessProperty: 'error'})(JSON.parse(rawBytes.toString()));
     if (raw.language !== 'java') return undefined;
     const host = runtimeNativePlatformTarget();
     const gradle = raw.gradle !== undefined;
@@ -196,7 +195,12 @@ export async function verifiedJavaCandidateTiming(
     const release = verifyCandidateRelease(JSON.parse(releaseBytes.toString()), candidate);
     if (!candidateTargetMatchesHost(release.target, host)) return undefined;
     const verified = await readProviderInputs(values['provider-inputs']);
-    if (verified.input.language !== 'java' || (verified.input.gradle !== undefined) !== gradle) return undefined;
+    if (
+      verified.manifestSha256 !== hash(rawBytes) ||
+      verified.input.language !== 'java' ||
+      (verified.input.gradle !== undefined) !== gradle
+    )
+      return undefined;
     await assertExactCandidateCheckout(candidate);
     if (!gradle)
       return Object.freeze({
