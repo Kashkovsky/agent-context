@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto';
 import {readFile, mkdir, writeFile, lstat, readdir, statfs} from 'node:fs/promises';
-import {join, relative, isAbsolute} from 'node:path';
+import {join, relative, isAbsolute, sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {strict as assert} from 'node:assert';
 import {isDeepStrictEqual} from 'node:util';
@@ -362,7 +362,7 @@ export async function providerCatalog(
     const artifacts = join(scratch, 'java-artifacts');
     const inside = (root: string, file: string) => {
       const name = relative(root, file);
-      return !name || (!isAbsolute(name) && name !== '..' && !EffectString.startsWith('../')(name));
+      return !name || (!isAbsolute(name) && name !== '..' && !EffectString.startsWith('..' + sep)(name));
     };
     for (const directory of [
       project,
