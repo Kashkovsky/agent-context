@@ -4,7 +4,7 @@ import {access, chmod, mkdir, readFile, readdir, writeFile} from '@threadnote/te
 import {join} from '@threadnote/testing/node-path';
 import {Array as EffectArray, pipe} from 'effect';
 import * as EffectString from 'effect/String';
-import {expectPendingConnections, withReadyConnections} from './fixtures/connections.js';
+import {expectPendingConnections, withReadyConnections, withReadyRecall} from './fixtures/connections.js';
 
 async function openMemory(page: Page, title: string): Promise<void> {
   await page.getByRole('button', {name: 'Refresh manager', exact: true}).click();
@@ -503,7 +503,7 @@ test('S04 structured relations resolve stable identities, survive reload and can
     .click();
   await page.getByRole('tab', {name: 'Recall', exact: true}).click();
   await page.getByRole('textbox', {name: 'Recall query', exact: true}).fill('relation-editor-anchor');
-  await page.getByRole('button', {name: 'Recall context', exact: true}).click();
+  await withReadyRecall(page, manager, () => page.getByRole('button', {name: 'Recall context', exact: true}).click());
   await page
     .locator('.context-recall-card')
     .filter({hasText: 'relation-editor-anchor'})
@@ -530,7 +530,7 @@ test('S04 structured relations resolve stable identities, survive reload and can
     .click();
   await page.getByRole('tab', {name: 'Recall', exact: true}).click();
   await page.getByRole('textbox', {name: 'Recall query', exact: true}).fill('relation-editor-anchor');
-  await page.getByRole('button', {name: 'Recall context', exact: true}).click();
+  await withReadyRecall(page, manager, () => page.getByRole('button', {name: 'Recall context', exact: true}).click());
   await page
     .locator('.context-recall-card')
     .filter({hasText: 'relation-editor-anchor'})
