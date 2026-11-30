@@ -56,8 +56,25 @@ const linuxArm64MuslRustRuntimePins = Object.freeze({
   cargoExecutableDigest: '5c5889213da0b609180454ac680cd9a48ce2c13b14717c1c023a4a1db0d84a95',
   sdkTreeDigest: '92faa7fad16df9fe328c0b040752355306d7f99c4226625acc875df88d01789f',
 });
+// Official Rust 1.99.1 portable SDKs and rust-analyzer release bytes. Native writer qualification is pending.
+const windowsX64RustRuntimePins = Object.freeze({
+  provider: 'rust-analyzer' as const,
+  providerExecutableDigest: 'e967eb0b1743befa5c0b34c1c26223f92aa37ad8ead472e7bec65b8b97df4570',
+  rustcExecutableDigest: 'ba03e3ba03a73d9fef19ab3659140f94b43615ec1d587fe9befc9aed3bd5aa72',
+  cargoExecutableDigest: 'aa5b8980be3681899fde765ba47e2ed361463ae9dd8ee7cd1963c18d23743a0f',
+  sdkTreeDigest: '1095715bd482ff6f149399ad11f1c1f12741b7ab2949dcdc396d46e039f086c5',
+});
+const windowsArm64RustRuntimePins = Object.freeze({
+  provider: 'rust-analyzer' as const,
+  providerExecutableDigest: '06ecb151ff4f1c5c65bb763071472849d141bda3125f8f41280432462c8d6e45',
+  rustcExecutableDigest: '14a540d484c147360be68d9b26bd0a6484a60a22210961ab7ce230c3694b732b',
+  cargoExecutableDigest: '8669ea8436131c0a75cb0179fdba719a3d63c3dd667ec2b35d2d9e5d2531dbdd',
+  sdkTreeDigest: '790e5306e2f90465d24c59f0fb8e4b3324bafbaa81506fa5c7e818784a7f429d',
+});
 export function rustRuntimePinsForHost() {
   const target = runtimeNativePlatformTarget();
+  if (target === 'windows-x64-baseline') return windowsX64RustRuntimePins;
+  if (target === 'windows-arm64') return windowsArm64RustRuntimePins;
   if (target === 'linux-arm64') return linuxArm64RustRuntimePins;
   if (target === 'linux-arm64-musl') return linuxArm64MuslRustRuntimePins;
   return target === 'darwin-arm64' ? darwinArm64RustRuntimePins : undefined;

@@ -644,6 +644,14 @@ it('provisions one shared native TypeScript asset job per pinned host and restor
     shell: 'pwsh',
     env: {...typescriptWriter?.env, WINDOWS_WRITER_LANGUAGE: 'javascript'},
   });
+  const rustWriter = step(releaseJobs.build, 'Run one P11 Rust writer case on Windows');
+  expect(rustWriter).toMatchObject({
+    if: typescriptWriter?.if,
+    run: typescriptWriter?.run,
+    'timeout-minutes': 15,
+    shell: 'pwsh',
+    env: {...typescriptWriter?.env, WINDOWS_WRITER_LANGUAGE: 'rust'},
+  });
   const ownership = step(releaseJobs.build, 'Semantic native ownership and safety components');
   expect(steps.indexOf(releaseRestore!)).toBeLessThan(steps.indexOf(ownership!));
   const semanticCli = 'apps/threadnote/test/unit/semantic-mcp-cli.test.ts';

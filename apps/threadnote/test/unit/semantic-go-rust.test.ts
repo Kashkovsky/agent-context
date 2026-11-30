@@ -1972,7 +1972,7 @@ describe('backend-owned synchronized rename source closure', () => {
   }
 });
 
-it('uses native Windows executable and cache paths and selects each Windows Go pin', () => {
+it('uses native Windows paths and selects each Go and Rust host pin', () => {
   const go = goEnvironment('C:\\SDK Space\\go', 'C:\\private Ω', 'C:\\source\\go.work', 'win32');
   expect(go.PATH).toBe('C:\\SDK Space\\go\\bin');
   expect(go.GOWORK).toBe('C:\\source\\go.work');
@@ -1997,12 +1997,26 @@ it('uses native Windows executable and cache paths and selects each Windows Go p
       goExecutableDigest: '83b7ba66215e696414fa49462d0db2da4f4cf15c7bebd42f0b189fa04866999d',
       sdkTreeDigest: '9a6a46f4703cc21cf3a527951d43e4b07677259ba0adced0cbb07c297b2e4b23',
     });
+    expect(rustRuntimePinsForHost()).toEqual({
+      provider: 'rust-analyzer',
+      providerExecutableDigest: 'e967eb0b1743befa5c0b34c1c26223f92aa37ad8ead472e7bec65b8b97df4570',
+      rustcExecutableDigest: 'ba03e3ba03a73d9fef19ab3659140f94b43615ec1d587fe9befc9aed3bd5aa72',
+      cargoExecutableDigest: 'aa5b8980be3681899fde765ba47e2ed361463ae9dd8ee7cd1963c18d23743a0f',
+      sdkTreeDigest: '1095715bd482ff6f149399ad11f1c1f12741b7ab2949dcdc396d46e039f086c5',
+    });
     target.mockReturnValue('windows-arm64');
     expect(goRuntimePinsForHost()).toEqual({
       provider: 'gopls',
       providerExecutableDigest: '51c433911c408d558e469cb0b2303fca18a2d9ec3967028a3ce17edce8ef65d9',
       goExecutableDigest: '5ca12f45abffda7f36d860be74022617a03a16aecf6ceeb65e925ef528209eb0',
       sdkTreeDigest: 'd5a19119b6b2661cd547eb9d165f6d15c2b00095c078c413002a85c31078d56b',
+    });
+    expect(rustRuntimePinsForHost()).toEqual({
+      provider: 'rust-analyzer',
+      providerExecutableDigest: '06ecb151ff4f1c5c65bb763071472849d141bda3125f8f41280432462c8d6e45',
+      rustcExecutableDigest: '14a540d484c147360be68d9b26bd0a6484a60a22210961ab7ce230c3694b732b',
+      cargoExecutableDigest: '8669ea8436131c0a75cb0179fdba719a3d63c3dd667ec2b35d2d9e5d2531dbdd',
+      sdkTreeDigest: '790e5306e2f90465d24c59f0fb8e4b3324bafbaa81506fa5c7e818784a7f429d',
     });
   } finally {
     target.mockRestore();

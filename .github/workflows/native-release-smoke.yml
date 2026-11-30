@@ -656,7 +656,7 @@ jobs:
           }
           $target = if ($env:WINDOWS_WRITER_TARGET -ceq 'windows-x64') { 'windows-x64-baseline' } else { $env:WINDOWS_WRITER_TARGET }
           $language = $env:WINDOWS_WRITER_LANGUAGE
-          if ($language -cnotin @('typescript', 'javascript', 'go', 'python') -or
+          if ($language -cnotin @('typescript', 'javascript', 'go', 'python', 'rust') -or
               $target -cnotin @('windows-arm64', 'windows-x64-baseline')) { throw 'Invalid Windows writer language or target' }
           $caseName = if ($language -ceq 'typescript') { 'writer' } else { "$language-writer" }
           $summaryPath = ".context/installed-e2e/p11-${env:WINDOWS_WRITER_TARGET}-$caseName.json"
@@ -686,7 +686,7 @@ jobs:
             $receipt = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-receipt.json"
             @{ binary = $binary; binarySha256 = $summary.binarySha256; releaseSha256 = $summary.releaseSha256; sourceCommit = $commit; sourceTree = $tree } |
               ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
-            if ($language -cin @('go', 'python')) {
+            if ($language -cin @('go', 'python', 'rust')) {
               $summary.stage = "$language-artifacts"
               $summary["${language}ArtifactStage"] = 'private-stage'
               if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Provider provisioning requires a disposable GitHub runner' }
@@ -857,6 +857,97 @@ jobs:
               $summary.runtimeSha256 = $node.executableSha256
               $summary.runtimeArchiveSha256 = $node.archiveSha256
               $summary.pythonArtifactStage = 'ready'
+            } elseif ($language -ceq 'rust') {
+              $summary.rustArtifactStage = 'analyzer-archive'
+              $rust = if ($target -ceq 'windows-arm64') {
+                @{
+                  triple = 'aarch64-pc-windows-msvc'
+                  analyzer = @{ size = 15879731; sha256 = 'e5f758de3ece10656d7bba6565b92e65fb52843810dc1bd0a911e307755d63ad' }
+                  rustc = @{ size = 62551604; sha256 = '4d89c7f3f9d8637c667332adf77b55f43c322ae0ff038e75493bb28e16369af2' }
+                  cargo = @{ size = 10186152; sha256 = '28ae5b9b72ae43aa01d2f6c1b285be59f8aef6eafc96f9e16b912c3c1363a638' }
+                  std = @{ size = 23729852; sha256 = '044748841f47007a222dd5b3f5e9dacec1dae7386d7d308c5172d07ea7112fa0' }
+                  rustdoc = '2184a0219b4dbb54ab0ca01f9e3300615ca590f77be7d78c33c666ee6f870e3c'
+                }
+              } else {
+                @{
+                  triple = 'x86_64-pc-windows-msvc'
+                  analyzer = @{ size = 17767612; sha256 = '13549dd0c380647685c82c87b8d80904f81bc4de92a82c099b6083c5b9aa1ca1' }
+                  rustc = @{ size = 77075164; sha256 = '7da83c2af1f209606b0160f25174d2867c7c7b73667c32c9e5fbcef4f5f45348' }
+                  cargo = @{ size = 9881184; sha256 = '4adb46c3707dee790682f7769d86983841148111695f561c843c33daa2af0c9b' }
+                  std = @{ size = 23619148; sha256 = '4fe09430ded40b8b3092b49f0a651178eb1f8154ef4d1f1a73f2a3595b2d956f' }
+                  rustdoc = 'e0d1377b110ca9ded22d58054b75e9a3ade64437b0a036d472c2ed7fbbe7ea65'
+                }
+              }
+              $zipName = "rust-analyzer-$($rust.triple).zip"
+              $zip = Join-Path $artifactRoot $zipName
+              Invoke-WebRequest -Uri ("https://github.com/rust-lang/rust-analyzer/releases/download/2026-10-26/" + $zipName) -OutFile $zip -TimeoutSec 120
+              if ((Get-Item -LiteralPath $zip).Length -ne $rust.analyzer.size -or
+                  (File-Sha256 $zip) -cne $rust.analyzer.sha256) { throw 'Rust analyzer archive differs' }
+              $summary.rustArtifactStage = 'analyzer-extract'
+              $openedZip = [System.IO.Compression.ZipFile]::OpenRead($zip)
+              try {
+                $entry = $openedZip.GetEntry('rust-analyzer.exe')
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $artifactRoot 'rust-analyzer.exe'))
+              } finally { $openedZip.Dispose() }
+              $sdk = Join-Path $artifactRoot 'sdk'
+              New-Item -ItemType Directory -Path $sdk | Out-Null
+              $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+              foreach ($component in @(
+                @{ name = "rustc-1.99.1-$($rust.triple)"; subtree = 'rustc'; archive = $rust.rustc },
+                @{ name = "cargo-1.99.1-$($rust.triple)"; subtree = 'cargo'; archive = $rust.cargo },
+                @{ name = "rust-std-1.99.1-$($rust.triple)"; subtree = "rust-std-$($rust.triple)"; archive = $rust.std },
+                @{ name = 'rust-src-1.99.1'; subtree = 'rust-src'; archive = @{ size = 5863216; sha256 = 'e485a88c45db546b73571df7bebfcb4454ba4fb552c492e25fc5b00eeb5bf22d' } }
+              )) {
+                $summary.rustArtifactStage = 'sdk-archive'
+                $name = $component.name + '.tar.xz'
+                $archive = Join-Path $artifactRoot $name
+                Invoke-WebRequest -Uri ("https://static.rust-lang.org/dist/2026-10-15/" + $name) -OutFile $archive -TimeoutSec 120
+                if ((Get-Item -LiteralPath $archive).Length -ne $component.archive.size -or
+                    (File-Sha256 $archive) -cne $component.archive.sha256) { throw 'Rust SDK component archive differs' }
+                $summary.rustArtifactStage = 'sdk-extract'
+                & $tar -xf $archive -C $sdk --strip-components 2 --exclude=manifest.in "$($component.name)/$($component.subtree)" *> (Join-Path $artifactRoot 'sdk-extract.log')
+                if ($LASTEXITCODE -ne 0) { throw 'Rust SDK component extraction failed' }
+              }
+              $summary.rustArtifactStage = 'notices'
+              foreach ($name in @('LICENSE-MIT', 'LICENSE-APACHE')) {
+                Invoke-WebRequest -Uri ("https://raw.githubusercontent.com/rust-lang/rust-analyzer/0c4d74686b21f2b3bd8872b6d3cf36ad2e740d49/" + $name) -OutFile (Join-Path $artifactRoot $name) -TimeoutSec 120
+              }
+              $summary.rustArtifactStage = 'owner'
+              $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+              & $icacls $artifactRoot /setowner "*$user" /T /L /Q *> (Join-Path $artifactRoot 'owner.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Rust artifact ownership failed' }
+              $summary.rustArtifactStage = 'byte-preflight'
+              & bun --eval 'import {writeFile} from "node:fs/promises";
+                import {join} from "node:path";
+                import {runtimeAssertPrivateProviderPath, runtimeNativePlatformTarget} from "@threadnote/platform/system";
+                import {rustProviderVersion, rustRuntimePinsForHost, rustToolPath} from "./apps/threadnote/src/semantic/providers/rust.ts";
+                import {readProviderInputs} from "./apps/threadnote/test/evaluation/semantic-qualification/provider-fixture.ts";
+                const [root, inputs, target, rustdocExecutableDigest] = Bun.argv.slice(1);
+                const pins = rustRuntimePinsForHost();
+                if (target !== runtimeNativePlatformTarget() || !pins?.sdkTreeDigest) throw new Error("Rust native host differs");
+                const {providerExecutableDigest: executableDigest, rustcExecutableDigest, cargoExecutableDigest, sdkTreeDigest} = pins;
+                const executable = join(root, "rust-analyzer.exe"), sdkDirectory = join(root, "sdk");
+                const notices = [
+                  {component: "rust-analyzer-source-mit", file: join(root, "LICENSE-MIT"), sha256: "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"},
+                  {component: "rust-analyzer-source-apache", file: join(root, "LICENSE-APACHE"), sha256: "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"},
+                  {component: "rust-sdk-copyright", file: join(sdkDirectory, "share", "doc", "rust", "COPYRIGHT.html"), sha256: "d518ae2d76bc7a1f0cbf0069b8deafb56efc39c2614cab74a859ef0b467f8373"},
+                  {component: "cargo-third-party", file: join(sdkDirectory, "share", "doc", "cargo", "LICENSE-THIRD-PARTY"), sha256: "cbc759b1f17a2ac38fe3eb9e9563b1a08ba0f900611c49faaf68b46907b6d898"}
+                ];
+                runtimeAssertPrivateProviderPath(executable, {kind: "file"});
+                runtimeAssertPrivateProviderPath(sdkDirectory, {kind: "directory"});
+                for (const tool of ["rustc", "cargo", "rustdoc"])
+                  runtimeAssertPrivateProviderPath(rustToolPath(sdkDirectory, tool), {kind: "file"});
+                for (const notice of notices) runtimeAssertPrivateProviderPath(notice.file, {kind: "file"});
+                await writeFile(inputs, JSON.stringify({version: 1, language: "rust", providerVersion: rustProviderVersion,
+                  executable, executableDigest, rustVersion: "1.99.1", sdkDirectory, sdkTreeDigest,
+                  rustcExecutableDigest, cargoExecutableDigest, rustdocExecutableDigest, notices}), {flag: "wx"});
+                await readProviderInputs(inputs);' $artifactRoot $inputs $target $rust.rustdoc *> (Join-Path $artifactRoot 'preflight.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Rust artifact preflight failed' }
+              $provider = Get-Content -LiteralPath $inputs -Raw | ConvertFrom-Json
+              $summary.providerSha256 = $provider.executableDigest
+              $summary.providerArchiveSha256 = $rust.analyzer.sha256
+              $summary.sdkTreeSha256 = $provider.sdkTreeDigest
+              $summary.rustArtifactStage = 'ready'
             } else {
               $summary.providerSha256 = File-Sha256 (Join-Path $asset 'tsc.exe')
               $summary.assetManifestSha256 = File-Sha256 (Join-Path $asset 'manifest.json')
@@ -1070,6 +1161,16 @@ jobs:
           WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
           WINDOWS_WRITER_TARGET: ${{ inputs.target }}
           WINDOWS_WRITER_LANGUAGE: python
+        run: *windows-writer-case
+      - name: Run one P11 Rust writer case on Windows
+        if: *windows-writer-guard
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: ${{ inputs.target }}
+          WINDOWS_WRITER_LANGUAGE: rust
         run: *windows-writer-case
       - name: Preserve installed E2E timings
         if: ${{ always() && !endsWith(inputs.target, '-musl') }}
