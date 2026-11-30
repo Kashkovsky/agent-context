@@ -687,7 +687,7 @@ it.skipIf(!supported)(
       await provider.write(new Uint8Array([1]));
       await provider.closeInput();
       await stdout;
-      expect(await stderr).toBe('');
+      expect((await stderr).length).toBe(0);
       stage = 'wait-job-drain';
       const final = await until(
         () => runtimeObserveOwnedProviderTree(provider.handle),
