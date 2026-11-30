@@ -857,11 +857,7 @@ export function makeNativeTaskActionCommands<E, R>(
         ),
       );
     },
-  ).pipe(
-    Command.withDescription(
-      'Finish an eligible completed cycle after verified delivery. A verified PR merge can close out without a watch notification.',
-    ),
-  );
+  ).pipe(Command.withDescription('Close out verified delivery. PRs need a verified merge.'));
   const compactStart = Command.make(
     'compact-start',
     {
