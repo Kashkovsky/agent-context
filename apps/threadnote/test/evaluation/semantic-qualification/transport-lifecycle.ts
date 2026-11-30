@@ -7,16 +7,33 @@ interface CandidateTransport {
   close: () => Promise<void>;
 }
 
+/** Retain the exit of this child even if a later spawn receives the same PID. */
+export function observeCandidateCli(child: Pick<Bun.Subprocess, 'pid' | 'exited' | 'kill'>) {
+  const exited = child.exited;
+  let exitObserved = false;
+  void exited.then(
+    () => {
+      exitObserved = true;
+    },
+    () => undefined,
+  );
+  return {
+    pid: child.pid,
+    exited,
+    get exitObserved() {
+      return exitObserved;
+    },
+    kill: () => child.kill('SIGKILL'),
+  };
+}
+
 /** SDK initialization failure can close and clear pid before Client.connect rejects. */
-export function observeCandidateTransport(transport: CandidateTransport, own: (pid: number) => void) {
+export function observeCandidateTransport(transport: CandidateTransport) {
   const observation = observeStdioClientTransportClose(transport);
   let ownedPid: number | null = null;
   const capture = () => {
     const pid = transport.pid;
-    if (pid !== null && ownedPid === null) {
-      ownedPid = pid;
-      own(pid);
-    }
+    if (pid !== null && ownedPid === null) ownedPid = pid;
   };
   const originalStart = transport.start.bind(transport);
   transport.start = async () => {

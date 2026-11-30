@@ -23,7 +23,7 @@ import {tmpdir, release} from 'node:os';
 import {dirname, isAbsolute, join, resolve, relative} from 'node:path';
 import {parseArgs} from 'node:util';
 import {pathToFileURL, fileURLToPath} from 'node:url';
-import {observeCandidateTransport} from './transport-lifecycle.js';
+import {observeCandidateCli, observeCandidateTransport} from './transport-lifecycle.js';
 import {installProbeSignalCleanup} from '../../../../../tools/semantic/semantic_probe_process.js';
 import {qualificationInventory} from './inventory.js';
 import {
@@ -379,7 +379,7 @@ export async function runCandidateChecks(
   let transport: StdioClientTransport | undefined, client: Client | undefined;
   let close: ReturnType<typeof observeCandidateTransport> | undefined;
   const privateCapabilities = new Set<string>();
-  const children = new Map<number, {kill: () => unknown; exited?: Promise<number>}>();
+  const cliProducers: ReturnType<typeof observeCandidateCli>[] = [];
   const report: SmokeReport = {
     schemaVersion: 1,
     kind: 'candidate-transport-branch',
@@ -400,6 +400,16 @@ export async function runCandidateChecks(
   let finishing: Promise<void> | undefined;
   const assertRequestProducersOpen = () => {
     if (windows && finishing) throw new Error('Candidate execution ended');
+  };
+  const stopCliProducers = () => {
+    for (const child of cliProducers) {
+      if (windows ? child.exitObserved : !alive(child.pid)) continue;
+      try {
+        child.kill();
+      } catch {
+        /* Exit checked below. */
+      }
+    }
   };
   const shutdownSemantic = () =>
     providerInputsPath && home
@@ -453,14 +463,7 @@ export async function runCandidateChecks(
         report.cleanup.productionJavaImport = javaImport;
       }
       // Stop request producers before withdrawing our bootstrap, so timed-out CLI calls cannot relaunch it.
-      for (const [pid, child] of children)
-        if (pid !== close?.pid && alive(pid)) {
-          try {
-            child.kill();
-          } catch {
-            /* Checked below. */
-          }
-        }
+      stopCliProducers();
       const posixSemanticCleanup = windows ? undefined : shutdownSemantic();
       try {
         await within(close?.close() ?? Promise.resolve(), 4500);
@@ -471,16 +474,23 @@ export async function runCandidateChecks(
         report.cleanup.closeFailure = candidateFailure(error);
         report.status = 'failed';
       }
-      for (const [pid, child] of children)
-        if (alive(pid)) {
-          try {
-            child.kill();
-          } catch {
-            /* Absence checked below. */
-          }
+      stopCliProducers();
+      const mcpPid = close?.pid;
+      // The SDK closes its original Windows child. A raw PID can outlive that child or name a replacement.
+      if (!windows && mcpPid != null && alive(mcpPid)) {
+        try {
+          process.kill(mcpPid, 'SIGKILL');
+        } catch {
+          /* Absence checked below. */
         }
-      for (const child of children.values()) if (child.exited) await within(child.exited, 500).catch(() => undefined);
-      report.cleanup.ownedProcesses = EffectArray.map([...children.keys()], pid => ({pid, absent: !alive(pid)}));
+      }
+      for (const child of cliProducers) await within(child.exited, 500).catch(() => undefined);
+      report.cleanup.ownedProcesses = EffectArray.map(cliProducers, child => ({
+        pid: child.pid,
+        absent: windows ? child.exitObserved : !alive(child.pid),
+      }));
+      if (close && mcpPid != null)
+        report.cleanup.ownedProcesses.push({pid: mcpPid, absent: windows ? close.closeObserved : !alive(mcpPid)});
       report.cleanup.ownedProcessesGone = EffectArray.every(report.cleanup.ownedProcesses, process => process.absent);
       const mcpCleanupKnown = close?.pid == null || (report.cleanup.mcpCloseCompleted && close.closeObserved);
       const javaImportKnown = javaImport.state === 'unused' || javaImport.state === 'sealed';
@@ -823,9 +833,10 @@ export async function runCandidateChecks(
         stdout: 'pipe',
         stderr: 'pipe',
       });
-      children.set(cli.pid, {kill: () => cli.kill('SIGKILL'), exited: cli.exited});
+      const producer = observeCandidateCli(cli);
+      cliProducers.push(producer);
       const [stdout, stderr, code] = await within(
-        Promise.all([streamText(cli.stdout, 2 * 1024 * 1024), streamText(cli.stderr, 65536), cli.exited]),
+        Promise.all([streamText(cli.stdout, 2 * 1024 * 1024), streamText(cli.stderr, 65536), producer.exited]),
         deadline - Date.now(),
       );
       if (code !== 0) throw new Error('CLI returned nonzero');
@@ -932,9 +943,7 @@ export async function runCandidateChecks(
       stderr: 'pipe',
       maxBufferSize: 2 * 1024 * 1024,
     });
-    close = observeCandidateTransport(transport, pid => {
-      children.set(pid, {kill: () => process.kill(pid, 'SIGKILL')});
-    });
+    close = observeCandidateTransport(transport);
     let stderrBytes = 0,
       diagnostics = '',
       stderrExceeded = false;

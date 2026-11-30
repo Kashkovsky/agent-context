@@ -22,7 +22,7 @@ import {nativeTypeScriptAssetPins} from '@threadnote/graph/typescript_native_ass
 import {createSemanticProposal, proposalPage, type ProposalPage} from '@threadnote/semantic/proposals';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
-import {observeCandidateTransport} from './transport-lifecycle.js';
+import {observeCandidateCli, observeCandidateTransport} from './transport-lifecycle.js';
 import {selectFixtureProviderWitness, shutdownFixtureProviders} from './provider-shutdown.js';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {describe, expect, it, vi} from 'vitest';
@@ -1071,21 +1071,35 @@ describe('final combined qualification preparation', () => {
       {numRuns: 50},
     );
   });
+  it('keeps original CLI exit witnesses when a later request producer reports the same PID', async () => {
+    const pid = process.pid;
+    const initialExit = Promise.withResolvers<number>();
+    const laterExit = Promise.withResolvers<number>();
+    const first = observeCandidateCli({pid, exited: initialExit.promise, kill: vi.fn()});
+    const second = observeCandidateCli({pid, exited: laterExit.promise, kill: vi.fn()});
+
+    initialExit.resolve(1);
+    await first.exited;
+    expect(first.exitObserved).toBe(true);
+    expect(second.exitObserved).toBe(false);
+
+    laterExit.reject(new Error('Wait failed'));
+    await expect(second.exited).rejects.toThrow('Wait failed');
+    expect(second.exitObserved).toBe(false);
+  });
   it('retains the owned child and awaits the original SDK auto-close after invalid initialize', async () => {
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [fileURLToPath(new URL('./invalid-initialize.cjs', import.meta.url))],
       stderr: 'pipe',
     });
-    const owned: number[] = [];
-    const lifecycle = observeCandidateTransport(transport, pid => owned.push(pid));
+    const lifecycle = observeCandidateTransport(transport);
     const client = new Client({name: 'qualification-cleanup-regression', version: '1'});
     try {
       await expect(client.connect(transport)).rejects.toThrow();
       expect(transport.pid).toBeNull();
-      expect(owned).toHaveLength(1);
-      expect(lifecycle.pid).toBe(owned[0]);
-      expect(() => process.kill(owned[0], 0)).not.toThrow();
+      const pid = lifecycle.pid;
+      expect(pid).toBeGreaterThan(0);
       let closed = false;
       const closing = lifecycle.close().then(() => {
         closed = true;
@@ -1096,7 +1110,7 @@ describe('final combined qualification preparation', () => {
       await closing;
       await lifecycle.waitForCloseIfStarted(AbortSignal.timeout(1000));
       expect(lifecycle.closeObserved).toBe(true);
-      expect(() => process.kill(owned[0], 0)).toThrow();
+      expect(lifecycle.pid).toBe(pid);
     } finally {
       await lifecycle.close();
       await lifecycle.waitForCloseIfStarted(AbortSignal.timeout(1000));
