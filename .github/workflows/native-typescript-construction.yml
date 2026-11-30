@@ -1,9 +1,9 @@
 name: Native TypeScript construction
 
-# This temporary branch checks the packaged GNU x64 TypeScript and JavaScript writers.
+# This temporary branch checks one fresh packaged GNU x64 JavaScript writer.
 on:
   push:
-    branches: [codex/threadnote-6-p11-gnu-ts-js-d1781730]
+    branches: [codex/threadnote-6-p11-gnu-js-d1781730]
 
 permissions:
   actions: read
@@ -14,12 +14,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  typescript-javascript-writers:
-    name: Check the native GNU x64 TypeScript and JavaScript writers
+  javascript-writer:
+    name: Check the native GNU x64 JavaScript writer
     if: >-
       github.repository == 'threadnote/threadnote' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/codex/threadnote-6-p11-gnu-ts-js-d1781730' &&
+      github.ref == 'refs/heads/codex/threadnote-6-p11-gnu-js-d1781730' &&
       !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -53,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          release="$RUNNER_TEMP/threadnote-gnu-ts-js-release"
+          release="$RUNNER_TEMP/threadnote-gnu-js-release"
           mkdir -m 700 "$release"
           endpoint="repos/threadnote/threadnote/actions/artifacts/$RELEASE_ARTIFACT"
           gh api "$endpoint" | jq -e \
@@ -77,7 +77,7 @@ jobs:
               .typescriptNativeAsset.version == "7.1.0-beta" and
               .sourceIdentity == {version:1,$commit,$tree,bun:"1.4.4",target:.target}
             ' >/dev/null
-      - name: Run the existing TypeScript and JavaScript writers at the GNU floor
+      - name: Run the existing JavaScript writer at the GNU floor
         run: |
           set -euo pipefail
           umask 077
@@ -86,8 +86,8 @@ jobs:
           test "$(uname -m)" = x86_64
           test "$(docker version --format '{{.Server.Arch}}')" = amd64
           repo="$PWD"
-          release="$RUNNER_TEMP/threadnote-gnu-ts-js-release"
-          work="$(mktemp -d "$RUNNER_TEMP/threadnote-gnu-ts-js.XXXXXX")"
+          release="$RUNNER_TEMP/threadnote-gnu-js-release"
+          work="$(mktemp -d "$RUNNER_TEMP/threadnote-gnu-js.XXXXXX")"
           seed=''
           trap 'if [ -n "$seed" ]; then docker rm "$seed" >/dev/null || true; fi; sudo rm -rf --one-file-system -- "$work"; rm -rf -- "$release"' EXIT
           cd "$work"
@@ -125,14 +125,12 @@ jobs:
               binary: "/work/candidate/threadnote", binarySha256: $binary, releaseSha256: $release,
               sourceCommit: $commit, sourceTree: $tree
             }' > candidate.json
-          for language in typescript javascript; do
-            jq -n --arg language "$language" --arg notice "$notice_sha" '{
-              version: 1, $language, providerVersion: "7.1.0-beta",
-              assetDirectory: "/work/candidate/runtime/typescript",
-              notices: [{component:"typescript-native",file:"/work/candidate/runtime/typescript/TYPESCRIPT_NOTICE.txt",sha256:$notice}]
-            }' > "$language.json"
-          done
-          sudo install -m 0640 -o root -g 1000 candidate.json typescript.json javascript.json "$rootfs/work/bindings"
+          jq -n --arg language javascript --arg notice "$notice_sha" '{
+            version: 1, $language, providerVersion: "7.1.0-beta",
+            assetDirectory: "/work/candidate/runtime/typescript",
+            notices: [{component:"typescript-native",file:"/work/candidate/runtime/typescript/TYPESCRIPT_NOTICE.txt",sha256:$notice}]
+          }' > javascript.json
+          sudo install -m 0640 -o root -g 1000 candidate.json javascript.json "$rootfs/work/bindings"
           isolation_exit=0
           {
             sudo unshare --mount --propagation private --pid --net --fork --kill-child --mount-proc="$rootfs/proc" \
@@ -157,18 +155,18 @@ jobs:
           test "$(id -u):$(id -g):$(id -G)" = 1000:1000:1000
           test "$(bun --version)" = 1.4.4
           /work/candidate/threadnote --version >/dev/null
-          for language in typescript javascript; do
-            writer_exit=0
-            timeout --kill-after=15 230 bun scripts/qualify-semantic-providers.ts \
-              --candidate-manifest /work/bindings/candidate.json --provider-inputs "/work/bindings/$language.json" \
-              --writer-fixture --output "/work/proof/$language.json" >/dev/null 2>&1 || writer_exit=$?
-            LANGUAGE="$language" WRITER_EXIT="$writer_exit" timeout --kill-after=2 10 bun --eval '
+          writer_exit=0
+          timeout --kill-after=15 230 bun scripts/qualify-semantic-providers.ts \
+            --candidate-manifest /work/bindings/candidate.json --provider-inputs /work/bindings/javascript.json \
+            --writer-fixture --output /work/proof/javascript.json >/dev/null 2>&1 || writer_exit=$?
+          WRITER_EXIT="$writer_exit" timeout --kill-after=2 10 bun --eval '
             import {runtimeReadBoundedStableRegularFile} from "@threadnote/platform/system";
             import {sha256HexSync} from "@threadnote/platform/sha256";
-            const language = Bun.env.LANGUAGE, writerExit = Number(Bun.env.WRITER_EXIT);
+            const language = "javascript", writerExit = Number(Bun.env.WRITER_EXIT);
             const decode = bytes => JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(bytes));
             const load = file => runtimeReadBoundedStableRegularFile("/work/" + file + ".json", 1048576);
             const choose = (value, allowed) => allowed.includes(value) ? value : null;
+            const flag = value => typeof value === "boolean" ? value : null;
             try {
               const candidate = await load("bindings/candidate"), inputs = await load("bindings/" + language);
               const bytes = await load("proof/" + language);
@@ -183,11 +181,20 @@ jobs:
                 artifact.input.assetDirectory !== provider.assetDirectory || artifact.input.providerVersion !== provider.providerVersion)
                 throw Error("Unbound receipt");
               const cleanup = report.cleanup, last = report.writerRecords?.at(-1);
-              const ready = report.providerChecks?.navigation?.branches?.[0]?.observations?.at(-1)?.progress;
-              const drained = cleanup?.mcpCloseCompleted === true && cleanup?.mcpCloseObserved === true &&
-                cleanup?.ownedProcessesGone === true && cleanup?.fixtureRemoved === true &&
-                cleanup?.semantic?.drained === true && cleanup.semantic.admission?.resolved === true &&
-                cleanup.semantic.endpointsReleased === true;
+              const readiness = report.providerChecks?.navigation?.branches?.findLast(branch =>
+                ["explicit-saved-disk-readiness", "explicit-owned-buffer-readiness"].includes(branch.operation));
+              const ready = readiness?.observations?.at(-1)?.progress;
+              const lastCli = report.operations?.findLast(row => row.args?.[0] === "semantic");
+              const cleanupProof = {
+                mcpCloseCompleted: flag(cleanup?.mcpCloseCompleted),
+                mcpCloseObserved: flag(cleanup?.mcpCloseObserved),
+                ownedProcessesGone: flag(cleanup?.ownedProcessesGone),
+                fixtureRemoved: flag(cleanup?.fixtureRemoved),
+                semanticDrained: flag(cleanup?.semantic?.drained),
+                admissionResolved: flag(cleanup?.semantic?.admission?.resolved),
+                endpointsReleased: flag(cleanup?.semantic?.endpointsReleased)
+              };
+              const drained = Object.values(cleanupProof).every(value => value === true);
               const applied = last?.result?.status === "applied", retired = last?.retired === true;
               const changedOnlyExpected = report.checks?.onlyExpectedAuthoredSourceChanges === true;
               const passed = writerExit === 2 && report.status === "passed" && report.fullScenarioQualified === false &&
@@ -198,18 +205,29 @@ jobs:
                 releaseSha256: expected.releaseSha256, inputsSha256: sha256HexSync(inputs), receiptSha256: sha256HexSync(bytes),
                 assetManifestSha256: sha256HexSync(await load("candidate/runtime/typescript/manifest")),
                 noticeSha256: provider.notices[0].sha256,
+                readinessOperation: readiness?.operation ?? null,
+                readinessState: choose(ready?.state, ["accepted","running","cancelling","ready","failed","cancelled","stale"]),
                 readinessStage: choose(ready?.stage, ["queued","verifying-inputs","preparing-project","acquiring-provider",
                   "initializing","synchronizing","checking-ready","finalizing"]),
                 readinessFailure: choose(ready?.failureOrigin, ["deadline","cancelled","source","prerequisite","capacity","cleanup"]),
-                drained, applied, retired, changedOnlyExpected, productionQualified: false
+                lastCli: {
+                  operation: choose(lastCli?.args?.[1], ["setup","readiness","query","view","change"]),
+                  action: choose(lastCli?.args?.[1] === "change" ? lastCli.args[2] : lastCli?.request?.operation ?? lastCli?.request?.action,
+                    ["start","status","cancel","definition","references","symbols","open","update","close","prepare","admit","retire"]),
+                  result: choose(lastCli?.canonical?.status ?? lastCli?.canonical?.state,
+                    ["configured","ok","accepted","ready","unavailable","unsupported","timeout","conflict","stale","invalid-request",
+                      "admitted","applied","retired","cancelled","invalid-cursor","budget-exceeded"])
+                },
+                writerStatus: choose(last?.status, ["admitting","admitted","observed-application","retired-terminal","retired-unapplied"]),
+                applyResult: choose(last?.result?.status, ["applied","partial","conflict","indeterminate","invalid-request","unavailable","budget-exceeded"]),
+                failure: choose(report.failure, ["Startup terminal failure precedes navigation","Complete CLI/MCP evidence parity",
+                  "Exact task and closed-disk authority must be admitted","Exact admitted operation applies"]),
+                cleanupProof, drained, applied, retired, changedOnlyExpected, productionQualified: false
               }));
-              if (!drained || ![1, 2].includes(writerExit)) process.exitCode = 2;
             } catch {
               console.log(JSON.stringify({status: "failed", phase: "receipt-unavailable", language, writerExit}));
-              process.exitCode = 2;
             }
-            ' || { projection_exit=$?; if [ "$projection_exit" -eq 2 ]; then break; fi; exit "$projection_exit"; }
-          done
+          '
           OWNER
           FLOOR
           } > "$work/projected.json" 2>/dev/null
@@ -217,5 +235,5 @@ jobs:
             jq -cn --argjson isolationExit "$isolation_exit" '{status:"failed",phase:"floor-isolation",isolationExit:$isolationExit}'
             exit 1
           fi
-          jq -ces 'select(length <= 2 and all(.[]; type == "object"))' "$work/projected.json"
-          jq -es 'map(.language) == ["typescript","javascript"] and all(.[]; .status == "partial-pass")' "$work/projected.json" >/dev/null
+          jq -ces 'select(length == 1 and (.[0] | type == "object")) | .[0]' "$work/projected.json"
+          jq -e '.language == "javascript" and .status == "partial-pass"' "$work/projected.json" >/dev/null
