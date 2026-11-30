@@ -1096,6 +1096,17 @@ it.skipIf(!windows)(
           retained.close(true);
           expect(native.readFileSync(retainedFile, 'utf8')).toBe('retain without drain');
 
+          const guarded = runtimeCreateWindowsPrivateScratch(facade, 'held-config', ['config'], true);
+          const config = path.join(guarded.path, 'config');
+          try {
+            expect(() => native.renameSync(guarded.path, guarded.path + '-moved')).toThrow();
+            guarded.close(false);
+            expect(() => native.renameSync(config, config + '-moved')).toThrow();
+          } finally {
+            guarded.close(true);
+          }
+          expect(native.existsSync(guarded.path)).toBe(false);
+
           for (const cause of ['leftover', 'reparse'] as const) {
             const refused = runtimeCreateWindowsPrivateScratch(facade, 'go-' + cause, ['cache']);
             const escape = path.join(refused.path, 'cache', 'escape');

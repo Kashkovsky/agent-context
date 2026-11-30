@@ -87,7 +87,8 @@ export const rustEnvironment = (
   return {
     PATH: path.join(sdk, 'bin') + (platform === 'win32' ? '' : ':/usr/bin:/bin'),
     HOME: path.join(directory, 'home'),
-    CARGO_HOME: path.join(directory, 'cargo'),
+    // Cargo uses the retained extensionless config in this home before considering config.toml.
+    CARGO_HOME: path.join(directory, platform === 'win32' ? 'config' : 'cargo'),
     CARGO: rustToolPath(sdk, 'cargo', platform),
     RUSTC: rustToolPath(sdk, 'rustc', platform),
     RUSTDOC: rustToolPath(sdk, 'rustdoc', platform),
@@ -231,7 +232,7 @@ export const makeRustProject = Effect.fn('semantic.makeRustProject')(function* (
   if (windowsDeadline) {
     const owner = options.windowsOwner;
     if (!owner) return yield* fail();
-    directory = yield* makeWindowsProviderScratch(options.privateDirectory, 'rust', privateChildren, owner);
+    directory = yield* makeWindowsProviderScratch(options.privateDirectory, 'rust', privateChildren, owner, true);
     windowsConfig = yield* Effect.acquireRelease(
       Effect.try({try: () => runtimeOpenPrivateWriterDirectory(path.join(directory, 'config')), catch: fail}),
       handle =>
@@ -252,7 +253,7 @@ export const makeRustProject = Effect.fn('semantic.makeRustProject')(function* (
     for (const child of privateChildren) yield* fs.makeDirectory(path.join(directory, child), {mode: 0o700});
   }
   const environment = rustEnvironment(options.sdk, directory);
-  const configName = 'cargo-policy.toml';
+  const configName = windowsConfig ? 'config' : 'cargo-policy.toml';
   const configFile = path.join(windowsConfig?.path ?? directory, configName);
   const policy = {
     build: {

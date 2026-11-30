@@ -37,6 +37,7 @@ export const makeWindowsProviderScratch = Effect.fn('semantic.makeWindowsProvide
   prefix: 'go' | 'python' | 'rust',
   children: readonly string[],
   owner: WindowsProviderScratchOwner | undefined,
+  retainNames = false,
 ) {
   const fail = () => LspFault.make({code: 'prerequisite'});
   const crypto = yield* Effect.serviceOption(SecureRandom.SecureRandom);
@@ -47,7 +48,7 @@ export const makeWindowsProviderScratch = Effect.fn('semantic.makeWindowsProvide
     directory => releaseWindowsProviderScratch(() => runtimeClosePrivateWriterDirectory(directory)),
   );
   const scratch = yield* Effect.acquireRelease(
-    Effect.try({try: () => runtimeCreateWindowsPrivateScratch(parent, name, children), catch: fail}),
+    Effect.try({try: () => runtimeCreateWindowsPrivateScratch(parent, name, children, retainNames), catch: fail}),
     directory =>
       windowsProviderScratchDrained(owner).pipe(
         Effect.flatMap(drained => releaseWindowsProviderScratch(() => directory.close(drained))),

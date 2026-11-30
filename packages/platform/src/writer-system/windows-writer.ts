@@ -438,6 +438,16 @@ function checkRoot(root: RootState): void {
   for (let index = 0; index < root.chain.length; index++)
     checkEdge(root.resources, root.chain[index], root.chain[index - 1], true);
 }
+function retainDirectoryNames(root: RootState, held: HandleResource[]): void {
+  const {chain, resources} = root;
+  for (let index = 1; index < chain.length; index++) {
+    const edge = chain[index];
+    const handle = resources.openAt(chain[index - 1].resource, edge.name, true, false, false, false, 'read-write');
+    held.push(handle);
+    if (!sameCritical(edge.identity, windowsFileIdentity(resources.kernel, handle.handle)))
+      return fail('source-changed');
+  }
+}
 class WindowsPrivateMissing extends Schema.TaggedError<WindowsPrivateMissing, {readonly brand: unique symbol}>()(
   'WindowsPrivateMissing',
   {},
@@ -888,7 +898,7 @@ export interface WindowsPrivateDirectory {
     name: string,
     create: boolean | {readonly created: (identity: NativeFileIdentity) => void},
   ): WindowsPrivateDirectory;
-  scratch(name: string, directories: readonly string[]): WindowsPrivateScratch;
+  scratch(name: string, directories: readonly string[], retainNames?: boolean): WindowsPrivateScratch;
   read(name: string, bound: number): {identity: RuntimeWriterIdentity; bytes: Uint8Array} | undefined;
   retainPublishedFiles(files: readonly WindowsPrivateFileRead[]): (name: string) => Uint8Array;
   publish(
@@ -1314,7 +1324,7 @@ function privateDirectory(root: RootState, strict: boolean): WindowsPrivateDirec
         throw error;
       }
     },
-    scratch(name, directories) {
+    scratch(name, directories, retainNames = false) {
       if (new Set(directories).size !== directories.length || directories.length > 8) return fail('path');
       for (const child of directories) windowsPathComponent(child);
       const path = childPath(root.path, name);
@@ -1349,16 +1359,30 @@ function privateDirectory(root: RootState, strict: boolean): WindowsPrivateDirec
               },
             })
             .close();
+        const heldNames: HandleResource[] = [];
+        if (retainNames) {
+          retainDirectoryNames(state, heldNames);
+          for (const [child, original] of expected) {
+            const held = state.resources.openAt(edge.resource, child, true, false, false, false, 'read-write');
+            heldNames.push(held);
+            const current = capture(state.resources, held, child, childPath(scratch.path, child), true, false);
+            if (!sameCritical(original.identity, current.identity)) return fail('source-changed');
+            assertWindowsProtectedSecurity(current.security.bytes, state.resources.principal);
+          }
+          scratch.assertCurrentSync();
+        }
         let closed = false;
         return {
           path: scratch.path,
           close(drained) {
-            if (closed) return;
+            // The original Job may still open these names if drain is unknown.
+            if (closed || (!drained && retainNames)) return;
             closed = true;
             try {
               if (!drained) return;
               check();
               scratch.assertCurrentSync();
+              for (const held of EffectArray.reverse(heldNames)) state.resources.release(held);
               const handle = resources.openAt(parent.resource, name, true, false, 'scratch-delete');
               try {
                 const owned = capture(resources, handle, name, scratch.path, true, false);
@@ -1447,12 +1471,7 @@ function privateDirectory(root: RootState, strict: boolean): WindowsPrivateDirec
       };
       try {
         // Bind each original component below the fixed drive root. Node opens these files by absolute name.
-        for (let index = 1; index < root.chain.length; index++) {
-          const edge = root.chain[index];
-          const handle = retain(root.chain[index - 1].resource, edge.name, true, true);
-          if (!sameCritical(edge.identity, windowsFileIdentity(resources.kernel, handle.handle)))
-            return fail('source-changed');
-        }
+        retainDirectoryNames(root, held);
         const guarded = new Map<string, {edge: Edge; bound: number}>();
         for (const {name, identity, maximumBytes: bound, allowWrite} of files) {
           const original = issued.get(identity);

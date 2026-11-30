@@ -1983,6 +1983,7 @@ it('uses native Windows executable and cache paths and selects each Windows Go p
   const rust = rustEnvironment('D:\\Rust SDK', 'C:\\private Ω', 'win32');
   expect(rust.PATH).toBe('D:\\Rust SDK\\bin');
   expect(rust.CARGO).toBe('D:\\Rust SDK\\bin\\cargo.exe');
+  expect(rust.CARGO_HOME).toBe('C:\\private Ω\\config');
   expect(rust.RUSTC).toBe('D:\\Rust SDK\\bin\\rustc.exe');
   expect(rust.RUSTDOC).toBe('D:\\Rust SDK\\bin\\rustdoc.exe');
   expect(rust.CARGO_BUILD_RUSTC_WRAPPER).toBe('');

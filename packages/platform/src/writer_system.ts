@@ -535,10 +535,11 @@ export function runtimeCreateWindowsPrivateScratch(
   parent: RuntimePrivateWriterDirectory,
   name: string,
   directories: readonly string[],
+  retainNames = false,
 ) {
   const windows = windowsDirectories.get(parent);
   if (!windows) return fail('unsupported-platform');
-  return windows.scratch(name, directories);
+  return windows.scratch(name, directories, retainNames);
 }
 export function runtimeOpenPrivateWriterChild(
   directory: RuntimePrivateWriterDirectory,
