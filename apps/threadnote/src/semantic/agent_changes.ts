@@ -478,7 +478,8 @@ export const makeSemanticAgentChanges = Effect.fn('semantic.agentChanges')(funct
         const outcome = hostResult.outcome;
         if (request.choiceHandle && !(yield* choices.get(request.choiceHandle, choiceBinding, observed)))
           return changeRefusal('stale', 'Selected action capability expired during preparation');
-        if (outcome.status !== 'ok') return outcome;
+        if (outcome.status !== 'ok')
+          return {...changeRefusal(outcome.status, outcome.reason), evidence: outcome.evidence};
         const first = outcome.items[0];
         const preparedItem =
           first &&

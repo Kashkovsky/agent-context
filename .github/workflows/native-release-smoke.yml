@@ -1159,7 +1159,9 @@ jobs:
                   $observedOperation = switch -CaseSensitive ($buffer.failureStage) {
                     'open' { 'owned-buffer-open' }
                     'symbols' { 'owned-buffer-symbols' }
-                    'preview' { 'owned-buffer-unapplied-preview' }
+                    'preview' {
+                      if ($language -ceq 'java') { 'owned-buffer-mutation-refusal' } else { 'owned-buffer-unapplied-preview' }
+                    }
                     'version-update' { 'owned-buffer-version-update' }
                     'stale-version' { 'stale-buffer-version-refusal' }
                     'close' { 'owned-buffer-close' }
@@ -1188,7 +1190,9 @@ jobs:
               if ($applyResult -is [string] -and $applyResult -cin @('applied', 'partial', 'conflict', 'indeterminate', 'invalid-request', 'unavailable', 'budget-exceeded')) {
                 $summary.applyResult = $applyResult
               }
-              if ($language -cin @('go', 'typescript') -and $target -ceq 'windows-arm64' -and
+              $classifyApply = ($language -cin @('go', 'typescript') -and $target -ceq 'windows-arm64') -or
+                ($language -ceq 'java' -and $target -cin @('windows-x64-baseline', 'windows-arm64'))
+              if ($classifyApply -and
                   $summary.writerStatus -ceq 'observed-application' -and $summary.applyResult -ceq 'indeterminate') {
                 $apply = $writer.result
                 $detail = [ordered]@{ kind = 'unobserved' }

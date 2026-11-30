@@ -335,6 +335,7 @@ it.effect.skipIf(process.platform === 'win32')(
       const preparedAction = yield* Schema.decodeUnknownEffect(Schema.Record(Schema.String, Schema.Json))(
         outcome.items[0],
       );
+      let preparation: QueryOutcome = outcome;
       const session: SemanticSession = {
         actions: (_observation, _query, _milliseconds, selection) =>
           Effect.sync(() => {
@@ -370,7 +371,7 @@ it.effect.skipIf(process.platform === 'win32')(
                   : [blockedChoice],
             };
           }),
-        prepare: () => Effect.succeed(outcome),
+        prepare: () => Effect.succeed(preparation),
         upsert: () => Effect.die('Unexpected upsert'),
         query: () => Effect.die('Unexpected query'),
         diagnostics: () => Effect.die('Unexpected diagnostics'),
@@ -455,6 +456,19 @@ it.effect.skipIf(process.platform === 'win32')(
         milliseconds: 10000,
         maxBytes: 1024,
       };
+      const refusal = {
+        version: 1,
+        status: 'unsupported',
+        reason: 'Provider cannot rename this occurrence',
+        evidence: outcome.evidence,
+      } as const;
+      preparation = refusal;
+      expect(yield* changes.execute({...request, maxBytes: 8192}, observed)).toEqual({
+        ...refusal,
+        applicable: false,
+        writerAuthorityRequired: true,
+      });
+      preparation = outcome;
       for (let attempt = 0; attempt < 33; attempt++)
         expect(yield* changes.execute(request, observed)).toMatchObject({status: 'budget-exceeded', applicable: false});
       const blobs = () =>
