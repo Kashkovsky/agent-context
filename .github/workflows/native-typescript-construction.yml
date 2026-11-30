@@ -1,9 +1,9 @@
 name: Native TypeScript construction
 
-# This temporary branch checks one exact packaged GNU x64 Go writer with its original artifact.
+# This temporary branch checks one exact packaged GNU x64 Java writer with its original artifact.
 on:
   push:
-    branches: [codex/threadnote-6-p11-gnu-go-d1781730]
+    branches: [codex/threadnote-6-p11-gnu-java-d1781730]
 
 permissions:
   actions: read
@@ -14,12 +14,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  go-writer:
-    name: Check the native GNU x64 Go writer
+  java-writer:
+    name: Check the native GNU x64 Java writer
     if: >-
       github.repository == 'threadnote/threadnote' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/codex/threadnote-6-p11-gnu-go-d1781730' &&
+      github.ref == 'refs/heads/codex/threadnote-6-p11-gnu-java-d1781730' &&
       !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -53,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          release="$RUNNER_TEMP/threadnote-gnu-go-release"
+          release="$RUNNER_TEMP/threadnote-gnu-java-release"
           mkdir -m 700 "$release"
           endpoint="repos/threadnote/threadnote/actions/artifacts/$RELEASE_ARTIFACT"
           gh api "$endpoint" | jq -e \
@@ -75,7 +75,7 @@ jobs:
               .target == "bun-linux-x64-baseline" and (.nativeProviderLauncherSha256 | test("^[a-f0-9]{64}$")) and
               .sourceIdentity == {version:1,$commit,$tree,bun:"1.4.4",target:.target}
             ' >/dev/null
-      - name: Run the existing Go writer at the GNU floor
+      - name: Run the existing Java writer at the GNU floor
         run: |
           set -euo pipefail
           umask 077
@@ -84,67 +84,62 @@ jobs:
           test "$(uname -m)" = x86_64
           test "$(docker version --format '{{.Server.Arch}}')" = amd64
           repo="$PWD"
-          release="$RUNNER_TEMP/threadnote-gnu-go-release"
-          work="$(mktemp -d "$RUNNER_TEMP/threadnote-gnu-go.XXXXXX")"
+          release="$RUNNER_TEMP/threadnote-gnu-java-release"
+          work="$(mktemp -d "$RUNNER_TEMP/threadnote-gnu-java.XXXXXX")"
           seed=''
           trap 'if [ -n "$seed" ]; then docker rm "$seed" >/dev/null || true; fi; sudo rm -rf --one-file-system -- "$work"; rm -rf -- "$release"' EXIT
           cd "$work"
-          mkdir sdk home build module-deps
-          sdk_sha=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40
-          go_sha=5f5eb6d0b2fb6aa0bb5d5f8c5f1c944e0de955c925f0111af92a9d8f79680b5b
-          gopls_sha=a8829565dffd1021b712ec40e26c6152f94786236b544633ffdf8b0a432bbc7c
-          module_sha=a6e8f2c45e4c561d2322ef15088b20afd9ba08cf8b0b51077ad510591528fed2
-          printf '%s\n' 'Verify the Go SDK archive'
-          curl -fsSLo go.tar.gz --proto '=https' --proto-redir '=https' --retry 2 --max-time 120 \
-            https://go.dev/dl/go1.27.3.linux-amd64.tar.gz
-          test "$(wc -c < go.tar.gz)" -eq 70588678
-          printf '%s  go.tar.gz\n' "$sdk_sha" | sha256sum --status -c -
-          printf '%s\n' 'Verify the Go SDK executable'
-          tar -xf go.tar.gz -C sdk
-          go="$work/sdk/go/bin/go"
-          printf '%s  %s\n' "$go_sha" "$go" | sha256sum --status -c -
-          export HOME="$work/home" GOPATH="$work/gopath" GOCACHE="$work/cache" GOMODCACHE="$work/modules"
-          export GOTOOLCHAIN=local GOENV=off GOWORK=off GOTELEMETRY=off GOMAXPROCS=4
-          export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
-          export GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0
-          cd build
-          printf '%s\n' 'Verify the gopls module sums'
-          "$go" mod download -json golang.org/x/tools/gopls@v0.24.0 > "$work/module.json"
-          jq -e '
-            .Path == "golang.org/x/tools/gopls" and .Version == "v0.24.0" and
-            .Sum == "h1:nPO/LffYa4sP62Ueuema5PPnZPGaZjGl+vZGvbTek4g=" and
-            .GoModSum == "h1:abHXJMs6FnwH1z/R1GrYVo/TBfxyDbSFMCKakBQURg0="
-          ' "$work/module.json" >/dev/null
-          printf '%s\n' 'Verify the gopls source commit'
-          jq -e '.Origin.Hash == "1f9922d1dcc5836d5c5bcb552c8fed230f885372"' "$work/module.json" >/dev/null
-          printf '%s\n' 'Verify the gopls ZIP and lock files'
-          printf '%s  %s\n' "$module_sha" "$GOMODCACHE/cache/download/golang.org/x/tools/gopls/@v/v0.24.0.zip" \
-            | sha256sum --status -c -
-          (
-            cd "$GOMODCACHE/golang.org/x/tools/gopls@v0.24.0"
-            printf '%s\n' \
-              '35fa573842693c872d1f8f0a765f20110d2fcebbc65b4ae63d76e8a462c6b3af  go.mod' \
-              '7af6c5332302aed8c84992ed0752ee4e74bb4af5e132caff4dee2171c684c22b  go.sum' | sha256sum --status -c -
-            install -m 600 go.mod go.sum "$work/module-deps"
-            cd "$work/module-deps"
-            printf '%s\n' 'Download the gopls dependencies'
-            "$go" mod download all >/dev/null 2>&1
-            printf '%s\n' 'Verify the gopls dependency cache'
-            "$go" mod verify >/dev/null
-          )
-          printf '%s\n' 'Build gopls offline'
-          # A versioned install also reads deprecation metadata from the local module cache.
-          GOPROXY="file://$GOMODCACHE/cache/download" GOSUMDB=off \
-            "$go" install -trimpath -buildvcs=false golang.org/x/tools/gopls@v0.24.0
-          printf '%s  %s\n' "$gopls_sha" "$GOPATH/bin/gopls" | sha256sum --status -c -
-          provider="$GOPATH/bin/gopls"
-          notice_sha=911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
-          sdk_tree=bd6bb33254dfb1ac3500ee862c5f892ac75982759553cd9335093a8bc610f6e6
-          sdk="$work/sdk/go"
-          provider_notice="$GOMODCACHE/golang.org/x/tools/gopls@v0.24.0/LICENSE"
-          printf '%s  %s\n' "$notice_sha" "$provider_notice" "$notice_sha" "$sdk/LICENSE" | sha256sum --status -c -
+          fetch() {
+            local file="$1" size="$2" digest="$3" url="$4"
+            curl -fsSLo "$file" --proto '=https' --proto-redir '=https' --retry 2 --max-time 120 "$url"
+            test "$(wc -c < "$file")" -eq "$size"
+            printf '%s  %s\n' "$digest" "$file" | sha256sum --status -c -
+          }
+          printf '%s\n' 'Verify the pinned JDT distribution and Temurin SDK archives'
+          mkdir -m 700 java
+          mkdir -m 700 java/{jdtls,runtime,project}
+          fetch jdtls.tar.gz 51143565 b1f2abe0b3cccb462cf64fb4a5587c7d09df60cf8be7748b152cbd89d018bdc4 \
+            https://download.eclipse.org/jdtls/milestones/1.63.0/jdt-language-server-1.63.0-202610191322.tar.gz
+          fetch runtime.tar.gz 141341188 68982529869257d0ee6b824ec5aa270ff8b118bb438670da0b97ebdab178d7fb \
+            https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5%2B8/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5_8.tar.gz
+          fetch project.tar.gz 207858352 d7f5d5cf865a2902b70ff549b97586a7d3f234e016f041ab447ea740c7d66d1c \
+            https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13_9.tar.gz
+          jdt_notice=209fe24bf55677bbf81c2b0481c1403201fab57b3b4c609971eba4ec8162b99c
+          jdk_notice=4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726
+          fetch java/jdtls-LICENSE 14196 "$jdt_notice" \
+            https://raw.githubusercontent.com/eclipse-jdtls/eclipse.jdt.ls/d98abba8f04cf041542d9ebb6df0d472a1395606/LICENSE
+          tar --no-same-owner -xzf jdtls.tar.gz -C java/jdtls
+          tar --no-same-owner --strip-components=1 -xzf runtime.tar.gz -C java/runtime
+          tar --no-same-owner --strip-components=1 -xzf project.tar.gz -C java/project
+          printf '%s  %s\n' "$jdk_notice" java/runtime/legal/java.base/LICENSE \
+            "$jdk_notice" java/project/legal/java.base/LICENSE | sha256sum --status -c -
 
-          cd "$work"
+          # Use the SDK legal alias procedure in docs/semantic-operations.md.
+          python3 - java/runtime java/project <<'PY'
+          from pathlib import Path
+          from shutil import copy2
+          import os
+          import sys
+
+          for directory in sys.argv[1:]:
+              root = Path(directory).resolve(strict=True)
+              base = root / 'legal' / 'java.base'
+              names = {'LICENSE', 'ADDITIONAL_LICENSE_INFO', 'ASSEMBLY_EXCEPTION', 'cldr.md'}
+              aliases = [path for path in root.rglob('*') if path.is_symlink()]
+              if len(aliases) != 205:
+                  raise SystemExit(f'Expected 205 legal aliases in {directory}')
+              for path in aliases:
+                  target = base / path.name
+                  parts = path.relative_to(root).parts
+                  if (len(parts) != 3 or parts[0] != 'legal' or parts[1] == 'java.base'
+                          or path.name not in names or os.readlink(path) != f'../java.base/{path.name}'
+                          or not target.is_file() or target.resolve(strict=True) != target):
+                      raise SystemExit(f'Unexpected SDK link: {path}')
+              for path in aliases:
+                  path.unlink()
+                  copy2(base / path.name, path)
+          PY
+
           mkdir candidate rootfs
           tar -xpf "$release/threadnote-linux-x64.tar.gz" --no-same-owner -C candidate
           test "$(stat -c %a candidate/runtime/linux-provider-launch)" = 700
@@ -163,15 +158,12 @@ jobs:
           sudo chmod 0755 "$rootfs"
           sudo install -d -m 0755 "$rootfs"/{dev,proc,repo,work}
           sudo install -d -m 0750 -o root -g 1000 "$rootfs/work/bindings"
-          sudo install -d -m 0700 -o 1000 -g 1000 "$rootfs"/work/{home,bin,candidate,go,proof,tmp}
+          sudo install -d -m 0700 -o 1000 -g 1000 "$rootfs"/work/{home,bin,candidate,proof,tmp}
           sudo install -m 0700 -o 1000 -g 1000 bun "$rootfs/work/bin/bun"
-          sudo install -m 0700 -o 1000 -g 1000 "$provider" "$rootfs/work/go/gopls"
-          sudo install -m 0600 -o 1000 -g 1000 "$provider_notice" "$rootfs/work/go/gopls-LICENSE"
           sudo cp -a candidate/. "$rootfs/work/candidate/"
-          sudo cp -a "$sdk" "$rootfs/work/go/sdk"
-          sudo chown -hR 1000:1000 "$rootfs"/work/{candidate,go}
-          sudo chmod 0700 "$rootfs"/work/{candidate,go/sdk,go/sdk/bin/go}
-          sudo chmod 0600 "$rootfs/work/go/sdk/LICENSE"
+          sudo mv java "$rootfs/work/java"
+          sudo chown -hR 1000:1000 "$rootfs"/work/{candidate,java}
+          sudo chmod 0700 "$rootfs/work/candidate" "$rootfs"/work/java/{jdtls,runtime,project,runtime/bin/java,project/bin/java}
 
           jq -n --arg commit "$SOURCE_COMMIT" --arg tree "$SOURCE_TREE" \
             --arg binary "$(sha256sum candidate/threadnote | cut -d' ' -f1)" \
@@ -179,15 +171,29 @@ jobs:
               binary: "/work/candidate/threadnote", binarySha256: $binary, releaseSha256: $release,
               sourceCommit: $commit, sourceTree: $tree
             }' > candidate.json
-          jq -n --arg executable "$gopls_sha" --arg go "$go_sha" --arg tree "$sdk_tree" --arg notice "$notice_sha" '{
-            version: 1, language: "go", providerVersion: "v0.24.0",
-            executable: "/work/go/gopls", executableDigest: $executable,
-            goVersion: "1.27.3", goExecutableDigest: $go, sdkDirectory: "/work/go/sdk", sdkTreeDigest: $tree,
-            notices: [
-              {component:"gopls",file:"/work/go/gopls-LICENSE",sha256:$notice},
-              {component:"go-sdk",file:"/work/go/sdk/LICENSE",sha256:$notice}
-            ]
-          }' > inputs.json
+          (
+            cd "$repo"
+            bun --eval '
+              import {javaRuntimePinsForHost} from "./apps/threadnote/src/semantic/providers/java_runtime.ts";
+              const [jdtNotice, jdkNotice] = process.argv.slice(1);
+              const pins = javaRuntimePinsForHost();
+              if (pins?.platform !== "linux-x64-baseline" || pins.configurationDirectory !== "config_linux")
+                throw Error("Required GNU x64 Java input pins are absent");
+              const {serverVersion, serverTreeDigest, configurationDigest, runtimeVersion, runtimeSdkDigest,
+                runtimeExecutableDigest, projectVersion, projectSdkDigest, projectExecutableDigest} = pins;
+              console.log(JSON.stringify({
+                version: 1, language: "java", providerVersion: serverVersion,
+                serverDirectory: "/work/java/jdtls", serverTreeDigest, configurationDigest,
+                runtimeVersion, runtimeJavaHome: "/work/java/runtime", runtimeSdkDigest, runtimeExecutableDigest,
+                projectVersion, projectJavaHome: "/work/java/project", projectSdkDigest, projectExecutableDigest,
+                notices: [
+                  {component:"jdtls-source",file:"/work/java/jdtls-LICENSE",sha256:jdtNotice},
+                  {component:"java-runtime-sdk",file:"/work/java/runtime/legal/java.base/LICENSE",sha256:jdkNotice},
+                  {component:"java-project-sdk",file:"/work/java/project/legal/java.base/LICENSE",sha256:jdkNotice}
+                ]
+              }));
+            ' "$jdt_notice" "$jdk_notice"
+          ) > inputs.json
           sudo install -m 0640 -o root -g 1000 candidate.json inputs.json "$rootfs/work/bindings"
           isolation_exit=0
           {
@@ -234,8 +240,11 @@ jobs:
                 source?.sourceCommit !== expected.sourceCommit || source.sourceTree !== expected.sourceTree ||
                 source.nativeHostTarget !== "linux-x64-baseline" || source.release?.target !== "bun-linux-x64-baseline" ||
                 source.binarySha256 !== expected.binarySha256 || source.releaseSha256 !== expected.releaseSha256 ||
-                artifact.input.language !== "go" || artifact.input.executableDigest !== provider.executableDigest ||
-                artifact.input.goExecutableDigest !== provider.goExecutableDigest || artifact.input.sdkTreeDigest !== provider.sdkTreeDigest)
+                artifact.input.language !== "java" || artifact.input.serverTreeDigest !== provider.serverTreeDigest ||
+                artifact.input.configurationDigest !== provider.configurationDigest ||
+                artifact.input.runtimeSdkDigest !== provider.runtimeSdkDigest || artifact.input.projectSdkDigest !== provider.projectSdkDigest ||
+                artifact.input.runtimeExecutableDigest !== provider.runtimeExecutableDigest ||
+                artifact.input.projectExecutableDigest !== provider.projectExecutableDigest)
                 throw Error("Unbound receipt");
               const cleanup = report.cleanup, last = report.writerRecords?.at(-1);
               const ready = report.providerChecks?.navigation?.branches?.[0]?.observations?.at(-1)?.progress;
@@ -251,7 +260,9 @@ jobs:
                 status: passed ? "partial-pass" : "failed", writerExit, native: "linux-x64-baseline", libc: "glibc 2.17",
                 sourceCommit: expected.sourceCommit, sourceTree: expected.sourceTree, binarySha256: expected.binarySha256,
                 releaseSha256: expected.releaseSha256, inputsSha256: sha256HexSync(inputs), receiptSha256: sha256HexSync(bytes),
-                goSha256: provider.goExecutableDigest, goplsSha256: provider.executableDigest, sdkTreeSha256: provider.sdkTreeDigest,
+                serverTreeSha256: provider.serverTreeDigest, configurationSha256: provider.configurationDigest,
+                runtimeSdkSha256: provider.runtimeSdkDigest, projectSdkSha256: provider.projectSdkDigest,
+                runtimeExecutableSha256: provider.runtimeExecutableDigest, projectExecutableSha256: provider.projectExecutableDigest,
                 readinessStage: choose(ready?.stage, ["queued","verifying-inputs","preparing-project","acquiring-provider",
                   "initializing","synchronizing","checking-ready","finalizing"]),
                 readinessFailure: choose(ready?.failureOrigin, ["deadline","cancelled","source","prerequisite","capacity","cleanup"]),
