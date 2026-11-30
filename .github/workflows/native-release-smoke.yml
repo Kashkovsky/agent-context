@@ -1,6 +1,9 @@
 name: Native release smoke
 
 on:
+  push:
+    branches:
+      - codex/threadnote-6-p11-windows-x64-java-apply-45b91a3b
   workflow_call:
     inputs:
       runner:
@@ -25,7 +28,9 @@ jobs:
   build:
     name: Build and qualify native release
     needs: musl-native
-    if: ${{ !cancelled() && (!endsWith(inputs.target, '-musl') || needs.musl-native.result == 'success') }}
+    if: >-
+      github.ref != 'refs/heads/codex/threadnote-6-p11-windows-x64-java-apply-45b91a3b' && !cancelled() &&
+      (!endsWith(inputs.target, '-musl') || needs.musl-native.result == 'success')
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     steps:
@@ -669,8 +674,12 @@ jobs:
           $summary = [ordered]@{ version = 1; scope = 'partial-writer-fixture'; target = $target; language = $language; status = 'failed'; stage = 'source'; productionQualified = $false }
           New-Item -ItemType Directory -Force .context/installed-e2e | Out-Null
           try {
+            $isJavaApplyDiagnostic = $env:GITHUB_REPOSITORY -ceq 'threadnote/threadnote' -and $env:GITHUB_EVENT_NAME -ceq 'push' -and
+                $env:GITHUB_REF -ceq 'refs/heads/codex/threadnote-6-p11-windows-x64-java-apply-45b91a3b' -and
+                $target -ceq 'windows-x64-baseline' -and $language -ceq 'java'
+            $expectedCommit = if ($isJavaApplyDiagnostic) { 'e3e94a616afa3732eefe61e38f1fa51304591787' } else { $env:GITHUB_SHA }
             $commit = git rev-parse HEAD
-            if ($LASTEXITCODE -ne 0 -or $commit -cne $env:GITHUB_SHA -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid checkout commit' }
+            if ($LASTEXITCODE -ne 0 -or $commit -cne $expectedCommit -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid checkout commit' }
             $tree = git rev-parse 'HEAD^{tree}'
             if ($LASTEXITCODE -ne 0 -or $tree -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid checkout tree' }
             $dirty = git status --porcelain=v1 --untracked-files=all
@@ -687,6 +696,10 @@ jobs:
                 $metadata.typescriptNativeAsset.manifest -cne 'runtime/typescript/manifest.json') { throw 'Release source binding mismatch' }
             $summary.binarySha256 = File-Sha256 $binary
             $summary.releaseSha256 = File-Sha256 $release
+            if ($isJavaApplyDiagnostic -and ($summary.binarySha256 -cne '85966b0d0e7785f585b56222a5e48bf466b5727ebfdbdecb4899eaaa41cd0d35' -or
+                $summary.releaseSha256 -cne 'e61b582161df18ed49a03d273e344079e87f800623907c99260a3a91d49a9a86')) {
+              throw 'Staged hosted binary or release metadata differs'
+            }
             $manifest = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-candidate.json"
             $inputs = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-provider.json"
             $receipt = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-receipt.json"
@@ -1188,7 +1201,10 @@ jobs:
               if ($applyResult -is [string] -and $applyResult -cin @('applied', 'partial', 'conflict', 'indeterminate', 'invalid-request', 'unavailable', 'budget-exceeded')) {
                 $summary.applyResult = $applyResult
               }
-              if ($language -cin @('go', 'typescript') -and $target -ceq 'windows-arm64' -and
+              $javaApplyReceipt = $isJavaApplyDiagnostic -and $report.branch -ceq 'pinned-provider-authorized-writer-fixture' -and
+                  $report.manifestSha256 -ceq $summary.manifestSha256 -and
+                  $report.provider.artifact.manifestSha256 -ceq $summary.providerInputsSha256
+              if ((($language -cin @('go', 'typescript') -and $target -ceq 'windows-arm64') -or $javaApplyReceipt) -and
                   $summary.writerStatus -ceq 'observed-application' -and $summary.applyResult -ceq 'indeterminate') {
                 $apply = $writer.result
                 $detail = [ordered]@{ kind = 'unobserved' }
@@ -1749,3 +1765,91 @@ jobs:
           path: .context/semantic-platform/
           include-hidden-files: true
           if-no-files-found: error
+
+  java-x64-apply-diagnostic:
+    name: P11 Java apply diagnosis on Windows x64
+    if: >-
+      github.repository == 'threadnote/threadnote' && github.event_name == 'push' && !github.event.deleted &&
+      github.ref == 'refs/heads/codex/threadnote-6-p11-windows-x64-java-apply-45b91a3b'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: e3e94a616afa3732eefe61e38f1fa51304591787
+          persist-credentials: false
+      - name: Restore the exact hosted release
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
+              $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $PSVersionTable.PSVersion -lt [version]'7.4') {
+            throw 'Native Windows x64 artifact restore unavailable'
+          }
+          $commit = 'e3e94a616afa3732eefe61e38f1fa51304591787'
+          $tree = '3cab7927542cddad7c4ffc8a97762c9ee1847117'
+          if ((git rev-parse HEAD) -cne $commit -or $LASTEXITCODE -ne 0 -or
+              (git rev-parse 'HEAD^{tree}') -cne $tree -or $LASTEXITCODE -ne 0) {
+            throw 'Hosted release checkout differs'
+          }
+          $endpoint = 'repos/threadnote/threadnote/actions/artifacts/15371404225'
+          $artifactJson = gh api $endpoint 2>$null
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted release metadata unavailable' }
+          $artifact = $artifactJson | ConvertFrom-Json
+          $zipHash = '403d4def693872063bf829a8f2cb390ef7166dcb2e460000fa5450978a4f197c'
+          if ($artifact.id -ne 15371404225 -or $artifact.name -cne 'native-release-windows-x64' -or
+              $artifact.expired -ne $false -or $artifact.size_in_bytes -ne 195906912 -or $artifact.digest -cne "sha256:$zipHash" -or
+              $artifact.workflow_run.id -ne 46402163751 -or $artifact.workflow_run.repository_id -ne 1230070449 -or
+              $artifact.workflow_run.head_repository_id -ne 1230070449 -or $artifact.workflow_run.head_branch -cne '6.0.0' -or
+              $artifact.workflow_run.head_sha -cne '45b91a3b043d50979d7d8f7ad6b3e294d2dc79fc') {
+            throw 'Hosted release metadata differs'
+          }
+          function File-Sha256($file) { (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() }
+          $download = Join-Path $env:RUNNER_TEMP ('p11-java-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $download | Out-Null
+          $zip = Join-Path $download 'release.zip'
+          gh api "$endpoint/zip" > $zip 2>$null
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $zip).Length -ne 195906912 -or
+              (File-Sha256 $zip) -cne $zipHash) { throw 'Hosted release ZIP differs' }
+          $files = Join-Path $download 'files'
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $files)
+          $archive = Join-Path $files 'threadnote-windows-x64.tar.gz'
+          $digest = (Get-Content -LiteralPath "$archive.sha256" -Raw).Trim()
+          $archiveHash = '44896dbb5d7a03dd8f2174a526c28a615273a967a73e76133140e44b74fb497d'
+          if ($digest -cne "$archiveHash  threadnote-windows-x64.tar.gz" -or
+              (File-Sha256 $archive) -cne $archiveHash) { throw 'Hosted release archive differs' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+          & $tar -xzf $archive -C dist *> $null
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted release extraction failed' }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - name: Stage the verified release in native private storage
+        id: windows-extracted-release
+        shell: pwsh
+        run: ./tools/ci/stage-windows-native-typescript.ps1 -Source dist -Name extracted-release
+      - name: Run one P11 Java writer case on Windows
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-extracted-release.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: windows-x64
+          WINDOWS_WRITER_LANGUAGE: java
+        run: *windows-writer-case
+      - name: Preserve the bounded Java result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: p11-java-apply-windows-x64
+          path: .context/installed-e2e/p11-windows-x64-java-writer.json
+          include-hidden-files: true
+          if-no-files-found: ignore
