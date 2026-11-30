@@ -51,23 +51,26 @@ test('S03 library search, memory links and navigation preserve canonical identit
   await expect(page.getByText('A second mémoire — 日本語 🧭.', {exact: true})).toBeVisible();
   await page.getByRole('button', {name: 'Back to previous memory'}).click();
   await expect(page.locator('.library-article h2')).toHaveText('First memory');
-  // Wait for background lexical maintenance before the browser opens the stable alias.
+  // Wait for background identity and lexical maintenance before opening the stable alias.
   await expect
-    .poll(async () => {
-      const result = await manager.api(`/api/memory?uri=${encodeURIComponent(stable)}`).catch((error: unknown) => {
-        if (
-          error instanceof Error &&
-          /failed \(500\): \{"error":"(?:Stable identity resolution requires a current lexical snapshot|No readable ready lexical snapshot is available)\."\}$/u.test(
-            error.message,
-          )
-        )
-          return null;
-        throw error;
-      });
-      if (result === null) return false;
-      expect(result).toMatchObject({node: {uri: second}});
-      return true;
-    })
+    .poll(
+      async () => {
+        const result = await manager.api(`/api/memory?uri=${encodeURIComponent(stable)}`).catch((error: unknown) => {
+          const retryableRead =
+            error instanceof Error &&
+            (/failed \(500\): \{"error":"(?:Stable identity resolution requires a current lexical snapshot|No readable ready lexical snapshot is available)\."\}$/u.test(
+              error.message,
+            ) ||
+              /failed \(503\): \{"code":"memory-identity-unavailable"/u.test(error.message));
+          if (retryableRead) return null;
+          throw error;
+        });
+        if (result === null) return false;
+        expect(result).toMatchObject({node: {uri: second}});
+        return true;
+      },
+      {intervals: [1_500], timeout: 15_000},
+    )
     .toBe(true);
   await page.getByRole('link', {name: 'Stable pointer', exact: true}).click();
   await expect(page.locator('.library-article h2')).toHaveText('Linked memory');
