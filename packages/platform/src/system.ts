@@ -336,6 +336,14 @@ export function runtimeLstat(path: string): Promise<RuntimeBigIntStats> {
   return nativeFileSystemPromises.lstat(path, {bigint: true});
 }
 
+/** Open a candidate descriptor. Callers must verify its identity before use. */
+export function runtimeOpenStableRegularFile(path: string, access: 'read' | 'read-write') {
+  const {O_RDONLY, O_RDWR, O_NONBLOCK, O_NOFOLLOW} = nativeFileSystemModule.constants;
+  const flags =
+    (access === 'read' ? O_RDONLY : O_RDWR) | (O_NONBLOCK ?? 0) | (runtimePlatform === 'win32' ? 0 : (O_NOFOLLOW ?? 0));
+  return nativeFileSystemPromises.open(path, flags);
+}
+
 /**
  * Refresh a lease through the verified file handle, never through a path that
  * could be swapped to a symbolic link between validation and the timestamp
@@ -357,11 +365,7 @@ export async function runtimeTouchBoundedStableRegularFile(
   }
   const pathBefore = await nativeFileSystemPromises.lstat(path, {bigint: true});
   if (!stableRegularFile(pathBefore) || pathBefore.size > BigInt(maximumBytes)) return false;
-  const flags =
-    nativeFileSystemModule.constants.O_RDWR |
-    (nativeFileSystemModule.constants.O_NONBLOCK ?? 0) |
-    (runtimePlatform === 'win32' ? 0 : (nativeFileSystemModule.constants.O_NOFOLLOW ?? 0));
-  const opened = await nativeFileSystemPromises.open(path, flags);
+  const opened = await runtimeOpenStableRegularFile(path, 'read-write');
   try {
     const [openedBefore, pathOpened] = await Promise.all([
       opened.stat({bigint: true}),

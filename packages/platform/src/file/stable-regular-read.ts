@@ -1,8 +1,6 @@
 import {Array as EffectArray, Predicate} from 'effect';
 import {SystemOperationError} from '../errors.js';
-
-const nativeFileSystemModule = process.getBuiltinModule('fs');
-const nativeFileSystemPromises = nativeFileSystemModule.promises;
+import {runtimeLstat, runtimeOpenStableRegularFile} from '../system.js';
 
 export interface RuntimeBigIntStats {
   readonly birthtimeNs: bigint;
@@ -92,7 +90,7 @@ async function readBoundedRegularFile(
   }
   let pathBefore: RuntimeBigIntStats;
   try {
-    pathBefore = await nativeFileSystemPromises.lstat(path, {bigint: true});
+    pathBefore = await runtimeLstat(path);
   } catch (error) {
     checkCancellation();
     if (options.allowInitialMissing && Predicate.isObject(error) && error.code === 'ENOENT') return {status: 'missing'};
@@ -105,19 +103,15 @@ async function readBoundedRegularFile(
   if (!boundedRegularFile(pathBefore, maximumBytes)) {
     throw SystemOperationError.make({message: 'Target is not a bounded stable regular file.'});
   }
-  const flags =
-    nativeFileSystemModule.constants.O_RDONLY |
-    (nativeFileSystemModule.constants.O_NONBLOCK ?? 0) |
-    (process.platform === 'win32' ? 0 : (nativeFileSystemModule.constants.O_NOFOLLOW ?? 0));
   checkCancellation();
-  const opened = await nativeFileSystemPromises.open(path, flags);
+  const opened = await runtimeOpenStableRegularFile(path, 'read');
   try {
     // Sequential probes ensure every issued operation settles before close,
     // including interruption and a failing metadata probe.
     checkCancellation();
     const openedBefore = await opened.stat({bigint: true});
     checkCancellation();
-    const pathOpened = await nativeFileSystemPromises.lstat(path, {bigint: true});
+    const pathOpened = await runtimeLstat(path);
     checkCancellation();
     if (!sameStableRegularFile(pathBefore, openedBefore) || !sameStableRegularFile(pathBefore, pathOpened)) {
       if (
@@ -152,7 +146,7 @@ async function readBoundedRegularFile(
       throw SystemOperationError.make({message: 'Target returned an invalid read size.'});
     const openedAfter = await opened.stat({bigint: true});
     checkCancellation();
-    const pathAfter = await nativeFileSystemPromises.lstat(path, {bigint: true});
+    const pathAfter = await runtimeLstat(path);
     checkCancellation();
     if (
       !sameStableRegularFile(pathBefore, openedAfter) ||
