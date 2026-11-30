@@ -896,7 +896,7 @@ export interface WindowsPrivateDirectory {
   assertCurrentSync(): void;
   child(
     name: string,
-    create: boolean | {readonly created: (identity: NativeFileIdentity) => void},
+    create: boolean | 'exclusive' | {readonly created: (identity: NativeFileIdentity) => void},
   ): WindowsPrivateDirectory;
   scratch(name: string, directories: readonly string[], retainNames?: boolean): WindowsPrivateScratch;
   read(name: string, bound: number): {identity: RuntimeWriterIdentity; bytes: Uint8Array} | undefined;
@@ -1297,30 +1297,62 @@ function privateDirectory(root: RootState, strict: boolean): WindowsPrivateDirec
           if (shouldCreate !== true || !Schema.is(WindowsPrivateCreateBusy)(error)) throw error;
         }
       }
-      // Release our creation HANDLE before opening the writable child; retain its full identity across that cut.
       const identity = created?.identity;
+      let held: HandleResource | undefined;
+      let child: WindowsPrivateDirectory | undefined;
       try {
-        if (identity && typeof shouldCreate === 'object') shouldCreate.created(identity);
-      } finally {
-        created?.close();
-      }
-      const child = openWindowsPrivateDirectory(childPath(root.path, name));
-      try {
-        if (identity) {
-          const reopened = resources.openAt(parent.resource, name, true);
-          try {
-            if (!sameCritical(identity, windowsFileIdentity(resources.kernel, reopened.handle)))
-              return fail('private-storage');
-          } finally {
-            resources.release(reopened);
+        try {
+          if (identity && typeof shouldCreate === 'object') shouldCreate.created(identity);
+          if (identity && shouldCreate === 'exclusive') {
+            // Take the name hold before the creation handle closes.
+            held = resources.openAt(parent.resource, name, true, false, false, false, 'read-write');
+            if (!sameCritical(identity, windowsFileIdentity(resources.kernel, held.handle)))
+              return fail('source-changed');
+          }
+        } finally {
+          created?.close();
+        }
+        const selected = childPath(root.path, name);
+        if (held && identity) {
+          const state = openRootState(selected, identity, true);
+          child = privateDirectory(state, true);
+          const reopened = state.chain[state.chain.length - 1];
+          if (!sameCritical(identity, reopened.identity)) return fail('source-changed');
+        } else {
+          child = openWindowsPrivateDirectory(selected);
+          if (identity) {
+            const reopened = resources.openAt(parent.resource, name, true);
+            try {
+              if (!sameCritical(identity, windowsFileIdentity(resources.kernel, reopened.handle)))
+                return fail('private-storage');
+            } finally {
+              resources.release(reopened);
+            }
           }
         }
         check();
         child.assertCurrentSync();
         flush(parent.resource.handle);
-        return child;
+        const original = held,
+          directory = child;
+        return original
+          ? {
+              ...directory,
+              close() {
+                try {
+                  directory.close();
+                } finally {
+                  resources.release(original);
+                }
+              },
+            }
+          : directory;
       } catch (error) {
-        child.close();
+        try {
+          child?.close();
+        } finally {
+          if (held) resources.release(held);
+        }
         throw error;
       }
     },

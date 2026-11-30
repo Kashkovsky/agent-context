@@ -2,9 +2,16 @@ import {Digest as EffectDigest, SecureRandom} from 'effect/crypto';
 import * as EffectArray from 'effect/Array';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
-import {Clock, Deferred, Effect, Exit, Fiber, FileSystem, Option, Path, Schema} from 'effect';
+import {Clock, Deferred, Effect, Exit, Fiber, FileSystem, Option, Path, Schema, Scope} from 'effect';
 import {Digest} from '@threadnote/semantic/contracts';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {
+  runtimeClosePrivateWriterDirectory,
+  runtimeOpenPrivateWriterDirectory,
+  runtimePlatform,
+  runtimeReadPrivateWriterFile,
+  runtimeRetainWindowsPrivateWriterFiles,
+} from '@threadnote/platform/system';
 import {boundedFileDigest, readBounded, semanticSdkDigest, semanticTreeDigest} from '../fingerprint.js';
 import {JavaPreparationDiagnostic, LspFault} from '../lsp_transport.js';
 import {wellFormed} from '../provider.js';
@@ -16,6 +23,7 @@ import {
   type JavaWorkspace,
 } from './java_runtime.js';
 import {materializeJavaDiagnosticBundle} from './java_diagnostics.js';
+import type {WindowsJavaStorage} from './java_windows_storage.js';
 
 const text = Schema.String.check(
   Schema.isMaxLength(8192),
@@ -789,15 +797,45 @@ export function javaPreparedEntryJson(entry: JavaPreparedModel['rawClasspath'][n
   return canonicalJson(entry);
 }
 
+const openScopedWindowsModel = Effect.fn('semantic.openScopedWindowsModel')(function* (directory: string) {
+  const scope = yield* Effect.serviceOption(Scope.Scope);
+  if (Option.isNone(scope)) return yield* fail();
+  return yield* Effect.acquireRelease(
+    Effect.try({try: () => runtimeOpenPrivateWriterDirectory(directory), catch: fail}),
+    directory => Effect.sync(() => runtimeClosePrivateWriterDirectory(directory)),
+  ).pipe(Effect.provideService(Scope.Scope, scope.value));
+});
+
+const holdWindowsPreparedModel = Effect.fn('semantic.holdWindowsPreparedModel')(function* (
+  directory: string,
+  open: WindowsJavaStorage['openModel'] = openScopedWindowsModel,
+) {
+  const owner = yield* open(directory);
+  return yield* Effect.try({
+    try: () => {
+      const file = runtimeReadPrivateWriterFile(owner, 'model.json', 256 * 1024);
+      if (!file) throw fail();
+      const read = runtimeRetainWindowsPrivateWriterFiles(owner, [
+        {name: 'model.json', identity: file.identity, maximumBytes: 256 * 1024, allowWrite: false},
+      ]);
+      return {bytes: file.bytes, read: () => read('model.json')};
+    },
+    catch: fail,
+  });
+});
+
 /** Verify host-pinned persisted facts and their private artifact image without importing a build or starting a provider. */
 export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')(
-  function* (options: {
-    readonly metadataFile: string;
-    readonly metadataDigest: string;
-    readonly project: string;
-    readonly worktree: string;
-    readonly javaHome: string;
-  }) {
+  function* (
+    options: {
+      readonly metadataFile: string;
+      readonly metadataDigest: string;
+      readonly project: string;
+      readonly worktree: string;
+      readonly javaHome: string;
+    },
+    openWindowsModel?: WindowsJavaStorage['openModel'],
+  ) {
     const selected = yield* Schema.decodeEffect(
       Schema.Struct({
         metadataFile: text,
@@ -823,26 +861,32 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
       inside(artifactRoot, selected.javaHome)
     )
       return yield* fail();
+    const windowsModel =
+      runtimePlatform === 'win32' ? yield* holdWindowsPreparedModel(artifactRoot, openWindowsModel) : undefined;
     const owners = yield* Effect.forEach(
       [
-        {directory: artifactRoot, privateMode: true},
+        ...(windowsModel ? [] : [{directory: artifactRoot, privateMode: true}]),
         {directory: selected.project, privateMode: false},
         {directory: selected.worktree, privateMode: false},
         {directory: selected.javaHome, privateMode: false},
       ],
       item => ownDirectory(item.directory, item.privateMode),
     );
-    const metadataStat = yield* fs.lstat(selected.metadataFile);
+    const metadataStat = windowsModel ? undefined : yield* fs.lstat(selected.metadataFile);
     if (
-      metadataStat.type !== 'File' ||
-      Option.isNone(metadataStat.ino) ||
-      (metadataStat.mode & 0o777) !== 0o600 ||
-      Number(metadataStat.size) > 256 * 1024 ||
-      (yield* fs.realPath(selected.metadataFile)) !== selected.metadataFile
+      metadataStat &&
+      (metadataStat.type !== 'File' ||
+        Option.isNone(metadataStat.ino) ||
+        (metadataStat.mode & 0o777) !== 0o600 ||
+        Number(metadataStat.size) > 256 * 1024 ||
+        (yield* fs.realPath(selected.metadataFile)) !== selected.metadataFile)
     )
       return yield* fail();
-    const bytes = yield* readBounded(selected.metadataFile, 256 * 1024);
-    if (Number(metadataStat.size) !== bytes.length || sha256HexSync(bytes) !== selected.metadataDigest)
+    const bytes = windowsModel?.bytes ?? (yield* readBounded(selected.metadataFile, 256 * 1024));
+    if (
+      (metadataStat && Number(metadataStat.size) !== bytes.length) ||
+      sha256HexSync(bytes) !== selected.metadataDigest
+    )
       return yield* fail();
     const content = yield* Effect.try({
       try: () => new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes),
@@ -856,6 +900,7 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
       model.project !== selected.project ||
       model.worktree !== selected.worktree ||
       model.javaHome !== selected.javaHome ||
+      (windowsModel && (model.build !== 'maven' || model.libraries.length !== 0)) ||
       javaPreparedModelJson(model) !== content
     )
       return yield* fail();
@@ -879,7 +924,8 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
         return yield* fail();
       expected.set(library.file, library);
     }
-    const initialFiles = new Map<string, FileSystem.File.Info>([[selected.metadataFile, metadataStat]]);
+    const initialFiles = new Map<string, FileSystem.File.Info>();
+    if (metadataStat) initialFiles.set(selected.metadataFile, metadataStat);
     for (const file of expected.keys()) {
       if (file === selected.metadataFile) continue;
       const stat = yield* fs.lstat(file);
@@ -960,8 +1006,13 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
     });
     const verifyFile = (file: string) =>
       Effect.gen(function* () {
-        const original = initialFiles.get(file)!;
         const pinned = expected.get(file)!;
+        if (windowsModel && file === selected.metadataFile) {
+          const retained = yield* Effect.try({try: windowsModel.read, catch: fail});
+          if (retained.length !== pinned.bytes || sha256HexSync(retained) !== pinned.digest) return yield* fail();
+          return;
+        }
+        const original = initialFiles.get(file)!;
         const current = yield* fs.lstat(file);
         if (
           current.type !== 'File' ||
@@ -977,6 +1028,7 @@ export const loadJavaPreparedModel = Effect.fn('semantic.loadJavaPreparedModel')
       yield* verifyInventory;
       for (const [file, pinned] of expected) {
         yield* verifyFile(file);
+        if (windowsModel && file === selected.metadataFile) continue;
         if (
           (yield* boundedFileDigest(file, file === selected.metadataFile ? 256 * 1024 : 64 * 1024 * 1024)) !==
           pinned.digest

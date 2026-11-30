@@ -113,11 +113,13 @@ import {
 import {makePythonSession} from './providers/python.js';
 import {makePythonProject, PythonEnvironment, pythonScratchRoot} from './providers/python_project.js';
 import {makeJavaAnalysis, verifyJavaOutputDirectories} from './providers/java.js';
+import {verifyWindowsJavaDirectory} from './providers/java_windows_storage.js';
 import {
   javaRuntimeQualification,
   javaRuntimePinsForHost,
-  javaRuntimeSetupAction,
+  javaRuntimeRequirementsForHost,
   makeJavaRuntime,
+  provisionJavaAnalysisDirectory,
 } from './providers/java_runtime.js';
 import {makeGoProject, makeGoSession, goProviderVersion, goRuntimePinsForHost, goScratchRoot} from './providers/go.js';
 import * as Rust from './providers/rust.js';
@@ -159,8 +161,10 @@ const verifyJavaCoordinatorDirectory = Effect.fn('semantic.verifyJavaCoordinator
     return yield* LspFault.make({code: 'prerequisite'});
   if (yield* fs.exists(directory)) {
     const info = yield* fs.stat(directory);
-    if ((yield* fs.realPath(directory)) !== directory || info.type !== 'Directory' || info.mode & 0o077)
+    if ((yield* fs.realPath(directory)) !== directory || info.type !== 'Directory')
       return yield* LspFault.make({code: 'prerequisite'});
+    if (runtimePlatform === 'win32') yield* verifyWindowsJavaDirectory(directory);
+    else if (info.mode & 0o077) return yield* LspFault.make({code: 'prerequisite'});
   }
   // Qualify canonical SDK roots before using their spelling to protect any shared write.
   for (const root of [
@@ -174,7 +178,7 @@ const verifyJavaCoordinatorDirectory = Effect.fn('semantic.verifyJavaCoordinator
         component: 'sdk',
         reason: 'incompatible',
         requiredVersion: javaRuntimeQualification.serverVersion,
-        requiredSdkVersion: javaRuntimeQualification.runtimeVersion,
+        requiredSdkVersion: javaRuntimePinsForHost()?.runtimeVersion ?? javaRuntimeQualification.runtimeVersion,
         nextAction: 'Restore canonical qualified Java SDK roots',
       });
   yield* verifyJavaOutputDirectories(
@@ -669,12 +673,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                   candidate.runtimeCandidate.projectJavaHome,
                 ],
               );
-              const parent = path.dirname(javaDirectory);
-              if ((yield* fs.realPath(parent)) !== parent || (yield* fs.stat(parent)).type !== 'Directory')
-                return yield* LspFault.make({code: 'prerequisite'});
-              if (!(yield* fs.exists(javaDirectory))) yield* fs.makeDirectory(javaDirectory, {mode: 0o700});
-              if ((yield* fs.realPath(javaDirectory)) !== javaDirectory || (yield* fs.stat(javaDirectory)).mode & 0o077)
-                return yield* LspFault.make({code: 'prerequisite'});
+              yield* provisionJavaAnalysisDirectory(javaDirectory);
             }
             fixed = {
               ...fixed,
@@ -1124,12 +1123,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           prerequisites: 'host-qualified-candidate',
           ...(id === 'jdtls'
             ? {
-                requirements: {
-                  platform: javaRuntimePinsForHost()?.platform ?? 'unavailable',
-                  runtimeSdk: {language: 'java', version: javaRuntimeQualification.runtimeVersion},
-                  projectSdk: {language: 'java', version: javaRuntimeQualification.projectVersion},
-                  nextAction: javaRuntimeSetupAction,
-                },
+                requirements: javaRuntimeRequirementsForHost(),
                 license: {qualification: 'pending', redistribution: 'release-gated'},
               }
             : {}),

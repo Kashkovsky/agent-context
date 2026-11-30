@@ -541,10 +541,11 @@ export function runtimeCreateWindowsPrivateScratch(
   if (!windows) return fail('unsupported-platform');
   return windows.scratch(name, directories, retainNames);
 }
+/** Windows exclusive creation holds the freshly created name until its returned owner closes. */
 export function runtimeOpenPrivateWriterChild(
   directory: RuntimePrivateWriterDirectory,
   name: string,
-  create: boolean,
+  create: boolean | 'exclusive',
 ): RuntimePrivateWriterDirectory {
   const windows = windowsDirectories.get(directory);
   if (windows) {
@@ -553,6 +554,7 @@ export function runtimeOpenPrivateWriterChild(
     windowsDirectories.set(handle, child);
     return handle;
   }
+  if (create === 'exclusive') return fail('unsupported-platform');
   const state = directoryState(directory);
   const bytes = nameBytes(name);
   if (create) {

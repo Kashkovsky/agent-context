@@ -1099,9 +1099,22 @@ it.skipIf(!windows)(
           const guarded = runtimeCreateWindowsPrivateScratch(facade, 'held-config', ['config'], true);
           const config = path.join(guarded.path, 'config');
           try {
-            expect(() => native.renameSync(guarded.path, guarded.path + '-moved')).toThrow();
-            guarded.close(false);
-            expect(() => native.renameSync(config, config + '-moved')).toThrow();
+            const parent = runtimeOpenPrivateWriterDirectory(config);
+            try {
+              const child = runtimeOpenPrivateWriterChild(parent, 'generated', 'exclusive');
+              try {
+                expect(() => runtimeOpenPrivateWriterChild(parent, 'generated', 'exclusive')).toThrow();
+                expect(() => native.renameSync(guarded.path, guarded.path + '-moved')).toThrow();
+                guarded.close(false);
+                expect(() => native.renameSync(config, config + '-moved')).toThrow();
+                expect(() => native.renameSync(child.path, child.path + '-moved')).toThrow();
+                runtimeAssertPrivateWriterDirectoryCurrent(child);
+              } finally {
+                runtimeClosePrivateWriterDirectory(child);
+              }
+            } finally {
+              runtimeClosePrivateWriterDirectory(parent);
+            }
           } finally {
             guarded.close(true);
           }

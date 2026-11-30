@@ -3396,13 +3396,25 @@ it('selects the pinned platform Java images and refuses unpinned platforms', () 
     });
     expect(muslArm64?.runtimeSdkDigest).not.toBe(gnuArm64?.runtimeSdkDigest);
     expect(muslArm64?.projectSdkDigest).not.toBe(gnuArm64?.projectSdkDigest);
-    for (const target of [
-      'linux-x64-baseline',
-      'linux-x64-baseline-musl',
-      'windows-arm64',
-      'windows-x64-baseline',
-      undefined,
-    ]) {
+    selected.mockReturnValue('windows-arm64');
+    const windowsArm64 = javaRuntime.javaRuntimePinsForHost();
+    selected.mockReturnValue('windows-x64-baseline');
+    const windowsX64 = javaRuntime.javaRuntimePinsForHost();
+    for (const [platform, pins] of [
+      ['windows-arm64', windowsArm64],
+      ['windows-x64-baseline', windowsX64],
+    ] as const) {
+      expect(pins).toMatchObject({
+        platform,
+        configurationDirectory: 'config_win',
+        serverVersion: javaRuntimeQualification.serverVersion,
+        runtimeVersion: '25.0.5.1+2',
+        projectVersion: '21.0.13.1+2',
+      });
+    }
+    expect(windowsArm64?.runtimeExecutableDigest).not.toBe(windowsX64?.runtimeExecutableDigest);
+    expect(windowsArm64?.projectExecutableDigest).not.toBe(windowsX64?.projectExecutableDigest);
+    for (const target of ['linux-x64-baseline', 'linux-x64-baseline-musl', undefined]) {
       selected.mockReturnValue(target);
       expect(javaRuntime.javaRuntimePinsForHost()).toBeUndefined();
     }

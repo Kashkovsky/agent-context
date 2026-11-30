@@ -4,6 +4,7 @@ import * as EffectString from 'effect/String';
 import {Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {Digest, Identifier} from '@threadnote/semantic/contracts';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {runtimePlatform} from '@threadnote/platform/system';
 import {boundedFileDigest, readBounded, semanticSdkDigest, semanticTreeDigest} from '../fingerprint.js';
 import {LspFault} from '../lsp_transport.js';
 import {wellFormed} from '../provider.js';
@@ -149,12 +150,13 @@ export function javaProjectionMetadata(
     return EffectString.slice('/threadnote-java/'.length)(value);
   };
   const portable = (value: string, absolute: boolean) => {
+    const local = absolute && /^[A-Za-z]:\//u.test(value) ? EffectString.slice(2)(value) : value;
     if (
-      !value ||
-      /[:\\]/u.test(value) ||
-      EffectString.includes('//')(value) ||
-      EffectArray.some(EffectString.split('/')(value), part => part === '.' || part === '..') ||
-      (absolute && (!EffectString.startsWith('/')(value) || EffectString.endsWith('/')(value)))
+      !local ||
+      /[:\\]/u.test(local) ||
+      EffectString.includes('//')(local) ||
+      EffectArray.some(EffectString.split('/')(local), part => part === '.' || part === '..') ||
+      (absolute && (!EffectString.startsWith('/')(local) || EffectString.endsWith('/')(local)))
     )
       throw fail();
     return value;
@@ -295,13 +297,21 @@ export function javaPreparedProjection(
       throw fail();
     return value;
   };
+  const windows = /^[A-Za-z]:\\/u.test(fixed.project);
   const absolute = (value: string) => {
+    if (windows) {
+      if (!/^[A-Za-z]:\\/u.test(value) || EffectString.includes('/')(value)) throw fail();
+      const rest = relative(EffectString.replaceAll('\\', '/')(EffectString.slice(3)(value)));
+      return EffectString.slice(0, 2)(value) + '/' + rest;
+    }
     if (!EffectString.startsWith('/')(value)) throw fail();
     relative(EffectString.slice(1)(value));
     return value;
   };
-  absolute(fixed.project);
-  absolute(fixed.javaHome);
+  const physicalProject = absolute(fixed.project);
+  const javaHome = absolute(fixed.javaHome);
+  const sdkLibrary = javaHome + '/lib/jrt-fs.jar';
+  const sdkSources = javaHome + '/lib/src.zip';
   const overlaps = (a: string, b: string) => inside(a, b, '/') || inside(b, a, '/');
   const sources = EffectArray.filter(fixed.rawClasspath, entry => entry.kind === 3);
   if (!sources.length || sources.length > 32 || sources.length !== sourceUris.length) throw fail();
@@ -326,7 +336,7 @@ export function javaPreparedProjection(
     if (binding.path !== entry.path) throw fail();
     try {
       const physical = decodeURIComponent(new URL(binding.uri).pathname);
-      const expected = fixed.project + '/' + entry.path;
+      const expected = (windows ? '/' : '') + physicalProject + '/' + entry.path;
       if (physical !== expected && physical !== expected + '/') throw fail();
     } catch {
       throw fail();
@@ -345,21 +355,17 @@ export function javaPreparedProjection(
       throw fail();
   const libraries = new Set<string>();
   for (const library of fixed.libraries) {
-    absolute(library.file);
-    if (inside(fixed.javaHome, library.file, '/') || libraries.has(library.file)) throw fail();
+    if (inside(javaHome, absolute(library.file), '/') || libraries.has(library.file)) throw fail();
     libraries.add(library.file);
   }
   const transformed = (entry: JavaPreparedModel['rawClasspath'][number], flatten = false) => {
-    const {exists: _exists, output, ...rest} = entry;
+    const {exists: _exists, output, sourceAttachmentPath, ...rest} = entry;
+    const binary = entry.kind === 1 ? absolute(entry.path) : entry.path;
+    const attachment = sourceAttachmentPath === undefined ? undefined : absolute(sourceAttachmentPath);
     // JRE documentation attributes use Java URL.toExternalForm; raw .classpath attributes retain URI text.
     const documentationValue =
-      entry.path === fixed.javaHome + '/lib/jrt-fs.jar'
-        ? EffectString.replace(/^file:\/\/\//u, 'file:/')(documentationUri)
-        : documentationUri;
-    if (entry.sourceAttachmentPath !== undefined) {
-      absolute(entry.sourceAttachmentPath);
-      if (!inside(fixed.javaHome, entry.sourceAttachmentPath, '/')) throw fail();
-    }
+      binary === sdkLibrary ? EffectString.replace(/^file:\/\/\//u, 'file:/')(documentationUri) : documentationUri;
+    if (attachment !== undefined && !inside(javaHome, attachment, '/')) throw fail();
     const names = new Set<string>();
     const attributes: JavaPreparedModel['rawClasspath'][number]['attributes'][number][] = [];
     for (const attr of entry.attributes) {
@@ -392,7 +398,8 @@ export function javaPreparedProjection(
     if (entry.kind !== 3 && (entry.exists !== undefined || output !== undefined)) throw fail();
     return {
       ...rest,
-      path: entry.kind === 3 ? (aliases.get(entry.path) ?? '') : entry.path,
+      path: entry.kind === 3 ? (aliases.get(entry.path) ?? '') : binary,
+      ...(attachment === undefined ? {} : {sourceAttachmentPath: attachment}),
       ...(output === undefined ? {} : {outputPath: '/threadnote-java/output-' + outputs.indexOf(output)}),
       attributes,
     };
@@ -449,12 +456,14 @@ export function javaPreparedProjection(
         kind: 1 as const,
         contentKind: 2 as const,
         combineAccessRules: false,
-        path: fixed.javaHome + '/lib/jrt-fs.jar',
+        path: sdkLibrary,
       };
       if (
-        sourceAttachmentPath !== fixed.javaHome + '/lib/src.zip' ||
+        sourceAttachmentPath === undefined ||
+        absolute(sourceAttachmentPath) !== sdkSources ||
         javaPreparedEntryJson({
           ...sdkFacts,
+          path: absolute(sdkFacts.path),
           attributes: EffectArray.filter(attributes, attr => attr.name !== 'javadoc_location'),
         }) !== javaPreparedEntryJson(expected)
       )
@@ -476,7 +485,7 @@ export function javaPreparedProjection(
       transformed(entry);
       while (cursor < fixed.resolvedClasspath.length) {
         const next = fixed.resolvedClasspath[cursor];
-        if (next.kind !== 1 || explicit.has(next.path) || inside(fixed.javaHome, next.path, '/')) break;
+        if (next.kind !== 1 || explicit.has(next.path) || inside(javaHome, absolute(next.path), '/')) break;
         if (
           !EffectArray.every(entry.attributes, inherited =>
             EffectArray.some(
@@ -573,18 +582,20 @@ export function javaPreparedSourceMember(model: JavaPreparedModel, file: string)
   };
   const pathText = (value: string) =>
     value.length > 0 && value.length <= 8192 && wellFormed(value) && !/[\p{Cc}\uFFFE\uFFFF]/u.test(value);
+  const windows = /^[A-Za-z]:\\/u.test(model.project);
+  const separator = windows ? '\\' : '/';
   if (
     !pathText(file) ||
     !pathText(model.project) ||
-    model.project === '/' ||
-    !EffectString.startsWith('/')(model.project) ||
-    EffectString.endsWith('/')(model.project)
+    (windows ? /[:/]/u.test(EffectString.slice(2)(model.project)) : !EffectString.startsWith('/')(model.project)) ||
+    EffectString.endsWith(separator)(model.project)
   )
     throw fail();
-  if (!EffectString.startsWith(model.project + '/')(file)) return false;
-  const relative = EffectString.slice(model.project.length + 1)(file);
-  const parts = EffectString.split('/')(relative);
-  if (EffectArray.some(parts, part => !part || part === '.' || part === '..')) throw fail();
+  if (!EffectString.startsWith(model.project + separator)(file)) return false;
+  const parts = EffectString.split(separator)(EffectString.slice(model.project.length + 1)(file));
+  if (EffectArray.some(parts, part => !part || part === '.' || part === '..' || (windows && /[:/]/u.test(part))))
+    throw fail();
+  const relative = EffectArray.join(parts, '/');
   if (model.rawClasspath.length > 162 || model.resourceFilters.length > 1) throw fail();
   for (const filter of model.resourceFilters) {
     if (
@@ -822,15 +833,21 @@ export const makeJavaPreparedProject = Effect.fn('semantic.makeJavaPreparedProje
     for (const input of [selected.worktree, selected.javaHome, path.dirname(selected.environment.metadataFile)])
       if (inside(input, selected.privateDirectory, path.sep) || inside(selected.privateDirectory, input, path.sep))
         return yield* fail();
-    const loaded = yield* loadJavaPreparedModel({
-      project: selected.project,
-      worktree: selected.worktree,
-      javaHome: selected.javaHome,
-      metadataFile: selected.environment.metadataFile,
-      metadataDigest: selected.environment.metadataDigest,
-    });
+    const nativeWorkspace =
+      runtimePlatform === 'win32' ? yield* makeJavaWorkspace(selected.privateDirectory, true) : undefined;
+    const loaded = yield* loadJavaPreparedModel(
+      {
+        project: selected.project,
+        worktree: selected.worktree,
+        javaHome: selected.javaHome,
+        metadataFile: selected.environment.metadataFile,
+        metadataDigest: selected.environment.metadataDigest,
+      },
+      nativeWorkspace?.windowsStorage?.openModel,
+    );
     const model = loaded.model;
-    const workspace = yield* makeJavaWorkspace(selected.privateDirectory);
+    const workspace = nativeWorkspace ?? (yield* makeJavaWorkspace(selected.privateDirectory));
+    const {windowsStorage} = workspace;
     const directories = new Map<string, FileSystem.File.Info>();
     const sameIdentity = (original: FileSystem.File.Info, current: FileSystem.File.Info) =>
       Option.isSome(original.ino) &&
@@ -853,6 +870,7 @@ export const makeJavaPreparedProject = Effect.fn('semantic.makeJavaPreparedProje
     const createDirectory = (directory: string) =>
       Effect.gen(function* () {
         yield* verifyDirectories;
+        if (windowsStorage) return yield* windowsStorage.create(directory);
         yield* fs.makeDirectory(directory, {mode: 0o700});
         const current = yield* fs.lstat(directory);
         if (
@@ -888,10 +906,26 @@ export const makeJavaPreparedProject = Effect.fn('semantic.makeJavaPreparedProje
     const outputNames = EffectArray.map(Array.from(outputs), output => path.basename(output));
     for (const output of outputNames) yield* createDirectory(path.join(project, output));
     const artifacts = new Map<string, FileSystem.File.Info>();
-    for (const [name, content] of EffectRecord.toEntries(files)) {
-      yield* verifyDirectories;
-      yield* fs.writeFileString(path.join(project, name), content, {flag: 'wx', mode: 0o600});
-      artifacts.set(path.join(project, name), yield* fs.lstat(path.join(project, name)));
+    const windowsReads = new Map<string, Effect.Effect<Uint8Array, LspFault>>();
+    const entries = EffectRecord.toEntries(files);
+    if (windowsStorage) {
+      const encoder = new TextEncoder();
+      for (const directory of [project, path.join(project, '.settings')]) {
+        const inputs = EffectArray.flatMap(entries, ([name, content]) => {
+          const file = path.join(project, name);
+          return path.dirname(file) === directory
+            ? [{name: path.basename(file), bytes: encoder.encode(content), maximumBytes: 2 * 1024 * 1024}]
+            : [];
+        });
+        const read = yield* windowsStorage.publish(directory, inputs);
+        for (const {name} of inputs) windowsReads.set(path.join(directory, name), read(name));
+      }
+    } else {
+      for (const [name, content] of entries) {
+        yield* verifyDirectories;
+        yield* fs.writeFileString(path.join(project, name), content, {flag: 'wx', mode: 0o600});
+        artifacts.set(path.join(project, name), yield* fs.lstat(path.join(project, name)));
+      }
     }
     const inventories = new Map<string, readonly string[]>([
       [project, ['.project', '.classpath', '.settings', ...outputNames]],
@@ -901,6 +935,11 @@ export const makeJavaPreparedProject = Effect.fn('semantic.makeJavaPreparedProje
     ]);
     const verifyFile = (file: string, content: string) =>
       Effect.gen(function* () {
+        if (windowsStorage) {
+          const read = windowsReads.get(file);
+          if (!read || sha256HexSync(yield* read) !== sha256HexSync(content)) return yield* fail();
+          return;
+        }
         const original = artifacts.get(file)!;
         const current = yield* fs.lstat(file);
         if (
@@ -924,7 +963,8 @@ export const makeJavaPreparedProject = Effect.fn('semantic.makeJavaPreparedProje
     });
     const inspectProjection = Effect.gen(function* () {
       yield* verifyOwnership;
-      for (const [name, content] of EffectRecord.toEntries(files)) {
+      if (windowsStorage) return;
+      for (const [name, content] of entries) {
         const file = path.join(project, name);
         if (sha256HexSync(yield* readBounded(file, 2 * 1024 * 1024)) !== sha256HexSync(content)) return yield* fail();
       }

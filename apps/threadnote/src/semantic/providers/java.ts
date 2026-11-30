@@ -281,7 +281,7 @@ export const makeJavaAnalysis = Effect.fn('semantic.makeJavaAnalysis')(
         javaHome: runtime.projectJavaHome,
         environment: captured.environment,
       });
-      const bundle = yield* materializeJavaDiagnosticBundle(prepared.directory);
+      const bundle = yield* materializeJavaDiagnosticBundle(prepared.directory, prepared.workspace.windowsStorage);
       const diagnosticModel = yield* makeJavaDiagnosticModel({
         project: prepared.project,
         javaHome: runtime.projectJavaHome,

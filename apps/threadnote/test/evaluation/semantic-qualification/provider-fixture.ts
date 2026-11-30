@@ -16,6 +16,14 @@ import {
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {cryptoLayer} from '@threadnote/platform/crypto';
 import {isJsonObject} from '@threadnote/platform/json';
+import {
+  runtimeAssertPrivateWriterDirectoryCurrent,
+  runtimeClosePrivateWriterDirectory,
+  runtimeOpenPrivateWriterChild,
+  runtimeOpenPrivateWriterDirectory,
+  runtimePlatform,
+  runtimePublishPrivateWriterFile,
+} from '@threadnote/platform/system';
 import {createSemanticProposal} from '@threadnote/semantic/proposals';
 import {semanticTreeDigest, semanticSdkDigest} from '../../../src/semantic/fingerprint.js';
 import {
@@ -32,6 +40,7 @@ import {goToolPath} from '../../../src/semantic/providers/go.js';
 import {rustToolPath} from '../../../src/semantic/providers/rust.js';
 import {makeJavaPreparation} from '../../../src/semantic/providers/java.js';
 import {
+  javaExecutable,
   javaRuntimePinsForHost,
   makeJavaPreparationOwners,
   verifyJavaGradleInstallation,
@@ -101,11 +110,11 @@ export const ProviderInputs = Schema.Union([
     serverDirectory: Schema.String,
     serverTreeDigest: digest,
     configurationDigest: digest,
-    runtimeVersion: Schema.Literal('25.0.5+8'),
+    runtimeVersion: Schema.Literals(['25.0.5+8', '25.0.5.1+2']),
     runtimeJavaHome: Schema.String,
     runtimeSdkDigest: digest,
     runtimeExecutableDigest: digest,
-    projectVersion: Schema.Literal('21.0.13+9'),
+    projectVersion: Schema.Literals(['21.0.13+9', '21.0.13.1+2']),
     projectJavaHome: Schema.String,
     projectSdkDigest: digest,
     projectExecutableDigest: digest,
@@ -166,11 +175,13 @@ export async function readProviderInputs(file: string) {
   } else if (input.language === 'java') {
     const pins = javaRuntimePinsForHost();
     assert.ok(pins, 'No reviewed JDT configuration for this native host');
+    assert.equal(input.runtimeVersion, pins.runtimeVersion, 'Reviewed Java runtime SDK version');
+    assert.equal(input.projectVersion, pins.projectVersion, 'Reviewed Java project SDK version');
     for (const [directory, expected, executable, version] of [
       [input.runtimeJavaHome, input.runtimeSdkDigest, input.runtimeExecutableDigest, input.runtimeVersion],
       [input.projectJavaHome, input.projectSdkDigest, input.projectExecutableDigest, input.projectVersion],
     ]) {
-      assert.equal(hash(await readFile(join(directory, 'bin/java'))), executable, 'Pinned Java executable bytes');
+      assert.equal(hash(await readFile(javaExecutable(directory))), executable, 'Pinned Java executable bytes');
       assert.ok(
         EffectString.includes('JAVA_RUNTIME_VERSION="' + version + '-LTS"')(
           await readFile(join(directory, 'release'), 'utf8'),
@@ -364,7 +375,7 @@ export async function providerCatalog(
         !inside(directory, artifacts) && !inside(artifacts, directory),
         'Separate private Java model artifacts',
       );
-    await mkdir(artifacts, {mode: 0o700});
+    if (runtimePlatform !== 'win32' || input.gradle) await mkdir(artifacts, {mode: 0o700});
     if (input.gradle) {
       assert.ok(
         javaAuthority &&
@@ -642,16 +653,35 @@ export async function providerCatalog(
     };
     const text = javaPreparedModelJson(model);
     const metadataFile = join(artifacts, 'model.json');
-    await writeFile(metadataFile, text, {mode: 0o600, flag: 'wx'});
+    if (runtimePlatform === 'win32') {
+      const parent = runtimeOpenPrivateWriterDirectory(scratch);
+      try {
+        const directory = runtimeOpenPrivateWriterChild(parent, 'java-artifacts', 'exclusive');
+        try {
+          const published = runtimePublishPrivateWriterFile(directory, 'model.json', new TextEncoder().encode(text), {
+            mode: 'exclusive',
+            nonce: hash(metadataFile),
+            assertCurrentSync: () => runtimeAssertPrivateWriterDirectoryCurrent(directory),
+          });
+          assert.equal(published.status, 'published', 'Protected Windows Java model publication');
+        } finally {
+          runtimeClosePrivateWriterDirectory(directory);
+        }
+      } finally {
+        runtimeClosePrivateWriterDirectory(parent);
+      }
+    } else await writeFile(metadataFile, text, {mode: 0o600, flag: 'wx'});
     const environment = {id: 'p11-synthetic-java-environment', metadataFile, metadataDigest: hash(text)};
     await Effect.runPromise(
-      loadJavaPreparedModel({
-        metadataFile,
-        metadataDigest: environment.metadataDigest,
-        project,
-        worktree: project,
-        javaHome: input.projectJavaHome,
-      }).pipe(
+      Effect.scoped(
+        loadJavaPreparedModel({
+          metadataFile,
+          metadataDigest: environment.metadataDigest,
+          project,
+          worktree: project,
+          javaHome: input.projectJavaHome,
+        }),
+      ).pipe(
         // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Standalone private-file Promise boundary validates its sealed model with narrow services.
         Effect.provide(Layer.merge(BunServices.layer, cryptoLayer)),
       ),

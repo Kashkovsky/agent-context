@@ -7,6 +7,7 @@ import {boundedFileDigest} from '../fingerprint.js';
 import {LspFault, type LspClient} from '../lsp_transport.js';
 import {SemanticRange, validRange, wellFormed, type LspDiagnosticRequest} from '../provider.js';
 import {javaDiagnosticBundle} from './java_diagnostics_bundle.js';
+import type {WindowsJavaStorage} from './java_windows_storage.js';
 import {
   JavaSnapshotHeader,
   assertJavaSnapshotHeader,
@@ -117,6 +118,7 @@ export const requestJavaTypeDefinition = (
 /** Exact embedded host bundle in the already-admitted private Java directory; no repository bundle discovery. */
 export const materializeJavaDiagnosticBundle = Effect.fn('semantic.materializeJavaDiagnosticBundle')(function* (
   directory: string,
+  windowsStorage?: WindowsJavaStorage,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -125,7 +127,7 @@ export const materializeJavaDiagnosticBundle = Effect.fn('semantic.materializeJa
     path.resolve(directory) !== directory ||
     (yield* fs.realPath(directory)) !== directory ||
     (yield* fs.stat(directory)).type !== 'Directory' ||
-    (yield* fs.stat(directory)).mode & 0o077
+    (!windowsStorage && !!((yield* fs.stat(directory)).mode & 0o077))
   )
     return yield* prerequisite();
   const file = path.join(directory, javaDiagnosticBundle.jarSha256 + '.jar');
@@ -134,6 +136,17 @@ export const materializeJavaDiagnosticBundle = Effect.fn('semantic.materializeJa
   );
   if (bytes.length > 128 * 1024 || sha256HexSync(bytes) !== javaDiagnosticBundle.jarSha256)
     return yield* prerequisite();
+  if (windowsStorage) {
+    const name = path.basename(file);
+    const read = yield* windowsStorage.publish(directory, [{name, bytes, maximumBytes: 128 * 1024}]);
+    const verify = read(name).pipe(
+      Effect.flatMap(contents =>
+        sha256HexSync(contents) === javaDiagnosticBundle.jarSha256 ? Effect.void : prerequisite(),
+      ),
+    );
+    yield* verify;
+    return {file, verify, jarSha256: javaDiagnosticBundle.jarSha256};
+  }
   if (!(yield* fs.exists(file))) yield* fs.writeFile(file, bytes, {flag: 'wx', mode: 0o400});
   const verify = Effect.gen(function* () {
     if (

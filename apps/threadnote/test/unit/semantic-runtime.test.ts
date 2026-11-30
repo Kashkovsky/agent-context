@@ -1106,12 +1106,15 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
         const f = yield* javaCoordinatorFixture();
         const coordinator = yield* f.make();
         const first = yield* coordinator.status;
+        const pins = javaRuntime.javaRuntimePinsForHost();
+        const runtimeVersion = pins?.runtimeVersion ?? '25.0.5+8';
+        const projectVersion = pins?.projectVersion ?? '21.0.13+9';
         const expected = {
-          platform: javaRuntime.javaRuntimePinsForHost()?.platform ?? 'unavailable',
-          runtimeSdk: {language: 'java', version: '25.0.5+8'},
-          projectSdk: {language: 'java', version: '21.0.13+9'},
+          platform: pins?.platform ?? 'unavailable',
+          runtimeSdk: {language: 'java', version: runtimeVersion},
+          projectSdk: {language: 'java', version: projectVersion},
           nextAction: expect.stringContaining(
-            'server Java 25.0.5+8 and separate project Java 21.0.13+9 SDKs with their qualified full-tree digests',
+            `server Java ${runtimeVersion} and separate project Java ${projectVersion} SDKs with their qualified full-tree digests`,
           ),
         };
         expect(first).toMatchObject({

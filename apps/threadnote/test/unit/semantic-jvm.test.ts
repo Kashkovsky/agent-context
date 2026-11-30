@@ -673,6 +673,37 @@ describe('Java prepared project boundary', () => {
     expect(javaPreparedProjection(model, bindings, documentationUri)).toEqual(projected);
   });
 
+  it('projects local Windows drive paths and preserves source membership', () => {
+    const {model, bindings} = preparedFixture();
+    const native = (path: string) => 'C:' + EffectString.replaceAll('/', '\\')(path);
+    const entryPaths = (entry: JavaPreparedModel['rawClasspath'][number]) => ({
+      ...entry,
+      path: entry.kind === 1 ? native(entry.path) : entry.path,
+      ...(entry.sourceAttachmentPath === undefined ? {} : {sourceAttachmentPath: native(entry.sourceAttachmentPath)}),
+    });
+    const selected = {
+      ...model,
+      project: native(model.project),
+      worktree: native(model.worktree),
+      javaHome: native(model.javaHome),
+      rawClasspath: EffectArray.map(model.rawClasspath, entryPaths),
+      resolvedClasspath: EffectArray.map(model.resolvedClasspath, entryPaths),
+      libraries: EffectArray.map(model.libraries, library => ({...library, file: native(library.file)})),
+    };
+    const sourceUris = EffectArray.map(bindings, binding => ({
+      ...binding,
+      uri: EffectString.replace('file:///', 'file:///C:/')(binding.uri),
+    }));
+    const documentation = 'file:///C:/private/empty-docs/';
+    const projected = javaPreparedProjection(selected, sourceUris, documentation);
+    expect(projected.image.resolvedClasspath[3].path).toBe('C:' + model.resolvedClasspath[3].path);
+    expect(projected.metadata['.classpath']).toContain('path="C:' + model.libraries[0].file + '"');
+    expect(javaPreparedSourceMember(selected, native('/original/src/main/java/Main.java'))).toBe(true);
+    expect(javaPreparedSourceMember(selected, native('/original-copy/src/main/java/Main.java'))).toBe(false);
+    expect(() => javaPreparedSourceMember(selected, native('/original/src/main/java/../Main.java'))).toThrow();
+    expect(() => javaPreparedProjection(selected, bindings, documentation)).toThrow();
+  });
+
   it('distinguishes SDK Java URL documentation spelling from raw classpath URI spelling', () => {
     for (const documentationUri of ['file:///private/empty-docs/', 'file:///private/encoded%20%C3%A9%F0%90%90%80/']) {
       const {model, bindings} = preparedFixture();

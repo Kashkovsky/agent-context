@@ -17,6 +17,7 @@ import {
   type WireStop,
 } from '../lsp_transport.js';
 import {SemanticJavaRuntimeVerifier, SemanticSetupFault, wellFormed} from '../provider.js';
+import {makeWindowsJavaStorage, verifyWindowsJavaDirectory} from './java_windows_storage.js';
 import {
   JavaPreparationGradle,
   javaGradleOwnedImport,
@@ -221,6 +222,86 @@ const javaRuntimePlatformArtifacts: Readonly<Record<string, unknown>> = Object.f
     },
     productionQualified: false,
   },
+  'windows-x64-baseline': {
+    status: 'candidate-artifacts-verified',
+    artifacts: [
+      javaRuntimeProviderArtifact,
+      {
+        role: 'runtime-sdk',
+        version: '25.0.5.1+2',
+        url: 'https://download.visualstudio.microsoft.com/download/pr/b06e42d9-c16f-439b-b399-bd37144ef051/cea72822a5cf5535da447377d52f9da7/microsoft-jdk-25.0.5.1-windows-x64.zip',
+        archiveSha256: '0c5f4cbd780990d48727d7b65a7be042936548938b286587748f1c71415cf8ee',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/microsoft/openjdk-jdk25u/release/jdk-25.0.5.1_2/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+      {
+        role: 'project-sdk',
+        version: '21.0.13.1+2',
+        url: 'https://download.visualstudio.microsoft.com/download/pr/8655481c-e073-4a0f-9299-24a100f77097/b06c72832c1cb5c16bd85a1fba2c309d/microsoft-jdk-21.0.13.1-windows-x64.zip',
+        archiveSha256: '206e1fff36e6651cf3317901f185b66e755b4a4cbac916260b3595444deb5452',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/microsoft/openjdk-jdk21u/release/jdk-21.0.13.1_2/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+    ],
+    runtimePins: {
+      serverTreeDigest: javaRuntimeQualification.serverTreeDigest,
+      configurationDirectory: 'config_win',
+      configurationDigest: 'e196936a778103c6c5ffecf130f83ee964bfd33580c39ea5270d223e4ea69ac2',
+      runtimeSdkDigest: '517ca00cdd2da1e4179e5de0e92ff483f5f2e4beae46a055e7fea838d47597e0',
+      runtimeExecutableDigest: '05401753383b91f21af9b766d894b245e28dde7211eee91ae570fbc5de26677a',
+      projectSdkDigest: '1ba22bebdf2003eb7d972f338293120f17568516d776996ee14824e4eb0a1056',
+      projectExecutableDigest: '0a3e449ccda6d2608b8adecc37bf3252a5791a6588c28897bf60fc3aa94b5410',
+    },
+    productionQualified: false,
+  },
+  'windows-arm64': {
+    status: 'candidate-artifacts-verified',
+    artifacts: [
+      javaRuntimeProviderArtifact,
+      {
+        role: 'runtime-sdk',
+        version: '25.0.5.1+2',
+        url: 'https://download.visualstudio.microsoft.com/download/pr/b06e42d9-c16f-439b-b399-bd37144ef051/26dca4ea7402509840edf0f7b4233963/microsoft-jdk-25.0.5.1-windows-aarch64.zip',
+        archiveSha256: '7d1489ade6ba540211efe5a288c73e8315584d5023da1d2a341428ad15640c9c',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/microsoft/openjdk-jdk25u/release/jdk-25.0.5.1_2/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+      {
+        role: 'project-sdk',
+        version: '21.0.13.1+2',
+        url: 'https://download.visualstudio.microsoft.com/download/pr/8655481c-e073-4a0f-9299-24a100f77097/623bab66c9ef9833fc352762ae9e09cf/microsoft-jdk-21.0.13.1-windows-aarch64.zip',
+        archiveSha256: '3545c14d3706dbea3165e8ab9bcc157f62ebed0da917b984cc02f577597ec991',
+        licenseEvidence: [
+          {
+            url: 'https://raw.githubusercontent.com/microsoft/openjdk-jdk21u/release/jdk-21.0.13.1_2/LICENSE',
+            sha256: '4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726',
+          },
+        ],
+      },
+    ],
+    runtimePins: {
+      serverTreeDigest: javaRuntimeQualification.serverTreeDigest,
+      configurationDirectory: 'config_win',
+      configurationDigest: 'e196936a778103c6c5ffecf130f83ee964bfd33580c39ea5270d223e4ea69ac2',
+      runtimeSdkDigest: '310e1545766e70735569212b0ac8566acc83dcda2877ff5318dcc2e3c1d4b86b',
+      runtimeExecutableDigest: '210675a848722c5b5bedf1f677e3a4c3d8c3dfdddddbc4d276d8d64273a772ec',
+      projectSdkDigest: '310fd01f54ec38f2066c87c947de366b6b0ac8177787c316d57267d501eb5549',
+      projectExecutableDigest: '6b0425c3a3376133d2d1740cb0b6208853031aecd99311c4a586dacc32a09b36',
+    },
+    productionQualified: false,
+  },
 });
 /** Decode one reviewed source pin image without granting any process or writer capability. */
 export function selectJavaRuntimePlatformPins(platform: string | undefined, candidate: unknown) {
@@ -271,35 +352,68 @@ export function javaRuntimePinsForHost() {
 }
 export const isCurrentJavaRuntimePlatform = (platform: string) =>
   Schema.is(JavaRuntimePlatform)(platform) && runtimeNativePlatformTarget() === platform;
-const javaExecutable = (home: string) =>
+export const javaExecutable = (home: string) =>
   platformPathFor(runtimePlatform).join(home, 'bin', runtimePlatform === 'win32' ? 'java.exe' : 'java');
-export const javaRuntimeSetupAction = `Configure the host-approved JDT LS ${javaRuntimeQualification.serverVersion}, server Java ${javaRuntimeQualification.runtimeVersion} and separate project Java ${javaRuntimeQualification.projectVersion} SDKs with their qualified full-tree digests; platform-specific archive, license, complete-tree and executable pins are required for this experimental profile`;
+const javaRuntimeSetupAction = (versions = javaRuntimePinsForHost() ?? javaRuntimeQualification) =>
+  `Configure the host-approved JDT LS ${javaRuntimeQualification.serverVersion}, server Java ${versions.runtimeVersion} and separate project Java ${versions.projectVersion} SDKs with their qualified full-tree digests; platform-specific archive, license, complete-tree and executable pins are required for this experimental profile`;
+export function javaRuntimeRequirementsForHost() {
+  const pins = javaRuntimePinsForHost();
+  const versions = pins ?? javaRuntimeQualification;
+  return {
+    platform: pins?.platform ?? 'unavailable',
+    runtimeSdk: {language: 'java' as const, version: versions.runtimeVersion},
+    projectSdk: {language: 'java' as const, version: versions.projectVersion},
+    nextAction: javaRuntimeSetupAction(versions),
+  };
+}
 const fail = () => LspFault.make({code: 'prerequisite'});
-const setupFault = (component: 'provider' | 'runtime' | 'project', reason: SemanticSetupFault['reason']) =>
-  SemanticSetupFault.make({
+const setupFault = (component: 'provider' | 'runtime' | 'project', reason: SemanticSetupFault['reason']) => {
+  const versions = javaRuntimePinsForHost() ?? javaRuntimeQualification;
+  return SemanticSetupFault.make({
     providerId: 'jdtls',
     component: component === 'provider' ? 'provider' : 'sdk',
     reason,
     requiredVersion: javaRuntimeQualification.serverVersion,
-    requiredSdkVersion:
-      component === 'project' ? javaRuntimeQualification.projectVersion : javaRuntimeQualification.runtimeVersion,
-    nextAction: javaRuntimeSetupAction,
+    requiredSdkVersion: component === 'project' ? versions.projectVersion : versions.runtimeVersion,
+    nextAction: javaRuntimeSetupAction(versions),
   });
+};
+export const provisionJavaAnalysisDirectory = Effect.fn('semantic.provisionJavaAnalysisDirectory')(function* (
+  directory: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const parent = path.dirname(directory);
+  if ((yield* fs.realPath(parent)) !== parent || (yield* fs.stat(parent)).type !== 'Directory') return yield* fail();
+  if (runtimePlatform === 'win32') return yield* verifyWindowsJavaDirectory(directory, true);
+  if (!(yield* fs.exists(directory))) yield* fs.makeDirectory(directory, {mode: 0o700});
+  if ((yield* fs.realPath(directory)) !== directory || (yield* fs.stat(directory)).mode & 0o077) return yield* fail();
+});
 const inside = (root: string, file: string, separator: string) =>
   root === file || EffectString.startsWith(root + separator)(file);
 
 /** One cleanup owner for a Java project/copy and its runtime. An unconfirmed process keeps the entire tree. */
-export const makeJavaWorkspace = Effect.fn('semantic.makeJavaWorkspace')(function* (parent: string) {
+export const makeJavaWorkspace = Effect.fn('semantic.makeJavaWorkspace')(function* (
+  parent: string,
+  windowsAnalysis = false,
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   if (!path.isAbsolute(parent) || path.resolve(parent) !== parent || (yield* fs.realPath(parent)) !== parent)
     return yield* fail();
-  const parentInfo = yield* fs.stat(parent);
-  if (parentInfo.type !== 'Directory' || parentInfo.mode & 0o077) return yield* fail();
-  const directory = yield* fs.makeTempDirectory({directory: parent, prefix: 'java-'});
-  const original = yield* fs.stat(directory);
+  if (runtimePlatform === 'win32' && !windowsAnalysis) return yield* fail();
   let state: 'unused' | 'held' | 'drained' | 'closing' | 'disposed' | 'unknown' = 'unused';
   let invalid = false;
+  const windowsStorage =
+    runtimePlatform === 'win32'
+      ? yield* makeWindowsJavaStorage(parent, () => state === 'unused' && !invalid)
+      : undefined;
+  if (!windowsStorage) {
+    const parentInfo = yield* fs.stat(parent);
+    if (parentInfo.type !== 'Directory' || parentInfo.mode & 0o077) return yield* fail();
+  }
+  const directory = windowsStorage?.directory ?? (yield* fs.makeTempDirectory({directory: parent, prefix: 'java-'}));
+  const original = windowsStorage ? undefined : yield* fs.stat(directory);
   const inputs: {file: string; digest: string; identity: FileSystem.File.Info}[] = [];
   const verifyInput = Effect.fn('semantic.verifyJavaDisposableInput')(function* (input: (typeof inputs)[number]) {
     const current = yield* fs.lstat(input.file);
@@ -321,6 +435,8 @@ export const makeJavaWorkspace = Effect.fn('semantic.makeJavaWorkspace')(functio
   });
   const verifyDirectory = Effect.gen(function* () {
     if (invalid) return yield* fail();
+    if (windowsStorage) return yield* windowsStorage.verify;
+    if (!original) return yield* fail();
     const current = yield* fs.stat(directory);
     if (
       (yield* fs.realPath(directory)) !== directory ||
@@ -361,10 +477,16 @@ export const makeJavaWorkspace = Effect.fn('semantic.makeJavaWorkspace')(functio
       state = 'closing';
       if (retained) {
         state = 'unknown';
+        // The original Job may still open native model, projection, config and bundle names.
         return Effect.void;
       }
       return verifyLive.pipe(
-        Effect.andThen(fs.remove(directory, {recursive: true})),
+        Effect.andThen(
+          Effect.gen(function* () {
+            if (windowsStorage) yield* windowsStorage.close;
+            else yield* fs.remove(directory, {recursive: true});
+          }),
+        ),
         Effect.andThen(
           Effect.sync(() => {
             state = 'disposed';
@@ -380,6 +502,7 @@ export const makeJavaWorkspace = Effect.fn('semantic.makeJavaWorkspace')(functio
   );
   return {
     directory,
+    ...(windowsStorage ? {windowsStorage} : {}),
     verify,
     /** Only this owner's successful removal can establish disposal; absence is never a receipt. */
     verifyDisposed: Effect.suspend(() => (state === 'disposed' && !invalid ? Effect.void : fail())),
@@ -1187,7 +1310,11 @@ export const makeJavaRuntime = Effect.fn('semantic.makeJavaRuntime')(
         )
           return yield* fail();
         const boundary = mode === 'preparation' ? yield* makeJavaMavenBoundary(options.workspace) : undefined;
-        const root = yield* fs.makeTempDirectory({directory: privateDirectory, prefix: 'jdt-'});
+        const windowsStorage = options.workspace.windowsStorage;
+        const root = windowsStorage
+          ? path.join(privateDirectory, 'jdt')
+          : yield* fs.makeTempDirectory({directory: privateDirectory, prefix: 'jdt-'});
+        if (windowsStorage) yield* windowsStorage.create(root);
         yield* directory(root);
         const launched: {started: boolean; held: boolean; wire: LspWire | undefined} = {
           started: false,
@@ -1222,8 +1349,11 @@ export const makeJavaRuntime = Effect.fn('semantic.makeJavaRuntime')(
             if (provider) yield* options.workspace.confirmDrained(yield* provider);
           }).pipe(Effect.orDie),
         );
-        for (const name of ['home', 'm2', 'configuration', 'data', 'tmp', 'gradle'])
-          yield* fs.makeDirectory(path.join(root, name), {mode: 0o700});
+        for (const name of ['home', 'm2', 'configuration', 'data', 'tmp', 'gradle']) {
+          const child = path.join(root, name);
+          if (windowsStorage) yield* windowsStorage.create(child);
+          else yield* fs.makeDirectory(child, {mode: 0o700});
+        }
         if (mode === 'preparation' && build === 'gradle') {
           yield* Effect.uninterruptible(
             options.workspace.hold.pipe(
@@ -1253,7 +1383,7 @@ export const makeJavaRuntime = Effect.fn('semantic.makeJavaRuntime')(
           mode === 'preparation' && build === 'maven'
             ? yield* materializeJavaMavenConfiguration(root, selected.projectJavaHome)
             : undefined;
-        const verifyLaunch = verify.pipe(
+        let verifyLaunch = verify.pipe(
           Effect.andThen(boundary?.verify ?? Effect.void),
           Effect.andThen(mavenConfiguration?.verify ?? Effect.void),
           Effect.andThen(preparation?.verifyPreparation ?? Effect.void),
@@ -1274,13 +1404,30 @@ export const makeJavaRuntime = Effect.fn('semantic.makeJavaRuntime')(
                   : []),
               ]
             : [];
-        const configuration = yield* materializeJavaRuntimeConfiguration(
-          yield* readBounded(path.join(selected.serverDirectory, pins.configurationDirectory, 'config.ini'), 16 * 1024),
-          path.join(root, 'configuration'),
-          pins.configurationDigest,
+        const configuration = path.join(root, 'configuration');
+        const configurationBytes = yield* readBounded(
+          path.join(selected.serverDirectory, pins.configurationDirectory, 'config.ini'),
+          16 * 1024,
         );
-        yield* verifyLaunch;
-        if ((yield* boundedFileDigest(configuration, 16 * 1024)) !== pins.configurationDigest) return yield* fail();
+        if (windowsStorage) {
+          if (sha256HexSync(configurationBytes) !== pins.configurationDigest) return yield* fail();
+          const read = yield* windowsStorage.publish(configuration, [
+            {name: 'config.ini', bytes: configurationBytes, maximumBytes: 16 * 1024},
+          ]);
+          verifyLaunch = verifyLaunch.pipe(
+            Effect.andThen(read('config.ini')),
+            Effect.flatMap(bytes => (sha256HexSync(bytes) === pins.configurationDigest ? Effect.void : fail())),
+          );
+          yield* verifyLaunch;
+        } else {
+          const file = yield* materializeJavaRuntimeConfiguration(
+            configurationBytes,
+            configuration,
+            pins.configurationDigest,
+          );
+          yield* verifyLaunch;
+          if ((yield* boundedFileDigest(file, 16 * 1024)) !== pins.configurationDigest) return yield* fail();
+        }
         if (inputs) yield* verifyJavaPreparationInputs(inputs, {...options, build: build!});
         if (!launched.held)
           yield* Effect.uninterruptible(
