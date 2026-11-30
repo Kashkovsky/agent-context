@@ -64,6 +64,14 @@ const linuxArm64MuslRustRuntimePins = Object.freeze({
   cargoExecutableDigest: '5c5889213da0b609180454ac680cd9a48ce2c13b14717c1c023a4a1db0d84a95',
   sdkTreeDigest: '92faa7fad16df9fe328c0b040752355306d7f99c4226625acc875df88d01789f',
 });
+// Official x64 musl analyzer and Rust 1.99.1 SDK. Native writer qualification is pending.
+const linuxX64MuslRustRuntimePins = Object.freeze({
+  provider: 'rust-analyzer' as const,
+  providerExecutableDigest: '6ff9814d022e03a5dcf889d7588d10546f2c8c2b730226e21726985f67e17fe0',
+  rustcExecutableDigest: '3a8e9bc790160cb2e6f85b157c56f59b6aa920def6baa12d4ff28db7be796fb4',
+  cargoExecutableDigest: '3e758149a1a738c2098256cf9e5c47eab3ff9ffae8b2fa90805cad96113d0773',
+  sdkTreeDigest: 'eec1d4cb929f8282c9d1ae5f1adaf170d007e71ec3c17992a6e89af4d1980c28',
+});
 // Official Rust 1.99.1 portable SDKs and rust-analyzer release bytes. Native writer qualification is pending.
 const windowsX64RustRuntimePins = Object.freeze({
   provider: 'rust-analyzer' as const,
@@ -86,6 +94,7 @@ export function rustRuntimePinsForHost() {
   if (target === 'windows-arm64') return windowsArm64RustRuntimePins;
   if (target === 'linux-arm64') return linuxArm64RustRuntimePins;
   if (target === 'linux-arm64-musl') return linuxArm64MuslRustRuntimePins;
+  if (target === 'linux-x64-baseline-musl') return linuxX64MuslRustRuntimePins;
   return target === 'darwin-arm64' ? darwinArm64RustRuntimePins : undefined;
 }
 const fail = () => LspFault.make({code: 'prerequisite'});
@@ -462,6 +471,9 @@ export const makeRustSession = Effect.fn('semantic.makeRustSession')(function* (
     readonly initializationOptions: Schema.Json;
   },
 ) {
+  // This exact upstream musl analyzer omits Git metadata from its LSP version.
+  const serverVersion =
+    rustRuntimePinsForHost() === linuxX64MuslRustRuntimePins ? '0.3.3097-standalone' : rustProviderVersion;
   let status: typeof Status.Type | undefined;
   let wake = Deferred.makeUnsafe<void>();
   const quiet = Effect.gen(function* () {
@@ -478,7 +490,7 @@ export const makeRustSession = Effect.fn('semantic.makeRustSession')(function* (
       pullDiagnostics: true,
       codeActionKinds: ['', 'quickfix', 'refactor'],
       workspaceName: 'semantic-rust-project',
-      acceptsServer: server => server?.name === 'rust-analyzer' && server.version === rustProviderVersion,
+      acceptsServer: server => server?.name === 'rust-analyzer' && server.version === serverVersion,
       initializationOptions: options.initializationOptions,
       experimentalCapabilities: {serverStatusNotification: true},
       receive: (method, params) => {

@@ -127,12 +127,26 @@ export const typeScriptConfigurationHasExtendsCycle = Effect.fn('semantic.typeSc
   },
 );
 
+interface RustSdkDriver {
+  readonly path: string;
+  readonly bytes: number;
+  readonly sha256?: string;
+}
+const rustSdkDrivers: Readonly<Record<string, RustSdkDriver | undefined>> = {
+  'linux-arm64-musl': {path: 'lib/librustc_driver-1681c94ed593ebbc.so', bytes: 297_151_936},
+  'linux-x64-baseline-musl': {
+    path: 'lib/librustc_driver-a656f903fc971be6.so',
+    bytes: 303_334_856,
+    sha256: '7790586c70c36444abd0c607c172e877890ff5fb4d665cef52bb6189daa8ca77',
+  },
+};
+
 /** Bounded conservative pilot invalidation. No build/config code is evaluated to compute this basis. */
 const treeDigest = Effect.fn('semantic.treeDigest')(function* (
   root: string,
   projectConfiguration: boolean,
   sdk: boolean,
-  allowArm64MuslRustDriver = false,
+  rustSdkDriver?: RustSdkDriver,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -168,7 +182,7 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
           }
           const size = Number(before.size);
           const rustDriver =
-            allowArm64MuslRustDriver && relative === 'lib/librustc_driver-1681c94ed593ebbc.so' && size === 297_151_936;
+            rustSdkDriver?.path === relative && rustSdkDriver.bytes === size ? rustSdkDriver : undefined;
           if (before.type !== 'File' || (!rustDriver && size > (sdk ? 256 : 32) * 1024 * 1024))
             return yield* LspFault.make({code: 'capacity'});
           totalBytes += size;
@@ -180,6 +194,8 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
               )
             : boundedFileDigest(file, size);
           const hash = yield* largeReads && size > 1024 * 1024 ? largeReads.withPermit(read) : read;
+          if (rustDriver?.sha256 !== undefined && hash !== rustDriver.sha256)
+            return yield* LspFault.make({code: 'rejected'});
           if (projectConfiguration && /^(?:tsconfig|jsconfig)(?:\..+)?\.json$/u.test(name))
             yield* validateConfiguration(file);
           const after = yield* fs.stat(file);
@@ -234,4 +250,9 @@ export const semanticTreeDigest = (root: string, projectConfiguration = false) =
   treeDigest(root, projectConfiguration, false);
 /** Fixed host SDK bound; repository requests cannot choose or widen source limits. */
 export const semanticSdkDigest = (root: string, provider?: 'gopls' | 'rust-analyzer') =>
-  treeDigest(root, false, true, provider === 'rust-analyzer' && runtimeNativePlatformTarget() === 'linux-arm64-musl');
+  treeDigest(
+    root,
+    false,
+    true,
+    provider === 'rust-analyzer' ? rustSdkDrivers[runtimeNativePlatformTarget() ?? ''] : undefined,
+  );

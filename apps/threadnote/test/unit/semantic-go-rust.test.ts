@@ -430,6 +430,47 @@ describe('host SDK integrity bounds', () => {
       expect(rejected).toBe('capacity');
     }).pipe(Effect.provide(io)),
   );
+  effectIt.effect('streams only the exact x64 musl Rust driver', () => {
+    const target = vi.spyOn(nativePlatform, 'runtimeNativePlatformTarget');
+    const stream = vi.spyOn(nativePlatform, 'runtimeSha256BoundedStableRegularFile');
+    return Effect.gen(function* () {
+      const f = yield* fixture;
+      const lib = f.path.join(f.root, 'lib');
+      const driver = f.path.join(lib, 'librustc_driver-a656f903fc971be6.so');
+      yield* f.fs.makeDirectory(lib);
+      yield* f.fs.writeFileString(driver, 'driver');
+      let size = 303_334_856;
+      const metadata = FileSystem.FileSystem.of({
+        ...f.fs,
+        stat: file =>
+          f.fs.stat(file).pipe(Effect.map(info => (file === driver ? {...info, size: ByteSize.bytes(size)} : info))),
+      });
+      const verify = (root: string, provider: 'gopls' | 'rust-analyzer') =>
+        semanticSdkDigest(root, provider).pipe(Effect.provideService(FileSystem.FileSystem, metadata));
+      target.mockReturnValue('linux-x64-baseline-musl');
+      stream.mockResolvedValueOnce('7790586c70c36444abd0c607c172e877890ff5fb4d665cef52bb6189daa8ca77');
+      expect(yield* verify(f.root, 'rust-analyzer')).toMatch(/^[a-f0-9]{64}$/u);
+      expect(stream).toHaveBeenCalledWith(driver, size, expect.any(AbortSignal));
+      stream.mockResolvedValueOnce(sha256HexSync('other'));
+      expect(yield* verify(f.root, 'rust-analyzer').pipe(Effect.flip)).toMatchObject({code: 'rejected'});
+      expect(yield* verify(f.root, 'gopls').pipe(Effect.flip)).toMatchObject({code: 'capacity'});
+      expect(yield* verify(lib, 'rust-analyzer').pipe(Effect.flip)).toMatchObject({code: 'capacity'});
+      size++;
+      expect(yield* verify(f.root, 'rust-analyzer').pipe(Effect.flip)).toMatchObject({code: 'capacity'});
+      size--;
+      target.mockReturnValue('linux-x64-baseline');
+      expect(yield* verify(f.root, 'rust-analyzer').pipe(Effect.flip)).toMatchObject({code: 'capacity'});
+      expect(stream).toHaveBeenCalledTimes(2);
+    }).pipe(
+      Effect.provide(io),
+      Effect.ensuring(
+        Effect.sync(() => {
+          stream.mockRestore();
+          target.mockRestore();
+        }),
+      ),
+    );
+  });
   effectIt.effect('interrupts an in-flight SDK hash and permits a clean restart without changing the SDK', () =>
     Effect.gen(function* () {
       const f = yield* fixture;
@@ -2033,6 +2074,16 @@ it('uses native Windows paths and selects each Go and Rust host pin', () => {
       cargoExecutableDigest: '619be0e44ade112caf096d56f6e19c85a6316a8982696d4146fb9ee04d9a6311',
       sdkTreeDigest: '49a5952c32fe71daddd5038255bfecd00d28acbf9bb48dd0bfe1471353bfc4be',
     });
+    target.mockReturnValue('linux-x64-baseline-musl');
+    expect(rustRuntimePinsForHost()).toEqual({
+      provider: 'rust-analyzer',
+      providerExecutableDigest: '6ff9814d022e03a5dcf889d7588d10546f2c8c2b730226e21726985f67e17fe0',
+      rustcExecutableDigest: '3a8e9bc790160cb2e6f85b157c56f59b6aa920def6baa12d4ff28db7be796fb4',
+      cargoExecutableDigest: '3e758149a1a738c2098256cf9e5c47eab3ff9ffae8b2fa90805cad96113d0773',
+      sdkTreeDigest: 'eec1d4cb929f8282c9d1ae5f1adaf170d007e71ec3c17992a6e89af4d1980c28',
+    });
+    target.mockReturnValue('linux-x64-baseline');
+    expect(rustRuntimePinsForHost()).toBeUndefined();
   } finally {
     target.mockRestore();
   }
