@@ -52,6 +52,10 @@ import {
   rustRuntimePinsForHost,
 } from '../../src/semantic/providers/rust.js';
 import {TestCommandExecutorLayer, TestSystemInfoLayer} from '../helpers/system-layer.js';
+const rustWireVersion = () =>
+  nativePlatform.runtimeNativePlatformTarget() === 'linux-x64-baseline-musl'
+    ? '0.3.3097-standalone'
+    : rustProviderVersion;
 const io = Layer.merge(BunServices.layer, cryptoLayer);
 const commands = TestCommandExecutorLayer.pipe(Layer.provide(Layer.merge(io, TestSystemInfoLayer)));
 const fixture = Effect.gen(function* () {
@@ -893,7 +897,7 @@ effectIt.effect(
         request: method =>
           method === 'initialize'
             ? Effect.succeed({
-                serverInfo: {name: 'rust-analyzer', version: rustProviderVersion},
+                serverInfo: {name: 'rust-analyzer', version: rustWireVersion()},
                 capabilities: {positionEncoding: 'utf-16', documentSymbolProvider: true},
               })
             : method === 'textDocument/documentSymbol'
@@ -948,7 +952,7 @@ const rustDiagnosticFixture = Effect.gen(function* () {
     request: (method, params, milliseconds) =>
       method === 'initialize'
         ? Effect.succeed({
-            serverInfo: {name: 'rust-analyzer', version: rustProviderVersion},
+            serverInfo: {name: 'rust-analyzer', version: rustWireVersion()},
             capabilities: {
               positionEncoding: 'utf-16',
               documentSymbolProvider: true,
@@ -2177,7 +2181,7 @@ describe('public native quickfix selection', () => {
           request: (method, params, ms) =>
             language === 'rust' && method === 'initialize'
               ? Effect.succeed({
-                  serverInfo: {name: 'rust-analyzer', version: rustProviderVersion},
+                  serverInfo: {name: 'rust-analyzer', version: rustWireVersion()},
                   capabilities: {
                     codeActionProvider: {resolveProvider: true},
                     diagnosticProvider: {interFileDependencies: false, workspaceDiagnostics: false},
@@ -2266,7 +2270,7 @@ describe('public native quickfix selection', () => {
             request: (method, params, ms) =>
               language === 'rust' && method === 'initialize'
                 ? Effect.succeed({
-                    serverInfo: {name: 'rust-analyzer', version: rustProviderVersion},
+                    serverInfo: {name: 'rust-analyzer', version: rustWireVersion()},
                     capabilities: {
                       codeActionProvider: {resolveProvider: true},
                       diagnosticProvider: {interFileDependencies: false, workspaceDiagnostics: false},
