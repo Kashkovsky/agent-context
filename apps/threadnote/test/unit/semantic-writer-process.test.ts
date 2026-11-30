@@ -1269,12 +1269,25 @@ effectIt.effect.skipIf(process.platform !== 'win32')(
             mutate.mockRestore();
           }),
         );
-        yield* f.writer.apply(f.scope, handle, record, f.refresh);
+        const interrupted = yield* f.writer.apply(f.scope, handle, record, f.refresh);
         expect(withheld).toBe(true);
         expect(mutate).toHaveBeenCalledTimes(1);
+        expect(interrupted).toMatchObject({
+          status: 'partial',
+          targets: [
+            {state: 'applied', observed: 'intended'},
+            {state: 'unwritten', observed: 'original'},
+          ],
+        });
         yield* f.fs.writeFileString(f.path.join(f.sourceRoot, '0.ts'), 'later Windows edit');
         const recovered = yield* f.writer.recover(f.scope, handle, record);
-        expect(recovered.targets[0].observed).toBe('diverged');
+        expect(recovered).toMatchObject({
+          status: 'partial',
+          targets: [
+            {state: 'applied', observed: 'diverged'},
+            {state: 'unwritten', observed: 'original'},
+          ],
+        });
         yield* f.writer.apply(f.scope, handle, record, () => Effect.die('Existing operation must not refresh'));
         expect(mutate).toHaveBeenCalledTimes(1);
         expect(yield* f.fs.readFileString(f.path.join(f.sourceRoot, '0.ts'))).toBe('later Windows edit');
