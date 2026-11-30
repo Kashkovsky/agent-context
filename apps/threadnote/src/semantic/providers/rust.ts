@@ -64,6 +64,14 @@ const linuxArm64MuslRustRuntimePins = Object.freeze({
   cargoExecutableDigest: '5c5889213da0b609180454ac680cd9a48ce2c13b14717c1c023a4a1db0d84a95',
   sdkTreeDigest: '92faa7fad16df9fe328c0b040752355306d7f99c4226625acc875df88d01789f',
 });
+// Exact rust-analyzer release source built on glibc 2.17 with the official Rust 1.99.1 SDK.
+const linuxX64RustRuntimePins = Object.freeze({
+  provider: 'rust-analyzer' as const,
+  providerExecutableDigest: '1c7def1e929f3d465e9fac1ce21cc8ec9340d88b0c9282d8420fe8fb705808b8',
+  rustcExecutableDigest: 'b53b780f77f952062f8ca8a3b70aef2390b1e45ad91939be94afdc9543026853',
+  cargoExecutableDigest: 'a670e02cfa39ac2e53f77a2d911ca1fc9e2c479b0603ec956625be1daf24e3af',
+  sdkTreeDigest: 'bc10c155fe56f3dee0ebad059b19604ddb7ec2ac6c28628b1db0e513eb13f381',
+});
 // Official x64 musl analyzer and Rust 1.99.1 SDK. Native writer qualification is pending.
 const linuxX64MuslRustRuntimePins = Object.freeze({
   provider: 'rust-analyzer' as const,
@@ -94,6 +102,7 @@ export function rustRuntimePinsForHost() {
   if (target === 'windows-arm64') return windowsArm64RustRuntimePins;
   if (target === 'linux-arm64') return linuxArm64RustRuntimePins;
   if (target === 'linux-arm64-musl') return linuxArm64MuslRustRuntimePins;
+  if (target === 'linux-x64-baseline') return linuxX64RustRuntimePins;
   if (target === 'linux-x64-baseline-musl') return linuxX64MuslRustRuntimePins;
   return target === 'darwin-arm64' ? darwinArm64RustRuntimePins : undefined;
 }
