@@ -14,10 +14,12 @@ import {
 import {
   MAX_CONSOLIDATION_BYTES,
   MAX_CONSOLIDATION_V2_BYTES,
+  readCorpusProvenanceReference,
   validateConsolidationProvenance,
   validateConsolidationProvenanceV2,
   validateConsolidationV2ActiveEvidence,
   type ConsolidationReceipt,
+  type CorpusProvenanceReferenceV1,
 } from './consolidation.js';
 import {parseResourceId} from '@threadnote/store/resource-id';
 import {
@@ -140,6 +142,8 @@ export interface MemoryMetadata {
   /** Reviewed derivation history; active dependencies remain in codeCitations/relations. */
   readonly consolidation?: ConsolidationReceipt;
   readonly consolidationError?: string;
+  readonly corpusProvenance?: CorpusProvenanceReferenceV1;
+  readonly corpusProvenanceError?: boolean;
   readonly createdAt?: string;
   readonly evidence?: readonly string[];
   /** Private, immutable imported-note evidence identity; historical text lives in a bounded pin. */
@@ -236,6 +240,27 @@ export function parseMemoryDocument(uri: string, content: string): MemoryRecord 
     return undefined;
   }
   const schemaVersion = parseSchemaVersion(memoryHeaderValueFromLines(lines, 'schema_version'));
+  const status = parseMemoryStatus(memoryHeaderValueFromLines(lines, 'status')) ?? 'active';
+  const corpusProvenanceLines = EffectArray.filter(lines, line => /^\s*corpus_provenance\s*:/iu.test(line));
+  let corpusProvenance: CorpusProvenanceReferenceV1 | undefined;
+  if (
+    corpusProvenanceLines.length === 1 &&
+    schemaVersion === MAX_SUPPORTED_MEMORY_SCHEMA_VERSION &&
+    memoryHeaderValueFromLines(lines, 'visibility') === 'personal'
+  ) {
+    const line = corpusProvenanceLines[0];
+    if (EffectString.startsWith('corpus_provenance: ')(line) && line.length <= 256) {
+      try {
+        corpusProvenance = readCorpusProvenanceReference(
+          JSON.parse(EffectString.slice('corpus_provenance: '.length)(line)),
+          body,
+          status === 'archived',
+        );
+      } catch {
+        corpusProvenance = undefined;
+      }
+    }
+  }
   const codeCitationMetadata = parseMemoryCodeCitationHeaders(
     memoryCodeCitationHeaderValues(lines),
     canonicalCodeCitationSchemaVersion(lines, schemaVersion),
@@ -368,6 +393,8 @@ export function parseMemoryDocument(uri: string, content: string): MemoryRecord 
         : codeCitationMetadata.errors,
       consolidation,
       consolidationError,
+      corpusProvenance,
+      corpusProvenanceError: corpusProvenanceLines.length > 0 && corpusProvenance === undefined ? true : undefined,
       createdAt: memoryHeaderValueFromLines(lines, 'created_at'),
       evidence: canonicalResourceInputs(memoryHeaderValues(lines, 'evidence')),
       obsidianEvidence,
@@ -391,7 +418,7 @@ export function parseMemoryDocument(uri: string, content: string): MemoryRecord 
       sourceCommit: memoryHeaderValueFromLines(lines, 'source_commit'),
       sourceObservedAt: memoryHeaderValueFromLines(lines, 'source_observed_at'),
       sourceSessionId: memoryHeaderValueFromLines(lines, 'source_session_id'),
-      status: parseMemoryStatus(memoryHeaderValueFromLines(lines, 'status')) ?? 'active',
+      status,
       supersedes: canonicalOptionalResourceInput(memoryHeaderValueFromLines(lines, 'supersedes')),
       timestamp: memoryHeaderValueFromLines(lines, 'timestamp') ?? new Date(0).toISOString(),
       topic: normalizeOptionalMetadata(memoryHeaderValueFromLines(lines, 'topic')),
@@ -521,6 +548,12 @@ function validateParsedConsolidationV2(record: MemoryRecord): MemoryRecord {
 
 export function formatMemoryDocument(title: 'MEMORY' | 'HANDOFF', metadata: MemoryMetadata, body: string): string {
   assertMemorySchemaWritable(metadata.schemaVersion);
+  if (metadata.corpusProvenanceError) throw new Error('Malformed corpus provenance metadata.');
+  if (metadata.corpusProvenance) {
+    if (metadata.schemaVersion !== MAX_SUPPORTED_MEMORY_SCHEMA_VERSION || metadata.visibility !== 'personal')
+      throw new Error('Corpus provenance requires a current personal memory.');
+    readCorpusProvenanceReference(metadata.corpusProvenance, body, metadata.status === 'archived');
+  }
   if (metadata.reviewedSupportError) throw new Error(metadata.reviewedSupportError);
   if (metadata.reviewedSupport) {
     if (metadata.schemaVersion !== 11 || metadata.topicMaintenance || metadata.consolidation)
@@ -665,6 +698,9 @@ export function formatMemoryDocument(title: 'MEMORY' | 'HANDOFF', metadata: Memo
         ? `${TOPIC_MAINTENANCE_HEADER}: ${JSON.stringify(metadata.topicMaintenance)}`
         : undefined,
       metadata.consolidation ? memoryHeaderLine('consolidation', JSON.stringify(metadata.consolidation)) : undefined,
+      metadata.corpusProvenance
+        ? memoryHeaderLine('corpus_provenance', JSON.stringify(metadata.corpusProvenance))
+        : undefined,
       memoryHeaderLine('candidate_id', metadata.candidateId),
       memoryHeaderLine('source_hash', metadata.sourceHash),
       memoryHeaderLine('supersedes', metadata.supersedes),
@@ -727,6 +763,11 @@ export function formatMemoryDocumentWithKeywords(content: string, keywords: read
     Effect.Option.getOrElse(() => -1),
   );
   const header = separatorIndex === -1 ? canonical : Effect.pipe(canonical, EffectString.slice(0, separatorIndex));
+  if (/^\s*corpus_provenance\s*:/imu.test(header)) {
+    const record = parseMemoryDocument('threadnote://memory/corpus-provenance-check', content);
+    if (!record?.metadata.corpusProvenance || record.metadata.corpusProvenanceError)
+      throw new Error('Malformed corpus provenance metadata.');
+  }
   const body = separatorIndex === -1 ? '' : Effect.pipe(canonical, EffectString.slice(separatorIndex + 2));
   const headerLines = EffectArray.filter(
     Effect.pipe(header, EffectString.split('\n')),
@@ -1020,6 +1061,8 @@ export function inferMemoryMetadata(memory: string): Partial<MemoryMetadata> {
     obsidianEvidenceError: parsedRecord?.metadata.obsidianEvidenceError,
     sourceEvidence: parsedRecord?.metadata.sourceEvidence,
     sourceEvidenceError: parsedRecord?.metadata.sourceEvidenceError,
+    corpusProvenance: parsedRecord?.metadata.corpusProvenance,
+    corpusProvenanceError: parsedRecord?.metadata.corpusProvenanceError,
     topicMaintenance: parsedRecord?.metadata.topicMaintenance,
     topicMaintenanceError: parsedRecord?.metadata.topicMaintenanceError,
     kind:

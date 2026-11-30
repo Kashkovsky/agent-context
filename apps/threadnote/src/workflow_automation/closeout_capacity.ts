@@ -223,6 +223,7 @@ export const reserveNativeCloseoutCapacity = Effect.fn('workflowAutomation.reser
   plannedDocuments: readonly NativeCloseoutPlannedDocument[],
   codeRefs: readonly string[],
   owned: readonly NativeCloseoutCapacityOwned[] = [],
+  retainedUris?: ReadonlySet<string>,
 ) {
   const limit = yield* CurrentNativeOperationLimit;
   const storedLimit = Math.min(workflowJournalLimits.diskBytes, yield* CurrentNativeCloseoutStoredByteLimit);
@@ -265,7 +266,7 @@ export const reserveNativeCloseoutCapacity = Effect.fn('workflowAutomation.reser
       );
       const archives = yield* archiveCapacity(
         config,
-        owned,
+        retainedUris === undefined ? owned : EffectArray.filter(owned, item => !retainedUris.has(item.uri)),
         state.bindingId,
         byteLimit,
         storedLimit,

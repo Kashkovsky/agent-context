@@ -4,12 +4,12 @@ import {fromPromiseInterruptible} from '@threadnote/platform/errors';
 import {FileLockTimeout, withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
-import {decodeBoundedWorkflowJson, encodeBoundedWorkflowJson} from '../workflow_memory/journal_codec.js';
+import {encodeBoundedWorkflowJson} from '../workflow_memory/journal_codec.js';
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {nativeCloseoutJournalPath} from './store.js';
+import {decodeCloseoutImage, nativeCloseoutCodec} from './closeout_journal.js';
 
-const CODEC = 'threadnote-native-closeout-state-gzip-v1';
 const DISK_LIMIT = 16 * 1024 * 1024;
 const issue = (code: string, message: string, retryable = false) =>
   WorkflowAutomationError.make({code, message, ...(retryable ? {retryable: true} : {})});
@@ -30,15 +30,7 @@ const storedBytes = Effect.fn('workflowAutomation.readCloseoutBytes')(function* 
 
 const decodeBytes = <A>(bytes: Uint8Array, decode: (value: unknown) => A) =>
   fromPromiseInterruptible(
-    async signal => {
-      const text = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
-      const parsed: unknown = JSON.parse(text);
-      const json =
-        parsed !== null && typeof parsed === 'object' && 'format' in parsed && parsed.format === CODEC
-          ? await decodeBoundedWorkflowJson(text, CODEC, signal)
-          : text;
-      return decode(JSON.parse(json) as unknown);
-    },
+    signal => decodeCloseoutImage(new TextDecoder('utf-8', {fatal: true}).decode(bytes), decode, signal),
     error =>
       Schema.is(WorkflowAutomationError)(error)
         ? error
@@ -67,7 +59,7 @@ const encodedJournal = Effect.fn('workflowAutomation.encodeCloseoutJournal')(fun
     catch: () => issue('invalid-state', 'Native closeout state failed its domain validation.'),
   });
   const serialized = yield* Effect.try({
-    try: () => encodeBoundedWorkflowJson(stableJson(validated) + '\n', CODEC),
+    try: () => encodeBoundedWorkflowJson(stableJson(validated) + '\n', nativeCloseoutCodec),
     catch: () =>
       issue(
         'closeout-capacity',

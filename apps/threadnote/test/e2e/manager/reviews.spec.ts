@@ -5,6 +5,7 @@ import {writeFile} from '@threadnote/testing/node-fs-promises';
 import {join} from '@threadnote/testing/node-path';
 import {test, expect} from './fixtures/test.js';
 import {createAutomaticReview, fixtureTool, prepareAutomaticReview, proposeMemory} from './fixtures/reviews.js';
+import {parseMemoryDocument} from '@threadnote/memory/document';
 import {isJsonObject} from '@threadnote/platform/json';
 import {Array as EffectArray} from 'effect';
 
@@ -156,14 +157,21 @@ test('S11 an automatic approval refuses source changes and preserves the accepte
     .click();
   const dialog = page.getByRole('dialog', {name: 'Review memory update', exact: true});
   await expect(dialog.getByRole('button', {name: 'Apply update', exact: true})).toBeEnabled();
-  await fixtureTool(manager, 'remember_context', {
-    kind: 'durable',
-    project: 'alpha',
-    topic: 'z-source',
-    replaceUri: review.source,
-    text: 'The timeout is 90 seconds.',
-    callerCwd: review.repository.root,
-  });
+  await fixtureTool(
+    manager,
+    'remember_context',
+    {
+      kind: 'durable',
+      project: 'alpha',
+      topic: 'z-source',
+      replaceUri: review.source,
+      text: 'The timeout is 90 seconds.',
+      callerCwd: review.repository.root,
+    },
+    {allowCommittedReplacement: true},
+  );
+  const changedSource = await manager.cli(['read', review.source]);
+  expect(parseMemoryDocument(review.source, changedSource)?.body).toBe('The timeout is 90 seconds.');
   const error = 'The target or source access changed. Reload the memory and its exact review before continuing.';
   manager.expectedErrors.push({path: '/api/attention/automatic-review', status: 409, error});
   await dialog.getByRole('button', {name: 'Apply update', exact: true}).click();
@@ -172,7 +180,7 @@ test('S11 an automatic approval refuses source changes and preserves the accepte
   await expect(dialog).toContainText('Source evidence changed');
   await expect(dialog.getByRole('button', {name: 'Apply update', exact: true})).toHaveCount(0);
   expect((await manager.api(`/api/memory?uri=${encodeURIComponent(review.uri)}`)).content).toBe(review.before);
-  expect(await manager.cli(['read', review.source])).toContain('The timeout is 90 seconds.');
+  expect(await manager.cli(['read', review.source])).toBe(changedSource);
 });
 
 test.describe('foreground model boundary', () => {

@@ -27,3 +27,17 @@ export const authoringTrailerStart = (body: string) => {
  */
 export const hasAuthoringTrailer = (body: string) =>
   authoringTrailerStart(Effect2.pipe(body, EffectString.trimEnd) + '\n') !== undefined;
+
+export function hasAuthoringSpecificationTrailer(body: string): boolean {
+  const normalized = EffectString.trimEnd(body) + '\n';
+  const start = authoringTrailerStart(normalized);
+  if (start === undefined) return false;
+  try {
+    const payload: unknown = JSON.parse(
+      EffectString.slice(start + 1 + authoringMarker.length, -' -->\n'.length)(normalized),
+    );
+    return typeof payload === 'object' && payload !== null && 'kind' in payload && payload.kind === 'spec';
+  } catch {
+    return false;
+  }
+}

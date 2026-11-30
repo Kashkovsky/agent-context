@@ -8,6 +8,7 @@ import {
   makeContextCheckCommand,
 } from './workflow_cli.js';
 import {makeContextMetadataCommand} from './maintenance_metadata_cli.js';
+import {makeContextCorpusCommand} from './context_corpus_cli.js';
 import {makeContextTopicCommand} from './topic_maintenance_cli.js';
 import {runContextBrief} from '../context_brief/commands.js';
 import {runContextHealth} from '../memory/context/health_commands.js';
@@ -46,6 +47,7 @@ export function makeContextRuntimeCommand(
   return Command.make('context').pipe(
     Command.withDescription('Compile task-oriented agent context'),
     Command.withSubcommands([
+      makeContextCorpusCommand(withRuntimeEffect),
       contextBrief,
       contextHealth,
       contextHealthRepair,

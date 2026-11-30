@@ -4,11 +4,24 @@ import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {runCommandEffect} from '@threadnote/platform/command';
 import {CodeGraphQueryService} from '@threadnote/graph/query';
+import {
+  formatMemoryDocument,
+  memoryArchiveBody,
+  memoryArchiveMetadata,
+  parseMemoryDocument,
+} from '@threadnote/memory/document';
 import {SystemInfo} from '@threadnote/platform/system';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {ResourceIoFailed, ResourceStore} from '@threadnote/store/resource-store';
 import {ApplicationLayer} from '../../src/effect/runtime.js';
 import {runWorkflowMemory} from '../../src/workflow_memory/index.js';
+import {CurrentHistoricalCloseoutRead} from '../../src/workflow_memory/artifacts.js';
+import {
+  persistCorpusResource,
+  replayCorpusChange,
+  retainCorpusOriginal,
+  type CorpusChangePlan,
+} from '../../src/memory/context/corpus_change_journal.js';
 import type {WorkflowBinding, WorkflowRequest, WorkflowProfile} from '../../src/workflow_memory/protocol.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {workflowPropertyDiagnostics} from './workflow-property-diagnostics.js';
@@ -33,7 +46,10 @@ const ProfileSchema = withRest(Schema.Struct({user: Schema.String}));
 const readResult = Schema.decodeUnknownSync(WorkflowReadSummarySchema);
 const decodeProfile = Schema.decodeUnknownSync(ProfileSchema);
 
-const fixture = Effect.fn('test.workflowMemory.fixture')(function* (profile: WorkflowProfile = 'desktop') {
+const fixture = Effect.fn('test.workflowMemory.fixture')(function* (
+  profile: WorkflowProfile = 'desktop',
+  workflowRunId = 'workflow-1234567890',
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const system = yield* SystemInfo;
@@ -95,7 +111,7 @@ const fixture = Effect.fn('test.workflowMemory.fixture')(function* (profile: Wor
   const bound = yield* call({
     protocolVersion: 1,
     action: 'bind',
-    workflowRunId: 'workflow-1234567890',
+    workflowRunId,
     project: 'fixture',
     featureId: 'feature',
     generation: 'bundle-v1',
@@ -119,6 +135,56 @@ const fixture = Effect.fn('test.workflowMemory.fixture')(function* (profile: Wor
 });
 
 describe('private workflow artifact protocol', () => {
+  effectIt.effect('allows only historical closeout to read a corpus-retired native root', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture('desktop', 'native-v1-workflow-1234567890');
+      const written = readResult(yield* f.call({...f.write, role: 'authoring-root', storageKind: 'durable'}));
+      const source = {uri: written.canonicalUri, hash: written.revision, memoryId: written.memoryId};
+      const store = yield* ResourceStore;
+      const location = {account: f.config.account, user: f.config.user, home: f.home};
+      const original = yield* store.read(location, source.uri);
+      const record = parseMemoryDocument(source.uri, original)!;
+      const archiveUri = 'threadnote://user/tester/memories/durable/archived/fixture/corpus-proof.md';
+      const metadata = memoryArchiveMetadata(record.metadata, {
+        archivedFrom: source.uri,
+        sourceAgentClient: 'threadnote',
+        timestamp: record.metadata.timestamp,
+      });
+      const plan: CorpusChangePlan = {
+        version: 1,
+        id: EffectString.repeat(64)('a'),
+        inputs: [source],
+        removes: [source],
+        writes: [
+          {
+            uri: archiveUri,
+            before: null,
+            content: formatMemoryDocument('MEMORY', metadata, memoryArchiveBody(record.body)),
+          },
+        ],
+      };
+      yield* retainCorpusOriginal(f.config, source.uri, original, f.binding.workflowRunId);
+      yield* persistCorpusResource(f.config, `operation-${plan.id}`, JSON.stringify(plan));
+      yield* replayCorpusChange(f.config, plan, () => Effect.void, true, true);
+      const read = f.call({
+        protocolVersion: 1,
+        action: 'read',
+        bindingId: f.binding.bindingId,
+        uri: source.uri,
+      });
+      expect(yield* read).toMatchObject({status: 'not-found'});
+      const closeout = yield* read.pipe(Effect.provideService(CurrentHistoricalCloseoutRead, true));
+      expect(closeout).toMatchObject({
+        status: 'ok',
+        canonicalUri: source.uri,
+        memoryId: source.memoryId,
+        revision: source.hash,
+        body: record.body + '\n',
+      });
+      expect(yield* read).toMatchObject({status: 'not-found'});
+    }).pipe(TestClock.withLive, provideTestLayer(ApplicationLayer)),
+  );
+
   effectIt.effect('lets an unrelated binding commit while deferred preparation is paused', () =>
     Effect.gen(function* () {
       const f = yield* fixture();

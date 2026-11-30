@@ -470,33 +470,42 @@ interface MarkdownHeading {
   readonly title: string;
 }
 
+export interface MemoryMarkdownFence {
+  readonly character: '`' | '~';
+  readonly length: number;
+}
+
+export function memoryMarkdownFenceAfter(line: string, fence?: MemoryMarkdownFence): MemoryMarkdownFence | undefined {
+  if (fence) {
+    const closing = /^ {0,3}(`+|~+)[\t ]*$/u.exec(line)?.[1];
+    return closing?.[0] === fence.character && closing.length >= fence.length ? undefined : fence;
+  }
+  const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
+  const sequence = opening?.[1];
+  const character = sequence?.[0];
+  return sequence && (character === '~' || (character === '`' && !EffectString.includes('`')(opening?.[2] ?? '')))
+    ? {character, length: sequence.length}
+    : undefined;
+}
+
 function markdownHeadings(content: string): MarkdownHeading[] {
   const headings: MarkdownHeading[] = [];
-  let fence: {readonly character: '`' | '~'; readonly length: number} | undefined;
+  let fence: MemoryMarkdownFence | undefined;
   let start = 0;
   while (start < content.length) {
     // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The native search position argument changes the search origin; Effect String has no position parameter.
     const newline = content.indexOf('\n', start);
     const end = newline === -1 ? content.length : newline;
     const line = Effect.pipe(content, EffectString.slice(start, end), EffectString.replace(/\r$/u, ''));
-    if (fence) {
-      const closing = /^ {0,3}(`+|~+)[\t ]*$/u.exec(line)?.[1];
-      if (closing?.[0] === fence.character && closing.length >= fence.length) fence = undefined;
-    } else {
-      const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
-      const sequence = opening?.[1];
-      const suffix = opening?.[2] ?? '';
-      const character = sequence?.[0];
-      if (sequence && (character === '~' || (character === '`' && !Effect.pipe(suffix, EffectString.includes('`'))))) {
-        fence = {character, length: sequence.length};
-      } else {
-        const heading = /^ {0,3}(#{1,6})[\t ]+(.+?)[\t ]*#*[\t ]*$/u.exec(line);
-        const hashes = heading?.[1];
-        const rawTitle = heading?.[2];
-        if (hashes && rawTitle)
-          headings.push({level: hashes.length, start, title: Effect.pipe(rawTitle, EffectString.trim)});
-      }
+    const nextFence = memoryMarkdownFenceAfter(line, fence);
+    if (!fence && !nextFence) {
+      const heading = /^ {0,3}(#{1,6})[\t ]+(.+?)[\t ]*#*[\t ]*$/u.exec(line);
+      const hashes = heading?.[1];
+      const rawTitle = heading?.[2];
+      if (hashes && rawTitle)
+        headings.push({level: hashes.length, start, title: Effect.pipe(rawTitle, EffectString.trim)});
     }
+    fence = nextFence;
     if (newline === -1) break;
     start = newline + 1;
   }

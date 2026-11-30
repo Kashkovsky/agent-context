@@ -913,7 +913,7 @@ export function stripPersonalProvenance(
     const stableRelation = options.preserveStableMemoryRelations === true && isStableMemoryRelationHeader(line);
     if (
       !stableRelation &&
-      /^\s*(?:archived_from|candidate_id|consolidation|evidence|references|relation|source_session_id|supersedes):/.test(
+      /^\s*(?:archived_from|candidate_id|consolidation|corpus_provenance|evidence|references|relation|source_session_id|supersedes):/.test(
         line,
       )
     ) {

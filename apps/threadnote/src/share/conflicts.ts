@@ -785,13 +785,14 @@ const conflictResolutionContent = Effect.fn('share.conflictResolutionContent')(f
       message: `Cannot resolve ${conflict.id}: local native canonical store content is unavailable.`,
     });
   }
+  const rawCitationBlocker = memoryCodeCitationContentSharingBlocker(conflict.uri, raw);
   const scrub = applyScrubber(stripPersonalProvenanceForSharedPublication(raw), {redact: false});
   if (scrub.blocker) {
     throw ShareOperationError.make({
       message: `Refusing to resolve ${conflict.id}: possible ${scrub.blocker}. Strip the sensitive value before writing it to shared memory.`,
     });
   }
-  const citationBlocker = memoryCodeCitationContentSharingBlocker(conflict.uri, scrub.cleaned);
+  const citationBlocker = rawCitationBlocker ?? memoryCodeCitationContentSharingBlocker(conflict.uri, scrub.cleaned);
   if (citationBlocker) {
     throw ShareOperationError.make({
       message: `Refusing to resolve ${conflict.id}: ${memoryCodeCitationSharingBlockerMessage(citationBlocker)}.`,

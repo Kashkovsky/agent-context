@@ -20,6 +20,7 @@ import {canonicalMemoryDocumentContent, type MemoryRecord} from '@threadnote/mem
 import {projectKnowledgeDeltaV1} from '@threadnote/memory/knowledge_delta';
 import {readMaintenanceMemoryRecords} from '../memory/maintenance/records.js';
 import {MemoryOperationError} from '../memory/migrations.js';
+import {withSharedRepositoryLock} from '../effect/share/lock.js';
 import {assertSafeShareRelativePath, assertShareTeamWritable, resolveTeam} from '../share/core.js';
 import {gitFileContent} from '../share/git.js';
 import {validatePortableSegment} from '@threadnote/store/resource-id';
@@ -152,6 +153,82 @@ type GitMaterializeRunner = (
   args: readonly string[],
   options?: GitMaterializeRunOptions,
 ) => Effect.Effect<CommandResult, unknown>;
+
+/** Materialize a checked, separately approved private corpus proposal on a local Git branch. */
+export const materializeExactCorpusGitProposal = Effect.fn('gitProposal.materializeCorpus')(function* (
+  config: RuntimeConfig,
+  input: {
+    readonly team: string;
+    readonly repositoryId: string;
+    readonly base: string;
+    readonly path: string;
+    readonly before?: string;
+    readonly content: string;
+    readonly proposalHash: string;
+    readonly apply?: boolean;
+    readonly approvalDigest?: string;
+  },
+) {
+  if (!/^[a-f0-9]{64}$/u.test(input.proposalHash) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(input.base))
+    return yield* operationError('The exact corpus proposal identity or Git base is invalid.');
+  if (input.apply && input.approvalDigest !== input.proposalHash)
+    return yield* operationError('Corpus materialization requires explicit approval of the exact proposal digest.');
+  const operation = Effect.gen(function* () {
+    const team = yield* resolveTeam(config, input.team);
+    const path = assertSafeShareRelativePath(input.path);
+    if (input.apply) assertShareTeamWritable(team, 'materialize a corpus proposal');
+    const repository = yield* resolveRepositoryIdentity(team.config.worktree);
+    if (repository.repositoryId !== input.repositoryId || repository.headCommit !== input.base)
+      return yield* operationError('The pinned shared repository identity or Git base changed.');
+    const command = yield* CommandExecutor;
+    const system = yield* SystemInfo;
+    const run: GitMaterializeRunner = (args, options = {}) =>
+      command.execute('git', ['--literal-pathspecs', '-c', 'core.fsmonitor=false', ...args], {
+        allowFailure: options.allowFailure,
+        cwd: team.config.worktree,
+        input: options.input,
+        maxOutputBytes: 1_048_576,
+        timeoutMs: 30_000,
+        trustedGitIndexFile: options.indexFile,
+        env: {...system.environment(), GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0'},
+        sensitiveOutput: true,
+      });
+    const read: GitMaterializeRunner = (args, options) => run(['--no-optional-locks', ...args], options);
+    if (EffectString.trim((yield* read(['status', '--porcelain=v1', '-z', '--untracked-files=normal'])).stdout))
+      return yield* operationError('The team worktree must be clean before local materialization.');
+    const entry = (yield* read(['ls-tree', input.base, '--', path])).stdout;
+    if (input.before === undefined ? entry.length > 0 : !EffectString.startsWith('100644 blob ')(entry))
+      return yield* operationError('The exact shared target precondition changed.');
+    if (input.before !== undefined && (yield* read(['show', `${input.base}:${path}`, '--'])).stdout !== input.before)
+      return yield* operationError('The exact shared target bytes changed.');
+    const plan: KnowledgeDeltaGitMaterializationPlanV1 = {
+      branch: `threadnote/corpus-${input.proposalHash}`,
+      commitMessage: `Share corpus proposal ${input.proposalHash}`,
+      files: [{path, content: input.content}],
+      proposalHash: input.proposalHash,
+      stateHash: input.proposalHash,
+    };
+    const branchRef = `refs/heads/${plan.branch}`;
+    const existing = yield* materializedBranchCommit(read, branchRef);
+    if (existing !== undefined) {
+      yield* verifyMaterializedBranch(read, branchRef, existing, input.base, plan);
+      return {branch: plan.branch, commit: existing, status: 'materialized' as const};
+    }
+    if (!input.apply) return {branch: plan.branch, status: 'preview' as const};
+    const commit = yield* createMaterializedBranch(
+      yield* FileSystem.FileSystem,
+      yield* Path.Path,
+      run,
+      read,
+      branchRef,
+      input.base,
+      plan,
+      true,
+    );
+    return {branch: plan.branch, commit: commit.commit, status: 'materialized' as const};
+  });
+  return yield* input.apply ? withSharedRepositoryLock(config, operation) : operation;
+});
 
 export const runKnowledgeDeltaGitProposalMaterialize = Effect.fn('gitProposal.materializeCommand')(function* (
   config: RuntimeConfig,
@@ -344,6 +421,7 @@ const createMaterializedBranch = Effect.fn('gitProposal.createMaterializedBranch
   branchRef: string,
   base: string,
   plan: KnowledgeDeltaGitMaterializationPlanV1,
+  fenceHead = false,
 ) {
   return yield* Effect.scoped(
     Effect.gen(function* () {
@@ -365,9 +443,12 @@ const createMaterializedBranch = Effect.fn('gitProposal.createMaterializedBranch
         EffectString.trim,
       );
       const objectFormat = Effect2.pipe((yield* read(['rev-parse', '--show-object-format'])).stdout, EffectString.trim);
-      const updated = yield* run(['update-ref', branchRef, commit, gitNullObjectId(objectFormat)], {
-        allowFailure: true,
-      });
+      const updated = yield* fenceHead
+        ? run(['update-ref', '--stdin'], {
+            allowFailure: true,
+            input: new TextEncoder().encode(`verify HEAD ${base}\ncreate ${branchRef} ${commit}\n`),
+          })
+        : run(['update-ref', branchRef, commit, gitNullObjectId(objectFormat)], {allowFailure: true});
       if (updated.exitCode !== 0) {
         const raced = yield* materializedBranchCommit(read, branchRef);
         if (raced === undefined) return yield* operationError('Could not create the materialization branch.');
