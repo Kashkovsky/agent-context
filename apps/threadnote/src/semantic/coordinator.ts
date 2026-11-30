@@ -110,7 +110,7 @@ import {
   type SemanticSession,
   type SdkHostCandidate,
 } from './provider.js';
-import {makePythonSession} from './providers/python.js';
+import {makePythonSession, pythonRuntimeEnvironment} from './providers/python.js';
 import {makePythonProject, PythonEnvironment, pythonScratchRoot} from './providers/python_project.js';
 import {makeJavaAnalysis, verifyJavaOutputDirectories} from './providers/java.js';
 import {verifyWindowsJavaDirectory} from './providers/java_windows_storage.js';
@@ -740,6 +740,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               let api: SemanticSession;
               if (control) yield* control.stage('acquiring-provider');
               if (pythonProject) yield* pythonProject.beforeLaunch;
+              const environment = nativeProject?.environment ?? (pythonProject ? yield* pythonRuntimeEnvironment : {});
               wireState.attempted = true;
               if ('runtimeCandidate' in candidate) {
                 if (!selected || !javaDirectory) return yield* LspFault.make({code: 'prerequisite'});
@@ -792,7 +793,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                         : [],
                   cwd: project,
                   // No repository PATH, NODE_OPTIONS, Python startup hooks, plugins or inherited execution settings.
-                  environment: nativeProject?.environment ?? {},
+                  environment,
                 });
                 wireState.finish = wire.finish;
                 yield* reservation.bindProvider(wire.pid, wire.identity);

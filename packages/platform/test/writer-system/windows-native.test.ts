@@ -25,7 +25,11 @@ import {
   runtimeClosePrivateWriterDirectory,
 } from '../../src/writer_system.js';
 import {RuntimeWriterFault} from '../../src/writer-system/fault.js';
-import {runtimeAssertPrivateProviderPath, runtimeNativePlatformSupport} from '../../src/system.js';
+import {
+  runtimeAssertPrivateProviderPath,
+  runtimeNativePlatformSupport,
+  runtimeWindowsSystemRoot,
+} from '../../src/system.js';
 import {
   windowsAddress,
   windowsSystemLibrary,
@@ -420,6 +424,9 @@ it('quotes fixed Windows argv boundaries and rejects NUL and unpaired UTF-16 bef
 
 it.skipIf(!windows)('checks actual native SID/DACL, full file ID and exact Bun metadata on one owned NTFS tree', () =>
   fixture(directory => {
+    const systemRoot = runtimeWindowsSystemRoot();
+    expect(path.isAbsolute(systemRoot)).toBe(true);
+    expect(native.statSync(path.join(systemRoot, 'System32')).isDirectory()).toBe(true);
     const principal = windowsTokenPrincipal();
     expect(/^S-1-[0-9]+(?:-[0-9]+)+$/u.test(principal.sid)).toBe(true);
     const security = windowsSystemLibrary('advapi32.dll', {

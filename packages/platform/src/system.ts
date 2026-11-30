@@ -38,6 +38,7 @@ import {effectiveLinuxMemoryBytes, linuxCgroupMemoryFiles} from './linux_cgroup.
 import {ChildEnvironmentPolicy, type ChildEnvironmentPolicyShape} from './child-environment-policy.js';
 import {readWindowsHardwareInfo} from './windows_system.js';
 import {readNativeWindowsProcessStartIdentity} from './writer-system/windows-native.js';
+export {readNativeWindowsSystemRoot as runtimeWindowsSystemRoot} from './writer-system/windows-native.js';
 const readWindowsProcessStartIdentity = (pid: number): Effect.Effect<string | undefined> =>
   Effect.sync(() => readNativeWindowsProcessStartIdentity(pid));
 import {

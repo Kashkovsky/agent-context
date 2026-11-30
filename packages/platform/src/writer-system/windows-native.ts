@@ -56,6 +56,34 @@ export function windowsKernel(owner?: WindowsNativeResourceOwner) {
   }, owner);
   return {symbols: library.symbols, close};
 }
+/** Use the shared Windows installation directory for explicitly isolated child environments. */
+export function readNativeWindowsSystemRoot(): string {
+  requireWindowsNative();
+  const kernel = dlopen('kernel32.dll', {
+    GetSystemWindowsDirectoryW: {args: ['buffer', 'u32'], returns: 'u32'},
+  });
+  try {
+    const capacity = 32768;
+    const output = new Uint16Array(capacity + 8);
+    output.fill(0xa5a5);
+    const length = kernel.symbols.GetSystemWindowsDirectoryW(output.subarray(0, capacity), capacity);
+    if (
+      length < 3 ||
+      length >= capacity ||
+      output[length] !== 0 ||
+      !output.subarray(capacity).every(unit => unit === 0xa5a5)
+    )
+      return fail('unsupported-platform');
+    let directory = '';
+    for (const unit of output.subarray(0, length)) directory += String.fromCharCode(unit);
+    if (!/^[A-Za-z]:\\/u.test(directory) || /[\p{Cc}]/u.test(directory) || !windowsWellFormed(directory))
+      return fail('unsupported-platform');
+    return directory;
+  } finally {
+    kernel.close();
+  }
+}
+
 export function windowsProcessIdentity(handle: bigint, expectedPid: number): string {
   const lib = windowsKernel();
   try {
