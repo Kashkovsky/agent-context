@@ -19,7 +19,8 @@ import {
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {LspFault, runWindowsProjectProbe, type LspClient} from '../lsp_transport.js';
 import {boundedFileDigest, readBounded} from '../fingerprint.js';
-import {makeLspSession, type LspSessionOptions} from '../provider.js';
+import {makeLspSession, type LspSessionOptions, type SemanticSession} from '../provider.js';
+import {observationKey, type Observation} from '@threadnote/semantic/contracts';
 import {isJsonObject} from '@threadnote/platform/json';
 import {
   makeWindowsProviderScratch,
@@ -473,6 +474,24 @@ export const makeRustProject = Effect.fn('semantic.makeRustProject')(function* (
     },
   };
 });
+// The coordinator owns the native lease. This lookup cannot attach or update a document.
+export const readySavedDiskObservation = Effect.fn('semantic.rustReadySavedDiskObservation')(function* (
+  api: Pick<SemanticSession, 'observation'>,
+  basis: Observation,
+  requested: Observation,
+) {
+  if (requested.view.kind !== 'disk') return;
+  const current = yield* api.observation(requested.uri);
+  if (!current) return;
+  const expected = {
+    ...requested,
+    configuration: basis.configuration,
+    provider: basis.provider,
+    projectEpoch: current.projectEpoch,
+  };
+  if (observationKey(current) === observationKey(expected)) return current;
+});
+
 const Status = Schema.Struct({health: Schema.Literals(['ok', 'warning', 'error']), quiescent: Schema.Boolean});
 export const makeRustSession = Effect.fn('semantic.makeRustSession')(function* (
   client: LspClient,

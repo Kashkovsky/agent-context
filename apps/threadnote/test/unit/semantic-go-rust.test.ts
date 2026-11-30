@@ -1899,9 +1899,8 @@ for (const language of ['go', 'rust'] as const) {
                 coordinator.use(observation, 45000, api => api.query('hover', observation, first.position, 30000)),
               );
             const config = yield* coordinator.attach(configurationInput, first.row.text, language);
-            if (intelRust) {
-              configuration.mockClear();
-              const ready = yield* coordinator.attach(
+            const attachReadyDefinition = () =>
+              coordinator.attach(
                 configurationInput,
                 first.row.text,
                 'rust',
@@ -1911,19 +1910,37 @@ for (const language of ['go', 'rust'] as const) {
                 undefined,
                 true,
               );
+            if (intelRust) {
+              configuration.mockClear();
+              const ready = yield* attachReadyDefinition();
               expect(ready.observation).toEqual(config.observation);
-              expect(configuration).toHaveBeenCalledTimes(1);
+              expect(configuration).not.toHaveBeenCalled();
               const definition = yield* coordinator.use(ready.observation, 45000, api =>
                 api.query('definition', ready.observation, first.position, 30000),
               );
               expect(definition.status).toBe('ok');
-              expect(configuration).toHaveBeenCalledTimes(3);
+              expect(configuration).toHaveBeenCalledTimes(2);
             }
             yield* f.fs.writeFileString(
               first.row.configFile,
               (yield* f.fs.readFileString(first.row.configFile)) + (language === 'go' ? '// changed\n' : '# changed\n'),
             );
-            expect(yield* rejected(config.observation)).toBe('rejected');
+            if (intelRust) {
+              configuration.mockClear();
+              const ready = yield* attachReadyDefinition();
+              expect(ready.observation).toEqual(config.observation);
+              expect(configuration).not.toHaveBeenCalled();
+              const query = vi.fn();
+              const failure = yield* failureCode(
+                coordinator.use(ready.observation, 45000, api => {
+                  query();
+                  return api.query('definition', ready.observation, first.position, 30000);
+                }),
+              );
+              expect(failure).toBe('rejected');
+              expect(query).not.toHaveBeenCalled();
+              expect(configuration).toHaveBeenCalledTimes(1);
+            } else expect(yield* rejected(config.observation)).toBe('rejected');
             const current = yield* coordinator.attach(configurationInput, first.row.text, language);
             expect(current.observation.configuration).not.toBe(config.observation.configuration);
             expect(current.observation.projectEpoch).toBeGreaterThan(config.observation.projectEpoch);

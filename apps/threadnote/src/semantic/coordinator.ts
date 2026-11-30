@@ -591,9 +591,20 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           return yield* LspFault.make({code: 'rejected'});
         const id = sessionIdentity(fixed);
         let session = sessions.get(id);
-        let readyRustObservation: Observation | undefined;
         session?.startup.bind(control);
-        let diskBasis = session ? yield* configurationBasis(providerId, worktree, session.startup) : '';
+        const readyRustObservation =
+          reuseReadyDiskQuery &&
+          !control &&
+          !existingOnly &&
+          language === 'rust' &&
+          session?.verifyNativeOwner &&
+          !session.closing &&
+          !session.sources
+            ? yield* Rust.readySavedDiskObservation(session.api, session.basis, fixed)
+            : undefined;
+        let diskBasis =
+          readyRustObservation?.configuration ??
+          (session ? yield* configurationBasis(providerId, worktree, session.startup) : '');
         fixed = {...fixed, configuration: diskBasis};
         if (session && (session.diskBasis !== diskBasis || session.basis.toolchain !== toolchain)) {
           // A read-only existing-only request never closes a running session; it only reports that none is usable.
@@ -898,6 +909,8 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           }
           session = created.value;
           sessions.set(id, session);
+        } else if (readyRustObservation) {
+          fixed = readyRustObservation;
         } else {
           if (session.sources?.poisoned()) {
             yield* retire(id, session);
@@ -905,15 +918,6 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           }
           fixed = {...fixed, provider: session.basis.provider, projectEpoch: session.basis.projectEpoch};
           const active = session;
-          if (
-            reuseReadyDiskQuery &&
-            !control &&
-            !existingOnly &&
-            language === 'rust' &&
-            fixed.view.kind === 'disk' &&
-            active.verifyNativeOwner
-          )
-            readyRustObservation = yield* active.api.observation(fixed.uri);
           const upsert = reuseReadyDiskQuery
             ? (active.api.upsertForSavedDiskQuery ?? active.api.upsert)
             : active.api.upsert;
@@ -940,8 +944,8 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           if (fixed.view.kind === 'disk' && (yield* boundedFileDigest(file, 32 * 1024 * 1024)) !== fixed.content)
             return yield* LspFault.make({code: 'rejected'});
           const key = observationKey(fixed);
-          if (readyRustObservation && active.verifyNativeOwner && observationKey(readyRustObservation) === key) {
-            // An unchanged attachment publishes no wire update. The immediate query still opens and closes its checks.
+          if (readyRustObservation && active.verifyNativeOwner) {
+            // The no-op sends no wire update. The immediate query opens and closes the full configuration checks.
             const current = yield* active.api.observation(fixed.uri);
             if (!current || observationKey(current) !== key || active.closing || sessions.get(id) !== active)
               return yield* SemanticSessionFault.make({reason: 'stale'});
