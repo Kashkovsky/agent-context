@@ -1,0 +1,16 @@
+name: Temporary P11 Java phase observation
+
+on:
+  push:
+    branches: [codex/threadnote-6-p11-arm64-java-phase-45b91a3b]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-arm64:
+    if: github.repository == 'threadnote/threadnote' && !github.event.deleted
+    uses: ./.github/workflows/native-release-smoke.yml
+    with:
+      runner: windows-11-arm
+      target: windows-arm64

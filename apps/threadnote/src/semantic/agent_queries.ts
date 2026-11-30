@@ -40,6 +40,7 @@ import {
   semanticAgentQueryKey,
 } from './agent_query_protocol.js';
 import {semanticHostSelection} from './host_catalog.js';
+import {measureP11JavaArmPhase, traceP11JavaArmReferences} from './p11_java_arm_phase.js';
 
 const fail = (status: Exclude<SemanticAgentQueryResult['status'], 'ok'>, reason: string): SemanticAgentQueryResult => ({
   version: 1,
@@ -213,7 +214,7 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
     runtimeIdentity,
     ...selected.profile.catalog,
   });
-  const raw = yield* endpoint.request({
+  const endpointRequest = endpoint.request({
     operation: 'agent-query',
     request: {
       worktree,
@@ -233,6 +234,7 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
       ...(services.attachOnly ? {attachOnly: true as const} : {}),
     },
   });
+  const raw = yield* measureP11JavaArmPhase('host-request', endpointRequest);
   let result = yield* Schema.decodeUnknownEffect(SemanticAgentQueryResult)(raw).pipe(
     Effect.catch(() => {
       if (!Schema.is(EndpointRefusal)(raw)) return Effect.fail(LspFault.make({code: 'protocol'}));
@@ -519,6 +521,7 @@ export const runSemanticAgentQueryWith = <ContextR = never>(
         ),
       ),
     ),
+    effect => traceP11JavaArmReferences('host', Schema.is(SemanticAgentQuery)(input) ? input : {}, effect),
   );
 
 /** Production CLI and MCP use exactly the same host binding and outcome semantics. */

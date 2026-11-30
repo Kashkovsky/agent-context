@@ -667,6 +667,10 @@ jobs:
           $caseName = if ($language -ceq 'typescript') { 'writer' } else { "$language-writer" }
           $summaryPath = ".context/installed-e2e/p11-${env:WINDOWS_WRITER_TARGET}-$caseName.json"
           $summary = [ordered]@{ version = 1; scope = 'partial-writer-fixture'; target = $target; language = $language; status = 'failed'; stage = 'source'; productionQualified = $false }
+          $javaPhaseDiagnostic = $env:GITHUB_REPOSITORY -ceq 'threadnote/threadnote' -and $env:GITHUB_EVENT_NAME -ceq 'push' -and
+              $env:GITHUB_REF -ceq 'refs/heads/codex/threadnote-6-p11-arm64-java-phase-45b91a3b' -and
+              $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and $env:RUNNER_ARCH -ceq 'ARM64' -and
+              $target -ceq 'windows-arm64' -and $language -ceq 'java'
           New-Item -ItemType Directory -Force .context/installed-e2e | Out-Null
           try {
             $commit = git rev-parse HEAD
@@ -1041,6 +1045,20 @@ jobs:
             $summary.manifestSha256 = File-Sha256 $manifest
             $summary.providerInputsSha256 = File-Sha256 $inputs
             $summary.stage = 'writer'
+            if ($javaPhaseDiagnostic) {
+              & bun --eval 'import {randomBytes} from "node:crypto";
+                import {runtimeOpenPrivateWriterDirectory, runtimeClosePrivateWriterDirectory,
+                  runtimePublishPrivateWriterFile} from "@threadnote/platform/system";
+                const dir = runtimeOpenPrivateWriterDirectory(Bun.argv[1]);
+                try {
+                  const marker = "p11-java-arm64-phase-v1";
+                  const result = runtimePublishPrivateWriterFile(dir, marker, new TextEncoder().encode(marker), {
+                    mode: "exclusive", nonce: randomBytes(16).toString("hex"), assertCurrentSync: () => {}
+                  });
+                  if (result.status !== "published") throw new Error("Trace marker publication unconfirmed");
+                } finally { runtimeClosePrivateWriterDirectory(dir); }' $env:WINDOWS_NATIVE_STAGE *> $null
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot enable the private Java phase trace' }
+            }
             & bun scripts/qualify-semantic-providers.ts --candidate-manifest $manifest --provider-inputs $inputs --writer-fixture --output $receipt *> (Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName.log")
             $summary.exitCode = $LASTEXITCODE
             if (Test-Path -LiteralPath $receipt -PathType Leaf) {
@@ -1247,6 +1265,34 @@ jobs:
           } catch {
             # The stage and allowlisted results are the only diagnostics that leave the runner.
           } finally {
+            if ($javaPhaseDiagnostic) {
+              $summary.javaPhases = [ordered]@{}
+              foreach ($role in @('host', 'coordinator')) {
+                $summary.javaPhases[$role] = @{ status = 'unobserved' }
+                try {
+                  $claim = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-java-arm64-phase-v1-$role.claim"
+                  if (Test-Path -LiteralPath $claim -PathType Leaf) { $summary.javaPhases[$role].status = 'claimed' }
+                  $trace = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-java-arm64-phase-v1-$role.json"
+                  if (!(Test-Path -LiteralPath $trace -PathType Leaf)) { continue }
+                  $entry = Get-Item -LiteralPath $trace
+                  if ($entry.Length -lt 2 -or $entry.Length -gt 4096 -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                  $rows = Get-Content -LiteralPath $trace -Raw | ConvertFrom-Json -NoEnumerate
+                  if ($rows -isnot [array] -or $rows.Count -lt 1 -or $rows.Count -gt 24) { continue }
+                  $last = 0
+                  $events = @(
+                    foreach ($row in $rows) {
+                      if ($row.phase -isnot [string] -or $row.phase -cnotin @('host-query', 'host-request', 'coordinator-query', 'attach', 'configuration', 'use', 'java-runtime', 'jdt-ready', 'jdt-references') -or
+                          $row.edge -isnot [string] -or $row.edge -cnotin @('start', 'ok', 'failed', 'interrupted') -or
+                          ($row.milliseconds -isnot [int] -and $row.milliseconds -isnot [long]) -or
+                          $row.milliseconds -lt $last -or $row.milliseconds -gt 300000) { break }
+                      $last = $row.milliseconds
+                      @{ phase = $row.phase; edge = $row.edge; milliseconds = $last }
+                    }
+                  )
+                  if ($events.Count -eq $rows.Count) { $summary.javaPhases[$role] = @{ status = 'observed'; events = $events } }
+                } catch { }
+              }
+            }
             $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $summaryPath -Encoding utf8
           }
           if ($summary.status -cne 'partial-pass') { throw "Windows $language writer trial did not pass on $target. Inspect the bounded installed E2E summary." }
@@ -1292,7 +1338,15 @@ jobs:
           WINDOWS_WRITER_LANGUAGE: rust
         run: *windows-writer-case
       - name: Run one P11 Java writer case on Windows
-        if: *windows-writer-guard
+        if: >-
+          !cancelled() && steps.windows-extracted-release.outcome == 'success' && runner.os == 'Windows' &&
+          ((github.repository == 'threadnote/threadnote' && github.event_name == 'push' && !github.event.deleted &&
+          github.ref == 'refs/heads/codex/threadnote-6-p11-arm64-java-phase-45b91a3b' &&
+          inputs.target == 'windows-arm64' && runner.arch == 'ARM64') ||
+          (((inputs.target == 'windows-x64' && runner.arch == 'X64') ||
+          (inputs.target == 'windows-arm64' && runner.arch == 'ARM64')) && github.event_name == 'pull_request' &&
+          github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == '6.0.0' && github.base_ref == 'main'))
         timeout-minutes: 15
         shell: pwsh
         env:

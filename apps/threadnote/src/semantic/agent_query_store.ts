@@ -24,6 +24,7 @@ import {readBounded} from './fingerprint.js';
 import {isLspRetirementCode, LspFault} from './lsp_transport.js';
 import {SemanticSessionFault, type SemanticLanguage} from './provider.js';
 import {SemanticProviderNotRunning} from './source_evidence.js';
+import {measureP11JavaArmPhase, traceP11JavaArmReferences} from './p11_java_arm_phase.js';
 
 interface RetainedQuery {
   readonly binding: string;
@@ -101,7 +102,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       documentVersion: null,
       projectEpoch: 0,
     };
-    return yield* coordinator.attach(
+    const attaching = coordinator.attach(
       seed,
       text,
       request.language,
@@ -111,6 +112,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       queryRemaining,
       reuseReadyDiskQuery,
     );
+    return yield* measureP11JavaArmPhase('attach', attaching);
   });
   const query = Effect.fn('semantic.agentDiskQuery')(function* (
     request: SemanticAgentEndpointQuery,
@@ -185,7 +187,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       ).pipe(Effect.catchIf(Schema.is(SemanticProviderNotRunning), () => Effect.succeed(null))));
     if (attached === null) return structuredClone(semanticProviderNotRunning);
     const operationBudget = queryRemaining ?? Effect.succeed(request.milliseconds);
-    const outcome = yield* coordinator.use(attached.observation, yield* operationBudget, api => {
+    const using = coordinator.use(attached.observation, yield* operationBudget, api => {
       if (reuse)
         return Effect.gen(function* () {
           const staleSource = () => SemanticSessionFault.make({reason: 'stale'});
@@ -257,6 +259,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
           })
         : api.query(request.operation, attached.observation, request.position, request.milliseconds);
     });
+    const outcome = yield* measureP11JavaArmPhase('use', using);
     if (outcome.status !== 'ok') return outcome;
     const javaBufferSymbols =
       runtimePlatform === 'win32' &&
@@ -364,6 +367,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
                 evidence: null,
               },
         ),
+        effect => traceP11JavaArmReferences('coordinator', request, effect),
       ),
     prune: store.prune,
     observe: (observation: Observation, milliseconds: number, purpose?: 'context-close') =>

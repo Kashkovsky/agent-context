@@ -18,6 +18,7 @@ import {
   withinReadDeadline,
 } from '@threadnote/platform/read_deadline';
 import {LspFault, makeLspClient, type LspClient, type WireStop} from '../lsp_transport.js';
+import {measureP11JavaArmPhase} from '../p11_java_arm_phase.js';
 import {
   makeLspSession,
   makeSemanticNotifications,
@@ -630,10 +631,15 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
       request: (method, params, milliseconds) =>
         Effect.gen(function* () {
           yield* sourceVerify;
+          const sent = client.request(method, params, milliseconds);
+          const request =
+            method === 'textDocument/documentSymbol'
+              ? measureP11JavaArmPhase('jdt-ready', sent)
+              : method === 'textDocument/references'
+                ? measureP11JavaArmPhase('jdt-references', sent)
+                : sent;
           const response = yield* Effect.exit(
-            client
-              .request(method, params, milliseconds)
-              .pipe(Effect.flatMap(result => mapJavaSourceResponse(method, result, sourceUri))),
+            request.pipe(Effect.flatMap(result => mapJavaSourceResponse(method, result, sourceUri))),
           );
           yield* sourceVerify;
           if (method === 'textDocument/documentSymbol' && Exit.isSuccess(response)) {
@@ -747,7 +753,7 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
     ) =>
       Effect.gen(function* () {
         const fixed = structuredClone(observation);
-        yield* verify;
+        yield* measureP11JavaArmPhase('java-runtime', verify);
         const completed = yield* operation(fixed).pipe(
           Effect.catchIf(Schema.is(JavaSourceTargetFault), () =>
             Effect.gen(function* () {
@@ -776,7 +782,7 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
           ),
           Effect.exit,
         );
-        yield* verify;
+        yield* measureP11JavaArmPhase('java-runtime', verify);
         const result = yield* completed;
         if (result.status === 'stale') return result;
         const current = yield* session.observation(fixed.uri);
@@ -837,7 +843,7 @@ export const makeJavaSession = Effect.fn('semantic.makeJavaSession')(
     ) =>
       Effect.gen(function* () {
         const fixed = structuredClone(args[0]);
-        yield* verify;
+        yield* measureP11JavaArmPhase('java-runtime', verify);
         if (queryOwner) yield* queryOwner;
         const completed = yield* Effect.exit(
           Effect.gen(function* () {

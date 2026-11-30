@@ -32,6 +32,7 @@ import {
   windowsOwnedOutputCleanupReserve,
 } from './lsp_transport.js';
 import {SemanticSessionFault} from './provider.js';
+import {measureP11JavaArmPhase} from './p11_java_arm_phase.js';
 import {
   runtimeAssertPrivateProviderPath,
   runtimeNativeDescriptorOperations,
@@ -684,17 +685,20 @@ export const runSemanticSelectedVerification = Effect.fn('semantic.selectedVerif
   const intended = system.intendedChildEnvironment(environment, 'semantic-coordinator');
   const stdout =
     system.platform === 'win32'
-      ? yield* runWindowsOwnedOutput({
-          label: 'threadnote',
-          executable: system.executablePath,
-          args,
-          cwd: system.currentDirectory(),
-          environment:
-            commandEnvironment(system.executablePath, intended, environment, yield* ChildEnvironmentPolicy) ?? {},
-          milliseconds,
-          maxOutputBytes: verifierOutputLimit,
-          deadline: Option.getOrUndefined(inherited),
-        })
+      ? yield* measureP11JavaArmPhase(
+          configurationOnly && id === 'jdtls' ? 'configuration' : undefined,
+          runWindowsOwnedOutput({
+            label: 'threadnote',
+            executable: system.executablePath,
+            args,
+            cwd: system.currentDirectory(),
+            environment:
+              commandEnvironment(system.executablePath, intended, environment, yield* ChildEnvironmentPolicy) ?? {},
+            milliseconds,
+            maxOutputBytes: verifierOutputLimit,
+            deadline: Option.getOrUndefined(inherited),
+          }),
+        )
       : (yield* command.execute(system.executablePath, args, {
           env: intended,
           timeoutMs: milliseconds,
