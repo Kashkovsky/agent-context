@@ -656,8 +656,8 @@ jobs:
           }
           $target = if ($env:WINDOWS_WRITER_TARGET -ceq 'windows-x64') { 'windows-x64-baseline' } else { $env:WINDOWS_WRITER_TARGET }
           $language = $env:WINDOWS_WRITER_LANGUAGE
-          if ($language -cnotin @('typescript', 'javascript', 'go') -or
-              ($language -ceq 'go' -and $target -cnotin @('windows-arm64', 'windows-x64-baseline'))) { throw 'Invalid Windows writer language or target' }
+          if ($language -cnotin @('typescript', 'javascript', 'go', 'python') -or
+              $target -cnotin @('windows-arm64', 'windows-x64-baseline')) { throw 'Invalid Windows writer language or target' }
           $caseName = if ($language -ceq 'typescript') { 'writer' } else { "$language-writer" }
           $summaryPath = ".context/installed-e2e/p11-${env:WINDOWS_WRITER_TARGET}-$caseName.json"
           $summary = [ordered]@{ version = 1; scope = 'partial-writer-fixture'; target = $target; language = $language; status = 'failed'; stage = 'source'; productionQualified = $false }
@@ -686,24 +686,27 @@ jobs:
             $receipt = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-receipt.json"
             @{ binary = $binary; binarySha256 = $summary.binarySha256; releaseSha256 = $summary.releaseSha256; sourceCommit = $commit; sourceTree = $tree } |
               ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
-            if ($language -ceq 'go') {
-              $summary.stage = 'go-artifacts'
-              $summary.goArtifactStage = 'private-stage'
-              if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Go writer provisioning requires a disposable GitHub runner' }
-              $goRoot = & bun --eval 'import {runtimeClosePrivateWriterDirectory, runtimeOpenPrivateWriterChild, runtimeProvisionPrivateWriterDirectory} from "@threadnote/platform/system";
+            if ($language -cin @('go', 'python')) {
+              $summary.stage = "$language-artifacts"
+              $summary["${language}ArtifactStage"] = 'private-stage'
+              if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Provider provisioning requires a disposable GitHub runner' }
+              $artifactRoot = & bun --eval 'import {runtimeClosePrivateWriterDirectory, runtimeOpenPrivateWriterChild, runtimeProvisionPrivateWriterDirectory} from "@threadnote/platform/system";
                 const stage = runtimeProvisionPrivateWriterDirectory(Bun.argv[1]);
                 try {
-                  const child = runtimeOpenPrivateWriterChild(stage, "p11-go", true);
+                  const child = runtimeOpenPrivateWriterChild(stage, "p11-" + Bun.argv[2], true);
                   try { console.log(child.path); } finally { runtimeClosePrivateWriterDirectory(child); }
-                } finally { runtimeClosePrivateWriterDirectory(stage); }' $env:WINDOWS_NATIVE_STAGE
-              if ($LASTEXITCODE -ne 0 -or !$goRoot) { throw 'Go private stage failed' }
+                } finally { runtimeClosePrivateWriterDirectory(stage); }' $env:WINDOWS_NATIVE_STAGE $language
+              if ($LASTEXITCODE -ne 0 -or !$artifactRoot) { throw 'Provider private stage failed' }
               # The native parent has a noninheriting ACL. Give the extracted and built files a private inheritable ACL.
-              $goRoot = Join-Path $goRoot 'artifacts'
-              if (Test-Path -LiteralPath $goRoot) { throw 'The Go artifact directory must be new' }
+              $artifactRoot = Join-Path $artifactRoot 'artifacts'
+              if (Test-Path -LiteralPath $artifactRoot) { throw 'The provider artifact directory must be new' }
               $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
               $acl = [System.Security.AccessControl.DirectorySecurity]::new()
               $acl.SetSecurityDescriptorSddlForm("O:${user}D:P(A;OICI;FA;;;${user})")
-              [System.IO.FileSystemAclExtensions]::CreateDirectory($acl, $goRoot) | Out-Null
+              [System.IO.FileSystemAclExtensions]::CreateDirectory($acl, $artifactRoot) | Out-Null
+            }
+            if ($language -ceq 'go') {
+              $goRoot = $artifactRoot
               $summary.goArtifactStage = 'sdk-archive'
               $sdkArchive = if ($target -ceq 'windows-arm64') {
                 @{ name = 'go1.27.3.windows-arm64.zip'; size = 75113075; sha256 = 'c507872ff21f8a7cd3c1c217b059c6f7271a4a9d8e692810ef9dd3e1f601197c' }
@@ -797,6 +800,63 @@ jobs:
               $summary.goExecutableSha256 = $go.goExecutableDigest
               $summary.sdkTreeSha256 = $go.sdkTreeDigest
               $summary.goArtifactStage = 'ready'
+            } elseif ($language -ceq 'python') {
+              $summary.pythonArtifactStage = 'archives'
+              $node = if ($target -ceq 'windows-arm64') {
+                @{ name = 'node-v24.19.0-win-arm64'; size = 33463079; archiveSha256 = '8502f4a50b458d4cc38ed8f2001556c2cd239d464920f74017926ccb1e1c157f'; executableSha256 = '3958e4bb3f2d4ef37c938215dfc65a9d3c9d839b5060fec103bd2345fa78e951' }
+              } else {
+                @{ name = 'node-v24.19.0-win-x64'; size = 37304352; archiveSha256 = '57f71ab3652e797d84acddc79c81cc9ff1c6ddb2a1974cdb83f00fee9bff4c73'; executableSha256 = '3602f2bb1a10f2cbab4c36886218a33c1ab3db87290e73b033c46c77147d0237' }
+              }
+              $nodeArchive = Join-Path $artifactRoot ($node.name + '.zip')
+              $wheelArchive = Join-Path $artifactRoot 'basedpyright.whl'
+              $wheelSha256 = '3a53aeb93a86675ded0e12bc27bd8476c1742356de07ad8cab67bff18110c690'
+              Invoke-WebRequest -Uri ("https://nodejs.org/dist/v24.19.0/" + $node.name + '.zip') -OutFile $nodeArchive -TimeoutSec 120
+              Invoke-WebRequest -Uri 'https://files.pythonhosted.org/packages/de/53/0031b22e118264a57a3b64dfc0c8f0659b81af5bccd419ac62933013c601/basedpyright-1.40.2-py3-none-any.whl' -OutFile $wheelArchive -TimeoutSec 120
+              if ((Get-Item -LiteralPath $nodeArchive).Length -ne $node.size -or
+                  (File-Sha256 $nodeArchive) -cne $node.archiveSha256 -or
+                  (Get-Item -LiteralPath $wheelArchive).Length -ne 13694487 -or
+                  (File-Sha256 $wheelArchive) -cne $wheelSha256) { throw 'Python archives differ' }
+              $summary.pythonArtifactStage = 'extract'
+              $zip = [System.IO.Compression.ZipFile]::OpenRead($nodeArchive)
+              try {
+                foreach ($file in @('node.exe', 'LICENSE')) {
+                  $entry = $zip.GetEntry($node.name + '/' + $file)
+                  [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $artifactRoot $file))
+                }
+              } finally { $zip.Dispose() }
+              $wheelRoot = Join-Path $artifactRoot 'wheel'
+              [System.IO.Compression.ZipFile]::ExtractToDirectory($wheelArchive, $wheelRoot)
+              $summary.pythonArtifactStage = 'owner'
+              $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+              & $icacls $artifactRoot /setowner "*$user" /T /L /Q *> (Join-Path $env:WINDOWS_NATIVE_STAGE 'p11-python-owner.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Python artifact ownership failed' }
+              $provider = @{
+                version = 1; language = 'python'; runtimeVersion = '24.19.0'
+                runtime = Join-Path $artifactRoot 'node.exe'; runtimeDigest = $node.executableSha256
+                serverDirectory = Join-Path $wheelRoot 'basedpyright'
+                serverTreeDigest = '4c5cb52ea59fd5979870bfcbb58d83d3198ba42f34680f0e1580305e8048ea50'
+                notices = @(
+                  @{ component = 'basedpyright-1.40.2'; file = Join-Path $wheelRoot 'basedpyright-1.40.2.dist-info\licenses\LICENSE.txt'; sha256 = 'f7c936bc43f132b08497ac952e9376cbc102e5eedb4bf6ec902ea8442bd9c68d' },
+                  @{ component = 'node-24.19.0'; file = Join-Path $artifactRoot 'LICENSE'; sha256 = 'd9c4eeda951d6d08f4aa1316b61aafcf67e6da5f79b18f8edeb56fa6abdc038c' }
+                )
+              }
+              $provider | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $inputs -Encoding utf8
+              $summary.pythonArtifactStage = 'byte-preflight'
+              & bun --eval 'import {runtimeAssertPrivateProviderPath, runtimeNativePlatformTarget} from "@threadnote/platform/system";
+                import {readProviderInputs} from "./apps/threadnote/test/evaluation/semantic-qualification/provider-fixture.ts";
+                const [file, target] = Bun.argv.slice(1);
+                if (runtimeNativePlatformTarget() !== target) throw new Error("Python native host differs");
+                const {input} = await readProviderInputs(file);
+                if (input.language !== "python") throw new Error("Python input missing");
+                runtimeAssertPrivateProviderPath(input.runtime, {kind: "file"});
+                runtimeAssertPrivateProviderPath(input.serverDirectory, {kind: "directory"});
+                for (const notice of input.notices) runtimeAssertPrivateProviderPath(notice.file, {kind: "file"});' $inputs $target *> (Join-Path $env:WINDOWS_NATIVE_STAGE 'p11-python-preflight.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Python artifact preflight failed' }
+              $summary.providerSha256 = $provider.serverTreeDigest
+              $summary.providerArchiveSha256 = $wheelSha256
+              $summary.runtimeSha256 = $node.executableSha256
+              $summary.runtimeArchiveSha256 = $node.archiveSha256
+              $summary.pythonArtifactStage = 'ready'
             } else {
               $summary.providerSha256 = File-Sha256 (Join-Path $asset 'tsc.exe')
               $summary.assetManifestSha256 = File-Sha256 (Join-Path $asset 'manifest.json')
@@ -971,6 +1031,16 @@ jobs:
           WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
           WINDOWS_WRITER_TARGET: ${{ inputs.target }}
           WINDOWS_WRITER_LANGUAGE: go
+        run: *windows-writer-case
+      - name: Run one P11 Python writer case on Windows
+        if: *windows-writer-guard
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: ${{ inputs.target }}
+          WINDOWS_WRITER_LANGUAGE: python
         run: *windows-writer-case
       - name: Preserve installed E2E timings
         if: ${{ always() && !endsWith(inputs.target, '-musl') }}
