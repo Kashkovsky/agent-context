@@ -809,6 +809,18 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
         });
         expect(f.upsertMilliseconds).toEqual([10000, 45000]);
         expect(f.diagnosticMilliseconds).toEqual([33000]);
+
+        const references = {...warm, operation: 'references' as const, position: {line: 0, character: 6}};
+        const navigation = yield* disk.query({
+          ...references,
+          query: semanticAgentQueryKey(runtime, profile, references),
+        });
+        expect(navigation.status).toBe('ok');
+        const attachOnly = {...warm, attachOnly: true as const};
+        const attached = yield* disk.query({...attachOnly, query: semanticAgentQueryKey(runtime, profile, attachOnly)});
+        expect(attached.status).toBe('ok');
+        expect(f.upsertMilliseconds).toEqual([10000, 45000, 10000, 10000]);
+        expect(f.diagnosticMilliseconds).toEqual([33000, 45000]);
         expect(f.constructions).toHaveLength(1);
       }).pipe(TestClock.withLive),
     );

@@ -204,8 +204,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
             return yield* staleSource();
           return result;
         });
-      const operation = request.operation;
-      return operation === 'diagnostics'
+      return request.operation === 'diagnostics'
         ? Effect.gen(function* () {
             const snapshot = yield* api.diagnostics(attached.observation, yield* operationBudget);
             if (snapshot.evidence === undefined)
@@ -244,9 +243,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
               })),
             };
           })
-        : Effect.flatMap(operationBudget, milliseconds =>
-            api.query(operation, attached.observation, request.position, milliseconds),
-          );
+        : api.query(request.operation, attached.observation, request.position, request.milliseconds);
     });
     if (outcome.status !== 'ok') return outcome;
     if (existing?.kind === 'buffer' || request.view !== undefined) {
@@ -310,7 +307,14 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       }),
     query: (request: SemanticAgentEndpointQuery, existing?: AgentQueryAttachment) =>
       Effect.gen(function* () {
-        if (request.language !== 'java' || existing || request.view || request.cursor)
+        if (
+          request.language !== 'java' ||
+          request.operation !== 'diagnostics' ||
+          request.attachOnly ||
+          existing ||
+          request.view ||
+          request.cursor
+        )
           return yield* query(request, existing).pipe(Effect.timeoutOption(request.milliseconds));
         const deadline = yield* makeReadDeadline(request.milliseconds);
         const remaining = readDeadlineRemaining(deadline).pipe(
