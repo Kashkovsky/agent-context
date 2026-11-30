@@ -37,8 +37,9 @@ const WINDOWS_PROVIDER_SCRATCH_SOURCE = 'apps/threadnote/src/semantic/providers/
 const PYTHON_CAPSULE_SHA256 = '5ab754fcb4b17d6af3f9a04274a8da38caa9e9643ca57c188f5f673b3d7d4abf';
 // Bind marker allocation, descriptor identities, preload publication and retained readback.
 const PYTHON_WINDOWS_PUBLISHER_SHA256 = 'f63be134b8e9d5648fd92b66b4e7284937400781a81d3e47883c375d7932ee54';
-// Bind both scratch routes and their selected generator, publication, verification and launch arguments.
-const PYTHON_PUBLICATION_ROUTE_SHA256 = 'ed13daec9af046f29f4b6c12c256df5e0c5bbd86846ee00db790cd24f90edb78';
+// Bind both scratch routes through the complete launch and readiness return object.
+const PYTHON_PUBLICATION_ROUTE_SHA256 = 'e634f18243df5c2a750d8d10bb7352ea8cc662f7ad6838487624bf9d8878c12e';
+const PYTHON_EFFECT_IMPORT = "import {Effect, FileSystem, Option, Path, Schema} from 'effect';";
 const PYTHON_IMPORTS = new Set([
   "import {Digest as EffectDigest} from 'effect/crypto';",
   "import {isJsonObject} from '@threadnote/platform/json';",
@@ -56,7 +57,7 @@ const PYTHON_IMPORTS = new Set([
   "import * as EffectArray from 'effect/Array';",
   "import * as EffectRecord from 'effect/Record';",
   "import * as EffectString from 'effect/String';",
-  "import {Effect, FileSystem, Option, Path, Schema} from 'effect';",
+  PYTHON_EFFECT_IMPORT,
   "import {parse as parseJsonc, type ParseError} from 'jsonc-parser';",
   "import {parse as parseToml} from 'smol-toml';",
   "import {Digest, Identifier} from '@threadnote/semantic/contracts';",
@@ -214,6 +215,19 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
       const directConst = (node: ts.VariableDeclaration) =>
         directDeclaration(node) && !!(node.parent.flags & ts.NodeFlags.Const);
       if (!directConst(generated[0]) || !directConst(payload[0])) return undefined;
+      const pathBindings = named('path');
+      const pathBinding = pathBindings[0];
+      if (
+        pathBindings.length !== 1 ||
+        !directConst(pathBinding) ||
+        pathBinding.parent.parent.getText(file) !== 'const path = yield* Path.Path;' ||
+        !EffectArray.some(
+          file.statements,
+          statement => ts.isImportDeclaration(statement) && statement.getText(file) === PYTHON_EFFECT_IMPORT,
+        )
+      )
+        return undefined;
+      const pathBindingStart = pathBinding.getStart(file);
       const generation = EffectArray.filter(calls, node => node.expression.getText(file) === 'pythonProviderBootstrap');
       const posixGeneration = generated[0].initializer;
       const windowsGeneration = EffectArray.findFirst(
@@ -271,12 +285,13 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
       if (sourcePosition < 0 || publicationPosition <= sourcePosition || returnPosition <= publicationPosition)
         return undefined;
       const directory = EffectArray.filter(named('directory'), directDeclaration);
-      const ready = runtimeArguments[0].parent.properties[3];
-      if (directory.length !== 1 || !ready || !ts.isPropertyAssignment(ready) || ready.name.getText(file) !== 'ready')
-        return undefined;
+      if (directory.length !== 1) return undefined;
       const routeStart = directory[0].parent.parent.getStart(file),
-        routeEnd = ready.end;
-      if (sha256HexSync(EffectString.slice(routeStart, routeEnd)(source)) !== PYTHON_PUBLICATION_ROUTE_SHA256)
+        routeEnd = runtimeArguments[0].parent.end;
+      if (
+        routeStart <= pathBinding.end ||
+        sha256HexSync(EffectString.slice(routeStart, routeEnd)(source)) !== PYTHON_PUBLICATION_ROUTE_SHA256
+      )
         return undefined;
       const insideRoute = (node: ts.Node) => node.pos >= routeStart && node.end <= routeEnd;
       const scratch = EffectArray.filter(calls, node => node.expression.getText(file) === 'makeWindowsProviderScratch');
@@ -310,6 +325,20 @@ async function pythonResidualSource(session: TypeScriptSyntaxSession, source: st
             (node.pos < publisherStart || node.end > windowsPublisher.end)
           )
             invalid = true;
+          if (
+            node.text === 'Path' &&
+            !ts.isImportSpecifier(node.parent) &&
+            !insideRoute(node) &&
+            (node.pos < pathBindingStart || node.end > pathBinding.end)
+          ) {
+            const tag = node.parent;
+            if (
+              !ts.isPropertyAccessExpression(tag) ||
+              !ts.isCallExpression(tag.parent) ||
+              tag.parent.getText(file) !== 'Effect.provideService(Path.Path, path)'
+            )
+              invalid = true;
+          }
           // This closed owner has no global-object dependency outside the pinned capsule.
           // Reject aliases as well as direct replacement of its JSON intrinsic.
           if (['globalThis', 'global', 'self', 'window'].includes(node.text)) invalid = true;

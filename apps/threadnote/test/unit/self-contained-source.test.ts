@@ -413,6 +413,18 @@ describe('self-contained source Python boundary', () => {
         'beforeLaunch: Effect.void,',
       )(source),
       EffectString.replace(
+        '      interpreterExecution: false as const,\n    },\n  };',
+        '      interpreterExecution: false as const,\n    },\n    ...{beforeLaunch: Effect.void},\n  };',
+      )(source),
+      EffectString.replace(
+        'const path = yield* Path.Path;',
+        'const path = {...(yield* Path.Path), join: (...segments: string[]) => segments[0]};',
+      )(source),
+      EffectString.replace(
+        '  const path = yield* Path.Path;',
+        '  const {Path} = options;\n  const path = yield* Path.Path;',
+      )(source),
+      EffectString.replace(
         'prefix: metadata.prefix, version: metadata.version};',
         'prefix: String(metadata.prefix), version: metadata.version};',
       )(source),
