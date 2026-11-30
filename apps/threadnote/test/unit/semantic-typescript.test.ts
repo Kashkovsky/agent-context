@@ -939,7 +939,7 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
           yield* fs.makeDirectory(directory);
           yield* fs.writeFileString(
             path.join(directory, 'tsconfig.json'),
-            '{"compilerOptions":{"strict":true},"files":["main.ts"]}',
+            JSON.stringify({compilerOptions: {strict: directory === aRoot}, files: ['main.ts']}),
           );
           yield* fs.writeFileString(path.join(directory, 'main.ts'), 'const x: number = 1;\nx;\n');
         }
@@ -954,13 +954,21 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
         expect(yield* coordinator.status).toMatchObject({providers: 2, sessions: 1});
         expect(yield* other.status).toMatchObject({providers: 2, sessions: 1});
         expect(first.observation.configuration).not.toBe(a.configuration);
+        expect(first.observation.configuration).not.toBe(second.observation.configuration);
         expect(first.observation.provider.generation).not.toBe(second.observation.provider.generation);
-        const hoverA = yield* coordinator.use(first.observation, 10000, api =>
-          api.query('hover', first.observation, {line: 1, character: 0}, 10000),
+        const [hoverA, hoverB] = yield* Effect.all(
+          [
+            coordinator.use(first.observation, 10000, api =>
+              api.query('hover', first.observation, {line: 1, character: 0}, 10000),
+            ),
+            other.use(second.observation, 10000, api =>
+              api.query('hover', second.observation, {line: 1, character: 0}, 10000),
+            ),
+          ],
+          {concurrency: 2},
         );
-        const hoverB = yield* other.use(second.observation, 10000, api =>
-          api.query('hover', second.observation, {line: 1, character: 0}, 10000),
-        );
+        expect(hoverA).toMatchObject({status: 'ok', evidence: {observation: first.observation}});
+        expect(hoverB).toMatchObject({status: 'ok', evidence: {observation: second.observation}});
         expect(JSON.stringify(hoverA)).toContain('number');
         expect(JSON.stringify(hoverB)).toContain('string');
         const token = EffectString.repeat(64)('c');
