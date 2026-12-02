@@ -58,8 +58,9 @@ jobs:
     env:
       THREADNOTE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
       # Cold runners need more than the local deadlines: the 30 s Git checkout cap failed on darwin-x64. The builder
-      # bounds this to 1-4 and the summary records it; the step and job timeouts remain the outer limits.
-      THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER: '3'
+      # bounds this to 1-4 and the summary records it; the step and job timeouts remain the outer limits. Intel macOS
+      # is the slowest host: its Go race test exceeded 3 x 240 s on a loaded runner.
+      THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER: ${{ matrix.host == 'darwin-x64' && '4' || '3' }}
     steps:
       - name: Check out the Threadnote source under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
