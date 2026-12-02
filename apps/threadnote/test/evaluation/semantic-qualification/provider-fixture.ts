@@ -784,10 +784,10 @@ interface CliResult {
 export type QualificationCli = (args: readonly string[], request: object) => Promise<CliResult>;
 
 /**
- * The fixture's change budget. rust-analyzer rename preparation exceeded 10 s on a loaded Intel macOS runner; a request
- * may ask for up to 45 s. Other languages keep the 10 s fixture budget.
+ * The fixture's query and change budget. On loaded Intel macOS runners rust-analyzer exceeded 10 s for rename
+ * preparation and 15 s for a definition query; a request may ask for up to 45 s. Other languages keep 10 s.
  */
-export const fixtureChangeMilliseconds = (language: string) => (language === 'rust' ? 30000 : 10000);
+export const fixtureRequestMilliseconds = (language: string) => (language === 'rust' ? 30000 : 10000);
 
 /** LSP characters count UTF-16 code units, including any non-BMP prefix in the authored line. */
 export function fixtureSymbolPosition(
@@ -912,7 +912,7 @@ export async function runProviderNavigation(
   const names = EffectRecord.keys(sources);
   const declaration = names[0],
     dependent = names[1];
-  const queryMilliseconds = input.language === 'rust' ? 15000 : 10000;
+  const queryMilliseconds = fixtureRequestMilliseconds(input.language);
   const request = {
     callerCwd: project,
     language: input.language,
@@ -1115,7 +1115,7 @@ export async function runProviderPreview(
 ) {
   const declaration = EffectRecord.keys(sources)[0];
   const position = fixtureSymbolPosition(sources[declaration]);
-  const changeMilliseconds = fixtureChangeMilliseconds(input.language);
+  const changeMilliseconds = fixtureRequestMilliseconds(input.language);
   const common = {version: 1, callerCwd: project, milliseconds: changeMilliseconds, maxBytes: 8192};
   const mcpChange = async (action: 'status' | 'preflight' | 'apply', request: object) => {
     const response = await within(
@@ -1549,7 +1549,7 @@ export async function runOwnedBufferFixture(
     file: join(project, declaration),
     operation: 'symbols',
     view: {kind: 'buffer', handle, documentVersion: 1},
-    milliseconds: 10000,
+    milliseconds: fixtureRequestMilliseconds(input.language),
     maxBytes: 8192,
     maxItems: 32,
     ...providerEnvironment(input),
@@ -1560,7 +1560,7 @@ export async function runOwnedBufferFixture(
     const cli = await run(['semantic', 'query', '--json'], query);
     const response = await within(
       client.callTool({name: 'semantic_query', arguments: {request: query, responseFormat: 'dual'}}, undefined, {
-        timeout: Math.max(1, Math.min(15000, deadline - Date.now())),
+        timeout: Math.max(1, Math.min(query.milliseconds + 5000, deadline - Date.now())),
       }),
       deadline - Date.now(),
     );
@@ -1592,7 +1592,7 @@ export async function runOwnedBufferFixture(
     const preview = await run(['semantic', 'change', 'prepare', '--json'], {
       version: 1,
       ...common,
-      milliseconds: fixtureChangeMilliseconds(input.language),
+      milliseconds: fixtureRequestMilliseconds(input.language),
       file: join(project, declaration),
       language: input.language,
       operation: 'rename',

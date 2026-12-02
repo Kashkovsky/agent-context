@@ -285,7 +285,7 @@ outcome retains the fixture and credential for supported recovery. This option r
 test window coordinated by the task owner; ordinary read-only runs create no writer admission.
 
 Provider branches normally have a 240-second overall budget, and their dispatcher signals after 270 seconds. The
-provider-free branch has 42 seconds. Rust change requests in the fixture ask for 30 seconds; other languages ask for 10.
+provider-free branch has 42 seconds. Rust queries and change requests in the fixture ask for 30 seconds; other languages ask for 10.
 Reports retain actual
 CLI/MCP/coordinator/provider cleanup observations. Cooperative bootstrap withdrawal and positive known-process/group
 absence precede fixture removal. An unknown process or writer outcome is a failure and retains scratch. This bounded

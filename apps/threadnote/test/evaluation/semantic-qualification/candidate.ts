@@ -37,7 +37,7 @@ import {
   runOwnedBufferFixture,
   runProviderPreview,
   runProviderActionPreview,
-  fixtureChangeMilliseconds,
+  fixtureRequestMilliseconds,
   redactCapabilities,
   protocolCapabilities,
   type JavaCandidateImportAuthority,
@@ -1027,7 +1027,7 @@ export async function runCandidateChecks(
           branches,
           report.writerRecords,
           fixture.action ? {...fixture.sources, [fixture.action.file]: fixture.action.after} : undefined,
-          fixtureChangeMilliseconds(provider.input.language),
+          fixtureRequestMilliseconds(provider.input.language),
         );
         expectedFiles = {...files, ...written};
       }
