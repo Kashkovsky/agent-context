@@ -1090,7 +1090,8 @@ export async function buildTypeScriptNativeAsset(input: TypeScriptNativeBuildInp
     GOPATH: join(staging, 'gopath'),
     ...hermeticGitEnvironment(),
   };
-  const gitIn = (cwd: string, args: readonly string[]) => run(git, [...hermeticGitArguments, ...args], cwd, env, 30000);
+  const gitIn = (cwd: string, args: readonly string[], milliseconds = 30000) =>
+    run(git, [...hermeticGitArguments, ...args], cwd, env, milliseconds);
   const privateArchive = join(staging, archive.filename);
   await writeFile(privateArchive, toolchainBytes, {mode: 0o400});
   await mkdir(extraction, {mode: 0o700});
@@ -1104,7 +1105,12 @@ export async function buildTypeScriptNativeAsset(input: TypeScriptNativeBuildInp
   if ((await gitIn(source, ['rev-parse', 'HEAD^{tree}'])).trim() !== upstream.tree)
     throw new Error('Official TypeScript tree differs.');
   if ((await gitIn(source, ['status', '--porcelain'])).trim()) throw new Error('Official TypeScript source is dirty.');
-  await gitIn(staging, ['clone', '--no-local', '--no-hardlinks', '--no-checkout', source, candidate]);
+  // A full object copy of the official source reached the 90 s (3 x 30 s) bound twice on windows-11-arm, like tar above.
+  await gitIn(
+    staging,
+    ['clone', '--no-local', '--no-hardlinks', '--no-checkout', source, candidate],
+    windows ? 120000 : 30000,
+  );
   await gitIn(candidate, ['checkout', '--detach', upstream.commit]);
   await exact(join(candidate, 'tsc', 'go.mod'), upstream.goModSha256);
   await exact(join(candidate, 'tsc', 'go.sum'), upstream.goSumSha256);
