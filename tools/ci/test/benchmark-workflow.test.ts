@@ -820,9 +820,10 @@ describe('platform benchmark workflow', () => {
     expect(job['runs-on']).toBe('ubuntu-24.04');
     expect(job['timeout-minutes']).toBe(40);
     expect(EffectRecord.keys(ratchetWorkflow.jobs)).not.toContain('classify');
-    // Each attempt is a new runner; the next one runs only after a runner with another CPU measured nothing.
+    // Each attempt is a new runner; the next one runs only after a runner with another CPU measured nothing. About 38%
+    // of recent attempts got the calibrated CPU, so five attempts leave about a 9% chance of no measurement.
     expect(job.outputs).toEqual({runner_class: '${{ steps.runner-class.outputs.class }}'});
-    for (const attempt of [2, 3]) {
+    for (const attempt of [2, 3, 4, 5]) {
       const retry = ratchetWorkflow.jobs[`ratchet-attempt-${attempt}`];
       expect(retry.steps).toEqual(job.steps);
       expect(retry.needs).toEqual(['native-typescript-asset', `ratchet-attempt-${attempt - 1}`]);
@@ -831,7 +832,13 @@ describe('platform benchmark workflow', () => {
       );
     }
     const aggregate = ratchetWorkflow.jobs.ratchet;
-    expect(aggregate.needs).toEqual(['ratchet-attempt-1', 'ratchet-attempt-2', 'ratchet-attempt-3']);
+    expect(aggregate.needs).toEqual([
+      'ratchet-attempt-1',
+      'ratchet-attempt-2',
+      'ratchet-attempt-3',
+      'ratchet-attempt-4',
+      'ratchet-attempt-5',
+    ]);
     expect(aggregate.if).toBe("${{ !cancelled() && github.event_name == 'pull_request' }}");
     // The shared asset job owns any cold construction; the ratchet only restores and still fails visibly on a miss.
     expect(job.needs).toBe('native-typescript-asset');

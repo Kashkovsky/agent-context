@@ -249,9 +249,29 @@ jobs:
       runner_class: ${{ steps.runner-class.outputs.class }}
     steps: *ratchet-attempt-steps
 
+  ratchet-attempt-4:
+    name: Governed reduced production profile · Linux · attempt 4
+    needs: [native-typescript-asset, ratchet-attempt-3]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.ratchet-attempt-3.outputs.runner_class == 'uncalibrated' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      runner_class: ${{ steps.runner-class.outputs.class }}
+    steps: *ratchet-attempt-steps
+
+  ratchet-attempt-5:
+    name: Governed reduced production profile · Linux · attempt 5
+    needs: [native-typescript-asset, ratchet-attempt-4]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.ratchet-attempt-4.outputs.runner_class == 'uncalibrated' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      runner_class: ${{ steps.runner-class.outputs.class }}
+    steps: *ratchet-attempt-steps
+
   ratchet:
     name: Governed reduced production profile · Linux
-    needs: [ratchet-attempt-1, ratchet-attempt-2, ratchet-attempt-3]
+    needs: [ratchet-attempt-1, ratchet-attempt-2, ratchet-attempt-3, ratchet-attempt-4, ratchet-attempt-5]
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -262,14 +282,18 @@ jobs:
             ${{ needs.ratchet-attempt-1.result }}
             ${{ needs.ratchet-attempt-2.result }}
             ${{ needs.ratchet-attempt-3.result }}
+            ${{ needs.ratchet-attempt-4.result }}
+            ${{ needs.ratchet-attempt-5.result }}
           CLASSES: >-
             ${{ needs.ratchet-attempt-1.outputs.runner_class || 'none' }}
             ${{ needs.ratchet-attempt-2.outputs.runner_class || 'none' }}
             ${{ needs.ratchet-attempt-3.outputs.runner_class || 'none' }}
+            ${{ needs.ratchet-attempt-4.outputs.runner_class || 'none' }}
+            ${{ needs.ratchet-attempt-5.outputs.runner_class || 'none' }}
         run: |
           read -r -a results <<< "$RESULTS"
           read -r -a classes <<< "$CLASSES"
-          for attempt in 0 1 2; do
+          for attempt in 0 1 2 3 4; do
             class="${classes[$attempt]}"
             result="${results[$attempt]}"
             [ "$class" = uncalibrated ] && continue
