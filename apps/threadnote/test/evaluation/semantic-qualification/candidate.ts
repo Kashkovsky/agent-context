@@ -37,6 +37,7 @@ import {
   runOwnedBufferFixture,
   runProviderPreview,
   runProviderActionPreview,
+  fixtureChangeMilliseconds,
   redactCapabilities,
   protocolCapabilities,
   type JavaCandidateImportAuthority,
@@ -396,7 +397,7 @@ export async function runCandidateChecks(
     {mode: 0o600, flag: 'wx'},
   );
   const started = Date.now(),
-    deadline = started + (timing?.workMilliseconds ?? (providerInputsPath ? 180_000 : 42_000));
+    deadline = started + (timing?.workMilliseconds ?? (providerInputsPath ? 240_000 : 42_000));
   const windows = process.platform === 'win32';
   let root = '',
     home = '';
@@ -1026,6 +1027,7 @@ export async function runCandidateChecks(
           branches,
           report.writerRecords,
           fixture.action ? {...fixture.sources, [fixture.action.file]: fixture.action.after} : undefined,
+          fixtureChangeMilliseconds(provider.input.language),
         );
         expectedFiles = {...files, ...written};
       }

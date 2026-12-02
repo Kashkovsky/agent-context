@@ -783,6 +783,12 @@ interface CliResult {
 }
 export type QualificationCli = (args: readonly string[], request: object) => Promise<CliResult>;
 
+/**
+ * The fixture's change budget. rust-analyzer rename preparation exceeded 10 s on a loaded Intel macOS runner; a request
+ * may ask for up to 45 s. Other languages keep the 10 s fixture budget.
+ */
+export const fixtureChangeMilliseconds = (language: string) => (language === 'rust' ? 30000 : 10000);
+
 /** LSP characters count UTF-16 code units, including any non-BMP prefix in the authored line. */
 export function fixtureSymbolPosition(
   text: string,
@@ -1109,11 +1115,12 @@ export async function runProviderPreview(
 ) {
   const declaration = EffectRecord.keys(sources)[0];
   const position = fixtureSymbolPosition(sources[declaration]);
-  const common = {version: 1, callerCwd: project, milliseconds: 10000, maxBytes: 8192};
+  const changeMilliseconds = fixtureChangeMilliseconds(input.language);
+  const common = {version: 1, callerCwd: project, milliseconds: changeMilliseconds, maxBytes: 8192};
   const mcpChange = async (action: 'status' | 'preflight' | 'apply', request: object) => {
     const response = await within(
       client.callTool({name: 'semantic_change_' + action, arguments: {request: {...common, ...request}}}, undefined, {
-        timeout: Math.max(1, Math.min(15000, deadline - Date.now())),
+        timeout: Math.max(1, Math.min(changeMilliseconds + 5000, deadline - Date.now())),
       }),
       deadline - Date.now(),
     );

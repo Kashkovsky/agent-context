@@ -50,9 +50,10 @@ export async function runProviderApplication(
   results: unknown[],
   records: WriterFixtureRecord[],
   expectedSources?: Record<string, string>,
+  changeMilliseconds = 10000,
 ) {
   const expected = expectedFixtureSources(sources, expectedSources);
-  const common = {version: 1, callerCwd: project, milliseconds: 10000, maxBytes: 8192};
+  const common = {version: 1, callerCwd: project, milliseconds: changeMilliseconds, maxBytes: 8192};
   const taskAuthorization = 'p11-owned-disposable-' + EffectString.slice(0, 32)(hash(project));
   const directory = Native.runtimeOpenPrivateWriterDirectory(home);
   try {
@@ -93,7 +94,7 @@ export async function runProviderApplication(
     const mcp = async (action: 'apply' | 'recover') => {
       const response = await within(
         client.callTool({name: 'semantic_change_' + action, arguments: {request: {...common, writer}}}, undefined, {
-          timeout: Math.max(1, Math.min(15000, deadline - Date.now())),
+          timeout: Math.max(1, Math.min(changeMilliseconds + 5000, deadline - Date.now())),
         }),
         deadline - Date.now(),
       );
