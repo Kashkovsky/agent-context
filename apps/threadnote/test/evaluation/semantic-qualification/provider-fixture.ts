@@ -1592,6 +1592,7 @@ export async function runOwnedBufferFixture(
     const preview = await run(['semantic', 'change', 'prepare', '--json'], {
       version: 1,
       ...common,
+      milliseconds: fixtureChangeMilliseconds(input.language),
       file: join(project, declaration),
       language: input.language,
       operation: 'rename',

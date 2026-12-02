@@ -1490,7 +1490,14 @@ jobs:
                 failure: (.failure | if type != "string" then null elif . == "Deadline" then "deadline"
                   elif test("Request timed out") then "mcp-transport-timeout"
                   elif test("^Semantic provider fault: [a-z-]+$") then . else "other" end),
-                elapsedMilliseconds: (.elapsedMilliseconds | if type == "number" then floor else null end)
+                elapsedMilliseconds: (.elapsedMilliseconds | if type == "number" then floor else null end),
+                lastBranch: ([.providerChecks.navigation.branches[]?.operation | strings |
+                  select(test("^[a-z0-9-]{1,80}$"))][-1]),
+                bufferStage: ([.providerChecks.navigation.branches[]? | select(.operation == "owned-buffer-failure") |
+                  .stage][-1] | allowed(["symbols","preview","disk-conservation","version-update","stale-version"])),
+                # Authored assertion text only: short printable ASCII with no absolute user or temporary path.
+                failureText: (.failure | if type == "string" and length <= 200 and test("^[ -~]+$") and
+                  (test("/(Users|private|var|tmp|home)/|[\\\\]") | not) then . else null end)
               }
             ' "$root/receipt.json" 2>/dev/null) && test "$(sha "$root/receipt.json")" = "$receipt_sha"; then
             receipt_details=$details
