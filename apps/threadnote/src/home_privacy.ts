@@ -27,13 +27,13 @@ export const privateHomeDirectories = (
 };
 
 /**
- * Creates missing directories with mode 0700 and removes group and other mode bits from existing directories that the
+ * Creates missing directories with mode 0700 (unless `create` is false) and removes group and other mode bits from existing directories that the
  * current account owns. Earlier releases could leave the home at the umask default. ACLs and directories of another
  * owner are never changed. Windows uses ACLs only, so this is a no-op there. Returns the directories it restricted.
  */
 export const ensurePrivateHome = Effect.fn('home.ensurePrivate')(function* (
   config: Pick<RuntimeConfig, 'agentContextHome' | 'account' | 'user'>,
-  options: {readonly dryRun: boolean},
+  options: {readonly dryRun: boolean; readonly create?: boolean},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -41,7 +41,7 @@ export const ensurePrivateHome = Effect.fn('home.ensurePrivate')(function* (
   const directories = privateHomeDirectories(path, config);
   const restricted: string[] = [];
   for (const directory of directories) {
-    if (!options.dryRun) yield* fs.makeDirectory(directory, {recursive: true, mode: 0o700});
+    if (!options.dryRun && options.create !== false) yield* fs.makeDirectory(directory, {recursive: true, mode: 0o700});
     if (system.platform === 'win32' || system.userId === undefined) continue;
     const info = yield* fs.stat(directory).pipe(Effect.option);
     if (Option.isNone(info) || info.value.type !== 'Directory') continue;
