@@ -205,6 +205,7 @@ const javaCoordinatorFixture = Effect.fn('test.javaCoordinatorFixture')(function
     afterCommit: Effect.Effect<void, unknown>;
     blockUpsert: boolean;
     beforeUpsert: Effect.Effect<void>;
+    beforeProject: Effect.Effect<void>;
     terminations: number;
     beforeSourceCapture: Effect.Effect<void>;
   } = {
@@ -216,6 +217,7 @@ const javaCoordinatorFixture = Effect.fn('test.javaCoordinatorFixture')(function
     afterCommit: Effect.void,
     blockUpsert: false,
     beforeUpsert: Effect.void,
+    beforeProject: Effect.void,
     terminations: 0,
     beforeSourceCapture: Effect.void,
   };
@@ -336,10 +338,12 @@ const javaCoordinatorFixture = Effect.fn('test.javaCoordinatorFixture')(function
             Effect.succeed(outcome(observation)),
           observation: (uri: string) => Effect.succeed(documents.get(uri)),
           project: () =>
-            Effect.succeed({
-              configuration: options.basis.configuration,
-              profile: {kind: 'prepared-java', build: 'maven'},
-            }),
+            control.beforeProject.pipe(
+              Effect.as({
+                configuration: options.basis.configuration,
+                profile: {kind: 'prepared-java' as const, build: 'maven' as const},
+              }),
+            ),
           available: Effect.sync(() => !ended && control.available),
           invalidate: Effect.gen(function* () {
             expect((yield* mutations.withPermitsIfAvailable(1)(Effect.void))._tag).toBe('Some');
@@ -584,6 +588,29 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
         });
         for (let attempt = 0; attempt < 100 && f.finishes() === 0; attempt++) yield* Effect.sleep(10);
         expect(f.finishes()).toBe(1);
+      }).pipe(TestClock.withLive),
+    );
+    layerIt.effect('a client that ends its attach request keeps the provider session', () =>
+      Effect.gen(function* () {
+        const f = yield* javaCoordinatorFixture();
+        const coordinator = yield* f.make();
+        const basis = {...f.basis, view: {...f.basis.view, kind: 'disk' as const}, documentVersion: null};
+        const first = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main');
+        const entered = yield* Deferred.make<void>();
+        f.control.beforeProject = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never));
+        // Navigation attaches inside a short budget and interrupts the attach when its deadline ends.
+        const attaching = yield* Effect.forkChild(
+          coordinator.attach(basis, f.text, 'java', 'prepared-main', undefined, true),
+        );
+        yield* Deferred.await(entered);
+        yield* Fiber.interrupt(attaching);
+        f.control.beforeProject = Effect.void;
+        expect(yield* coordinator.status).toMatchObject({sessions: 1, quarantined: 0, failures: []});
+        expect(f.finishes()).toBe(0);
+        const again = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main', undefined, true);
+        expect(again.observation.provider.generation).toBe(first.observation.provider.generation);
+        expect(f.constructions).toHaveLength(1);
+        yield* coordinator.closeView(again.observation);
       }).pipe(TestClock.withLive),
     );
     layerIt.effect('old generations cannot poison or retire a healthy replacement source session', () =>
