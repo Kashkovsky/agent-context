@@ -15,6 +15,8 @@ import {runNativeListTool} from './memory.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
+const LIST_ROOT_URI = 'threadnote://';
+
 export function registerListTool(
   server: EffectMcpServerRegistry,
   config: RuntimeConfig,
@@ -30,7 +32,7 @@ export function registerListTool(
       annotations: {readOnlyHint: true, destructiveHint: false},
       description,
       inputSchema: {
-        uri: McpInput.string('Optional threadnote:// directory URI; defaults to threadnote://'),
+        uri: McpInput.string(`Optional threadnote:// directory URI; defaults to ${LIST_ROOT_URI}`),
         all: McpInput.boolean('Show hidden files like .abstract.md and .overview.md'),
         recursive: McpInput.boolean('List recursively'),
         simple: McpInput.boolean('Only return paths'),
@@ -41,7 +43,11 @@ export function registerListTool(
     },
     Effect.fn('mcp_server.callback')(function* ({all, nodeLimit, node_limit, recursive, simple, team, uri}) {
       const memoryScope = yield* resolveMemoryScope(scopeSource);
-      const checkedUri = optionalResourceUri(uri, name);
+      // The documented default root is not a resource ID, so it skips resource parsing but keeps the scope checks.
+      const checkedUri =
+        typeof uri === 'string' && EffectString.toLowerCase(EffectString.trim(uri)) === LIST_ROOT_URI
+          ? {ok: true as const, value: LIST_ROOT_URI}
+          : optionalResourceUri(uri, name);
       if (!checkedUri.ok) {
         return checkedUri.error;
       }
@@ -69,9 +75,10 @@ export function registerListTool(
           `${name} team must be one of: ${EffectArray.join(cursorCloudScopeTeams(memoryScope), ', ')}.`,
         );
       }
-      const uriShare =
-        memoryScope && checkedUri.value ? cursorCloudShareForUri(memoryScope, checkedUri.value) : undefined;
-      if (memoryScope && checkedUri.value && !cursorCloudUriWithinScope(memoryScope, checkedUri.value)) {
+      // Every configured share is below the root, so a scoped profile refuses the root.
+      const shareUri = checkedUri.value === LIST_ROOT_URI ? undefined : checkedUri.value;
+      const uriShare = memoryScope && shareUri ? cursorCloudShareForUri(memoryScope, shareUri) : undefined;
+      if (memoryScope && checkedUri.value && (!shareUri || !cursorCloudUriWithinScope(memoryScope, shareUri))) {
         return argumentError(`${name} uri must stay within a configured ${profileLabel} share.`);
       }
       if (selectedShare && uriShare && selectedShare.team !== uriShare.team) {
@@ -80,7 +87,7 @@ export function registerListTool(
       if (memoryScope && !checkedUri.value && !selectedShare && memoryScope.shares.length > 1) {
         return argumentError(`${name} requires team or uri when several ${profileLabel} shares are configured.`);
       }
-      const scopedUri = checkedUri.value ?? selectedShare?.root ?? memoryScope?.shares[0]?.root ?? 'threadnote://';
+      const scopedUri = checkedUri.value ?? selectedShare?.root ?? memoryScope?.shares[0]?.root ?? LIST_ROOT_URI;
       if (memoryScope && !cursorCloudUriWithinScope(memoryScope, scopedUri)) {
         return argumentError(`${name} uri must stay within a configured ${profileLabel} share.`);
       }

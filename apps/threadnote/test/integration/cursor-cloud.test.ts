@@ -913,6 +913,9 @@ describe('Cursor Cloud integration', () => {
           }
 
           await expect(callError(client, 'list_context', {})).resolves.toContain('requires team or uri');
+          await expect(callError(client, 'list_context', {uri: 'threadnote://'})).resolves.toContain(
+            'must stay within a configured',
+          );
           await expect(callText(client, 'list_context', {recursive: true, team: 'docs'})).resolves.toContain(
             'docs-contract.md',
           );
