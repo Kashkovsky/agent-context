@@ -68,6 +68,15 @@ export function navigationAnswersProject(manifest: NavigationAnswersManifestV1, 
   return {sources: files(spec.sources), projectFiles: files(spec.projectFiles), action: undefined};
 }
 
+/** The navigate agent text is the JSON answer; any other text is an invalid response for the scorer. */
+function parseAnswer(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 interface CliStepResult {
   readonly code: number;
   readonly stdout: string;
@@ -146,22 +155,13 @@ export async function runNavigationAnswers(options: NavigationAnswersOptions) {
         ...EffectArray.flatMap(codeRefs, path => ['--code-ref', path]),
         ...(continuation === undefined ? [] : ['--continuation', continuation]),
       ];
-      // The structured answer and the agent text are two requests; the agent text is what an agent reads.
-      const structured = await within(options.cli([...args, '--json']), deadline - Date.now());
-      const elapsedMilliseconds = Date.now() - started;
-      const text = await within(options.cli(args), deadline - Date.now());
-      let response: unknown;
-      try {
-        response = JSON.parse(structured.stdout);
-      } catch {
-        response = null;
-      }
+      const result = await within(options.cli(args), deadline - Date.now());
       return {
         kind,
-        response,
-        text: EffectString.endsWith('\n')(text.stdout) ? EffectString.slice(0, -1)(text.stdout) : text.stdout,
-        elapsedMilliseconds,
-        exitStatus: structured.code !== 0 ? structured.code : text.code,
+        response: parseAnswer(result.stdout),
+        text: EffectString.endsWith('\n')(result.stdout) ? EffectString.slice(0, -1)(result.stdout) : result.stdout,
+        elapsedMilliseconds: Date.now() - started,
+        exitStatus: result.code,
       };
     }
     const result = await within(
@@ -174,7 +174,8 @@ export async function runNavigationAnswers(options: NavigationAnswersOptions) {
             budgetTokens: entry.run.budgetTokens,
             ...(codeRefs.length === 0 ? {} : {codeRefs}),
             mode: 'navigate',
-            responseFormat: 'dual',
+            // The agent text is what an agent reads on both surfaces, and it is the structured answer.
+            responseFormat: 'agent',
             ...(continuation === undefined ? {} : {continuation}),
           },
         },
@@ -185,10 +186,11 @@ export async function runNavigationAnswers(options: NavigationAnswersOptions) {
     );
     const content = EffectArray.isArray(result.content) ? result.content : [];
     const first = content[0];
+    const text = isJsonObject(first) && typeof first.text === 'string' ? first.text : '';
     return {
       kind,
-      response: result.structuredContent ?? null,
-      text: isJsonObject(first) && typeof first.text === 'string' ? first.text : '',
+      response: parseAnswer(text),
+      text,
       elapsedMilliseconds: Date.now() - started,
       exitStatus: result.isError === true ? 1 : 0,
     };

@@ -913,7 +913,6 @@ export async function runCandidateChecks(
       maxBytes: 8192,
       maxItems: 8,
     };
-    let selectedCatalog: unknown;
     if (provider) {
       let javaAuthority: JavaCandidateImportAuthority | undefined;
       if (provider.input.language === 'java' && provider.input.gradle) {
@@ -970,7 +969,6 @@ export async function runCandidateChecks(
       const selection = providerCatalog(provider.input, root, fixture.sources, javaAuthority);
       if (javaAuthority) javaImportTask = selection;
       const selected = await selection;
-      selectedCatalog = selected.catalog;
       const setup = await run(['semantic', 'setup', '--json'], {
         version: 1,
         callerCwd: project,
@@ -1026,16 +1024,21 @@ export async function runCandidateChecks(
             return {code: result.code, stdout: result.stdout};
           },
           index: async () => (await run(['graph', 'index', '--cwd', project, '--no-vectors', '--json'], {})).value,
-          disableProfile: async () =>
-            (
-              await run(['semantic', 'setup', '--json'], {
+          disableProfile: async () => {
+            const profileDigest =
+              isJsonObject(setup) && isJsonObject(setup.setup) ? setup.setup.profileDigest : undefined;
+            const disabled = (
+              await run(['semantic', 'disable', '--json'], {
                 version: 1,
                 callerCwd: project,
-                language: provider.input.language,
-                profile: {version: 1, enabled: false, worktree: pathToFileURL(project).href, catalog: selectedCatalog},
                 apply: true,
+                expectedDigest: profileDigest,
               })
-            ).value,
+            ).value;
+            if (!isJsonObject(disabled) || disabled.state !== 'disabled')
+              throw new Error('Semantic profile disable refused');
+            return disabled;
+          },
           readiness: run,
           client,
           within,
