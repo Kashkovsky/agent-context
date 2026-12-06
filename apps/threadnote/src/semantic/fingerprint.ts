@@ -8,6 +8,7 @@ import {
   runtimeSha256BoundedStableRegularFile,
 } from '@threadnote/platform/system';
 import {fromPromiseInterruptibleAwaiting} from '@threadnote/platform/errors';
+import {runCommandEffect} from '@threadnote/platform/command';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {parse as parseJsonc, type ParseError} from 'jsonc-parser';
 import {LspFault} from './lsp_transport.js';
@@ -147,6 +148,7 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
   projectConfiguration: boolean,
   sdk: boolean,
   rustSdkDriver?: RustSdkDriver,
+  ignored?: ReadonlySet<string>,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -158,6 +160,23 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
   let totalBytes = 0;
   const {validateConfiguration} = yield* configurationValidator(canonical);
   const largeReads = sdk ? yield* Semaphore.make(1) : undefined;
+  // An ignored dependency directory is not hashed. Its package-manager install record changes when installed dependencies change.
+  const installRecords = (directory: string, relative: string) =>
+    Effect.gen(function* () {
+      if (Option.isSome(yield* fs.readLink(directory).pipe(Effect.option))) return;
+      for (const record of packageInstallRecords) {
+        const file = path.join(directory, record);
+        if (Option.isSome(yield* fs.readLink(file).pipe(Effect.option)))
+          return yield* LspFault.make({code: 'prerequisite'});
+        const info = yield* fs.stat(file).pipe(Effect.option);
+        if (Option.isNone(info)) continue;
+        const size = Number(info.value.size);
+        if (info.value.type !== 'File' || size > 32 * 1024 * 1024) return yield* LspFault.make({code: 'capacity'});
+        totalBytes += size;
+        if (totalBytes > 256 * 1024 * 1024) return yield* LspFault.make({code: 'capacity'});
+        entries.push([`${relative}/${record}`, yield* boundedFileDigest(file, size)]);
+      }
+    });
   while (pending.length) {
     const directory = pending.pop()!;
     const names = (yield* fs.readDirectory(directory)).sort();
@@ -170,6 +189,10 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
           // Portable `/` names: identical on POSIX, and Windows digests match the native asset builder's.
           const relative = EffectString.replaceAll(path.sep, '/')(path.relative(canonical, file));
           if (relative === '.git' || EffectString.startsWith('.git/')(relative)) return;
+          if (ignored && (ignored.has(relative) || ignored.has(`${relative}/`))) {
+            if (name === 'node_modules') yield* installRecords(file, relative);
+            return;
+          }
           if (++files > 20000) return yield* LspFault.make({code: 'capacity'});
           // Symlinked or external project roots need explicit provider qualification; never silently omit them.
           if (Option.isSome(yield* fs.readLink(file).pipe(Effect.option)))
@@ -248,6 +271,48 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
 });
 export const semanticTreeDigest = (root: string, projectConfiguration = false) =>
   treeDigest(root, projectConfiguration, false);
+/** npm, pnpm, Yarn Berry and Yarn Classic write these records in node_modules on each install. */
+const packageInstallRecords = ['.package-lock.json', '.modules.yaml', '.yarn-state.yml', '.yarn-integrity'];
+/**
+ * Git-ignored paths below `root`, relative with `/` separators; ignored directories end with `/`. A root outside a Git
+ * worktree, or a host without Git, has no ignored paths. Filesystem monitor hooks never run.
+ */
+const gitIgnoredPaths = (root: string) =>
+  runCommandEffect(
+    'git',
+    [
+      '-C',
+      root,
+      '-c',
+      'core.fsmonitor=false',
+      'ls-files',
+      '-z',
+      '--others',
+      '--ignored',
+      '--exclude-standard',
+      '--directory',
+    ],
+    {allowFailure: true, maxOutputBytes: 4 * 1024 * 1024, timeoutMs: 10_000},
+  ).pipe(
+    Effect.map(
+      result =>
+        new Set(result.exitCode === 0 ? EffectArray.filter(EffectString.split('\0')(result.stdout), Boolean) : []),
+    ),
+    Effect.catchTags({
+      CommandSpawnFailed: () => Effect.succeed(new Set<string>()),
+      CommandTimedOut: () => LspFault.make({code: 'timeout'}),
+      CommandOutputLimitExceeded: () => LspFault.make({code: 'capacity'}),
+      CommandFailed: () => LspFault.make({code: 'rejected'}),
+      CommandCleanupUnconfirmed: () => LspFault.make({code: 'rejected'}),
+    }),
+  );
+/**
+ * TypeScript project basis. Git-ignored paths such as node_modules and build output are not hashed, so the basis
+ * stays bounded; the provider still reads them. Tracked package manifests and lockfiles are hashed as usual.
+ */
+export const semanticTypeScriptProjectDigest = Effect.fn('semantic.typeScriptProjectDigest')(function* (root: string) {
+  return yield* treeDigest(root, true, false, undefined, yield* gitIgnoredPaths(root));
+});
 /** Fixed host SDK bound; repository requests cannot choose or widen source limits. */
 export const semanticSdkDigest = (root: string, provider?: 'gopls' | 'rust-analyzer') =>
   treeDigest(

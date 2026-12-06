@@ -42,7 +42,7 @@ import {sha256FileHex} from '@threadnote/platform/digest';
 import {getThreadnoteVersion, isStandaloneThreadnoteBuild} from '@threadnote/workspace/runtime-version';
 import {SemanticHostProfile, SemanticHostProfileFault} from './host_profile.js';
 import {semanticCatalogKey, type SemanticHostCatalog} from './host_catalog.js';
-import {readBounded, semanticTreeDigest} from './fingerprint.js';
+import {readBounded, semanticTreeDigest, semanticTypeScriptProjectDigest} from './fingerprint.js';
 import {nativeTypeScriptVerificationMilliseconds} from './providers/typescript_runtime.js';
 
 /** The last computed identity and the executable metadata it was computed for. */
@@ -631,7 +631,8 @@ export const runSemanticVerificationWorker = Effect.fn('semantic.verificationWor
   let configurationFault: LspFault['code'] | undefined;
   const configurationDigest = Effect.gen(function* () {
     const path = yield* Path.Path;
-    return yield* semanticTreeDigest(yield* path.fromFileUrl(new URL(bootstrap.worktree)), id === 'typescript-native');
+    const worktree = yield* path.fromFileUrl(new URL(bootstrap.worktree));
+    return yield* id === 'typescript-native' ? semanticTypeScriptProjectDigest(worktree) : semanticTreeDigest(worktree);
   }).pipe(
     Effect.tapError(error =>
       Effect.sync(() => {

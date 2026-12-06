@@ -27,7 +27,10 @@ Responses distinguish missing, disabled, invalid, incompatible and untrusted pro
 supported state versions. Provider faults include a bounded cause and pinned-artifact setup action. An `untrusted` response
 can include a value-free `check`, such as `private-storage` when another account can open the data home. `threadnote
 install` and each update restrict an owned data home to mode `0700`. A failed readiness job can include a value-free
-`preparationFailureCode`, such as `capacity` when the bounded project tree check refuses the worktree. Release pruning keeps
+`preparationFailureCode`, such as `capacity` when the bounded project tree check refuses the worktree. For TypeScript,
+that check does not hash Git-ignored paths such as `node_modules` and build output. It hashes the npm, pnpm and Yarn install
+records in an ignored `node_modules` directory, so a dependency install still starts a new analysis. The provider still
+reads ignored dependency types. Release pruning keeps
 an earlier standalone release while a saved profile names a provider bundled in it; run setup again to use the current
 release's provider. Status exposes no
 source text, host artifact paths, provider stderr, environment values, bootstrap tokens or writer capabilities. Detailed

@@ -14,7 +14,10 @@ import {describe, expect, it, vi} from 'vitest';
 import fc from 'fast-check';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {CommandExecutor} from '@threadnote/platform/command';
+import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
+import {SystemInfo} from '@threadnote/platform/system';
+import {RuntimeEntrypoint} from '@threadnote/platform/runtime-entrypoint';
+import * as BunServices from '@effect/platform-bun/BunServices';
 import {extractRepositoryFileFacts} from '@threadnote/graph/extractor';
 import {selectSemanticContextSymbol} from '@threadnote/context/compiler';
 import {Observation, Position, observationKey} from '@threadnote/semantic/contracts';
@@ -34,7 +37,10 @@ import {
   serveSemanticEndpoint,
   requestSemanticEndpoint,
 } from '../../src/semantic/coordinator.js';
-import {typeScriptConfigurationHasExtendsCycle} from '../../src/semantic/fingerprint.js';
+import {
+  semanticTypeScriptProjectDigest,
+  typeScriptConfigurationHasExtendsCycle,
+} from '../../src/semantic/fingerprint.js';
 import {SemanticVerificationReply} from '../../src/semantic/agent_query_protocol.js';
 import {semanticHostProfileName} from '../../src/semantic/host_profile.js';
 import type {SemanticAgentQueryHost} from '../../src/semantic/agent_queries.js';
@@ -531,11 +537,27 @@ describe('TypeScript observation fences', () => {
 });
 const io = Layer.merge(BunFileSystem.layer, BunPath.layer);
 const coordinatorIo = Layer.mergeAll(io, cryptoLayer, TestSystemInfoLayer);
+const gitIo = CommandExecutor.layer.pipe(
+  Layer.provideMerge(
+    SystemInfo.layer.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          BunServices.layer,
+          cryptoLayer,
+          Layer.succeed(RuntimeEntrypoint, {developmentEntrypoint: 'semantic-typescript-test.ts'}),
+          Layer.succeed(ChildEnvironmentPolicy, {sanitizeExternal: env => env, preserveIntendedChild: env => env}),
+        ),
+      ),
+    ),
+  ),
+);
 // Runtime coordination tests inject the version probe and run the real engine on Bun.
 // This is not the separate exact-Node candidate qualification smoke.
 const versionProbe = CommandExecutor.of({
-  execute: (_executable, args) =>
+  execute: (executable, args) =>
     Effect.sync(() => {
+      // The TypeScript project basis lists Git-ignored paths; these fixtures are not Git worktrees.
+      if (executable === 'git') return {exitCode: 128, stdout: '', stderr: ''};
       expect(args).toEqual(['--version']);
       return {exitCode: 0, stdout: 'v24.19.0\n', stderr: ''};
     }),
@@ -784,6 +806,41 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
       Effect.provide(coordinatorIo),
       TestClock.withLive,
     ),
+  );
+  effectIt.effect(
+    'leaves Git-ignored paths out of the TypeScript project basis and keeps dependency install records',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-ignored-'}));
+        yield* fs.writeFileString(path.join(root, 'tsconfig.json'), '{"compilerOptions":{}}');
+        yield* fs.writeFileString(path.join(root, 'main.ts'), 'export const a = 1;\n');
+        yield* fs.makeDirectory(path.join(root, 'node_modules', 'demo'), {recursive: true});
+        yield* fs.writeFileString(path.join(root, 'node_modules', 'demo', 'index.d.ts'), 'export {};\n');
+        // A symlink anywhere in the hashed tree is refused, so an ignored one proves that ignored paths are not walked.
+        yield* fs.symlink(path.join(root, 'main.ts'), path.join(root, 'out.ts'));
+        const outsideGit = yield* semanticTypeScriptProjectDigest(root).pipe(Effect.flip);
+        expect(outsideGit).toMatchObject({code: 'prerequisite'});
+
+        yield* runCommandEffect('git', ['-C', root, 'init', '-q']);
+        yield* fs.writeFileString(path.join(root, '.gitignore'), 'node_modules/\nout.ts\n');
+        const basis = yield* semanticTypeScriptProjectDigest(root);
+        expect(yield* semanticTreeDigest(root, true).pipe(Effect.flip)).toMatchObject({code: 'prerequisite'});
+        yield* fs.writeFileString(path.join(root, 'node_modules', 'demo', 'index.d.ts'), 'export const b = 2;\n');
+        expect(yield* semanticTypeScriptProjectDigest(root)).toBe(basis);
+
+        yield* fs.writeFileString(path.join(root, 'node_modules', '.package-lock.json'), '{"lockfileVersion":3}');
+        const installed = yield* semanticTypeScriptProjectDigest(root);
+        expect(installed).not.toBe(basis);
+        yield* fs.writeFileString(path.join(root, 'main.ts'), 'export const a = 2;\n');
+        expect(yield* semanticTypeScriptProjectDigest(root)).not.toBe(installed);
+      }).pipe(
+        // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+        Effect.provide(gitIo),
+        TestClock.withLive,
+      ),
+    30000,
   );
   native(effectIt.effect)(
     'caps rejected native candidate retries and releases each unused provider reservation',

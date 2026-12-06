@@ -130,6 +130,7 @@ import {
   readBoundedText,
   semanticTreeDigest,
   semanticSdkDigest,
+  semanticTypeScriptProjectDigest,
   typeScriptConfigurationHasExtendsCycle,
 } from './fingerprint.js';
 export {semanticTreeDigest} from './fingerprint.js';
@@ -486,7 +487,9 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
     const result =
       verifySelected && selected
         ? sdkVerification.withPermit(verifySelected(id, selected.candidate, false, true))
-        : semanticTreeDigest(worktree, id === 'typescript-native');
+        : id === 'typescript-native'
+          ? semanticTypeScriptProjectDigest(worktree).pipe(Effect.provideService(CommandExecutor, command))
+          : semanticTreeDigest(worktree);
     return binding ? result.pipe(Effect.onError(binding.failed)) : result;
   };
   const retire = (id: string, session: AnalysisSession) =>
