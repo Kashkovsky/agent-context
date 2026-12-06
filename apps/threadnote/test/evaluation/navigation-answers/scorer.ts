@@ -9,14 +9,21 @@ import {AGENT_RESPONSE_ESTIMATED_BYTES_PER_TOKEN} from '@threadnote/protocol/age
 /**
  * NAV05 navigation-answer cases, scored without a process, model or network.
  *
- * Runner contract, per language project of the manifest and per case:
- * - Write `projectFiles` and `sources` into a new Git repository, commit them, and index it once.
- * - Set `run.providerState`: 'branch' keeps the provider branch as it is; 'not-running' keeps the host profile and
- *   stops the coordinator; 'disabled' disables the worktree host profile.
+ * Runner contract. A provider branch runs only its own language, in one repository for that language, because
+ * provider sessions start per worktree and a cold provider per case does not fit the branch budget:
+ * - Write the language `projectFiles` and `sources` into a new Git repository, commit them, set up the host
+ *   profile and index once.
+ * - Run the cases in this order: N4-not-running (before any semantic query, so no provider runs yet), one
+ *   warm-up semantic query, then N1, N2, N3, N5-800, N5-1500, N7-empty, N8, N10, then N6 and N7-stale, and last
+ *   N4-disabled after the profile setup with `enabled: false`.
+ * - `run.providerState`: 'branch' keeps the provider branch as it is; 'not-running' keeps the host profile with no
+ *   coordinator; 'disabled' disables the worktree host profile.
  * - Run `run.steps` in order (default: one 'navigate'). 'navigate' asks `context-brief --mode navigate` (CLI) or
  *   `context_brief` with mode 'navigate' (MCP) with `run.task`, `run.budgetTokens` and, for each `run.codeRefs`
  *   entry, the repository-relative path of that location. 'follow-up' repeats the request with the continuation of
- *   the first navigate step. 'edit' applies the language `edit` to the working tree, without a new index.
+ *   the first navigate step; record the step even when there is no continuation. 'edit' applies the language
+ *   `edit` to the working tree without a new index. After a case with an edit, restore the original file bytes
+ *   before the next case, again without a new index.
  * - Keep every attempt, failed ones too, and score each one with `scoreNavigationAnswerAttempt`. For a case with
  *   `run.parity`, also compare the CLI and MCP attempts with `scoreNavigationAnswerParity`.
  */
