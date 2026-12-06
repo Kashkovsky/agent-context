@@ -1222,7 +1222,12 @@ describe('NAV05 navigation-answer branch', () => {
     expect([...NAVIGATION_ANSWER_CASE_ORDER].sort()).toEqual(EffectArray.map(manifest.cases, entry => entry.id).sort());
     // Navigate only attaches to a running provider, so the not-running case precedes the explicit startup.
     expect(NAVIGATION_ANSWER_CASE_ORDER[0]).toBe('N4-not-running');
-    expect(NAVIGATION_ANSWER_CASE_ORDER.at(-1)).toBe('N4-disabled');
+    // Provider states only move forward, so the runner starts and disables the provider once each.
+    const states = new Map(EffectArray.map(manifest.cases, entry => [entry.id, entry.run.providerState] as const));
+    const phases = EffectArray.map(NAVIGATION_ANSWER_CASE_ORDER, id =>
+      ['not-running', 'branch', 'disabled'].indexOf(states.get(id) ?? ''),
+    );
+    expect(phases).toEqual([...phases].sort());
     const project = navigationAnswersProject(manifest, 'rust');
     expect(EffectRecord.keys(project.projectFiles)).toEqual(['Cargo.toml', 'Cargo.lock']);
     expect(() => navigationAnswersProject(manifest, 'kotlin')).toThrow('No navigation-answer project');
