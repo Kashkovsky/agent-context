@@ -70,7 +70,18 @@ describe('code graph workset catalog candidate source', () => {
   });
 
   it('reuses index-time lexical tokens and applies per-member fairness before the global limit', async () => {
-    const lexicalTerms = ['http', 'parser', 'parser.ts', 'pkg.name', 'scope', 'snake_case', 'src', 'url'];
+    const lexicalTerms = [
+      'case',
+      'http',
+      'parser',
+      'parser.ts',
+      'pkg.name',
+      'scope',
+      'snake',
+      'snake_case',
+      'src',
+      'url',
+    ];
     const source = await publishedSource(homes, [
       member(
         1,

@@ -180,7 +180,14 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     if (!contained) return unavailable('navigation-continuation-path-rejected');
   }
   if (nodeIds.length > 0) {
-    const anchored = yield* readAnchors(config, request, status, nodeIds, request.followUp === undefined ? 1 : 0);
+    // A follow-up reads only the effect owners and their outgoing calls: the write call carries their proof.
+    const anchored = yield* readAnchors(
+      config,
+      request,
+      status,
+      nodeIds,
+      request.followUp === undefined ? 'both' : 'outgoing',
+    );
     if (anchored === undefined)
       return unavailable(request.followUp ? 'navigation-follow-up-unresolved' : 'navigation-anchor-unresolved');
     anchoredResult = anchored.result;
@@ -265,7 +272,7 @@ const readAnchors = Effect.fn('navigation.readAnchors')(function* (
   request: NavigationReadRequestV1,
   status: CodeGraphStatus,
   nodeIds: readonly string[],
-  depth: 0 | 1,
+  direction: 'both' | 'outgoing',
 ) {
   const query = yield* CodeGraphQueryService;
   const results: CodeGraphQueryResult[] = [];
@@ -275,8 +282,8 @@ const readAnchors = Effect.fn('navigation.readAnchors')(function* (
         project: request.scope.project,
         manifestPath: config.manifestPath,
         cwd: request.scope.callerCwd,
-        depth,
-        direction: 'both',
+        depth: 1,
+        direction,
         edgeLimit: NAVIGATION_INPUT_LIMITS.links,
         nodeLimit: NAVIGATION_INPUT_LIMITS.candidates,
         operation: 'neighbors',
@@ -296,6 +303,36 @@ const readAnchors = Effect.fn('navigation.readAnchors')(function* (
     )
       return undefined;
     results.push(result.value);
+    // Neighbours carry only resolved edges. A follow-up also needs the owner's own unresolved library calls,
+    // where its write proof sits; a symbol query returns them. Only that owner's unresolved calls are kept.
+    const owner = EffectArray.findFirst(result.value.nodes, node => node.id === nodeId);
+    if (direction !== 'outgoing' || Option.isNone(owner)) continue;
+    const calls = yield* query
+      .inspect({
+        project: request.scope.project,
+        manifestPath: config.manifestPath,
+        cwd: request.scope.callerCwd,
+        operation: 'query',
+        query: owner.value.name,
+        edgeLimit: NAVIGATION_INPUT_LIMITS.links,
+        nodeLimit: 4,
+        refresh: false,
+        requestMaintenance: false,
+        statusObservation: observationFromCodeGraphStatus(status),
+        strictFreshness: false,
+        threadnoteHome: config.agentContextHome,
+      })
+      .pipe(Effect.option);
+    if (
+      Option.isSome(calls) &&
+      calls.value.repository.repositoryId === status.identity.repositoryId &&
+      calls.value.snapshot.id === status.readySnapshot?.id
+    )
+      results.push({
+        ...calls.value,
+        nodes: [],
+        edges: EffectArray.filter(calls.value.edges, edge => edge.sourceId === nodeId && edge.targetId === undefined),
+      });
   }
   const first = results[0];
   if (first === undefined) return undefined;
@@ -309,13 +346,15 @@ const readAnchors = Effect.fn('navigation.readAnchors')(function* (
       else if (nodes.size < NAVIGATION_INPUT_LIMITS.candidates) nodes.set(node.id, node);
       else truncated = true;
   const edges = new Map<string, CodeGraphEdge>();
+  // As in task discovery, an unresolved syntactic call from an admitted node is admitted: a write proof closes on it.
   for (const result of results)
     for (const edge of result.edges)
       if (
         edge.sourceId !== undefined &&
-        edge.targetId !== undefined &&
         nodes.has(edge.sourceId) &&
-        nodes.has(edge.targetId) &&
+        (edge.targetId === undefined
+          ? edge.relation === 'calls' && edge.provenance === 'syntactic'
+          : nodes.has(edge.targetId)) &&
         !edges.has(edge.id)
       )
         if (edges.size < NAVIGATION_INPUT_LIMITS.links) edges.set(edge.id, edge);

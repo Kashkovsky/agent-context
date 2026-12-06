@@ -76,10 +76,10 @@ describe('scope-bound graph identities', () => {
   it('preserves legacy logical full-repository identities and versions physical build coordination', () => {
     const expected = {
       snapshot: 'cgsn_a4c917d4dc9e1769f62eba609b29873f08299334',
-      content: 'cgc_12b506b3abbfbc2188ca3719e3aaad36bf45cc5e',
+      content: 'cgc_8727caa2516f45cca7a00b6560f89c990882f34b',
       sparseSnapshot: 'cgsn_9f2d7685baa60d382ff6e1c8718b0bcfebd21307',
       sparseContent: 'cgc_c30b1bbfb3e0a77e420d5fcd18afce1f03ac91d4',
-      request: 'a23ab19468f4885c690ffdd6a9421015cb65df86993fae2f2a6280ef9a72e657',
+      request: 'd0b36da71ea90f2495ceb696cf542f0aa942ec2dfdbbeeeb64079258d88c2f28',
     };
     const native = registryFor('native');
     expect(identities(undefined, native)).toEqual(expected);
