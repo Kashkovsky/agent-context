@@ -1,4 +1,13 @@
-import {Effect, FileSystem, Path, Schema, String as EffectString} from 'effect';
+import {
+  Array as EffectArray,
+  Effect,
+  FileSystem,
+  Path,
+  Predicate,
+  Record as EffectRecord,
+  Schema,
+  String as EffectString,
+} from 'effect';
 import {SecureRandom} from 'effect/crypto';
 import {Digest} from '@threadnote/semantic/contracts';
 import {JavaPreparationGradle} from './providers/java_preparation.js';
@@ -317,6 +326,40 @@ export const writeSemanticJavaImportPolicy = Effect.fn('semantic.writeJavaImport
   const base = existing?.profile ?? {version: 1 as const, enabled: true, worktree, catalog: {}};
   const updated = {...base, javaImport: policy};
   return yield* publishSemanticHostProfile(config, worktree, updated, expectedDigest, true);
+});
+
+/**
+ * Absolute paths named by the catalogs of all saved profiles. Release pruning keeps a release whose bundled provider a
+ * profile pins, because the pin names exact bytes and an update must not remove them. Profile bytes are read through the
+ * same private-directory proof; an unreadable or undecodable profile fails, so pruning keeps every release.
+ */
+export const semanticProfileArtifactPaths = Effect.fn('semantic.profileArtifactPaths')(function* (home: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  if (!(yield* fs.exists(path.join(home, 'semantic', 'profiles')))) return [];
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      const directory = yield* openProfiles(home, false);
+      const paths: string[] = [];
+      const collect = (value: unknown): void => {
+        if (typeof value === 'string') {
+          if (path.isAbsolute(value)) paths.push(value);
+        } else if (EffectArray.isArray(value)) for (const item of value) collect(item);
+        else if (Predicate.isObject(value)) for (const item of EffectRecord.values(value)) collect(item);
+      };
+      for (const name of yield* fs.readDirectory(directory.path)) {
+        if (!/^[a-f0-9]{64}\.json$/u.test(name)) continue;
+        const file = yield* native(() => Native.runtimeReadPrivateWriterFile(directory, name, 16 * 1024));
+        if (!file) continue;
+        const decoded: unknown = yield* Effect.try({
+          try: () => JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(file.bytes)),
+          catch: () => reject('invalid'),
+        });
+        if (typeof decoded === 'object' && decoded !== null && 'catalog' in decoded) collect(decoded.catalog);
+      }
+      return paths;
+    }),
+  );
 });
 
 /** Existing host profile, authenticated through its actual private directory; never creates setup. */

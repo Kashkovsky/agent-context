@@ -1,5 +1,5 @@
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Clock, Deferred, Effect, Fiber, Schema} from 'effect';
+import {Array as EffectArray, Cause, Clock, Deferred, Effect, Fiber, Schema} from 'effect';
 import {SecureRandom} from 'effect/crypto';
 import {TestClock} from 'effect/testing';
 import {expect} from 'vitest';
@@ -12,7 +12,8 @@ import {
   type SemanticReadinessResult,
   type SemanticReadinessSource,
 } from '../../src/semantic/agent_query_protocol.js';
-import {makeSemanticReadinessJobs} from '../../src/semantic/readiness_jobs.js';
+import {makeSemanticReadinessJobs, makeSemanticStartupBinding} from '../../src/semantic/readiness_jobs.js';
+import {LspFault} from '../../src/semantic/lsp_transport.js';
 
 const source: SemanticReadinessSource = {
   worktree: 'file:///readiness',
@@ -107,6 +108,8 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
               Effect.gen(function* () {
                 yield* control.stage(stage);
                 control.initializationFailure?.('rejected');
+                // The startup binding reports the project check's fault code; only the preparation stage keeps it.
+                yield* makeSemanticStartupBinding(control).failed(Cause.fail(LspFault.make({code: 'capacity'})));
                 control.termination(
                   Effect.sync(() => {
                     terminations++;
@@ -132,6 +135,9 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
             cleanup: 'pending',
           });
           expect(evidence.initializationFailureCode).toBe(!cancel && stage === 'initializing' ? 'rejected' : undefined);
+          expect(evidence.preparationFailureCode).toBe(
+            !cancel && stage === 'preparing-project' ? 'capacity' : undefined,
+          );
           expect(closes).toBe(0);
           yield* TestClock.adjust(2000);
           expect(terminations).toBe(1);

@@ -101,6 +101,7 @@ export interface SemanticStartupControl {
   readonly cleanup: (disposition: 'drained' | 'unknown') => void;
   readonly cleanupUnknown: () => boolean;
   readonly initializationFailure?: (code: LspFault['code']) => void;
+  readonly preparationFailure?: (code: LspFault['code']) => void;
 }
 /** A retained session owns the native callback; each authenticated attach binds its current startup observer. */
 export function makeSemanticStartupBinding(initial?: SemanticStartupControl) {
@@ -129,6 +130,9 @@ export function makeSemanticStartupBinding(initial?: SemanticStartupControl) {
           unknown = true;
           control?.cleanup('unknown');
         }
+        // The value-free fault code tells the caller which bounded project check refused startup.
+        const error = Cause.findErrorOption(cause);
+        if (Option.isSome(error) && Schema.is(LspFault)(error.value)) control?.preparationFailure?.(error.value.code);
       }),
     pythonInitializationFailed: (error: unknown) =>
       Effect.sync(() => {
@@ -329,6 +333,7 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
             jobs.set(id, job);
             adopted = true;
             let initializationFailureCode: LspFault['code'] | undefined;
+            let preparationFailureCode: LspFault['code'] | undefined;
             const control: SemanticStartupControl = {
               deadline,
               remaining: readDeadlineRemaining(workDeadline),
@@ -348,6 +353,9 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
               cleanupUnknown: () => job.progress.cleanup === 'unknown',
               initializationFailure: code => {
                 if (job.progress.stage === 'initializing') initializationFailureCode ??= code;
+              },
+              preparationFailure: code => {
+                if (job.progress.stage === 'preparing-project') preparationFailureCode ??= code;
               },
             };
             const program = withinReadDeadline(
@@ -409,6 +417,12 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
                             job.progress.stage === 'initializing' &&
                             initializationFailureCode
                               ? {initializationFailureCode}
+                              : {}),
+                            ...(!deadlineExpired &&
+                            !sourceChanged &&
+                            job.progress.stage === 'preparing-project' &&
+                            preparationFailureCode
+                              ? {preparationFailureCode}
                               : {}),
                           }
                         : {}),

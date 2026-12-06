@@ -54,6 +54,8 @@ const actions = {
   indeterminate:
     'Setup publication is indeterminate; inspect the retained profile with a qualified client before retrying. Do not assume no write or remove recovery evidence',
 } as const;
+const privateStorageAction =
+  'Another account can read or write the Threadnote data home or one of its private directories. Run threadnote install to restrict the data home to its owner, or remove the group and other permissions yourself; setup never repairs permissions automatically';
 
 /** Local operational projection. No source, host paths, provider stderr or private capabilities enter the response. */
 export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* (
@@ -295,7 +297,16 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* (
   return yield* execute.pipe(
     Effect.catch(error => {
       if (Schema.is(SemanticHostProfileFault)(error))
-        return Effect.succeed(result(error.reason, actions[error.reason]));
+        // The check names the failed native proof without a path or value, so the user knows what to correct.
+        return Effect.succeed(
+          error.writerReason === undefined
+            ? result(error.reason, actions[error.reason])
+            : result(
+                error.reason,
+                error.writerReason === 'private-storage' ? privateStorageAction : actions[error.reason],
+                {check: error.writerReason},
+              ),
+        );
       if (Schema.is(SemanticCompatibilityFault)(error))
         return Effect.succeed(result('incompatible', actions.incompatible, {component: error.component}));
       return Effect.succeed(

@@ -1,4 +1,4 @@
-import {Array as EffectArray} from 'effect';
+import {Array as EffectArray, String as EffectString} from 'effect';
 import {it as effectIt} from '@effect/vitest';
 import {succeedUndefined} from '@threadnote/platform/optional';
 import {TestError} from '@threadnote/testing/test-error';
@@ -6,7 +6,9 @@ import {provideTestLayer} from '../helpers/effect-layer.js';
 import {Effect, FileSystem, Path, Predicate} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
-import {SystemInfo, type SystemInfoShape} from '@threadnote/platform/system';
+import {runtimeNativePlatformSupport, SystemInfo, type SystemInfoShape} from '@threadnote/platform/system';
+import {canonicalFileUri} from '@threadnote/semantic/contracts';
+import {writeSemanticHostProfile} from '../../src/semantic/host_profile.js';
 import {
   activateStandaloneRelease,
   activeInstalledRelease,
@@ -118,6 +120,62 @@ describe('standalone release lifecycle', () => {
         rollbackExists: true,
       });
     }),
+  );
+
+  effectIt.effect.skipIf(!runtimeNativePlatformSupport().writer)(
+    'retains a superseded release whose bundled provider a semantic profile pins',
+    () =>
+      Effect.gen(function* () {
+        const result = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const baseSystem = yield* SystemInfo;
+            const temporaryRoot = yield* fs.realPath(
+              yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-installations-pin-'}),
+            );
+            const installRoot = path.join(temporaryRoot, 'install');
+            const versionsRoot = path.join(installRoot, 'versions');
+            for (const version of ['4.0.0', '4.0.1', '4.0.2']) {
+              const releaseRoot = path.join(versionsRoot, version);
+              yield* fs.makeDirectory(releaseRoot, {recursive: true});
+              yield* fs.writeFileString(path.join(releaseRoot, 'release.json'), `${JSON.stringify({version})}\n`);
+            }
+            const home = path.join(temporaryRoot, 'home');
+            const worktree = path.join(temporaryRoot, 'worktree');
+            yield* fs.makeDirectory(home, {mode: 0o700});
+            yield* fs.makeDirectory(worktree, {mode: 0o700});
+            const config = {account: 'local', user: 'test', agentId: 'test', agentContextHome: home, manifestPath: ''};
+            const worktreeUri = canonicalFileUri((yield* path.toFileUrl(worktree)).href);
+            const pinned = path.join(versionsRoot, '4.0.0', 'runtime', 'go');
+            yield* writeSemanticHostProfile(config, worktreeUri, {
+              version: 1,
+              enabled: true,
+              worktree: worktreeUri,
+              catalog: {
+                go: {
+                  executable: path.join(pinned, 'gopls'),
+                  executableDigest: EffectString.repeat(64)('a'),
+                  sdkDirectory: path.join(pinned, 'sdk'),
+                  sdkTreeDigest: EffectString.repeat(64)('b'),
+                },
+              },
+            });
+            const activeRelease = path.join(versionsRoot, '4.0.2');
+            const testSystem = installationTestSystem(baseSystem, installRoot, path.join(versionsRoot, '4.0.1'));
+            yield* pruneStandaloneReleases(activeRelease, false, home).pipe(
+              Effect.provideService(SystemInfo, testSystem),
+            );
+            return {
+              pinnedExists: yield* fs.exists(path.join(versionsRoot, '4.0.0')),
+              runningExists: yield* fs.exists(path.join(versionsRoot, '4.0.1')),
+              activeExists: yield* fs.exists(activeRelease),
+            };
+          }),
+        ).pipe(provideTestLayer(ApplicationLayer));
+
+        expect(result).toEqual({activeExists: true, pinnedExists: true, runningExists: true});
+      }),
   );
 
   effectIt.effect('retains a superseded release while a live MCP or CLI process leases it', () =>

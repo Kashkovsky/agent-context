@@ -91,6 +91,7 @@ export const SemanticReadinessProgress = Schema.Struct({
     Schema.Literals(['deadline', 'cancelled', 'source', 'prerequisite', 'capacity', 'cleanup']),
   ),
   initializationFailureCode: Schema.optionalKey(LspFault.fields.code),
+  preparationFailureCode: Schema.optionalKey(LspFault.fields.code),
 });
 export type SemanticReadinessProgress = typeof SemanticReadinessProgress.Type;
 export const SemanticReadinessResult = Schema.Union([

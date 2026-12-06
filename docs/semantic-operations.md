@@ -24,7 +24,12 @@ the exact compiled runtime's existing coordinator. It never starts or repairs a 
 an unavailable diagnostic connection reports `not-assessed`, which is not proof that every older runtime has stopped.
 
 Responses distinguish missing, disabled, invalid, incompatible and untrusted profiles, provide a next action and expose
-supported state versions. Provider faults include a bounded cause and pinned-artifact setup action. Status exposes no
+supported state versions. Provider faults include a bounded cause and pinned-artifact setup action. An `untrusted` response
+can include a value-free `check`, such as `private-storage` when another account can open the data home. `threadnote
+install` and each update restrict an owned data home to mode `0700`. A failed readiness job can include a value-free
+`preparationFailureCode`, such as `capacity` when the bounded project tree check refuses the worktree. Release pruning keeps
+an earlier standalone release while a saved profile names a provider bundled in it; run setup again to use the current
+release's provider. Status exposes no
 source text, host artifact paths, provider stderr, environment values, bootstrap tokens or writer capabilities. Detailed
 source-bearing query responses remain confined to their authorized caller. Repository request fields cannot grant build,
 macro or dependency-download permission; operational commands reject such fields.

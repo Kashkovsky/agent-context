@@ -228,9 +228,12 @@ describe('semantic private profile proof', () => {
               expect(Schema.is(SemanticHostProfileFault)(written.failure) && written.failure.reason).toBe(
                 reason === 'unsupported-platform' ? 'unsupported-platform' : 'untrusted',
               );
-            expect(yield* runSemanticDoctor(f.config, f.request)).toMatchObject({
+            const report = yield* runSemanticDoctor(f.config, f.request);
+            expect(report).toMatchObject({
               state: reason === 'unsupported-platform' ? 'unsupported-platform' : 'untrusted',
             });
+            // The failed proof is named so the owner can act; no path reaches the response.
+            expect('check' in report && report.check).toBe(reason === 'private-storage' ? 'private-storage' : false);
             expect(yield* f.fs.exists(f.path.join(f.home, 'semantic'))).toBe(false);
           }
         }),

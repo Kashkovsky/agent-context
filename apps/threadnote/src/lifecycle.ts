@@ -34,6 +34,7 @@ import type {DevSkillsMutationLease} from './dev_skills/index.js';
 import {hasManagedOmpHooks} from './omp_hooks.js';
 import {localAiDoctorCheck} from './effect/local-ai.js';
 import {SystemInfo} from '@threadnote/platform/system';
+import {ensurePrivateHome, privateHomeDirectories, reportPrivateHome} from './home_privacy.js';
 import {loadNativeVectorReader} from '@threadnote/recall/vector/native-reader-payload';
 import {fromPromise} from '@threadnote/platform/errors';
 import {
@@ -593,30 +594,12 @@ export const runInstall = Effect.fn('lifecycle.install')(function* (config: Runt
     yield* Console.log(`Preserved installed local model(s): ${EffectArray.join(modelMigration.models, ', ')}.`);
   }
   yield* stopVerifiedLegacyLocalAi({dryRun});
-  const layout = threadnoteStorageLayout(path, config.agentContextHome, config.account, uriSegment(config.user));
-  const directories = [
-    layout.home,
-    layout.canonicalRoot,
-    layout.cacheRoot,
-    layout.indexesRoot,
-    layout.locksRoot,
-    layout.logsRoot,
-    layout.migrationRoot,
-    layout.modelsRoot,
-    layout.resourcesRoot,
-    layout.sharesRoot,
-    layout.temporaryRoot,
-    layout.userMemoriesRoot,
-  ];
-  if (dryRun) {
-    for (const directory of directories) yield* Console.log(`Would ensure private directory: ${directory}`);
-    yield* Console.log(`Would write storage layout v${THREADNOTE_STORAGE_LAYOUT_VERSION} receipt.`);
-  } else {
-    for (const directory of directories) {
-      yield* fs.makeDirectory(directory, {recursive: true, mode: 0o700});
-    }
-    yield* writeLayoutReceipt(fs, path, config.agentContextHome);
-  }
+  if (dryRun)
+    for (const directory of privateHomeDirectories(path, config))
+      yield* Console.log(`Would ensure private directory: ${directory}`);
+  yield* reportPrivateHome(yield* ensurePrivateHome(config, {dryRun}), dryRun);
+  if (dryRun) yield* Console.log(`Would write storage layout v${THREADNOTE_STORAGE_LAYOUT_VERSION} receipt.`);
+  else yield* writeLayoutReceipt(fs, path, config.agentContextHome);
   const embedding = yield* provisionCoreEmbedding(config, {dryRun});
   const recallSelection = yield* readModelSelection(config.agentContextHome);
   const recallModelId = selectedEmbeddingModelId(recallSelection, 'recall') ?? embedding.manifest.id;
@@ -644,7 +627,10 @@ export const runInstall = Effect.fn('lifecycle.install')(function* (config: Runt
     );
   }
   if (releaseRoot !== undefined) {
-    yield* withStandaloneInstallationLock(pruneStandaloneReleases(releaseRoot, dryRun), dryRun);
+    yield* withStandaloneInstallationLock(
+      pruneStandaloneReleases(releaseRoot, dryRun, config.agentContextHome),
+      dryRun,
+    );
   }
   yield* queueAutomaticModelSetup(config.agentContextHome, {dryRun, modelSetup: options.modelSetup});
   return embedding;

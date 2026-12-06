@@ -1,5 +1,5 @@
 import {SecureRandom} from 'effect/crypto';
-import {Console, Effect, FileSystem, Path, Predicate, Schema} from 'effect';
+import {Console, Effect, FileSystem, Option, Path, Predicate, Schema} from 'effect';
 import {syncDirectoryBestEffort, syncWritableFile} from '@threadnote/platform/file/durability';
 import {withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {SystemInfo} from '@threadnote/platform/system';
@@ -13,6 +13,7 @@ import {
   type StandaloneActiveRelease as ActiveRelease,
 } from './process/standalone_lease.js';
 import {compareVersions} from './release/version/compare.js';
+import {semanticProfileArtifactPaths} from './semantic/host_profile.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 import {Array as EffectArray} from 'effect';
@@ -253,6 +254,8 @@ export const executingInstalledRelease = Effect.fn('installations.executingRelea
 export const pruneStandaloneReleases = Effect.fn('installations.pruneReleases')(function* (
   activeReleaseRoot: string,
   dryRun: boolean,
+  // The data home whose semantic profiles may pin a provider bundled in an earlier release.
+  threadnoteHome?: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -304,6 +307,21 @@ export const pruneStandaloneReleases = Effect.fn('installations.pruneReleases')(
   );
   if (!liveVersions) return {complete: false, failedRemovals: 0} as const;
   for (const version of liveVersions) keep.add(version);
+  if (threadnoteHome !== undefined) {
+    const pinned = yield* semanticProfileArtifactPaths(threadnoteHome).pipe(Effect.option);
+    if (Option.isNone(pinned)) {
+      yield* Console.warn('WARN skipping release pruning because semantic profiles could not be read.');
+      return {complete: false, failedRemovals: 0} as const;
+    }
+    for (const release of releases) {
+      if (keep.has(release.version)) continue;
+      if (!EffectArray.some(pinned.value, EffectString.startsWith(release.releaseRoot + path.sep))) continue;
+      keep.add(release.version);
+      yield* Console.log(
+        `Kept standalone release ${release.version} because a semantic profile uses its bundled provider. Run semantic setup again to use the current release.`,
+      );
+    }
+  }
   for (const release of releases.sort((left, right) => compareVersions(right.version, left.version))) {
     if (keep.size >= RETAINED_RELEASE_COUNT) break;
     keep.add(release.version);
