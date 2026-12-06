@@ -15,7 +15,6 @@ import {
 import {
   compileContextBriefNavigationWith,
   NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS,
-  NAVIGATION_SEMANTIC_MILLISECONDS,
   type NavigationLaneDependencies,
 } from '../../src/navigation/lane.js';
 import type {NavigationInput, NavigationScope} from '../../src/navigation/model.js';
@@ -217,7 +216,7 @@ describe('navigate lane', () => {
       expect(calls).toHaveLength(1);
       expect(calls[0]).toMatchObject({callerCwd: '/fixture', identity, observation, scope});
       expect(EffectArray.map(calls[0]?.anchors ?? [], anchor => anchor.candidateId)).toEqual([ENTRY, WRITE]);
-      expect(remaining).toBeLessThanOrEqual(NAVIGATION_SEMANTIC_MILLISECONDS);
+      expect(remaining).toBeLessThanOrEqual(1500);
       const {structuredContent} = projected;
       expect(structuredContent).toMatchObject({
         type: 'context-brief-navigation',
@@ -235,8 +234,7 @@ describe('navigate lane', () => {
       let called = false;
       const projected = yield* compileContextBriefNavigationWith(
         deps({
-          navigationEvidence: () =>
-            TestClock.adjust(`${NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS + 100} millis`).pipe(Effect.as(evidence())),
+          navigationEvidence: () => TestClock.adjust('1100 millis').pipe(Effect.as(evidence())),
           navigationSemantic: semantic =>
             Effect.sync(() => {
               called = true;
@@ -262,9 +260,7 @@ describe('navigate lane', () => {
           deps({
             // A slow read below the floor still reports the readiness reason, not the semantic budget.
             navigationEvidence: () =>
-              TestClock.adjust(`${NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS + 100} millis`).pipe(
-                Effect.as({...evidence(), semanticReadiness}),
-              ),
+              TestClock.adjust('1100 millis').pipe(Effect.as({...evidence(), semanticReadiness})),
             navigationSemantic: semantic => Effect.sync(() => ((called = true), semantic.input)),
           }),
           request(),
@@ -276,9 +272,7 @@ describe('navigate lane', () => {
       const short = yield* compileContextBriefNavigationWith(
         deps({
           navigationEvidence: () =>
-            TestClock.adjust(`${NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS + 100} millis`).pipe(
-              Effect.as({...evidence(), semanticReadiness: 'ready' as const}),
-            ),
+            TestClock.adjust('1100 millis').pipe(Effect.as({...evidence(), semanticReadiness: 'ready' as const})),
           navigationSemantic: semantic => Effect.succeed(semantic.input),
         }),
         request(),
@@ -293,7 +287,7 @@ describe('navigate lane', () => {
         deps({navigationSemantic: () => Effect.never}),
         request(),
       ).pipe(Effect.forkChild);
-      yield* TestClock.adjust(`${NAVIGATION_SEMANTIC_MILLISECONDS + 100} millis`);
+      yield* TestClock.adjust('1600 millis');
       const projected = yield* Fiber.join(fiber);
       expect(projected.structuredContent.navigation?.gaps).toContain('semantic-enrichment-budget-exhausted');
     }),
@@ -408,7 +402,7 @@ describe('navigate lane', () => {
         request({continuation: {token: first.structuredContent.continuation!, focus: 'effects'}}),
       );
       expect(requests[0]?.semanticFloorAt).toBe(5000 + NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS);
-      expect(NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS).toBe(3500);
+      expect(NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS).toBe(1000);
       expect(requests[1]?.followUp).toBeDefined();
       expect(requests[1]?.semanticFloorAt).toBeUndefined();
     }),
