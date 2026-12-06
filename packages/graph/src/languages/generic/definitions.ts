@@ -126,10 +126,16 @@ export const rustLanguagePack = createGenericTreeSitterLanguagePack({
     importFromNode: node => rustImport(node.text),
     metadataQuery: `(use_declaration) @metadata.import`,
     namespaceFromNode: () => Option.none(),
+    // Assertion macro arguments are token trees, not expressions: their leading call, such as the `save_note` of
+    // `assert_eq!(save_note(...), ...)`, is the only call they give a test.
     referenceQuery: `
       (use_declaration) @reference.import
       (call_expression function: (_) @reference.call)
       (macro_invocation macro: (_) @reference.call)
+      (macro_invocation
+        macro: (identifier) @_assertion
+        (token_tree . (identifier) @reference.call . (token_tree))
+        (#match? @_assertion "^(debug_)?assert(_eq|_ne)?$"))
       (struct_expression name: (_) @reference.construct)
       (impl_item trait: (_) @reference.implement)
     `,
@@ -139,7 +145,7 @@ export const rustLanguagePack = createGenericTreeSitterLanguagePack({
     resolutionDomain: 'rust',
     navigationFacts: collectRustNavigationFacts,
   }),
-  definitionVersion: 'rust-structural-v2-fs-write-navigation-proofs',
+  definitionVersion: 'rust-structural-v3-fs-write-navigation-proofs-assertion-calls',
   files: [{kind: 'extension', language: 'rust', role: 'source', value: '.rs'}],
 });
 
