@@ -230,15 +230,30 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
         EffectArray.filter(result.nodes, node => ownerIds.has(node.id)),
         ({id, kind, span, path, contentHash}) => ({id, kind, span, path, contentHash}),
       ),
-      edges: EffectArray.map(
-        EffectArray.filter(result.edges, edge => callEdgeIds.has(edge.id)),
-        ({id, sourceId, relation, targetName}) => ({
-          id,
-          relation,
-          targetName,
-          ...(sourceId === undefined ? {} : {sourceId}),
-        }),
-      ),
+      edges: [
+        ...EffectArray.map(
+          EffectArray.filter(result.edges, edge => callEdgeIds.has(edge.id)),
+          ({id, sourceId, relation, targetName}) => ({
+            id,
+            relation,
+            targetName,
+            ...(sourceId === undefined ? {} : {sourceId}),
+          }),
+        ),
+        // A library write call has no resolved target, so discovery does not return its edge. The fact read
+        // closed each accepted proof against the ready call row; the proof carries the same call fields.
+        ...EffectArray.flatMap(
+          [
+            ...new Map(
+              EffectArray.map(proofLocators, ({accepted}) => [accepted.proof.callEdgeId, accepted.proof]),
+            ).values(),
+          ],
+          proof =>
+            EffectArray.some(result.edges, edge => edge.id === proof.callEdgeId)
+              ? []
+              : [{id: proof.callEdgeId, sourceId: proof.ownerId, relation: 'calls' as const, targetName: proof.local}],
+        ),
+      ],
     },
     anchors: semanticAnchors(input, result),
   } satisfies NavigationReadResultV1;

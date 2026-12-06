@@ -258,9 +258,9 @@ it('binds finite TypeScript proof support to the exact registry identities indep
   expect(BODY_DISCOVERY_POLICY).toBe('body-discovery-v4-owner-presence-utf16-cursor-combined-64k-snake-parts');
   expect(packCacheIdentity(typeScriptLanguagePack('native'))).toBe(NAVIGATION_PROOF_CACHE_IDENTITY);
   expect(packCacheIdentity(typeScriptLanguagePack('bundled'))).toBe(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY);
-  expect(NAVIGATION_PROOF_CACHE_IDENTITY).toBe('7eec0bed297bb39dd6704be4c14ddeeb113de72a5293641e8f53af03b35e08ed');
+  expect(NAVIGATION_PROOF_CACHE_IDENTITY).toBe('e3ff2d20ab4f5072978247c29e57d51d0c08af35d188664d1a476d3489c4516f');
   expect(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY).toBe(
-    '30458521c6fcbc19d2db1cd1691c3729187ba3d949be834b98f17f77bb91604b',
+    '938a4bf32327bc4cd1a7795b9cdb16e99af4fcf7012c462be4eb8aa31c169845',
   );
 });
 native(

@@ -149,7 +149,29 @@ export interface CodeGraphPythonOpenWriteProof extends CodeGraphNavigationProofB
   readonly modeSpan: CodeGraphSpan;
 }
 
-export type CodeGraphNavigationProof = CodeGraphTypeScriptWriteProof | CodeGraphPythonOpenWriteProof;
+/** TypeScript: a synchronous `writeFileSync` imported from `node:fs`. */
+export interface CodeGraphTypeScriptSyncWriteProof extends CodeGraphNavigationProofBase {
+  readonly module: 'node:fs';
+  readonly imported: 'writeFileSync';
+  readonly importSpan: CodeGraphSpan;
+}
+
+/**
+ * Go, Rust and Java: a qualified call to a standard-library file write whose qualifier one import binds:
+ * Go `os.WriteFile`, Rust `fs::write` after `use std::fs;`, Java `Files.writeString` after
+ * `import java.nio.file.Files;`. `local` is the call edge target name; `calleeSpan` is the edge evidence span.
+ */
+export interface CodeGraphQualifiedWriteProof extends CodeGraphNavigationProofBase {
+  readonly module: 'os' | 'std::fs' | 'java.nio.file.Files';
+  readonly imported: 'WriteFile' | 'write' | 'writeString';
+  readonly importSpan: CodeGraphSpan;
+}
+
+export type CodeGraphNavigationProof =
+  | CodeGraphTypeScriptWriteProof
+  | CodeGraphTypeScriptSyncWriteProof
+  | CodeGraphPythonOpenWriteProof
+  | CodeGraphQualifiedWriteProof;
 
 export interface CodeGraphNavigationFacts {
   readonly version: 1;

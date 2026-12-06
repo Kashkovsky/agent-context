@@ -18,14 +18,16 @@ export function createNavigationFactCollector(
   source: ts.SourceFile,
   localBindings: ReadonlyMap<ts.Node, ReadonlySet<string>>,
 ) {
-  let canonical: Map<string, ts.ImportDeclaration> | undefined;
+  // An awaited `writeFile` from `node:fs/promises`, or a synchronous `writeFileSync` from `node:fs`.
+  let canonical: Map<string, {readonly statement: ts.ImportDeclaration; readonly sync: boolean}> | undefined;
   for (const statement of source.statements) {
     if (
       !compiler.isImportDeclaration(statement) ||
       !compiler.isStringLiteralLikeNode(statement.moduleSpecifier) ||
-      statement.moduleSpecifier.text !== 'node:fs/promises'
+      (statement.moduleSpecifier.text !== 'node:fs/promises' && statement.moduleSpecifier.text !== 'node:fs')
     )
       continue;
+    const sync = statement.moduleSpecifier.text === 'node:fs';
     const clause = statement.importClause;
     if (
       !clause ||
@@ -37,11 +39,11 @@ export function createNavigationFactCollector(
     for (const element of clause.namedBindings.elements)
       if (
         !element.isTypeOnly &&
-        (element.propertyName?.text ?? element.name.text) === 'writeFile' &&
+        (element.propertyName?.text ?? element.name.text) === (sync ? 'writeFileSync' : 'writeFile') &&
         element.name.text.length <= 256
       ) {
         canonical ??= new Map();
-        canonical.set(element.name.text, statement);
+        canonical.set(element.name.text, {statement, sync});
       }
   }
   const imports = canonical;
@@ -104,12 +106,13 @@ export function createNavigationFactCollector(
   const branch = (statement: ts.Statement): boolean => {
     if (compiler.isBlock(statement)) return EffectArray.every(statement.statements, branch);
     if (variable(statement)) return true;
-    if (!compiler.isExpressionStatement(statement) || !compiler.isAwaitExpression(statement.expression)) return false;
-    const call = statement.expression.expression;
+    if (!compiler.isExpressionStatement(statement)) return false;
+    const awaited = compiler.isAwaitExpression(statement.expression);
+    const call = awaited ? statement.expression.expression : statement.expression;
     return (
       compiler.isCallExpression(call) &&
       compiler.isIdentifier(call.expression) &&
-      imports.has(call.expression.text) &&
+      imports.get(call.expression.text)?.sync === !awaited &&
       !call.questionDotToken &&
       call.arguments.length >= 2 &&
       compiler.isIdentifier(call.arguments[0]) &&
@@ -193,15 +196,17 @@ export function createNavigationFactCollector(
       }
       for (let scope: ts.Node | undefined = node.parent; scope && !compiler.isSourceFile(scope); scope = scope.parent)
         if (localBindings.get(scope)?.has(node.expression.text)) return;
+      const declaration = imports.get(node.expression.text)!;
       const parent = node.parent;
+      const statement = declaration.sync ? parent : compiler.isAwaitExpression(parent) ? parent.parent : undefined;
       if (
-        !compiler.isAwaitExpression(parent) ||
-        !compiler.isExpressionStatement(parent.parent) ||
+        !statement ||
+        !compiler.isExpressionStatement(statement) ||
         node.arguments.length < 2 ||
         !compiler.isIdentifier(node.arguments[0])
       )
         return;
-      let current: ts.Node = parent.parent;
+      let current: ts.Node = statement;
       let guard: CodeGraphNavigationProof['guard'] | undefined;
       while (current.parent && !compiler.isFunctionLikeDeclaration(current.parent)) {
         const next = current.parent;
@@ -222,25 +227,27 @@ export function createNavigationFactCollector(
         fn.name.text !== owner.name ||
         !fn.body ||
         fn.asteriskToken !== undefined ||
-        !fn.modifiers ||
-        !EffectArray.some(fn.modifiers, modifier => modifier.kind === compiler.SyntaxKind.AsyncKeyword)
+        // An awaited write needs an async owner; a synchronous write needs none.
+        (!declaration.sync &&
+          (!fn.modifiers ||
+            !EffectArray.some(fn.modifiers, modifier => modifier.kind === compiler.SyntaxKind.AsyncKeyword)))
       )
         return;
       if (!supportedOwner(fn)) return;
-      const declaration = imports.get(node.expression.text)!;
-      const proof: CodeGraphNavigationProof = {
+      const shared = {
         ownerId: owner.id,
         ownerSpan: owner.span,
         callEdgeId: edgeId,
-        module: 'node:fs/promises',
-        imported: 'writeFile',
         local: node.expression.text,
-        importSpan: span(declaration),
+        importSpan: span(declaration.statement),
         callSpan: span(node),
         calleeSpan: span(node.expression),
         targetSpan: span(node.arguments[0]),
         guard,
       };
+      const proof: CodeGraphNavigationProof = declaration.sync
+        ? {...shared, module: 'node:fs', imported: 'writeFileSync'}
+        : {...shared, module: 'node:fs/promises', imported: 'writeFile'};
       const size = encoder.encode(JSON.stringify(proof)).byteLength + 1;
       if (bytes + size > CODE_GRAPH_NAVIGATION_FACT_BYTES) {
         omitted = true;
@@ -260,7 +267,19 @@ export function createNavigationFactCollector(
 }
 /** The call edge evidence span: tree-sitter records the callee, the TypeScript extractor the whole call. */
 export function navigationProofEdgeSpan(proof: CodeGraphNavigationProof): CodeGraphSpan {
-  return proof.module === 'builtins' ? proof.calleeSpan : proof.callSpan;
+  return proof.module === 'node:fs/promises' || proof.module === 'node:fs' ? proof.callSpan : proof.calleeSpan;
+}
+/** Qualified writes: module, imported name, the call edge target name and the owner kind, per language. */
+const QUALIFIED_WRITES = [
+  {module: 'os', imported: 'WriteFile', local: 'os.WriteFile', owner: 'function'},
+  {module: 'std::fs', imported: 'write', local: 'fs::write', owner: 'function'},
+  {module: 'java.nio.file.Files', imported: 'writeString', local: 'Files.writeString', owner: 'method'},
+] as const;
+export function qualifiedNavigationWrite(module: unknown, imported: unknown, local: unknown) {
+  return EffectArray.findFirst(
+    QUALIFIED_WRITES,
+    entry => entry.module === module && entry.imported === imported && entry.local === local,
+  );
 }
 /** The symbol and edge fields a navigation proof is closed against. */
 export type NavigationProofSymbol = Pick<CodeGraphSymbol, 'id' | 'kind' | 'span'>;
@@ -324,19 +343,29 @@ export function parseNavigationFacts(
       guard: {span: parseSpan(guard.span), branch: guard.branch},
     } as const;
     let proof: CodeGraphNavigationProof;
+    let ownerKind = 'function';
+    const qualified = qualifiedNavigationWrite(input.module, input.imported, input.local);
     if (python) {
       if (input.imported !== 'open' || input.local !== 'open') throw new Error('Unsupported navigation proof.');
       proof = {...base, module: 'builtins', imported: 'open', modeSpan: parseSpan(input.modeSpan)};
       if (!contains(proof.callSpan, proof.modeSpan)) throw new Error('Navigation proof spans or owner are invalid.');
-    } else {
-      if (input.module !== 'node:fs/promises' || input.imported !== 'writeFile')
-        throw new Error('Unsupported navigation proof.');
+    } else if (input.module === 'node:fs/promises' && input.imported === 'writeFile') {
       proof = {...base, module: 'node:fs/promises', imported: 'writeFile', importSpan: parseSpan(input.importSpan)};
-    }
+    } else if (input.module === 'node:fs' && input.imported === 'writeFileSync') {
+      proof = {...base, module: 'node:fs', imported: 'writeFileSync', importSpan: parseSpan(input.importSpan)};
+    } else if (qualified._tag === 'Some') {
+      proof = {
+        ...base,
+        module: qualified.value.module,
+        imported: qualified.value.imported,
+        importSpan: parseSpan(input.importSpan),
+      };
+      ownerKind = qualified.value.owner;
+    } else throw new Error('Unsupported navigation proof.');
     const owner = EffectArray.findFirst(symbols, symbol => symbol.id === proof.ownerId);
     if (
       owner._tag === 'None' ||
-      owner.value.kind !== 'function' ||
+      owner.value.kind !== ownerKind ||
       !sameSpan(owner.value.span, proof.ownerSpan) ||
       !contains(proof.ownerSpan, proof.callSpan) ||
       !contains(proof.callSpan, proof.calleeSpan) ||

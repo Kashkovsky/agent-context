@@ -19,7 +19,9 @@ import {createGenericTreeSitterLanguagePack} from './factory.js';
 import {genericReferenceLookupTiers, genericSymbolLookupKeys, simpleImport} from './lookup.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
+import {collectGoNavigationFacts} from '../go/navigation_facts.js';
 import {collectPythonNavigationFacts} from '../python/navigation_facts.js';
+import {collectRustNavigationFacts} from '../rust/navigation_facts.js';
 
 const SOURCE_CAPABILITIES = new Set(['calls', 'declarations', 'imports', 'inheritance'] as const);
 
@@ -52,7 +54,7 @@ export const pythonLanguagePack = createGenericTreeSitterLanguagePack({
     resolutionDomain: 'python',
     navigationFacts: collectPythonNavigationFacts,
   }),
-  definitionVersion: 'python-structural-v2-open-write-navigation-proofs',
+  definitionVersion: 'python-structural-v3-open-write-navigation-proofs-call-assignments',
   files: [
     {kind: 'extension', language: 'python', role: 'source', value: '.py'},
     {kind: 'extension', language: 'python', role: 'source', value: '.pyi'},
@@ -96,8 +98,9 @@ export const goLanguagePack = createGenericTreeSitterLanguagePack({
     referenceTarget: (capture, node) =>
       capture === 'reference.import' ? Option.getOrElse(goImport(node.text), () => emptyImport()).module : node.text,
     resolutionDomain: 'go',
+    navigationFacts: collectGoNavigationFacts,
   }),
-  definitionVersion: 'go-structural-v1',
+  definitionVersion: 'go-structural-v2-os-write-navigation-proofs',
   files: [{kind: 'extension', language: 'go', role: 'source', value: '.go'}],
 });
 
@@ -134,8 +137,9 @@ export const rustLanguagePack = createGenericTreeSitterLanguagePack({
     referenceTarget: (capture, node) =>
       capture === 'reference.import' ? Option.getOrElse(rustImport(node.text), () => emptyImport()).module : node.text,
     resolutionDomain: 'rust',
+    navigationFacts: collectRustNavigationFacts,
   }),
-  definitionVersion: 'rust-structural-v1',
+  definitionVersion: 'rust-structural-v2-fs-write-navigation-proofs',
   files: [{kind: 'extension', language: 'rust', role: 'source', value: '.rs'}],
 });
 
