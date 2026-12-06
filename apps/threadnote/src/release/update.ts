@@ -23,7 +23,7 @@ import {writeFinalCliOutput} from '../effect/cli/output.js';
 import {getJsonEffect, HttpService} from '@threadnote/platform/http';
 import {sha256FileHex} from '@threadnote/platform/digest';
 import {runtimeLinuxLibc, SystemInfo, type SystemInfoShape} from '@threadnote/platform/system';
-import {ensurePrivateHome, reportPrivateHome} from '../home_privacy.js';
+import {ensurePrivateHome} from '../home_privacy.js';
 import {
   activeInstalledVersion,
   activateStandaloneRelease,
@@ -812,11 +812,10 @@ export const runPostUpdate = Effect.fn('runPostUpdate')(function* (config: Runti
   const toVersion = options.toVersion;
   const system = yield* SystemInfo;
   const interactive = system.stdinIsTTY && system.stdoutIsTTY;
-  // Earlier releases could create the data home with the umask default; private semantic storage refuses it.
-  yield* reportPrivateHome(
-    yield* ensurePrivateHome(config, {dryRun: options.dryRun === true}),
-    options.dryRun === true,
-  );
+  // Earlier releases could create the data home with the umask default; private semantic storage refuses it. Only
+  // existing directories change here, so home migrations still see the layout they inspect. Post-update stays silent
+  // for a home without migrations; install reports the same restriction.
+  if (options.dryRun !== true) yield* ensurePrivateHome(config, {dryRun: false, create: false});
   yield* runApplicablePostUpdateMigrations(config, {
     dryRun: options.dryRun === true,
     fromVersion,
