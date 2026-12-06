@@ -738,12 +738,12 @@
     {
       "id": "N8",
       "scenarioIds": ["GNAS16"],
-      "title": "CLI and MCP give byte-equal text for identical evidence",
+      "title": "CLI and MCP give byte-equal text for identical evidence (semantic step disabled, so evidence cannot differ)",
       "run": {
         "task": "How does the save command reach the stored note file?",
         "codeRefs": [],
         "budgetTokens": 1500,
-        "providerState": "branch",
+        "providerState": "disabled",
         "parity": true
       },
       "oracle": {

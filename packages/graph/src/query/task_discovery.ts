@@ -18,6 +18,47 @@ import type {EdgeRow, SymbolRow} from '../store/internal_models.js';
 import type {CodeGraphEdge, CodeGraphQueryNode, CodeGraphQueryResult} from '../types.js';
 
 /** Mutable request-owned allowances. Reuse this exact object for subsequent source/fact acquisition. */
+/**
+ * Question words and function words of a task sentence. They also occur as parts of split identifiers (for example
+ * `testNoteTextIsNormalized`), so as task terms they seed unrelated code. Only task terms drop them; indexed terms
+ * keep every part, so an explicit identifier still matches.
+ */
+const TASK_STOP_WORDS: ReadonlySet<string> = new Set([
+  'a',
+  'an',
+  'and',
+  'are',
+  'as',
+  'at',
+  'be',
+  'by',
+  'can',
+  'do',
+  'does',
+  'for',
+  'from',
+  'how',
+  'in',
+  'is',
+  'it',
+  'its',
+  'of',
+  'on',
+  'or',
+  'that',
+  'the',
+  'this',
+  'to',
+  'was',
+  'what',
+  'when',
+  'where',
+  'which',
+  'who',
+  'why',
+  'with',
+]);
+
 export interface TaskDiscoveryBudget {
   remainingReads: number;
   remainingBytes: number;
@@ -312,7 +353,7 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
     }
     const terms = EffectArray.filter(
       discoveryTerms(EffectString.slice(0, 4_096)(input.task)),
-      term => Buffer.byteLength(term, 'utf8') <= 128,
+      term => Buffer.byteLength(term, 'utf8') <= 128 && !TASK_STOP_WORDS.has(term),
     );
     if (terms.length === 0) {
       gaps.add('task-no-terms');

@@ -1,6 +1,6 @@
 import {Array as EffectArray, type Effect} from 'effect';
 import * as EffectString from 'effect/String';
-import type {CodeGraphQueryNode, CodeGraphQueryResult, CodeGraphSpan} from '@threadnote/graph/types';
+import type {CodeGraphEdge, CodeGraphQueryNode, CodeGraphQueryResult, CodeGraphSpan} from '@threadnote/graph/types';
 import type {ContextBriefSourceExcerptV1} from '../types.js';
 import {assembleNavigationAnswer} from './assemble.js';
 import {
@@ -155,9 +155,15 @@ export function structuralNavigationInput(request: StructuralNavigationRequest):
     ...(target.kind === 'task' ? [] : target.candidateIds),
     ...EffectArray.map(proofLocators, locator => locator.accepted.proof.ownerId),
   ]);
+  // Without an anchor or a write owner, a production caller that no production code calls is a route entrypoint.
+  const productionCall = (edge: CodeGraphEdge) =>
+    edge.relation === 'calls' &&
+    !isTestPath(byId.get(edge.sourceId!)!.path) &&
+    !isTestPath(byId.get(edge.targetId!)!.path);
   const candidates: NavigationCandidate[] = EffectArray.map(symbols, node => {
     const testFile = isTestPath(node.path);
-    const testFunction = testFile && (node.kind === 'function' || node.kind === 'method' || node.arity !== undefined);
+    // Every declaration in a test source is a test candidate, never production: a test class or module too.
+    const testFunction = testFile;
     const direct = EffectArray.some(
       edges,
       edge => edge.relation === 'calls' && edge.sourceId === node.id && !isTestPath(byId.get(edge.targetId!)!.path),
@@ -173,14 +179,37 @@ export function structuralNavigationInput(request: StructuralNavigationRequest):
             call.relation === 'calls' && call.sourceId === edge.targetId && !isTestPath(byId.get(call.targetId!)!.path),
         ),
     );
-    const relatedTest = testFunction && (direct || containedCall);
+    // Only a test function, method or class can be a supported test; a file, module or local variable in a test
+    // source stays a test candidate.
+    const testDeclaration = ['function', 'method', 'class'].includes(node.kind) || node.arity !== undefined;
+    const relatedTest = testFunction && testDeclaration && (direct || containedCall);
+    // A test ranks no higher than the production code it calls: a name match alone is no association.
+    const exercised = relatedTest
+      ? EffectArray.flatMap(edges, edge =>
+          edge.relation === 'calls' &&
+          (edge.sourceId === node.id ||
+            EffectArray.some(
+              edges,
+              contains =>
+                contains.relation === 'contains' &&
+                contains.sourceId === node.id &&
+                contains.targetId === edge.sourceId,
+            )) &&
+          !isTestPath(byId.get(edge.targetId!)!.path)
+            ? [byId.get(edge.targetId!)!.score]
+            : [],
+        )
+      : [];
     const incomingRoute =
       !testFile &&
       !focus.has(node.id) &&
-      EffectArray.some(
-        edges,
-        edge => edge.relation === 'calls' && edge.sourceId === node.id && focus.has(edge.targetId!),
-      );
+      (focus.size > 0
+        ? EffectArray.some(
+            edges,
+            edge => edge.relation === 'calls' && edge.sourceId === node.id && focus.has(edge.targetId!),
+          )
+        : EffectArray.some(edges, edge => productionCall(edge) && edge.sourceId === node.id) &&
+          !EffectArray.some(edges, edge => productionCall(edge) && edge.targetId === node.id));
     const writes = EffectArray.filter(proofLocators, locator => locator.accepted.proof.ownerId === node.id);
     const inspected = inspectedSpan(
       EffectArray.filter(acquired.source.excerpts, excerpt => excerpt.path === node.path),
@@ -207,7 +236,7 @@ export function structuralNavigationInput(request: StructuralNavigationRequest):
             : writes.length
               ? 'Implementation contains inspected conditional possible durable write call sites; paired details are retained in source proofs.'
               : 'Structural implementation location in the bounded graph.',
-      relevance: node.score,
+      relevance: exercised.length > 0 ? Math.min(node.score, Math.max(...exercised)) : node.score,
       basis: inspected || writes.length ? ['structural', 'inspected-source'] : ['structural'],
       support: testFunction && !relatedTest ? 'candidate' : 'evidenced',
       ...(testFunction ? {testAssociation: relatedTest ? ('source-supported' as const) : ('name-only' as const)} : {}),
@@ -276,8 +305,14 @@ function sameProjectCoverage(
   );
 }
 
+/**
+ * Test sources by language convention: test directories (Maven `src/test/` too), `.test.` and `.spec.` names,
+ * Python `test_*.py` and `*_test.py`, Go `*_test.go`, and Java or Kotlin `*Test` and `*Tests` classes.
+ */
 function isTestPath(path: string): boolean {
-  return /(?:^|\/)__tests__\/|(?:^|\/)tests?\/|\.(?:test|spec)\.[^/]+$/u.test(path);
+  return /(?:^|\/)__tests__\/|(?:^|\/)tests?\/|\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:py|go)$|Tests?\.(?:java|kt)$/u.test(
+    path,
+  );
 }
 function sameSpan(left: CodeGraphSpan, right: CodeGraphSpan): boolean {
   return (
