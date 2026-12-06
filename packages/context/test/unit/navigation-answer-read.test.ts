@@ -1,5 +1,15 @@
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Context, Effect, FileSystem, Layer, Option, Path} from 'effect';
+import {
+  Array as EffectArray,
+  Context,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Path,
+  Record as EffectRecord,
+  String as EffectString,
+} from 'effect';
 import {TestClock} from 'effect/testing';
 import * as FetchHttpClient from 'effect/http/FetchHttpClient';
 import {describe, expect} from 'vitest';
@@ -16,6 +26,7 @@ import {runCommandEffect} from '@threadnote/platform/command';
 import {makeReadDeadline} from '@threadnote/platform/read_deadline';
 import {SystemInfo} from '@threadnote/platform/system';
 import {citationPlatformLayer} from '../helpers/citation-platform.js';
+import {assembleNavigationAnswer} from '../../src/navigation/assemble.js';
 import {admitNavigationRead, readNavigationEvidence} from '../../src/navigation/read.js';
 
 const platform = Layer.effect(
@@ -82,41 +93,78 @@ const source = EffectArray.join(
   '\n',
 );
 
+/** A committed repository with these files, indexed once into a fresh home. */
+const prepared = (files: Readonly<Record<string, string>>) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({prefix: 'navigation-read-'});
+    const cwd = path.join(root, 'repository');
+    const home = path.join(root, 'home');
+    yield* fs.makeDirectory(cwd);
+    yield* fs.makeDirectory(home);
+    for (const [name, text] of EffectRecord.toEntries(files)) yield* fs.writeFileString(path.join(cwd, name), text);
+    const git = (args: readonly string[]) => runCommandEffect('git', ['-C', cwd, ...args]);
+    yield* git(['init', '--quiet']);
+    yield* git(['add', '.']);
+    yield* git([
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.invalid',
+      '-c',
+      'core.hooksPath=/dev/null',
+      '-c',
+      'commit.gpgsign=false',
+      'commit',
+      '-qm',
+      'fixture',
+    ]);
+    const indexer = Context.get(yield* Layer.build(CodeGraphIndexer.layer), CodeGraphIndexer);
+    yield* indexer.index({cwd, threadnoteHome: home, sourceOnly: true, vectorPolicy: 'off'});
+    const query = Context.get(
+      yield* Layer.build(CodeGraphQueryService.layer).pipe(Effect.provideService(CodeGraphIndexer, indexer)),
+      CodeGraphQueryService,
+    );
+    const config = {
+      account: 'local',
+      agentContextHome: home,
+      agentId: 'fixture',
+      manifestPath: path.join(home, 'manifest.yaml'),
+      user: 'fixture',
+    };
+    const read = (task: string, codeRefs: readonly string[] = []) =>
+      Effect.gen(function* () {
+        const deadline = yield* makeReadDeadline(30_000);
+        return yield* readNavigationEvidence(
+          config,
+          {scope: {kind: 'repository', callerCwd: cwd}, task, codeRefs, maximumEstimatedTokens: 1250},
+          deadline,
+        ).pipe(Effect.provideService(CodeGraphQueryService, query));
+      });
+    return {cwd, home, query, read};
+  });
+
+/** A Go route: two commands call a guarded write; one test calls it and one test only shares the name. */
+const GO = {
+  'go.mod': 'module example.test/notes\n\ngo 1.27.0\n',
+  'store.go':
+    'package notes\n\nimport "os"\n\nfunc SaveNote(path string, text string, persist bool) error {\n\tif persist {\n\t\treturn os.WriteFile(path, []byte(text), 0o600)\n\t}\n\treturn nil\n}\n',
+  'commands.go':
+    'package notes\n\nfunc SaveCommand(path string, text string) error {\n\treturn SaveNote(path, text, true)\n}\n\nfunc PreviewCommand(path string, text string) error {\n\treturn SaveNote(path, text, false)\n}\n',
+  'labels.go': 'package notes\n\nfunc SaveNoteLabel(text string) string {\n\treturn "label: " + text\n}\n',
+  'store_test.go':
+    'package notes\n\nimport "testing"\n\nfunc TestNoteIsSaved(t *testing.T) {\n\tif SaveNote("unused", "note", false) != nil {\n\t\tt.Fatal("saved")\n\t}\n}\n',
+  'labels_test.go':
+    'package notes\n\nimport "testing"\n\nfunc TestSaveNoteLabel(t *testing.T) {\n\tif SaveNoteLabel("x") == "" {\n\t\tt.Fatal("label")\n\t}\n}\n',
+};
+
 effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
   describe('readNavigationEvidence', () => {
     it.effect('answers a project-less request and a code ref with more than eight neighbours', () =>
       TestClock.withLive(
         Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          const path = yield* Path.Path;
-          const root = yield* fs.makeTempDirectoryScoped({prefix: 'navigation-read-'});
-          const cwd = path.join(root, 'repository');
-          const home = path.join(root, 'home');
-          yield* fs.makeDirectory(cwd);
-          yield* fs.makeDirectory(home);
-          yield* fs.writeFileString(path.join(cwd, 'hub.py'), source);
-          const git = (args: readonly string[]) => runCommandEffect('git', ['-C', cwd, ...args]);
-          yield* git(['init', '--quiet']);
-          yield* git(['add', '.']);
-          yield* git([
-            '-c',
-            'user.name=Fixture',
-            '-c',
-            'user.email=fixture@example.invalid',
-            '-c',
-            'core.hooksPath=/dev/null',
-            '-c',
-            'commit.gpgsign=false',
-            'commit',
-            '-qm',
-            'fixture',
-          ]);
-          const indexer = Context.get(yield* Layer.build(CodeGraphIndexer.layer), CodeGraphIndexer);
-          yield* indexer.index({cwd, threadnoteHome: home, sourceOnly: true, vectorPolicy: 'off'});
-          const query = Context.get(
-            yield* Layer.build(CodeGraphQueryService.layer).pipe(Effect.provideService(CodeGraphIndexer, indexer)),
-            CodeGraphQueryService,
-          );
+          const {cwd, home, query, read} = yield* prepared({'hub.py': source});
           const status = yield* query.status(home, cwd, {requestMaintenance: false});
           const found = yield* query.inspect({
             cwd,
@@ -131,28 +179,8 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
             statusObservation: observationFromCodeGraphStatus(status),
           });
           const hub = Option.getOrThrow(EffectArray.findFirst(found.nodes, node => node.name === 'hub'));
-          const config = {
-            account: 'local',
-            agentContextHome: home,
-            agentId: 'fixture',
-            manifestPath: path.join(home, 'manifest.yaml'),
-            user: 'fixture',
-          };
-          const read = (codeRefs: readonly string[]) =>
-            Effect.gen(function* () {
-              const deadline = yield* makeReadDeadline(30_000);
-              return yield* readNavigationEvidence(
-                config,
-                {
-                  scope: {kind: 'repository', callerCwd: cwd},
-                  task: 'Which function returns the path for every caller?',
-                  codeRefs,
-                  maximumEstimatedTokens: 1250,
-                },
-                deadline,
-              ).pipe(Effect.provideService(CodeGraphQueryService, query));
-            });
-          const taskOnly = yield* read([]);
+          const task = 'Which function returns the path for every caller?';
+          const taskOnly = yield* read(task);
           expect(taskOnly.status).toBe('ok');
           if (taskOnly.status !== 'ok') return;
           expect(taskOnly.input.scope.project).toBe('repository');
@@ -162,12 +190,39 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
           expect(taskOnly.identity).not.toHaveProperty('remoteIdentity');
           expect(taskOnly.repositoryIdentityKind).toBe('local');
           expect(admitNavigationRead(taskOnly)).toBe(taskOnly);
-          const anchored = yield* read([hub.id]);
+          const anchored = yield* read(task, [hub.id]);
           expect(anchored.status).toBe('ok');
           if (anchored.status !== 'ok') return;
           expect(anchored.input.candidates.length).toBeGreaterThan(8);
           expect(anchored.input.target).toEqual({kind: 'anchors', candidateIds: [hub.id]});
           expect(admitNavigationRead(anchored)).toBe(anchored);
+        }),
+      ),
+    );
+
+    it.effect('keeps tests out of production roles and finds the entrypoints without a write proof', () =>
+      TestClock.withLive(
+        Effect.gen(function* () {
+          const {read} = yield* prepared(GO);
+          const evidence = yield* read('How does the save command reach the stored note file?');
+          expect(evidence.status).toBe('ok');
+          if (evidence.status !== 'ok') return;
+          const answer = assembleNavigationAnswer(evidence.input);
+          const paths = (role: string) => {
+            const result = EffectArray.findFirst(answer.roles, entry => entry.role === role);
+            if (Option.isNone(result)) return [];
+            return EffectArray.flatMap(result.value.nodeIds, id => {
+              const node = EffectArray.findFirst(answer.nodes, entry => entry.id === id);
+              if (Option.isNone(node)) return [];
+              const file = EffectArray.findFirst(answer.sources, entry => entry.id === node.value.sourceId);
+              return Option.isNone(file) ? [] : [`${file.value.path}:${node.value.startLine}`];
+            });
+          };
+          for (const role of ['entrypoint', 'implementation', 'effects'])
+            expect(EffectArray.filter(paths(role), at => EffectString.includes('_test.go')(at))).toEqual([]);
+          expect(paths('entrypoint')).toEqual(expect.arrayContaining(['commands.go:3', 'commands.go:7']));
+          expect(paths('implementation')[0]).toBe('store.go:5');
+          expect(paths('tests')[0]).toBe('store_test.go:5');
         }),
       ),
     );

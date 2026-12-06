@@ -585,6 +585,22 @@ effectIt.layer(citationPlatformLayer)(it => {
                 expect(acquired.evidence.gaps).toContain('task-critical-expansion-omitted');
                 expect(budget.remainingEdges).toBe(0);
                 expect(budget.remainingNodes).toBeGreaterThanOrEqual(7);
+                // A task of only question and function words has no discovery terms and seeds nothing.
+                const wordless = yield* discoverCodeGraphTask({
+                  databasePath,
+                  observation,
+                  task: 'How does it do that for this?',
+                  budget: {
+                    remainingReads: 17,
+                    remainingBytes: 4 * 1024 * 1024,
+                    remainingNodes: 12,
+                    remainingEdges: 4,
+                    deadline: yield* makeReadDeadline(1500),
+                  },
+                  depth: 2,
+                });
+                expect(wordless.evidence.gaps).toContain('task-no-terms');
+                expect(wordless.result.nodes).toEqual([]);
                 const malformed = yield* Effect.acquireRelease(
                   Effect.sync(() => new Database(databasePath)),
                   db => Effect.sync(() => db.close()),

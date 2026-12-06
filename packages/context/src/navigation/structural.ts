@@ -179,7 +179,10 @@ export function structuralNavigationInput(request: StructuralNavigationRequest):
             call.relation === 'calls' && call.sourceId === edge.targetId && !isTestPath(byId.get(call.targetId!)!.path),
         ),
     );
-    const relatedTest = testFunction && (direct || containedCall);
+    // Only a test function, method or class can be a supported test; a file, module or local variable in a test
+    // source stays a test candidate.
+    const testDeclaration = ['function', 'method', 'class'].includes(node.kind) || node.arity !== undefined;
+    const relatedTest = testFunction && testDeclaration && (direct || containedCall);
     // A test ranks no higher than the production code it calls: a name match alone is no association.
     const exercised = relatedTest
       ? EffectArray.flatMap(edges, edge =>
