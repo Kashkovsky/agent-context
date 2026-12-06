@@ -180,6 +180,23 @@ export function structuralNavigationInput(request: StructuralNavigationRequest):
         ),
     );
     const relatedTest = testFunction && (direct || containedCall);
+    // A test ranks no higher than the production code it calls: a name match alone is no association.
+    const exercised = relatedTest
+      ? EffectArray.flatMap(edges, edge =>
+          edge.relation === 'calls' &&
+          (edge.sourceId === node.id ||
+            EffectArray.some(
+              edges,
+              contains =>
+                contains.relation === 'contains' &&
+                contains.sourceId === node.id &&
+                contains.targetId === edge.sourceId,
+            )) &&
+          !isTestPath(byId.get(edge.targetId!)!.path)
+            ? [byId.get(edge.targetId!)!.score]
+            : [],
+        )
+      : [];
     const incomingRoute =
       !testFile &&
       !focus.has(node.id) &&
@@ -216,7 +233,7 @@ export function structuralNavigationInput(request: StructuralNavigationRequest):
             : writes.length
               ? 'Implementation contains inspected conditional possible durable write call sites; paired details are retained in source proofs.'
               : 'Structural implementation location in the bounded graph.',
-      relevance: node.score,
+      relevance: exercised.length > 0 ? Math.min(node.score, Math.max(...exercised)) : node.score,
       basis: inspected || writes.length ? ['structural', 'inspected-source'] : ['structural'],
       support: testFunction && !relatedTest ? 'candidate' : 'evidenced',
       ...(testFunction ? {testAssociation: relatedTest ? ('source-supported' as const) : ('name-only' as const)} : {}),
