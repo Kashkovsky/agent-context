@@ -185,78 +185,86 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       ).pipe(Effect.catchIf(Schema.is(SemanticProviderNotRunning), () => Effect.succeed(null))));
     if (attached === null) return structuredClone(semanticProviderNotRunning);
     const operationBudget = queryRemaining ?? Effect.succeed(request.milliseconds);
-    const outcome = yield* coordinator.use(attached.observation, yield* operationBudget, api => {
-      if (reuse)
-        return Effect.gen(function* () {
-          const staleSource = () => SemanticSessionFault.make({reason: 'stale'});
-          const verifySource = Effect.gen(function* () {
-            if (!(yield* canonicalSource) || sha256HexSync(yield* readBounded(file, 4 * 1024 * 1024)) !== reuse.content)
+    const outcome = yield* coordinator.use(
+      attached.observation,
+      yield* operationBudget,
+      api => {
+        if (reuse)
+          return Effect.gen(function* () {
+            const staleSource = () => SemanticSessionFault.make({reason: 'stale'});
+            const verifySource = Effect.gen(function* () {
+              if (
+                !(yield* canonicalSource) ||
+                sha256HexSync(yield* readBounded(file, 4 * 1024 * 1024)) !== reuse.content
+              )
+                return yield* staleSource();
+            }).pipe(Effect.mapError(staleSource));
+            yield* verifySource;
+            const current = yield* api.observation(reuse.uri);
+            const key = observationKey(reuse);
+            if (!current || observationKey(current) !== key) return yield* staleSource();
+            const queried = yield* api
+              .query('definition', reuse, request.position, request.milliseconds)
+              .pipe(Effect.result);
+            if (
+              queried._tag === 'Failure' &&
+              Schema.is(LspFault)(queried.failure) &&
+              isLspRetirementCode(queried.failure.code)
+            )
+              return yield* queried.failure;
+            yield* verifySource;
+            if (queried._tag === 'Failure') return yield* Effect.fail(queried.failure);
+            const result = queried.success;
+            if (
+              result.status === 'ok' &&
+              (result.evidence.basis !== 'semantic' || observationKey(result.evidence.observation) !== key)
+            )
               return yield* staleSource();
-          }).pipe(Effect.mapError(staleSource));
-          yield* verifySource;
-          const current = yield* api.observation(reuse.uri);
-          const key = observationKey(reuse);
-          if (!current || observationKey(current) !== key) return yield* staleSource();
-          const queried = yield* api
-            .query('definition', reuse, request.position, request.milliseconds)
-            .pipe(Effect.result);
-          if (
-            queried._tag === 'Failure' &&
-            Schema.is(LspFault)(queried.failure) &&
-            isLspRetirementCode(queried.failure.code)
-          )
-            return yield* queried.failure;
-          yield* verifySource;
-          if (queried._tag === 'Failure') return yield* Effect.fail(queried.failure);
-          const result = queried.success;
-          if (
-            result.status === 'ok' &&
-            (result.evidence.basis !== 'semantic' || observationKey(result.evidence.observation) !== key)
-          )
-            return yield* staleSource();
-          return result;
-        });
-      return request.operation === 'diagnostics'
-        ? Effect.gen(function* () {
-            const snapshot = yield* api.diagnostics(attached.observation, yield* operationBudget);
-            if (snapshot.evidence === undefined)
+            return result;
+          });
+        return request.operation === 'diagnostics'
+          ? Effect.gen(function* () {
+              const snapshot = yield* api.diagnostics(attached.observation, yield* operationBudget);
+              if (snapshot.evidence === undefined)
+                return {
+                  version: 1 as const,
+                  status: 'unsupported' as const,
+                  reason: 'Provider does not publish observation-bound diagnostic coverage',
+                  evidence: null,
+                };
+              const observed = yield* Schema.decodeEffect(Observation)(snapshot.observation).pipe(
+                Effect.mapError(() => SemanticSessionFault.make({reason: 'provider'})),
+              );
+              const evidence = yield* Schema.decodeEffect(Evidence)(snapshot.evidence).pipe(
+                Effect.mapError(() => SemanticSessionFault.make({reason: 'provider'})),
+              );
+              if (evidence.basis !== 'semantic') return yield* SemanticSessionFault.make({reason: 'provider'});
+              if (
+                observationKey(observed) !== observationKey(attached.observation) ||
+                observationKey(evidence.observation) !== observationKey(observed)
+              )
+                return yield* SemanticSessionFault.make({reason: 'stale'});
               return {
                 version: 1 as const,
-                status: 'unsupported' as const,
-                reason: 'Provider does not publish observation-bound diagnostic coverage',
-                evidence: null,
+                status: 'ok' as const,
+                evidence: {...evidence, scope: 'document:' + sha256HexSync(observed.uri)},
+                // Public reads retain the full current set, independently of delivery deltas.
+                items: EffectArray.map(snapshot.items, item => ({
+                  id: item.id,
+                  range: {
+                    start: {line: item.range.start.line, character: item.range.start.character},
+                    end: {line: item.range.end.line, character: item.range.end.character},
+                  },
+                  code: item.code,
+                  category: item.category,
+                  message: item.message,
+                })),
               };
-            const observed = yield* Schema.decodeEffect(Observation)(snapshot.observation).pipe(
-              Effect.mapError(() => SemanticSessionFault.make({reason: 'provider'})),
-            );
-            const evidence = yield* Schema.decodeEffect(Evidence)(snapshot.evidence).pipe(
-              Effect.mapError(() => SemanticSessionFault.make({reason: 'provider'})),
-            );
-            if (evidence.basis !== 'semantic') return yield* SemanticSessionFault.make({reason: 'provider'});
-            if (
-              observationKey(observed) !== observationKey(attached.observation) ||
-              observationKey(evidence.observation) !== observationKey(observed)
-            )
-              return yield* SemanticSessionFault.make({reason: 'stale'});
-            return {
-              version: 1 as const,
-              status: 'ok' as const,
-              evidence: {...evidence, scope: 'document:' + sha256HexSync(observed.uri)},
-              // Public reads retain the full current set, independently of delivery deltas.
-              items: EffectArray.map(snapshot.items, item => ({
-                id: item.id,
-                range: {
-                  start: {line: item.range.start.line, character: item.range.start.character},
-                  end: {line: item.range.end.line, character: item.range.end.character},
-                },
-                code: item.code,
-                category: item.category,
-                message: item.message,
-              })),
-            };
-          })
-        : api.query(request.operation, attached.observation, request.position, request.milliseconds);
-    });
+            })
+          : api.query(request.operation, attached.observation, request.position, request.milliseconds);
+      },
+      request.attachOnly === true ? 'attach-read' : undefined,
+    );
     if (outcome.status !== 'ok') return outcome;
     const javaBufferSymbols =
       runtimePlatform === 'win32' &&

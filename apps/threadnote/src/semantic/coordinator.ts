@@ -90,6 +90,7 @@ import {
   spawnLspWire,
   type LspWire,
 } from './lsp_transport.js';
+import {sessionIdentity} from './session_identity.js';
 import {SemanticProviderNotRunning} from './source_evidence.js';
 import {makeTypeScriptSession, semanticTypeScriptCoordinatorSession} from './providers/typescript.js';
 import {verifyNativeTypeScriptCandidate} from './providers/typescript_runtime.js';
@@ -265,17 +266,6 @@ interface AnalysisSession {
   faulted: boolean;
   closed: Deferred.Deferred<void, unknown>;
 }
-const sessionIdentity = (o: Observation) =>
-  JSON.stringify([
-    o.repository,
-    o.worktree,
-    o.project,
-    o.provider.id,
-    o.view.kind,
-    o.view.id,
-    o.view.owner,
-    o.view.epoch,
-  ]);
 type NativeProviderId = 'gopls' | 'rust-analyzer';
 const nativeSetupFault = (
   providerId: NativeProviderId,
@@ -954,7 +944,12 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             return yield* LspFault.make({code: 'rejected'});
           }
           return info;
-        }).pipe(Effect.onExit(exit => (Exit.isFailure(exit) ? retire(id, active).pipe(Effect.ignore) : Effect.void)));
+        }).pipe(
+          // A client that ends its request interrupts this step; only a fault makes the session unusable.
+          Effect.onError(cause =>
+            Cause.hasInterruptsOnly(cause) ? Effect.void : retire(id, active).pipe(Effect.ignore),
+          ),
+        );
         session.lastUsed = yield* Clock.currentTimeMillis;
         return {
           observation: structuredClone(fixed),
@@ -969,7 +964,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
     observation: Observation,
     milliseconds: number,
     f: (api: SemanticSession) => Effect.Effect<A, E, R>,
-    purpose?: 'prepare' | 'observe' | 'disk-publication' | 'context-close',
+    purpose?: 'prepare' | 'observe' | 'disk-publication' | 'context-close' | 'attach-read',
   ) =>
     Effect.gen(function* () {
       if (!Number.isSafeInteger(milliseconds) || milliseconds < 1 || milliseconds > 45000)
@@ -995,7 +990,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             const pair =
               verifyPair !== undefined
                 ? (mode: SemanticVerificationPairMode) =>
-                    verifyPair(mode).pipe(Effect.onError(() => retire(id, session).pipe(Effect.ignore)))
+                    verifyPair(mode).pipe(Effect.tapError(() => retire(id, session).pipe(Effect.ignore)))
                 : undefined;
             const verifyOwner = Effect.suspend(() =>
               session.closing || sessions.get(id) !== session
@@ -1029,10 +1024,10 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             if (!nativeDiskPublication)
               yield* pair
                 ? verifyOwner
-                : session.verify.pipe(Effect.onError(() => retire(id, session).pipe(Effect.ignore)));
+                : session.verify.pipe(Effect.tapError(() => retire(id, session).pipe(Effect.ignore)));
             session.lastUsed = yield* Clock.currentTimeMillis;
             const closing = Effect.gen(function* () {
-              if (!pair) yield* session.verify.pipe(Effect.onError(() => retire(id, session).pipe(Effect.ignore)));
+              if (!pair) yield* session.verify.pipe(Effect.tapError(() => retire(id, session).pipe(Effect.ignore)));
               if (
                 session.closing ||
                 (yield* pair?.('candidate-then-configuration') ??
@@ -1065,7 +1060,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             Effect.fromOption(result).pipe(Effect.mapError(() => LspFault.make({code: 'timeout'}))),
           ),
           Effect.tapError(error => {
-            if (!Schema.is(LspFault)(error) || !isLspRetirementCode(error.code)) return Effect.void;
+            if (!Schema.is(LspFault)(error) || !isLspRetirementCode(error.code, purpose)) return Effect.void;
             recordFailure(id, error.code, session);
             return retire(id, session).pipe(Effect.ignore, Effect.forkIn(scope), Effect.asVoid);
           }),

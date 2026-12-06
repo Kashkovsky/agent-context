@@ -36,6 +36,11 @@ import {join, dirname} from 'node:path';
 import {createHash} from 'node:crypto';
 import {Ledger, qualificationInventory} from './inventory.js';
 import {
+  NAVIGATION_ANSWER_CASE_ORDER,
+  navigationAnswersProject,
+  readNavigationAnswersManifest,
+} from './navigation-answers-fixture.js';
+import {
   candidateTargetMatchesHost,
   runCandidateChecks,
   settleProviderShutdown,
@@ -1207,5 +1212,19 @@ describe('final combined qualification preparation', () => {
       }),
       {numRuns: 50},
     );
+  });
+});
+
+describe('NAV05 navigation-answer branch', () => {
+  it('runs every frozen case once, in an order that keeps the provider states apart', async () => {
+    const {manifest, sha256} = await readNavigationAnswersManifest();
+    expect(sha256).toMatch(/^[a-f0-9]{64}$/u);
+    expect([...NAVIGATION_ANSWER_CASE_ORDER].sort()).toEqual(EffectArray.map(manifest.cases, entry => entry.id).sort());
+    // Navigate only attaches to a running provider, so the not-running case precedes the explicit startup.
+    expect(NAVIGATION_ANSWER_CASE_ORDER[0]).toBe('N4-not-running');
+    expect(NAVIGATION_ANSWER_CASE_ORDER.at(-1)).toBe('N4-disabled');
+    const project = navigationAnswersProject(manifest, 'rust');
+    expect(EffectRecord.keys(project.projectFiles)).toEqual(['Cargo.toml', 'Cargo.lock']);
+    expect(() => navigationAnswersProject(manifest, 'kotlin')).toThrow('No navigation-answer project');
   });
 });

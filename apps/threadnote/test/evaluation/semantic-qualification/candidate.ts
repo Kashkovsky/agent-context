@@ -41,8 +41,15 @@ import {
   redactCapabilities,
   protocolCapabilities,
   type JavaCandidateImportAuthority,
+  type QualificationCli,
 } from './provider-fixture.js';
 import {runContextFixture} from './context-fixture.js';
+import {
+  NAVIGATION_ANSWERS_SOURCE_PATHS,
+  navigationAnswersProject,
+  readNavigationAnswersManifest,
+  runNavigationAnswers,
+} from './navigation-answers-fixture.js';
 import {runProviderApplication, type WriterFixtureRecord} from './writer-fixture.js';
 import {captureFixtureProviderWitness, shutdownFixtureProviders} from './provider-shutdown.js';
 import {checkMissingProfileTransportParity} from './transport-oracle.js';
@@ -370,8 +377,10 @@ export async function runCandidateChecks(
   providerInputsPath?: string,
   writerFixture = false,
   actionFixture = false,
+  navigationAnswers = false,
 ) {
   await assertDispatchInputBinding(manifestPath, providerInputsPath);
+  const answers = navigationAnswers ? await readNavigationAnswersManifest() : undefined;
   const timing =
     providerInputsPath && writerFixture
       ? await verifiedJavaCandidateTiming([
@@ -662,11 +671,13 @@ export async function runCandidateChecks(
     const provider = providerInputsPath ? await readProviderInputs(providerInputsPath) : undefined;
     if (provider) {
       if (actionFixture) report.scenario = 'S01';
-      report.branch = actionFixture
-        ? 'pinned-provider-public-action-writer-fixture'
-        : writerFixture
-          ? 'pinned-provider-authorized-writer-fixture'
-          : 'pinned-provider-read-fixture';
+      report.branch = answers
+        ? 'pinned-provider-navigation-answers'
+        : actionFixture
+          ? 'pinned-provider-public-action-writer-fixture'
+          : writerFixture
+            ? 'pinned-provider-authorized-writer-fixture'
+            : 'pinned-provider-read-fixture';
       report.provider = {
         started: null,
         artifact: provider,
@@ -700,6 +711,8 @@ export async function runCandidateChecks(
       };
       if (provider.input.language === 'java' && !writerFixture) report.provider.started = false;
       assertProviderFixtureBranch(provider.input, writerFixture, actionFixture);
+      if (answers && provider.input.language === 'java' && provider.input.gradle)
+        throw new Error('The navigation-answer Java project is a Maven project');
       report.cost.providerLaunches = null;
     }
     report.operations = [];
@@ -737,6 +750,7 @@ export async function runCandidateChecks(
       '../../../../../config/semantic-providers/qualification-lock.json',
       '../../../../../bun.lock',
       '../../../../../node_modules/@modelcontextprotocol/sdk/package.json',
+      ...(answers ? NAVIGATION_ANSWERS_SOURCE_PATHS : []),
     ])
       report.sourceHashes[path] = hash(await readFile(new URL(path, import.meta.url)));
     report.manifestSha256 = hash(manifestBytes);
@@ -769,7 +783,9 @@ export async function runCandidateChecks(
     const project = join(root, 'project');
     await mkdir(project, {mode: 0o700});
     const fixture = provider
-      ? selectedFixture(provider.input, actionFixture)
+      ? answers
+        ? navigationAnswersProject(answers.manifest, provider.input.language)
+        : selectedFixture(provider.input, actionFixture)
       : {
           sources: {'a.ts': 'export const selected = "🧵 private-fixture";\r\n'},
           projectFiles: {'tsconfig.json': '{"files":["a.ts"]}\n'},
@@ -842,8 +858,9 @@ export async function runCandidateChecks(
       variables: environment,
     };
     report.fixture = {
-      id: provider ? 'pinned-provider-unicode-crlf' : 'missing-profile-unicode-crlf',
+      id: answers ? answers.manifest.id : provider ? 'pinned-provider-unicode-crlf' : 'missing-profile-unicode-crlf',
       version: 1,
+      ...(answers ? {manifestSha256: answers.sha256} : {}),
       ...(fixture.action
         ? {action: {...fixture.action, engineShape: 'unproven-proposed-case', fullScenarioQualified: false}}
         : {}),
@@ -852,7 +869,7 @@ export async function runCandidateChecks(
         EffectArray.map(EffectRecord.toEntries(files), ([name, text]) => [name, hash(text)]),
       ),
     };
-    const run = async (args: readonly string[], request: object) => {
+    const run: QualificationCli = async (args, request, options = {}) => {
       assertRequestProducersOpen();
       const cli = Bun.spawn([binary, ...args], {
         cwd: project,
@@ -867,8 +884,14 @@ export async function runCandidateChecks(
         Promise.all([streamText(cli.stdout, 2 * 1024 * 1024), streamText(cli.stderr, 65536), producer.exited]),
         deadline - Date.now(),
       );
-      if (code !== 0) throw new Error('CLI returned nonzero');
-      const value: unknown = args[0] === 'remember' ? {text: stdout} : JSON.parse(stdout);
+      if (code !== 0 && options.acceptExit !== true) throw new Error('CLI returned nonzero');
+      let value: unknown = {text: stdout};
+      if (args[0] !== 'remember' && options.raw !== true)
+        try {
+          value = JSON.parse(stdout);
+        } catch (error) {
+          if (code === 0) throw error;
+        }
       for (const capability of protocolCapabilities(value)) privateCapabilities.add(capability);
       report.operations?.push({
         args,
@@ -989,47 +1012,82 @@ export async function runCandidateChecks(
       const branches: unknown[] = [];
       const setup = report.providerChecks;
       report.providerChecks = {setup, navigation: {status: 'observing', branches, fullScenarioQualified: false}};
-      await runProviderReadiness(provider.input, project, fixture.sources, run, client, within, deadline, branches);
-      await runProviderNavigation(provider.input, project, fixture.sources, run, client, within, deadline, branches);
-      await runOwnedBufferFixture(provider.input, project, fixture.sources, run, client, within, deadline, branches);
-      const prepared = fixture.action
-        ? await runProviderActionPreview(
-            provider.input,
+      if (answers) {
+        await runNavigationAnswers({
+          input: provider.input,
+          project,
+          manifest: answers.manifest,
+          manifestSha256: answers.sha256,
+          candidate: candidate.sourceCommit,
+          cli: async args => {
+            const result = await run(args, {}, {raw: true, acceptExit: true});
+            return {code: result.code, stdout: result.stdout};
+          },
+          index: async () => (await run(['graph', 'index', '--cwd', project, '--no-vectors', '--json'], {})).value,
+          disableProfile: async () => {
+            const profileDigest =
+              isJsonObject(setup) && isJsonObject(setup.setup) ? setup.setup.profileDigest : undefined;
+            const disabled = (
+              await run(['semantic', 'disable', '--json'], {
+                version: 1,
+                callerCwd: project,
+                apply: true,
+                expectedDigest: profileDigest,
+              })
+            ).value;
+            if (!isJsonObject(disabled) || disabled.state !== 'disabled')
+              throw new Error('Semantic profile disable refused');
+            return disabled;
+          },
+          readiness: run,
+          client,
+          within,
+          deadline,
+          results: branches,
+        });
+      } else {
+        await runProviderReadiness(provider.input, project, fixture.sources, run, client, within, deadline, branches);
+        await runProviderNavigation(provider.input, project, fixture.sources, run, client, within, deadline, branches);
+        await runOwnedBufferFixture(provider.input, project, fixture.sources, run, client, within, deadline, branches);
+        const prepared = fixture.action
+          ? await runProviderActionPreview(
+              provider.input,
+              project,
+              fixture.sources,
+              fixture.action,
+              run,
+              client,
+              within,
+              deadline,
+              branches,
+            )
+          : await runProviderPreview(provider.input, project, fixture.sources, run, client, within, deadline, branches);
+        if (!writerFixture) await runContextFixture(provider.input, project, fixture.sources, run, branches);
+        if (writerFixture) {
+          branches.push({
+            operation: 'semantic-context-graph-memory-join',
+            status: 'not-run',
+            reason: 'This writer fixture does not exercise the separate context branch',
+            fullScenarioQualified: false,
+          });
+          if (windowsRuntimeIdentity)
+            windowsBeforeApply = await captureFixtureProviderWitness(home, project, windowsRuntimeIdentity);
+          const written = await runProviderApplication(
+            home,
             project,
             fixture.sources,
-            fixture.action,
+            prepared,
             run,
             client,
             within,
             deadline,
             branches,
-          )
-        : await runProviderPreview(provider.input, project, fixture.sources, run, client, within, deadline, branches);
-      if (!writerFixture) await runContextFixture(provider.input, project, fixture.sources, run, branches);
-      if (writerFixture) {
-        branches.push({
-          operation: 'semantic-context-graph-memory-join',
-          status: 'not-run',
-          reason: 'This writer fixture does not exercise the separate context branch',
-          fullScenarioQualified: false,
-        });
-        if (windowsRuntimeIdentity)
-          windowsBeforeApply = await captureFixtureProviderWitness(home, project, windowsRuntimeIdentity);
-        const written = await runProviderApplication(
-          home,
-          project,
-          fixture.sources,
-          prepared,
-          run,
-          client,
-          within,
-          deadline,
-          branches,
-          report.writerRecords,
-          fixture.action ? {...fixture.sources, [fixture.action.file]: fixture.action.after} : undefined,
-          fixtureRequestMilliseconds(provider.input.language),
-        );
-        expectedFiles = {...files, ...written};
+            report.writerRecords,
+            fixture.action ? {...fixture.sources, [fixture.action.file]: fixture.action.after} : undefined,
+            fixtureRequestMilliseconds(provider.input.language),
+          );
+          expectedFiles = {...files, ...written};
+        }
       }
       report.providerChecks = {setup, navigation: {status: 'passed', branches, fullScenarioQualified: false}};
       report.provider.started = true;
@@ -1093,6 +1151,7 @@ function candidateArguments(arguments_: readonly string[]) {
       'provider-inputs': {type: 'string'},
       'writer-fixture': {type: 'boolean'},
       'action-fixture': {type: 'boolean'},
+      'navigation-answers': {type: 'boolean'},
       output: {type: 'string'},
     },
     strict: true,
@@ -1106,10 +1165,11 @@ export async function runQualificationCommand(arguments_: readonly string[] = pr
   if (
     (values['action-fixture'] && !values['writer-fixture']) ||
     (values['writer-fixture'] && !values['provider-inputs']) ||
-    (values.inventory && (values['provider-inputs'] || values['writer-fixture']))
+    (values.inventory && (values['provider-inputs'] || values['writer-fixture'])) ||
+    (values['navigation-answers'] && (!values['provider-inputs'] || values['writer-fixture']))
   )
     throw new Error(
-      'Provider/writer fixture requires candidate-manifest; writer-fixture also requires provider-inputs',
+      'Provider/writer fixture requires candidate-manifest; writer-fixture also requires provider-inputs; navigation-answers requires provider-inputs without writer-fixture',
     );
   const ledger = JSON.parse(
     await readFile(
@@ -1128,6 +1188,7 @@ export async function runQualificationCommand(arguments_: readonly string[] = pr
       values['provider-inputs'],
       values['writer-fixture'],
       values['action-fixture'],
+      values['navigation-answers'],
     );
     // A branch receipt is not a complete scenario or family/platform/client receipt.
     // There is intentionally no input that promotes caller assertions into qualification.

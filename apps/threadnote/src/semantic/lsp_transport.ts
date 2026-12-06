@@ -39,7 +39,13 @@ export class LspFault extends Schema.TaggedError<LspFault, {readonly brand: uniq
   code: Schema.Literals(['protocol', 'capacity', 'write', 'exit', 'timeout', 'closing', 'rejected', 'prerequisite']),
   preparationDiagnostic: Schema.optional(JavaPreparationDiagnostic),
 }) {}
-export const isLspRetirementCode = (code: string) => ['exit', 'write', 'protocol', 'timeout'].includes(code);
+/**
+ * A fault that retires the provider session. An attach-only read runs inside another request's short budget: its
+ * timeout cancels only that request, and the transport stays healthy. Retiring the session there would refuse every
+ * later attach-only read as not running.
+ */
+export const isLspRetirementCode = (code: string, purpose?: string) =>
+  ['exit', 'write', 'protocol', ...(purpose === 'attach-read' ? [] : ['timeout'])].includes(code);
 
 type Message = Record<string, unknown>;
 const encoder = new TextEncoder();

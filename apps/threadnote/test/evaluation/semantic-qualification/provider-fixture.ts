@@ -781,7 +781,16 @@ interface CliResult {
   stderr: string;
   value: unknown;
 }
-export type QualificationCli = (args: readonly string[], request: object) => Promise<CliResult>;
+/** `raw` keeps stdout as text; `acceptExit` returns a nonzero exit status instead of failing. */
+export interface QualificationCliOptions {
+  readonly raw?: boolean;
+  readonly acceptExit?: boolean;
+}
+export type QualificationCli = (
+  args: readonly string[],
+  request: object,
+  options?: QualificationCliOptions,
+) => Promise<CliResult>;
 
 /**
  * The fixture's query and change budget. On loaded Intel macOS runners rust-analyzer exceeded 10 s for rename
