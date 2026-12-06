@@ -334,8 +334,14 @@ export function providerEnvironment(input: ProviderInputs) {
       : {};
 }
 
-export function assertProviderFixtureBranch(input: ProviderInputs, writerFixture: boolean, actionFixture = false) {
-  if (input.language === 'java' && !writerFixture)
+export function assertProviderFixtureBranch(
+  input: ProviderInputs,
+  writerFixture: boolean,
+  actionFixture = false,
+  navigationAnswers = false,
+) {
+  // Navigation answers only attach to a running session; an edit there makes attach-only reads stale, not mutating.
+  if (input.language === 'java' && !writerFixture && !navigationAnswers)
     throw new Error(
       'Java read fixture prerequisite: context source mutations require a separately bound prepared model',
     );
@@ -593,6 +599,10 @@ export async function providerCatalog(
       exists: true,
       output: 'target/classes',
     };
+    // A project with Maven test sources gets the test root too, so the image and the provider's source scan agree.
+    const roots = EffectArray.some(EffectRecord.keys(sources), name => EffectString.startsWith('src/test/java/')(name))
+      ? [root, {...root, path: 'src/test/java', output: 'target/test-classes'}]
+      : [root];
     // Host-authored, no-dependency synthetic Maven-shaped facts, not an observed Maven/Gradle import.
     const model: JavaPreparedModel = {
       format: 'threadnote-prepared-java-project-v2',
@@ -623,7 +633,7 @@ export async function providerCatalog(
       resourceFilters: [],
       output: 'target/classes',
       rawClasspath: [
-        root,
+        ...roots,
         {
           ...common,
           kind: 5,
@@ -640,7 +650,7 @@ export async function providerCatalog(
         },
       ],
       resolvedClasspath: [
-        root,
+        ...roots,
         {
           ...common,
           kind: 1,

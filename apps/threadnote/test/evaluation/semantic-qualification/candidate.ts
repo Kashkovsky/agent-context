@@ -710,7 +710,7 @@ export async function runCandidateChecks(
                   : {version: provider.input.runtimeVersion, sha256: provider.input.runtimeDigest},
       };
       if (provider.input.language === 'java' && !writerFixture) report.provider.started = false;
-      assertProviderFixtureBranch(provider.input, writerFixture, actionFixture);
+      assertProviderFixtureBranch(provider.input, writerFixture, actionFixture, answers !== undefined);
       if (answers && provider.input.language === 'java' && provider.input.gradle)
         throw new Error('The navigation-answer Java project is a Maven project');
       report.cost.providerLaunches = null;
