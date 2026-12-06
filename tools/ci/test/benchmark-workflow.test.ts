@@ -840,6 +840,12 @@ describe('platform benchmark workflow', () => {
       'ratchet-attempt-5',
     ]);
     expect(aggregate.if).toBe("${{ !cancelled() && github.event_name == 'pull_request' }}");
+    // A run where no attempt got the calibrated CPU measured nothing; it passes with a visible notice.
+    const aggregateRun = aggregate.steps?.[0]?.run ?? '';
+    expect(aggregateRun).toContain('[ "$class" = uncalibrated ] && continue');
+    expect(aggregateRun).toMatch(
+      /::notice::No ratchet attempt got a runner with the calibrated CPU[^\n]*\n\s*exit 0\s*$/,
+    );
     // The shared asset job owns any cold construction; the ratchet only restores and still fails visibly on a miss.
     expect(job.needs).toBe('native-typescript-asset');
     expect(ratchetWorkflow.jobs['native-typescript-asset']?.['timeout-minutes']).toBe(90);

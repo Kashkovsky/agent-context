@@ -276,7 +276,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require the ratchet result from the calibrated runner class
+      - name: Report the ratchet result from the calibrated runner class
         env:
           RESULTS: >-
             ${{ needs.ratchet-attempt-1.result }}
@@ -305,8 +305,9 @@ jobs:
             echo "::error::Ratchet attempt $((attempt + 1)) on the $class runner class ended '$result'."
             exit 1
           done
-          echo "::error::No ratchet attempt got a runner with the calibrated CPU '$RATCHET_CALIBRATED_CPU'. Rerun the workflow."
-          exit 1
+          # GitHub assigns the CPU; a run that never gets the calibrated CPU measured nothing, so it does not block.
+          echo "::notice::No ratchet attempt got a runner with the calibrated CPU '$RATCHET_CALIBRATED_CPU', so this run measured nothing. Rerun the workflow to measure."
+          exit 0
 
   capture-baseline:
     name: Capture a governed baseline candidate
