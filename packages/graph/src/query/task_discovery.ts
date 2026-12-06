@@ -497,6 +497,14 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
       counters.rawEdges += rows.length;
       budget.remainingEdges -= rows.length;
       if (rows.length === limit) gaps.add('task-edge-cap-reached');
+      // A call to a library function has no resolved target. Its edge from an admitted node is admitted as it is,
+      // so a write proof on that call can close against the working set; it hydrates no node.
+      const unresolvedCall = (row: (typeof rows)[number]) =>
+        row.target_id === null &&
+        row.relation === 'calls' &&
+        row.provenance === 'syntactic' &&
+        typeof row.source_id === 'string' &&
+        nodes.has(row.source_id);
       const accepted: CodeGraphEdge[] = [];
       const eligible = EffectArray.filter(
         rows,
@@ -505,7 +513,7 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
           row.transfer_valid === 1 &&
           row.eligible === 1 &&
           row.source_id !== null &&
-          row.target_id !== null &&
+          (row.target_id !== null || unresolvedCall(row)) &&
           (row.provenance === 'resolved' || row.provenance === 'syntactic' || row.provenance === 'declared'),
       );
       for (const row of eligible) {
@@ -514,13 +522,14 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
         else gaps.add('task-edge-metadata-omitted');
       }
       const adjacent = EffectArray.filter(
-        [...new Set(EffectArray.flatMap(accepted, edge => [edge.sourceId!, edge.targetId!]))],
+        [...new Set(EffectArray.flatMap(accepted, edge => (edge.targetId ? [edge.sourceId!, edge.targetId] : [])))],
         id => !nodes.has(id),
       );
       const before = new Set(nodes.keys());
       yield* hydrate(adjacent, new Map());
       for (const edge of accepted) {
-        if (nodes.has(edge.sourceId!) && nodes.has(edge.targetId!)) edges.set(edge.id, edge);
+        if (nodes.has(edge.sourceId!) && (edge.targetId === undefined || nodes.has(edge.targetId)))
+          edges.set(edge.id, edge);
         else gaps.add('task-critical-expansion-omitted');
       }
       frontier = EffectArray.filter([...nodes.keys()], id => !before.has(id));
