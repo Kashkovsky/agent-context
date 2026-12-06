@@ -1,6 +1,6 @@
 import {Array as EffectArray, type Effect} from 'effect';
 import * as EffectString from 'effect/String';
-import type {CodeGraphQueryNode, CodeGraphQueryResult, CodeGraphSpan} from '@threadnote/graph/types';
+import type {CodeGraphEdge, CodeGraphQueryNode, CodeGraphQueryResult, CodeGraphSpan} from '@threadnote/graph/types';
 import type {ContextBriefSourceExcerptV1} from '../types.js';
 import {assembleNavigationAnswer} from './assemble.js';
 import {
@@ -155,9 +155,15 @@ export function structuralNavigationInput(request: StructuralNavigationRequest):
     ...(target.kind === 'task' ? [] : target.candidateIds),
     ...EffectArray.map(proofLocators, locator => locator.accepted.proof.ownerId),
   ]);
+  // Without an anchor or a write owner, a production caller that no production code calls is a route entrypoint.
+  const productionCall = (edge: CodeGraphEdge) =>
+    edge.relation === 'calls' &&
+    !isTestPath(byId.get(edge.sourceId!)!.path) &&
+    !isTestPath(byId.get(edge.targetId!)!.path);
   const candidates: NavigationCandidate[] = EffectArray.map(symbols, node => {
     const testFile = isTestPath(node.path);
-    const testFunction = testFile && (node.kind === 'function' || node.kind === 'method' || node.arity !== undefined);
+    // Every declaration in a test source is a test candidate, never production: a test class or module too.
+    const testFunction = testFile;
     const direct = EffectArray.some(
       edges,
       edge => edge.relation === 'calls' && edge.sourceId === node.id && !isTestPath(byId.get(edge.targetId!)!.path),
@@ -177,10 +183,13 @@ export function structuralNavigationInput(request: StructuralNavigationRequest):
     const incomingRoute =
       !testFile &&
       !focus.has(node.id) &&
-      EffectArray.some(
-        edges,
-        edge => edge.relation === 'calls' && edge.sourceId === node.id && focus.has(edge.targetId!),
-      );
+      (focus.size > 0
+        ? EffectArray.some(
+            edges,
+            edge => edge.relation === 'calls' && edge.sourceId === node.id && focus.has(edge.targetId!),
+          )
+        : EffectArray.some(edges, edge => productionCall(edge) && edge.sourceId === node.id) &&
+          !EffectArray.some(edges, edge => productionCall(edge) && edge.targetId === node.id));
     const writes = EffectArray.filter(proofLocators, locator => locator.accepted.proof.ownerId === node.id);
     const inspected = inspectedSpan(
       EffectArray.filter(acquired.source.excerpts, excerpt => excerpt.path === node.path),
@@ -276,8 +285,14 @@ function sameProjectCoverage(
   );
 }
 
+/**
+ * Test sources by language convention: test directories (Maven `src/test/` too), `.test.` and `.spec.` names,
+ * Python `test_*.py` and `*_test.py`, Go `*_test.go`, and Java or Kotlin `*Test` and `*Tests` classes.
+ */
 function isTestPath(path: string): boolean {
-  return /(?:^|\/)__tests__\/|(?:^|\/)tests?\/|\.(?:test|spec)\.[^/]+$/u.test(path);
+  return /(?:^|\/)__tests__\/|(?:^|\/)tests?\/|\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:py|go)$|Tests?\.(?:java|kt)$/u.test(
+    path,
+  );
 }
 function sameSpan(left: CodeGraphSpan, right: CodeGraphSpan): boolean {
   return (
