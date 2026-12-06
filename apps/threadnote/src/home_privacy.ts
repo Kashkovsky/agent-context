@@ -41,8 +41,7 @@ export const ensurePrivateHome = Effect.fn('home.ensurePrivate')(function* (
   const directories = privateHomeDirectories(path, config);
   const restricted: string[] = [];
   for (const directory of directories) {
-    if (!options.dryRun && options.create !== false)
-      yield* fs.makeDirectory(directory, {recursive: true, mode: 0o700});
+    if (!options.dryRun && options.create !== false) yield* fs.makeDirectory(directory, {recursive: true, mode: 0o700});
     if (system.platform === 'win32' || system.userId === undefined) continue;
     const info = yield* fs.stat(directory).pipe(Effect.option);
     if (Option.isNone(info) || info.value.type !== 'Directory') continue;
