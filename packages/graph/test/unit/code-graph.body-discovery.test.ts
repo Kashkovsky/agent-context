@@ -13,6 +13,7 @@ import {
   BODY_DISCOVERY_POLICY,
   BODY_DISCOVERY_PREFIX,
   BODY_DISCOVERY_RECORD_BYTES,
+  discoveryTerms,
 } from '@threadnote/graph/languages/body_discovery';
 import {createCodeGraphLanguagePackRegistry, packCacheIdentity} from '@threadnote/graph/languages/registry';
 import {codeGraphLanguagePack as pythonPack} from '@threadnote/graph/languages/python/pack';
@@ -72,6 +73,11 @@ export function ownerFacts(file: CodeGraphInventoryFile, spans: readonly CodeGra
     })),
   };
 }
+it('splits camelCase words and gives snake_case tokens with their parts', () => {
+  expect(discoveryTerms('saveNote save_note_file')).toEqual(['save', 'note', 'save_note_file', 'file']);
+  expect(discoveryTerms('__init__ a_b')).toEqual(['__init__', 'init', 'a_b']);
+});
+
 it('keeps ownerless structured facts relocatable without adding private body evidence', () => {
   const file = {...bodyFile('{"message":"pending"}\n', 'a.json'), language: 'json'};
   const extracted = extractStructuredSchemaFacts(file, {packageName: Option.none(), project: Option.none()});
@@ -249,12 +255,12 @@ it('keeps metadata and body key spaces separate and preserves legacy facts', () 
   expect(serializeBoundedCodeGraphFact(raw).facts.derivationInputs).toBeUndefined();
 });
 it('binds finite TypeScript proof support to the exact registry identities independently', () => {
-  expect(BODY_DISCOVERY_POLICY).toBe('body-discovery-v3-owner-presence-utf16-cursor-combined-64k');
+  expect(BODY_DISCOVERY_POLICY).toBe('body-discovery-v4-owner-presence-utf16-cursor-combined-64k-snake-parts');
   expect(packCacheIdentity(typeScriptLanguagePack('native'))).toBe(NAVIGATION_PROOF_CACHE_IDENTITY);
   expect(packCacheIdentity(typeScriptLanguagePack('bundled'))).toBe(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY);
-  expect(NAVIGATION_PROOF_CACHE_IDENTITY).toBe('73e676e325e918fac1d4a75b942a2c5e65db2ce5152351ccdb02cc386010c69d');
+  expect(NAVIGATION_PROOF_CACHE_IDENTITY).toBe('7eec0bed297bb39dd6704be4c14ddeeb113de72a5293641e8f53af03b35e08ed');
   expect(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY).toBe(
-    'c0c804fc92d06fc9b10212f83892c43a20bdce1a0fc5c2478980796bc73ddbc9',
+    '30458521c6fcbc19d2db1cd1691c3729187ba3d949be834b98f17f77bb91604b',
   );
 });
 native(

@@ -10,7 +10,8 @@ import type * as SqlClient from 'effect/sql/SqlClient';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 
 /** Logical checkpoint/source ABI and physical storage evolve independently. */
-export const CODE_GRAPH_LEXICAL_LOGICAL_VERSION = 1 as const;
+/** 2: snake_case identifiers also index their parts. */
+export const CODE_GRAPH_LEXICAL_LOGICAL_VERSION = 2 as const;
 export const CODE_GRAPH_LEXICAL_V2_FORMAT_VERSION = 2 as const;
 export const CODE_GRAPH_LEXICAL_V2_ORDER_REVISION = 1 as const;
 

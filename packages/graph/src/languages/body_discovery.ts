@@ -12,26 +12,36 @@ import type {
   CodeGraphSymbol,
 } from '../types.js';
 
-export const BODY_DISCOVERY_POLICY = 'body-discovery-v3-owner-presence-utf16-cursor-combined-64k';
+export const BODY_DISCOVERY_POLICY = 'body-discovery-v4-owner-presence-utf16-cursor-combined-64k-snake-parts';
 export const BODY_DISCOVERY_PREFIX = '~body:v1:';
 export const BODY_DISCOVERY_WORK_BYTES = 65_536;
 export const BODY_DISCOVERY_WINDOW_BYTES = 4_096;
 export const BODY_DISCOVERY_OWNERS = 128;
 export const BODY_DISCOVERY_RECORD_BYTES = 65_536;
 
+/**
+ * Lowercase terms of identifiers and words. A camelCase name is split into its words; a snake_case name gives its
+ * whole token and its parts, so the task word "save" matches `save_note`.
+ */
 export function discoveryTerms(value: string): readonly string[] {
+  const tokens =
+    EffectOption.getOrNull(
+      EffectString.match(/[\p{L}\p{N}_$.-]{2,}/gu)(
+        EffectString.toLowerCase(
+          EffectString.replace(
+            /([A-Z]+)([A-Z][a-z])/g,
+            '$1 $2',
+          )(EffectString.replace(/([a-z0-9])([A-Z])/g, '$1 $2')(EffectString.normalize('NFKC')(value))),
+        ),
+      ),
+    ) ?? [];
   return [
     ...new Set(
-      EffectOption.getOrNull(
-        EffectString.match(/[\p{L}\p{N}_$.-]{2,}/gu)(
-          EffectString.toLowerCase(
-            EffectString.replace(
-              /([A-Z]+)([A-Z][a-z])/g,
-              '$1 $2',
-            )(EffectString.replace(/([a-z0-9])([A-Z])/g, '$1 $2')(EffectString.normalize('NFKC')(value))),
-          ),
-        ),
-      ) ?? [],
+      EffectArray.flatMap(tokens, token =>
+        EffectString.includes('_')(token)
+          ? [token, ...EffectArray.filter(EffectString.split('_')(token), part => part.length >= 2)]
+          : [token],
+      ),
     ),
   ].slice(0, 32);
 }
@@ -242,8 +252,8 @@ export function validateBodyDiscovery(
     for (const term of record.terms) {
       if (typeof term !== 'string' || term.length > 128 || Buffer.byteLength(term, 'utf8') > 128) return fail();
       if (!canonicalTerms.has(term)) {
-        const normalized = discoveryTerms(term);
-        if (normalized.length !== 1 || normalized[0] !== term) return fail();
+        // A canonical term tokenizes to itself first; a snake_case token is followed by its parts.
+        if (discoveryTerms(term)[0] !== term) return fail();
         canonicalTerms.add(term);
       }
       terms.push(term);

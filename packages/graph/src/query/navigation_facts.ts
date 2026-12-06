@@ -6,13 +6,13 @@ import {navigationProofEdgeSpan} from '../navigation_facts.js';
 import type {CodeGraphNavigationFacts, CodeGraphQueryResult, CodeGraphSpan} from '../types.js';
 
 /** The reviewed native TypeScript pack. A parser change requires renewed proof checks before admission. */
-export const NAVIGATION_PROOF_CACHE_IDENTITY = '73e676e325e918fac1d4a75b942a2c5e65db2ce5152351ccdb02cc386010c69d';
+export const NAVIGATION_PROOF_CACHE_IDENTITY = '7eec0bed297bb39dd6704be4c14ddeeb113de72a5293641e8f53af03b35e08ed';
 /** The reviewed bundled TypeScript 5.9.3 pack. Its facts have separate provenance from the native pack. */
 export const BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY =
-  'c0c804fc92d06fc9b10212f83892c43a20bdce1a0fc5c2478980796bc73ddbc9';
+  '30458521c6fcbc19d2db1cd1691c3729187ba3d949be834b98f17f77bb91604b';
 /** The Python pack identity that carries open-write proofs; any Python pack policy change must update it. */
 export const PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY =
-  '03c1df2f585574c6acb78aecba033b50b69470b12fc64d27dd9c7a7e0a1c7937';
+  '24b7a85a470a1de36819c39da084d5a410d33254abf2540c5b956783803fb250';
 /**
  * The extractor pack that owns proofs for a path; other files have no navigation proof capability.
  * These extensions mirror the TypeScript and Python pack matchers; derive them from the registry when a third
