@@ -969,7 +969,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
     observation: Observation,
     milliseconds: number,
     f: (api: SemanticSession) => Effect.Effect<A, E, R>,
-    purpose?: 'prepare' | 'observe' | 'disk-publication' | 'context-close',
+    purpose?: 'prepare' | 'observe' | 'disk-publication' | 'context-close' | 'attach-read',
   ) =>
     Effect.gen(function* () {
       if (!Number.isSafeInteger(milliseconds) || milliseconds < 1 || milliseconds > 45000)
@@ -1065,7 +1065,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             Effect.fromOption(result).pipe(Effect.mapError(() => LspFault.make({code: 'timeout'}))),
           ),
           Effect.tapError(error => {
-            if (!Schema.is(LspFault)(error) || !isLspRetirementCode(error.code)) return Effect.void;
+            if (!Schema.is(LspFault)(error) || !isLspRetirementCode(error.code, purpose)) return Effect.void;
             recordFailure(id, error.code, session);
             return retire(id, session).pipe(Effect.ignore, Effect.forkIn(scope), Effect.asVoid);
           }),

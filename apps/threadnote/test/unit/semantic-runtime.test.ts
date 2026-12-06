@@ -560,6 +560,32 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
         expect(yield* coordinator.status).toMatchObject({providers: 0, queued: 0, quarantined: 0});
       }).pipe(TestClock.withLive),
     );
+    layerIt.effect('an attach-only read that times out keeps the provider session', () =>
+      Effect.gen(function* () {
+        const f = yield* javaCoordinatorFixture();
+        const coordinator = yield* f.make();
+        const basis = {...f.basis, view: {...f.basis.view, kind: 'disk' as const}, documentVersion: null};
+        const attached = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main');
+        const timeout = () => Effect.fail(LspFault.make({code: 'timeout'}));
+        // Navigation reads only attach: a timeout in its short budget must not retire the session it found.
+        expect(yield* Effect.flip(coordinator.use(attached.observation, 1000, timeout, 'attach-read'))).toMatchObject({
+          code: 'timeout',
+        });
+        expect(yield* coordinator.status).toMatchObject({providers: 1, quarantined: 0, failures: []});
+        expect(f.finishes()).toBe(0);
+        expect(
+          yield* coordinator.use(attached.observation, 1000, api =>
+            api.query('symbols', attached.observation, undefined, 1000),
+          ),
+        ).toMatchObject({status: 'ok'});
+        // Any other timeout still retires the session.
+        expect(yield* Effect.flip(coordinator.use(attached.observation, 1000, timeout))).toMatchObject({
+          code: 'timeout',
+        });
+        for (let attempt = 0; attempt < 100 && f.finishes() === 0; attempt++) yield* Effect.sleep(10);
+        expect(f.finishes()).toBe(1);
+      }).pipe(TestClock.withLive),
+    );
     layerIt.effect('old generations cannot poison or retire a healthy replacement source session', () =>
       Effect.gen(function* () {
         const f = yield* javaCoordinatorFixture();
