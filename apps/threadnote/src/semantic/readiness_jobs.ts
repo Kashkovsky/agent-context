@@ -83,6 +83,7 @@ export const semanticCompiledRuntimeIdentity = Effect.gen(function* () {
 });
 import {
   semanticReadinessLimits,
+  SemanticVerificationFaultReply,
   SemanticVerificationReply,
   SemanticVerificationPairMode,
   SemanticReadinessSource,
@@ -627,31 +628,54 @@ export const runSemanticVerificationWorker = Effect.fn('semantic.verificationWor
   const runtimeVersion = arguments_.includes('--runtime-version');
   const configurationOnly = arguments_.includes('--configuration-only');
   const candidateDigest = sha256HexSync(JSON.stringify([id, candidate]));
+  let configurationFault: LspFault['code'] | undefined;
   const configurationDigest = Effect.gen(function* () {
     const path = yield* Path.Path;
     return yield* semanticTreeDigest(yield* path.fromFileUrl(new URL(bootstrap.worktree)), id === 'typescript-native');
-  });
-  let digest = candidateDigest;
-  if (pairMode && candidateDeadline) {
-    const remaining = yield* readDeadlineRemaining(candidateDeadline);
-    if (remaining <= 0) return yield* LspFault.make({code: 'timeout'});
-    const verify = verifyCandidate(id, candidate, false).pipe(
-      Effect.timeoutOrElse({duration: remaining, orElse: () => LspFault.make({code: 'timeout'})}),
+  }).pipe(
+    Effect.tapError(error =>
+      Effect.sync(() => {
+        if (Schema.is(LspFault)(error)) configurationFault = error.code;
+      }),
+    ),
+  );
+  const reportConfigurationFault = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.catch(error =>
+        configurationFault === undefined
+          ? Effect.fail(error)
+          : Console.log(JSON.stringify({version: 1, provider: id, fault: configurationFault})).pipe(
+              Effect.as(undefined),
+            ),
+      ),
     );
-    if (pairMode === 'configuration-then-candidate') {
-      digest = yield* configurationDigest;
-      yield* verify;
-    } else {
-      yield* verify;
-      digest = yield* configurationDigest;
-    }
-    if (
-      JSON.stringify(yield* loadBootstrap(arguments_[1])) !== JSON.stringify(bootstrap) ||
-      (yield* semanticCompiledRuntimeIdentity) !== bootstrap.runtimeIdentity
-    )
-      return yield* LspFault.make({code: 'rejected'});
-  } else if (configurationOnly) digest = yield* configurationDigest;
-  else yield* verifyCandidate(id, candidate, runtimeVersion);
+  let digest = candidateDigest;
+  const verified = yield* reportConfigurationFault(
+    Effect.gen(function* () {
+      if (pairMode && candidateDeadline) {
+        const remaining = yield* readDeadlineRemaining(candidateDeadline);
+        if (remaining <= 0) return yield* LspFault.make({code: 'timeout'});
+        const verify = verifyCandidate(id, candidate, false).pipe(
+          Effect.timeoutOrElse({duration: remaining, orElse: () => LspFault.make({code: 'timeout'})}),
+        );
+        if (pairMode === 'configuration-then-candidate') {
+          digest = yield* configurationDigest;
+          yield* verify;
+        } else {
+          yield* verify;
+          digest = yield* configurationDigest;
+        }
+        if (
+          JSON.stringify(yield* loadBootstrap(arguments_[1])) !== JSON.stringify(bootstrap) ||
+          (yield* semanticCompiledRuntimeIdentity) !== bootstrap.runtimeIdentity
+        )
+          return yield* LspFault.make({code: 'rejected'});
+      } else if (configurationOnly) digest = yield* configurationDigest;
+      else yield* verifyCandidate(id, candidate, runtimeVersion);
+      return true;
+    }),
+  );
+  if (verified === undefined) return;
   return yield* Console.log(
     JSON.stringify({
       version: 1,
@@ -718,9 +742,11 @@ export const runSemanticSelectedVerification = Effect.fn('semantic.selectedVerif
           detached: true,
           verifyOwnedProcessExit: 'group',
         })).stdout;
-  const reply = yield* Schema.decodeEffect(Schema.fromJsonString(SemanticVerificationReply), {
-    onExcessProperty: 'error',
-  })(stdout);
+  const reply = yield* Schema.decodeEffect(
+    Schema.fromJsonString(Schema.Union([SemanticVerificationReply, SemanticVerificationFaultReply])),
+    {onExcessProperty: 'error'},
+  )(stdout);
+  if ('fault' in reply) return yield* LspFault.make({code: reply.provider === id ? reply.fault : 'rejected'});
   if (
     reply.provider !== id ||
     reply.candidate !== expected ||

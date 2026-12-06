@@ -3262,3 +3262,34 @@ it('starts the coordinator with every provider slot of its bootstrap, the native
   expect(catalog).toEqual({nativeCandidate});
   expect(semanticCatalogKey(catalog)).toBe(semanticCatalogKey({nativeCandidate}));
 });
+
+effectIt.layer(verifierProcessLayer)(layerIt => {
+  layerIt.effect('keeps the project check fault code that the selected verifier reports', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const system = yield* SystemInfo;
+      const root = yield* fs.makeTempDirectoryScoped({prefix: 'tn-verifier-fault-'});
+      const entrypoint = path.join(root, 'verifier.ts');
+      yield* fs.writeFileString(
+        entrypoint,
+        `console.log(JSON.stringify({version:1,provider:'typescript-native',fault:'capacity'}));\n`,
+      );
+      const failure = yield* runSemanticSelectedVerification(
+        path.join(root, 'private-fixture.json'),
+        'typescript-native',
+        sha256HexSync('fixture'),
+        false,
+        true,
+      ).pipe(
+        Effect.provideService(SystemInfo, {
+          ...system,
+          executablePath: process.execPath,
+          developmentEntrypoint: entrypoint,
+        }),
+        Effect.flip,
+      );
+      expect(failure).toMatchObject({_tag: 'LspFault', code: 'capacity'});
+    }),
+  );
+});

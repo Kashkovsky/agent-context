@@ -301,3 +301,9 @@ export const SemanticVerificationReply = Schema.Struct({
   digest: Digest,
   runtimeVersion: Schema.Boolean,
 });
+/** A bounded project check refused the worktree; the value-free fault code replaces a bare process failure. */
+export const SemanticVerificationFaultReply = Schema.Struct({
+  version: Schema.Literal(1),
+  provider: SemanticVerificationReply.fields.provider,
+  fault: LspFault.fields.code,
+});
