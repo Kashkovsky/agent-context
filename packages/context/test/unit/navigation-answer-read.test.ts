@@ -196,6 +196,8 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
           expect(taskOnly.input.scope.project).toBe('repository');
           // Ten callers fit the edge budget: the discovery is not cut after its first edges.
           expect(taskOnly.input.gaps ?? []).not.toContain('task-edge-cap-reached');
+          // A cleanly parsed Python file without a write call is a complete answer, not a missing capability.
+          expect(taskOnly.input.gaps ?? []).not.toContain('navigation-fact-capability-missing');
           // The fixture has no Git remote: the strict worker reply must not carry an undefined optional key.
           expect(taskOnly.identity).not.toHaveProperty('remoteIdentity');
           expect(taskOnly.repositoryIdentityKind).toBe('local');
@@ -206,6 +208,18 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
           expect(anchored.input.candidates.length).toBeGreaterThan(8);
           expect(anchored.input.target).toEqual({kind: 'anchors', candidateIds: [hub.id]});
           expect(admitNavigationRead(anchored)).toBe(anchored);
+        }),
+      ),
+    );
+
+    it.effect('keeps the fact capability gap when the parser recovered from a syntax error', () =>
+      TestClock.withLive(
+        Effect.gen(function* () {
+          const {read} = yield* prepared({'hub.py': `${source}\ndef broken(:\n    return\n`});
+          const evidence = yield* read('Which function returns the path for every caller?');
+          expect(evidence.status).toBe('ok');
+          if (evidence.status !== 'ok') return;
+          expect(evidence.input.gaps ?? []).toContain('navigation-fact-capability-missing');
         }),
       ),
     );
@@ -235,6 +249,7 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
           expect(paths('tests')[0]).toBe('store_test.go:5');
           // The write call has no resolved target, yet its proof closes and survives the parent's admission.
           expect(paths('effects')).toEqual(['store.go:5']);
+          expect(evidence.input.gaps ?? []).not.toContain('navigation-fact-capability-missing');
           expect(EffectArray.map(evidence.proofLocators, locator => locator.accepted.proof.local)).toEqual([
             'os.WriteFile',
           ]);

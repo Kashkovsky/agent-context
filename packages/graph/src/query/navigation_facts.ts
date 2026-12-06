@@ -2,7 +2,7 @@ import {Array as EffectArray, Clock, Effect, Predicate} from 'effect';
 import * as SqlClient from 'effect/sql/SqlClient';
 import {withFreshCodeGraphReadTransaction} from '../store/session.js';
 import {decodeStoredCodeGraphFact} from '../fact/storage.js';
-import {navigationProofEdgeSpan} from '../navigation_facts.js';
+import {CODE_GRAPH_NAVIGATION_FACT_VERSION, navigationProofEdgeSpan} from '../navigation_facts.js';
 import type {CodeGraphNavigationFacts, CodeGraphQueryResult, CodeGraphSpan} from '../types.js';
 
 /** The reviewed native TypeScript pack. A parser change requires renewed proof checks before admission. */
@@ -388,7 +388,7 @@ export const readCodeGraphNavigationFacts = Effect.fn('codeGraph.readNavigationF
         continue;
       }
       counters.decodedBytes += decoded.value.bytes;
-      const facts = decoded.value.facts.navigationFacts;
+      const facts = decoded.value.facts.navigationFacts ?? noWriteCallFacts(row.path, decoded.value.facts.diagnostics);
       if (facts === undefined) {
         byPath.set(row.path, {...selector, state: 'unsupported', gap: 'navigation-fact-capability-missing'});
         continue;
@@ -438,6 +438,18 @@ export const readCodeGraphNavigationFacts = Effect.fn('codeGraph.readNavigationF
   );
   return output();
 });
+
+/**
+ * The tree-sitter proof packs store no facts for a file without a write call, so a clean parse without facts is a
+ * complete answer with no proofs. The TypeScript pack always stores facts for a clean parse, and a parser
+ * diagnostic can hide a write call, so both of those keep the capability gap.
+ */
+function noWriteCallFacts(path: string, diagnostics: readonly string[]): CodeGraphNavigationFacts | undefined {
+  const pack = navigationProofPack(path);
+  return diagnostics.length === 0 && pack !== null && pack !== 'typescript'
+    ? {version: CODE_GRAPH_NAVIGATION_FACT_VERSION, proofs: [], omitted: false}
+    : undefined;
+}
 
 function spanMatches(json: string, span: CodeGraphSpan): boolean {
   try {
