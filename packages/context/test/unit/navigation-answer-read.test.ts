@@ -133,12 +133,22 @@ const prepared = (files: Readonly<Record<string, string>>) =>
       manifestPath: path.join(home, 'manifest.yaml'),
       user: 'fixture',
     };
-    const read = (task: string, codeRefs: readonly string[] = []) =>
+    const read = (
+      task: string,
+      codeRefs: readonly string[] = [],
+      followUp?: readonly {readonly nodeId: string; readonly path: string}[],
+    ) =>
       Effect.gen(function* () {
         const deadline = yield* makeReadDeadline(30_000);
         return yield* readNavigationEvidence(
           config,
-          {scope: {kind: 'repository', callerCwd: cwd}, task, codeRefs, maximumEstimatedTokens: 1250},
+          {
+            scope: {kind: 'repository', callerCwd: cwd},
+            task,
+            codeRefs,
+            maximumEstimatedTokens: 1250,
+            ...(followUp === undefined ? {} : {followUp}),
+          },
           deadline,
         ).pipe(Effect.provideService(CodeGraphQueryService, query));
       });
@@ -229,6 +239,13 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
             'os.WriteFile',
           ]);
           expect(admitNavigationRead(evidence)).toBe(evidence);
+          // A warm follow-up reads only the effect owner, and still finds the write proof on its library call.
+          const owner = evidence.proofLocators[0].accepted.proof.ownerId;
+          const followUp = yield* read('', [], [{nodeId: owner, path: 'store.go'}]);
+          expect(followUp.status).toBe('ok');
+          if (followUp.status !== 'ok') return;
+          expect(EffectArray.map(followUp.proofLocators, locator => locator.accepted.proof.ownerId)).toEqual([owner]);
+          expect(admitNavigationRead(followUp)).toBe(followUp);
         }),
       ),
     );

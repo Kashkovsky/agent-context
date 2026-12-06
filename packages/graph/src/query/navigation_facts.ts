@@ -298,9 +298,6 @@ export const readCodeGraphNavigationFacts = Effect.fn('codeGraph.readNavigationF
     }
     const readyOwners = EffectArray.filter(rows, row => row.kind === 'owner');
     const readyCalls = EffectArray.filter(rows, row => row.kind === 'call');
-    const selectorJson = JSON.stringify(
-      EffectArray.map(selectors, selector => ({...selector, packId: navigationProofPack(selector.path)})),
-    );
     counters.ownerRows = readyOwners.length;
     counters.callRows = readyCalls.length;
     const reservations: Metadata[] = [];
@@ -397,59 +394,6 @@ export const readCodeGraphNavigationFacts = Effect.fn('codeGraph.readNavigationF
         continue;
       }
       decodedFacts.push({selector, row, facts});
-    }
-    // A write call to a library function has no resolved target, so discovery does not return its edge. Each
-    // proof names its owner and call edge: read the ready rows the discovery result did not supply, once.
-    // A call row comes back only with its owner in the same read, so every proof owner goes with it.
-    const proofOwners = [
-      ...new Set(
-        EffectArray.flatMap(decodedFacts, ({facts}) =>
-          EffectArray.flatMap(facts.proofs, proof => (OWNER_ID.test(proof.ownerId) ? [proof.ownerId] : [])),
-        ),
-      ),
-    ].slice(0, OWNER_LIMIT);
-    const missingOwners = EffectArray.filter(
-      proofOwners,
-      id => !EffectArray.some(readyOwners, owner => owner.id === id),
-    );
-    const missingCalls = [
-      ...new Set(
-        EffectArray.flatMap(decodedFacts, ({facts}) =>
-          EffectArray.flatMap(facts.proofs, proof =>
-            CALL_ID.test(proof.callEdgeId) && !EffectArray.some(readyCalls, call => call.id === proof.callEdgeId)
-              ? [proof.callEdgeId]
-              : [],
-          ),
-        ),
-      ),
-    ].slice(0, CALL_LIMIT);
-    if ((missingOwners.length > 0 || missingCalls.length > 0) && (yield* input.acquireRead)) {
-      counters.metadataReads++;
-      const closure = yield* sql.unsafe<Metadata>(navigationFactMetadataSql, [
-        snapshot.id,
-        repository.repositoryId,
-        snapshot.worktreeId,
-        snapshot.commit,
-        snapshot.dirty ? 1 : 0,
-        selectorJson,
-        JSON.stringify(proofOwners),
-        JSON.stringify(missingCalls),
-      ]);
-      counters.metadataRows += closure.length;
-      if (closure.length <= ROW_LIMIT) {
-        readyOwners.push(
-          ...EffectArray.filter(
-            closure,
-            row => row.kind === 'owner' && !EffectArray.some(readyOwners, owner => owner.id === row.id),
-          ),
-        );
-        readyCalls.push(
-          ...EffectArray.filter(
-            closure,
-            row => row.kind === 'call' && !EffectArray.some(readyCalls, call => call.id === row.id),
-          ),
-        );
-      }
     }
     for (const {selector, row, facts} of decodedFacts) {
       const proofs = EffectArray.filter(facts.proofs, proof => {
