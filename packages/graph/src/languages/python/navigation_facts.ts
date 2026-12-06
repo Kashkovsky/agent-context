@@ -227,14 +227,17 @@ function parameterNames(fn: Node): readonly string[] {
   });
 }
 
-/** Owner body: simple assignments, one guard whose branches only assign or write, then an optional return. */
+/**
+ * Owner body: simple or plain-call assignments, one guard whose branches only assign or write, then an optional
+ * return.
+ */
 function supportedOwner(fn: Node, guard: Node, proved: Node): boolean {
   const statements = fn.childForFieldName('body')?.namedChildren ?? [];
   let seenGuard = false;
   for (let index = 0; index < statements.length; index++) {
     const statement = statements[index];
     if (!statement) return false;
-    if (!seenGuard && simpleAssignment(statement)) continue;
+    if (!seenGuard && (simpleAssignment(statement) || callAssignment(statement))) continue;
     if (!seenGuard && sameNode(statement, guard)) {
       seenGuard = true;
       const consequence = guard.childForFieldName('consequence');
@@ -293,6 +296,28 @@ function simpleAssignment(statement: Node): boolean {
   const left = assignment.childForFieldName('left');
   const right = assignment.childForFieldName('right');
   return left?.type === 'identifier' && !!right && simpleValue(right) && assignment.childForFieldName('type') === null;
+}
+
+/**
+ * `<name> = <function>(<simple>, ...)` before the guard: a plain named call that cannot be `open` or a rebinding
+ * helper. It cannot rebind the guard parameter, so the write stays conditional on it.
+ */
+function callAssignment(statement: Node): boolean {
+  const assignment = statement.type === 'expression_statement' ? statement.namedChildren[0] : undefined;
+  if (assignment?.type !== 'assignment' || statement.namedChildren.length !== 1) return false;
+  const left = assignment.childForFieldName('left');
+  const call = assignment.childForFieldName('right');
+  const callee = call?.type === 'call' ? call.childForFieldName('function') : undefined;
+  const args = call?.childForFieldName('arguments');
+  return (
+    left?.type === 'identifier' &&
+    assignment.childForFieldName('type') === null &&
+    callee?.type === 'identifier' &&
+    callee.text !== 'open' &&
+    !REBINDING_NAMES.has(callee.text) &&
+    args?.type === 'argument_list' &&
+    EffectArray.every(args.namedChildren, argument => !!argument && simpleValue(argument))
+  );
 }
 
 function simpleValue(node: Node): boolean {

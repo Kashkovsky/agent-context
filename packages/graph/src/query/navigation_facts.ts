@@ -6,21 +6,27 @@ import {navigationProofEdgeSpan} from '../navigation_facts.js';
 import type {CodeGraphNavigationFacts, CodeGraphQueryResult, CodeGraphSpan} from '../types.js';
 
 /** The reviewed native TypeScript pack. A parser change requires renewed proof checks before admission. */
-export const NAVIGATION_PROOF_CACHE_IDENTITY = '7eec0bed297bb39dd6704be4c14ddeeb113de72a5293641e8f53af03b35e08ed';
+export const NAVIGATION_PROOF_CACHE_IDENTITY = 'e3ff2d20ab4f5072978247c29e57d51d0c08af35d188664d1a476d3489c4516f';
 /** The reviewed bundled TypeScript 5.9.3 pack. Its facts have separate provenance from the native pack. */
 export const BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY =
-  '30458521c6fcbc19d2db1cd1691c3729187ba3d949be834b98f17f77bb91604b';
+  '938a4bf32327bc4cd1a7795b9cdb16e99af4fcf7012c462be4eb8aa31c169845';
 /** The Python pack identity that carries open-write proofs; any Python pack policy change must update it. */
 export const PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY =
-  '24b7a85a470a1de36819c39da084d5a410d33254abf2540c5b956783803fb250';
+  '251dbdfeb2be61866dd96d03c0aaf5334b8aece9bb6c0231fc00cc46d4771211';
+/** The Go, Rust and Java pack identities that carry qualified standard-library write proofs. */
+export const GO_NAVIGATION_PROOF_CACHE_IDENTITY = '1e2e0e2e822c043380052d87a200bad6f19ca25d37246b33f67092cbca642161';
+export const RUST_NAVIGATION_PROOF_CACHE_IDENTITY = '4869d1e8be72ed7bc9b1c5484dbfccbfc9bb53aa019d0cd61be9300d72bc22ec';
+export const JAVA_NAVIGATION_PROOF_CACHE_IDENTITY = 'd42cd94869346b4158e1e410b99d49e76c8fc2ff60f86dee17a177c6aec3a9b7';
 /**
  * The extractor pack that owns proofs for a path; other files have no navigation proof capability.
- * These extensions mirror the TypeScript and Python pack matchers; derive them from the registry when a third
- * pack gains proofs.
+ * These extensions mirror the TypeScript, Python, Go, Rust and Java pack matchers.
  */
-export function navigationProofPack(path: string): 'typescript' | 'python' | null {
+export function navigationProofPack(path: string): 'typescript' | 'python' | 'go' | 'rust' | 'java' | null {
   if (/\.(?:[cm]?[jt]s|[jt]sx)$/iu.test(path)) return 'typescript';
-  return /\.pyi?$/iu.test(path) ? 'python' : null;
+  if (/\.pyi?$/iu.test(path)) return 'python';
+  if (/\.go$/iu.test(path)) return 'go';
+  if (/\.rs$/iu.test(path)) return 'rust';
+  return /\.java$/iu.test(path) ? 'java' : null;
 }
 const BYTE_LIMIT = 1024 * 1024;
 const FILE_LIMIT = 3;
@@ -119,7 +125,7 @@ function anchorBranches(table: 'symbols' | 'edges', ids: string): string {
       : 'node.id, node.evidence_path AS path, node.source_id, node.target_name, node.evidence_span_json AS span_json';
   const predicate =
     table === 'symbols'
-      ? "node.kind = 'function' AND length(CAST(node.span_json AS BLOB)) <= 256"
+      ? "node.kind IN ('function', 'method') AND length(CAST(node.span_json AS BLOB)) <= 256"
       : "node.relation = 'calls' AND node.provenance = 'syntactic' AND length(CAST(node.target_name AS BLOB)) <= 1024 AND length(CAST(node.evidence_span_json AS BLOB)) <= 256";
   return `SELECT ${fields} FROM ${ids} AS requested CROSS JOIN selected
     CROSS JOIN ${table} AS node ON node.snapshot_id = selected.id AND node.id = requested.value
@@ -147,10 +153,22 @@ export const navigationFactMetadataSql = `${effectiveReadyCte},
       OR (provenance.pack_id = 'python'
         AND provenance.cache_identity = '${PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY}'
         AND provenance.resolution_domain = 'python'
-        AND provenance.resolution_version = 'python-static-v1'))
+        AND provenance.resolution_version = 'python-static-v1')
+      OR (provenance.pack_id = 'go'
+        AND provenance.cache_identity = '${GO_NAVIGATION_PROOF_CACHE_IDENTITY}'
+        AND provenance.resolution_domain = 'go'
+        AND provenance.resolution_version = 'go-static-v1')
+      OR (provenance.pack_id = 'rust'
+        AND provenance.cache_identity = '${RUST_NAVIGATION_PROOF_CACHE_IDENTITY}'
+        AND provenance.resolution_domain = 'rust'
+        AND provenance.resolution_version = 'rust-static-v1')
+      OR (provenance.pack_id = 'java'
+        AND provenance.cache_identity = '${JAVA_NAVIGATION_PROOF_CACHE_IDENTITY}'
+        AND provenance.resolution_domain = 'jvm'
+        AND provenance.resolution_version = 'jvm-static-v1'))
       AND (SELECT COUNT(*) FROM snapshot_pack_provenance AS duplicate
         WHERE duplicate.snapshot_id = selected.id AND duplicate.pack_id = provenance.pack_id) = 1
-    LIMIT 2
+    LIMIT 5
   )
   SELECT 'fact' AS kind, effective_file.path, effective_file.content_hash, NULL AS id, pack.cache_identity,
     length(CAST(blob.facts_json AS BLOB)) AS stored_bytes,
@@ -280,6 +298,9 @@ export const readCodeGraphNavigationFacts = Effect.fn('codeGraph.readNavigationF
     }
     const readyOwners = EffectArray.filter(rows, row => row.kind === 'owner');
     const readyCalls = EffectArray.filter(rows, row => row.kind === 'call');
+    const selectorJson = JSON.stringify(
+      EffectArray.map(selectors, selector => ({...selector, packId: navigationProofPack(selector.path)})),
+    );
     counters.ownerRows = readyOwners.length;
     counters.callRows = readyCalls.length;
     const reservations: Metadata[] = [];
@@ -343,6 +364,11 @@ export const readCodeGraphNavigationFacts = Effect.fn('codeGraph.readNavigationF
       [JSON.stringify(reservations)],
     );
     counters.payloadMilliseconds = (yield* Clock.currentTimeMillis) - payloadStarted;
+    const decodedFacts: {
+      readonly selector: NavigationFactSelector;
+      readonly row: (typeof payloads)[number];
+      readonly facts: CodeGraphNavigationFacts;
+    }[] = [];
     for (const row of payloads) {
       counters.payloadRows++;
       counters.storedBytes += Buffer.byteLength(row.facts_json, 'utf8');
@@ -370,6 +396,62 @@ export const readCodeGraphNavigationFacts = Effect.fn('codeGraph.readNavigationF
         byPath.set(row.path, {...selector, state: 'unsupported', gap: 'navigation-fact-capability-missing'});
         continue;
       }
+      decodedFacts.push({selector, row, facts});
+    }
+    // A write call to a library function has no resolved target, so discovery does not return its edge. Each
+    // proof names its owner and call edge: read the ready rows the discovery result did not supply, once.
+    // A call row comes back only with its owner in the same read, so every proof owner goes with it.
+    const proofOwners = [
+      ...new Set(
+        EffectArray.flatMap(decodedFacts, ({facts}) =>
+          EffectArray.flatMap(facts.proofs, proof => (OWNER_ID.test(proof.ownerId) ? [proof.ownerId] : [])),
+        ),
+      ),
+    ].slice(0, OWNER_LIMIT);
+    const missingOwners = EffectArray.filter(
+      proofOwners,
+      id => !EffectArray.some(readyOwners, owner => owner.id === id),
+    );
+    const missingCalls = [
+      ...new Set(
+        EffectArray.flatMap(decodedFacts, ({facts}) =>
+          EffectArray.flatMap(facts.proofs, proof =>
+            CALL_ID.test(proof.callEdgeId) && !EffectArray.some(readyCalls, call => call.id === proof.callEdgeId)
+              ? [proof.callEdgeId]
+              : [],
+          ),
+        ),
+      ),
+    ].slice(0, CALL_LIMIT);
+    if ((missingOwners.length > 0 || missingCalls.length > 0) && (yield* input.acquireRead)) {
+      counters.metadataReads++;
+      const closure = yield* sql.unsafe<Metadata>(navigationFactMetadataSql, [
+        snapshot.id,
+        repository.repositoryId,
+        snapshot.worktreeId,
+        snapshot.commit,
+        snapshot.dirty ? 1 : 0,
+        selectorJson,
+        JSON.stringify(proofOwners),
+        JSON.stringify(missingCalls),
+      ]);
+      counters.metadataRows += closure.length;
+      if (closure.length <= ROW_LIMIT) {
+        readyOwners.push(
+          ...EffectArray.filter(
+            closure,
+            row => row.kind === 'owner' && !EffectArray.some(readyOwners, owner => owner.id === row.id),
+          ),
+        );
+        readyCalls.push(
+          ...EffectArray.filter(
+            closure,
+            row => row.kind === 'call' && !EffectArray.some(readyCalls, call => call.id === row.id),
+          ),
+        );
+      }
+    }
+    for (const {selector, row, facts} of decodedFacts) {
       const proofs = EffectArray.filter(facts.proofs, proof => {
         const owners = EffectArray.filter(
           readyOwners,

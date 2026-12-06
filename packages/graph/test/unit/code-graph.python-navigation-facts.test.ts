@@ -53,13 +53,9 @@ const slice = (content: string, span: {line: number; column: number; endLine: nu
 it('pins the Python pack identity that carries navigation proofs and routes paths to their pack', () => {
   expect(packCacheIdentity(pythonPack)).toBe(PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY);
   expect(PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY).not.toBe(NAVIGATION_PROOF_CACHE_IDENTITY);
-  expect(EffectArray.map(['a.py', 'a.pyi', 'a.ts', 'a.mjs', 'a.go'], navigationProofPack)).toEqual([
-    'python',
-    'python',
-    'typescript',
-    'typescript',
-    null,
-  ]);
+  expect(
+    EffectArray.map(['a.py', 'a.pyi', 'a.ts', 'a.mjs', 'a.go', 'a.rs', 'A.java', 'a.kt'], navigationProofPack),
+  ).toEqual(['python', 'python', 'typescript', 'typescript', 'go', 'rust', 'java', null]);
 });
 
 effectIt.layer(TreeSitterRuntime.layer.pipe(Layer.provideMerge(citationPlatformLayer)))(it => {

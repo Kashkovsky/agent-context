@@ -149,7 +149,7 @@ const prepared = (files: Readonly<Record<string, string>>) =>
 const GO = {
   'go.mod': 'module example.test/notes\n\ngo 1.27.0\n',
   'store.go':
-    'package notes\n\nimport "os"\n\nfunc SaveNote(path string, text string, persist bool) error {\n\tif persist {\n\t\treturn os.WriteFile(path, []byte(text), 0o600)\n\t}\n\treturn nil\n}\n',
+    'package notes\n\nimport "os"\n\nfunc SaveNote(path string, text string, persist bool) error {\n\tif persist {\n\t\tif err := os.WriteFile(path, []byte(text), 0o600); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\treturn nil\n}\n',
   'commands.go':
     'package notes\n\nfunc SaveCommand(path string, text string) error {\n\treturn SaveNote(path, text, true)\n}\n\nfunc PreviewCommand(path string, text string) error {\n\treturn SaveNote(path, text, false)\n}\n',
   'labels.go': 'package notes\n\nfunc SaveNoteLabel(text string) string {\n\treturn "label: " + text\n}\n',
@@ -200,7 +200,7 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
       ),
     );
 
-    it.effect('keeps tests out of production roles and finds the entrypoints without a write proof', () =>
+    it.effect('keeps tests out of production roles, finds the entrypoints and proves the guarded write', () =>
       TestClock.withLive(
         Effect.gen(function* () {
           const {read} = yield* prepared(GO);
@@ -223,6 +223,12 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
           expect(paths('entrypoint')).toEqual(expect.arrayContaining(['commands.go:3', 'commands.go:7']));
           expect(paths('implementation')[0]).toBe('store.go:5');
           expect(paths('tests')[0]).toBe('store_test.go:5');
+          // The write call has no resolved target, yet its proof closes and survives the parent's admission.
+          expect(paths('effects')).toEqual(['store.go:5']);
+          expect(EffectArray.map(evidence.proofLocators, locator => locator.accepted.proof.local)).toEqual([
+            'os.WriteFile',
+          ]);
+          expect(admitNavigationRead(evidence)).toBe(evidence);
         }),
       ),
     );
