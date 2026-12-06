@@ -14,8 +14,8 @@ import {AGENT_RESPONSE_ESTIMATED_BYTES_PER_TOKEN} from '@threadnote/protocol/age
  * - Write the language `projectFiles` and `sources` into a new Git repository, commit them, set up the host
  *   profile and index once.
  * - Run the cases in this order: N4-not-running (before any semantic query, so no provider runs yet), one
- *   warm-up semantic query, then N1, N2, N3, N5-800, N5-1500, N7-empty, N8, N10, then N6 and N7-stale, and last
- *   N4-disabled after the profile setup with `enabled: false`.
+ *   warm-up semantic query, then N1, N2, N3, N5-800, N5-1500, N7-empty, N10, then N6 and N7-stale, and last
+ *   N4-disabled and N8 after the profile is disabled (N8 compares surfaces only for evidence that cannot differ).
  * - `run.providerState`: 'branch' keeps the provider branch as it is; 'not-running' keeps the host profile with no
  *   coordinator; 'disabled' disables the worktree host profile.
  * - Run `run.steps` in order (default: one 'navigate'). 'navigate' asks `context-brief --mode navigate` (CLI) or
