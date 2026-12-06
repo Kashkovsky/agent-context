@@ -22,7 +22,8 @@ const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 /**
  * One repository per language. A provider session starts per worktree, and a cold Rust or Java provider per case does
  * not fit the provider-branch budget. Navigate requests only attach to a running provider, so N4-not-running runs
- * before the warm-up. Edit cases run after the read cases and restore the edited bytes. N4-disabled runs last.
+ * before the warm-up. Edit cases run after the read cases and restore the edited bytes. The disabled-profile cases
+ * run last; N8 is one of them, so that the semantic step cannot make the CLI and MCP evidence differ.
  */
 export const NAVIGATION_ANSWER_CASE_ORDER = [
   'N4-not-running',
@@ -32,12 +33,13 @@ export const NAVIGATION_ANSWER_CASE_ORDER = [
   'N5-800',
   'N5-1500',
   'N7-empty',
-  'N8',
   'N10',
   'N6',
   'N7-stale',
   'N4-disabled',
+  'N8',
 ] as const;
+const PROVIDER_STATE_PHASE = {'not-running': 0, branch: 1, disabled: 2} as const;
 
 export const NAVIGATION_ANSWERS_SOURCE_PATHS = [
   'navigation-answers-fixture.ts',
@@ -243,14 +245,19 @@ export async function runNavigationAnswers(options: NavigationAnswersOptions) {
   };
 
   record.setup.push({step: 'index', result: await options.index()});
+  // Provider states only move forward: no provider before the warm-up, then the branch, then a disabled profile.
+  let phase: number = PROVIDER_STATE_PHASE['not-running'];
   for (const id of NAVIGATION_ANSWER_CASE_ORDER) {
     const entry = EffectArray.findFirst(manifest.cases, item => item.id === id);
     if (entry._tag === 'None') throw new Error(`Missing navigation-answer case ${id}`);
-    if (id === 'N1') {
-      // N4-not-running ran before any semantic request; this explicit startup leaves the session running.
+    const next = PROVIDER_STATE_PHASE[entry.value.run.providerState];
+    if (next < phase) throw new Error(`Navigation-answer case ${id} needs an earlier provider state`);
+    if (phase < PROVIDER_STATE_PHASE.branch && next >= PROVIDER_STATE_PHASE.branch)
+      // The not-running cases ran before any semantic request; this explicit startup leaves the session running.
       await runProviderReadiness(input, project, sources, options.readiness, client, within, deadline, record.setup);
-    }
-    if (id === 'N4-disabled') record.setup.push({step: 'disable-profile', result: await options.disableProfile()});
+    if (phase < PROVIDER_STATE_PHASE.disabled && next === PROVIDER_STATE_PHASE.disabled)
+      record.setup.push({step: 'disable-profile', result: await options.disableProfile()});
+    phase = next;
     const cli = await attempt(entry.value, 'cli');
     const mcp = await attempt(entry.value, 'mcp');
     if (entry.value.run.parity === true) parity.push(scoreNavigationAnswerParity(cli, mcp));
