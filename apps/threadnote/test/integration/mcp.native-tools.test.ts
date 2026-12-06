@@ -1848,6 +1848,18 @@ describe('Threadnote MCP toolsets', () => {
     );
   });
 
+  it('lists the documented root uri like the default', async () => {
+    await withMcpClient(
+      async client => {
+        const fallback = await client.callTool({arguments: {simple: true}, name: 'list_context'});
+        const root = await client.callTool({arguments: {simple: true, uri: ' threadnote:// '}, name: 'list_context'});
+        expect(root.isError).not.toBe(true);
+        expect(root.content).toEqual(fallback.content);
+      },
+      {toolset: 'core'},
+    );
+  });
+
   it('records deferred synchronization and read-only retrieval phases without private inputs', async () => {
     await withMcpClient(
       async (client, fixture) => {
