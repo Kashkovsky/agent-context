@@ -995,7 +995,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             const pair =
               verifyPair !== undefined
                 ? (mode: SemanticVerificationPairMode) =>
-                    verifyPair(mode).pipe(Effect.onError(() => retire(id, session).pipe(Effect.ignore)))
+                    verifyPair(mode).pipe(Effect.tapError(() => retire(id, session).pipe(Effect.ignore)))
                 : undefined;
             const verifyOwner = Effect.suspend(() =>
               session.closing || sessions.get(id) !== session
@@ -1029,10 +1029,10 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             if (!nativeDiskPublication)
               yield* pair
                 ? verifyOwner
-                : session.verify.pipe(Effect.onError(() => retire(id, session).pipe(Effect.ignore)));
+                : session.verify.pipe(Effect.tapError(() => retire(id, session).pipe(Effect.ignore)));
             session.lastUsed = yield* Clock.currentTimeMillis;
             const closing = Effect.gen(function* () {
-              if (!pair) yield* session.verify.pipe(Effect.onError(() => retire(id, session).pipe(Effect.ignore)));
+              if (!pair) yield* session.verify.pipe(Effect.tapError(() => retire(id, session).pipe(Effect.ignore)));
               if (
                 session.closing ||
                 (yield* pair?.('candidate-then-configuration') ??
