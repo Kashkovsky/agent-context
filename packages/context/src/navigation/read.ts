@@ -199,7 +199,7 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     remainingReads: 17,
     remainingBytes: DISCOVERY_BYTES,
     remainingNodes: 12,
-    remainingEdges: 2,
+    remainingEdges: NAVIGATION_INPUT_LIMITS.links,
     deadline,
   };
   const answer = yield* retrieveTaskNavigationAnswer({

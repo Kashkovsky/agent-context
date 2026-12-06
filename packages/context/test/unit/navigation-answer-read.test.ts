@@ -156,6 +156,8 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
           expect(taskOnly.status).toBe('ok');
           if (taskOnly.status !== 'ok') return;
           expect(taskOnly.input.scope.project).toBe('repository');
+          // Ten callers fit the edge budget: the discovery is not cut after its first edges.
+          expect(taskOnly.input.gaps ?? []).not.toContain('task-edge-cap-reached');
           // The fixture has no Git remote: the strict worker reply must not carry an undefined optional key.
           expect(taskOnly.identity).not.toHaveProperty('remoteIdentity');
           expect(taskOnly.repositoryIdentityKind).toBe('local');
