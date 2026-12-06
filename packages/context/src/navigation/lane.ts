@@ -27,8 +27,12 @@ import {parseContextBriefNavigationRequestV1, type ContextBriefNavigationRequest
 import type {NavigationSemanticDependency, NavigationSemanticReadiness} from './semantic.js';
 
 export const CONTEXT_BRIEF_NAVIGATION_TYPE = 'context-brief-navigation' as const;
-/** Semantic enrichment ends this long after the request starts, or at the parent deadline when that is earlier. */
-export const NAVIGATION_SEMANTIC_MILLISECONDS = 1500;
+/**
+ * Semantic enrichment ends this long after the request starts, or at the parent deadline when that is earlier. A
+ * warm attach-only query costs about one second, because the coordinator verifies the provider configuration out of
+ * process, and the answer can ask up to four queries. The rest of the 5000 ms read deadline stays for the answer.
+ */
+export const NAVIGATION_SEMANTIC_MILLISECONDS = 4000;
 /** No semantic request starts with less time than one coordinator request needs. */
 export const NAVIGATION_SEMANTIC_MINIMUM_MILLISECONDS = 500;
 /** The semantic step must start this long after the request to keep its floor; memory never takes that time. */
@@ -95,7 +99,7 @@ export const compileContextBriefNavigationWith = Effect.fn('contextBrief.navigat
   const request = parseContextBriefNavigationRequestV1(input);
   const startedAt = yield* Clock.currentTimeMillis;
   const readDeadline = yield* makeReadDeadline(CONTEXT_BRIEF_READ_MILLISECONDS);
-  // The read deadline started with the request, so the semantic step ends 1500 ms after the start.
+  // The read deadline started with the request, so the semantic step ends NAVIGATION_SEMANTIC_MILLISECONDS after it.
   const semanticDeadline: ReadDeadline = Object.freeze({
     expiresAtNanos:
       readDeadline.expiresAtNanos -
