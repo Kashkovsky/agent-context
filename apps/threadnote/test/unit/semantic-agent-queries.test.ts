@@ -2245,6 +2245,18 @@ describe('public owned semantic buffers', () => {
         expect(yield* f.fs.readFileString(f.file)).toBe(before);
       }).pipe(provideTestLayer(queryIo), TestClock.withLive),
   );
+  effectIt.effect('readiness reports a missing source or caller directory as an invalid request', () =>
+    Effect.gen(function* () {
+      const f = yield* ownedBufferFixture;
+      for (const request of [
+        {action: 'start', callerCwd: f.root, file: 'missing.ts', language: 'go'},
+        {action: 'start', callerCwd: f.root, file: 'source.ts', project: 'missing', language: 'go'},
+        {action: 'start', callerCwd: f.path.join(f.root, 'missing'), file: 'source.ts', language: 'go'},
+      ])
+        expect(yield* f.readiness(request)).toMatchObject({status: 'invalid-request'});
+      expect(f.attachedViews).toHaveLength(0);
+    }).pipe(provideTestLayer(queryIo), TestClock.withLive),
+  );
   effectIt.effect('saved-disk readiness and preview use one private attachment namespace without granting writes', () =>
     Effect.gen(function* () {
       const f = yield* ownedBufferFixture;
