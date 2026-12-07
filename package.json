@@ -1,6 +1,6 @@
 {
   "name": "threadnote",
-  "version": "5.5.1",
+  "version": "5.5.2",
   "type": "module",
   "description": "Shared local context and handoffs for development agents",
   "license": "AGPL-3.0-or-later",
