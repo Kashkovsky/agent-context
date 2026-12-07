@@ -1,4 +1,4 @@
-import {Array as EffectArray, Effect, FileSystem, Path, Schema} from 'effect';
+import {Array as EffectArray, Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {canonicalFileUri} from '@threadnote/semantic/contracts';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {
@@ -16,9 +16,9 @@ import {
   verifySemanticNodeCandidate,
   inspectSemanticEndpoint,
 } from './coordinator.js';
-import {verifyNativeTypeScriptCandidate} from './providers/typescript_runtime.js';
+import {bundledNativeTypeScriptCandidate, verifyNativeTypeScriptCandidate} from './providers/typescript_runtime.js';
 import {SemanticLanguage, SemanticSetupFault} from './provider.js';
-import {semanticHostSelection} from './host_catalog.js';
+import {semanticHostSelection, type NativeTypeScriptHostCandidate} from './host_catalog.js';
 import {semanticAgentQueryHost} from './agent_queries.js';
 
 const RuntimeStatus = Schema.Struct({
@@ -57,11 +57,20 @@ const actions = {
 const privateStorageAction =
   'Another account can read or write the Threadnote data home or one of its private directories. Run threadnote install to restrict the data home to its owner, or remove the group and other permissions yourself; setup never repairs permissions automatically';
 
+/** The saved catalog without a legacy Node TypeScript candidate, which a native candidate replaces. */
+const withoutLegacyTypeScript = (catalog: typeof SemanticHostProfile.Type.catalog | undefined) => {
+  if (!catalog) return {};
+  const {candidate: _legacy, ...rest} = catalog;
+  return rest;
+};
+
 /** Local operational projection. No source, host paths, provider stderr or private capabilities enter the response. */
-export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* (
+export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = never>(
   config: RuntimeConfig,
   input: unknown,
   action: 'doctor' | 'status' | 'setup' | 'disable' = 'doctor',
+  /** Setup without a profile selects this compiler. Tests replace it; production uses the release's bundled asset. */
+  bundledTypeScript?: Effect.Effect<Option.Option<NativeTypeScriptHostCandidate>, never, R>,
 ) {
   let javaImportPolicy = 'not-assessed';
   let javaImportMode: string | undefined;
@@ -92,7 +101,9 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* (
   if (parsed._tag === 'Failure')
     return result(
       'invalid-request',
-      'Provide bounded version:1 JSON with an absolute callerCwd and only the selected operation fields',
+      action === 'setup'
+        ? 'Run threadnote semantic setup without --json for guided setup, or provide bounded version:1 JSON with an absolute callerCwd on stdin'
+        : 'Provide bounded version:1 JSON with an absolute callerCwd and only the selected operation fields',
     );
   const request = parsed.success;
   if (
@@ -109,12 +120,21 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* (
     if ((yield* fs.stat(root)).type !== 'Directory')
       return result('invalid-request', 'callerCwd must identify a worktree directory');
     const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
+    // Setup without a profile selects the compiler bundled with this release for TypeScript.
+    const bundled =
+      action === 'setup' &&
+      request.profile === undefined &&
+      (request.language === undefined || semanticHostSelection[request.language].provider === 'typescript-native')
+        ? Option.getOrUndefined(
+            yield* bundledTypeScript ?? bundledNativeTypeScriptCandidate().pipe(Effect.orElseSucceed(Option.none)),
+          )
+        : undefined;
     const existing = yield* inspectSemanticHostProfile(config, worktree).pipe(Effect.result);
     if (
       existing._tag === 'Failure' &&
       !(
         action === 'setup' &&
-        request.profile &&
+        (request.profile || bundled) &&
         Schema.is(SemanticHostProfileFault)(existing.failure) &&
         existing.failure.reason === 'missing'
       )
@@ -123,7 +143,20 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* (
     const selected = existing._tag === 'Success' ? existing.success : undefined;
     javaImportPolicy = selected?.profile.javaImport ? (selected.profile.enabled ? 'configured' : 'disabled') : 'absent';
     javaImportMode = selected?.profile.javaImport?.mode;
-    const profile = action === 'setup' ? (request.profile ?? selected?.profile) : selected?.profile;
+    const bundledProfile: typeof SemanticHostProfile.Type | undefined = bundled && {
+      version: 1 as const,
+      enabled: true,
+      worktree,
+      catalog: {...withoutLegacyTypeScript(selected?.profile.catalog), nativeCandidate: bundled},
+      ...(selected?.profile.javaImport ? {javaImport: selected.profile.javaImport} : {}),
+    };
+    const profile = action === 'setup' ? (request.profile ?? bundledProfile ?? selected?.profile) : selected?.profile;
+    // What applying this setup would do to the saved profile: guided setup reports it before asking.
+    const profileChange = !selected
+      ? 'create'
+      : JSON.stringify(profile) === JSON.stringify(selected.profile)
+        ? 'none'
+        : 'update';
     if (!profile) return result('missing', actions.missing);
     if (profile.worktree !== worktree) return result('incompatible', actions.incompatible);
     if (action === 'setup' && JSON.stringify(profile.javaImport) !== JSON.stringify(selected?.profile.javaImport))
@@ -230,7 +263,12 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* (
         return result(
           'preview',
           'Pass apply:true to save this exact private host profile; replacement also requires the current expectedDigest',
-          {providers, profileDigest: selected?.digest},
+          {
+            providers,
+            profileDigest: selected?.digest,
+            profileChange,
+            ...(bundledProfile ? {providerSource: 'bundled'} : {}),
+          },
         );
       const written = yield* writeSemanticHostProfile(config, worktree, profile, request.expectedDigest);
       javaImportPolicy = profile.javaImport ? (profile.enabled ? 'configured' : 'disabled') : 'absent';

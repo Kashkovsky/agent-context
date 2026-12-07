@@ -1,4 +1,6 @@
-import {Array as EffectArray, Clock, Effect, Path, String as EffectString} from 'effect';
+import {Array as EffectArray, Clock, Effect, Option, Path, Schema, String as EffectString} from 'effect';
+import {SystemInfo} from '@threadnote/platform/system';
+import {nativeTypeScriptAssetDirectoryFor} from '@threadnote/graph/parser_worker_launch';
 import {fromPromiseInterruptible} from '@threadnote/platform/errors';
 import {LspFault} from '../lsp_transport.js';
 import {NativeTypeScriptHostCandidate} from '../host_catalog.js';
@@ -248,4 +250,29 @@ export const verifyNativeTypeScriptCandidate = Effect.fn('semantic.verifyNativeT
     asset.manifest.frontend.derivedSdkTreeSha256 !== candidate.sdkTreeDigest
   )
     return yield* reject();
+});
+
+/**
+ * The verified native TypeScript compiler bundled with this Threadnote release, as a host candidate. None when this
+ * build has no bundled asset or the asset fails its reviewed pins. Nothing is downloaded or started.
+ */
+export const bundledNativeTypeScriptCandidate = Effect.fn('semantic.bundledNativeTypeScriptCandidate')(function* () {
+  const directory = nativeTypeScriptAssetDirectoryFor(yield* SystemInfo);
+  if (directory === undefined) return Option.none<NativeTypeScriptHostCandidate>();
+  const asset = yield* fromPromiseInterruptible(
+    () => verifyNativeTypeScriptAsset(directory),
+    () => LspFault.make({code: 'prerequisite'}),
+  ).pipe(Effect.option);
+  return Option.flatMap(asset, verified =>
+    Schema.decodeOption(NativeTypeScriptHostCandidate)({
+      executable: verified.compilerPath,
+      executableDigest: verified.pinned,
+      version: verified.manifest.version,
+      sdkDirectory: verified.sdkDirectory,
+      sdkTreeDigest: verified.manifest.frontend.derivedSdkTreeSha256,
+      sourceCommit: verified.manifest.provenance.sourceCommit,
+      sourceTree: verified.manifest.provenance.sourceTree,
+      overlaySha256: verified.manifest.provenance.overlaySha256,
+    }),
+  );
 });

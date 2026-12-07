@@ -188,6 +188,7 @@
     "./ordering": "./src/ordering.ts",
     "./orphan_provenance_cleanup": "./src/orphan_provenance_cleanup.ts",
     "./parser_worker": "./src/parser_worker.ts",
+    "./parser_worker_launch": "./src/parser_worker_launch.ts",
     "./prepared_spool_budget": "./src/prepared_spool_budget.ts",
     "./presentation_text": "./src/presentation_text.ts",
     "./progress/eta": "./src/progress/eta.ts",

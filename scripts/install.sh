@@ -267,6 +267,7 @@ acquire_installation_lock() {
     installation_lock_token="{\"processId\":$$,\"token\":\"bootstrap-installer\",\"version\":1}"
   fi
   started_at="$(date +%s)"
+  lock_wait_reported=false
   while ! (
     umask 077
     set -C
@@ -319,6 +320,10 @@ acquire_installation_lock() {
     esac
     [ $((now - started_at)) -lt "$INSTALL_LOCK_WAIT_SECONDS" ] ||
       die "Timed out waiting for Threadnote installation lock: $installation_lock_path"
+    if [ "$lock_wait_reported" = false ]; then
+      say "Waiting up to $INSTALL_LOCK_WAIT_SECONDS seconds for another Threadnote installation or update to finish ($installation_lock_path)"
+      lock_wait_reported=true
+    fi
     sleep 1
   done
 }
@@ -330,22 +335,27 @@ cleanup() {
 }
 
 release_objects() {
+  # One top-level release object per output line. GitHub returns the whole page as one multi-megabyte line, and a
+  # per-character walk of that line is quadratic in macOS awk (minutes for 100 releases). Records split at quotes
+  # instead: string contents are copied whole and only the short text between strings is read character by character.
   awk '
-    BEGIN { depth = 0; in_string = 0; escaped = 0; object = "" }
+    BEGIN { RS = "\""; depth = 0; in_string = 0; backslashes = 0; object = "" }
+    NR > 1 {
+      if (depth > 0) object = object "\""
+      if (!in_string) in_string = 1
+      else if (backslashes % 2 == 0) in_string = 0
+    }
+    in_string {
+      if (depth > 0) object = object $0
+      backslashes = match($0, /\\+$/) ? RLENGTH : 0
+      next
+    }
     {
-      for (position = 1; position <= length($0); position++) {
+      segment_length = length($0)
+      for (position = 1; position <= segment_length; position++) {
         character = substr($0, position, 1)
+        if (character == "\n" || character == "\r") continue
         if (depth > 0) object = object character
-        if (in_string) {
-          if (escaped) escaped = 0
-          else if (character == "\\") escaped = 1
-          else if (character == "\"") in_string = 0
-          continue
-        }
-        if (character == "\"") {
-          in_string = 1
-          continue
-        }
         if (character == "{") {
           if (depth == 0) object = "{"
           depth++
@@ -589,6 +599,13 @@ fail_after_promotion_step_if_requested() {
 require_command curl
 require_command cmp
 require_command tar
+if [ -n "${THREADNOTE_VERSION:-}" ]; then
+  say "Finding Threadnote ${THREADNOTE_VERSION#v}"
+elif [ "$CHANNEL" = beta ]; then
+  say "Finding the newest Threadnote release, betas included"
+else
+  say "Finding the newest stable Threadnote release"
+fi
 version="$(resolve_version)"
 printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' ||
   die "Resolved release version is invalid."
@@ -633,13 +650,20 @@ staged_root="$versions_root/.$version.bootstrap.staging"
 backup_root="$versions_root/.$version.promotion-backup"
 promotion_journal="$versions_root/.$version.promotion.json"
 # The native TypeScript runtime refuses an asset with a group- or other-writable member or a group-writable ancestor
-# that is not the user's own private group. Keep everything this installer creates private whatever the caller's umask
-# (Ubuntu and Fedora default to 002). Only the installer-owned versions directory is tightened if an earlier run left it
-# writable; a pre-existing install root (possibly a user-chosen THREADNOTE_INSTALL_ROOT) and its parents are never
-# changed.
+# that is not the user's own private group. Keep the release files this installer extracts unwritable by others whatever
+# the caller's umask (Ubuntu and Fedora default to 002). The caller's umask is restored before the release's own install
+# command runs, so a release (including 5.x) creates its data home with the user's chosen mask. Only the
+# installer-owned versions directory is tightened, and only when an earlier run left it group- or other-writable; a
+# pre-existing install root (possibly a user-chosen THREADNOTE_INSTALL_ROOT) and its parents are never changed. If the
+# directory cannot be changed (another owner, or a filesystem without POSIX modes), installation continues with a warning.
+caller_umask="$(umask)"
 umask 022
 mkdir -p "$versions_root"
-chmod go-w "$versions_root"
+if [ -n "$(find "$versions_root" -prune \( -perm -020 -o -perm -002 \) -print)" ] &&
+  ! chmod go-w "$versions_root" 2>/dev/null; then
+  say "WARNING: Could not remove group and other write access from $versions_root." >&2
+  say "TypeScript semantic analysis refuses a bundled compiler below a directory that others can write." >&2
+fi
 acquire_installation_lock "$install_root/.installation.lock"
 recover_release_promotion
 mkdir -p "$staged_root"
@@ -682,6 +706,7 @@ rm -f "$promotion_journal"
 staged_root=""
 chmod 755 "$release_root/threadnote"
 release_installation_lock
+umask "$caller_umask"
 
 say "Installed standalone Threadnote $version"
 THREADNOTE_INSTALL_ROOT="$install_root" "$release_root/threadnote" install "$@"

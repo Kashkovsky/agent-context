@@ -1,4 +1,4 @@
-import {Effect, FileSystem, Path, Schema, String as EffectString} from 'effect';
+import {Effect, FileSystem, Option, Path, Schema, String as EffectString} from 'effect';
 import {canonicalFileUri} from '@threadnote/semantic/contracts';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {semanticAgentQueryHost, type SemanticAgentQueryHost} from './agent_queries.js';
@@ -49,7 +49,15 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
       status: 'invalid-request',
       reason: 'callerCwd must be absolute',
     } satisfies SemanticReadinessResult;
-  const root = yield* fs.realPath(request.callerCwd);
+  // A missing path is a request error, not a setup fault: report it before the profile or coordinator is read.
+  const existing = (target: string) => fs.realPath(target).pipe(Effect.option, Effect.map(Option.getOrUndefined));
+  const root = yield* existing(request.callerCwd);
+  if (root === undefined)
+    return {
+      version: 1,
+      status: 'invalid-request',
+      reason: 'callerCwd must be an existing directory',
+    } satisfies SemanticReadinessResult;
   const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
   const selected = yield* readSemanticHostProfile(config, worktree);
   const runtimeIdentity = yield* host.runtimeIdentity;
@@ -68,6 +76,12 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
           Effect.flatMap(url => path.fromFileUrl(url)),
         )
       : path.resolve(projectPath, request.file);
+    if ((yield* existing(projectPath)) === undefined || (yield* existing(file)) === undefined)
+      return {
+        version: 1,
+        status: 'invalid-request',
+        reason: 'Source file or project does not exist in the selected worktree',
+      } satisfies SemanticReadinessResult;
     if (
       !(projectPath === root || EffectString.startsWith(root + path.sep)(projectPath)) ||
       !EffectString.startsWith(projectPath + path.sep)(file) ||
