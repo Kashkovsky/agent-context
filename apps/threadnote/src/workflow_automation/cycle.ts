@@ -7,6 +7,7 @@ import {runCommandEffect} from '@threadnote/platform/command';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {
   decodeNativeCyclePlan,
+  decodeNativeCycleState,
   initializeNativeCycle,
   nextNativeCycle,
   nativeCycleParentsReady,
@@ -18,7 +19,7 @@ import {
   reconcileNativeCyclePlan,
   type NativeCycleDelivery,
   NativeCycleDeliverySchema,
-  type NativeCycleState,
+  type NativeCyclePlan,
   nativeCycleDeliveryPendingMessage,
 } from '@threadnote/workflow-automations/cycle';
 import {
@@ -28,24 +29,28 @@ import {
 } from '@threadnote/workflow-automations/cycle-packet';
 import {
   validateNativeCycleReview,
+  NativeCycleRebaseInputSchema,
+  nativeCycleRebaseReceiptDigest,
   NativeCycleBaseRequalificationInputSchema,
   NativeCycleOrdinaryMergeInputSchema,
+  NativeCycleSameLabelRebasedBaseInputSchema,
+  nativeCycleSameLabelRebasedBaseReceiptDigest,
+  nativeCycleQualificationEvidenceDigest,
   nativeCycleMergeReceiptDigest,
   nativeCycleBaseRequalificationReceiptDigest,
   nativeCycleUnreviewedRecoveryDigest,
   type NativeCycleSnapshot,
+  type NativeCycleSameLabelRebasedBaseInput,
 } from '@threadnote/workflow-automations/cycle-review';
 import {
   decodeNativeCycleRuntime,
   nativeCyclePhaseReviewUsage,
-  nativeCycleReviewBasis,
+  nativeCycleReviewContext,
   nativeCycleHasBasePlanTransition,
   nativeCycleSnapshotIsCurrentIteration,
   nativeCycleLatestSnapshot,
   type NativeCycleRuntime,
   nativeCycleRuntimeLimits,
-  nativeCycleWaiverFor,
-  nativeCycleWaiverId,
   nativeCycleCoverage,
   nativeCycleCoverageWaiver,
   nativeCycleCoverageAccepts,
@@ -67,6 +72,7 @@ import {
   pinNativeCycleTree,
   pinNativeCycleCommit,
   nativeCycleIsAncestor,
+  verifyNativeCycleRebase,
   verifyNativeCycleBaseRequalification,
   makeWorkflowGitAdapter,
   nativeCycleRelativePath,
@@ -75,6 +81,8 @@ import {
 import {nativeWorkflowError} from './memory.js';
 import {
   prepareNativeCycleOrdinaryMerge,
+  prepareNativeCycleSameLabelRebasedBase,
+  withNativeCycleSameLabelQualificationBudget,
   persistNativeCycleOrdinaryMerge,
   hasNativeCycleMergePlanBinding,
 } from './cycle_merge.js';
@@ -88,19 +96,15 @@ import {
   requireNativeCloseoutSource,
   verifyNativeCloseoutMerge,
   verifyNativeCyclePrDeliveryIdentity,
-  verifyNativeRetargetedBaseBinding,
+  verifyNativeHistoricalDeliveryBase,
 } from './cycle_delivery.js';
 import {verifyNativeCycleSnapshotEvidence, verifyNativeCycleUnreviewedRebase} from './cycle_recovery.js';
 import {nativeLegacyPathOnlyPhases, type NativeAuthoringCall} from './authoring_artifacts.js';
 import {decodeNativeAuthoringDocument, type NativeAuthoringDocument} from '@threadnote/workflow-automations/authoring';
 import {readNativeCycleIncoming, recordNativeCycleTreeSnapshot} from './cycle_tree_snapshot.js';
-import {
-  decideGate,
-  nativeWorkflowPolicyOf,
-  nativeRefusal,
-  nativeNext,
-  nativeWaivableGateIds,
-} from '@threadnote/workflow-automations/gates';
+import {currentNativeCycleSnapshot as currentSnapshot} from './cycle_current_source.js';
+import {recordNativeCycleWaiver} from './cycle_waiver.js';
+import {decideGate, nativeWorkflowPolicyOf, nativeRefusal, nativeNext} from '@threadnote/workflow-automations/gates';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
@@ -109,7 +113,7 @@ const id = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,12
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
 const text = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096));
 export const nativeCycleRequestSchema = Schema.Struct({
-  protocolVersion: Schema.Literals([1, 2]),
+  protocolVersion: Schema.Literals([1, 2, 3]),
   executorVersion: Schema.Literal(1),
   action: Schema.Literal('cycle'),
   command: Schema.Literals([
@@ -146,7 +150,9 @@ export const nativeCycleRequestSchema = Schema.Struct({
   treeBound: Schema.optionalKey(Schema.Boolean),
   recoverUnreviewedRebase: Schema.optionalKey(Schema.Boolean),
   acceptedHead: Schema.optionalKey(text),
+  rebase: Schema.optionalKey(NativeCycleRebaseInputSchema),
   baseRequalification: Schema.optionalKey(NativeCycleBaseRequalificationInputSchema),
+  sameLabelRebasedBaseIntegrationV1: Schema.optionalKey(NativeCycleSameLabelRebasedBaseInputSchema),
   ordinaryMergeQualificationV1: Schema.optionalKey(NativeCycleOrdinaryMergeInputSchema),
   base: Schema.optionalKey(text),
   plan: Schema.optionalKey(Schema.Unknown),
@@ -195,6 +201,10 @@ export const nativeCycleSemanticPrerequisites = (command: string) => ({
     ? {
         phaseId: 'A phase from this plan.',
         snapshotId: 'A fresh immutable identifier.',
+        rebase:
+          'Only before this phase has any snapshot: exact preRebaseHead must be its original baseline HEAD; ontoHead and rebasedHead must match the reviewed declared base ancestry. Requires acceptedHead, reason and explicit userAuthority. Existing baseline, scope checks and review budget remain unchanged.',
+        sameLabelRebasedBaseIntegrationV1:
+          'Use protocolVersion3 only, with previous, acceptedHead, reason and explicit userAuthority for same-label upstream rebase integration in this existing run. Retrieve expectedPriorEntryDigest/expectedPriorReviewDigest from detailKind=manifest sameLabelRebasedBaseCAS metadata on a reviewed predecessor (protocol1; page using nextOffsetBytes/sourceDigest); then supply exact current base/head/plan, sameBaseBranch and every current-base path owner. Requires clean committed source and ancestry from both predecessor HEAD and rewritten base; manifest3 forces a full independent current-base review and exposes complete prior-snapshot reconciliation. Original history, baseline and review budget remain binding; old readers reject manifest3.',
         recoverUnreviewedRebase:
           'With explicit supersedeUnreviewed, preserve the latest unreviewed predecessor after a clean authorized rebase. Supply exact previous and acceptedHead, reason and userAuthority; unchanged trees are eligible, full new review and validation remain required.',
         supersedeUnreviewed:
@@ -219,6 +229,9 @@ export const nativeCycleSemanticPrerequisites = (command: string) => ({
         report: 'A complete cycle-review payload; retrieve its semantic prerequisites with topic cycle-review.',
       }
     : {}),
+  ...(command === 'reconcile'
+    ? {userAuthority: 'Required when admitting an approved revision of the same linked specification.'}
+    : {}),
   ...(command === 'detail' || command === 'schema' ? {minimumMaxBytes: nativeCycleDetailMinimumBytes} : {}),
 });
 const fail = (code: string, message: string) => WorkflowAutomationError.make({code, message});
@@ -233,112 +246,56 @@ const git = (repo: string, args: readonly string[], maximum = 1_000_000) =>
     maxOutputBytes: maximum,
   }).pipe(Effect.map(result => result.stdout));
 
-const currentSnapshot = Effect.fn('workflowAutomation.cycle.checkSnapshot')(function* (
-  repo: string,
-  snapshot: NativeCycleSnapshot,
-  acceptedHead?: string,
-  phase?: NativeCycleState['plan']['phases'][number],
-  historicalComparison = false,
-) {
-  yield* verifyNativeCycleSnapshotEvidence(repo, snapshot);
-  const current = yield* captureNativeCycleSource(repo, snapshot.baseTree);
-  if (phase) {
-    const base = historicalComparison
-      ? snapshot.declaredBaseHead
-      : (yield* resolveNativeCycleBase(repo, phase.baseBranch).pipe(
-          Effect.mapError(() =>
-            fail(
-              'review-stale',
-              'The current declared base is unavailable; restore its approved binding before validation or publication.',
-            ),
-          ),
-        )).commit;
-    const branch = EffectString.trim(yield* git(repo, ['branch', '--show-current']));
-    // A phase on its own base branch advances that base with the commit it accepts; the tree check below binds it.
-    const acceptedOwnBase = phase.baseBranch === phase.branch && acceptedHead !== undefined && base === acceptedHead;
-    if (branch !== phase.branch)
-      return yield* fail(
-        'review-stale',
-        'Snapshot belongs to a different declared base or phase branch; requalify current source.',
-      );
-    if (base !== snapshot.declaredBaseHead && !acceptedOwnBase) {
-      // Accepting a base advance means validation ran on the older base; pull-request CI is the backstop for the
-      // combined tree. The reviewed snapshot is never rewritten, so delivery keeps its reviewed base evidence.
-      const recovery =
-        ' Merge or rebase the base into the phase branch, then record a new snapshot (reopen the phase first if it is already validated).';
-      // Case-folded, NFC-normalized keys so a case-insensitive or normalizing checkout still counts as overlap.
-      const pathKey = (path: string) => EffectString.toLowerCase(EffectString.normalize('NFC')(path));
-      const reviewed = new Set(EffectArray.map([...snapshot.files, ...snapshot.scopeFiles], pathKey));
-      const advance: 'rewritten' | 'unverified' | readonly string[] = historicalComparison
-        ? 'rewritten'
-        : yield* Effect.gen(function* () {
-            if (!(yield* nativeCycleIsAncestor(repo, snapshot.declaredBaseHead, base))) return 'rewritten' as const;
-            const output = yield* git(repo, [
-              'diff',
-              '-z',
-              '--name-only',
-              '--no-renames',
-              '--ignore-submodules=none',
-              snapshot.declaredBaseHead,
-              base,
-              '--',
-            ]);
-            return EffectArray.filter(
-              EffectString.split(output, '\0'),
-              path => path !== '' && reviewed.has(pathKey(path)),
-            );
-          }).pipe(Effect.orElseSucceed(() => 'unverified' as const));
-      if (advance === 'rewritten' || advance === 'unverified')
-        return yield* fail(
-          'review-stale',
-          (advance === 'rewritten'
-            ? 'The declared base was rewritten or is not an ancestor of the current base.'
-            : 'The base advance could not be verified against the reviewed files.') + recovery,
-        );
-      if (advance.length > 0)
-        return yield* fail(
-          'review-stale',
-          'The base advanced over reviewed files (' +
-            EffectArray.join(advance.slice(0, 3), ', ') +
-            (advance.length > 3 ? ', ...' : '') +
-            ').' +
-            recovery,
-        );
-    }
-  }
-  if (
-    current.tree !== snapshot.tree ||
-    (current.head !== snapshot.head &&
-      (acceptedHead !== current.head ||
-        Effect2.pipe(yield* git(repo, ['rev-parse', 'HEAD^{tree}']), EffectString.trim) !== snapshot.tree ||
-        !(yield* nativeCycleIsAncestor(repo, snapshot.head, current.head))))
-  )
-    return yield* fail('source-drift', 'Current HEAD/tree differs from the immutable review snapshot.');
-  return current;
-});
-
 /** Native cycle state is an owned extension of the run's CAS journal, never a caller-selected file. */
-export const runNativeCycle = <R>(
+const runNativeCycleRequest = <R>(
   config: RuntimeConfig,
   input: unknown,
   call: NativeAuthoringCall<R>,
   authoring: NativeAuthoringCall<R>,
+  resolveSameLabel?: NativeCycleServerSameLabelResolver,
 ) =>
   Effect.gen(function* () {
-    const request = yield* Schema.decodeUnknownEffect(nativeCycleRequestSchema, {onExcessProperty: 'error'})(
-      input,
-    ).pipe(Effect.mapError(() => fail('invalid-request', 'Provide a closed native cycle request.')));
+    let request = yield* Schema.decodeUnknownEffect(nativeCycleRequestSchema, {onExcessProperty: 'error'})(input).pipe(
+      Effect.mapError(() => fail('invalid-request', 'Provide a closed native cycle request.')),
+    );
     if (request.command !== 'packet' && request.maxBytes !== undefined && request.maxBytes > 65_536)
       return yield* fail('invalid-request', 'Only packet responses may reserve an additional 512 envelope bytes.');
     if (
+      (request.protocolVersion === 3) !== !!request.sameLabelRebasedBaseIntegrationV1 ||
+      (request.sameLabelRebasedBaseIntegrationV1 &&
+        (request.command !== 'snapshot' ||
+          request.rebase ||
+          request.baseRequalification ||
+          request.ordinaryMergeQualificationV1 ||
+          request.supersedeUnreviewed))
+    )
+      return yield* fail('invalid-request', 'Protocol3 requires only a sameLabelRebasedBaseIntegrationV1 snapshot.');
+    if (
       (request.protocolVersion === 2) !== !!request.ordinaryMergeQualificationV1 ||
-      (request.ordinaryMergeQualificationV1 && (request.command !== 'snapshot' || request.baseRequalification))
+      (request.ordinaryMergeQualificationV1 &&
+        (request.command !== 'snapshot' || request.baseRequalification || request.rebase))
     )
       return yield* fail(
         'invalid-request',
         'Protocol2 is reserved for a snapshot with only ordinaryMergeQualificationV1.',
       );
-    if (request.recoverUnreviewedRebase && (request.command !== 'snapshot' || !request.supersedeUnreviewed))
+    if (
+      request.rebase &&
+      (request.command !== 'snapshot' || request.baseRequalification || request.recoverUnreviewedRebase)
+    )
+      return yield* fail(
+        'invalid-request',
+        'Initial rebase evidence belongs only to a snapshot without another qualification.',
+      );
+    if (
+      request.recoverUnreviewedRebase &&
+      (request.command !== 'snapshot' ||
+        !request.supersedeUnreviewed ||
+        request.rebase ||
+        request.baseRequalification ||
+        request.ordinaryMergeQualificationV1 ||
+        request.sameLabelRebasedBaseIntegrationV1)
+    )
       return yield* fail('invalid-rebase-recovery', 'Rebase recovery requires explicit unreviewed supersession.');
     if (request.baseRequalification && request.command !== 'snapshot')
       return yield* fail('invalid-request', 'Base requalification belongs only to a snapshot request.');
@@ -622,6 +579,7 @@ export const runNativeCycle = <R>(
               state,
               verifiedPlan!,
               required(request.reason, 'a concrete reconciliation reason'),
+              request.userAuthority,
               nativeWorkflowPolicyOf(stored.state),
               reconciledDocument ? nativeLegacyPathOnlyPhases(reconciledDocument, state.plan, verifiedPlan!) : [],
             ),
@@ -678,56 +636,16 @@ export const runNativeCycle = <R>(
           };
           return {status: 'ok', revision: yield* save(marked), next: nextNativeCycle(updated)};
         }
-        if (request.command === 'waive') {
-          const selected = yield* from(getPhase);
-          const {snapshot} = yield* from(getSnapshot);
-          const gate = EffectOption.getOrUndefined(
-            EffectArray.findFirst(nativeWaivableGateIds, item => item === request.gate),
-          );
-          if (!gate)
-            return yield* nativeRefusal(
-              'invalid-waiver',
-              'Only review.required and review.blocking take a waiver; intent changes need a confirmation.',
-              {next: nativeNext.view({runId: request.runId, callerCwd: repo})},
-            );
-          if (snapshot.phaseId !== selected.id)
-            return yield* fail('invalid-waiver', 'A waiver covers a snapshot of its own phase.');
-          // A review.blocking waiver accepts the findings of the review that covers the tree, so it needs one with blockers.
-          const coverage = gate === 'review.blocking' ? nativeCycleCoverage(runtime, snapshot) : undefined;
-          if (coverage && (coverage._tag !== 'reviewed' || !coverage.blocked))
-            return yield* nativeRefusal(
-              'invalid-waiver',
-              'A review.blocking waiver accepts the blockers of a recorded review of this tree, and none is recorded.',
-              {
-                next:
-                  coverage._tag === 'pending'
-                    ? nativeNext.review({runId: request.runId, callerCwd: repo})
-                    : nativeNext.view({runId: request.runId, callerCwd: repo}),
-              },
-            );
-          const target = coverage?._tag === 'reviewed' ? coverage.snapshot : snapshot;
-          const fields = {
-            gate,
-            phaseId: selected.id,
-            snapshotId: target.snapshotId,
-            tree: target.tree,
-            intentHash: target.intentHash ?? target.phaseHash,
-            reason: yield* from(() => required(request.reason, 'a concrete waiver reason')),
-            userAuthority: yield* from(() => required(request.userAuthority, 'the explicit human authority')),
-          };
-          // A waiver that already covers the target replays: a review.required waiver for any snapshot of its tree
-          // under the same intent, a review.blocking waiver only for the review it accepted.
-          const existing = nativeCycleWaiverFor(runtime, gate, target);
-          if (existing) return {status: 'ok', revision: stored.revision, replayed: true, waiver: existing};
-          const id = nativeCycleWaiverId(fields);
-          const waiver = {id, ...fields};
-          return {
-            status: 'ok',
-            revision: yield* save({...runtime, waivers: [...(runtime.waivers ?? []), waiver]}),
-            replayed: false,
-            waiver,
-          };
-        }
+        if (request.command === 'waive')
+          return yield* recordNativeCycleWaiver({
+            repo,
+            request,
+            runtime,
+            revision: stored.revision,
+            phase: yield* from(getPhase),
+            snapshot: (yield* from(getSnapshot)).snapshot,
+            save,
+          });
         if (request.command === 'snapshot' && request.treeBound) {
           if (nativeWorkflowPolicyOf(stored.state) !== 'standard')
             return yield* fail('invalid-request', 'Tree-bound snapshots belong to standard-profile runs.');
@@ -765,6 +683,24 @@ export const runNativeCycle = <R>(
               existing.snapshot.phaseHash !== state.phases[selected.id].phaseHash
             )
               return yield* fail('snapshot-conflict', 'This snapshot ID belongs to another phase contract.');
+            const receipt = existing.snapshot.rebase;
+            if (
+              (request.rebase && !receipt) ||
+              (receipt &&
+                (!request.rebase ||
+                  receipt.reason !== request.reason ||
+                  receipt.authority !== request.userAuthority ||
+                  stableJson(request.rebase) !==
+                    stableJson({
+                      preRebaseHead: receipt.preRebaseHead,
+                      ontoHead: receipt.ontoHead,
+                      rebasedHead: receipt.rebasedHead,
+                    })))
+            )
+              return yield* fail(
+                'snapshot-conflict',
+                'Keep the immutable rebase witness, reason and authority for this snapshot ID.',
+              );
             const merge = existing.snapshot.ordinaryMergeQualificationV1;
             if (
               !!merge !== !!request.ordinaryMergeQualificationV1 ||
@@ -786,6 +722,31 @@ export const runNativeCycle = <R>(
               return yield* fail(
                 'snapshot-conflict',
                 'Keep the immutable ordinary merge witness, predecessor, reason and authority.',
+              );
+            const rewritten = existing.snapshot.sameLabelRebasedBaseIntegrationV1;
+            if (
+              !!rewritten !== !!request.sameLabelRebasedBaseIntegrationV1 ||
+              (rewritten &&
+                (rewritten.reason !== request.reason ||
+                  rewritten.authority !== request.userAuthority ||
+                  existing.snapshot.acceptedHead !== request.acceptedHead ||
+                  (existing.snapshot.previous ?? existing.snapshot.supersedes) !== request.previous ||
+                  stableJson(request.sameLabelRebasedBaseIntegrationV1) !==
+                    stableJson({
+                      priorSnapshotId: rewritten.priorSnapshotId,
+                      expectedPriorEntryDigest: rewritten.expectedPriorEntryDigest,
+                      expectedPriorReviewDigest: rewritten.expectedPriorReviewDigest,
+                      currentBaseHead: rewritten.currentBaseHead,
+                      currentHead: rewritten.currentHead,
+                      sameBaseBranch: rewritten.sameBaseBranch,
+                      authorityKind: rewritten.authorityKind,
+                      planDocumentHash: rewritten.planDocumentHash,
+                      phaseOwnedPaths: rewritten.phaseOwnedPaths,
+                    })))
+            )
+              return yield* fail(
+                'snapshot-conflict',
+                'Keep the immutable same-label witness, predecessor, reason and authority.',
               );
             const qualification = existing.snapshot.baseRequalification;
             if (
@@ -828,6 +789,11 @@ export const runNativeCycle = <R>(
               )?.snapshot
             : undefined;
           const phaseSnapshots = EffectArray.filter(runtime.snapshots, item => item.snapshot.phaseId === selected.id);
+          if (request.rebase && phaseSnapshots.length)
+            return yield* fail(
+              'rebase-review-history',
+              'Rewritten history is supported only before this phase has any snapshot; preserve its existing review history.',
+            );
           const last = phaseSnapshots.at(-1)?.snapshot;
           const reviewed = new Set(EffectArray.map(runtime.reviews, item => item.snapshotId));
           if (
@@ -839,7 +805,8 @@ export const runNativeCycle = <R>(
               state.phases[selected.id].status !== 'pending' ||
               !EffectString.trim(request.reason ?? '') ||
               request.baseRequalification !== undefined ||
-              request.ordinaryMergeQualificationV1 !== undefined)
+              request.ordinaryMergeQualificationV1 !== undefined ||
+              request.sameLabelRebasedBaseIntegrationV1 !== undefined)
           )
             return yield* fail(
               'review-history',
@@ -871,6 +838,7 @@ export const runNativeCycle = <R>(
           const baseline = runtime.baselines[selected.id];
           if (!baseline) return yield* fail('baseline-required', 'Run begin-phase before implementation.');
           const captured = yield* captureNativeCycleSource(repo, baseline.tree);
+          if (resolveSameLabel) request = {...request, acceptedHead: captured.head};
           if (
             request.supersedeUnreviewed &&
             !request.recoverUnreviewedRebase &&
@@ -896,13 +864,14 @@ export const runNativeCycle = <R>(
             )
               return yield* fail('head-drift', 'Record the exact changed HEAD and its reconciliation evidence.');
             if (
+              !request.rebase &&
               !request.baseRequalification &&
               !request.recoverUnreviewedRebase &&
               !(yield* nativeCycleIsAncestor(repo, priorHead, captured.head))
             )
               return yield* fail(
                 'head-drift',
-                'A non-descendant HEAD requires an approved base-requalification witness; preserve the original baseline and review history.',
+                'A non-descendant HEAD requires an approved initial rebase or base-requalification witness; preserve the original baseline and review history.',
               );
           }
           if (
@@ -941,7 +910,57 @@ export const runNativeCycle = <R>(
           const rebaseRecovery = request.recoverUnreviewedRebase
             ? yield* verifyNativeCycleUnreviewedRebase(repo, prior!, runtime, selected, request.userAuthority ?? '')
             : undefined;
+          const binding = journal.state.binding;
+          if (
+            (request.sameLabelRebasedBaseIntegrationV1 || resolveSameLabel) &&
+            (!prior ||
+              prior.phaseId !== selected.id ||
+              request.acceptedHead !== captured.head ||
+              binding.bindingId !== stored.state.bindingId ||
+              binding.workflowRunId !== 'native-v1-' + request.runId ||
+              stored.state.runId !== request.runId ||
+              state.plan.source.binding.runId !== request.runId ||
+              state.plan.source.binding.generation !== request.generation ||
+              binding.generation !== request.generation ||
+              state.plan.source.binding.bindingId !== binding.bindingId ||
+              state.plan.project !== binding.project ||
+              state.plan.featureId !== binding.featureId ||
+              state.plan.source.binding.profile !== binding.profile)
+          )
+            return yield* fail(
+              'binding-drift',
+              'Retain the original run, generation, project, plan and bound worktree.',
+            );
+          const rewritten =
+            request.sameLabelRebasedBaseIntegrationV1 || resolveSameLabel
+              ? yield* prepareNativeCycleSameLabelRebasedBase(
+                  repo,
+                  state.plan,
+                  selected,
+                  runtime,
+                  prior!,
+                  captured,
+                  resolveSameLabel
+                    ? source => resolveSameLabel({runtime, plan: state.plan, phase: selected, prior: prior!, ...source})
+                    : request.sameLabelRebasedBaseIntegrationV1!,
+                  {
+                    bindingId: stored.state.bindingId,
+                    snapshotId,
+                    expectedRevision: stored.revision,
+                    reason: request.reason ?? '',
+                    authority: request.userAuthority ?? '',
+                  },
+                )
+              : undefined;
+          if (resolveSameLabel && rewritten) {
+            request = yield* Schema.decodeEffect(nativeCycleRequestSchema, {onExcessProperty: 'error'})({
+              ...request,
+              protocolVersion: 3,
+              sameLabelRebasedBaseIntegrationV1: rewritten.input,
+            }).pipe(Effect.mapError(() => fail('invalid-request', 'Resolve a closed protocol3 snapshot request.')));
+          }
           const scope =
+            rewritten ??
             merge ??
             (yield* readNativeCycleIncoming(
               repo,
@@ -950,6 +969,36 @@ export const runNativeCycle = <R>(
               baseline,
               yield* resolveNativeCycleBase(repo, selected.baseBranch),
             ));
+          let rebase: Omit<NonNullable<NativeCycleSnapshot['rebase']>, 'receiptDigest'> | undefined;
+          if (request.rebase) {
+            const reason = yield* from(() => required(request.reason, 'the exact rebase reconciliation reason'));
+            const authority = yield* from(() => required(request.userAuthority, 'the explicit human rebase authority'));
+            if (!EffectString.trim(reason) || !EffectString.trim(authority) || request.acceptedHead !== captured.head)
+              return yield* fail(
+                'invalid-rebase',
+                'Initial rebase admission requires the exact current HEAD, a reason and explicit human authority.',
+              );
+            yield* verifyNativeCycleRebase(repo, baseline.head, captured.head, scope.declaredBaseHead, request.rebase);
+            rebase = {
+              ...request.rebase,
+              reason,
+              authority,
+              beforeRef: yield* pinNativeCycleCommit(
+                repo,
+                stored.state.bindingId,
+                snapshotId,
+                request.rebase.preRebaseHead,
+                'rebase-before',
+              ),
+              afterRef: yield* pinNativeCycleCommit(
+                repo,
+                stored.state.bindingId,
+                snapshotId,
+                captured.head,
+                'rebase-after',
+              ),
+            };
+          }
           let baseRequalification:
             Omit<NonNullable<NativeCycleSnapshot['baseRequalification']>, 'receiptDigest'> | undefined;
           if (request.baseRequalification) {
@@ -1015,7 +1064,7 @@ export const runNativeCycle = <R>(
           const materialRestart = prior && prior.phaseHash !== state.phases[selected.id].phaseHash;
           const sourceSnapshot: NativeCycleSnapshot = {
             format: 'threadnote-native-cycle-snapshot',
-            version: merge ? 2 : 1,
+            version: rewritten ? 3 : merge ? 2 : 1,
             snapshotId,
             phaseId: selected.id,
             phaseHash: state.phases[selected.id].phaseHash,
@@ -1031,12 +1080,16 @@ export const runNativeCycle = <R>(
               version: 1,
               baseBranch: selected.baseBranch,
               ...(scope.comparisonRef ? {comparisonRef: scope.comparisonRef} : {}),
-              baseTree: EffectString.trim(yield* git(repo, ['rev-parse', scope.declaredBaseHead + '^{tree}'])),
-              // Ordinary merges retain these same commits inside their fenced ref/state transaction.
+              baseTree:
+                rewritten?.proof.currentBaseTree ??
+                EffectString.trim(yield* git(repo, ['rev-parse', scope.declaredBaseHead + '^{tree}'])),
+              // Qualified merges retain these exact objects inside their fenced ref/state transaction.
               sourceRef:
+                rewritten?.proof.currentHeadRef ??
                 merge?.proof.currentHeadRef ??
                 (yield* pinNativeCycleCommit(repo, stored.state.bindingId, snapshotId, captured.head, 'snapshot-head')),
               baseRef:
+                rewritten?.proof.currentBaseRef ??
                 merge?.proof.currentBaseRef ??
                 (yield* pinNativeCycleCommit(
                   repo,
@@ -1058,7 +1111,9 @@ export const runNativeCycle = <R>(
               : {}),
             ...(request.acceptedHead ? {acceptedHead: request.acceptedHead} : {}),
             pinnedRef:
-              merge?.pinnedRef ?? (yield* pinNativeCycleTree(repo, stored.state.bindingId, snapshotId, captured.tree)),
+              rewritten?.pinnedRef ??
+              merge?.pinnedRef ??
+              (yield* pinNativeCycleTree(repo, stored.state.bindingId, snapshotId, captured.tree)),
           };
           const recoverySnapshot = rebaseRecovery
             ? {
@@ -1072,7 +1127,7 @@ export const runNativeCycle = <R>(
                 },
               }
             : sourceSnapshot;
-          if (baseRequalification || rebaseRecovery) {
+          if (rebase || baseRequalification || rebaseRecovery) {
             const closing = yield* captureNativeCycleSource(repo, baseline.tree);
             const declared = (yield* resolveNativeCycleBase(repo, selected.baseBranch)).commit;
             const branch = EffectString.trim(yield* git(repo, ['branch', '--show-current']));
@@ -1084,28 +1139,59 @@ export const runNativeCycle = <R>(
             )
               return yield* fail(
                 'source-drift',
-                'Source, phase branch or declared bases changed during base requalification.',
+                'Source, phase branch or declared bases changed during rebase admission or base requalification.',
               );
           }
-          const snapshot: NativeCycleSnapshot = merge
+          const snapshot: NativeCycleSnapshot = rewritten
             ? {
                 ...sourceSnapshot,
-                ordinaryMergeQualificationV1: {
-                  ...merge.proof,
-                  receiptDigest: nativeCycleMergeReceiptDigest(sourceSnapshot, merge.proof),
+                sameLabelRebasedBaseIntegrationV1: {
+                  ...rewritten.proof,
+                  receiptDigest: nativeCycleSameLabelRebasedBaseReceiptDigest(sourceSnapshot, rewritten.proof),
                 },
               }
-            : baseRequalification
+            : merge
               ? {
                   ...sourceSnapshot,
-                  baseRequalification: {
-                    ...baseRequalification,
-                    receiptDigest: nativeCycleBaseRequalificationReceiptDigest(sourceSnapshot, baseRequalification),
+                  ordinaryMergeQualificationV1: {
+                    ...merge.proof,
+                    receiptDigest: nativeCycleMergeReceiptDigest(sourceSnapshot, merge.proof),
                   },
                 }
-              : recoverySnapshot;
+              : baseRequalification
+                ? {
+                    ...sourceSnapshot,
+                    baseRequalification: {
+                      ...baseRequalification,
+                      receiptDigest: nativeCycleBaseRequalificationReceiptDigest(sourceSnapshot, baseRequalification),
+                    },
+                  }
+                : rebase
+                  ? {
+                      ...sourceSnapshot,
+                      rebase: {...rebase, receiptDigest: nativeCycleRebaseReceiptDigest(sourceSnapshot, rebase)},
+                    }
+                  : recoverySnapshot;
           const updated: NativeCycleRuntime = {
             ...runtime,
+            // A new base witness cannot inherit readiness merely because committed HEAD/tree are unchanged.
+            ...(rewritten && state.phases[selected.id].validation
+              ? {
+                  state: yield* from(() =>
+                    decodeNativeCycleState(
+                      JSON.parse(
+                        stableJson(
+                          invalidateNativeCycle(
+                            state,
+                            selected.id,
+                            'Same-label base qualification requires a fresh full review and current-source validation.',
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                }
+              : {}),
             snapshots: [...runtime.snapshots, {snapshot, incoming: scope.incoming}],
             ...(baseRequalification
               ? {
@@ -1128,7 +1214,7 @@ export const runNativeCycle = <R>(
                 }
               : {}),
           };
-          if (merge) {
+          if (merge || rewritten) {
             // Validate everything before touching Git refs; the final fence is the last source read before persistence.
             const prepared = yield* prepareNativeWorkflowStateWrite({...stored.state, cycle: updated});
             const saved = yield* persistNativeCycleOrdinaryMerge(
@@ -1172,6 +1258,8 @@ export const runNativeCycle = <R>(
           const kind = request.detailKind ?? 'patch';
           let body: string;
           let snapshot: NativeCycleSnapshot | undefined;
+          let sameLabelRebasedBaseCAS:
+            {priorSnapshotId: string; expectedPriorEntryDigest: string; expectedPriorReviewDigest: string} | undefined;
           if (kind === 'overview') body = stableJson(compact());
           else if (kind === 'plan') body = stableJson(state.plan);
           else if (kind === 'phase') {
@@ -1209,8 +1297,18 @@ export const runNativeCycle = <R>(
             const entry = yield* from(getSnapshot);
             snapshot = entry.snapshot;
             yield* verifyNativeCycleSnapshotEvidence(repo, snapshot);
-            if (kind === 'manifest') body = stableJson(entry);
-            else if (kind === 'review')
+            if (kind === 'manifest') {
+              body = stableJson(entry);
+              const review = EffectOption.getOrUndefined(
+                EffectArray.findFirst(runtime.reviews, item => item.snapshotId === snapshot!.snapshotId),
+              );
+              if (review)
+                sameLabelRebasedBaseCAS = {
+                  priorSnapshotId: snapshot.snapshotId,
+                  expectedPriorEntryDigest: nativeCycleQualificationEvidenceDigest('predecessor-entry', entry),
+                  expectedPriorReviewDigest: nativeCycleQualificationEvidenceDigest('predecessor-review', review),
+                };
+            } else if (kind === 'review')
               body = stableJson(
                 yield* from(
                   () =>
@@ -1232,27 +1330,47 @@ export const runNativeCycle = <R>(
                   '--binary',
                   snapshot.baseRequalification ||
                   snapshot.ordinaryMergeQualificationV1 ||
+                  snapshot.sameLabelRebasedBaseIntegrationV1 ||
                   snapshot.invalidTailMergeQualificationV1 ||
                   snapshot.unreviewedSupersession?.rebaseRecovery
                     ? snapshot.scopeBase
                     : (snapshot.previousTree ?? snapshot.baseTree),
                   snapshot.tree,
                   '--',
-                  ...((snapshot.ordinaryMergeQualificationV1 ?? snapshot.invalidTailMergeQualificationV1)
-                    ? EffectArray.map(
-                        EffectOption.getOrUndefined(
-                          EffectArray.findFirst(
-                            (snapshot.ordinaryMergeQualificationV1 ?? snapshot.invalidTailMergeQualificationV1)!
-                              .phaseOwnedPaths,
-                            owner => owner.phaseId === snapshot!.phaseId,
-                          ),
-                        )?.paths ?? [],
-                        path => `:(literal)${path}`,
-                      )
-                    : []),
+                  ...(snapshot.sameLabelRebasedBaseIntegrationV1
+                    ? EffectArray.map(snapshot.scopeFiles, path => `:(literal)${path}`)
+                    : (snapshot.ordinaryMergeQualificationV1 ?? snapshot.invalidTailMergeQualificationV1)
+                      ? EffectArray.map(
+                          EffectOption.getOrUndefined(
+                            EffectArray.findFirst(
+                              (snapshot.ordinaryMergeQualificationV1 ?? snapshot.invalidTailMergeQualificationV1)!
+                                .phaseOwnedPaths,
+                              owner => owner.phaseId === snapshot!.phaseId,
+                            ),
+                          )?.paths ?? [],
+                          path => `:(literal)${path}`,
+                        )
+                      : []),
                 ],
                 4_000_000,
               );
+            if (kind === 'patch' && snapshot.sameLabelRebasedBaseIntegrationV1) {
+              body +=
+                '\nPrior immutable snapshot reconciliation\n' +
+                (yield* git(
+                  repo,
+                  [
+                    'diff',
+                    '--no-ext-diff',
+                    '--no-textconv',
+                    '--binary',
+                    snapshot.sameLabelRebasedBaseIntegrationV1.priorTree,
+                    snapshot.tree,
+                    '--',
+                  ],
+                  4_000_000,
+                ));
+            }
             const previousScope = snapshot.previous
               ? EffectOption.getOrUndefined(
                   EffectArray.findFirst(runtime.snapshots, item => item.snapshot.snapshotId === snapshot!.previous),
@@ -1263,6 +1381,7 @@ export const runNativeCycle = <R>(
               !snapshot.baseRequalification &&
               !snapshot.unreviewedSupersession?.rebaseRecovery &&
               !snapshot.ordinaryMergeQualificationV1 &&
+              !snapshot.sameLabelRebasedBaseIntegrationV1 &&
               !snapshot.invalidTailMergeQualificationV1 &&
               snapshot.scopeBase !== previousScope
             )
@@ -1278,6 +1397,7 @@ export const runNativeCycle = <R>(
             available: true,
             detailKind: kind,
             ...(snapshot ? {snapshotId: snapshot.snapshotId} : {}),
+            ...(sameLabelRebasedBaseCAS ? {sameLabelRebasedBaseCAS} : {}),
             page: nativeCycleTextPage(body, {
               maxBytes: Math.floor((budget - 1024) / 6),
               offsetBytes: request.offsetBytes,
@@ -1335,12 +1455,12 @@ export const runNativeCycle = <R>(
               'review-failed',
               'The malformed review and its targeted recovery both failed; retain the reports and resolve the review failure.',
             );
-          const reviewBasis = nativeCycleReviewBasis(runtime, snapshot);
           const verdict = yield* from(() => {
             try {
+              const basis = nativeCycleReviewContext(runtime, snapshot);
               return {
                 accepted: true as const,
-                value: validateNativeCycleReview(snapshot, request.report, reviewBasis),
+                value: validateNativeCycleReview(snapshot, request.report, basis.previous, basis.findingBasis),
               };
             } catch (error) {
               return {accepted: false as const, message: nativeWorkflowError(error).message};
@@ -1468,13 +1588,10 @@ export const runNativeCycle = <R>(
               reviewDecision,
             );
           if (coverage._tag === 'reviewed')
-            yield* from(() =>
-              validateNativeCycleReview(
-                coverage.snapshot,
-                coverage.review,
-                nativeCycleReviewBasis(runtime, coverage.snapshot),
-              ),
-            );
+            yield* from(() => {
+              const basis = nativeCycleReviewContext(runtime, coverage.snapshot);
+              return validateNativeCycleReview(coverage.snapshot, coverage.review, basis.previous, basis.findingBasis);
+            });
           const blockingDecision = decideGate(
             policy,
             'review.blocking',
@@ -1557,6 +1674,7 @@ export const runNativeCycle = <R>(
             );
           if (!proof.validation || !proof.tree || !proof.head)
             return yield* fail('not-ready', 'Current phase validation is required.');
+
           const priorDelivery = proof.delivery;
           if (closeoutMerge && (!priorDelivery?.pr || stableJson(priorDelivery) !== stableJson(request.delivery)))
             return yield* fail('delivery-conflict', 'Closeout requires the exact canonical PR delivery receipt.');
@@ -1648,6 +1766,36 @@ export const runNativeCycle = <R>(
               });
             if (Effect2.pipe(yield* git(repo, ['branch', '--show-current']), EffectString.trim) !== selected.branch)
               return yield* fail('branch-drift', 'Publish from the declared phase branch.');
+            if (
+              EffectArray.some(
+                runtime.snapshots,
+                entry => entry.snapshot.phaseId === selected.id && !!entry.snapshot.sameLabelRebasedBaseIntegrationV1,
+              )
+            ) {
+              const latest = EffectOption.getOrUndefined(
+                EffectArray.findLast(runtime.snapshots, entry => entry.snapshot.phaseId === selected.id),
+              );
+              if (
+                !latest ||
+                latest.snapshot.phaseHash !== proof.phaseHash ||
+                latest.snapshot.tree !== proof.tree ||
+                !EffectArray.some(runtime.reviews, review => review.snapshotId === latest.snapshot.snapshotId) ||
+                (latest.snapshot.sameLabelRebasedBaseIntegrationV1 && proof.head !== latest.snapshot.head)
+              )
+                return yield* fail('not-ready', 'Qualify and validate the current source review before publication.');
+              const latestReview = EffectOption.getOrUndefined(
+                EffectArray.findFirst(runtime.reviews, review => review.snapshotId === latest.snapshot.snapshotId),
+              )!;
+              if (
+                EffectArray.some(
+                  latestReview.report.findings,
+                  finding =>
+                    ['critical', 'important'].includes(finding.severity) && ['new', 'carried'].includes(finding.state),
+                )
+              )
+                return yield* fail('review-blocked', 'Resolve the current source blockers before publication.');
+              yield* currentSnapshot(repo, latest.snapshot, current.head, selected);
+            }
             currentHead = current.head;
             currentTree = current.tree;
           }
@@ -1717,22 +1865,8 @@ export const runNativeCycle = <R>(
             });
             retargeted = identity.baseBranch !== delivery.pr?.baseBranch;
           }
-          if ((historicalMergeCandidate || verifiedMerge) && delivery.pr) {
-            if (retargeted) {
-              yield* verifyNativeRetargetedBaseBinding(repo, selected.baseBranch, delivery);
-            } else {
-              const {baseRefBinding: _baseRefBinding, ...unboundPr} = delivery.pr;
-              const rebound = yield* bindNativeCycleDeliveryBase(repo, selected.baseBranch, {
-                ...delivery,
-                pr: unboundPr,
-              });
-              if (stableJson(rebound.pr?.baseRefBinding) !== stableJson(delivery.pr.baseRefBinding))
-                return yield* fail(
-                  'base-ref-unverified',
-                  'The historical PR base no longer matches its canonical receipt.',
-                );
-            }
-          }
+          if (historicalMergeCandidate || verifiedMerge)
+            yield* verifyNativeHistoricalDeliveryBase(repo, selected.baseBranch, delivery, retargeted);
           if (historicalMergedHead !== undefined) {
             // After the merge, the local branch can stand at any commit from the reviewed head to the merged head.
             const branchHead = Effect2.pipe(
@@ -1808,3 +1942,59 @@ export const runNativeCycle = <R>(
       }),
     );
   });
+
+/** Protocol3 opts into the bounded reader; legacy commands keep their existing admission semantics. */
+export const runNativeCycle = <R>(
+  config: RuntimeConfig,
+  input: unknown,
+  call: NativeAuthoringCall<R>,
+  authoring: NativeAuthoringCall<R>,
+) => {
+  const operation = runNativeCycleRequest(config, input, call, authoring);
+  return isJsonObject(input) && input.protocolVersion === 3
+    ? withNativeCycleSameLabelQualificationBudget(operation)
+    : operation;
+};
+
+export type NativeCycleServerSameLabelResolver = (source: {
+  readonly runtime: NativeCycleRuntime;
+  readonly plan: NativeCyclePlan;
+  readonly phase: NativeCyclePlan['phases'][number];
+  readonly prior: NativeCycleSnapshot;
+  readonly currentBaseHead: string;
+  readonly currentHead: string;
+  readonly changedPaths: readonly string[];
+}) => NativeCycleSameLabelRebasedBaseInput;
+
+/** Server-only resolver runs under the existing native lock after the single current-base inventory capture. */
+export const runNativeCycleServerSameLabel = <R>(
+  config: RuntimeConfig,
+  identity: {
+    readonly runId: string;
+    readonly generation: string;
+    readonly expectedRevision: string;
+    readonly phaseId: string;
+    readonly snapshotId: string;
+    readonly previous: string;
+    readonly reason: string;
+    readonly userAuthority: string;
+  },
+  resolve: NativeCycleServerSameLabelResolver,
+  call: NativeAuthoringCall<R>,
+  authoring: NativeAuthoringCall<R>,
+) =>
+  withNativeCycleSameLabelQualificationBudget(
+    runNativeCycleRequest(
+      config,
+      {
+        protocolVersion: 1,
+        executorVersion: 1,
+        action: 'cycle',
+        command: 'snapshot',
+        ...identity,
+      },
+      call,
+      authoring,
+      resolve,
+    ),
+  );

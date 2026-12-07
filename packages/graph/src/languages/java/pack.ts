@@ -7,6 +7,7 @@ import {
   type TreeSitterLanguageDefinition,
 } from '../../tree_sitter/extractor.js';
 import {JAVA_GRAMMAR} from '../tree_sitter_assets.js';
+import {collectJavaNavigationFacts} from './navigation_facts.js';
 import type {CodeGraphLanguagePack} from '../types.js';
 import {jvmReferenceLookupTiers, jvmSymbolLookupKeys, parseJvmImport, parseJvmNamespace} from '../jvm/lookup.js';
 import * as EffectString from 'effect/String';
@@ -62,10 +63,11 @@ const definition: TreeSitterLanguageDefinition = {
     return node.text;
   },
   resolutionDomain: 'jvm',
+  navigationFacts: collectJavaNavigationFacts,
 };
 
 const extractorVersion = sha256HexSync(
-  `tree-sitter-java-v1\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${JAVA_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
+  `tree-sitter-java-v2-files-write-navigation-proofs\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${JAVA_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
 );
 
 export const codeGraphLanguagePack: CodeGraphLanguagePack = {

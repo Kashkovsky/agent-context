@@ -1,4 +1,6 @@
 import {Array as EffectArray} from 'effect';
+export * from './writer_system.js';
+export * from './writer-system/provider.js';
 import {readProcessResourceCounters, type ProcessResourceCounters} from './process-resources.js';
 export {
   processCpuObservation,
@@ -6,6 +8,15 @@ export {
   type TimedProcessResourceCounters,
   type ProcessResourceCounters,
 } from './process-resources.js';
+import {sameStableRegularFile, stableRegularFile, type RuntimeBigIntStats} from './file/stable-regular-read.js';
+export {
+  runtimeReadBoundedRegularFileAttempt,
+  runtimeReadBoundedStableRegularFile,
+  runtimeSha256BoundedStableRegularFile,
+  type RuntimeBigIntStats,
+  type RuntimeRegularFileReadAttempt,
+} from './file/stable-regular-read.js';
+import {SystemOperationError} from './errors.js';
 import {RuntimeEntrypoint} from './runtime-entrypoint.js';
 import {
   Config,
@@ -22,23 +33,20 @@ import {
   Schema,
 } from 'effect';
 import {succeedUndefined} from './optional.js';
+import {classifyUserPrimaryGroup, readLocalAccountFiles, type UserPrimaryGroup} from './user-account.js';
 import {effectiveLinuxMemoryBytes, linuxCgroupMemoryFiles} from './linux_cgroup.js';
 import {ChildEnvironmentPolicy, type ChildEnvironmentPolicyShape} from './child-environment-policy.js';
-import {readWindowsHardwareInfo, readWindowsProcessStartIdentity} from './windows_system.js';
+import {readWindowsHardwareInfo} from './windows_system.js';
+import {readNativeWindowsProcessStartIdentity} from './writer-system/windows-native.js';
+export {readNativeWindowsSystemRoot as runtimeWindowsSystemRoot} from './writer-system/windows-native.js';
+const readWindowsProcessStartIdentity = (pid: number): Effect.Effect<string | undefined> =>
+  Effect.sync(() => readNativeWindowsProcessStartIdentity(pid));
 import {
   WINDOWS_DISK_CAPACITY_WORKER_ARGUMENT,
   WINDOWS_DISK_CAPACITY_WORKER_PROTOCOL_VERSION,
 } from './windows-disk-worker-contract.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
-
-class SystemOperationError extends Schema.TaggedError<SystemOperationError, {readonly brand: unique symbol}>()(
-  'SystemOperationError',
-  {
-    cause: Schema.optionalKey(Schema.Defect()),
-    message: Schema.String,
-  },
-) {}
 
 function systemOperationError(cause: unknown): SystemOperationError {
   return Schema.is(SystemOperationError)(cause)
@@ -69,6 +77,7 @@ interface NativeUtilModuleShape {
 }
 
 interface NativeOperatingSystemModuleShape {
+  readonly tmpdir: () => string;
   readonly cpus: () => readonly {
     readonly model: string;
     readonly times: {
@@ -81,19 +90,6 @@ interface NativeOperatingSystemModuleShape {
   }[];
   readonly release: () => string;
   readonly totalmem: () => number;
-}
-
-export interface RuntimeBigIntStats {
-  readonly birthtimeNs: bigint;
-  readonly ctimeNs: bigint;
-  readonly dev: bigint;
-  readonly ino: bigint;
-  readonly mode: bigint;
-  readonly mtimeNs: bigint;
-  readonly size: bigint;
-  readonly isDirectory: () => boolean;
-  readonly isFile: () => boolean;
-  readonly isSymbolicLink: () => boolean;
 }
 
 export interface RuntimeNativeFileStat extends RuntimeBigIntStats {
@@ -175,9 +171,27 @@ export async function* runtimeTextDirectoryNames(path: string): AsyncGenerator<s
   }
 }
 
-/** Host facts and Bun's Node-compatible structural adapters stay inside SystemInfo's runtime boundary. */
-export const runtimeArchitecture = process.arch;
-export const runtimePlatform = process.platform;
+/** Host facts and structural adapters stay in SystemInfo; synchronous native backends query facts lazily. */
+export function runtimeCurrentPlatform(): NodeJS.Platform {
+  return process.platform;
+}
+export const runtimeEnvMatches = (name: `THREADNOTE_${string}`, expected: string) => process.env[name] === expected;
+export function runtimeCurrentUserId(): number | undefined {
+  return process.getuid?.();
+}
+/** The current user's primary group, classified from the local account files (user-private, shared or unknown). */
+let currentUserPrimaryGroup: UserPrimaryGroup | undefined | null = null;
+export function runtimeCurrentUserPrimaryGroup(): UserPrimaryGroup | undefined {
+  const [uid, gid] = [process.getuid?.(), process.getgid?.()];
+  if (uid === undefined || gid === undefined) return undefined;
+  // Ids never change within a process, so the bounded read and classification happen once.
+  return (currentUserPrimaryGroup ??= classifyUserPrimaryGroup(uid, gid, readLocalAccountFiles(nativeFileSystem())));
+}
+/** Read-only presence probe; ownership and every real signal remain with the retained backend capability. */
+export function runtimeAssertProcessGroupExistsSync(processGroupId: number): void {
+  process.kill(-processGroupId, 0);
+}
+export const {arch: runtimeArchitecture, platform: runtimePlatform} = process;
 
 export type LinuxLibc = 'glibc' | 'musl';
 export function linuxLibcFromReport(value: unknown): LinuxLibc | undefined {
@@ -199,7 +213,65 @@ export function runtimeLinuxLibc(): LinuxLibc | undefined {
 
 const nativeOperatingSystemModule = process.getBuiltinModule('os') as NativeOperatingSystemModuleShape;
 export const runtimeOperatingSystemRelease = nativeOperatingSystemModule.release();
-const nativeFileSystemModule = process.getBuiltinModule('fs');
+/** Host setup fact only; private namespace callers must still acquire native ACL/identity guards. */
+export function runtimeHostTemporaryDirectory(): string {
+  return nativeOperatingSystemModule.tmpdir();
+}
+function nativeFileSystem() {
+  return process.getBuiltinModule('fs');
+}
+const nativeFileSystemModule = nativeFileSystem();
+
+/**
+ * Fixed synchronous operations for descriptor/HANDLE backends. Acquire lazily so
+ * native backend imports can initialize through this facade's reexports. Getters
+ * retain the current native method (including a scoped test interception), without
+ * exposing an arbitrary built-in module lookup or the rest of the filesystem API.
+ */
+export function runtimeNativeDescriptorOperations() {
+  const native = nativeFileSystem();
+  return {
+    get constants() {
+      return native.constants;
+    },
+    get openSync() {
+      return native.openSync;
+    },
+    get closeSync() {
+      return native.closeSync;
+    },
+    get fstatSync() {
+      return native.fstatSync;
+    },
+    get lstatSync() {
+      return native.lstatSync;
+    },
+    get realpathSync() {
+      return native.realpathSync;
+    },
+    get readSync() {
+      return native.readSync;
+    },
+    get writeSync() {
+      return native.writeSync;
+    },
+    get fsyncSync() {
+      return native.fsyncSync;
+    },
+    get ftruncateSync() {
+      return native.ftruncateSync;
+    },
+    get readFileSync() {
+      return native.readFileSync;
+    },
+    get readdirSync() {
+      return native.readdirSync;
+    },
+    get rmdirSync() {
+      return native.rmdirSync;
+    },
+  };
+}
 const nativeFileSystemPromises = nativeFileSystemModule.promises;
 const nativePathModule = process.getBuiltinModule('path') as NativePathModuleShape;
 const nativeUtilModule = process.getBuiltinModule('util') as NativeUtilModuleShape;
@@ -265,139 +337,12 @@ export function runtimeLstat(path: string): Promise<RuntimeBigIntStats> {
   return nativeFileSystemPromises.lstat(path, {bigint: true});
 }
 
-export type RuntimeRegularFileReadAttempt =
-  {readonly status: 'read'; readonly bytes: Uint8Array} | {readonly status: 'replaced'} | {readonly status: 'missing'};
-
-/** One physical attempt; replacement evidence never carries accepted bytes. */
-export function runtimeReadBoundedRegularFileAttempt(
-  path: string,
-  maximumBytes: number,
-  options: {readonly signal?: AbortSignal; readonly replacement?: 'classify' | 'reject'} = {},
-): Promise<RuntimeRegularFileReadAttempt> {
-  return readBoundedRegularFile(path, maximumBytes, undefined, {
-    ...options,
-    allowInitialMissing: true,
-  });
-}
-
-/** Read one regular file without following a stable symbolic-link target and reject path/file races. */
-export async function runtimeReadBoundedStableRegularFile(
-  path: string,
-  maximumBytes: number,
-  expected?: RuntimeBigIntStats,
-): Promise<Uint8Array> {
-  const result = await readBoundedRegularFile(path, maximumBytes, expected, {replacement: 'reject'});
-  if (result.status !== 'read') throw SystemOperationError.make({message: 'Target changed during bounded read.'});
-  return result.bytes;
-}
-
-async function readBoundedRegularFile(
-  path: string,
-  maximumBytes: number,
-  expected: RuntimeBigIntStats | undefined,
-  options: {
-    readonly signal?: AbortSignal;
-    readonly replacement?: 'classify' | 'reject';
-    readonly allowInitialMissing?: boolean;
-  },
-): Promise<RuntimeRegularFileReadAttempt> {
-  const checkCancellation = () => options.signal?.throwIfAborted();
-  checkCancellation();
-  if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 0 || maximumBytes >= Number.MAX_SAFE_INTEGER) {
-    throw SystemOperationError.make({message: 'Invalid read bound.'});
-  }
-  let pathBefore: RuntimeBigIntStats;
-  try {
-    pathBefore = await nativeFileSystemPromises.lstat(path, {bigint: true});
-  } catch (error) {
-    checkCancellation();
-    if (options.allowInitialMissing && Predicate.isObject(error) && error.code === 'ENOENT') return {status: 'missing'};
-    throw error;
-  }
-  checkCancellation();
-  if (expected !== undefined && !sameStableRegularFile(expected, pathBefore)) {
-    throw SystemOperationError.make({message: 'Target changed since preparation.'});
-  }
-  if (!boundedRegularFile(pathBefore, maximumBytes)) {
-    throw SystemOperationError.make({message: 'Target is not a bounded stable regular file.'});
-  }
+/** Open a candidate descriptor. Callers must verify its identity before use. */
+export function runtimeOpenStableRegularFile(path: string, access: 'read' | 'read-write') {
+  const {O_RDONLY, O_RDWR, O_NONBLOCK, O_NOFOLLOW} = nativeFileSystemModule.constants;
   const flags =
-    nativeFileSystemModule.constants.O_RDONLY |
-    (nativeFileSystemModule.constants.O_NONBLOCK ?? 0) |
-    (runtimePlatform === 'win32' ? 0 : (nativeFileSystemModule.constants.O_NOFOLLOW ?? 0));
-  checkCancellation();
-  const opened = await nativeFileSystemPromises.open(path, flags);
-  try {
-    // Sequential probes ensure every issued operation settles before close,
-    // including interruption and a failing metadata probe.
-    checkCancellation();
-    const openedBefore = await opened.stat({bigint: true});
-    checkCancellation();
-    const pathOpened = await nativeFileSystemPromises.lstat(path, {bigint: true});
-    checkCancellation();
-    if (!sameStableRegularFile(pathBefore, openedBefore) || !sameStableRegularFile(pathBefore, pathOpened)) {
-      if (
-        options.replacement !== 'reject' &&
-        safeRegularFileReplacement([pathBefore, pathOpened], [openedBefore], maximumBytes)
-      )
-        return {status: 'replaced'};
-      throw SystemOperationError.make({message: 'Target changed while opening.'});
-    }
-    const bytes = new Uint8Array(maximumBytes + 1);
-    let offset = 0;
-    while (offset < bytes.length) {
-      checkCancellation();
-      const {bytesRead} = await opened.read(bytes, offset, bytes.length - offset, null);
-      checkCancellation();
-      if (!Number.isSafeInteger(bytesRead) || bytesRead < 0 || bytesRead > bytes.length - offset) {
-        throw SystemOperationError.make({message: 'Target returned an invalid read size.'});
-      }
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-    }
-    checkCancellation();
-    const openedAfter = await opened.stat({bigint: true});
-    checkCancellation();
-    const pathAfter = await nativeFileSystemPromises.lstat(path, {bigint: true});
-    checkCancellation();
-    if (
-      !sameStableRegularFile(pathBefore, openedAfter) ||
-      !sameStableRegularFile(pathBefore, pathAfter) ||
-      offset > maximumBytes ||
-      BigInt(offset) !== pathBefore.size
-    ) {
-      if (
-        offset <= maximumBytes &&
-        options.replacement !== 'reject' &&
-        safeRegularFileReplacement([pathBefore, pathOpened, pathAfter], [openedBefore, openedAfter], maximumBytes)
-      )
-        return {status: 'replaced'};
-      throw SystemOperationError.make({message: 'Target changed during bounded read.'});
-    }
-    return {status: 'read', bytes: bytes.slice(0, offset)};
-  } finally {
-    await opened.close();
-    checkCancellation();
-  }
-}
-
-function boundedRegularFile(info: RuntimeBigIntStats, maximumBytes: number): boolean {
-  return stableRegularFile(info) && info.size >= 0n && info.size <= BigInt(maximumBytes);
-}
-
-function safeRegularFileReplacement(
-  paths: readonly RuntimeBigIntStats[],
-  descriptors: readonly RuntimeBigIntStats[],
-  maximumBytes: number,
-): boolean {
-  const observations = [...paths, ...descriptors];
-  const first = observations[0];
-  return (
-    first !== undefined &&
-    EffectArray.every(observations, info => boundedRegularFile(info, maximumBytes) && info.dev === first.dev) &&
-    EffectArray.every(descriptors, info => info.ino === descriptors[0]?.ino) &&
-    EffectArray.some(observations, info => info.ino !== first.ino)
-  );
+    (access === 'read' ? O_RDONLY : O_RDWR) | (O_NONBLOCK ?? 0) | (runtimePlatform === 'win32' ? 0 : (O_NOFOLLOW ?? 0));
+  return nativeFileSystemPromises.open(path, flags);
 }
 
 /**
@@ -421,11 +366,7 @@ export async function runtimeTouchBoundedStableRegularFile(
   }
   const pathBefore = await nativeFileSystemPromises.lstat(path, {bigint: true});
   if (!stableRegularFile(pathBefore) || pathBefore.size > BigInt(maximumBytes)) return false;
-  const flags =
-    nativeFileSystemModule.constants.O_RDWR |
-    (nativeFileSystemModule.constants.O_NONBLOCK ?? 0) |
-    (runtimePlatform === 'win32' ? 0 : (nativeFileSystemModule.constants.O_NOFOLLOW ?? 0));
-  const opened = await nativeFileSystemPromises.open(path, flags);
+  const opened = await runtimeOpenStableRegularFile(path, 'read-write');
   try {
     const [openedBefore, pathOpened] = await Promise.all([
       opened.stat({bigint: true}),
@@ -576,23 +517,6 @@ function runtimePathAuthority(
 ): FileSystemPathAuthority | undefined {
   const identity = runtimeIdentity(info, expectedType);
   return identity === undefined ? undefined : {...identity, birthtimeNs: info.birthtimeNs, mode: info.mode};
-}
-
-function stableRegularFile(info: RuntimeBigIntStats): boolean {
-  return info.isFile() && !info.isSymbolicLink() && info.dev !== 0n && info.ino !== 0n;
-}
-
-function sameStableRegularFile(left: RuntimeBigIntStats, right: RuntimeBigIntStats): boolean {
-  return (
-    stableRegularFile(left) &&
-    stableRegularFile(right) &&
-    left.dev === right.dev &&
-    left.ino === right.ino &&
-    left.mode === right.mode &&
-    left.size === right.size &&
-    left.mtimeNs === right.mtimeNs &&
-    left.ctimeNs === right.ctimeNs
-  );
 }
 
 function sameRegularFileIdentity(left: RuntimeBigIntStats, right: RuntimeBigIntStats): boolean {

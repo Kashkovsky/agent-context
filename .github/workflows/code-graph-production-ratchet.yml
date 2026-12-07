@@ -13,15 +13,59 @@ concurrency:
 
 env:
   BUN_VERSION: 1.4.4
+  # The reviewed ratchet budgets hold on this hosted-runner CPU only; other CPUs GitHub assigns are slower or faster.
+  RATCHET_CALIBRATED_CPU: 'Intel(R) Xeon(R) 6975P-C'
 
 jobs:
-  ratchet:
-    name: Governed reduced production profile · Linux
+  # The shared prepared native TypeScript asset for this host: restore, construct once on a miss, save. The ratchet job
+  # only restores it, so a cold construction never consumes its 40-minute budget.
+  # It runs the ratchet's own scope classifier first, so a diff without production-ratchet paths never pays for a cold
+  # construction; a classifier failure fails open exactly as in the ratchet job.
+  native-typescript-asset:
+    name: Native TypeScript asset · linux-x64
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 90
+    outputs:
+      cache_key: ${{ steps.asset.outputs.cache_key }}
 
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: '0'
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - id: scope
+        name: Classify the production-ratchet diff
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bun tools/ci/code-graph-production-ratchet-scope.ts --base "$BASE_SHA" --head "$HEAD_SHA"
+
+      - run: bun install --frozen-lockfile
+        if: steps.scope.outcome != 'success' || steps.scope.outputs.run_benchmark != 'false'
+
+      - name: Restore, construct on a miss and save the verified native TypeScript asset
+        id: asset
+        if: steps.scope.outcome != 'success' || steps.scope.outputs.run_benchmark != 'false'
+        timeout-minutes: 80
+        uses: ./.github/actions/native-typescript-asset
+
+  # Up to three attempts, each on a new runner, until one runs on the calibrated CPU. The first attempt runs even when
+  # the asset job failed: its restore-only step then fails visibly instead of a skipped check.
+  ratchet-attempt-1:
+    name: Governed reduced production profile · Linux · attempt 1
+    needs: native-typescript-asset
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      runner_class: ${{ steps.runner-class.outputs.class }}
+    steps: &ratchet-attempt-steps
       - uses: actions/checkout@v7
         with:
           fetch-depth: '0'
@@ -39,15 +83,44 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bun tools/ci/code-graph-production-ratchet-scope.ts --base "$BASE_SHA" --head "$HEAD_SHA"
 
+      # GitHub assigns hosted runner hardware per job. A runner with another CPU measures nothing and succeeds, and the
+      # next attempt job gets a new runner.
+      - id: runner-class
+        name: Pin the calibrated runner class
+        env:
+          SCOPE_OUTCOME: ${{ steps.scope.outcome }}
+          RUN_BENCHMARK: ${{ steps.scope.outputs.run_benchmark }}
+        run: |
+          if [ "$SCOPE_OUTCOME" = success ] && [ "$RUN_BENCHMARK" = false ]; then
+            echo 'class=skipped' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cpu="$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -n 1)"
+          if [ "$cpu" = "$RATCHET_CALIBRATED_CPU" ]; then
+            echo 'class=calibrated' >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::This runner has the CPU '$cpu', not the calibrated '$RATCHET_CALIBRATED_CPU'. The next attempt gets a new runner."
+            echo 'class=uncalibrated' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Record scoped skip
-        if: steps.scope.outcome == 'success' && steps.scope.outputs.run_benchmark == 'false'
+        if: steps.runner-class.outputs.class == 'skipped'
         run: echo 'Governed benchmark skipped because the diff has no production-ratchet-relevant paths.'
 
       - run: bun install --frozen-lockfile
-        if: steps.scope.outcome != 'success' || steps.scope.outputs.run_benchmark != 'false'
+        if: steps.runner-class.outputs.class == 'calibrated'
+
+      # The governed profile indexes TypeScript; the candidate and the protected-base control read this one asset.
+      - name: Restore the verified native TypeScript asset
+        if: steps.runner-class.outputs.class == 'calibrated'
+        timeout-minutes: 15
+        uses: ./.github/actions/native-typescript-asset
+        with:
+          restore-only: 'true'
+          cache-key: ${{ needs.native-typescript-asset.outputs.cache_key }}
 
       - name: Measure the governed reduced production profile
-        if: steps.scope.outcome != 'success' || steps.scope.outputs.run_benchmark != 'false'
+        if: steps.runner-class.outputs.class == 'calibrated'
         env:
           THREADNOTE_BENCHMARK_RUNNER_CLASS: github-hosted-ubuntu-24.04-${{ runner.arch }}
           THREADNOTE_BENCHMARK_RUNNER_ID: ${{ runner.name }}
@@ -65,15 +138,37 @@ jobs:
 
       - id: static-ratchet
         name: Enforce the reviewed static ratchet
-        if: steps.scope.outcome != 'success' || steps.scope.outputs.run_benchmark != 'false'
+        if: steps.runner-class.outputs.class == 'calibrated'
         continue-on-error: true
         run: >-
           bun tools/ci/code-graph-production-ratchet-gate.ts
           --artifact artifacts/code-graph-production-ratchet-Linux-${{ runner.arch }}.json
           --ratchet apps/threadnote/test/evaluation/baselines/code-graph-v1/production-ratchet-github-linux-x64.json
 
-      - name: Measure the exact protected-base control on the same runner
+      # The control runs the protected base against this job's asset, which is verified against the base's own pins.
+      # When the base and head disagree on the asset inputs, the control cannot be measured on the same asset: the
+      # job fails closed with that reason (the static ratchet failure stands) instead of comparing a degraded control.
+      - id: control-asset
+        name: Check that the protected base shares the native TypeScript asset inputs
         if: steps.static-ratchet.outcome == 'failure'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if git diff --quiet "$BASE_SHA" HEAD -- packages/graph/src/typescript_native_asset_pins.ts \
+            tools/semantic/build-typescript-native.ts 'tools/semantic/typescript-native-*.patch'; then
+            echo 'same=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'same=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Refuse a protected-base control with different native TypeScript pins
+        if: steps.static-ratchet.outcome == 'failure' && steps.control-asset.outputs.same != 'true'
+        run: |
+          echo '::error::The static ratchet failed and the protected base pins a different native TypeScript asset, so no same-asset control can confirm a fallback. Rebase onto a base with the same pins or update the reviewed ratchet.'
+          exit 1
+
+      - name: Measure the exact protected-base control on the same runner
+        if: steps.static-ratchet.outcome == 'failure' && steps.control-asset.outputs.same == 'true'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           THREADNOTE_BENCHMARK_RUNNER_CLASS: github-hosted-ubuntu-24.04-${{ runner.arch }}
@@ -97,7 +192,7 @@ jobs:
             --output "$candidate_root/artifacts/code-graph-production-ratchet-control-Linux-${{ runner.arch }}.json"
 
       - name: Remeasure the exact candidate immediately after the control
-        if: steps.static-ratchet.outcome == 'failure'
+        if: steps.static-ratchet.outcome == 'failure' && steps.control-asset.outputs.same == 'true'
         env:
           THREADNOTE_BENCHMARK_RUNNER_CLASS: github-hosted-ubuntu-24.04-${{ runner.arch }}
           THREADNOTE_BENCHMARK_RUNNER_ID: ${{ runner.name }}
@@ -114,7 +209,7 @@ jobs:
           --output artifacts/code-graph-production-ratchet-paired-candidate-Linux-${{ runner.arch }}.json
 
       - name: Enforce same-runner confirmatory fallback with bounded wall tail
-        if: steps.static-ratchet.outcome == 'failure'
+        if: steps.static-ratchet.outcome == 'failure' && steps.control-asset.outputs.same == 'true'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: >-
@@ -127,14 +222,92 @@ jobs:
           --initial-candidate artifacts/code-graph-production-ratchet-Linux-${{ runner.arch }}.json
 
       - uses: actions/upload-artifact@v7
-        if: >-
-          always() &&
-          (steps.scope.outcome != 'success' || steps.scope.outputs.run_benchmark != 'false')
+        if: always() && steps.runner-class.outputs.class == 'calibrated'
         with:
           name: code-graph-production-ratchet-Linux-${{ runner.arch }}
           path: artifacts/
           if-no-files-found: error
           retention-days: 14
+
+  ratchet-attempt-2:
+    name: Governed reduced production profile · Linux · attempt 2
+    needs: [native-typescript-asset, ratchet-attempt-1]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.ratchet-attempt-1.outputs.runner_class == 'uncalibrated' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      runner_class: ${{ steps.runner-class.outputs.class }}
+    steps: *ratchet-attempt-steps
+
+  ratchet-attempt-3:
+    name: Governed reduced production profile · Linux · attempt 3
+    needs: [native-typescript-asset, ratchet-attempt-2]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.ratchet-attempt-2.outputs.runner_class == 'uncalibrated' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      runner_class: ${{ steps.runner-class.outputs.class }}
+    steps: *ratchet-attempt-steps
+
+  ratchet-attempt-4:
+    name: Governed reduced production profile · Linux · attempt 4
+    needs: [native-typescript-asset, ratchet-attempt-3]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.ratchet-attempt-3.outputs.runner_class == 'uncalibrated' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      runner_class: ${{ steps.runner-class.outputs.class }}
+    steps: *ratchet-attempt-steps
+
+  ratchet-attempt-5:
+    name: Governed reduced production profile · Linux · attempt 5
+    needs: [native-typescript-asset, ratchet-attempt-4]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.ratchet-attempt-4.outputs.runner_class == 'uncalibrated' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      runner_class: ${{ steps.runner-class.outputs.class }}
+    steps: *ratchet-attempt-steps
+
+  ratchet:
+    name: Governed reduced production profile · Linux
+    needs: [ratchet-attempt-1, ratchet-attempt-2, ratchet-attempt-3, ratchet-attempt-4, ratchet-attempt-5]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Report the ratchet result from the calibrated runner class
+        env:
+          RESULTS: >-
+            ${{ needs.ratchet-attempt-1.result }}
+            ${{ needs.ratchet-attempt-2.result }}
+            ${{ needs.ratchet-attempt-3.result }}
+            ${{ needs.ratchet-attempt-4.result }}
+            ${{ needs.ratchet-attempt-5.result }}
+          CLASSES: >-
+            ${{ needs.ratchet-attempt-1.outputs.runner_class || 'none' }}
+            ${{ needs.ratchet-attempt-2.outputs.runner_class || 'none' }}
+            ${{ needs.ratchet-attempt-3.outputs.runner_class || 'none' }}
+            ${{ needs.ratchet-attempt-4.outputs.runner_class || 'none' }}
+            ${{ needs.ratchet-attempt-5.outputs.runner_class || 'none' }}
+        run: |
+          read -r -a results <<< "$RESULTS"
+          read -r -a classes <<< "$CLASSES"
+          for attempt in 0 1 2 3 4; do
+            class="${classes[$attempt]}"
+            result="${results[$attempt]}"
+            [ "$class" = uncalibrated ] && continue
+            if [ "$class" = none ]; then
+              echo "::error::Ratchet attempt $((attempt + 1)) ended '$result' before it recorded a runner class."
+              exit 1
+            fi
+            [ "$result" = success ] && exit 0
+            echo "::error::Ratchet attempt $((attempt + 1)) on the $class runner class ended '$result'."
+            exit 1
+          done
+          # GitHub assigns the CPU; a run that never gets the calibrated CPU measured nothing, so it does not block.
+          echo "::notice::No ratchet attempt got a runner with the calibrated CPU '$RATCHET_CALIBRATED_CPU', so this run measured nothing. Rerun the workflow to measure."
+          exit 0
 
   capture-baseline:
     name: Capture a governed baseline candidate
@@ -142,6 +315,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
+      # A baseline holds only for the CPU it was captured on; refuse another CPU instead of recalibrating to it.
+      - name: Require the calibrated runner class
+        run: |
+          cpu="$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -n 1)"
+          if [ "$cpu" != "$RATCHET_CALIBRATED_CPU" ]; then
+            echo "::error::This runner has the CPU '$cpu', not the calibrated '$RATCHET_CALIBRATED_CPU'. Rerun the workflow."
+            exit 1
+          fi
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:

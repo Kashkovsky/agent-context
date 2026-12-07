@@ -1,0 +1,777 @@
+{
+  "schemaVersion": 1,
+  "id": "navigation-answers-v1",
+  "classification": "Independently authored fixture projects and oracles for NAV05 qualification cases; Kotlin is deferred and N9 is not applicable while no provider is production qualified.",
+  "languages": {
+    "typescript": {
+      "projectFiles": [
+        {
+          "path": "tsconfig.json",
+          "content": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"module\": \"nodenext\", \"allowJs\": false, \"checkJs\": false}, \"include\": [\"*.ts\"]}\n",
+          "sha256": "25c312f4f63dea2605ffeb4e415b04eb61d94efe4cb1aa1f45f4e36aeb90bafc"
+        }
+      ],
+      "sources": [
+        {
+          "path": "store.ts",
+          "content": "import {writeFileSync} from 'node:fs';\n\nexport function normalizeNote(text: string): string {\n  return text.trim();\n}\n\nexport function saveNote(path: string, text: string, persist: boolean): string {\n  const normalized = normalizeNote(text);\n  if (persist) {\n    writeFileSync(path, normalized);\n  }\n  return normalized;\n}\n",
+          "sha256": "482ced7fa67e600ca44dcbeb18ae31262fbad6bdcd7c87857d618171528b405c"
+        },
+        {
+          "path": "commands.ts",
+          "content": "import {saveNote} from './store';\n\nexport function saveCommand(path: string, text: string): string {\n  return saveNote(path, text, true);\n}\n\nexport function previewCommand(path: string, text: string): string {\n  return saveNote(path, text, false);\n}\n",
+          "sha256": "86112fa3240d4ddef6165bd93774e77f8a67fbf372734105731afcd93e24cfd6"
+        },
+        {
+          "path": "labels.ts",
+          "content": "export function persistNoteTextLabel(text: string): string {\n  return 'Persist note text: ' + text;\n}\n",
+          "sha256": "514fa842cd4f381475fd8d36a2f548d16ec9b3789135e1b403a122ddb6a82e85"
+        },
+        {
+          "path": "store.test.ts",
+          "content": "import {saveNote} from './store';\n\nexport function testNoteTextIsNormalizedBeforeStore(): void {\n  if (saveNote('unused.txt', ' note ', false) !== 'note') throw new Error('not normalized');\n}\n",
+          "sha256": "e2fdc3dc2438112151d45251e93ebb8eec091ef1eed1695b88f9dcf454a24036"
+        },
+        {
+          "path": "labels.test.ts",
+          "content": "import {persistNoteTextLabel} from './labels';\n\nexport function testSaveNoteLabel(): void {\n  if (!persistNoteTextLabel('note').startsWith('Persist')) throw new Error('label');\n}\n",
+          "sha256": "147f2f87a7f27d33ed1b402a896ea2fbd6e271cc2ca037b2c50deaba480fc90d"
+        }
+      ],
+      "locations": {
+        "saveCommand": {
+          "path": "commands.ts",
+          "startLine": 3,
+          "endLine": 5
+        },
+        "previewCommand": {
+          "path": "commands.ts",
+          "startLine": 7,
+          "endLine": 9
+        },
+        "saveNote": {
+          "path": "store.ts",
+          "startLine": 7,
+          "endLine": 13
+        },
+        "normalizeNote": {
+          "path": "store.ts",
+          "startLine": 3,
+          "endLine": 5
+        },
+        "writeCall": {
+          "path": "store.ts",
+          "startLine": 10,
+          "endLine": 10
+        },
+        "decoy": {
+          "path": "labels.ts",
+          "startLine": 1,
+          "endLine": 3
+        },
+        "directTest": {
+          "path": "store.test.ts",
+          "startLine": 3,
+          "endLine": 5
+        },
+        "nameOnlyTest": {
+          "path": "labels.test.ts",
+          "startLine": 3,
+          "endLine": 5
+        }
+      },
+      "edit": {
+        "path": "store.ts",
+        "find": "  if (persist) {",
+        "replace": "  if (persist && normalized !== '') {"
+      }
+    },
+    "javascript": {
+      "projectFiles": [
+        {
+          "path": "tsconfig.json",
+          "content": "{\"compilerOptions\": {\"strict\": true, \"noEmit\": true, \"module\": \"nodenext\", \"allowJs\": true, \"checkJs\": true}, \"include\": [\"*.js\"]}\n",
+          "sha256": "7d88e33abf46badf3ce42b4d6754fc6dc3670baa083a7b064b7aae4be8cc28eb"
+        }
+      ],
+      "sources": [
+        {
+          "path": "store.js",
+          "content": "import {writeFileSync} from 'node:fs';\n\nexport function normalizeNote(text) {\n  return text.trim();\n}\n\nexport function saveNote(path, text, persist) {\n  const normalized = normalizeNote(text);\n  if (persist) {\n    writeFileSync(path, normalized);\n  }\n  return normalized;\n}\n",
+          "sha256": "36373dbe1f50f3620ce0cb3451c4bdbbe89264ab20b9f953dc53638b1b813e4f"
+        },
+        {
+          "path": "commands.js",
+          "content": "import {saveNote} from './store.js';\n\nexport function saveCommand(path, text) {\n  return saveNote(path, text, true);\n}\n\nexport function previewCommand(path, text) {\n  return saveNote(path, text, false);\n}\n",
+          "sha256": "41df87599ede07c0fe23113cec3e3e685da54a367161f63273d9fa747092a389"
+        },
+        {
+          "path": "labels.js",
+          "content": "export function persistNoteTextLabel(text) {\n  return 'Persist note text: ' + text;\n}\n",
+          "sha256": "fdb6bab2f8f443ee4e43df42f82f6b5c2c0e4f924e0dd34529ae33a722ae4c41"
+        },
+        {
+          "path": "store.test.js",
+          "content": "import {saveNote} from './store.js';\n\nexport function testNoteTextIsNormalizedBeforeStore() {\n  if (saveNote('unused.txt', ' note ', false) !== 'note') throw new Error('not normalized');\n}\n",
+          "sha256": "c60fbcd5a68ea0cf54a5e2a9a8f6b15fd1a52ce1bccf12557982c6c17a5a3495"
+        },
+        {
+          "path": "labels.test.js",
+          "content": "import {persistNoteTextLabel} from './labels.js';\n\nexport function testSaveNoteLabel() {\n  if (!persistNoteTextLabel('note').startsWith('Persist')) throw new Error('label');\n}\n",
+          "sha256": "78e16c8b531f3cbf414f5ca5618274af86ca1886abbd173c747eee4c47f8c5c3"
+        }
+      ],
+      "locations": {
+        "saveCommand": {
+          "path": "commands.js",
+          "startLine": 3,
+          "endLine": 5
+        },
+        "previewCommand": {
+          "path": "commands.js",
+          "startLine": 7,
+          "endLine": 9
+        },
+        "saveNote": {
+          "path": "store.js",
+          "startLine": 7,
+          "endLine": 13
+        },
+        "normalizeNote": {
+          "path": "store.js",
+          "startLine": 3,
+          "endLine": 5
+        },
+        "writeCall": {
+          "path": "store.js",
+          "startLine": 10,
+          "endLine": 10
+        },
+        "decoy": {
+          "path": "labels.js",
+          "startLine": 1,
+          "endLine": 3
+        },
+        "directTest": {
+          "path": "store.test.js",
+          "startLine": 3,
+          "endLine": 5
+        },
+        "nameOnlyTest": {
+          "path": "labels.test.js",
+          "startLine": 3,
+          "endLine": 5
+        }
+      },
+      "edit": {
+        "path": "store.js",
+        "find": "  if (persist) {",
+        "replace": "  if (persist && normalized !== '') {"
+      }
+    },
+    "python": {
+      "projectFiles": [],
+      "sources": [
+        {
+          "path": "store.py",
+          "content": "def normalize_note(text):\n    return text.strip()\n\n\ndef save_note(path, text, persist):\n    normalized = normalize_note(text)\n    if persist:\n        with open(path, \"w\") as handle:\n            handle.write(normalized)\n    return normalized\n",
+          "sha256": "5fddbd626229b9117df1ffb2b5e855f8fdc15606443c3e0872c034caa7b1ee9c"
+        },
+        {
+          "path": "commands.py",
+          "content": "from store import save_note\n\n\ndef save_command(path, text):\n    return save_note(path, text, True)\n\n\ndef preview_command(path, text):\n    return save_note(path, text, False)\n",
+          "sha256": "abaccb4d4de6f00d5fb3ca8db3c30c0af7dff9a79e64f03193d81f51e8985113"
+        },
+        {
+          "path": "labels.py",
+          "content": "def persist_note_text_label(text):\n    return \"Persist note text: \" + text\n",
+          "sha256": "d73f1d6e724174ea4579a2e9dad76c23f82ebb7516d8a5d13928b469560641d3"
+        },
+        {
+          "path": "test_store.py",
+          "content": "from store import save_note\n\n\ndef test_note_text_is_normalized_before_store():\n    assert save_note(\"unused.txt\", \" note \", False) == \"note\"\n",
+          "sha256": "0c7b47399a5294b2096b6d34a60fd87ece8cbd93c67724bd435f85595d31e27f"
+        },
+        {
+          "path": "test_labels.py",
+          "content": "from labels import persist_note_text_label\n\n\ndef test_save_note_label():\n    assert persist_note_text_label(\"note\").startswith(\"Persist\")\n",
+          "sha256": "7ddb22fde52fd448b910bc8e628034ec405ebca90c4748a71fc3f5060e144b72"
+        }
+      ],
+      "locations": {
+        "saveCommand": {
+          "path": "commands.py",
+          "startLine": 4,
+          "endLine": 5
+        },
+        "previewCommand": {
+          "path": "commands.py",
+          "startLine": 8,
+          "endLine": 9
+        },
+        "saveNote": {
+          "path": "store.py",
+          "startLine": 5,
+          "endLine": 10
+        },
+        "normalizeNote": {
+          "path": "store.py",
+          "startLine": 1,
+          "endLine": 2
+        },
+        "writeCall": {
+          "path": "store.py",
+          "startLine": 9,
+          "endLine": 9
+        },
+        "decoy": {
+          "path": "labels.py",
+          "startLine": 1,
+          "endLine": 2
+        },
+        "directTest": {
+          "path": "test_store.py",
+          "startLine": 4,
+          "endLine": 5
+        },
+        "nameOnlyTest": {
+          "path": "test_labels.py",
+          "startLine": 4,
+          "endLine": 5
+        }
+      },
+      "edit": {
+        "path": "store.py",
+        "find": "    if persist:",
+        "replace": "    if persist and normalized:"
+      }
+    },
+    "go": {
+      "projectFiles": [
+        {
+          "path": "go.mod",
+          "content": "module example.test/notes\n\ngo 1.27.0\n",
+          "sha256": "6a52fc4c6781a5dbec0554dfa1fa6705a25b15fb17d5d9a63aba1abe89519ab4"
+        }
+      ],
+      "sources": [
+        {
+          "path": "store.go",
+          "content": "package notes\n\nimport (\n\t\"os\"\n\t\"strings\"\n)\n\nfunc NormalizeNote(text string) string {\n\treturn strings.TrimSpace(text)\n}\n\nfunc SaveNote(path string, text string, persist bool) (string, error) {\n\tnormalized := NormalizeNote(text)\n\tif persist {\n\t\tif err := os.WriteFile(path, []byte(normalized), 0o600); err != nil {\n\t\t\treturn \"\", err\n\t\t}\n\t}\n\treturn normalized, nil\n}\n",
+          "sha256": "2f1299f9b86f5fac60f86cb628b80902f0fecc46c2ed87924bec1c180fbf5a92"
+        },
+        {
+          "path": "commands.go",
+          "content": "package notes\n\nfunc SaveCommand(path string, text string) (string, error) {\n\treturn SaveNote(path, text, true)\n}\n\nfunc PreviewCommand(path string, text string) (string, error) {\n\treturn SaveNote(path, text, false)\n}\n",
+          "sha256": "9349c82e11f5b444003056a43af8226c763673583bc26c5d2e63df7a1b725dc4"
+        },
+        {
+          "path": "labels.go",
+          "content": "package notes\n\nfunc PersistNoteTextLabel(text string) string {\n\treturn \"Persist note text: \" + text\n}\n",
+          "sha256": "acf608190229b7deb6089592d55157f22ded421e6e5bbfdfce813884564f6dc3"
+        },
+        {
+          "path": "store_test.go",
+          "content": "package notes\n\nimport \"testing\"\n\nfunc TestNoteTextIsNormalizedBeforeStore(t *testing.T) {\n\tnormalized, err := SaveNote(\"unused.txt\", \" note \", false)\n\tif err != nil || normalized != \"note\" {\n\t\tt.Fatal(\"not normalized\")\n\t}\n}\n",
+          "sha256": "d7642bc7c34eba7fc47d185406f8568ceadaa20ed9e9dea3e8005e3612a960d7"
+        },
+        {
+          "path": "labels_test.go",
+          "content": "package notes\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestSaveNoteLabel(t *testing.T) {\n\tif !strings.HasPrefix(PersistNoteTextLabel(\"note\"), \"Persist\") {\n\t\tt.Fatal(\"label\")\n\t}\n}\n",
+          "sha256": "3b65c769b0a335ec76491f61dd9869ea8b7e18c887a59e6f625e81f125453f5c"
+        }
+      ],
+      "locations": {
+        "saveCommand": {
+          "path": "commands.go",
+          "startLine": 3,
+          "endLine": 5
+        },
+        "previewCommand": {
+          "path": "commands.go",
+          "startLine": 7,
+          "endLine": 9
+        },
+        "saveNote": {
+          "path": "store.go",
+          "startLine": 12,
+          "endLine": 20
+        },
+        "normalizeNote": {
+          "path": "store.go",
+          "startLine": 8,
+          "endLine": 10
+        },
+        "writeCall": {
+          "path": "store.go",
+          "startLine": 15,
+          "endLine": 15
+        },
+        "decoy": {
+          "path": "labels.go",
+          "startLine": 3,
+          "endLine": 5
+        },
+        "directTest": {
+          "path": "store_test.go",
+          "startLine": 5,
+          "endLine": 10
+        },
+        "nameOnlyTest": {
+          "path": "labels_test.go",
+          "startLine": 8,
+          "endLine": 12
+        }
+      },
+      "edit": {
+        "path": "store.go",
+        "find": "\tif persist {",
+        "replace": "\tif persist && normalized != \"\" {"
+      }
+    },
+    "rust": {
+      "projectFiles": [
+        {
+          "path": "Cargo.toml",
+          "content": "[package]\nname = \"notes\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+          "sha256": "b3f39c4563e56e36b1ae643c1cf93c9e9e1f40bcccf00d0dbdc8a58cb997806b"
+        },
+        {
+          "path": "Cargo.lock",
+          "content": "version = 4\n[[package]]\nname = \"notes\"\nversion = \"0.1.0\"\n",
+          "sha256": "aae99dc4254bf9538bce5c7cca8ae9dd8830ea1887b4ae87256826a5c87a5d27"
+        }
+      ],
+      "sources": [
+        {
+          "path": "src/lib.rs",
+          "content": "pub mod commands;\npub mod labels;\npub mod store;\n",
+          "sha256": "86999882553c570c429c4d67bd335e54fa958efff07ec6a5345d6e5bef7bdc02"
+        },
+        {
+          "path": "src/store.rs",
+          "content": "use std::fs;\n\npub fn normalize_note(text: &str) -> String {\n    text.trim().to_string()\n}\n\npub fn save_note(path: &str, text: &str, persist: bool) -> std::io::Result<String> {\n    let normalized = normalize_note(text);\n    if persist {\n        fs::write(path, &normalized)?;\n    }\n    Ok(normalized)\n}\n",
+          "sha256": "70d512546d6fb739082ce7aba5319785fa4803bd18ebab46e455df430a04f30b"
+        },
+        {
+          "path": "src/commands.rs",
+          "content": "use crate::store::save_note;\n\npub fn save_command(path: &str, text: &str) -> std::io::Result<String> {\n    save_note(path, text, true)\n}\n\npub fn preview_command(path: &str, text: &str) -> std::io::Result<String> {\n    save_note(path, text, false)\n}\n",
+          "sha256": "6b52ed9c7e0d33471087891c9773c7fe0740e103fd6162321539bd7cc7699f82"
+        },
+        {
+          "path": "src/labels.rs",
+          "content": "pub fn persist_note_text_label(text: &str) -> String {\n    format!(\"Persist note text: {}\", text)\n}\n",
+          "sha256": "e969a9749abb146bbc4b0e925f1b3ce0bbe5d12a588ae75cc1c6e810abc324ca"
+        },
+        {
+          "path": "tests/store_test.rs",
+          "content": "use notes::store::save_note;\n\n#[test]\nfn note_text_is_normalized_before_store() {\n    assert_eq!(save_note(\"unused.txt\", \" note \", false).unwrap(), \"note\");\n}\n",
+          "sha256": "62421f340d9094904961a806cdaa178614068572d2c15b9f7ccb06b18cb2a3ae"
+        },
+        {
+          "path": "tests/labels_test.rs",
+          "content": "use notes::labels::persist_note_text_label;\n\n#[test]\nfn save_note_label() {\n    assert!(persist_note_text_label(\"note\").starts_with(\"Persist\"));\n}\n",
+          "sha256": "39f90f9d4961384660873d40a8c7387885b94c67296a801e1a470a9290d9439f"
+        }
+      ],
+      "locations": {
+        "saveCommand": {
+          "path": "src/commands.rs",
+          "startLine": 3,
+          "endLine": 5
+        },
+        "previewCommand": {
+          "path": "src/commands.rs",
+          "startLine": 7,
+          "endLine": 9
+        },
+        "saveNote": {
+          "path": "src/store.rs",
+          "startLine": 7,
+          "endLine": 13
+        },
+        "normalizeNote": {
+          "path": "src/store.rs",
+          "startLine": 3,
+          "endLine": 5
+        },
+        "writeCall": {
+          "path": "src/store.rs",
+          "startLine": 10,
+          "endLine": 10
+        },
+        "decoy": {
+          "path": "src/labels.rs",
+          "startLine": 1,
+          "endLine": 3
+        },
+        "directTest": {
+          "path": "tests/store_test.rs",
+          "startLine": 4,
+          "endLine": 6
+        },
+        "nameOnlyTest": {
+          "path": "tests/labels_test.rs",
+          "startLine": 4,
+          "endLine": 6
+        }
+      },
+      "edit": {
+        "path": "src/store.rs",
+        "find": "    if persist {",
+        "replace": "    if persist && !normalized.is_empty() {"
+      }
+    },
+    "java": {
+      "projectFiles": [
+        {
+          "path": "pom.xml",
+          "content": "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><groupId>example</groupId><artifactId>notes</artifactId><version>1.0</version><properties><maven.compiler.source>21</maven.compiler.source><maven.compiler.target>21</maven.compiler.target></properties></project>\n",
+          "sha256": "16f9b54dc26c3c191d9c293a682d9aaa99f87438f58d8759cb3475b5c83ea4b8"
+        }
+      ],
+      "sources": [
+        {
+          "path": "src/main/java/notes/Store.java",
+          "content": "package notes;\n\nimport java.io.IOException;\nimport java.nio.file.Files;\nimport java.nio.file.Path;\n\npublic final class Store {\n  public static String normalizeNote(String text) {\n    return text.strip();\n  }\n\n  public static String saveNote(String path, String text, boolean persist) throws IOException {\n    String normalized = normalizeNote(text);\n    if (persist) {\n      Files.writeString(Path.of(path), normalized);\n    }\n    return normalized;\n  }\n}\n",
+          "sha256": "179230f24849cd782dc65f39aa49a42ca6eb974734eec4d227135d0d908aff61"
+        },
+        {
+          "path": "src/main/java/notes/Commands.java",
+          "content": "package notes;\n\nimport java.io.IOException;\n\npublic final class Commands {\n  public static String saveCommand(String path, String text) throws IOException {\n    return Store.saveNote(path, text, true);\n  }\n\n  public static String previewCommand(String path, String text) throws IOException {\n    return Store.saveNote(path, text, false);\n  }\n}\n",
+          "sha256": "b738e9ebfb91414663e53dcbe4110e56de7d44d4e90e999102966f868736c623"
+        },
+        {
+          "path": "src/main/java/notes/Labels.java",
+          "content": "package notes;\n\npublic final class Labels {\n  public static String persistNoteTextLabel(String text) {\n    return \"Persist note text: \" + text;\n  }\n}\n",
+          "sha256": "8585c80403b511f2c5a7e9c9b0f75e679a7a45add1b422527e9c17c29de5d93f"
+        },
+        {
+          "path": "src/test/java/notes/StoreTest.java",
+          "content": "package notes;\n\nimport java.io.IOException;\n\npublic final class StoreTest {\n  void testNoteTextIsNormalizedBeforeStore() throws IOException {\n    if (!Store.saveNote(\"unused.txt\", \" note \", false).equals(\"note\")) throw new AssertionError(\"not normalized\");\n  }\n}\n",
+          "sha256": "a64542f0e74ad5892256b424c9dd5bc2b83eda9565cab8229e149004414236fc"
+        },
+        {
+          "path": "src/test/java/notes/LabelsTest.java",
+          "content": "package notes;\n\npublic final class LabelsTest {\n  void testSaveNoteLabel() {\n    if (!Labels.persistNoteTextLabel(\"note\").startsWith(\"Persist\")) throw new AssertionError(\"label\");\n  }\n}\n",
+          "sha256": "27f9b122f8802073504e6c8930b93aca4ce79b73c9ca17cea1e7d56a2d01adb1"
+        }
+      ],
+      "locations": {
+        "saveCommand": {
+          "path": "src/main/java/notes/Commands.java",
+          "startLine": 6,
+          "endLine": 8
+        },
+        "previewCommand": {
+          "path": "src/main/java/notes/Commands.java",
+          "startLine": 10,
+          "endLine": 12
+        },
+        "saveNote": {
+          "path": "src/main/java/notes/Store.java",
+          "startLine": 12,
+          "endLine": 18
+        },
+        "normalizeNote": {
+          "path": "src/main/java/notes/Store.java",
+          "startLine": 8,
+          "endLine": 10
+        },
+        "writeCall": {
+          "path": "src/main/java/notes/Store.java",
+          "startLine": 15,
+          "endLine": 15
+        },
+        "decoy": {
+          "path": "src/main/java/notes/Labels.java",
+          "startLine": 4,
+          "endLine": 6
+        },
+        "directTest": {
+          "path": "src/test/java/notes/StoreTest.java",
+          "startLine": 6,
+          "endLine": 8
+        },
+        "nameOnlyTest": {
+          "path": "src/test/java/notes/LabelsTest.java",
+          "startLine": 4,
+          "endLine": 6
+        }
+      },
+      "edit": {
+        "path": "src/main/java/notes/Store.java",
+        "find": "    if (persist) {",
+        "replace": "    if (persist && !normalized.isEmpty()) {"
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "N1",
+      "scenarioIds": ["GNAS01", "GNAS04", "GNAS15"],
+      "title": "Entrypoint, conditional write and direct test in one answer",
+      "run": {
+        "task": "How does the save command reach the stored note file?",
+        "codeRefs": [],
+        "budgetTokens": 1500,
+        "providerState": "branch"
+      },
+      "oracle": {
+        "roles": {
+          "entrypoint": ["saveCommand", "previewCommand"],
+          "implementation": ["saveNote"],
+          "effects": ["writeCall"],
+          "tests": ["directTest"]
+        },
+        "required": ["entrypoint", "implementation", "effects", "tests"],
+        "allEntrypoints": ["saveCommand", "previewCommand"]
+      }
+    },
+    {
+      "id": "N2",
+      "scenarioIds": ["GNAS05"],
+      "title": "An explicit anchor wins over a more text-similar symbol",
+      "run": {
+        "task": "How is the persist note text label built?",
+        "codeRefs": [
+          {
+            "location": "saveCommand",
+            "ref": "path"
+          }
+        ],
+        "budgetTokens": 1500,
+        "providerState": "branch"
+      },
+      "oracle": {
+        "roles": {
+          "entrypoint": ["saveCommand", "previewCommand"],
+          "implementation": ["saveNote", "saveCommand", "previewCommand"]
+        },
+        "required": ["implementation"],
+        "forbidden": ["decoy"]
+      }
+    },
+    {
+      "id": "N3",
+      "scenarioIds": ["GNAS03"],
+      "title": "The direct test ranks before a test that only shares the name",
+      "run": {
+        "task": "Which tests exercise saveNote?",
+        "codeRefs": [],
+        "budgetTokens": 1500,
+        "providerState": "branch"
+      },
+      "oracle": {
+        "roles": {
+          "tests": ["directTest", "nameOnlyTest"]
+        },
+        "required": ["tests"],
+        "first": {
+          "tests": "directTest"
+        }
+      }
+    },
+    {
+      "id": "N4-not-running",
+      "scenarioIds": ["GNAS09"],
+      "title": "Structural route with the provider not running",
+      "run": {
+        "task": "How does the save command reach the stored note file?",
+        "codeRefs": [],
+        "budgetTokens": 1500,
+        "providerState": "not-running"
+      },
+      "oracle": {
+        "roles": {
+          "entrypoint": ["saveCommand", "previewCommand"],
+          "implementation": ["saveNote"],
+          "effects": ["writeCall"],
+          "tests": ["directTest"]
+        },
+        "required": ["implementation", "effects"],
+        "gaps": ["semantic-provider-not-running"]
+      }
+    },
+    {
+      "id": "N4-disabled",
+      "scenarioIds": ["GNAS09"],
+      "title": "Structural route with the semantic profile disabled",
+      "run": {
+        "task": "How does the save command reach the stored note file?",
+        "codeRefs": [],
+        "budgetTokens": 1500,
+        "providerState": "disabled"
+      },
+      "oracle": {
+        "roles": {
+          "entrypoint": ["saveCommand", "previewCommand"],
+          "implementation": ["saveNote"],
+          "effects": ["writeCall"],
+          "tests": ["directTest"]
+        },
+        "required": ["implementation", "effects"],
+        "gaps": ["semantic-unavailable"]
+      }
+    },
+    {
+      "id": "N5-800",
+      "scenarioIds": ["GNAS11"],
+      "title": "The 800-token budget holds",
+      "run": {
+        "task": "How does the save command reach the stored note file?",
+        "codeRefs": [],
+        "budgetTokens": 800,
+        "providerState": "branch"
+      },
+      "oracle": {
+        "roles": {
+          "entrypoint": ["saveCommand", "previewCommand"],
+          "implementation": ["saveNote"],
+          "effects": ["writeCall"],
+          "tests": ["directTest"]
+        },
+        "required": ["implementation"],
+        "budget": true
+      }
+    },
+    {
+      "id": "N5-1500",
+      "scenarioIds": ["GNAS11"],
+      "title": "The 1500-token budget holds",
+      "run": {
+        "task": "How does the save command reach the stored note file?",
+        "codeRefs": [],
+        "budgetTokens": 1500,
+        "providerState": "branch"
+      },
+      "oracle": {
+        "roles": {
+          "entrypoint": ["saveCommand", "previewCommand"],
+          "implementation": ["saveNote"],
+          "effects": ["writeCall"],
+          "tests": ["directTest"]
+        },
+        "required": ["implementation"],
+        "budget": true
+      }
+    },
+    {
+      "id": "N6",
+      "scenarioIds": ["GNAS12", "GNAS17"],
+      "title": "A follow-up gives a delta on unchanged source and refuses replay after an edit",
+      "run": {
+        "task": "How does the save command reach the stored note file?",
+        "codeRefs": [],
+        "budgetTokens": 1500,
+        "providerState": "branch",
+        "steps": [
+          {
+            "kind": "navigate"
+          },
+          {
+            "kind": "follow-up"
+          },
+          {
+            "kind": "edit"
+          },
+          {
+            "kind": "follow-up"
+          }
+        ]
+      },
+      "oracle": {
+        "roles": {
+          "implementation": ["saveNote"],
+          "effects": ["writeCall"]
+        },
+        "required": ["effects"],
+        "followUps": [["unchanged"], ["invalidated", "changed"]]
+      }
+    },
+    {
+      "id": "N7-empty",
+      "scenarioIds": ["GNAS13"],
+      "title": "A task with no matching code claims no route",
+      "run": {
+        "task": "How is the invoice tax rate rounded for refunds?",
+        "codeRefs": [],
+        "budgetTokens": 1500,
+        "providerState": "branch"
+      },
+      "oracle": {
+        "roles": {},
+        "required": [],
+        "outcomes": ["empty", "unresolved", "partial", "unavailable"],
+        "noSupportedRoles": true
+      }
+    },
+    {
+      "id": "N7-stale",
+      "scenarioIds": ["GNAS13"],
+      "title": "An edit after indexing gives a stale-graph gap",
+      "run": {
+        "task": "How does the save command reach the stored note file?",
+        "codeRefs": [],
+        "budgetTokens": 1500,
+        "providerState": "branch",
+        "steps": [
+          {
+            "kind": "edit"
+          },
+          {
+            "kind": "navigate"
+          }
+        ]
+      },
+      "oracle": {
+        "roles": {
+          "entrypoint": ["saveCommand", "previewCommand"],
+          "implementation": ["saveNote"],
+          "effects": ["writeCall"],
+          "tests": ["directTest"]
+        },
+        "required": [],
+        "anyGaps": ["navigation-graph-stale", "navigation-graph-deferred"]
+      }
+    },
+    {
+      "id": "N8",
+      "scenarioIds": ["GNAS16"],
+      "title": "CLI and MCP give byte-equal text for identical evidence (semantic step disabled, so evidence cannot differ)",
+      "run": {
+        "task": "How does the save command reach the stored note file?",
+        "codeRefs": [],
+        "budgetTokens": 1500,
+        "providerState": "disabled",
+        "parity": true
+      },
+      "oracle": {
+        "roles": {},
+        "required": [],
+        "parity": true
+      }
+    },
+    {
+      "id": "N10",
+      "scenarioIds": ["GNAS01"],
+      "title": "A test file that calls the implementation is not the implementation",
+      "run": {
+        "task": "Where is the note text normalized before it is stored?",
+        "codeRefs": [],
+        "budgetTokens": 1500,
+        "providerState": "branch"
+      },
+      "oracle": {
+        "roles": {
+          "implementation": ["normalizeNote", "saveNote"],
+          "tests": ["directTest", "nameOnlyTest"]
+        },
+        "required": ["implementation"],
+        "forbiddenByRole": {
+          "implementation": ["directTest", "nameOnlyTest"]
+        }
+      }
+    }
+  ]
+}

@@ -1452,17 +1452,19 @@ describe('SystemInfo process identity', () => {
                       'darwin',
                       timedOutEnvironment,
                       withoutTelemetrySessionEnvironment,
-                      350,
+                      1_500,
                       join(fixture.root, 'ps'),
                     ),
                   ),
                   {concurrency: 'unbounded'},
                 );
                 const timedOutElapsed = (yield* Clock.currentTimeMillis) - timedOutStartedAt;
-                const timedOutProcessIds = yield* waitForRecordedProcessIds(timedOutProcessIdsPath, 4, 1_000);
+                const timedOutProcessIds = yield* waitForRecordedProcessIds(timedOutProcessIdsPath, 4, 3_000);
 
                 expect(identities).toEqual([undefined, undefined, undefined, undefined]);
-                expect(timedOutElapsed).toBeLessThan(2_000);
+                // A loaded Intel runner can need more than 350 ms to start four shells; four serial 1.5 s probes
+                // would take 6 s, so this bound still proves they run concurrently.
+                expect(timedOutElapsed).toBeLessThan(4_000);
                 expect(new Set(timedOutProcessIds).size).toBe(4);
                 yield* Effect.forEach(timedOutProcessIds, processId => waitForProcessExit(processId, 2_000), {
                   concurrency: 'unbounded',

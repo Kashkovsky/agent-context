@@ -335,6 +335,7 @@ esac
         USER: 'standalone-installer-e2e',
         USERPROFILE: userHome,
       };
+      // Each refused install first downloads the full release artifact; a slow Intel runner needed more than 60 s.
       const stableWinnerFailure = await execute(
         'sh',
         [join(process.cwd(), 'scripts', 'install.sh'), '--beta', '--no-start'],
@@ -345,7 +346,7 @@ esac
             THREADNOTE_RELEASE_DOWNLOAD_ROOT: `http://127.0.0.1:${server.port}/selection`,
             THREADNOTE_RELEASE_SOURCE: `http://127.0.0.1:${server.port}/stable-winner-releases`,
           },
-          timeout: 60_000,
+          timeout: 180_000,
         },
       ).catch((cause: unknown) => cause);
       expect(String(childProcessOutput(stableWinnerFailure, 'stdout'))).toContain('Downloading Threadnote 9.0.0');
@@ -358,7 +359,7 @@ esac
           THREADNOTE_INSTALL_ROOT: join(root, 'stable-only-install'),
           THREADNOTE_RELEASE_DOWNLOAD_ROOT: `http://127.0.0.1:${server.port}/selection`,
         },
-        timeout: 60_000,
+        timeout: 180_000,
       }).catch((cause: unknown) => cause);
       expect(String(childProcessOutput(stableOnlyFailure, 'stdout'))).toContain('Downloading Threadnote 4.1.1');
       expect(String(childProcessOutput(stableOnlyFailure, 'stderr'))).toContain(
@@ -368,7 +369,7 @@ esac
         const requestsBefore = assetRequests.length;
         const failure = await execute('sh', [join(process.cwd(), 'scripts', 'install.sh'), '--no-start'], {
           env: {...installEnvironment, THREADNOTE_VERSION: rejectedVersion},
-          timeout: 60_000,
+          timeout: 180_000,
         }).catch((cause: unknown) => cause);
         expect(String(childProcessOutput(failure, 'stderr'))).toContain(
           `Threadnote ${rejectedVersion} is not a published immutable release.`,
@@ -381,7 +382,7 @@ esac
           THREADNOTE_RELEASE_DOWNLOAD_ROOT: `http://127.0.0.1:${server.port}/missing-assets`,
           THREADNOTE_VERSION: packageManifest.version,
         },
-        timeout: 60_000,
+        timeout: 180_000,
       }).catch((cause: unknown) => cause);
       expect(String(childProcessOutput(exactFailure, 'stdout'))).toContain(
         `Downloading Threadnote ${packageManifest.version}`,
@@ -397,7 +398,7 @@ esac
             THREADNOTE_RELEASE_DOWNLOAD_ROOT: `http://127.0.0.1:${server.port}/${unsafeFixture.route}`,
             THREADNOTE_VERSION: packageManifest.version,
           },
-          timeout: 60_000,
+          timeout: 180_000,
         }).catch((cause: unknown) => cause);
         expect(
           `${String(childProcessOutput(unsafeFailure, 'stdout'))}${String(

@@ -7,6 +7,7 @@ import {platformPathFor, SystemInfo} from '@threadnote/platform/system';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {ScriptCommandExecutorLayer, ScriptSystemInfoLayer} from './effect/system-layer.js';
 import {provideScriptLayer} from './effect/errors.js';
+import {NATIVE_TYPESCRIPT_STAGING_DEFERRED_ENV} from './native-typescript-staging.js';
 import {auditNativeReaderBinary, nativeReaderGit, type CompilerLibgccProvider} from './native-vector-reader-payload.js';
 import {
   NATIVE_INFERENCE_BUNDLE_SHA256,
@@ -765,6 +766,11 @@ export const assembleNativeInference = Effect.fn('assembleNativeInference')(func
       path.join(isolatedPackage, 'llama', 'lastBuild.json'),
       path.join(options.distributionRoot, 'llama', 'lastBuild.json'),
     );
+    // Source-built binaries carry the cloned llama.cpp notice beside the node-llama-cpp one.
+    yield* filesystem.copyFile(
+      path.join(isolatedPackage, 'llama', 'llama.cpp', 'LICENSE'),
+      path.join(options.distributionRoot, 'runtime', 'LLAMA-CPP-LICENSE'),
+    );
   }
   const audits: Record<string, string> = {};
   for (const file of yield* nativeInferenceInventory(options.distributionRoot)) {
@@ -848,27 +854,32 @@ export const nativeContainerCheckoutRoot = Effect.fn('nativeInference.checkoutRo
   return path.resolve(yield* fs.realPath(root));
 });
 
-export const runGnuBuildContainer = Effect.fn('nativeInference.gnuContainer')(function* (
-  root: string,
-  command: readonly string[],
-) {
-  const fs = yield* FileSystem.FileSystem;
-  if (process.platform !== 'linux' || (process.arch !== 'x64' && process.arch !== 'arm64'))
-    throw new Error('GNU CI builds require a native Linux host.');
-  const checkoutRoot = yield* nativeContainerCheckoutRoot(root);
-  const pins = GNU_PINS[process.arch];
-  const target = process.arch === 'x64' ? 'bun-linux-x64-baseline' : 'bun-linux-arm64';
-  const scratch = path.join(checkoutRoot, '.context', 'native-inference-container');
-  yield* fs.makeDirectory(scratch, {recursive: true});
-  const driver = path.join(scratch, 'run-gnu.mjs');
-  yield* fs.writeFileString(
-    driver,
-    `const child=Bun.spawn(${JSON.stringify(command)},{cwd:${JSON.stringify(checkoutRoot)},stdin:'inherit',stdout:'inherit',stderr:'inherit'});process.exitCode=await child.exited;`,
-  );
-  const quote = (value: string) => "'" + EffectString.replaceAll("'", "'\"'\"'")(value) + "'";
-  const bootstrap = `set -eu
+const shellQuote = (value: string) => "'" + EffectString.replaceAll("'", "'\"'\"'")(value) + "'";
+
+/** The host user that owns the bind-mounted checkout; the root build container hands its outputs back to it. */
+function runnerOwner(): string {
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+  if (uid === undefined || gid === undefined) throw new Error('GNU CI builds require a POSIX runner user.');
+  return `${uid}:${gid}`;
+}
+
+/** The root GNU container's script. Its exit trap returns the checkout to `runnerOwner` before reporting a failure. */
+export function gnuBuildContainerBootstrap(
+  pins: {readonly bun: string; readonly bunSha: string; readonly rust: string; readonly rustupSha: string},
+  checkoutRoot: string,
+  driver: string,
+  runnerOwner: string,
+): string {
+  if (!/^\d+:\d+$/u.test(runnerOwner)) throw new Error('The GNU container runner owner must be numeric uid:gid.');
+  const quote = shellQuote;
+  return `set -eu
 stage=bun-bootstrap
-trap 'status=$?; if [ "$status" -ne 0 ]; then printf "Native GNU container failed at %s (exit %s)\\n" "$stage" "$status" >&2; fi' 0
+checkout_root=${quote(checkoutRoot)}
+runner_owner=${runnerOwner}
+# The container runs as root (the pinned clang installs under /opt); on exit, success or failure, the bind-mounted
+# checkout and its build outputs return to the runner user, so host steps and native ownership checks see their owner.
+trap 'status=$?; chown -hRP -- "$runner_owner" "$checkout_root" || { printf "Native GNU container could not return the checkout to %s\\n" "$runner_owner" >&2; status=1; }; if [ "$status" -ne 0 ]; then printf "Native GNU container failed at %s (exit %s)\\n" "$stage" "$status" >&2; fi; exit "$status"' 0
 curl --fail --location --silent --show-error 'https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/${pins.bun}.zip' -o /tmp/bun.zip
 printf '${pins.bunSha}  /tmp/bun.zip\\n' | sha256sum -c -
 unzip -q /tmp/bun.zip -d /tmp/bun
@@ -889,6 +900,37 @@ bun install --frozen-lockfile
 stage=requested-command
 bun ${quote(driver)}
 `;
+}
+
+/**
+ * The manylinux2014 container's glibc 2.17 cannot start the subprocess that native TypeScript staging runs, so a
+ * reviewed-pin release defers it: the container never receives the payload, and its build records the pending staging
+ * that `scripts/stage-native-typescript-release.ts` completes on the host after ownership returns to the runner.
+ */
+export function gnuContainerTypeScriptArguments(environment: Readonly<NodeJS.ProcessEnv>): readonly string[] {
+  return environment.THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR
+    ? ['--env', `${NATIVE_TYPESCRIPT_STAGING_DEFERRED_ENV}=1`]
+    : [];
+}
+
+export const runGnuBuildContainer = Effect.fn('nativeInference.gnuContainer')(function* (
+  root: string,
+  command: readonly string[],
+) {
+  const fs = yield* FileSystem.FileSystem;
+  if (process.platform !== 'linux' || (process.arch !== 'x64' && process.arch !== 'arm64'))
+    throw new Error('GNU CI builds require a native Linux host.');
+  const checkoutRoot = yield* nativeContainerCheckoutRoot(root);
+  const pins = GNU_PINS[process.arch];
+  const target = process.arch === 'x64' ? 'bun-linux-x64-baseline' : 'bun-linux-arm64';
+  const scratch = path.join(checkoutRoot, '.context', 'native-inference-container');
+  yield* fs.makeDirectory(scratch, {recursive: true});
+  const driver = path.join(scratch, 'run-gnu.mjs');
+  yield* fs.writeFileString(
+    driver,
+    `const child=Bun.spawn(${JSON.stringify(command)},{cwd:${JSON.stringify(checkoutRoot)},stdin:'inherit',stdout:'inherit',stderr:'inherit'});process.exitCode=await child.exited;`,
+  );
+  const bootstrap = gnuBuildContainerBootstrap(pins, checkoutRoot, driver, runnerOwner());
   yield* runCommandEffect(
     'docker',
     [
@@ -897,6 +939,7 @@ bun ${quote(driver)}
       '--init',
       '--volume',
       `${checkoutRoot}:${checkoutRoot}`,
+      ...gnuContainerTypeScriptArguments(Bun.env),
       '--workdir',
       checkoutRoot,
       '--env',
@@ -916,7 +959,7 @@ bun ${quote(driver)}
 
 export const MUSL_BUILD_IMAGE =
   'alpine:3.17.10@sha256:8fc3dacfb6d69da8d44e42390de777e48577085db99aa4e4af35f483eb08b989';
-const MUSL_PINS = {
+export const MUSL_PINS = {
   x64: {
     arch: 'x86_64',
     rust: 'x86_64-unknown-linux-musl',
@@ -1014,6 +1057,14 @@ export const runMuslBuildContainer = Effect.fn('nativeInference.muslContainer')(
   const workflowArguments = options.workflowRuntime
     ? muslWorkflowRuntimeArguments(Bun.env, yield* prepareMuslWorkflowSeccomp(checkoutRoot, scratch))
     : [];
+  const payloadInput = options.workflowRuntime ? undefined : Bun.env.THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR;
+  const payload = payloadInput ? yield* fs.realPath(payloadInput) : undefined;
+  if (payload && (EffectString.includes(':')(payload) || (yield* fs.stat(payload)).type !== 'Directory'))
+    throw new Error('The musl TypeScript construction payload must be a valid bind-mount directory.');
+  const payloadMount = '/tmp/threadnote-native-typescript';
+  const typescriptArguments = payload
+    ? ['--volume', `${payload}:${payloadMount}:ro`, '--env', `THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR=${payloadMount}`]
+    : [];
   const driver = path.join(scratch, 'run.mjs');
   yield* fs.writeFileString(
     driver,
@@ -1074,7 +1125,11 @@ bwrap --unshare-net --die-with-parent --ro-bind / / --tmpfs ${shellRoot} --dev /
     : ''
 }stage=requested-command
 bun ${shellDriver}
-`;
+${
+  payload
+    ? `stage=typescript-package-ownership\nchown -hRP ${runnerOwner()} ${shellLiteral(path.join(checkoutRoot, 'dist', 'runtime', 'typescript'))}\n`
+    : ''
+}`;
   yield* runCommandEffect(
     'docker',
     [
@@ -1082,6 +1137,7 @@ bun ${shellDriver}
       '--rm',
       '--init',
       ...workflowArguments,
+      ...typescriptArguments,
       '--volume',
       `${checkoutRoot}:${checkoutRoot}`,
       '--workdir',

@@ -310,6 +310,23 @@ export const verifyNativeRetargetedBaseBinding = Effect.fn('workflowAutomation.c
   },
 );
 
+export const verifyNativeHistoricalDeliveryBase = (
+  repo: string,
+  comparisonRef: string,
+  delivery: NativeCycleDelivery,
+  retargeted: boolean,
+) =>
+  Effect.gen(function* () {
+    const pr = delivery.pr;
+    if (!pr) return;
+    if (retargeted) return yield* verifyNativeRetargetedBaseBinding(repo, comparisonRef, delivery);
+
+    const {baseRefBinding, ...unboundPr} = pr;
+    const rebound = yield* bindNativeCycleDeliveryBase(repo, comparisonRef, {...delivery, pr: unboundPr});
+    if (stableJson(rebound.pr?.baseRefBinding) !== stableJson(baseRefBinding))
+      return yield* fail('base-ref-unverified', 'The historical PR base no longer matches its canonical receipt.');
+  });
+
 /** Bind a monitor to a repository without requiring a workflow delivery receipt. */
 export const verifyNativePrRepository = Effect.fn('workflowAutomation.verifyPrRepository')(function* (
   repo: string,

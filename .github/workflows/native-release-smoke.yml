@@ -9,6 +9,11 @@ on:
       target:
         required: true
         type: string
+      native-asset-key:
+        # The caller's per-host asset job cache_key output; required on Linux GNU and macOS legs.
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -19,6 +24,8 @@ env:
 jobs:
   build:
     name: Build and qualify native release
+    needs: musl-native
+    if: ${{ !cancelled() && (!endsWith(inputs.target, '-musl') || needs.musl-native.result == 'success') }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     steps:
@@ -36,13 +43,71 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
+          # The Windows ARM64 image moved the workspace to D:, and a restored Bun cache misses C:\Users\runneradmin\.bun.
+          no-cache: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' }}
       - run: bun install --frozen-lockfile
+      - name: Observe Windows native process and primitive components
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          SEMANTIC_SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          New-Item -ItemType Directory -Force .context/semantic-platform | Out-Null
+          # Account-home identity evidence for the cold setup check: SIDs and ACL ownership only, no file contents.
+          $sid = [System.Security.Principal.SecurityIdentifier]
+          $accountHome = [ordered]@{
+            user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            profile = $env:USERPROFILE
+            resolvedProfile = (Get-Item -LiteralPath $env:USERPROFILE).FullName
+            owners = @($env:USERPROFILE, (Split-Path $env:USERPROFILE), ([System.IO.Path]::GetPathRoot($env:USERPROFILE))) | ForEach-Object { [ordered]@{ path = $_; owner = (Get-Acl -LiteralPath $_).GetOwner($sid).Value; protected = (Get-Acl -LiteralPath $_).AreAccessRulesProtected } }
+          }
+          $accountHome | ConvertTo-Json -Depth 4 | Tee-Object -FilePath .context/semantic-platform/windows-account-home.json
+          bun --eval 'import {mkdirSync,readFileSync,writeFileSync} from "node:fs"; import {createHash} from "node:crypto"; import {release} from "node:os";
+          const paths=["packages/platform/src/system.ts","packages/platform/src/writer-system/provider.ts","packages/platform/src/writer-system/provider-windows.ts","packages/platform/src/writer-system/windows-native.ts","packages/platform/src/writer-system/windows-files.ts","packages/platform/src/writer_system.ts","packages/platform/src/writer-system/windows-writer.ts","packages/platform/src/writer-system/writer-transaction.ts","packages/platform/test/writer-system/windows-writer.test.ts","packages/platform/test/writer-system/provider-process.test.ts","packages/platform/test/writer-system/windows-native.test.ts","apps/threadnote/test/unit/semantic-writer-process.test.ts","apps/threadnote/src/semantic/readiness_jobs.ts","apps/threadnote/test/unit/semantic-runtime.test.ts",".github/workflows/native-release-smoke.yml"];
+          writeFileSync(".context/semantic-platform/windows-source.json",JSON.stringify({version:1,scope:"native-component-observation",sourceCommit:Bun.env.SEMANTIC_SOURCE_COMMIT,os:process.platform,osBuild:release(),architecture:process.arch,bun:Bun.version,productionQualified:false,sourceHashes:Object.fromEntries(paths.map(path=>[path,createHash("sha256").update(readFileSync(path)).digest("hex")]))}));'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          bun --bun vitest run packages/platform/test/writer-system/provider-process.test.ts packages/platform/test/writer-system/windows-native.test.ts packages/platform/test/writer-system/windows-writer.test.ts apps/threadnote/test/unit/semantic-writer-process.test.ts --reporter=default --reporter=json --outputFile=.context/semantic-platform/windows-components.json 2>&1 | Tee-Object -FilePath .context/semantic-platform/windows-components.log
+          $semanticComponentExit = $LASTEXITCODE
+          bun --bun vitest run apps/threadnote/test/unit/semantic-runtime.test.ts -t 'keeps status and cancel responsive during real child hashing' --reporter=default --reporter=json --outputFile=.context/semantic-platform/windows-verifier.json 2>&1 | Tee-Object -FilePath .context/semantic-platform/windows-components.log -Append
+          $verifierExit = $LASTEXITCODE
+          $componentExit = if ($semanticComponentExit -ne 0) { $semanticComponentExit } else { $verifierExit }
+          @{ version = 1; scope = 'native-component-observation'; exitCode = $componentExit; verifierExitCode = $verifierExit; productionQualified = $false } | ConvertTo-Json | Set-Content .context/semantic-platform/windows-component-status.json
+          exit $componentExit
+      - name: Require native semantic platform capability
+        # Musl targets prove the native semantic platform in the musl-native job's own userspace.
+        # The Windows private writer is declared unsupported until it is qualified: on Windows this step requires that
+        # declaration (writer false, provider tree true) and records it. It never qualifies Windows.
+        if: ${{ !cancelled() && !endsWith(inputs.target, '-musl') }}
+        env:
+          EXPECTED_NATIVE_TARGET: ${{ inputs.target == 'linux-x64' && 'linux-x64-baseline' || inputs.target == 'windows-x64' && 'windows-x64-baseline' || inputs.target }}
+        run: >-
+          bun --eval 'import {runtimeNativePlatformTarget,runtimeNativePlatformSupport} from "@threadnote/platform/system";
+          import {mkdirSync,writeFileSync} from "node:fs";
+          const actual=runtimeNativePlatformTarget(),support=runtimeNativePlatformSupport();
+          mkdirSync(".context/semantic-platform",{recursive:true});
+          writeFileSync(".context/semantic-platform/native.json",JSON.stringify({actual,expected:Bun.env.EXPECTED_NATIVE_TARGET,support,productionQualified:false}));
+          if(actual!==Bun.env.EXPECTED_NATIVE_TARGET||support.writer!==(process.platform!=="win32")||!support.providerTree)throw new Error("Native semantic platform capability differs from its declaration; qualification blocked");'
       - name: Linux workflow prerequisites
         if: runner.os == 'Linux'
         run: |
+          # The image's Microsoft package source is not needed for these packages and can refuse requests (HTTP 403).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y ripgrep bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Verify private Linux temporary storage
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bun --eval 'import {mkdtempSync,realpathSync,appendFileSync,rmSync} from "node:fs";
+          import {runtimeOpenPrivateWriterDirectory,runtimeClosePrivateWriterDirectory} from "@threadnote/platform/system";
+          const root=realpathSync(mkdtempSync("/tmp/threadnote-ci-"));
+          try { const handle=runtimeOpenPrivateWriterDirectory(root); runtimeClosePrivateWriterDirectory(handle);
+          appendFileSync(Bun.env.GITHUB_ENV,"THREADNOTE_CI_TEST_TMPDIR="+root+"\nTMPDIR="+root+"\n");
+          console.log("Native private CI temporary storage proof passed; production qualification remains false"); }
+          catch { rmSync(root,{recursive:true}); throw new Error("Native private CI temporary storage proof failed"); }'
       - name: macOS workflow prerequisites
         if: runner.os == 'macOS'
         run: command -v rg || brew install ripgrep
@@ -63,6 +128,72 @@ jobs:
           bun --bun vitest run
           packages/workflow-automations/test/inventory.test.ts
           packages/workflow-automations/test/baseline.test.ts
+      - name: Provision the verified native TypeScript asset
+        # Windows constructs on its own runner image on a cache miss. Linux GNU and macOS restore the caller's asset.
+        # Musl targets run their platform tests in musl-native.
+        if: ${{ !endsWith(inputs.target, '-musl') }}
+        id: native-typescript
+        timeout-minutes: ${{ runner.os == 'Windows' && 60 || 15 }}
+        uses: ./.github/actions/native-typescript-asset
+        with:
+          restore-only: ${{ runner.os == 'Windows' && 'false' || 'true' }}
+          cache-key: ${{ inputs.native-asset-key }}
+      - name: Stage the prepared compiler under the private Windows account directory
+        if: runner.os == 'Windows'
+        id: windows-prepared
+        shell: pwsh
+        env:
+          PREPARED_NATIVE_TYPESCRIPT: ${{ steps.native-typescript.outputs.prepared }}
+        run: ./tools/ci/stage-windows-native-typescript.ps1 -Source $env:PREPARED_NATIVE_TYPESCRIPT -Name prepared
+      - name: Verify Windows native TypeScript in the source worker
+        if: runner.os == 'Windows'
+        env:
+          THREADNOTE_TYPESCRIPT_NATIVE_PREPARED_ASSET_DIR: ${{ steps.windows-prepared.outputs.destination }}
+          TEMP: ${{ steps.windows-prepared.outputs.root }}
+          TMP: ${{ steps.windows-prepared.outputs.root }}
+        run: >-
+          bun --bun vitest run apps/threadnote/test/unit/code-graph.parser-worker.test.ts
+          -t 'projects diagram source order in a real native worker'
+      - name: Semantic native ownership and safety components
+        if: ${{ !endsWith(inputs.target, '-musl') && runner.os != 'Windows' }}
+        run: >-
+          bun --bun vitest run
+          ${{ inputs.target == 'darwin-x64' && '--no-file-parallelism' || '' }}
+          packages/platform/test/system-stable-read.test.ts
+          packages/platform/test/writer-system/linux-acl.test.ts
+          packages/platform/test/writer-system/provider-process.test.ts
+          apps/threadnote/test/unit/semantic-runtime.test.ts
+          apps/threadnote/test/unit/semantic-writer-process.test.ts
+          apps/threadnote/test/unit/semantic-operations.test.ts
+          ${{ inputs.target != 'darwin-x64' && 'apps/threadnote/test/unit/semantic-mcp-cli.test.ts' || '' }}
+          apps/threadnote/test/unit/semantic-python.test.ts
+          apps/threadnote/test/unit/semantic-go-rust.test.ts
+          apps/threadnote/test/unit/semantic-java-preparation.test.ts
+          --reporter=default --reporter=json --outputFile=.context/semantic-platform/components.json
+      - name: Semantic native platform components
+        # Windows semantic provider cells are not qualified, and the application semantic suites assume POSIX paths;
+        # Windows runs only the platform ownership and safety tests until Windows semantic support is planned.
+        if: runner.os == 'Windows'
+        run: >-
+          bun --bun vitest run
+          packages/platform/test/system-stable-read.test.ts
+          packages/platform/test/writer-system/linux-acl.test.ts
+          packages/platform/test/writer-system/provider-process.test.ts
+          --reporter=default --reporter=json --outputFile=.context/semantic-platform/components.json
+      - name: Darwin signed native TypeScript identity components
+        # Bazel shards run on Linux only. These need macOS (codesign, clang, csops) and the restored prepared asset,
+        # which also exports THREADNOTE_NATIVE_TYPESCRIPT_REQUIRED, so a missing tool or asset fails instead of skipping.
+        # They also run after a failed earlier test step, so a kernel identity refusal there is diagnosed here.
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.native-typescript.outcome == 'success' }}
+        run: >-
+          bun --bun vitest run
+          ${{ inputs.target == 'darwin-x64' && '--no-file-parallelism' || '' }}
+          packages/platform/test/writer-system/provider-darwin-image.test.ts
+          tools/ci/test/macho-code-identity.test.ts
+          tools/ci/test/signed-native-typescript.test.ts
+          packages/graph/test/unit/code-graph.extractor-lazy-loading.test.ts
+          apps/threadnote/test/unit/semantic-native-image-launch.test.ts
+          --reporter=default --reporter=json --outputFile=.context/semantic-platform/darwin-signed-components.json
       - name: Initialize native Windows C toolchain
         if: runner.os == 'Windows'
         shell: pwsh
@@ -84,31 +215,69 @@ jobs:
         run: bun run build:release
         env:
           THREADNOTE_BUILD_TARGET: ${{ inputs.target == 'windows-x64' && 'bun-windows-x64-baseline' || format('bun-{0}', inputs.target) }}
+          # Stages runtime/typescript from the verified native TypeScript payload.
+          THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR: ${{ steps.native-typescript.outputs.payload }}
       - name: Build GNU payload at the preserved libc floor
         if: runner.os == 'Linux' && !endsWith(inputs.target, '-musl')
         run: >-
           bun scripts/assemble-native-inference.ts --gnu-container
           --container-command-json "$NATIVE_RELEASE_COMMAND_JSON"
         env:
+          # With a payload, the glibc 2.17 container defers native TypeScript staging to the next host step.
+          THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR: ${{ steps.native-typescript.outputs.payload }}
           # Keep $PWD literal until Bash runs inside the pinned native container.
+          # Check the built GNU launcher. Source mode still refuses owned provider launch on glibc 2.17.
           NATIVE_RELEASE_COMMAND_JSON: >-
-            ["bash","-ec","set -euo pipefail; bun run build:release; bun scripts/verify-native-vector-reader.ts --required; export THREADNOTE_NATIVE_VECTOR_READER_REQUIRED=1 THREADNOTE_NATIVE_VECTOR_READER_MANIFEST=\"$PWD/dist/runtime/vector-reader/manifest.json\" THREADNOTE_NATIVE_VECTOR_READER_SOURCE_ROOT=\"$PWD\"; bun --bun vitest run packages/recall/test/unit/native-vector-reader.test.ts packages/recall/test/background-vector-step.test.ts apps/threadnote/test/integration/recall-admission-budget.test.ts apps/threadnote/test/unit/vector-index.test.ts apps/threadnote/test/unit/vector-index.eligibility.test.ts packages/recall/test/unit/vector-scope-upgrade.test.ts apps/threadnote/test/unit/recall.mcp-background-refresh.test.ts; bun --bun vitest run --maxWorkers=1 --no-file-parallelism apps/threadnote/test/integration/vector-native-read-boundary.test.ts; bun scripts/smoke-self-contained.ts; bun --bun vitest run --config vitest.e2e.config.ts apps/threadnote/test/e2e/local-bins.e2e.ts -t \"recalls saved memory|loads only the bundled\""]
+            ["bash","-ec","set -euo pipefail; bun run build:release; bun scripts/check-self-contained.ts; bun scripts/verify-native-vector-reader.ts --required; bun --eval \"import {runtimeNativePlatformSupport} from '@threadnote/platform/system'; if (runtimeNativePlatformSupport().providerTree) throw new Error('glibc 2.17 source mode admitted the owned provider tree');\"; export THREADNOTE_NATIVE_VECTOR_READER_REQUIRED=1 THREADNOTE_NATIVE_VECTOR_READER_MANIFEST=\"$PWD/dist/runtime/vector-reader/manifest.json\" THREADNOTE_NATIVE_VECTOR_READER_SOURCE_ROOT=\"$PWD\"; bun --bun vitest run packages/recall/test/unit/native-vector-reader.test.ts packages/recall/test/background-vector-step.test.ts apps/threadnote/test/integration/recall-admission-budget.test.ts apps/threadnote/test/unit/vector-index.test.ts apps/threadnote/test/unit/vector-index.eligibility.test.ts packages/recall/test/unit/vector-scope-upgrade.test.ts apps/threadnote/test/unit/recall.mcp-background-refresh.test.ts; bun --bun vitest run --maxWorkers=1 --no-file-parallelism apps/threadnote/test/integration/vector-native-read-boundary.test.ts; bun --bun vitest run --config vitest.e2e.config.ts apps/threadnote/test/e2e/local-bins.e2e.ts -t \"recalls saved memory|loads only the bundled\""]
+      - name: Stage the native TypeScript asset on the host
+        # The checkout is back with the runner user, so the staged asset passes the runtime's ownership checks.
+        if: runner.os == 'Linux' && !endsWith(inputs.target, '-musl')
+        run: bun scripts/stage-native-typescript-release.ts
+        env:
+          THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR: ${{ steps.native-typescript.outputs.payload }}
+      - name: Restore the native musl TypeScript construction
+        if: endsWith(inputs.target, '-musl')
+        uses: actions/download-artifact@v8
+        with:
+          name: native-typescript-musl-${{ inputs.target }}
+          path: ${{ runner.temp }}/native-typescript-musl-evidence
+      - name: Extract the native musl TypeScript payload
+        if: endsWith(inputs.target, '-musl')
+        id: musl-typescript
+        shell: bash
+        run: bash tools/ci/run-native-typescript-musl.sh release-payload
       - name: Build musl payload at the preserved libc floor
         if: endsWith(inputs.target, '-musl')
         run: >-
           bun scripts/assemble-native-inference.ts --musl-container
           --container-command-json "$NATIVE_RELEASE_COMMAND_JSON"
         env:
+          THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR: ${{ steps.musl-typescript.outputs.payload }}
           # Keep $PWD literal until Bash runs inside the pinned native container.
           NATIVE_RELEASE_COMMAND_JSON: >-
-            ["bash","-ec","set -euo pipefail; bun run build:release; bun scripts/verify-native-vector-reader.ts --required; export THREADNOTE_NATIVE_VECTOR_READER_REQUIRED=1 THREADNOTE_NATIVE_VECTOR_READER_MANIFEST=\"$PWD/dist/runtime/vector-reader/manifest.json\" THREADNOTE_NATIVE_VECTOR_READER_SOURCE_ROOT=\"$PWD\"; bun --bun vitest run packages/recall/test/unit/native-vector-reader.test.ts packages/recall/test/background-vector-step.test.ts apps/threadnote/test/integration/recall-admission-budget.test.ts apps/threadnote/test/unit/vector-index.test.ts apps/threadnote/test/unit/vector-index.eligibility.test.ts packages/recall/test/unit/vector-scope-upgrade.test.ts apps/threadnote/test/unit/recall.mcp-background-refresh.test.ts; bun --bun vitest run --maxWorkers=1 --no-file-parallelism apps/threadnote/test/integration/vector-native-read-boundary.test.ts; bun scripts/smoke-self-contained.ts; bun --bun vitest run --config vitest.e2e.config.ts apps/threadnote/test/e2e/local-bins.e2e.ts -t \"recalls saved memory|loads only the bundled\""]
+            ["bash","-ec","set -euo pipefail; bun run build:release; dist/runtime/typescript/tsc --version; cp /tmp/bun.zip .context/native-inference-toolchain/bun.zip; cp -a /tmp/threadnote-apks .context/native-inference-toolchain/smoke-apks; bun scripts/verify-native-vector-reader.ts --required; export THREADNOTE_NATIVE_VECTOR_READER_REQUIRED=1 THREADNOTE_NATIVE_VECTOR_READER_MANIFEST=\"$PWD/dist/runtime/vector-reader/manifest.json\" THREADNOTE_NATIVE_VECTOR_READER_SOURCE_ROOT=\"$PWD\"; bun --bun vitest run packages/recall/test/unit/native-vector-reader.test.ts packages/recall/test/background-vector-step.test.ts apps/threadnote/test/integration/recall-admission-budget.test.ts apps/threadnote/test/unit/vector-index.test.ts apps/threadnote/test/unit/vector-index.eligibility.test.ts packages/recall/test/unit/vector-scope-upgrade.test.ts apps/threadnote/test/unit/recall.mcp-background-refresh.test.ts; bun --bun vitest run --maxWorkers=1 --no-file-parallelism apps/threadnote/test/integration/vector-native-read-boundary.test.ts; bun --bun vitest run --config vitest.e2e.config.ts apps/threadnote/test/e2e/local-bins.e2e.ts -t \"recalls saved memory|loads only the bundled\""]
+      - name: Self-contained native smoke on musl local storage
+        if: endsWith(inputs.target, '-musl')
+        shell: bash
+        env:
+          EXPECTED_HOST: ${{ inputs.target }}
+          THREADNOTE_COMMIT: ${{ github.sha }}
+          MUSL_IMAGE: alpine:3.17.10@sha256:8fc3dacfb6d69da8d44e42390de777e48577085db99aa4e4af35f483eb08b989
+        run: bash tools/ci/run-native-typescript-musl.sh release-smoke
       - name: Verify bundled vector reader
         if: runner.os != 'Linux'
         run: bun scripts/verify-native-vector-reader.ts --required
       - name: Exercise Rust through the production ready-read worker
         if: runner.os != 'Linux'
+        id: production-ready-read
+        continue-on-error: &windows-x64-writer-evidence >-
+          ${{ runner.os == 'Windows' && inputs.target == 'windows-x64' && runner.arch == 'X64' &&
+          github.event_name == 'pull_request' && github.event.pull_request.draft &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == '6.0.0' && github.base_ref == 'main' }}
         run: >-
           bun --bun vitest run
+          ${{ inputs.target == 'windows-x64' && '--maxWorkers=1 --no-file-parallelism' || '' }}
           packages/recall/test/unit/native-vector-reader.test.ts
           packages/recall/test/background-vector-step.test.ts
           apps/threadnote/test/integration/recall-admission-budget.test.ts
@@ -122,6 +291,8 @@ jobs:
           THREADNOTE_NATIVE_VECTOR_READER_SOURCE_ROOT: ${{ github.workspace }}
       - name: Exercise the actual ready-read worker without competing suites
         if: runner.os != 'Linux'
+        id: isolated-ready-read
+        continue-on-error: *windows-x64-writer-evidence
         run: >-
           bun --bun vitest run --maxWorkers=1 --no-file-parallelism
           apps/threadnote/test/integration/vector-native-read-boundary.test.ts
@@ -129,14 +300,44 @@ jobs:
           THREADNOTE_NATIVE_VECTOR_READER_REQUIRED: '1'
           THREADNOTE_NATIVE_VECTOR_READER_MANIFEST: ${{ github.workspace }}/dist/runtime/vector-reader/manifest.json
           THREADNOTE_NATIVE_VECTOR_READER_SOURCE_ROOT: ${{ github.workspace }}
+      - name: Stage the built Windows release for the native compiler smoke
+        if: runner.os == 'Windows'
+        id: windows-built-release
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+        run: ./tools/ci/stage-windows-native-typescript.ps1 -Source dist -Name built-release -Root $env:WINDOWS_NATIVE_STAGE
       - name: Self-contained native smoke
-        if: runner.os != 'Linux'
+        # GNU payloads are built in a root container that returns them to the runner user; the smoke then runs here as
+        # that user, so the staged native TypeScript asset passes its ownership checks. Musl smokes in its container.
+        if: ${{ !endsWith(inputs.target, '-musl') }}
+        env:
+          THREADNOTE_WINDOWS_NATIVE_SMOKE_RELEASE_DIR: ${{ steps.windows-built-release.outputs.destination }}
+          THREADNOTE_WINDOWS_NATIVE_SMOKE_TEMP_DIR: ${{ steps.windows-prepared.outputs.root }}
         run: bun scripts/smoke-self-contained.ts
+      - name: Exercise Intel semantic context through the built worker
+        if: inputs.target == 'darwin-x64'
+        env:
+          THREADNOTE_TEST_CONTEXT_WORKER: ${{ github.workspace }}/dist/threadnote
+        run: >-
+          bun --bun vitest run --no-file-parallelism
+          apps/threadnote/test/unit/semantic-mcp-cli.test.ts
+          --reporter=default --reporter=json --outputFile=.context/semantic-platform/semantic-mcp-cli.json
+      - name: Preserve semantic component evidence
+        if: ${{ always() && !endsWith(inputs.target, '-musl') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: semantic-components-${{ inputs.target }}
+          path: .context/semantic-platform/
+          include-hidden-files: true
+          if-no-files-found: error
       - name: Inspect bounded Windows application failure metadata
         if: failure() && runner.os == 'Windows'
         continue-on-error: true
         timeout-minutes: 1
         shell: pwsh
+        env:
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-built-release.outputs.destination }}
         run: |
           $summary = @{
             version = 1; status = 'unknown'; recentSeconds = 180; queryLimitReached = $false
@@ -147,7 +348,10 @@ jobs:
           try {
             if ([string]::IsNullOrWhiteSpace($env:GITHUB_WORKSPACE) -or
                 -not [IO.Path]::IsPathFullyQualified($env:GITHUB_WORKSPACE)) { throw 'Workspace unavailable' }
-            $candidate = [IO.Path]::GetFullPath([IO.Path]::Combine($env:GITHUB_WORKSPACE, 'dist', 'threadnote.exe'))
+            $releaseDir = $env:WINDOWS_SMOKE_RELEASE_DIR
+            if (!$releaseDir) { $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'dist' }
+            if (-not [IO.Path]::IsPathFullyQualified($releaseDir)) { throw 'Release directory unavailable' }
+            $candidate = [IO.Path]::GetFullPath([IO.Path]::Combine($releaseDir, 'threadnote.exe'))
             $sourceBunPath = $null
             $metadataPathCandidate = $null
             $metadataProcess = $null
@@ -406,11 +610,903 @@ jobs:
           name: model-setup-predecessor-upgrade
           path: ${{ runner.temp }}/threadnote-upgrade-receipts
           if-no-files-found: error
+      - name: Stage the extracted Windows release for the native compiler smoke
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' && runner.os == 'Windows' }}
+        id: windows-extracted-release
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+        run: ./tools/ci/stage-windows-native-typescript.ps1 -Source dist -Name extracted-release -Root $env:WINDOWS_NATIVE_STAGE
       - name: Installed release E2E
         if: ${{ !cancelled() && steps.restore.outcome == 'success' && !endsWith(inputs.target, '-musl') }}
+        env:
+          THREADNOTE_WINDOWS_NATIVE_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          THREADNOTE_WINDOWS_NATIVE_SMOKE_TEMP_DIR: ${{ steps.windows-prepared.outputs.root }}
         run: >-
           bun --bun vitest run --config vitest.e2e.config.ts
           --reporter=default --reporter=json --outputFile=.context/installed-e2e/results.json
+      - name: Run one P11 TypeScript writer case on Windows
+        if: &windows-writer-guard >-
+          !cancelled() && steps.windows-extracted-release.outcome == 'success' && runner.os == 'Windows' &&
+          ((inputs.target == 'windows-x64' && runner.arch == 'X64') ||
+          (inputs.target == 'windows-arm64' && runner.arch == 'ARM64')) && github.event_name == 'pull_request' &&
+          github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == '6.0.0' && github.base_ref == 'main'
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: ${{ inputs.target }}
+          WINDOWS_WRITER_LANGUAGE: typescript
+        run: &windows-writer-case |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function File-Sha256($file) { (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() }
+          function Readiness-ObservationSummary($observation) {
+            $result = [ordered]@{ hasJob = $null -ne $observation.job }
+            if ($observation.status -cin @('ok', 'invalid-request', 'unavailable', 'stale')) { $result.status = $observation.status }
+            if ($observation.reason -cin @(
+                'Provide explicit readiness start, status or cancel JSON', 'Readiness request exceeds its byte limit',
+                'callerCwd must be absolute', 'Source must remain in the selected canonical worktree',
+                'Readiness requires the current protected profile and standalone coordinator; inspect semantic setup',
+                'Readiness job is unavailable for this scope', 'Host profile changed during readiness dispatch')) { $result.reason = $observation.reason }
+            $progress = $observation.progress
+            if ($progress.state -cin @('accepted', 'running', 'cancelling', 'ready', 'failed', 'cancelled', 'stale')) { $result.state = $progress.state }
+            if ($progress.stage -cin @('queued', 'verifying-inputs', 'preparing-project', 'acquiring-provider', 'initializing', 'synchronizing', 'checking-ready', 'finalizing')) { $result.stage = $progress.stage }
+            if ($progress.cleanup -cin @('not-started', 'pending', 'drained', 'unknown', 'retained')) { $result.cleanup = $progress.cleanup }
+            if ($progress.failureOrigin -cin @('deadline', 'cancelled', 'source', 'prerequisite', 'capacity', 'cleanup')) { $result.failureOrigin = $progress.failureOrigin }
+            $initializationCode = $progress.initializationFailureCode
+            if ($progress.state -ceq 'failed' -and $progress.stage -ceq 'initializing' -and
+                $initializationCode -is [string] -and $initializationCode -cin @('protocol', 'capacity', 'write', 'exit', 'timeout', 'closing', 'rejected', 'prerequisite')) {
+              $result.initializationFailureCode = $initializationCode
+            }
+            return $result
+          }
+          $target = if ($env:WINDOWS_WRITER_TARGET -ceq 'windows-x64') { 'windows-x64-baseline' } else { $env:WINDOWS_WRITER_TARGET }
+          $language = $env:WINDOWS_WRITER_LANGUAGE
+          if ($language -cnotin @('typescript', 'javascript', 'go', 'python', 'rust', 'java') -or
+              $target -cnotin @('windows-arm64', 'windows-x64-baseline')) { throw 'Invalid Windows writer language or target' }
+          $caseName = if ($language -ceq 'typescript') { 'writer' } else { "$language-writer" }
+          $summaryPath = ".context/installed-e2e/p11-${env:WINDOWS_WRITER_TARGET}-$caseName.json"
+          $summary = [ordered]@{ version = 1; scope = 'partial-writer-fixture'; target = $target; language = $language; status = 'failed'; stage = 'source'; productionQualified = $false }
+          New-Item -ItemType Directory -Force .context/installed-e2e | Out-Null
+          try {
+            $commit = git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or $commit -cne $env:GITHUB_SHA -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid checkout commit' }
+            $tree = git rev-parse 'HEAD^{tree}'
+            if ($LASTEXITCODE -ne 0 -or $tree -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid checkout tree' }
+            $dirty = git status --porcelain=v1 --untracked-files=all
+            if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Checkout is not clean' }
+            $summary.sourceCommit = $commit
+            $summary.sourceTree = $tree
+            $summary.stage = 'package'
+            $binary = Join-Path $env:WINDOWS_SMOKE_RELEASE_DIR 'threadnote.exe'
+            $release = Join-Path $env:WINDOWS_SMOKE_RELEASE_DIR 'release.json'
+            $asset = Join-Path $env:WINDOWS_SMOKE_RELEASE_DIR 'runtime\typescript'
+            $metadata = Get-Content -LiteralPath $release -Raw | ConvertFrom-Json
+            if ($metadata.sourceIdentity.commit -cne $commit -or $metadata.sourceIdentity.tree -cne $tree -or
+                $metadata.target -cne ('bun-' + $target) -or $metadata.sourceIdentity.target -cne $metadata.target -or
+                $metadata.typescriptNativeAsset.manifest -cne 'runtime/typescript/manifest.json') { throw 'Release source binding mismatch' }
+            $summary.binarySha256 = File-Sha256 $binary
+            $summary.releaseSha256 = File-Sha256 $release
+            $manifest = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-candidate.json"
+            $inputs = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-provider.json"
+            $receipt = Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName-receipt.json"
+            @{ binary = $binary; binarySha256 = $summary.binarySha256; releaseSha256 = $summary.releaseSha256; sourceCommit = $commit; sourceTree = $tree } |
+              ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
+            if ($language -cin @('go', 'python', 'rust', 'java')) {
+              $summary.stage = "$language-artifacts"
+              $summary["${language}ArtifactStage"] = 'private-stage'
+              if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Provider provisioning requires a disposable GitHub runner' }
+              $artifactRoot = & bun --eval 'import {runtimeClosePrivateWriterDirectory, runtimeOpenPrivateWriterChild, runtimeProvisionPrivateWriterDirectory} from "@threadnote/platform/system";
+                const stage = runtimeProvisionPrivateWriterDirectory(Bun.argv[1]);
+                try {
+                  const child = runtimeOpenPrivateWriterChild(stage, "p11-" + Bun.argv[2], true);
+                  try { console.log(child.path); } finally { runtimeClosePrivateWriterDirectory(child); }
+                } finally { runtimeClosePrivateWriterDirectory(stage); }' $env:WINDOWS_NATIVE_STAGE $language
+              if ($LASTEXITCODE -ne 0 -or !$artifactRoot) { throw 'Provider private stage failed' }
+              # The native parent has a noninheriting ACL. Give the extracted and built files a private inheritable ACL.
+              $artifactRoot = Join-Path $artifactRoot 'artifacts'
+              if (Test-Path -LiteralPath $artifactRoot) { throw 'The provider artifact directory must be new' }
+              $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+              $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+              $acl.SetSecurityDescriptorSddlForm("O:${user}D:P(A;OICI;FA;;;${user})")
+              [System.IO.FileSystemAclExtensions]::CreateDirectory($acl, $artifactRoot) | Out-Null
+            }
+            if ($language -ceq 'go') {
+              $goRoot = $artifactRoot
+              $summary.goArtifactStage = 'sdk-archive'
+              $sdkArchive = if ($target -ceq 'windows-arm64') {
+                @{ name = 'go1.27.3.windows-arm64.zip'; size = 75113075; sha256 = 'c507872ff21f8a7cd3c1c217b059c6f7271a4a9d8e692810ef9dd3e1f601197c' }
+              } else {
+                @{ name = 'go1.27.3.windows-amd64.zip'; size = 79010309; sha256 = 'f26081f438319757f8a1b46d7d0b2c5ec7583d4038e485e0aa725cfde7885fff' }
+              }
+              $archive = Join-Path $goRoot $sdkArchive.name
+              Invoke-WebRequest -Uri ("https://go.dev/dl/" + $sdkArchive.name) -OutFile $archive -TimeoutSec 120
+              if ((Get-Item -LiteralPath $archive).Length -ne $sdkArchive.size -or
+                  (File-Sha256 $archive) -cne $sdkArchive.sha256) { throw 'Go SDK archive differs' }
+              $summary.goArtifactStage = 'sdk-extract'
+              Expand-Archive -LiteralPath $archive -DestinationPath $goRoot
+              $summary.goArtifactStage = 'sdk-owner'
+              $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+              & $icacls (Join-Path $goRoot 'go') /setowner "*$user" /T /L /Q *> (Join-Path $goRoot 'owner.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Go SDK ownership failed' }
+              $summary.goArtifactStage = 'sdk-preflight'
+              & bun --eval 'import {mkdir, readFile, writeFile} from "node:fs/promises";
+                import {join} from "node:path";
+                import {pathToFileURL} from "node:url";
+                import {Effect, Layer} from "effect";
+                import * as BunServices from "@effect/platform-bun/BunServices";
+                import {cryptoLayer} from "@threadnote/platform/crypto";
+                import {sha256FileHex} from "@threadnote/platform/digest";
+                import {runtimeAssertPrivateProviderPath, runtimeNativePlatformTarget} from "@threadnote/platform/system";
+                import {semanticSdkDigest} from "./apps/threadnote/src/semantic/fingerprint.ts";
+                import {goEnvironment, goRuntimePinsForHost, goToolPath} from "./apps/threadnote/src/semantic/providers/go.ts";
+                import {runNativeSdkConstructionCommand} from "./tools/semantic/build-typescript-native.ts";
+                const [root, inputs, target] = Bun.argv.slice(1);
+                const sdkDirectory = join(root, "go");
+                const tool = goToolPath(sdkDirectory);
+                const pins = goRuntimePinsForHost();
+                if ((target !== "windows-arm64" && target !== "windows-x64-baseline") ||
+                    runtimeNativePlatformTarget() !== target || !pins?.sdkTreeDigest || !Bun.env.SystemRoot)
+                  throw new Error("Windows Go source pin unavailable");
+                const {providerExecutableDigest: executableDigest, goExecutableDigest, sdkTreeDigest} = pins;
+                console.log("sdk-private-path");
+                runtimeAssertPrivateProviderPath(tool, {kind: "file"});
+                console.log("sdk-digest");
+                const io = Layer.merge(BunServices.layer, cryptoLayer);
+                if (await Effect.runPromise(semanticSdkDigest(sdkDirectory, "gopls").pipe(Effect.provide(io))) !== sdkTreeDigest
+                    || await Effect.runPromise(sha256FileHex(tool).pipe(Effect.provide(io))) !== goExecutableDigest)
+                  throw new Error("Native Go SDK or tool digest differs");
+                console.log("gopls-module");
+                const architecture = target === "windows-arm64" ? {GOARCH: "arm64", GOARM64: "v8.0"} : {GOARCH: "amd64", GOAMD64: "v1"};
+                const env = {...goEnvironment(sdkDirectory, root, "off"), SystemRoot: Bun.env.SystemRoot, GOFLAGS: "",
+                  ...architecture, GOOS: "windows", GOMAXPROCS: "2", GOBIN: join(root, "bin")};
+                const online = {...env, GOPROXY: "https://proxy.golang.org", GOSUMDB: "sum.golang.org"};
+                await Promise.all([env.HOME, env.TEMP, env.GOCACHE].map(path => mkdir(path, {recursive: true})));
+                const moduleName = "golang.org/x/tools/gopls";
+                const source = join(env.GOMODCACHE, moduleName + "@v0.24.0");
+                const proxy = join(env.GOMODCACHE, "cache", "download");
+                const zip = join(proxy, moduleName, "@v", "v0.24.0.zip");
+                const run = (args, cwd, environment, milliseconds) =>
+                  runNativeSdkConstructionCommand(tool, args, cwd, environment, milliseconds, 2048);
+                await run(["mod", "download", moduleName + "@v0.24.0"], root, online, 90000);
+                if (await Effect.runPromise(sha256FileHex(zip).pipe(Effect.provide(io))) !== "a6e8f2c45e4c561d2322ef15088b20afd9ba08cf8b0b51077ad510591528fed2"
+                    || (await readFile(zip + "hash", "utf8")).trim() !== "h1:nPO/LffYa4sP62Ueuema5PPnZPGaZjGl+vZGvbTek4g=")
+                  throw new Error("Pinned gopls source differs");
+                const graph = join(root, "graph");
+                await mkdir(graph);
+                for (const file of ["go.mod", "go.sum"])
+                  await writeFile(join(graph, file), await readFile(join(source, file)), {flag: "wx"});
+                await run(["mod", "download", "all"], graph, online, 120000);
+                console.log("gopls-build");
+                await run(["install", "-trimpath", "-buildvcs=false", moduleName + "@v0.24.0"], root,
+                  {...env, GOPROXY: pathToFileURL(proxy).href}, 240000);
+                console.log("gopls-digest");
+                const executable = join(env.GOBIN, "gopls.exe");
+                if (await Effect.runPromise(sha256FileHex(executable).pipe(Effect.provide(io))) !== executableDigest)
+                  throw new Error("Native gopls executable differs");
+                const sha256 = "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad";
+                const notices = [{component: "gopls", file: join(source, "LICENSE"), sha256},
+                  {component: "go-sdk", file: join(sdkDirectory, "LICENSE"), sha256}];
+                await writeFile(inputs, JSON.stringify({version: 1, language: "go", providerVersion: "v0.24.0", executable,
+                  executableDigest, goVersion: "1.27.3", goExecutableDigest, sdkDirectory, sdkTreeDigest, notices}));' $goRoot $inputs $target 2> (Join-Path $goRoot 'construction.log') |
+                ForEach-Object {
+                  if ($_ -is [string] -and $_ -cin @('sdk-private-path', 'sdk-digest', 'gopls-module', 'gopls-build', 'gopls-digest')) {
+                    $summary.goArtifactStage = $_
+                  }
+                }
+              if ($LASTEXITCODE -ne 0) { throw 'Go artifact verification or construction failed' }
+              $summary.goArtifactStage = 'gopls-owner'
+              $go = Get-Content -LiteralPath $inputs -Raw | ConvertFrom-Json
+              & $icacls $go.executable /setowner "*$user" /L /Q *> (Join-Path $goRoot 'provider-owner.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Go provider ownership failed' }
+              & bun --eval 'import {runtimeAssertPrivateProviderPath} from "@threadnote/platform/system";
+                runtimeAssertPrivateProviderPath(Bun.argv[1], {kind: "file"});' $go.executable *> (Join-Path $goRoot 'provider-path.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Go provider private path refused' }
+              $summary.providerSha256 = $go.executableDigest
+              $summary.goExecutableSha256 = $go.goExecutableDigest
+              $summary.sdkTreeSha256 = $go.sdkTreeDigest
+              $summary.goArtifactStage = 'ready'
+            } elseif ($language -ceq 'python') {
+              $summary.pythonArtifactStage = 'archives'
+              $node = if ($target -ceq 'windows-arm64') {
+                @{ name = 'node-v24.19.0-win-arm64'; size = 33463079; archiveSha256 = '8502f4a50b458d4cc38ed8f2001556c2cd239d464920f74017926ccb1e1c157f'; executableSha256 = '3958e4bb3f2d4ef37c938215dfc65a9d3c9d839b5060fec103bd2345fa78e951' }
+              } else {
+                @{ name = 'node-v24.19.0-win-x64'; size = 37304352; archiveSha256 = '57f71ab3652e797d84acddc79c81cc9ff1c6ddb2a1974cdb83f00fee9bff4c73'; executableSha256 = '3602f2bb1a10f2cbab4c36886218a33c1ab3db87290e73b033c46c77147d0237' }
+              }
+              $nodeArchive = Join-Path $artifactRoot ($node.name + '.zip')
+              $wheelArchive = Join-Path $artifactRoot 'basedpyright.whl'
+              $wheelSha256 = '3a53aeb93a86675ded0e12bc27bd8476c1742356de07ad8cab67bff18110c690'
+              Invoke-WebRequest -Uri ("https://nodejs.org/dist/v24.19.0/" + $node.name + '.zip') -OutFile $nodeArchive -TimeoutSec 120
+              Invoke-WebRequest -Uri 'https://files.pythonhosted.org/packages/de/53/0031b22e118264a57a3b64dfc0c8f0659b81af5bccd419ac62933013c601/basedpyright-1.40.2-py3-none-any.whl' -OutFile $wheelArchive -TimeoutSec 120
+              if ((Get-Item -LiteralPath $nodeArchive).Length -ne $node.size -or
+                  (File-Sha256 $nodeArchive) -cne $node.archiveSha256 -or
+                  (Get-Item -LiteralPath $wheelArchive).Length -ne 13694487 -or
+                  (File-Sha256 $wheelArchive) -cne $wheelSha256) { throw 'Python archives differ' }
+              $summary.pythonArtifactStage = 'extract'
+              $zip = [System.IO.Compression.ZipFile]::OpenRead($nodeArchive)
+              try {
+                foreach ($file in @('node.exe', 'LICENSE')) {
+                  $entry = $zip.GetEntry($node.name + '/' + $file)
+                  [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $artifactRoot $file))
+                }
+              } finally { $zip.Dispose() }
+              $wheelRoot = Join-Path $artifactRoot 'wheel'
+              [System.IO.Compression.ZipFile]::ExtractToDirectory($wheelArchive, $wheelRoot)
+              $summary.pythonArtifactStage = 'owner'
+              $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+              & $icacls $artifactRoot /setowner "*$user" /T /L /Q *> (Join-Path $env:WINDOWS_NATIVE_STAGE 'p11-python-owner.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Python artifact ownership failed' }
+              $provider = @{
+                version = 1; language = 'python'; runtimeVersion = '24.19.0'
+                runtime = Join-Path $artifactRoot 'node.exe'; runtimeDigest = $node.executableSha256
+                serverDirectory = Join-Path $wheelRoot 'basedpyright'
+                serverTreeDigest = '4c5cb52ea59fd5979870bfcbb58d83d3198ba42f34680f0e1580305e8048ea50'
+                notices = @(
+                  @{ component = 'basedpyright-1.40.2'; file = Join-Path $wheelRoot 'basedpyright-1.40.2.dist-info\licenses\LICENSE.txt'; sha256 = 'f7c936bc43f132b08497ac952e9376cbc102e5eedb4bf6ec902ea8442bd9c68d' },
+                  @{ component = 'node-24.19.0'; file = Join-Path $artifactRoot 'LICENSE'; sha256 = 'd9c4eeda951d6d08f4aa1316b61aafcf67e6da5f79b18f8edeb56fa6abdc038c' }
+                )
+              }
+              $provider | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $inputs -Encoding utf8
+              $summary.pythonArtifactStage = 'byte-preflight'
+              & bun --eval 'import {runtimeAssertPrivateProviderPath, runtimeNativePlatformTarget} from "@threadnote/platform/system";
+                import {readProviderInputs} from "./apps/threadnote/test/evaluation/semantic-qualification/provider-fixture.ts";
+                const [file, target] = Bun.argv.slice(1);
+                if (runtimeNativePlatformTarget() !== target) throw new Error("Python native host differs");
+                const {input} = await readProviderInputs(file);
+                if (input.language !== "python") throw new Error("Python input missing");
+                runtimeAssertPrivateProviderPath(input.runtime, {kind: "file"});
+                runtimeAssertPrivateProviderPath(input.serverDirectory, {kind: "directory"});
+                for (const notice of input.notices) runtimeAssertPrivateProviderPath(notice.file, {kind: "file"});' $inputs $target *> (Join-Path $env:WINDOWS_NATIVE_STAGE 'p11-python-preflight.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Python artifact preflight failed' }
+              $summary.providerSha256 = $provider.serverTreeDigest
+              $summary.providerArchiveSha256 = $wheelSha256
+              $summary.runtimeSha256 = $node.executableSha256
+              $summary.runtimeArchiveSha256 = $node.archiveSha256
+              $summary.pythonArtifactStage = 'ready'
+            } elseif ($language -ceq 'rust') {
+              $summary.rustArtifactStage = 'analyzer-archive'
+              $rust = if ($target -ceq 'windows-arm64') {
+                @{
+                  triple = 'aarch64-pc-windows-msvc'
+                  analyzer = @{ size = 15879731; sha256 = 'e5f758de3ece10656d7bba6565b92e65fb52843810dc1bd0a911e307755d63ad' }
+                  rustc = @{ size = 62551604; sha256 = '4d89c7f3f9d8637c667332adf77b55f43c322ae0ff038e75493bb28e16369af2' }
+                  cargo = @{ size = 10186152; sha256 = '28ae5b9b72ae43aa01d2f6c1b285be59f8aef6eafc96f9e16b912c3c1363a638' }
+                  std = @{ size = 23729852; sha256 = '044748841f47007a222dd5b3f5e9dacec1dae7386d7d308c5172d07ea7112fa0' }
+                  rustdoc = '2184a0219b4dbb54ab0ca01f9e3300615ca590f77be7d78c33c666ee6f870e3c'
+                }
+              } else {
+                @{
+                  triple = 'x86_64-pc-windows-msvc'
+                  analyzer = @{ size = 17767612; sha256 = '13549dd0c380647685c82c87b8d80904f81bc4de92a82c099b6083c5b9aa1ca1' }
+                  rustc = @{ size = 77075164; sha256 = '7da83c2af1f209606b0160f25174d2867c7c7b73667c32c9e5fbcef4f5f45348' }
+                  cargo = @{ size = 9881184; sha256 = '4adb46c3707dee790682f7769d86983841148111695f561c843c33daa2af0c9b' }
+                  std = @{ size = 23619148; sha256 = '4fe09430ded40b8b3092b49f0a651178eb1f8154ef4d1f1a73f2a3595b2d956f' }
+                  rustdoc = 'e0d1377b110ca9ded22d58054b75e9a3ade64437b0a036d472c2ed7fbbe7ea65'
+                }
+              }
+              $zipName = "rust-analyzer-$($rust.triple).zip"
+              $zip = Join-Path $artifactRoot $zipName
+              Invoke-WebRequest -Uri ("https://github.com/rust-lang/rust-analyzer/releases/download/2026-10-26/" + $zipName) -OutFile $zip -TimeoutSec 120
+              if ((Get-Item -LiteralPath $zip).Length -ne $rust.analyzer.size -or
+                  (File-Sha256 $zip) -cne $rust.analyzer.sha256) { throw 'Rust analyzer archive differs' }
+              $summary.rustArtifactStage = 'analyzer-extract'
+              $openedZip = [System.IO.Compression.ZipFile]::OpenRead($zip)
+              try {
+                $entry = $openedZip.GetEntry('rust-analyzer.exe')
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $artifactRoot 'rust-analyzer.exe'))
+              } finally { $openedZip.Dispose() }
+              $sdk = Join-Path $artifactRoot 'sdk'
+              New-Item -ItemType Directory -Path $sdk | Out-Null
+              $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+              foreach ($component in @(
+                @{ name = "rustc-1.99.1-$($rust.triple)"; subtree = 'rustc'; archive = $rust.rustc },
+                @{ name = "cargo-1.99.1-$($rust.triple)"; subtree = 'cargo'; archive = $rust.cargo },
+                @{ name = "rust-std-1.99.1-$($rust.triple)"; subtree = "rust-std-$($rust.triple)"; archive = $rust.std },
+                @{ name = 'rust-src-1.99.1'; subtree = 'rust-src'; archive = @{ size = 5863216; sha256 = 'e485a88c45db546b73571df7bebfcb4454ba4fb552c492e25fc5b00eeb5bf22d' } }
+              )) {
+                $summary.rustArtifactStage = 'sdk-archive'
+                $name = $component.name + '.tar.xz'
+                $archive = Join-Path $artifactRoot $name
+                Invoke-WebRequest -Uri ("https://static.rust-lang.org/dist/2026-10-15/" + $name) -OutFile $archive -TimeoutSec 120
+                if ((Get-Item -LiteralPath $archive).Length -ne $component.archive.size -or
+                    (File-Sha256 $archive) -cne $component.archive.sha256) { throw 'Rust SDK component archive differs' }
+                $summary.rustArtifactStage = 'sdk-extract'
+                & $tar -xf $archive -C $sdk --strip-components 2 --exclude=manifest.in "$($component.name)/$($component.subtree)" *> (Join-Path $artifactRoot 'sdk-extract.log')
+                if ($LASTEXITCODE -ne 0) { throw 'Rust SDK component extraction failed' }
+              }
+              $summary.rustArtifactStage = 'notices'
+              foreach ($name in @('LICENSE-MIT', 'LICENSE-APACHE')) {
+                Invoke-WebRequest -Uri ("https://raw.githubusercontent.com/rust-lang/rust-analyzer/0c4d74686b21f2b3bd8872b6d3cf36ad2e740d49/" + $name) -OutFile (Join-Path $artifactRoot $name) -TimeoutSec 120
+              }
+              $summary.rustArtifactStage = 'owner'
+              $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+              & $icacls $artifactRoot /setowner "*$user" /T /L /Q *> (Join-Path $artifactRoot 'owner.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Rust artifact ownership failed' }
+              $summary.rustArtifactStage = 'byte-preflight'
+              & bun --eval 'import {writeFile} from "node:fs/promises";
+                import {join} from "node:path";
+                import {runtimeAssertPrivateProviderPath, runtimeNativePlatformTarget} from "@threadnote/platform/system";
+                import {rustProviderVersion, rustRuntimePinsForHost, rustToolPath} from "./apps/threadnote/src/semantic/providers/rust.ts";
+                import {readProviderInputs} from "./apps/threadnote/test/evaluation/semantic-qualification/provider-fixture.ts";
+                const [root, inputs, target, rustdocExecutableDigest] = Bun.argv.slice(1);
+                const pins = rustRuntimePinsForHost();
+                if (target !== runtimeNativePlatformTarget() || !pins?.sdkTreeDigest) throw new Error("Rust native host differs");
+                const {providerExecutableDigest: executableDigest, rustcExecutableDigest, cargoExecutableDigest, sdkTreeDigest} = pins;
+                const executable = join(root, "rust-analyzer.exe"), sdkDirectory = join(root, "sdk");
+                const notices = [
+                  {component: "rust-analyzer-source-mit", file: join(root, "LICENSE-MIT"), sha256: "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"},
+                  {component: "rust-analyzer-source-apache", file: join(root, "LICENSE-APACHE"), sha256: "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"},
+                  {component: "rust-sdk-copyright", file: join(sdkDirectory, "share", "doc", "rust", "COPYRIGHT.html"), sha256: "d518ae2d76bc7a1f0cbf0069b8deafb56efc39c2614cab74a859ef0b467f8373"},
+                  {component: "cargo-third-party", file: join(sdkDirectory, "share", "doc", "cargo", "LICENSE-THIRD-PARTY"), sha256: "cbc759b1f17a2ac38fe3eb9e9563b1a08ba0f900611c49faaf68b46907b6d898"}
+                ];
+                runtimeAssertPrivateProviderPath(executable, {kind: "file"});
+                runtimeAssertPrivateProviderPath(sdkDirectory, {kind: "directory"});
+                for (const tool of ["rustc", "cargo", "rustdoc"])
+                  runtimeAssertPrivateProviderPath(rustToolPath(sdkDirectory, tool), {kind: "file"});
+                for (const notice of notices) runtimeAssertPrivateProviderPath(notice.file, {kind: "file"});
+                await writeFile(inputs, JSON.stringify({version: 1, language: "rust", providerVersion: rustProviderVersion,
+                  executable, executableDigest, rustVersion: "1.99.1", sdkDirectory, sdkTreeDigest,
+                  rustcExecutableDigest, cargoExecutableDigest, rustdocExecutableDigest, notices}), {flag: "wx"});
+                await readProviderInputs(inputs);' $artifactRoot $inputs $target $rust.rustdoc *> (Join-Path $artifactRoot 'preflight.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Rust artifact preflight failed' }
+              $provider = Get-Content -LiteralPath $inputs -Raw | ConvertFrom-Json
+              $summary.providerSha256 = $provider.executableDigest
+              $summary.providerArchiveSha256 = $rust.analyzer.sha256
+              $summary.sdkTreeSha256 = $provider.sdkTreeDigest
+              $summary.rustArtifactStage = 'ready'
+            } elseif ($language -ceq 'java') {
+              $summary.javaArtifactStage = 'archives'
+              $sdks = if ($target -ceq 'windows-arm64') {
+                @(
+                  @{ name = 'jdk-25.0.5.1+2'; size = 216477474; sha256 = '7d1489ade6ba540211efe5a288c73e8315584d5023da1d2a341428ad15640c9c';
+                     url = 'https://download.visualstudio.microsoft.com/download/pr/b06e42d9-c16f-439b-b399-bd37144ef051/26dca4ea7402509840edf0f7b4233963/microsoft-jdk-25.0.5.1-windows-aarch64.zip' },
+                  @{ name = 'jdk-21.0.13.1+2'; size = 197401379; sha256 = '3545c14d3706dbea3165e8ab9bcc157f62ebed0da917b984cc02f577597ec991';
+                     url = 'https://download.visualstudio.microsoft.com/download/pr/8655481c-e073-4a0f-9299-24a100f77097/623bab66c9ef9833fc352762ae9e09cf/microsoft-jdk-21.0.13.1-windows-aarch64.zip' }
+                )
+              } else {
+                @(
+                  @{ name = 'jdk-25.0.5.1+2'; size = 221478876; sha256 = '0c5f4cbd780990d48727d7b65a7be042936548938b286587748f1c71415cf8ee';
+                     url = 'https://download.visualstudio.microsoft.com/download/pr/b06e42d9-c16f-439b-b399-bd37144ef051/cea72822a5cf5535da447377d52f9da7/microsoft-jdk-25.0.5.1-windows-x64.zip' },
+                  @{ name = 'jdk-21.0.13.1+2'; size = 202060375; sha256 = '206e1fff36e6651cf3317901f185b66e755b4a4cbac916260b3595444deb5452';
+                     url = 'https://download.visualstudio.microsoft.com/download/pr/8655481c-e073-4a0f-9299-24a100f77097/b06c72832c1cb5c16bd85a1fba2c309d/microsoft-jdk-21.0.13.1-windows-x64.zip' }
+                )
+              }
+              $serverArchive = Join-Path $artifactRoot 'jdtls.tar.gz'
+              $serverArchiveSha256 = 'b1f2abe0b3cccb462cf64fb4a5587c7d09df60cf8be7748b152cbd89d018bdc4'
+              Invoke-WebRequest -Uri 'https://download.eclipse.org/jdtls/milestones/1.63.0/jdt-language-server-1.63.0-202610191322.tar.gz' -OutFile $serverArchive -TimeoutSec 120
+              if ((Get-Item -LiteralPath $serverArchive).Length -ne 51143565 -or
+                  (File-Sha256 $serverArchive) -cne $serverArchiveSha256) { throw 'JDT LS archive differs' }
+              foreach ($sdk in $sdks) {
+                $archive = Join-Path $artifactRoot ($sdk.name + '.zip')
+                Invoke-WebRequest -Uri $sdk.url -OutFile $archive -TimeoutSec 120
+                if ((Get-Item -LiteralPath $archive).Length -ne $sdk.size -or
+                    (File-Sha256 $archive) -cne $sdk.sha256) { throw 'Java SDK archive differs' }
+              }
+              $summary.javaArtifactStage = 'extract'
+              foreach ($sdk in $sdks) {
+                [System.IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $artifactRoot ($sdk.name + '.zip')), $artifactRoot)
+              }
+              $server = Join-Path $artifactRoot 'jdtls'
+              New-Item -ItemType Directory -Path $server | Out-Null
+              $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+              & $tar -xf $serverArchive -C $server *> (Join-Path $artifactRoot 'jdtls-extract.log')
+              if ($LASTEXITCODE -ne 0) { throw 'JDT LS archive extraction failed' }
+              $notice = Join-Path $artifactRoot 'jdtls-source.LICENSE'
+              Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/eclipse-jdtls/eclipse.jdt.ls/d98abba8f04cf041542d9ebb6df0d472a1395606/LICENSE' -OutFile $notice -TimeoutSec 120
+              $summary.javaArtifactStage = 'owner'
+              $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+              & $icacls $artifactRoot /setowner "*$user" /T /L /Q *> (Join-Path $artifactRoot 'owner.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Java artifact ownership failed' }
+              $summary.javaArtifactStage = 'byte-preflight'
+              & bun --eval 'import {writeFile} from "node:fs/promises";
+                import {join} from "node:path";
+                import {runtimeAssertPrivateProviderPath, runtimeNativePlatformTarget} from "@threadnote/platform/system";
+                import {javaExecutable, javaRuntimePinsForHost} from "./apps/threadnote/src/semantic/providers/java_runtime.ts";
+                import {readProviderInputs} from "./apps/threadnote/test/evaluation/semantic-qualification/provider-fixture.ts";
+                const [inputs, target, serverDirectory, runtimeJavaHome, projectJavaHome, notice] = Bun.argv.slice(1);
+                const pins = javaRuntimePinsForHost();
+                if (runtimeNativePlatformTarget() !== target || pins?.configurationDirectory !== "config_win")
+                  throw new Error("Java native host differs");
+                const sdkNotice = "4b9abebc4338048a7c2dc184e9f800deb349366bdf28eb23c2677a77b4c87726";
+                const notices = [
+                  {component: "jdtls-source", file: notice, sha256: "209fe24bf55677bbf81c2b0481c1403201fab57b3b4c609971eba4ec8162b99c"},
+                  {component: "java-runtime-sdk", file: join(runtimeJavaHome, "legal", "java.base", "LICENSE"), sha256: sdkNotice},
+                  {component: "java-project-sdk", file: join(projectJavaHome, "legal", "java.base", "LICENSE"), sha256: sdkNotice}
+                ];
+                for (const directory of [serverDirectory, runtimeJavaHome, projectJavaHome])
+                  runtimeAssertPrivateProviderPath(directory, {kind: "directory"});
+                for (const file of [javaExecutable(runtimeJavaHome), javaExecutable(projectJavaHome),
+                  join(serverDirectory, pins.configurationDirectory, "config.ini"), ...notices.map(notice => notice.file)])
+                  runtimeAssertPrivateProviderPath(file, {kind: "file"});
+                const {serverVersion: providerVersion, configurationDigest, serverTreeDigest,
+                  runtimeVersion, runtimeSdkDigest, runtimeExecutableDigest, projectVersion, projectSdkDigest, projectExecutableDigest} = pins;
+                await writeFile(inputs, JSON.stringify({version: 1, language: "java", providerVersion, serverDirectory,
+                  configurationDigest, serverTreeDigest, runtimeVersion, runtimeJavaHome, runtimeSdkDigest, runtimeExecutableDigest,
+                  projectVersion, projectJavaHome, projectSdkDigest, projectExecutableDigest, notices}), {flag: "wx"});
+                await readProviderInputs(inputs);' $inputs $target $server (Join-Path $artifactRoot $sdks[0].name) (Join-Path $artifactRoot $sdks[1].name) $notice *> (Join-Path $artifactRoot 'preflight.log')
+              if ($LASTEXITCODE -ne 0) { throw 'Java artifact preflight failed' }
+              $provider = Get-Content -LiteralPath $inputs -Raw | ConvertFrom-Json
+              $summary.providerSha256 = $provider.serverTreeDigest
+              $summary.providerArchiveSha256 = $serverArchiveSha256
+              $summary.javaArtifactStage = 'ready'
+            } else {
+              $summary.providerSha256 = File-Sha256 (Join-Path $asset 'tsc.exe')
+              $summary.assetManifestSha256 = File-Sha256 (Join-Path $asset 'manifest.json')
+              $notice = Join-Path $asset 'TYPESCRIPT_NOTICE.txt'
+              $summary.noticeSha256 = File-Sha256 $notice
+              @{ version = 1; language = $language; providerVersion = $metadata.typescriptNativeAsset.version; assetDirectory = $asset;
+                 notices = @(@{ component = 'typescript-native'; file = $notice; sha256 = $summary.noticeSha256 }) } |
+                ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $inputs -Encoding utf8
+            }
+            $summary.manifestSha256 = File-Sha256 $manifest
+            $summary.providerInputsSha256 = File-Sha256 $inputs
+            $summary.stage = 'writer'
+            & bun scripts/qualify-semantic-providers.ts --candidate-manifest $manifest --provider-inputs $inputs --writer-fixture --output $receipt *> (Join-Path $env:WINDOWS_NATIVE_STAGE "p11-$caseName.log")
+            $summary.exitCode = $LASTEXITCODE
+            if (Test-Path -LiteralPath $receipt -PathType Leaf) {
+              $file = Get-Item -LiteralPath $receipt
+              if ($file.Length -gt 2097152 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid receipt file' }
+              $report = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+              $summary.receiptSha256 = File-Sha256 $receipt
+              if ($report.schemaVersion -ne 1 -or $report.kind -cne 'candidate-transport-branch') { throw 'Invalid receipt schema' }
+              $writer = $report.writerRecords | Select-Object -Last 1
+              if ($report.status -cin @('started', 'passed', 'failed')) { $summary.receiptStatus = $report.status }
+              if ($report.failureEvidence.code -cin @('protocol', 'write', 'exit', 'closing', 'capacity', 'timeout', 'rejected', 'prerequisite')) { $summary.failureCode = $report.failureEvidence.code }
+              if ($report.failure -cmatch '^Windows native writer fault: (unsupported-platform|identity|path|readonly|source-changed|private-storage|io)$') { $summary.nativeReason = $Matches[1] }
+              if ($report.failure -cin @(
+                  'Candidate source/release binding mismatch', 'Pinned provider setup refused', 'CLI returned nonzero', 'Deadline',
+                  'Explicit startup accepted a private job', 'One canonical readiness response', 'Startup refused or lost its exact bound job',
+                  'Real prepared session remains owned', 'Startup terminal failure precedes navigation', 'Complete case deadline expired during explicit startup',
+                  'Exact task and closed-disk authority must be admitted', 'Exact admitted operation applies')) { $summary.failure = $report.failure }
+              $summary.candidateVerified = $null -ne $report.candidate
+              $summary.providerVerified = $null -ne $report.provider.artifact
+              $summary.fixtureEnvironmentSet = $report.environment.os -ceq 'win32'
+              $setup = $report.providerChecks.setup
+              if ($null -ne $setup.setup) { $setup = $setup.setup }
+              $summary.setupState = 'unobserved'
+              if ($setup.state -cin @('configured', 'disabled', 'preview', 'missing', 'incompatible', 'invalid', 'invalid-request', 'untrusted', 'unsupported-platform', 'indeterminate', 'unavailable')) { $summary.setupState = $setup.state }
+              $summary.providerConfigured = $summary.setupState -ceq 'configured'
+              $lastCli = $report.operations | Where-Object {
+                $_.args -is [array] -and $_.args.Count -gt 1 -and
+                $_.args[0] -is [string] -and $_.args[1] -is [string] -and $_.args[0] -ceq 'semantic'
+              } | Select-Object -Last 1
+              if ($null -ne $lastCli -and $lastCli.args[1] -cin @('setup', 'readiness', 'query', 'view', 'change')) {
+                $summary.lastCliOperation = $lastCli.args[1]
+                $viewAction = $lastCli.request.action
+                if ($lastCli.args[1] -ceq 'view' -and $viewAction -is [string] -and $viewAction -cin @('open', 'update', 'close')) {
+                  $summary.lastViewAction = $viewAction
+                }
+                $lastResult = $lastCli.canonical.status ?? $lastCli.canonical.state
+                if ($lastResult -cin @('configured', 'ok', 'accepted', 'ready', 'unavailable', 'unsupported', 'timeout', 'conflict', 'stale', 'invalid-request', 'admitted', 'applied', 'retired')) { $summary.lastCliResult = $lastResult }
+                if ($lastCli.args[1] -ceq 'change' -and $lastCli.args.Count -gt 2 -and $lastCli.args[2] -is [string] -and
+                    $lastCli.args[2] -cin @('prepare', 'status', 'preflight', 'admit', 'apply', 'recover', 'retire')) {
+                  $summary.lastCliAction = $lastCli.args[2]
+                }
+                if ($lastResult -ceq 'timeout' -and $summary.lastCliAction -cin @('prepare', 'status')) {
+                  $change = [ordered]@{ action = $summary.lastCliAction }
+                  if ($change.action -ceq 'prepare') {
+                    if ($null -eq $lastCli.request.view -or $lastCli.request.view -ceq 'disk') { $change.view = 'disk' }
+                    elseif ($lastCli.request.view.kind -ceq 'buffer') { $change.view = 'buffer' }
+                  }
+                  $diagnostic = $lastCli.canonical.diagnostic
+                  if ($diagnostic.origin -is [string] -and $diagnostic.phase -is [string] -and
+                      (($diagnostic.origin -ceq 'host' -and $diagnostic.phase -cin @('validate-request', 'host-scope', 'source-scope', 'endpoint-connect', 'endpoint-request', 'host-publication')) -or
+                       ($diagnostic.origin -ceq 'service' -and $diagnostic.phase -cin @('scope-check', 'source-attach', 'choice-binding', 'provider-use', 'source-currentness', 'retain-result', 'publication', 'retained-proposal-check')))) {
+                    $change.origin = $diagnostic.origin
+                    $change.phase = $diagnostic.phase
+                    foreach ($field in @('elapsedMilliseconds', 'phaseElapsedMilliseconds', 'budgetMilliseconds', 'remainingMilliseconds')) {
+                      $value = $diagnostic.$field
+                      if (($value -is [long] -or $value -is [int]) -and $value -ge 0 -and $value -le 300000) { $change[$field] = $value }
+                    }
+                  }
+                  $summary.lastChangeTimeout = $change
+                }
+              }
+              $branches = $report.providerChecks.navigation.branches
+              if ($language -ceq 'java') {
+                $navigation = [ordered]@{}
+                $queryStatuses = @('ok', 'unsupported', 'unavailable', 'timeout', 'cancelled', 'stale', 'conflict', 'invalid-request', 'invalid-cursor', 'budget-exceeded')
+                foreach ($operation in @('definition', 'references')) {
+                  $observed = $branches | Where-Object { $_.operation -is [string] -and $_.operation -ceq $operation } | Select-Object -First 1
+                  if ($null -eq $observed) { continue }
+                  $query = [ordered]@{}
+                  $cliStatus = $observed.canonical.status
+                  $mcpStatus = $observed.mcp.canonical.status
+                  if ($cliStatus -is [string] -and $cliStatus -cin $queryStatuses) { $query.cliStatus = $cliStatus }
+                  if ($mcpStatus -is [string] -and $mcpStatus -cin $queryStatuses) { $query.mcpStatus = $mcpStatus }
+                  if ($observed.mcp.isError -is [bool]) { $query.mcpIsError = $observed.mcp.isError }
+                  if ($query.Count -gt 0) { $navigation[$operation] = $query }
+                }
+                if ($navigation.Count -gt 0) { $summary.javaNavigation = $navigation }
+                $queryAction = $lastCli.request.operation
+                if ($null -ne $lastCli -and $lastCli.args[1] -ceq 'query' -and $queryAction -is [string] -and
+                    $queryAction -cin @('definition', 'references', 'symbols', 'diagnostics')) {
+                  $summary.lastQueryAction = $queryAction
+                  $queryReason = $lastCli.canonical.reason
+                  if ($queryReason -is [string] -and $queryReason -cin @(
+                      'Semantic query deadline expired',
+                      'Semantic read prerequisites are unavailable; inspect the selected host profile and source view',
+                      'Source view or analysis prerequisites changed; start a new query',
+                      'Position or target is invalid for the selected source view',
+                      'Source view ownership conflicts with this query')) { $summary.lastQueryReason = $queryReason }
+                }
+              }
+              $readiness = $branches | Where-Object {
+                $_.operation -is [string] -and $_.operation -cin @('explicit-saved-disk-readiness', 'explicit-owned-buffer-readiness')
+              } | Select-Object -Last 1
+              if ($null -ne $readiness) {
+                $summary.readinessOperation = $readiness.operation
+                $observations = @($readiness.observations | Where-Object { $null -ne $_ })
+                $summary.readinessObservationCount = $observations.Count
+                if ($observations.Count -gt 0) {
+                  $summary.readinessFirst = Readiness-ObservationSummary $observations[0]
+                  $summary.readinessLast = Readiness-ObservationSummary $observations[-1]
+                }
+              }
+              if ($report.status -ceq 'failed') {
+                $bufferStage = ($branches | Where-Object { $_.operation -is [string] -and $_.operation -ceq 'owned-buffer-failure' } | Select-Object -First 1).stage
+                $bufferOpen = $branches | Where-Object { $_.operation -is [string] -and $_.operation -ceq 'owned-buffer-open' } | Select-Object -First 1
+                $bufferCloseFailure = $branches | Where-Object { $_.operation -is [string] -and $_.operation -ceq 'owned-buffer-close-failure' } | Select-Object -First 1
+                if ($null -ne $bufferStage -or $null -ne $bufferOpen -or $null -ne $bufferCloseFailure) {
+                  $buffer = [ordered]@{ failureStage = 'unobserved'; closeFailureRecorded = $null -ne $bufferCloseFailure }
+                  if ($bufferStage -is [string] -and $bufferStage -cin @('symbols', 'preview', 'disk-conservation', 'version-update', 'stale-version')) {
+                    $buffer.failureStage = $bufferStage
+                  } elseif ($null -ne $bufferCloseFailure) {
+                    $buffer.failureStage = 'close'
+                  } elseif ($bufferOpen.result.status -is [string] -and $bufferOpen.result.status -cne 'ok') {
+                    $buffer.failureStage = 'open'
+                  }
+                  $observedOperation = switch -CaseSensitive ($buffer.failureStage) {
+                    'open' { 'owned-buffer-open' }
+                    'symbols' { 'owned-buffer-symbols' }
+                    'preview' {
+                      if ($language -ceq 'java') { 'owned-buffer-mutation-refusal' } else { 'owned-buffer-unapplied-preview' }
+                    }
+                    'version-update' { 'owned-buffer-version-update' }
+                    'stale-version' { 'stale-buffer-version-refusal' }
+                    'close' { 'owned-buffer-close' }
+                  }
+                  if ($observedOperation) {
+                    $observed = $branches | Where-Object { $_.operation -is [string] -and $_.operation -ceq $observedOperation } | Select-Object -First 1
+                    $status = $observed.canonical.status ?? $observed.result.status
+                    if ($buffer.failureStage -ceq 'symbols' -and $null -eq $observed) {
+                      # The CLI result is stored before the branch waits for its paired MCP call.
+                      $symbolQuery = $report.operations | Where-Object {
+                        $_.args -and $_.args[0] -ceq 'semantic' -and $_.args[1] -ceq 'query' -and
+                        $_.request.view.kind -ceq 'buffer' -and $_.request.operation -ceq 'symbols'
+                      } | Select-Object -First 1
+                      $status = $symbolQuery.canonical.status
+                    }
+                    $mcpStatus = $observed.mcp.status
+                    $statuses = @('ok', 'unsupported', 'unavailable', 'timeout', 'cancelled', 'stale', 'conflict', 'invalid-request', 'invalid-cursor', 'budget-exceeded')
+                    if ($status -is [string] -and $status -cin $statuses) { $buffer.status = $status }
+                    if ($mcpStatus -is [string] -and $mcpStatus -cin $statuses) { $buffer.mcpStatus = $mcpStatus }
+                  }
+                  $summary.ownedBuffer = $buffer
+                }
+              }
+              if ($writer.status -cin @('admitting', 'admitted', 'observed-application', 'retired-terminal', 'retired-unapplied')) { $summary.writerStatus = $writer.status }
+              $applyResult = $writer.result.status
+              if ($applyResult -is [string] -and $applyResult -cin @('applied', 'partial', 'conflict', 'indeterminate', 'invalid-request', 'unavailable', 'budget-exceeded')) {
+                $summary.applyResult = $applyResult
+              }
+              $classifyApply = ($language -cin @('go', 'typescript') -and $target -ceq 'windows-arm64') -or
+                ($language -ceq 'java' -and $target -cin @('windows-x64-baseline', 'windows-arm64'))
+              if ($classifyApply -and
+                  $summary.writerStatus -ceq 'observed-application' -and $summary.applyResult -ceq 'indeterminate') {
+                $apply = $writer.result
+                $detail = [ordered]@{ kind = 'unobserved' }
+                if ($apply.targets -is [array] -and $apply.targets.Count -gt 0 -and
+                    $apply.durability -is [string] -and $apply.durability -cin @('recorded', 'unconfirmed') -and
+                    $apply.invalidation -is [string] -and $apply.invalidation -cin @('pending', 'complete')) {
+                  $detail.kind = 'journal'
+                  $detail.durability = $apply.durability
+                  $detail.invalidation = $apply.invalidation
+                  $detail.targets = @(
+                    foreach ($row in ($apply.targets | Select-Object -First 4)) {
+                      if ($row.state -is [string] -and $row.state -cin @('unwritten', 'intent', 'unknown', 'applied', 'conflict')) {
+                        $item = [ordered]@{ state = $row.state }
+                        if ($row.observed -is [string] -and $row.observed -cin @('unavailable', 'intended', 'original', 'diverged')) { $item.observed = $row.observed }
+                        if ($row.ownership -is [string] -and $row.ownership -cin @('unavailable', 'same', 'changed')) { $item.ownership = $row.ownership }
+                        if ($row.state -ceq 'conflict' -and $row.reason -is [string] -and
+                            $row.reason -cin @('authorization', 'source-changed', 'ownership', 'path', 'readonly', 'unqualified-writer')) { $item.reason = $row.reason }
+                        $item
+                      }
+                    }
+                  )
+                } elseif ($null -eq $apply.PSObject.Properties['targets'] -and
+                    $apply.applicable -is [bool] -and !$apply.applicable -and
+                    $apply.recoveryRequired -is [bool] -and $apply.recoveryRequired) {
+                  $detail.kind = 'request-refusal'
+                }
+                $summary.indeterminateApply = $detail
+              }
+              $summary.applyConfirmed = $summary.applyResult -ceq 'applied'
+              $summary.retireConfirmed = $writer.retired -eq $true
+              $summary.fixtureRetained = $report.cleanup.fixtureRetained -is [string]
+              $summary.fixtureRemoved = $report.cleanup.fixtureRemoved -eq $true
+              $summary.semanticDrained = $report.cleanup.semantic.drained -eq $true
+              if (-not $summary.semanticDrained) {
+                $semantic = $report.cleanup.semantic
+                $closeFailure = $report.cleanup.closeFailure
+                $summary.semanticCleanupResult = if ($null -eq $semantic) {
+                  if ($closeFailure -is [string] -and $closeFailure -ceq 'Unknown fixture admission') { 'admission-unreadable' }
+                  elseif ($closeFailure -is [string] -and $closeFailure -ceq 'Unknown fixture coordinator proof') { 'endpoint-unreadable' }
+                  elseif ($report.cleanup.ownedProcessesGone -eq $false) { 'request-producer-present' }
+                  elseif ($report.cleanup.mcpCloseCompleted -ne $true -or $report.cleanup.mcpCloseObserved -ne $true) { 'mcp-close-unconfirmed' }
+                  else { 'shutdown-unobserved' }
+                } elseif (@($semantic.workers | Where-Object { $_.absent -ne $true }).Count -gt 0) { 'worker-present' }
+                elseif (@($semantic.providers | Where-Object { $_.absent -ne $true }).Count -gt 0) { 'provider-present' }
+                elseif ($semantic.endpointsReleased -ne $true) { 'endpoint-unreleased' }
+                elseif ($semantic.admission.resolved -ne $true) { 'admission-unresolved' }
+                elseif (-not $semantic.providers) { 'provider-witness-absent' }
+                else { 'job-release-unconfirmed' }
+              }
+              if ($summary.exitCode -eq 2 -and $report.status -ceq 'passed' -and $report.branch -ceq 'pinned-provider-authorized-writer-fixture' -and
+                  $report.manifestSha256 -ceq $summary.manifestSha256 -and $report.provider.artifact.manifestSha256 -ceq $summary.providerInputsSha256 -and
+                  $summary.applyConfirmed -and $summary.retireConfirmed -and $summary.fixtureRemoved -and $summary.semanticDrained) {
+                $summary.status = 'partial-pass'
+              }
+            }
+          } catch {
+            # The stage and allowlisted results are the only diagnostics that leave the runner.
+          } finally {
+            $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $summaryPath -Encoding utf8
+          }
+          if ($summary.status -cne 'partial-pass') { throw "Windows $language writer trial did not pass on $target. Inspect the bounded installed E2E summary." }
+          exit 0
+      - name: Run one P11 JavaScript writer case on Windows
+        if: *windows-writer-guard
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: ${{ inputs.target }}
+          WINDOWS_WRITER_LANGUAGE: javascript
+        run: *windows-writer-case
+      - name: Run one P11 Go writer case on Windows
+        if: *windows-writer-guard
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: ${{ inputs.target }}
+          WINDOWS_WRITER_LANGUAGE: go
+        run: *windows-writer-case
+      - name: Run one P11 Python writer case on Windows
+        if: *windows-writer-guard
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: ${{ inputs.target }}
+          WINDOWS_WRITER_LANGUAGE: python
+        run: *windows-writer-case
+      - name: Run one P11 Rust writer case on Windows
+        if: *windows-writer-guard
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: ${{ inputs.target }}
+          WINDOWS_WRITER_LANGUAGE: rust
+        run: *windows-writer-case
+      - name: Run one P11 Java writer case on Windows
+        if: *windows-writer-guard
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          WINDOWS_NATIVE_STAGE: ${{ steps.windows-prepared.outputs.root }}
+          WINDOWS_SMOKE_RELEASE_DIR: ${{ steps.windows-extracted-release.outputs.destination }}
+          WINDOWS_WRITER_TARGET: ${{ inputs.target }}
+          WINDOWS_WRITER_LANGUAGE: java
+        run: *windows-writer-case
+      - name: Run one P11 Rust writer case on Intel macOS
+        if: >-
+          !cancelled() && steps.restore.outcome == 'success' && runner.os == 'macOS' && runner.arch == 'X64' &&
+          inputs.target == 'darwin-x64' && inputs.runner == 'macos-15-intel' &&
+          github.event_name == 'pull_request' && github.event.pull_request.draft &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == '6.0.0' && github.base_ref == 'main'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -u
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = x86_64
+          test "$(sw_vers -productVersion | cut -d. -f1)" -ge 14
+          mkdir -p .context/installed-e2e
+          root=$(mktemp -d /private/tmp/threadnote-p11-rust-x64.XXXXXX)
+          root_id=$(stat -f '%d:%i' "$root")
+          sdk=/private/tmp/threadnote-p11-rust-sdk-1.99.1-x64
+          sdk_id=''
+          stage=source
+          remove_inputs=true
+          semantic_drained=false
+          status=failed
+          manifest_sha=''
+          inputs_sha=''
+          tree=''
+          writer_code=null
+          receipt_sha=''
+          receipt_details=null
+          finish() {
+            code=$?
+            trap - EXIT
+            if [ "$remove_inputs" = true ]; then
+              if [ -n "$sdk_id" ]; then
+                test ! -L "$sdk" && test "$(stat -f '%d:%i' "$sdk")" = "$sdk_id" && rm -rf -- "$sdk" || code=1
+              fi
+              test ! -L "$root" && test "$(stat -f '%d:%i' "$root")" = "$root_id" && rm -rf -- "$root" || code=1
+            fi
+            if [ "$code" -ne 0 ]; then status=failed; fi
+            jq -n --arg status "$status" --arg stage "$stage" --arg commit "$GITHUB_SHA" \
+              --arg manifestSha256 "$manifest_sha" --arg providerInputsSha256 "$inputs_sha" \
+              --arg sourceTree "$tree" --arg receiptSha256 "$receipt_sha" --argjson receipt "$receipt_details" \
+              --argjson semanticDrained "$semantic_drained" --argjson writerExitCode "$writer_code" \
+              '{version:1,scope:"partial-writer-fixture",target:"darwin-x64",language:"rust",productionQualified:false,
+                $status,$stage,$commit,$sourceTree,$manifestSha256,$providerInputsSha256,$semanticDrained,
+                $writerExitCode,$receiptSha256,$receipt}' \
+              > .context/installed-e2e/p11-darwin-x64-rust-writer.json
+            exit "$code"
+          }
+          trap finish EXIT
+          sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+          fetch() {
+            curl --fail --silent --show-error --location --max-time 120 "$1/$2" -o "$root/$2"
+            test "$(stat -f %z "$root/$2")" = "$3" && test "$(sha "$root/$2")" = "$4"
+          }
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          jq -e --arg commit "$GITHUB_SHA" --arg tree "$tree" '
+            .target == "bun-darwin-x64" and .sourceIdentity == {version:1,$commit,$tree,bun:.sourceIdentity.bun,target:.target}
+          ' dist/release.json > /dev/null
+          jq -n --arg binary "$PWD/dist/threadnote" --arg sourceCommit "$GITHUB_SHA" --arg sourceTree "$tree" \
+            --arg binarySha256 "$(sha dist/threadnote)" --arg releaseSha256 "$(sha dist/release.json)" \
+            '{$binary,$sourceCommit,$sourceTree,$binarySha256,$releaseSha256}' > "$root/candidate.json"
+          manifest_sha=$(sha "$root/candidate.json")
+          stage=archives
+          analyzer=rust-analyzer-x86_64-apple-darwin.gz
+          fetch https://github.com/rust-lang/rust-analyzer/releases/download/2026-10-26 "$analyzer" 14821659 \
+            b3e4904877bcf7013a4a342c449cff1bf0ea0b91d5a1a30ac8df3d32142519c0
+          gzip -dc "$root/$analyzer" > "$root/rust-analyzer"
+          chmod 500 "$root/rust-analyzer"
+          notice_source=https://raw.githubusercontent.com/rust-lang/rust-analyzer/0c4d74686b21f2b3bd8872b6d3cf36ad2e740d49
+          for notice in LICENSE-MIT LICENSE-APACHE; do
+            curl --fail --silent --show-error --location --max-time 120 "$notice_source/$notice" -o "$root/$notice"
+          done
+          stage=sdk
+          mkdir -m 700 "$sdk"
+          sdk_id=$(stat -f '%d:%i' "$sdk")
+          while read -r component size digest; do
+            archive="$component.tar.xz"
+            fetch https://static.rust-lang.org/dist/2026-10-15 "$archive" "$size" "$digest"
+            tar -xf "$root/$archive" -C "$root"
+            /bin/bash "$root/$component/install.sh" --prefix="$sdk" --disable-ldconfig > "$root/install.log" 2>&1
+          done <<'COMPONENTS'
+          rustc-1.99.1-x86_64-apple-darwin 61273988 203feef2c2165d7dda1f30ccf75590f72a6abc52ce259ed1c418de84a6887698
+          cargo-1.99.1-x86_64-apple-darwin 9610548 6636dabcec164909d1c6eb9e2c596148787c84f7d3a02ff68a141569077f80b5
+          rust-std-1.99.1-x86_64-apple-darwin 30578396 484d5b88b424ddd29df196e1eb9420c8335bb5fac90a3c37140253345a8c65c4
+          rust-src-1.99.1 5863216 e485a88c45db546b73571df7bebfcb4454ba4fb552c492e25fc5b00eeb5bf22d
+          COMPONENTS
+          rm -- "$sdk/lib/rustlib/install.log"
+          # The vendor installer sets public file modes even under a private prefix.
+          chmod go-rwx "$sdk/bin/rustc" "$sdk/bin/cargo" "$sdk/bin/rustdoc" \
+            "$sdk/share/doc/rust/COPYRIGHT.html" "$sdk/share/doc/cargo/LICENSE-THIRD-PARTY"
+          stage=byte-preflight
+          bun --eval '
+            import {writeFile} from "node:fs/promises";
+            import {join} from "node:path";
+            import {runtimeAssertPrivateProviderPath, runtimeNativePlatformTarget} from "@threadnote/platform/system";
+            import {rustProviderVersion, rustRuntimePinsForHost, rustToolPath} from "./apps/threadnote/src/semantic/providers/rust.ts";
+            import {readProviderInputs} from "./apps/threadnote/test/evaluation/semantic-qualification/provider-fixture.ts";
+            const [root, sdkDirectory, inputs] = Bun.argv.slice(1), pins = rustRuntimePinsForHost();
+            if (runtimeNativePlatformTarget() !== "darwin-x64" || !pins?.sdkTreeDigest) throw new Error("Rust native host differs");
+            const {providerExecutableDigest: executableDigest, rustcExecutableDigest, cargoExecutableDigest, sdkTreeDigest} = pins;
+            const executable = join(root, "rust-analyzer"), rustdocExecutableDigest = "97d571a2a7d11815bd1cbe74eca4af5cd998eed7bb85c90d036cbae3d7055282";
+            const notices = [
+              {component: "rust-analyzer-source-mit", file: join(root, "LICENSE-MIT"), sha256: "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"},
+              {component: "rust-analyzer-source-apache", file: join(root, "LICENSE-APACHE"), sha256: "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"},
+              {component: "rust-sdk-copyright", file: join(sdkDirectory, "share", "doc", "rust", "COPYRIGHT.html"), sha256: "d518ae2d76bc7a1f0cbf0069b8deafb56efc39c2614cab74a859ef0b467f8373"},
+              {component: "cargo-third-party", file: join(sdkDirectory, "share", "doc", "cargo", "LICENSE-THIRD-PARTY"), sha256: "cbc759b1f17a2ac38fe3eb9e9563b1a08ba0f900611c49faaf68b46907b6d898"}
+            ];
+            runtimeAssertPrivateProviderPath(sdkDirectory, {kind: "directory"});
+            for (const file of [executable, ...["rustc", "cargo", "rustdoc"].map(tool => rustToolPath(sdkDirectory, tool)), ...notices.map(notice => notice.file)])
+              runtimeAssertPrivateProviderPath(file, {kind: "file"});
+            await writeFile(inputs, JSON.stringify({version: 1, language: "rust", providerVersion: rustProviderVersion,
+              executable, executableDigest, rustVersion: "1.99.1", sdkDirectory, sdkTreeDigest,
+              rustcExecutableDigest, cargoExecutableDigest, rustdocExecutableDigest, notices}), {flag: "wx"});
+            await readProviderInputs(inputs);' "$root" "$sdk" "$root/inputs.json" > "$root/preflight.log" 2>&1
+          inputs_sha=$(sha "$root/inputs.json")
+          stage=writer
+          remove_inputs=false
+          writer_code=0
+          bun scripts/qualify-semantic-providers.ts --candidate-manifest "$root/candidate.json" \
+            --provider-inputs "$root/inputs.json" --writer-fixture --output "$root/receipt.json" > "$root/writer.log" 2>&1 || writer_code=$?
+          test -f "$root/receipt.json"
+          test ! -L "$root/receipt.json"
+          test "$(stat -f %z "$root/receipt.json")" -le 2097152
+          if jq -e --arg manifest "$manifest_sha" --arg inputs "$inputs_sha" '
+            .schemaVersion == 1 and .kind == "candidate-transport-branch" and .manifestSha256 == $manifest and
+            .provider.artifact.manifestSha256 == $inputs and .cleanup.fixtureRemoved == true and
+            .cleanup.ownedProcessesGone == true and .cleanup.semantic.drained == true
+          ' "$root/receipt.json" > /dev/null 2>&1; then
+            remove_inputs=true
+            semantic_drained=true
+          fi
+          if receipt_sha=$(sha "$root/receipt.json") &&
+            details=$(jq -ces --arg manifest "$manifest_sha" --arg inputs "$inputs_sha" \
+              --arg commit "$GITHUB_SHA" --arg tree "$tree" '
+              def allowed($values): . as $value |
+                if type == "string" and ($values | index($value)) != null then $value else null end;
+              select(length == 1) | .[0] |
+              select(.schemaVersion == 1 and .kind == "candidate-transport-branch" and
+                .manifestSha256 == $manifest and .provider.artifact.manifestSha256 == $inputs and
+                .candidate.sourceCommit == $commit and .candidate.sourceTree == $tree) |
+              [.providerChecks.navigation.branches[]? | select(.operation |
+                allowed(["explicit-saved-disk-readiness","explicit-owned-buffer-readiness"]))][-1] as $ready |
+              [.operations[]? | select(.args[0] == "semantic")][-1] as $last |
+              .writerRecords[-1] as $writer |
+              {
+                status: (.status | allowed(["passed","failed"])),
+                setup: ((.providerChecks.setup.setup.state // .providerChecks.setup.state) |
+                  allowed(["configured","disabled","preview","missing","incompatible","invalid","invalid-request",
+                    "untrusted","unsupported-platform","indeterminate","unavailable"])),
+                readiness: {
+                  operation: $ready.operation,
+                  status: ($ready.observations[-1].status | allowed(["ok","invalid-request","unavailable","stale"])),
+                  state: ($ready.observations[-1].progress.state |
+                    allowed(["accepted","running","cancelling","ready","failed","cancelled","stale"])),
+                  stage: ($ready.observations[-1].progress.stage |
+                    allowed(["queued","verifying-inputs","preparing-project","acquiring-provider","initializing",
+                      "synchronizing","checking-ready","finalizing"])),
+                  failureOrigin: ($ready.observations[-1].progress.failureOrigin |
+                    allowed(["deadline","cancelled","source","prerequisite","capacity","cleanup"]))
+                },
+                lastCli: {
+                  operation: ($last.args[1] | allowed(["setup","readiness","query","view","change"])),
+                  action: ((if $last.args[1] == "change" then $last.args[2] else
+                      $last.request.operation // $last.request.action end) |
+                    allowed(["start","status","cancel","definition","references","symbols","open","update","close",
+                      "prepare","admit","retire"])),
+                  result: (($last.canonical.status // $last.canonical.state) |
+                    allowed(["configured","ok","accepted","ready","unavailable","unsupported","timeout","conflict",
+                      "stale","invalid-request","admitted","applied","retired"]))
+                },
+                apply: ($writer.result.status |
+                  allowed(["applied","partial","conflict","indeterminate","invalid-request","unavailable","budget-exceeded"])),
+                retired: ($writer.retired | if type == "boolean" then . else null end),
+                writerStatus: ($writer.status |
+                  allowed(["admitting","admitted","observed-application","retired-terminal","retired-unapplied"])),
+                # A closed failure class: the harness deadline, an MCP transport timeout, or a provider fault code.
+                failure: (.failure | if type != "string" then null elif . == "Deadline" then "deadline"
+                  elif test("Request timed out") then "mcp-transport-timeout"
+                  elif test("^Semantic provider fault: [a-z-]+$") then . else "other" end),
+                elapsedMilliseconds: (.elapsedMilliseconds | if type == "number" then floor else null end),
+                lastBranch: ([.providerChecks.navigation.branches[]?.operation | strings |
+                  select(test("^[a-z0-9-]{1,80}$"))][-1]),
+                bufferStage: ([.providerChecks.navigation.branches[]? | select(.operation == "owned-buffer-failure") |
+                  .stage][-1] | allowed(["symbols","preview","disk-conservation","version-update","stale-version"])),
+                # Authored assertion text only: short printable ASCII with no absolute user or temporary path.
+                failureText: (.failure | if type == "string" and length <= 200 and test("^[ -~]+$") and
+                  (test("/(Users|private|var|tmp|home)/|[\\\\]") | not) then . else null end)
+              }
+            ' "$root/receipt.json" 2>/dev/null) && test "$(sha "$root/receipt.json")" = "$receipt_sha"; then
+            receipt_details=$details
+          fi
+          test "$semantic_drained" = true
+          test "$writer_code" -eq 2
+          jq -e '.status == "passed" and .branch == "pinned-provider-authorized-writer-fixture" and
+            .writerRecords[-1].result.status == "applied" and .writerRecords[-1].retired == true' "$root/receipt.json" > /dev/null
+          status=partial-pass
       - name: Preserve installed E2E timings
         if: ${{ always() && !endsWith(inputs.target, '-musl') }}
         uses: actions/upload-artifact@v7
@@ -446,6 +1542,24 @@ jobs:
           path: .context/release-artifact/
           include-hidden-files: true
           if-no-files-found: ignore
+      - name: Enforce the production ready-read result
+        if: >-
+          ${{ !cancelled() &&
+          ((steps.production-ready-read.outcome == 'failure' && steps.production-ready-read.conclusion == 'success') ||
+          (steps.isolated-ready-read.outcome == 'failure' && steps.isolated-ready-read.conclusion == 'success')) }}
+        shell: bash
+        run: |
+          echo "::error::Production ready-read worker tests failed."
+          exit 1
+      - name: Remove owned Linux temporary storage
+        if: always() && runner.os == 'Linux' && env.THREADNOTE_CI_TEST_TMPDIR != ''
+        shell: bash
+        run: |
+          bun --eval 'import {lstatSync,realpathSync,rmSync} from "node:fs";
+          const root=Bun.env.THREADNOTE_CI_TEST_TMPDIR;
+          if(!/^\/tmp\/threadnote-ci-[A-Za-z0-9]+$/.test(root)||realpathSync(root)!==root)throw new Error("Owned CI temporary root changed");
+          const stat=lstatSync(root); if(!stat.isDirectory()||stat.uid!==process.getuid()||(stat.mode&0o077)!==0)throw new Error("Owned CI temporary root changed");
+          rmSync(root,{recursive:true});'
 
   # macOS Intel splits its catalog profiles so the slowest host keeps a short critical path.
   extracted-workflows:
@@ -473,6 +1587,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
+          # The Windows ARM64 image moved the workspace to D:, and a restored Bun cache misses C:\Users\runneradmin\.bun.
+          no-cache: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' }}
       - run: bun install --frozen-lockfile
       - name: macOS workflow prerequisites
         run: command -v rg || brew install ripgrep
@@ -500,3 +1616,158 @@ jobs:
           path: .context/release-artifact/
           include-hidden-files: true
           if-no-files-found: ignore
+
+  musl-native:
+    name: Native musl binary and ownership · ${{ inputs.target }}
+    if: endsWith(inputs.target, '-musl')
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - name: Build and execute in native musl userspace
+        shell: bash
+        env:
+          RELEASE_TARGET: ${{ inputs.target }}
+          MATRIX_RUNNER: ${{ inputs.runner }}
+          # Official oven/bun1.4.4 Alpine index; both native amd64/arm64 manifests verified.
+          MUSL_IMAGE: oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a
+        run: |
+          set -euo pipefail
+          case "$RELEASE_TARGET" in
+            linux-x64-musl) test "$(uname -m)" = x86_64; THREADNOTE_BUILD_TARGET=bun-linux-x64-baseline-musl ;;
+            linux-arm64-musl) test "$(uname -m)" = aarch64; THREADNOTE_BUILD_TARGET=bun-linux-arm64-musl ;;
+            *) exit 1 ;;
+          esac
+          export THREADNOTE_BUILD_TARGET
+          mkdir -p .context/semantic-platform
+          docker pull "$MUSL_IMAGE"
+          docker image inspect "$MUSL_IMAGE" > .context/semantic-platform/image.json
+          # A /tmp mount cannot repair an OverlayFS process root: native ownership
+          # proof starts at literal /. Use the runner filesystem only after admission,
+          # avoiding a second filesystem image/loop device or a memory-sized tmpfs root.
+          rootfs="$(mktemp -d "$RUNNER_TEMP/threadnote-musl-root.XXXXXX")"
+          readonly rootfs
+          image_container=''
+          cleanup() {
+            status=$?
+            trap - EXIT
+            cleanup_failed=0
+            for target in proc dev workspace; do
+              if mountpoint -q "$rootfs/$target"; then
+                sudo umount "$rootfs/$target" || cleanup_failed=1
+              fi
+            done
+            # Never traverse a surviving workspace bind mount during deletion.
+            if test "$cleanup_failed" -eq 0; then
+              sudo rm -rf -- "$rootfs"
+            else
+              echo 'Musl root cleanup left a mounted job-owned root; refusing deletion.' >&2
+              status=1
+            fi
+            if test -n "$image_container"; then
+              docker rm "$image_container" || status=1
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          root_magic="$(stat --file-system --format=%t "$rootfs")"
+          case "$root_magic" in ef53|58465342|9123683e|1021994) ;; *) echo "Unsupported musl root filesystem: $root_magic" >&2; exit 1 ;; esac
+          root_options="$(findmnt --noheadings --output OPTIONS --target "$rootfs")"
+          case ",$root_options," in *,ro,*) echo 'Read-only musl root filesystem.' >&2; exit 1 ;; esac
+          printf '{"filesystemMagic":"0x%s","readOnly":false}\n' "$root_magic" > .context/semantic-platform/root-filesystem-host.json
+          image_id="$(docker image inspect --format '{{.Id}}' "$MUSL_IMAGE")"
+          image_container="$(docker create --user root "$image_id")"
+          docker inspect "$image_container" > .context/semantic-platform/root-container.json
+          docker export "$image_container" | sudo tar --extract --preserve-permissions --file=- --directory="$rootfs"
+          sudo chown root:root "$rootfs"
+          sudo chmod 0755 "$rootfs"
+          for target in etc dev proc workspace root; do
+            test ! -L "$rootfs/$target"
+            sudo mkdir -p "$rootfs/$target"
+          done
+          sudo chmod 0700 "$rootfs/root"
+          sudo rm -f -- "$rootfs/etc/resolv.conf"
+          sudo cp -L /etc/resolv.conf "$rootfs/etc/resolv.conf"
+          sudo mount --bind "$PWD" "$rootfs/workspace"
+          sudo mount --bind /dev "$rootfs/dev"
+          # Match the former container isolation: namespace exit kills its children,
+          # and its /proc mount disappears before outer bind-mount cleanup.
+          sudo unshare --mount --pid --fork --kill-child --mount-proc="$rootfs/proc" chroot "$rootfs" \
+            /usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            THREADNOTE_BUILD_TARGET="$THREADNOTE_BUILD_TARGET" RELEASE_TARGET="$RELEASE_TARGET" \
+            MUSL_IMAGE="$MUSL_IMAGE" MATRIX_RUNNER="$MATRIX_RUNNER" sh -se <<'MUSL'
+              cd /workspace
+              test "$(id -u)" -eq 0
+              test "$HOME" = /root
+              apk add --no-cache bash git ripgrep bubblewrap libstdc++ libgcc acl build-base tar curl ca-certificates
+              bun --version > .context/semantic-platform/bun-version.txt
+              uname -m > .context/semantic-platform/architecture.txt
+              apk info -v > .context/semantic-platform/system-packages.txt
+              ldd /usr/local/bin/bun > .context/semantic-platform/bun-libraries.txt 2>&1
+              git config --global --add safe.directory /workspace
+              # Reproduce root prepare explicitly: the pinned Effect Oxlint replacement does not support musl.
+              bun install --frozen-lockfile --ignore-scripts
+              bun --bun husky
+              bun --bun effect-tsgo patch --no-typescript --oxlint --skip-missing
+              printf '%s\n' 'Effect Oxlint integration: unsupported on musl; no lint run or pass is claimed.' > .context/semantic-platform/effect-lint-status.txt
+              bun --eval 'import {runtimeNativePlatformTarget,runtimeNativePlatformSupport} from "@threadnote/platform/system"; const support=runtimeNativePlatformSupport(); if(!support.writer||!support.providerTree)throw new Error("Native semantic platform capability unavailable"); const actual=runtimeNativePlatformTarget(); const expected=Bun.env.THREADNOTE_BUILD_TARGET.slice(4); if(actual!==expected)throw new Error(`Native libc/CPU target mismatch: ${actual} != ${expected}`); console.log(actual);' > .context/semantic-platform/native-target.txt
+              private_tmp="$(mktemp -d /tmp/threadnote-ci-XXXXXX)"
+              export TMPDIR="$private_tmp"
+              trap 'rm -rf -- "$private_tmp"' EXIT
+              bun --eval 'import {statfsSync,statSync} from "node:fs"; const allowed=new Set([0xef53,0x58465342,0x9123683e,0x01021994]); const paths=["/","/workspace",Bun.env.HOME,Bun.env.TMPDIR]; const observations=paths.map(path=>({role:path==="/"?"root":path==="/workspace"?"workspace":path===Bun.env.HOME?"home":"private-temp",filesystemType:statfsSync(path).type,ownerUid:statSync(path).uid,mode:statSync(path).mode&0o7777})); console.log(JSON.stringify(observations)); if(observations.some(item=>!allowed.has(item.filesystemType)))throw new Error("Unsupported musl qualification filesystem");' > .context/semantic-platform/private-temp-filesystem.json
+              # Prove real default-ACL xattrs before the unchanged native negative test.
+              acl_probe="$(mktemp -d "$private_tmp/acl-preflight.XXXXXX")"
+              chmod 0700 "$acl_probe"
+              setfacl -m d:u::rwx,d:g::---,d:o::--- "$acl_probe"
+              test "$(stat -c %a "$acl_probe")" = 700
+              getfacl -cp "$acl_probe" > .context/semantic-platform/default-acl-preflight.txt
+              grep -Fx 'default:user::rwx' .context/semantic-platform/default-acl-preflight.txt
+              grep -Fx 'default:group::---' .context/semantic-platform/default-acl-preflight.txt
+              grep -Fx 'default:other::---' .context/semantic-platform/default-acl-preflight.txt
+              setfacl -k "$acl_probe"
+              getfacl -cp "$acl_probe" > .context/semantic-platform/default-acl-cleared.txt
+              test "$(grep -c '^default:' .context/semantic-platform/default-acl-cleared.txt)" -eq 0
+              rmdir "$acl_probe"
+              # Observe the existing bounded ACL fixture before the strict native proof can abort.
+              acl_diagnostic_status=0
+              bun --bun vitest run packages/platform/test/writer-system/linux-acl.test.ts -t 'refuses an actual Linux default ACL while the private directory mode remains0700' --testTimeout=30000 --reporter=default --reporter=json --outputFile=.context/semantic-platform/private-acl-diagnostic.json > .context/semantic-platform/private-acl-diagnostic.log 2>&1 || acl_diagnostic_status=$?
+              cat .context/semantic-platform/private-acl-diagnostic.log
+              printf '{"exitCode":%s}\n' "$acl_diagnostic_status" > .context/semantic-platform/private-acl-diagnostic-status.json
+              bun --eval 'import {runtimeOpenPrivateWriterDirectory,runtimeClosePrivateWriterDirectory} from "@threadnote/platform/system"; const handle=runtimeOpenPrivateWriterDirectory(Bun.env.TMPDIR); runtimeClosePrivateWriterDirectory(handle); console.log("Native private musl temporary storage proof passed; production qualification remains false");'
+              test "$acl_diagnostic_status" -eq 0
+              install -d -m 0700 /work
+              RUNNER_OS=Linux RUNNER_TEMP=/work EXPECTED_HOST="$RELEASE_TARGET" THREADNOTE_COMMIT="$(git rev-parse HEAD)" \
+                THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER=3 bash tools/ci/run-native-typescript-musl.sh inside
+              prepared="$(bun -e 'console.log((await Bun.file("/work/ntc-evidence/prepare.json").json()).assetDirectory)')"
+              bun tools/semantic/build-typescript-native.ts --verify-prepared "$prepared" --require-reviewed-pin \
+                > .context/semantic-platform/native-typescript-pin.json
+              THREADNOTE_NATIVE_TYPESCRIPT_REQUIRED=1 THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER=native \
+                THREADNOTE_TYPESCRIPT_NATIVE_PREPARED_ASSET_DIR="$prepared" \
+                bun --bun vitest run apps/threadnote/test/unit/code-graph.parser-worker.test.ts apps/threadnote/test/unit/semantic-typescript-runtime.test.ts \
+                -t 'projects diagram source order in a real native worker|blocks an eligible plugin initially, through inheritance and after a watched config change' \
+                --maxWorkers=1 --no-file-parallelism --reporter=default --reporter=json --outputFile=.context/semantic-platform/native-typescript.json
+              bun -e 'const result = await Bun.file(".context/semantic-platform/native-typescript.json").json(); if (result.numPassedTests !== 2) throw new Error("Both native TypeScript proofs must pass.");'
+              bun --bun vitest run packages/platform/test/system-stable-read.test.ts packages/platform/test/writer-system/linux-acl.test.ts packages/platform/test/writer-system/provider-process.test.ts apps/threadnote/test/unit/semantic-runtime.test.ts apps/threadnote/test/unit/semantic-writer-process.test.ts apps/threadnote/test/unit/semantic-operations.test.ts apps/threadnote/test/unit/semantic-mcp-cli.test.ts apps/threadnote/test/unit/semantic-python.test.ts apps/threadnote/test/unit/semantic-go-rust.test.ts apps/threadnote/test/unit/semantic-java-preparation.test.ts --reporter=default --reporter=json --outputFile=.context/semantic-platform/components.json
+          MUSL
+          output="$RUNNER_TEMP/native-typescript-musl-evidence"
+          install -d -m 0700 "$output"
+          sudo chroot "$rootfs" /bin/cat /work/ntc-evidence/native-typescript-construction.tar \
+            | cat > "$output/native-typescript-construction.tar"
+      - name: Export the verified native musl TypeScript construction
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-typescript-musl-${{ inputs.target }}
+          path: ${{ runner.temp }}/native-typescript-musl-evidence/native-typescript-construction.tar
+          if-no-files-found: error
+      - name: Preserve native musl evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: semantic-native-${{ inputs.target }}
+          path: .context/semantic-platform/
+          include-hidden-files: true
+          if-no-files-found: error

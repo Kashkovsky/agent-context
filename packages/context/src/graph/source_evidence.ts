@@ -1,7 +1,7 @@
 import {Array as EffectArray} from 'effect';
 import {Effect} from 'effect';
 import {codeGraphCitationSourceKey, readCodeGraphCitationSources} from '@threadnote/graph/citation/source';
-import type {CodeGraphQueryResult, RepositoryIdentity} from '@threadnote/graph/types';
+import type {CodeGraphQueryResult, CodeGraphStatus, RepositoryIdentity} from '@threadnote/graph/types';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {CONTEXT_BRIEF_SOURCE_MAXIMUM_COVERED_REFS, type ContextBriefSourceExcerptV1} from '../types.js';
 import * as EffectString from 'effect/String';
@@ -122,8 +122,11 @@ export function selectContextBriefSourceRanges(
 }
 
 export interface ContextBriefSourceEvidenceRequest {
+  readonly additionalRanges?: readonly ContextBriefSourceRangeCandidateV1[];
   readonly identity: RepositoryIdentity;
   readonly maximumContentBytes: number;
+  /** The status used to admit this graph result, when the graph reader invoked the source reader. */
+  readonly observedStatus?: CodeGraphStatus;
   readonly repositoryKey: string;
   readonly result: CodeGraphQueryResult;
 }
@@ -136,7 +139,12 @@ export interface ContextBriefSourceEvidenceResult {
 export const retrieveContextBriefSourceEvidence = Effect.fn('contextBrief.retrieveSourceEvidence')(function* (
   input: ContextBriefSourceEvidenceRequest,
 ) {
-  const ranges = selectContextBriefSourceRanges(contextBriefSourceRangeCandidates(input.result));
+  const ranges = selectContextBriefSourceRanges([
+    ...EffectArray.map(contextBriefSourceRangeCandidates(input.result), candidate =>
+      input.additionalRanges?.length ? {...candidate, rank: candidate.rank + 1} : candidate,
+    ),
+    ...(input.additionalRanges ?? []),
+  ]);
   if (ranges.length === 0) return {excerpts: [], gaps: ['graph-source-selection-empty']} as const;
   const sources = uniqueSources(ranges);
   const resolved = yield* readCodeGraphCitationSources({

@@ -23,6 +23,7 @@ import {writeFinalCliOutput} from '../effect/cli/output.js';
 import {getJsonEffect, HttpService} from '@threadnote/platform/http';
 import {sha256FileHex} from '@threadnote/platform/digest';
 import {runtimeLinuxLibc, SystemInfo, type SystemInfoShape} from '@threadnote/platform/system';
+import {ensurePrivateHome} from '../home_privacy.js';
 import {
   activeInstalledVersion,
   activateStandaloneRelease,
@@ -392,7 +393,7 @@ export const runUpdate = Effect.fn('runUpdate')(function* (config: RuntimeConfig
       'Skipping local integration repair because --no-repair was provided. MCP host configurations were not refreshed.',
     );
   }
-  yield* withStandaloneInstallationLock(pruneStandaloneReleases(releaseRoot, dryRun), dryRun);
+  yield* withStandaloneInstallationLock(pruneStandaloneReleases(releaseRoot, dryRun, config.agentContextHome), dryRun);
   if (postUpdateResult !== undefined && Result.isFailure(postUpdateResult)) {
     return yield* postUpdateResult.failure;
   }
@@ -811,6 +812,10 @@ export const runPostUpdate = Effect.fn('runPostUpdate')(function* (config: Runti
   const toVersion = options.toVersion;
   const system = yield* SystemInfo;
   const interactive = system.stdinIsTTY && system.stdoutIsTTY;
+  // Earlier releases could create the data home with the umask default; private semantic storage refuses it. Only
+  // existing directories change here, so home migrations still see the layout they inspect. Post-update stays silent
+  // for a home without migrations; install reports the same restriction.
+  if (options.dryRun !== true) yield* ensurePrivateHome(config, {dryRun: false, create: false});
   yield* runApplicablePostUpdateMigrations(config, {
     dryRun: options.dryRun === true,
     fromVersion,

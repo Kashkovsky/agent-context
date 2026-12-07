@@ -7,6 +7,7 @@ import {
   isGraphQueryVisualization,
   isGraphViewPage,
   isGraphVisualization,
+  isMemoryResponse,
 } from '../api/response_guards.js';
 import {Array as EffectArray} from 'effect';
 import {
@@ -36,7 +37,7 @@ import type {
   GraphViewPage,
 } from '@threadnote/manager/graph';
 import type {ManagerGraphVisualizationLimits} from '@threadnote/graph/visualization/limits';
-import type {BulkItemResult, PanelName, TreeNode} from '@threadnote/manager/ui/contracts';
+import type {BulkItemResult, MemoryResponse, PanelName, TreeNode} from '@threadnote/manager/ui/contracts';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 
@@ -53,6 +54,24 @@ export const SIDEBAR_WIDTH_DEFAULT = 180;
 export const SIDEBAR_WIDTH_KEY = 'threadnote.manager.navigationWidth';
 export const SIDEBAR_WIDTH_MAX = 440;
 export const SIDEBAR_WIDTH_MIN = 155;
+
+export async function readManagerMemory(uri: string, isCurrent: () => boolean): Promise<MemoryResponse | undefined> {
+  const path = `/api/memory?uri=${encodeURIComponent(uri)}`;
+  const read = () => api<MemoryResponse>(path, undefined, undefined, isMemoryResponse);
+  try {
+    return await read();
+  } catch (cause) {
+    if (!Schema.is(ManagerApiError)(cause) || cause.status !== 503 || cause.code !== 'memory-identity-unavailable')
+      throw cause;
+    const delay = cause.retryAfterMilliseconds;
+    if (delay === undefined || delay < 0 || delay > 1500) throw cause;
+    if (!isCurrent()) return;
+    const {promise, resolve} = Promise.withResolvers<void>();
+    window.setTimeout(resolve, delay);
+    await promise;
+    return isCurrent() ? read() : undefined;
+  }
+}
 
 export function canPublishMemoryFromManager(
   uri: string | undefined,

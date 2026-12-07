@@ -1,10 +1,18 @@
 import {SecureRandom} from 'effect/crypto';
 import {Array as EffectArray} from 'effect';
-import {Context, Effect, FileSystem, Layer, Option, Path, Predicate, Queue, Stdio, Stream, Schema} from 'effect';
+import {Context, Effect, FileSystem, Layer, Option, Path, Predicate, Queue, Stdio, Stream, Schema, Scope} from 'effect';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {fromPromise, fromPromiseInterruptibleAwaiting} from '@threadnote/platform/errors';
 import {isFileLockTimeout, withExclusiveFileLock} from '@threadnote/platform/file/lock';
-import {SystemInfo, type SystemInfoShape} from '@threadnote/platform/system';
+import {
+  SystemInfo,
+  runtimeSpawnOwnedProviderTree,
+  runtimeObserveOwnedProviderTree,
+  runtimeObserveOwnedProviderResources,
+  runtimeTerminateOwnedProviderTree,
+  runtimeCloseOwnedProviderTree,
+  type SystemInfoShape,
+} from '@threadnote/platform/system';
 import {
   cachedCodeGraphFactByteUpperBound,
   cachedCodeGraphFactBytes,
@@ -17,9 +25,50 @@ import type {CodeGraphFileFacts, CodeGraphInventoryFile, CodeGraphSymbol} from '
 import {CODE_GRAPH_PARSER_WORKER_ARGUMENT} from '@threadnote/graph/worker_protocol';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
+import {
+  createNativeTypeScriptSession,
+  connectNativeTypeScriptPipeSession,
+  nativeTypeScriptSessionOwnership,
+  nativeTypeScriptOwnershipUnknown,
+  NativeTypeScriptSessionService,
+  isNativeTypeScriptSource,
+  type NativeTypeScriptSession,
+  NativeTypeScriptUnavailable,
+  boundedNativeTypeScriptSession,
+  codeGraphTypeScriptBackend,
+  type CodeGraphTypeScriptBackend,
+} from './typescript_runtime.js';
+import type {CodeGraphSourceSequenceOutcome, CodeGraphSourceSequenceRequest} from './query/diagram_sequence.js';
+import {
+  decodeSourceSequenceRequest,
+  decodeSourceSequenceResponse,
+  PARSER_WORKER_PROTOCOL_VERSION,
+  projectParserWorkerSourceSequence,
+  sourceSequenceUnavailable,
+  type ParserWorkerSourceSequenceRequest,
+  type ParserWorkerSourceSequenceResponse,
+} from './parser_worker_sequence.js';
+import {parserWorkerSpawnOptions} from './parser_worker_launch.js';
+import {
+  currentHardwareConcurrency,
+  explicitParserWorkerCapacity,
+  nativeParserWorkerCapacity,
+  parserWorkerCapacity,
+  type CodeGraphParserLanePlan,
+  type ParserWorkerEnvironment,
+} from './parser_worker_capacity.js';
 
 export {CODE_GRAPH_PARSER_WORKER_ARGUMENT};
-export const CODE_GRAPH_PARSER_WORKERS_ENV = 'THREADNOTE_CODE_GRAPH_PARSER_WORKERS';
+export {
+  CODE_GRAPH_NATIVE_PARSER_WORKERS_ENV,
+  CODE_GRAPH_PARSER_WORKERS_ENV,
+  nativeParserWorkerCapacity,
+  parserWorkerCapacity,
+  plannedGeneralParserLanes,
+  warmPlannedParserCapacity,
+  type CodeGraphParserLanePlan,
+  type ParserWorkerCapacityInput,
+} from './parser_worker_capacity.js';
 export const CODE_GRAPH_PARSER_TIMEOUT_ENV = 'THREADNOTE_CODE_GRAPH_PARSER_TIMEOUT_MS';
 export const CODE_GRAPH_PARSER_IDLE_TIMEOUT_ENV = 'THREADNOTE_CODE_GRAPH_PARSER_IDLE_TIMEOUT_MS';
 export const CODE_GRAPH_PARSER_ALLOCATION_BYTES_ENV = 'THREADNOTE_CODE_GRAPH_PARSER_ALLOCATION_BYTES_MAX';
@@ -30,7 +79,7 @@ export const CODE_GRAPH_PARSER_SYMBOLS_MAXIMUM = 4_000;
 export const CODE_GRAPH_PARSER_ALLOCATION_BYTES_MAXIMUM = 512 * 1_048_576;
 export const CODE_GRAPH_PARSER_RSS_BYTES_MAXIMUM = 2 * 1_024 * 1_024 * 1_024;
 
-const PROTOCOL_VERSION = 1;
+const PROTOCOL_VERSION = PARSER_WORKER_PROTOCOL_VERSION;
 const DEFAULT_REQUEST_TIMEOUT_MILLISECONDS = 60_000;
 const DEFAULT_IDLE_TIMEOUT_MILLISECONDS = 60_000;
 const MAX_PROTOCOL_LINE_BYTES = 256 * 1_048_576;
@@ -39,20 +88,28 @@ const WORKER_SHUTDOWN_TIMEOUT_MILLISECONDS = 500;
 const SLOT_RETRY_MILLISECONDS = 25;
 const SLOT_STALE_MILLISECONDS = 30_000;
 const PARSER_WORKER_PREWARM_CONCURRENCY = 4;
-const PARSER_WORKER_MEMORY_BYTES_PER_SLOT = 8 * 1_024 * 1_024 * 1_024;
-const PARSER_WORKER_WARMUP_SOURCE = 'export const __threadnoteParserWarmup = true;\n';
+const PARSER_WORKER_WARMUP_SOURCE = '{"__threadnoteParserWarmup":true}\n';
 const PARSER_WORKER_WARMUP_FILE: CodeGraphInventoryFile = {
   blobId: '',
   content: PARSER_WORKER_WARMUP_SOURCE,
   contentHash: sha256HexSync(PARSER_WORKER_WARMUP_SOURCE),
-  language: 'typescript',
+  language: 'json',
   mode: '100644',
-  path: '.threadnote/parser-warmup.ts',
+  path: '.threadnote/parser-warmup.json',
   size: Buffer.byteLength(PARSER_WORKER_WARMUP_SOURCE, 'utf8'),
   source: 'worktree',
 };
-
-type ParserWorkerEnvironment = Readonly<Record<string, string | undefined>>;
+const PARSER_WORKER_TYPESCRIPT_WARMUP_SOURCE = 'export const __threadnoteParserWarmup = true;\n';
+const PARSER_WORKER_TYPESCRIPT_WARMUP_FILE: CodeGraphInventoryFile = {
+  blobId: '',
+  content: PARSER_WORKER_TYPESCRIPT_WARMUP_SOURCE,
+  contentHash: sha256HexSync(PARSER_WORKER_TYPESCRIPT_WARMUP_SOURCE),
+  language: 'typescript',
+  mode: '100644',
+  path: '.threadnote/parser-warmup.ts',
+  size: Buffer.byteLength(PARSER_WORKER_TYPESCRIPT_WARMUP_SOURCE, 'utf8'),
+  source: 'worktree',
+};
 
 export type ParserWorkerFailureReason =
   | 'abort'
@@ -124,10 +181,15 @@ export interface ParserWorkerSpawnOptions {
   readonly arguments: readonly string[];
   readonly environment: ParserWorkerEnvironment;
   readonly executable: string;
+  readonly cwd: string;
+  readonly nativeTypeScript?: boolean;
+  readonly startupDeadline?: number;
+  readonly compilerAssetDirectory?: string;
 }
 
 export type ParserWorkerSpawner = (
   options: ParserWorkerSpawnOptions,
+  signal?: AbortSignal,
 ) => ParserWorkerProcess | Promise<ParserWorkerProcess>;
 
 export interface CodeGraphParserPoolOptions {
@@ -139,6 +201,8 @@ export interface CodeGraphParserPoolOptions {
   readonly maxStderrBytes?: number;
   readonly requestTimeoutMilliseconds?: number;
   readonly spawnWorker?: ParserWorkerSpawner;
+  /** Isolated parser tests can select a backend without changing the application host setting. */
+  readonly typeScriptBackend?: CodeGraphTypeScriptBackend;
 }
 
 interface ParserWorkerRequest {
@@ -195,8 +259,13 @@ export class ParserWorkerConfigurationError extends Schema.TaggedError<
   {readonly brand: unique symbol}
 >()('ParserWorkerConfigurationError', {message: Schema.String}) {}
 
+/** A native lane may run a native TypeScript compiler pair; a general lane never does. */
+export type CodeGraphParserLane = 'native' | 'general';
 export interface CodeGraphParserPoolShape {
+  readonly typeScriptBackend?: CodeGraphTypeScriptBackend;
   readonly capacity: number;
+  /** Slots that may own a native TypeScript compiler; native TypeScript work runs only on them. */
+  readonly nativeCapacity: number;
   readonly extract: (
     file: CodeGraphInventoryFile,
     threadnoteHome: string,
@@ -207,31 +276,33 @@ export interface CodeGraphParserPoolShape {
     use: (
       extract: (file: CodeGraphInventoryFile) => Effect.Effect<CodeGraphParserResult, never>,
     ) => Effect.Effect<A, E, R>,
-  ) => Effect.Effect<A, E, R>;
+    lane?: CodeGraphParserLane,
+  ) => Effect.Effect<A, E | ParserWorkerError, R>;
   readonly warm: (
     threadnoteHome: string,
     requestedSlots?: number,
+    nativeTypeScript?: boolean,
+    /** Warm only the slots of the lanes that planned work runs; every slot when omitted. */
+    lanes?: CodeGraphParserLanePlan,
   ) => Effect.Effect<void, ParserWorkerConfigurationError>;
   readonly trimIdle: Effect.Effect<void, never>;
-}
-
-export function warmPlannedParserCapacity(
-  pool: CodeGraphParserPoolShape,
-  threadnoteHome: string,
-  fileCount: number,
-): Effect.Effect<void, ParserWorkerConfigurationError> {
-  return fileCount <= pool.capacity ? Effect.void : pool.warm(threadnoteHome, fileCount);
+  /**
+   * Projects a diagram's source order in a worker that borrows this pool's native TypeScript session. Any worker,
+   * session or budget failure, or a `deadline` (wall-clock milliseconds) already passed, is `unavailable`.
+   */
+  readonly projectSourceSequence: (
+    request: CodeGraphSourceSequenceRequest,
+    threadnoteHome: string,
+    deadline: number,
+  ) => Effect.Effect<CodeGraphSourceSequenceOutcome, never>;
 }
 
 class ParserWorkerSessionUseError<E> {
   constructor(readonly error: E) {}
 }
-
-export interface ParserWorkerCapacityInput {
-  readonly effectiveMemoryBytes?: number;
-  readonly environment: ParserWorkerEnvironment;
-  readonly hardwareConcurrency: number;
-  readonly override?: number;
+/** The SDK changed under a public operation: its results are not trusted and are never re-run as degraded. */
+class ParserWorkerSdkFenceFailure {
+  constructor(readonly error: ParserWorkerError) {}
 }
 
 export class CodeGraphParserPool extends Context.Service<CodeGraphParserPool, CodeGraphParserPoolShape>()(
@@ -254,6 +325,8 @@ export function codeGraphParserPoolLayer(
         const path = yield* Path.Path;
         const system = yield* SystemInfo;
         const environment = system.environment();
+        const typeScriptBackend = options.typeScriptBackend ?? codeGraphTypeScriptBackend;
+        const needsNativeTypeScript = (path: string) => isNativeTypeScriptSource(path, typeScriptBackend);
         const explicitCapacity = explicitParserWorkerCapacity(environment, options.capacity);
         const capacity =
           explicitCapacity ??
@@ -282,21 +355,59 @@ export function codeGraphParserPoolLayer(
         );
         const maxStderrBytes = positiveInteger(options.maxStderrBytes, STDERR_BYTES_LIMIT);
         const spawnWorker = options.spawnWorker ?? spawnBunParserWorker;
+        const nativeCapacity = typeScriptBackend === 'native' ? nativeParserWorkerCapacity(capacity, environment) : 0;
+        const generalCapacity = capacity - nativeCapacity;
         const slots = Array.from(
           {length: capacity},
           (_, index) =>
             new ParserWorkerSlot(
               index,
+              index < nativeCapacity ? 'native' : 'general',
               system,
               requestTimeoutMilliseconds,
               idleTimeoutMilliseconds,
               maxProtocolLineBytes,
               maxStderrBytes,
               spawnWorker,
+              typeScriptBackend,
             ),
         );
-        const available = yield* Queue.unbounded<ParserWorkerSlot>();
-        yield* Queue.offerAll(available, slots);
+        const nativeAvailable = yield* Queue.unbounded<ParserWorkerSlot>();
+        const generalAvailable = yield* Queue.unbounded<ParserWorkerSlot>();
+        const queueFor = (lane: CodeGraphParserLane) =>
+          nativeCapacity === 0 || (lane === 'general' && generalCapacity > 0) ? generalAvailable : nativeAvailable;
+        // A slot always returns to the queue of its own role.
+        const release = (slot: ParserWorkerSlot) => Queue.offer(queueFor(slot.role), slot);
+        // Lowest index first, so a lane reuses the worker it started instead of starting one per idle slot.
+        const takeLowest = (lane: CodeGraphParserLane) =>
+          Effect.gen(function* () {
+            const idle = [yield* Queue.take(queueFor(lane)), ...(yield* Queue.clear(queueFor(lane)))];
+            const lowest = EffectArray.reduce(idle, idle[0], (best, slot) => (slot.index < best.index ? slot : best));
+            yield* Queue.offerAll(
+              queueFor(lane),
+              EffectArray.filter(idle, slot => slot !== lowest),
+            );
+            return lowest;
+          }).pipe(Effect.uninterruptible);
+        const releaseAll = (idle: readonly ParserWorkerSlot[]) => Effect.forEach(idle, release, {discard: true});
+        const clearIdle = Effect.zipWith(
+          Queue.clear(nativeAvailable),
+          Queue.clear(generalAvailable),
+          (native, general) => [...native, ...general].sort((left, right) => left.index - right.index),
+        );
+        yield* releaseAll(slots);
+        // Native and general slots hold separate global lock ranges, so the cross-process total stays at `capacity`.
+        const globalSlot = <A, E, R>(slot: ParserWorkerSlot, threadnoteHome: string, effect: Effect.Effect<A, E, R>) =>
+          withGlobalParserSlot(crypto, fs, path, system, threadnoteHome, lockRange(slot), slot.index, effect);
+        // A worker idle in a lane that planned work never runs only adds resident memory. Native lanes take general
+        // work only without general slots, as the materializer schedules them.
+        const runsPlannedLane = (slot: ParserWorkerSlot, lanes: CodeGraphParserLanePlan | undefined) =>
+          lanes === undefined ||
+          (slot.role === 'native'
+            ? lanes.native || (lanes.general && generalCapacity === 0)
+            : lanes.general && slot.index < nativeCapacity + (lanes.generalSlots ?? generalCapacity));
+        const lockRange = (slot: ParserWorkerSlot) =>
+          slot.role === 'native' ? {first: 0, count: nativeCapacity} : {first: nativeCapacity, count: generalCapacity};
         const degradedResult = (file: CodeGraphInventoryFile, cause: unknown): CodeGraphParserResult => {
           const reason = Schema.is(ParserWorkerError)(cause) ? cause.reason : 'protocol';
           return {
@@ -331,7 +442,7 @@ export function codeGraphParserPoolLayer(
           file.bytes === undefined && sourceBudgetResult(file) === undefined;
         const workPlans = new WeakMap<
           readonly CodeGraphInventoryFile[],
-          {readonly required: boolean; readonly warm: boolean}
+          {readonly required: boolean; readonly warm: boolean; readonly nativeTypeScript: boolean}
         >();
         const workPlan = (files: readonly CodeGraphInventoryFile[]) => {
           const cached = workPlans.get(files);
@@ -342,7 +453,11 @@ export function codeGraphParserPoolLayer(
             workerFiles += 1;
             if (workerFiles > capacity) break;
           }
-          const planned = {required: workerFiles > 0, warm: capacity > 1 && workerFiles > capacity};
+          const planned = {
+            required: workerFiles > 0,
+            warm: capacity > 1 && workerFiles > capacity,
+            nativeTypeScript: EffectArray.some(files, file => requiresWorker(file) && needsNativeTypeScript(file.path)),
+          };
           workPlans.set(files, planned);
           return planned;
         };
@@ -352,54 +467,66 @@ export function codeGraphParserPoolLayer(
             budgeted ?? degradedResult(file, ParserWorkerError.of(file.bytes === undefined ? 'protocol' : 'operation')),
           );
         };
-        const warmSlot = (slot: ParserWorkerSlot, threadnoteHome: string) =>
+        const warmSlot = (slot: ParserWorkerSlot, threadnoteHome: string, nativeTypeScript: boolean) =>
           fromPromiseInterruptibleAwaiting(
-            signal => slot.warm(threadnoteHome, signal),
+            signal => slot.warm(threadnoteHome, signal, nativeTypeScript),
             cause => (Schema.is(ParserWorkerError)(cause) ? cause : ParserWorkerError.of('protocol')),
           );
-        const prewarmSlot = (slot: ParserWorkerSlot, threadnoteHome: string) =>
-          fromPromise('warm parser worker', () => slot.warm(threadnoteHome, new AbortController().signal));
+        const prewarmSlot = (slot: ParserWorkerSlot, threadnoteHome: string, nativeTypeScript: boolean) =>
+          fromPromise('warm parser worker', () =>
+            slot.warm(threadnoteHome, new AbortController().signal, nativeTypeScript),
+          );
+
+        const extract = (file: CodeGraphInventoryFile, threadnoteHome: string) => {
+          const budgeted = sourceBudgetResult(file);
+          if (budgeted !== undefined) return Effect.succeed(budgeted);
+          return Effect.acquireUseRelease(
+            takeLowest(needsNativeTypeScript(file.path) ? 'native' : 'general'),
+            slot =>
+              globalSlot(slot, threadnoteHome, extractFromSlot(slot, file, threadnoteHome)).pipe(
+                Effect.catch(cause => Effect.succeed(degradedResult(file, cause))),
+              ),
+            release,
+          );
+        };
 
         return {
           service: CodeGraphParserPool.of({
+            typeScriptBackend,
             capacity,
-            extract: (file, threadnoteHome) => {
-              const budgeted = sourceBudgetResult(file);
-              if (budgeted !== undefined) return Effect.succeed(budgeted);
-              return Effect.acquireUseRelease(
-                Queue.take(available),
-                slot =>
-                  withGlobalParserSlot(
-                    crypto,
-                    fs,
-                    path,
-                    system,
-                    threadnoteHome,
-                    capacity,
-                    slot.index,
-                    extractFromSlot(slot, file, threadnoteHome),
-                  ).pipe(Effect.catch(cause => Effect.succeed(degradedResult(file, cause)))),
-                slot => Queue.offer(available, slot),
-              );
-            },
-            withParserSlot: (threadnoteHome, files, use) => {
+            nativeCapacity,
+            extract,
+            withParserSlot: (threadnoteHome, files, use, lane = 'general') => {
               const planned = workPlan(files);
               return planned.required
                 ? Effect.acquireUseRelease(
-                    Queue.take(available),
-                    slot =>
-                      withGlobalParserSlot(
-                        crypto,
-                        fs,
-                        path,
-                        system,
+                    takeLowest(lane),
+                    slot => {
+                      // A general lane never warms or upgrades to a native compiler pair.
+                      const warmNative = planned.nativeTypeScript && lane === 'native' && slot.role === 'native';
+                      return globalSlot(
+                        slot,
                         threadnoteHome,
-                        capacity,
-                        slot.index,
-                        (planned.warm ? warmSlot(slot, threadnoteHome) : Effect.void).pipe(
-                          Effect.andThen(
-                            use(file => extractFromSlot(slot, file, threadnoteHome)).pipe(
-                              Effect.mapError(error => new ParserWorkerSessionUseError(error)),
+                        slot.withSdkScope(
+                          (planned.warm
+                            ? warmSlot(slot, threadnoteHome, warmNative).pipe(
+                                Effect.asVoid,
+                                // A failed native warm only means TypeScript is unavailable here; other files proceed.
+                                Effect.catch(error => (warmNative ? Effect.succeed(error) : Effect.fail(error))),
+                              )
+                            : Effect.void
+                          ).pipe(
+                            Effect.flatMap(nativeWarmFailure =>
+                              use(file =>
+                                !needsNativeTypeScript(file.path)
+                                  ? extractFromSlot(slot, file, threadnoteHome)
+                                  : slot.role === 'general'
+                                    ? // A native slot never waits for a general one, so this delegation cannot deadlock.
+                                      extract(file, threadnoteHome)
+                                    : nativeWarmFailure !== undefined
+                                      ? Effect.succeed(degradedResult(file, nativeWarmFailure))
+                                      : extractFromSlot(slot, file, threadnoteHome),
+                              ).pipe(Effect.mapError(error => new ParserWorkerSessionUseError(error))),
                             ),
                           ),
                         ),
@@ -407,46 +534,56 @@ export function codeGraphParserPoolLayer(
                         Effect.catch(error =>
                           error instanceof ParserWorkerSessionUseError
                             ? Effect.fail(error.error)
-                            : use(file => Effect.succeed(degradedResult(file, error))),
+                            : error instanceof ParserWorkerSdkFenceFailure
+                              ? Effect.fail(error.error)
+                              : use(file => Effect.succeed(degradedResult(file, error))),
                         ),
-                      ),
-                    slot => Queue.offer(available, slot),
+                      );
+                    },
+                    release,
                   )
                 : use(extractWithoutSlot);
             },
-            warm: (threadnoteHome, requestedSlots = capacity) =>
+            warm: (threadnoteHome, requestedSlots = capacity, nativeTypeScript = false, lanes) =>
               Number.isSafeInteger(requestedSlots) && requestedSlots >= 0
                 ? Effect.acquireUseRelease(
-                    Queue.clear(available),
+                    clearIdle,
                     idleSlots =>
                       Effect.forEach(
-                        idleSlots.slice(0, Math.min(capacity, requestedSlots)),
+                        EffectArray.filter(idleSlots, slot => runsPlannedLane(slot, lanes)).slice(
+                          0,
+                          Math.min(capacity, requestedSlots),
+                        ),
                         slot =>
-                          withGlobalParserSlot(
-                            crypto,
-                            fs,
-                            path,
-                            system,
+                          globalSlot(
+                            slot,
                             threadnoteHome,
-                            capacity,
-                            slot.index,
-                            prewarmSlot(slot, threadnoteHome),
+                            prewarmSlot(slot, threadnoteHome, nativeTypeScript && slot.role === 'native'),
                           ),
                         {concurrency: PARSER_WORKER_PREWARM_CONCURRENCY, discard: true},
                       ).pipe(Effect.ignore),
-                    idleSlots => Queue.offerAll(available, idleSlots),
+                    releaseAll,
                   ).pipe(Effect.asVoid)
                 : Effect.fail(
                     ParserWorkerConfigurationError.make({message: 'Code graph parser warm slot count is invalid.'}),
                   ),
+            projectSourceSequence: (request, threadnoteHome, deadline) =>
+              Date.now() >= deadline || Buffer.byteLength(request.text, 'utf8') > maxSourceBytes
+                ? Effect.succeed(sourceSequenceUnavailable)
+                : Effect.acquireUseRelease(
+                    takeLowest(typeScriptBackend === 'native' ? 'native' : 'general'),
+                    slot =>
+                      globalSlot(slot, threadnoteHome, slot.projectSourceSequence(request, threadnoteHome, deadline)),
+                    release,
+                  ).pipe(Effect.orElseSucceed(() => sourceSequenceUnavailable)),
             trimIdle: Effect.acquireUseRelease(
-              Queue.clear(available),
+              clearIdle,
               idleSlots =>
                 Effect.forEach(idleSlots, slot => fromPromise('trim idle parser worker', () => slot.trimIdle()), {
                   concurrency: 'unbounded',
                   discard: true,
                 }).pipe(Effect.ignore),
-              idleSlots => Queue.offerAll(available, idleSlots),
+              releaseAll,
             ).pipe(Effect.asVoid),
           }),
           slots,
@@ -467,7 +604,8 @@ function withGlobalParserSlot<A, E, R>(
   path: Path.Path,
   system: SystemInfoShape,
   threadnoteHome: string,
-  capacity: number,
+  /** The lock indices of this slot's role: `count` indices from `first`. */
+  {first, count}: {readonly first: number; readonly count: number},
   preferredSlot: number,
   effect: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E | unknown, R> {
@@ -493,8 +631,8 @@ function withGlobalParserSlot<A, E, R>(
 
   return Effect.gen(function* () {
     while (true) {
-      for (let offset = 0; offset < capacity; offset += 1) {
-        const acquired = yield* attempt((preferredSlot + offset) % capacity);
+      for (let offset = 0; offset < count; offset += 1) {
+        const acquired = yield* attempt(first + ((preferredSlot - first + offset) % count));
         if (Option.isSome(acquired)) return acquired.value;
       }
       yield* Effect.sleep(SLOT_RETRY_MILLISECONDS);
@@ -511,50 +649,139 @@ class ParserWorkerSlot {
   private idleGeneration = 0;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private sequence = 0;
+  private sdkScope: Map<ParserWorkerConnection, () => Promise<void>> | undefined;
 
   constructor(
     readonly index: number,
+    readonly role: CodeGraphParserLane,
     private readonly system: SystemInfoShape,
     private readonly timeoutMilliseconds: number,
     private readonly idleTimeoutMilliseconds: number,
     private readonly maxProtocolLineBytes: number,
     private readonly maxStderrBytes: number,
     private readonly spawnWorker: ParserWorkerSpawner,
+    private readonly typeScriptBackend: CodeGraphTypeScriptBackend,
   ) {}
 
+  withSdkScope<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | ParserWorkerSdkFenceFailure, R> {
+    return Effect.acquireUseRelease(
+      Effect.suspend(() => {
+        // A nested scope on one slot is a typed refusal, never a defect.
+        if (this.sdkScope) return Effect.fail(new ParserWorkerSdkFenceFailure(ParserWorkerError.of('operation')));
+        const scope = new Map<ParserWorkerConnection, () => Promise<void>>();
+        this.sdkScope = scope;
+        return Effect.succeed(scope);
+      }),
+      () => effect,
+      scope =>
+        fromPromiseInterruptibleAwaiting(
+          async () => {
+            let failure: unknown;
+            for (const finish of scope.values()) {
+              try {
+                await finish();
+              } catch (error) {
+                failure ??= error;
+              }
+            }
+            if (this.sdkScope === scope) this.sdkScope = undefined;
+            if (failure !== undefined) throw failure instanceof Error ? failure : ParserWorkerError.of('protocol');
+          },
+          cause =>
+            new ParserWorkerSdkFenceFailure(
+              Schema.is(ParserWorkerError)(cause) ? cause : ParserWorkerError.of('protocol'),
+            ),
+        ),
+    );
+  }
+  private async enterSdkScope(connection: ParserWorkerConnection): Promise<void> {
+    const scope = this.sdkScope;
+    if (!scope || scope.has(connection)) return;
+    const finish = await connection.sdkFence();
+    if (this.sdkScope !== scope) {
+      await finish();
+      throw ParserWorkerError.of('operation');
+    }
+    scope.set(connection, finish);
+  }
+
   extract(file: CodeGraphInventoryFile, threadnoteHome: string): Effect.Effect<CodeGraphParserResult, Error> {
+    return this.exchange(
+      threadnoteHome,
+      isNativeTypeScriptSource(file.path, this.typeScriptBackend),
+      undefined,
+      async (active, id, signal) => {
+        const response = await active.request({file, id, protocol: PROTOCOL_VERSION}, this.timeoutMilliseconds, signal);
+        if (!response.ok) throw ParserWorkerError.of('operation');
+        return {
+          recycle: response.recycle,
+          value: {
+            ...(response.degradationReason === undefined
+              ? response.degraded
+                ? {degradationReason: 'operation' as const}
+                : {}
+              : {degradationReason: response.degradationReason}),
+            degraded: response.degraded,
+            facts: response.facts,
+            parseMilliseconds: response.parseMilliseconds,
+          },
+        };
+      },
+      () => {
+        if (file.bytes !== undefined) throw ParserWorkerError.of('operation');
+      },
+    );
+  }
+
+  projectSourceSequence(
+    sequence: CodeGraphSourceSequenceRequest,
+    threadnoteHome: string,
+    deadline: number,
+  ): Effect.Effect<CodeGraphSourceSequenceOutcome, Error> {
+    return this.exchange(threadnoteHome, this.typeScriptBackend === 'native', deadline, async (active, id, signal) => {
+      const response = await active.requestSourceSequence(
+        {deadline, id, protocol: PROTOCOL_VERSION, sequence},
+        Math.min(this.timeoutMilliseconds, Math.max(1, deadline - Date.now())),
+        signal,
+      );
+      if (!response.ok) throw ParserWorkerError.of('operation');
+      return {recycle: response.recycle, value: response.outcome};
+    });
+  }
+
+  /** One request on this slot's worker, retried once on a fresh worker after a transport failure. */
+  private exchange<A>(
+    threadnoteHome: string,
+    nativeTypeScript: boolean,
+    /** A caller deadline that also ends worker and compiler startup, when it is earlier than the slot timeout. */
+    deadline: number | undefined,
+    send: (
+      active: ParserWorkerConnection,
+      id: string,
+      signal: AbortSignal,
+    ) => Promise<{readonly recycle: boolean; readonly value: A}>,
+    refuse?: () => void,
+  ): Effect.Effect<A, Error> {
     return fromPromiseInterruptibleAwaiting(
       async signal => {
         if (this.closed) throw ParserWorkerError.of('exit');
         this.cancelIdleEviction();
         try {
-          if (file.bytes !== undefined) throw ParserWorkerError.of('operation');
+          refuse?.();
           for (let attempt = 0; attempt < 2; attempt += 1) {
             let connection = Option.none<ParserWorkerConnection>();
             try {
-              const active = await this.activeConnection(threadnoteHome);
-              connection = Option.some(active);
-              const response = await active.request(
-                {
-                  file,
-                  id: `${this.system.processId}-${this.index}-${++this.sequence}`,
-                  protocol: PROTOCOL_VERSION,
-                },
-                this.timeoutMilliseconds,
+              // Worker and compiler startup has its own deadline; the request then gets its whole budget.
+              const active = await this.activeConnection(
+                threadnoteHome,
+                nativeTypeScript,
+                Math.min(Date.now() + this.timeoutMilliseconds, deadline ?? Number.POSITIVE_INFINITY),
                 signal,
               );
-              if (!response.ok) throw ParserWorkerError.of('operation');
+              connection = Option.some(active);
+              const response = await send(active, `${this.system.processId}-${this.index}-${++this.sequence}`, signal);
               if (response.recycle) await this.discard(active).catch(() => undefined);
-              return {
-                ...(response.degradationReason === undefined
-                  ? response.degraded
-                    ? {degradationReason: 'operation' as const}
-                    : {}
-                  : {degradationReason: response.degradationReason}),
-                degraded: response.degraded,
-                facts: response.facts,
-                parseMilliseconds: response.parseMilliseconds,
-              };
+              return response.value;
             } catch (cause) {
               if (Option.isSome(connection) && Schema.is(ParserWorkerError)(cause) && cause.reason !== 'operation') {
                 await this.discard(connection.value);
@@ -562,6 +789,8 @@ class ParserWorkerSlot {
               if (
                 !Schema.is(ParserWorkerError)(cause) ||
                 cause.reason === 'operation' ||
+                cause.reason === 'rss' ||
+                cause.reason === 'allocation' ||
                 attempt === 1 ||
                 signal.aborted
               ) {
@@ -584,23 +813,25 @@ class ParserWorkerSlot {
     await this.evictingConnection?.catch(() => undefined);
     if (Option.isNone(this.connection)) return;
     const connection = this.connection.value;
-    this.connection = Option.none();
-    this.connectionHome = Option.none();
-    this.warmedConnection = Option.none();
-    await connection.close();
+    await this.discard(connection);
   }
 
-  async warm(threadnoteHome: string, signal: AbortSignal): Promise<void> {
+  async warm(threadnoteHome: string, signal: AbortSignal, nativeTypeScript = false): Promise<void> {
     if (this.closed) throw ParserWorkerError.of('exit');
     this.cancelIdleEviction();
     let connection = Option.none<ParserWorkerConnection>();
     try {
-      const active = await this.activeConnection(threadnoteHome);
+      const active = await this.activeConnection(
+        threadnoteHome,
+        nativeTypeScript,
+        Date.now() + this.timeoutMilliseconds,
+        signal,
+      );
       connection = Option.some(active);
       if (Option.contains(this.warmedConnection, active) && !active.closed) return;
       const response = await active.request(
         {
-          file: PARSER_WORKER_WARMUP_FILE,
+          file: nativeTypeScript ? PARSER_WORKER_TYPESCRIPT_WARMUP_FILE : PARSER_WORKER_WARMUP_FILE,
           id: `${this.system.processId}-${this.index}-${++this.sequence}`,
           protocol: PROTOCOL_VERSION,
         },
@@ -624,42 +855,71 @@ class ParserWorkerSlot {
     await this.evictConnection(this.connection.value);
   }
 
-  private async activeConnection(threadnoteHome: string): Promise<ParserWorkerConnection> {
+  private async activeConnection(
+    threadnoteHome: string,
+    nativeTypeScript: boolean,
+    deadline: number,
+    signal: AbortSignal,
+  ): Promise<ParserWorkerConnection> {
     if (this.closed) throw ParserWorkerError.of('exit');
+    // Routing keeps native TypeScript off general slots; this keeps the invariant explicit.
+    if (nativeTypeScript && this.role === 'general') throw ParserWorkerError.of('operation');
     const eviction = this.evictingConnection;
     if (eviction) await eviction.catch(() => undefined);
     if (this.closed) throw ParserWorkerError.of('exit');
     if (
       Option.isSome(this.connection) &&
       Option.contains(this.connectionHome, threadnoteHome) &&
-      !this.connection.value.closed
+      !this.connection.value.closed &&
+      (!nativeTypeScript || this.connection.value.nativeTypeScript)
     ) {
+      await this.enterSdkScope(this.connection.value);
       return this.connection.value;
     }
     if (Option.isSome(this.connection)) await this.discard(this.connection.value);
     let worker: ParserWorkerProcess;
     try {
-      worker = await this.spawnWorker(parserWorkerSpawnOptions(this.system, threadnoteHome));
+      worker = await this.spawnWorker(
+        {
+          ...parserWorkerSpawnOptions(this.system, threadnoteHome, this.typeScriptBackend),
+          nativeTypeScript,
+          startupDeadline: deadline,
+        },
+        signal,
+      );
     } catch {
       throw ParserWorkerError.of('spawn');
     }
-    const connection = new ParserWorkerConnection(worker, this.maxProtocolLineBytes, this.maxStderrBytes);
+    const connection = new ParserWorkerConnection(
+      worker,
+      this.maxProtocolLineBytes,
+      this.maxStderrBytes,
+      nativeTypeScript,
+      parserWorkerResourceOptions(this.system.environment()),
+    );
     if (this.closed) {
       await connection.close();
       throw ParserWorkerError.of('exit');
     }
     this.connection = Option.some(connection);
     this.connectionHome = Option.some(threadnoteHome);
+    await this.enterSdkScope(connection);
     return connection;
   }
 
   private async discard(connection: ParserWorkerConnection): Promise<void> {
+    try {
+      await connection.close();
+    } catch (cause) {
+      this.closed = true;
+      this.connection = Option.some(connection);
+      throw cause;
+    }
     if (Option.isSome(this.connection) && this.connection.value === connection) {
       this.connection = Option.none();
       this.connectionHome = Option.none();
       this.warmedConnection = Option.none();
     }
-    await connection.close();
   }
 
   private cancelIdleEviction(): void {
@@ -689,18 +949,13 @@ class ParserWorkerSlot {
       ) {
         return;
       }
-      void this.evictConnection(connection);
+      void this.evictConnection(connection).catch(() => undefined);
     }, this.idleTimeoutMilliseconds);
     this.idleTimer.unref?.();
   }
 
   private async evictConnection(connection: ParserWorkerConnection): Promise<void> {
-    if (Option.isSome(this.connection) && this.connection.value === connection) {
-      this.connection = Option.none();
-      this.connectionHome = Option.none();
-      this.warmedConnection = Option.none();
-    }
-    const eviction = connection.close();
+    const eviction = this.discard(connection);
     this.evictingConnection = eviction;
     try {
       await eviction;
@@ -719,14 +974,20 @@ class ParserWorkerConnection {
   private readonly decoder = new TextDecoder();
   private readonly reader: AsyncIterator<string | Uint8Array>;
   private stderrBytes = 0;
+  private readonly stderrDone: Promise<void>;
+  private finishing: Promise<void> | undefined;
+  private readonly sdkFences = new Set<object>();
 
   constructor(
     private readonly worker: ParserWorkerProcess,
     private readonly maxProtocolLineBytes: number,
     private readonly maxStderrBytes: number,
+    readonly nativeTypeScript: boolean,
+    private readonly resourceOptions: ParserWorkerResourceBudgetOptions,
   ) {
     this.reader = worker.stdout[Symbol.asyncIterator]();
-    void this.consumeStderr(worker.stderr).catch(() => undefined);
+    this.stderrDone = this.consumeStderr(worker.stderr);
+    void this.stderrDone.catch(() => undefined);
     void worker.exited.then(
       () => {
         this.isClosed = true;
@@ -746,44 +1007,99 @@ class ParserWorkerConnection {
     timeoutMilliseconds: number,
     signal: AbortSignal,
   ): Promise<ParserWorkerResponse> {
+    const decoded = decodeResponse(
+      await this.exchangeLine(request, timeoutMilliseconds, signal),
+      request.id,
+      request.file.path,
+    );
+    if (decoded === undefined) throw ParserWorkerError.of('protocol');
+    return decoded;
+  }
+
+  async requestSourceSequence(
+    request: ParserWorkerSourceSequenceRequest,
+    timeoutMilliseconds: number,
+    signal: AbortSignal,
+  ): Promise<ParserWorkerSourceSequenceResponse> {
+    const decoded = decodeSourceSequenceResponse(
+      parseParserWorkerLine(await this.exchangeLine(request, timeoutMilliseconds, signal)),
+      request.id,
+    );
+    if (decoded === undefined) throw ParserWorkerError.of('protocol');
+    return decoded;
+  }
+
+  private async exchangeLine(
+    request: ParserWorkerRequest | ParserWorkerSourceSequenceRequest,
+    timeoutMilliseconds: number,
+    signal: AbortSignal,
+  ): Promise<string> {
     if (signal.aborted) throw ParserWorkerError.of('abort');
+    if (timeoutMilliseconds <= 0) throw ParserWorkerError.of('timeout');
     const encoded = `${JSON.stringify(request)}\n`;
     if (Buffer.byteLength(encoded, 'utf8') > this.maxProtocolLineBytes) {
       throw ParserWorkerError.of('protocol');
     }
-    const response = await raceWorkerResponse(this.writeAndRead(encoded), timeoutMilliseconds, signal, () => {
+    return raceWorkerResponse(this.ownedWriteAndRead(encoded), timeoutMilliseconds, signal, () => {
       try {
         this.worker.kill();
       } catch {
         // The worker may have exited while the deadline or interrupt fired.
       }
     });
-    const decoded = decodeResponse(response, request.id, request.file.path);
-    if (decoded === undefined) {
-      throw ParserWorkerError.of('protocol');
-    }
-    return decoded;
   }
 
-  async close(): Promise<void> {
-    if (this.isClosed) {
-      this.kill();
-      void Promise.resolve()
-        .then(() => this.worker.closeInput())
-        .catch(() => undefined);
-      return;
-    }
+  close(): Promise<void> {
+    return (this.finishing ??= this.finish());
+  }
+
+  private async finish(): Promise<void> {
     this.isClosed = true;
-    const closedGracefully = await completesBeforeDeadline(
-      Promise.resolve()
-        .then(() => this.worker.closeInput())
-        .then(() => this.worker.exited),
-      WORKER_SHUTDOWN_TIMEOUT_MILLISECONDS,
-    );
+    const deadline = performance.now() + WORKER_SHUTDOWN_TIMEOUT_MILLISECONDS;
+    const input = Promise.resolve().then(() => this.worker.closeInput());
+    const graceful = input.then(() => this.worker.exited);
+    // Reserve part of the existing close budget for original-owner kill and its completion proof.
+    const closedGracefully = await completesBeforeDeadline(graceful, Math.max(0, deadline - performance.now() - 100));
     if (!closedGracefully) this.kill();
-    void Promise.resolve()
-      .then(() => this.reader.return?.())
-      .catch(() => undefined);
+    const completion = Promise.all([
+      this.worker.exited,
+      this.stderrDone,
+      Promise.resolve().then(() => this.reader.return?.()),
+    ]);
+    if (!(await completesBeforeDeadline(completion, Math.max(0, deadline - performance.now())))) {
+      nativeParserWorkerUnknown.get(this.worker)?.();
+      throw ParserWorkerError.of('exit');
+    }
+  }
+
+  async sdkFence(): Promise<() => Promise<void>> {
+    const owner = nativeParserResourceOwners.get(this.worker);
+    if (!owner) return async () => undefined;
+    await owner.verifyCurrent();
+    const fence = Object.freeze({});
+    this.sdkFences.add(fence);
+    return async () => {
+      try {
+        await owner.verifyCurrent();
+      } finally {
+        this.sdkFences.delete(fence);
+      }
+    };
+  }
+
+  private async ownedWriteAndRead(encoded: string): Promise<string> {
+    const owner = nativeParserResourceOwners.get(this.worker);
+    if (!owner) return this.writeAndRead(encoded);
+    if (this.sdkFences.size === 0) await owner.verifyCurrent();
+    owner.assertCurrent();
+    const before = owner.resources();
+    const response = await this.writeAndRead(encoded);
+    const after = owner.resources();
+    const rejected = parserWorkerResourceBudget(before, after, this.resourceOptions);
+    if (rejected) throw ParserWorkerError.of(rejected.code === 'rss-bytes' ? 'rss' : 'allocation', rejected);
+    owner.assertCurrent();
+    if (this.sdkFences.size === 0) await owner.verifyCurrent();
+    return response;
   }
 
   private async writeAndRead(encoded: string): Promise<string> {
@@ -838,57 +1154,121 @@ class ParserWorkerConnection {
   }
 }
 
-function spawnBunParserWorker(options: ParserWorkerSpawnOptions): ParserWorkerProcess {
-  const child = Bun.spawn({
-    cmd: [options.executable, ...options.arguments],
-    env: {...options.environment},
-    stdin: 'pipe',
-    stderr: 'pipe',
-    stdout: 'pipe',
-  });
-  const input = child.stdin;
-  return {
-    closeInput: async () => {
-      await input.end();
-    },
-    exited: child.exited,
-    kill: () => child.kill('SIGKILL'),
-    stderr: child.stderr as ReadableStream<Uint8Array>,
-    stdout: child.stdout as ReadableStream<Uint8Array>,
-    write: async line => {
-      await input.write(line);
-      await input.flush();
-    },
-  };
-}
-
-function parserWorkerSpawnOptions(system: SystemInfoShape, threadnoteHome: string): ParserWorkerSpawnOptions {
-  const script = developmentStandaloneScript(system);
-  return {
-    arguments: [...Option.toArray(script), CODE_GRAPH_PARSER_WORKER_ARGUMENT],
-    environment: {
-      ...system.intendedChildEnvironment(system.environment(), 'parser-worker'),
-      THREADNOTE_HOME: threadnoteHome,
-      THREADNOTE_CODE_GRAPH_PARSER_WORKER: '1',
-    },
-    executable: system.executablePath,
-  };
-}
-
-function developmentStandaloneScript(system: SystemInfoShape): Option.Option<string> {
-  const executableName = Effect2.pipe(
-    system.executablePath,
-    EffectString.replaceAll('\\', '/'),
-    EffectString.split('/'),
-  ).at(-1);
-  if (executableName !== 'bun' && executableName !== 'bun.exe') return Option.none();
-  const candidate = system.processArguments[1];
-  if (candidate && /(?:^|[/\\])(?:standalone\.(?:js|ts)|threadnote\.cjs)$/i.test(candidate)) {
-    return Option.some(candidate);
+// A failed original-owner completion remains charged for this process lifetime. Recreating
+// a pool cannot turn an unobserved child into capacity for unbounded replacement workers.
+let parserWorkerOwnershipUnknown = false;
+/**
+ * A `tsc --api` close that failed with its owner drained (slow or nonzero exit, stray output) is that session's own
+ * anomaly. Only an owner the runtime could not prove gone blocks every later parser worker, of any language.
+ */
+const chargeUnknownCompilerOwner = () => {
+  if (nativeTypeScriptOwnershipUnknown()) parserWorkerOwnershipUnknown = true;
+};
+const nativeParserWorkerUnknown = new WeakMap<ParserWorkerProcess, () => void>();
+const nativeParserResourceOwners = new WeakMap<
+  ParserWorkerProcess,
+  {verifyCurrent(): Promise<void>; assertCurrent(): void; resources(): ParserWorkerResourceSnapshot}
+>();
+async function spawnBunParserWorker(
+  options: ParserWorkerSpawnOptions,
+  signal?: AbortSignal,
+): Promise<ParserWorkerProcess> {
+  if (parserWorkerOwnershipUnknown) throw ParserWorkerError.of('exit');
+  const startupDeadline = options.startupDeadline ?? Date.now() + DEFAULT_REQUEST_TIMEOUT_MILLISECONDS;
+  if (signal?.aborted) throw ParserWorkerError.of('abort');
+  if (!Number.isFinite(startupDeadline) || startupDeadline <= Date.now()) throw ParserWorkerError.of('timeout');
+  const {cwd} = options;
+  const compiler = options.nativeTypeScript
+    ? await createNativeTypeScriptSession({
+        cwd,
+        deadline: startupDeadline,
+        ...(signal === undefined ? {} : {startupSignal: signal}),
+        assetDirectory: options.compilerAssetDirectory,
+      })
+    : undefined;
+  const compilerOwner = compiler === undefined ? undefined : nativeTypeScriptSessionOwnership(compiler);
+  let child: ReturnType<typeof runtimeSpawnOwnedProviderTree>;
+  try {
+    if (signal?.aborted) throw ParserWorkerError.of('abort');
+    if (!Number.isFinite(startupDeadline) || startupDeadline <= Date.now()) throw ParserWorkerError.of('timeout');
+    child = runtimeSpawnOwnedProviderTree({
+      command: options.executable,
+      args: options.arguments,
+      cwd,
+      environment: {
+        ...options.environment,
+        ...(compilerOwner
+          ? {
+              THREADNOTE_NATIVE_TYPESCRIPT_PIPE: compilerOwner.pipe,
+              THREADNOTE_NATIVE_TYPESCRIPT_DIRECTORY: compilerOwner.endpointDirectory,
+              THREADNOTE_NATIVE_TYPESCRIPT_SDK: compilerOwner.sdkDirectory,
+            }
+          : {}),
+      },
+    });
+  } catch (error) {
+    await compiler?.close().catch(chargeUnknownCompilerOwner);
+    throw error;
   }
-  // Test and library callers do not run through standalone.ts themselves, but
-  // Bun can execute the source entrypoint directly for an isolated worker.
-  return Option.some(system.developmentEntrypoint);
+  let retainedUnknown = false;
+  const exited = (async () => {
+    try {
+      for (;;) {
+        if (retainedUnknown) throw ParserWorkerError.of('exit');
+        const observation = runtimeObserveOwnedProviderTree(child.handle);
+        if (observation.state === 'unknown') throw ParserWorkerError.of('exit');
+        if (observation.state === 'drained') {
+          if (!observation.stdioClosed || observation.leaderExitCode === null) throw ParserWorkerError.of('exit');
+          runtimeCloseOwnedProviderTree(child.handle);
+          return observation.leaderExitCode;
+        }
+        await Bun.sleep(5);
+      }
+    } finally {
+      // The `tsc --api` owner is closed on every outcome, including an unknown worker state.
+      await compiler?.close().catch(chargeUnknownCompilerOwner);
+    }
+  })();
+  void exited.catch(() => {
+    // Do not close/release an owner whose original process/group/stdio proof is unknown.
+    parserWorkerOwnershipUnknown = true;
+  });
+  const worker: ParserWorkerProcess = {
+    closeInput: child.closeInput,
+    exited,
+    kill: () => runtimeTerminateOwnedProviderTree(child.handle, 'kill'),
+    stderr: child.stderr,
+    stdout: child.stdout,
+    write: line => child.write(new TextEncoder().encode(line)),
+  };
+  nativeParserResourceOwners.set(worker, {
+    verifyCurrent: async () => {
+      await compilerOwner?.verifyCurrent();
+    },
+    assertCurrent: () => {
+      if (runtimeObserveOwnedProviderTree(child.handle).state !== 'running') throw ParserWorkerError.of('exit');
+      compilerOwner?.assertCurrent();
+    },
+    resources: () => {
+      const owners = compilerOwner ? [child.handle, compilerOwner.owner] : [child.handle];
+      let rssBytes = 0,
+        peakRssBytes = 0;
+      for (const handle of owners) {
+        const resource = runtimeObserveOwnedProviderResources(handle);
+        if (resource.state !== 'known') throw ParserWorkerError.of('exit');
+        rssBytes += resource.currentRssBytes;
+        peakRssBytes += resource.peakRssUpperBoundBytes;
+      }
+      if (!Number.isSafeInteger(rssBytes) || !Number.isSafeInteger(peakRssBytes)) throw ParserWorkerError.of('exit');
+      // POSIX is an attested closed parser/API pair of original processes, not a generic subtree census.
+      return {rssBytes, peakRssBytes};
+    },
+  });
+  nativeParserWorkerUnknown.set(worker, () => {
+    retainedUnknown = true;
+    parserWorkerOwnershipUnknown = true;
+  });
+  return worker;
 }
 
 async function raceWorkerResponse<A>(
@@ -942,68 +1322,103 @@ async function completesBeforeDeadline(promise: Promise<unknown>, timeoutMillise
   }
 }
 
-export const codeGraphParserWorkerServer: Effect.Effect<void, never, Stdio.Stdio | SystemInfo | TreeSitterRuntime> =
-  Effect.gen(function* () {
-    const stdio = yield* Stdio.Stdio;
-    const system = yield* SystemInfo;
-    const treeSitter = yield* TreeSitterRuntime;
-    const decoder = new TextDecoder();
-    let buffered = '';
-    let bufferedBytes = 0;
-    let scannedLength = 0;
+export const codeGraphParserWorkerServer: Effect.Effect<
+  void,
+  never,
+  Stdio.Stdio | SystemInfo | TreeSitterRuntime | Scope.Scope
+> = Effect.gen(function* () {
+  const stdio = yield* Stdio.Stdio;
+  const system = yield* SystemInfo;
+  const treeSitter = yield* TreeSitterRuntime;
+  const environment = system.environment();
+  const pipe = environment.THREADNOTE_NATIVE_TYPESCRIPT_PIPE;
+  const endpointDirectory = environment.THREADNOTE_NATIVE_TYPESCRIPT_DIRECTORY;
+  const sdkDirectory = environment.THREADNOTE_NATIVE_TYPESCRIPT_SDK;
+  if (
+    (pipe !== undefined && codeGraphTypeScriptBackend !== 'native') ||
+    (pipe === undefined) !== (endpointDirectory === undefined) ||
+    (pipe === undefined) !== (sdkDirectory === undefined)
+  )
+    // A partial parent-owned API environment is a composition defect, never a silent non-native worker.
+    return yield* Effect.die(new Error('Parser worker native TypeScript environment is incomplete.'));
+  const nativeSession =
+    pipe !== undefined && endpointDirectory !== undefined && sdkDirectory !== undefined
+      ? yield* Effect.acquireRelease(
+          fromPromise('connect parent-owned TypeScript API', () =>
+            connectNativeTypeScriptPipeSession({
+              pipe,
+              endpointDirectory,
+              sdkDirectory,
+              deadline: Date.now() + parserWorkerTimeout(environment),
+            }),
+          ),
+          session => fromPromise('close borrowed TypeScript API', () => session.close()).pipe(Effect.ignore),
+        )
+      : undefined;
+  const decoder = new TextDecoder();
+  let buffered = '';
+  let bufferedBytes = 0;
+  let scannedLength = 0;
 
-    const writeResponse = (response: ParserWorkerResponse) =>
-      Stream.run(Stream.make(encodeParserWorkerResponse(response)), stdio.stdout({endOnDone: false}));
+  const writeResponse = (response: ParserWorkerResponse | ParserWorkerSourceSequenceResponse) =>
+    Stream.run(Stream.make(encodeParserWorkerResponse(response)), stdio.stdout({endOnDone: false}));
 
-    const processLine = (line: string) =>
-      handleParserWorkerLine(line, treeSitter, system).pipe(Effect.flatMap(writeResponse));
+  // Once the borrowed session fails, every later response asks the parent to discard this worker.
+  const nativeState = {failed: false};
+  const processLine = (line: string) =>
+    handleParserWorkerLine(line, treeSitter, system, nativeSession, nativeState).pipe(Effect.flatMap(writeResponse));
 
-    yield* stdio.stdin.pipe(
-      Stream.runForEach(chunk =>
-        Effect.gen(function* () {
-          bufferedBytes += chunk.byteLength;
-          buffered += decoder.decode(chunk, {stream: true});
-          for (;;) {
-            // oxlint-disable-next-line effecttsgo/prefer-effect-string -- Resuming the search position keeps framing linear; Effect String indexOf has no position parameter.
-            const newline = buffered.indexOf('\n', scannedLength);
-            if (newline < 0) {
-              scannedLength = buffered.length;
-              break;
-            }
-            scannedLength = 0;
-            const lineWithNewline = Effect2.pipe(buffered, EffectString.slice(0, newline + 1));
-            const line = Effect2.pipe(lineWithNewline, __effectPipeInput => {
-              const __effectPipeStage0 = Effect2.pipe(__effectPipeInput, EffectString.slice(0, -1));
-              const __effectPipeStage1 = Effect2.pipe(__effectPipeStage0, EffectString.replace(/\r$/, ''));
-              return __effectPipeStage1;
-            });
-            bufferedBytes -= Buffer.byteLength(lineWithNewline, 'utf8');
-            buffered = Effect2.pipe(buffered, EffectString.slice(newline + 1));
-            if (Buffer.byteLength(line, 'utf8') > MAX_PROTOCOL_LINE_BYTES) {
-              return yield* ParserWorkerError.of('protocol');
-            }
-            if (line) yield* processLine(line);
+  yield* stdio.stdin.pipe(
+    Stream.runForEach(chunk =>
+      Effect.gen(function* () {
+        bufferedBytes += chunk.byteLength;
+        buffered += decoder.decode(chunk, {stream: true});
+        for (;;) {
+          // oxlint-disable-next-line effecttsgo/prefer-effect-string -- Resuming the search position keeps framing linear; Effect String indexOf has no position parameter.
+          const newline = buffered.indexOf('\n', scannedLength);
+          if (newline < 0) {
+            scannedLength = buffered.length;
+            break;
           }
-          if (bufferedBytes > MAX_PROTOCOL_LINE_BYTES) {
+          scannedLength = 0;
+          const lineWithNewline = Effect2.pipe(buffered, EffectString.slice(0, newline + 1));
+          const line = Effect2.pipe(lineWithNewline, __effectPipeInput => {
+            const __effectPipeStage0 = Effect2.pipe(__effectPipeInput, EffectString.slice(0, -1));
+            const __effectPipeStage1 = Effect2.pipe(__effectPipeStage0, EffectString.replace(/\r$/, ''));
+            return __effectPipeStage1;
+          });
+          bufferedBytes -= Buffer.byteLength(lineWithNewline, 'utf8');
+          buffered = Effect2.pipe(buffered, EffectString.slice(newline + 1));
+          if (Buffer.byteLength(line, 'utf8') > MAX_PROTOCOL_LINE_BYTES) {
             return yield* ParserWorkerError.of('protocol');
           }
-        }),
-      ),
-    );
+          if (line) yield* processLine(line);
+        }
+        if (bufferedBytes > MAX_PROTOCOL_LINE_BYTES) {
+          return yield* ParserWorkerError.of('protocol');
+        }
+      }),
+    ),
+  );
 
-    buffered += decoder.decode();
-    if (Buffer.byteLength(buffered, 'utf8') > MAX_PROTOCOL_LINE_BYTES) {
-      return yield* ParserWorkerError.of('protocol');
-    }
-    if (Effect2.pipe(buffered, EffectString.trim)) yield* processLine(Effect2.pipe(buffered, EffectString.trim));
-  }).pipe(Effect.ignore);
+  buffered += decoder.decode();
+  if (Buffer.byteLength(buffered, 'utf8') > MAX_PROTOCOL_LINE_BYTES) {
+    return yield* ParserWorkerError.of('protocol');
+  }
+  if (Effect2.pipe(buffered, EffectString.trim)) yield* processLine(Effect2.pipe(buffered, EffectString.trim));
+}).pipe(Effect.ignore);
 
 function handleParserWorkerLine(
   line: string,
   treeSitter: TreeSitterRuntimeShape,
   system: SystemInfoShape,
-): Effect.Effect<ParserWorkerResponse, never> {
-  const request = decodeRequest(line);
+  nativeSession?: NativeTypeScriptSession,
+  nativeState: {failed: boolean} = {failed: false},
+): Effect.Effect<ParserWorkerResponse | ParserWorkerSourceSequenceResponse, never> {
+  const value = parseParserWorkerLine(line);
+  if (Predicate.isObject(value) && 'sequence' in value)
+    return handleSourceSequenceRequest(decodeSourceSequenceRequest(value), system, nativeSession, nativeState);
+  const request = decodeRequest(value);
   if (request === undefined) return Effect.succeed(protocolFailure('invalid', 'Invalid parser worker request.'));
   const startedAt = performance.now();
   const resourceBefore = parserWorkerResourceSnapshot(system);
@@ -1038,10 +1453,22 @@ function handleParserWorkerLine(
       ok: true,
       parseMilliseconds,
       protocol: PROTOCOL_VERSION,
-      recycle: bounded.degraded,
+      recycle: bounded.degraded || nativeState.failed,
     };
   };
-  return BUILTIN_LANGUAGE_PACK_REGISTRY.extractRawFile(request.file).pipe(
+  const observed = observeNativeSessionFailure(nativeState);
+  const deadline = Date.now() + parserWorkerTimeout(system.environment());
+  const extract = BUILTIN_LANGUAGE_PACK_REGISTRY.extractRawFile(request.file);
+  const bounded =
+    nativeSession === undefined
+      ? extract
+      : extract.pipe(
+          Effect.provideService(
+            NativeTypeScriptSessionService,
+            boundedNativeTypeScriptSession(nativeSession, deadline, observed),
+          ),
+        );
+  return bounded.pipe(
     Effect.provideService(TreeSitterRuntime, treeSitter),
     Effect.match({
       onFailure: () => completedResponse(undefined),
@@ -1050,9 +1477,53 @@ function handleParserWorkerLine(
   );
 }
 
-function decodeRequest(line: string): ParserWorkerRequest | undefined {
+/** Once the borrowed session fails, later responses ask the parent to discard this worker. */
+function observeNativeSessionFailure(nativeState: {failed: boolean}) {
+  return <A>(operation: Promise<A>): Promise<A> =>
+    operation.catch((error: unknown) => {
+      // A request refused before it was sent (oversized input, expired budget) leaves the borrowed session healthy.
+      if (Schema.is(NativeTypeScriptUnavailable)(error) && error.reason !== 'input-budget') nativeState.failed = true;
+      throw error;
+    });
+}
+
+function handleSourceSequenceRequest(
+  request: ParserWorkerSourceSequenceRequest | undefined,
+  system: SystemInfoShape,
+  nativeSession: NativeTypeScriptSession | undefined,
+  nativeState: {failed: boolean},
+): Effect.Effect<ParserWorkerSourceSequenceResponse, never> {
+  if (request === undefined) return Effect.succeed(protocolFailure('invalid', 'Invalid parser worker request.'));
+  if (codeGraphTypeScriptBackend === 'native' && nativeSession === undefined)
+    return Effect.succeed(protocolFailure(request.id, 'Native TypeScript is unavailable.'));
+  const resourceBefore = parserWorkerResourceSnapshot(system);
+  const deadline = Date.now() + parserWorkerTimeout(system.environment());
+  const observe = observeNativeSessionFailure(nativeState);
+  return fromPromise('project diagram source order', () =>
+    projectParserWorkerSourceSequence(request, nativeSession, deadline, observe, codeGraphTypeScriptBackend),
+  ).pipe(
+    Effect.orElseSucceed(() => sourceSequenceUnavailable),
+    Effect.map((outcome): ParserWorkerSourceSequenceResponse => {
+      const resources = parserWorkerResourceSnapshot(system);
+      const options = parserWorkerResourceOptions(system.environment());
+      const exhausted = parserWorkerResourceBudget(resourceBefore, resources, options) !== undefined;
+      const recycle = exhausted || nativeState.failed;
+      const shown = exhausted ? sourceSequenceUnavailable : outcome;
+      return {id: request.id, ok: true, outcome: shown, protocol: PROTOCOL_VERSION, recycle};
+    }),
+  );
+}
+
+function parseParserWorkerLine(line: string): unknown {
   try {
-    const value: unknown = JSON.parse(line);
+    return JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+}
+
+function decodeRequest(value: unknown): ParserWorkerRequest | undefined {
+  try {
     if (
       !Predicate.isObject(value) ||
       value.protocol !== PROTOCOL_VERSION ||
@@ -1361,39 +1832,7 @@ export function parserWorkerSuccessResponseBytes(
   );
 }
 
-export function parserWorkerCapacity(input: ParserWorkerCapacityInput): number {
-  const explicit = explicitParserWorkerCapacity(input.environment, input.override);
-  if (explicit !== undefined) return explicit;
-  const hardwareConcurrency =
-    Number.isSafeInteger(input.hardwareConcurrency) && input.hardwareConcurrency > 0 ? input.hardwareConcurrency : 1;
-  const cpuCapacity = Math.max(1, Math.min(4, Math.floor(hardwareConcurrency / 2)));
-  const effectiveMemoryBytes = input.effectiveMemoryBytes;
-  if (
-    typeof effectiveMemoryBytes !== 'number' ||
-    !Number.isSafeInteger(effectiveMemoryBytes) ||
-    effectiveMemoryBytes <= 0
-  ) {
-    return 1;
-  }
-  const memoryCapacity = Math.max(1, Math.floor(effectiveMemoryBytes / PARSER_WORKER_MEMORY_BYTES_PER_SLOT));
-  return Math.min(cpuCapacity, memoryCapacity);
-}
-
-function explicitParserWorkerCapacity(environment: ParserWorkerEnvironment, override?: number): number | undefined {
-  if (Number.isSafeInteger(override) && override! > 0) return Math.min(8, override!);
-  const configured = Number.parseInt(environment[CODE_GRAPH_PARSER_WORKERS_ENV] ?? '', 10);
-  return Number.isSafeInteger(configured) && configured > 0 ? Math.min(8, configured) : undefined;
-}
-
-function currentHardwareConcurrency(): number {
-  try {
-    return navigator.hardwareConcurrency || 1;
-  } catch {
-    return 1;
-  }
-}
-
-function encodeParserWorkerResponse(response: ParserWorkerResponse): string {
+function encodeParserWorkerResponse(response: ParserWorkerResponse | ParserWorkerSourceSequenceResponse): string {
   const line = `${JSON.stringify(response)}\n`;
   if (Buffer.byteLength(line, 'utf8') <= CODE_GRAPH_PARSER_WORKER_RESPONSE_BYTES_MAXIMUM) return line;
   return `${JSON.stringify(protocolFailure(response.id, 'Parser worker response exceeded its protocol budget.'))}\n`;

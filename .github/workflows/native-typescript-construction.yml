@@ -1,0 +1,194 @@
+name: Native TypeScript construction
+
+# Phase 1 of host pinning: construct the private source-overlay native tsc on every supported host and retain the
+# receipt as unreviewed build evidence. This workflow never edits reviewedHostBinaries, never marks an asset qualified
+# and is not a required gate; reviewed pins are a separate, independent change taken only from trusted runs.
+on:
+  pull_request:
+    branches: [main, codex/4.0.0, release/5.0.0, release/5.1.0]
+    # The builder, its pinned overlays, its import closure (@threadnote/platform/system), the installed SDK
+    # (bun.lock, enforced by --frozen-lockfile), checkout attributes and this workflow with its helper.
+    paths:
+      - tools/semantic/build-typescript-native.ts
+      - tools/semantic/typescript-native-*.patch
+      - tools/ci/native-typescript-construction.ts
+      - tools/ci/run-native-typescript-musl.sh
+      - .github/actions/native-typescript-construct/**
+      - packages/platform/src/**
+      - packages/platform/package.json
+      - .gitattributes
+      - bun.lock
+      - .github/workflows/native-typescript-construction.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-typescript-construction-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUN_VERSION: 1.4.4
+
+jobs:
+  construct:
+    name: Construct native TypeScript · ${{ matrix.host }}
+    # PR-controlled code produces this evidence; fork pull requests never run it.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.os }}
+    # Above the 80-minute construction step: a step bound must never exceed its job bound.
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      # Each host has a pinned Go archive in typescriptNativeBuildRecipe.toolchain.archives.
+      # win32-arm64 has no Go race detector: the builder records race-unsupported-windows-arm64 instead of race-go.
+      matrix:
+        include:
+          - {os: macos-15, host: darwin-arm64}
+          - {os: macos-15-intel, host: darwin-x64}
+          # Each pinned host constructs on the image its CI producer and consumers use; cgo ties the binary to it.
+          - {os: ubuntu-24.04, host: linux-x64}
+          - {os: ubuntu-24.04-arm, host: linux-arm64}
+          - {os: windows-latest, host: win32-x64}
+          - {os: windows-11-arm, host: win32-arm64}
+    defaults:
+      run:
+        shell: bash
+    env:
+      THREADNOTE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+      # Cold runners need more than the local deadlines: the 30 s Git checkout cap failed on darwin-x64. The builder
+      # bounds this to 1-4 and the summary records it; the step and job timeouts remain the outer limits. Intel macOS
+      # is the slowest host: its Go race test exceeded 3 x 240 s on a loaded runner.
+      THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER: ${{ matrix.host == 'darwin-x64' && '4' || '3' }}
+    steps:
+      - name: Check out the Threadnote source under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.THREADNOTE_COMMIT }}
+          persist-credentials: false
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          # The Windows ARM64 image moved the workspace to D:, and a restored Bun cache misses C:\Users\runneradmin\.bun.
+          no-cache: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' }}
+      - name: Install exact dependencies
+        timeout-minutes: 10
+        run: bun install --frozen-lockfile
+      - name: Resolve pinned construction inputs from the recipe
+        id: inputs
+        timeout-minutes: 2
+        env:
+          EXPECTED_HOST: ${{ matrix.host }}
+        run: bun tools/ci/native-typescript-construction.ts inputs
+      - name: Acquire the source, download the Go archive and prepare the asset
+        # The three bounded steps live in the shared action, also used by CI asset provisioning on a cache miss.
+        timeout-minutes: 80
+        uses: ./.github/actions/native-typescript-construct
+        with:
+          repository: ${{ steps.inputs.outputs.repository }}
+          commit: ${{ steps.inputs.outputs.commit }}
+          tree: ${{ steps.inputs.outputs.tree }}
+          source: ${{ steps.inputs.outputs.source }}
+          archive: ${{ steps.inputs.outputs.archive }}
+          archive-url: ${{ steps.inputs.outputs.archive_url }}
+          archive-size: ${{ steps.inputs.outputs.archive_size }}
+          private-root: ${{ steps.inputs.outputs.private_root }}
+          repository-root: ${{ steps.inputs.outputs.repository_root }}
+          evidence: ${{ steps.inputs.outputs.evidence }}
+          deadline-multiplier: ${{ env.THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER }}
+      - name: Locate the constructed payload and prepared asset
+        id: output
+        env:
+          EVIDENCE: ${{ steps.inputs.outputs.evidence }}
+        run: bun tools/ci/native-typescript-construction.ts locate
+      - name: Verify the construction payload and prepared asset
+        timeout-minutes: 10
+        env:
+          PAYLOAD: ${{ steps.output.outputs.payload }}
+          PREPARED: ${{ steps.output.outputs.prepared }}
+          EVIDENCE: ${{ steps.inputs.outputs.evidence }}
+        run: |
+          set -euo pipefail
+          bun tools/semantic/build-typescript-native.ts --verify-construction "$PAYLOAD" > "$EVIDENCE/verify-construction.json"
+          bun tools/semantic/build-typescript-native.ts --verify-prepared "$PREPARED" > "$EVIDENCE/verify-prepared.json"
+          cat "$EVIDENCE/verify-construction.json" "$EVIDENCE/verify-prepared.json"
+      - name: Archive payload and prepared together and verify the extracted copy
+        timeout-minutes: 10
+        env:
+          CONSTRUCTION: ${{ steps.output.outputs.construction }}
+          EVIDENCE: ${{ steps.inputs.outputs.evidence }}
+          EXTRACTED: ${{ steps.inputs.outputs.extracted }}
+          COPYFILE_DISABLE: '1'
+        run: |
+          set -euo pipefail
+          # A tar keeps the POSIX modes --verify-prepared checks; artifact ZIPs drop them. Relative -f operands avoid
+          # GNU tar reading a Windows drive letter as a remote host. macOS bsdtar omits AppleDouble and xattr metadata.
+          if [ "$RUNNER_OS" = Windows ]; then mkdir "$EXTRACTED"; else mkdir -m 700 "$EXTRACTED"; fi
+          (
+            cd "$EVIDENCE"
+            if [ "$RUNNER_OS" = macOS ]; then
+              tar --no-mac-metadata -C "$CONSTRUCTION" -cf native-typescript-construction.tar payload prepared
+            else
+              tar -C "$CONSTRUCTION" -cf native-typescript-construction.tar payload prepared
+            fi
+            # -p restores the archived modes regardless of umask (tsc must stay 0755 for --verify-prepared).
+            tar -C "$EXTRACTED" -xpf native-typescript-construction.tar
+          )
+          bun tools/semantic/build-typescript-native.ts --verify-prepared "$EXTRACTED/prepared" > "$EVIDENCE/verify-extracted.json"
+          cat "$EVIDENCE/verify-extracted.json"
+      - name: Summarize the unreviewed construction evidence
+        env:
+          EVIDENCE: ${{ steps.inputs.outputs.evidence }}
+          MATRIX_RUNNER: ${{ matrix.os }}
+        run: bun tools/ci/native-typescript-construction.ts summarize
+      - name: Upload the construction evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: native-typescript-construction-${{ matrix.host }}
+          path: |
+            ${{ steps.inputs.outputs.evidence }}/native-typescript-construction.tar
+            ${{ steps.inputs.outputs.evidence }}/summary.json
+          if-no-files-found: error
+          retention-days: 14
+
+  construct-musl:
+    name: Construct native TypeScript · ${{ matrix.host }}
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, host: linux-x64-musl}
+          - {os: ubuntu-24.04-arm, host: linux-arm64-musl}
+    env:
+      EXPECTED_HOST: ${{ matrix.host }}
+      MATRIX_RUNNER: ${{ matrix.os }}
+      THREADNOTE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+      THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER: '3'
+      # The native musl release smoke uses this same Alpine image.
+      MUSL_IMAGE: oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a
+    steps:
+      - name: Check out the Threadnote source under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.THREADNOTE_COMMIT }}
+          persist-credentials: false
+      - name: Construct and verify in native musl userspace
+        timeout-minutes: 80
+        shell: bash
+        run: bash tools/ci/run-native-typescript-musl.sh
+      - name: Upload the musl construction evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: native-typescript-construction-${{ matrix.host }}
+          path: |
+            ${{ runner.temp }}/native-typescript-musl-evidence/native-typescript-construction.tar
+            ${{ runner.temp }}/native-typescript-musl-evidence/summary.json
+            ${{ runner.temp }}/native-typescript-musl-evidence/elf.txt
+            ${{ runner.temp }}/native-typescript-musl-evidence/musl-build-environment.txt
+          if-no-files-found: error
+          retention-days: 14

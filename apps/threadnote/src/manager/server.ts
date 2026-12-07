@@ -100,6 +100,7 @@ import {
 } from '@threadnote/memory/code/citation-policy';
 import {discardDeferredCodeAnchorIntent} from '../memory/deferred/code_anchor.js';
 import {parseMemoryDocument, type MemoryRecord} from '@threadnote/memory/hygiene';
+import {RecallReadyReadUnavailable} from '@threadnote/recall/index';
 import {verifyResolvedMemoryIdentity, type ResolvedMemoryIdentityAlias} from '@threadnote/recall/memory/identity';
 import {resolveManagerMemoryIdentity} from './memory/identity.js';
 import {MAX_PREVIEW_DOCUMENT_BYTES, resolvePreviewMemoryIdentity, validatePreviewMemoryPath} from './memory/read.js';
@@ -583,6 +584,12 @@ function handleRequestEffect(context: ApiContext, request: ManagerRequest, respo
         }
         if (Schema.is(ManagerMemoryRelationsError)(error))
           return writeJson(response, error.status, {code: error.code, error: error.message, retryAfterMilliseconds: 0});
+        if (url.pathname === '/api/memory' && Schema.is(RecallReadyReadUnavailable)(error))
+          return writeJson(response, 503, {
+            code: 'memory-identity-unavailable',
+            error: 'Stable memory identity is unavailable. Retry after background maintenance.',
+            retryAfterMilliseconds: 1500,
+          });
         if (Schema.is(graphProjects.ManagerGraphProjectActionError)(error))
           return writeJson(response, 409, {code: error.code, error: error.message, retryAfterMilliseconds: 0});
         if (Schema.is(ConsolidationModelsError)(error)) return writeJson(response, 400, {error: error.message});
@@ -1832,7 +1839,7 @@ function requireGraphIdentity(value: unknown, name: string): string {
 }
 function requireGraphSnapshotIdentity(value: unknown): string {
   const identity = requireString(value, 'expectedSnapshotId');
-  if (!/^cgsn_[0-9a-f]{40}(?:-direct|-full-[0-9a-f]{16})?$/.test(identity)) {
+  if (!/^cgsn_[0-9a-f]{40}(?:-direct|-full-[0-9a-f]{16}|-lx2)?$/.test(identity)) {
     throw ManagerOperationError.make({message: 'Provide expectedSnapshotId as an exact code graph snapshot identity.'});
   }
   return identity;

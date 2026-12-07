@@ -1,0 +1,48 @@
+name: Construct the native TypeScript asset
+description: >-
+  Acquire the exact official TypeScript source, download this host's pinned Go archive and run the builder's
+  --prepare. Inputs are the outputs of `bun tools/ci/native-typescript-construction.ts inputs` (or provision-inputs);
+  shared by the construction workflow and the prepared-asset provisioning action.
+inputs:
+  repository: {description: Official TypeScript repository URL from the recipe., required: true}
+  commit: {description: Exact upstream commit from the recipe., required: true}
+  tree: {description: Exact upstream tree from the recipe., required: true}
+  source: {description: Fresh checkout directory for the upstream source., required: true}
+  archive: {description: Destination of the pinned Go archive., required: true}
+  archive-url: {description: Pinned Go archive URL., required: true}
+  archive-size: {description: Pinned Go archive size in bytes., required: true}
+  private-root: {description: Fresh private construction root., required: true}
+  repository-root: {description: Canonical Threadnote checkout root., required: true}
+  evidence: {description: Fresh evidence directory; receives prepare.json., required: true}
+  deadline-multiplier:
+    description: THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER for cold runners (1-4).
+    required: false
+    default: '3'
+runs:
+  using: composite
+  steps:
+    - name: Acquire the exact official TypeScript source
+      shell: bash
+      env:
+        REPOSITORY: ${{ inputs.repository }}
+        COMMIT: ${{ inputs.commit }}
+        TREE: ${{ inputs.tree }}
+        SOURCE: ${{ inputs.source }}
+      run: bash .github/actions/native-typescript-construct/construct.sh fetch-source
+    - name: Download the pinned host Go archive
+      shell: bash
+      env:
+        ARCHIVE: ${{ inputs.archive }}
+        ARCHIVE_URL: ${{ inputs.archive-url }}
+        ARCHIVE_SIZE: ${{ inputs.archive-size }}
+      run: bash .github/actions/native-typescript-construct/construct.sh download-go
+    - name: Construct and prepare the native TypeScript asset
+      shell: bash
+      env:
+        SOURCE: ${{ inputs.source }}
+        ARCHIVE: ${{ inputs.archive }}
+        PRIVATE_ROOT: ${{ inputs.private-root }}
+        REPOSITORY_ROOT: ${{ inputs.repository-root }}
+        EVIDENCE: ${{ inputs.evidence }}
+        THREADNOTE_TYPESCRIPT_NATIVE_DEADLINE_MULTIPLIER: ${{ inputs.deadline-multiplier }}
+      run: bash .github/actions/native-typescript-construct/construct.sh prepare

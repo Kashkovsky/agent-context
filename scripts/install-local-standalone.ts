@@ -807,7 +807,7 @@ export const activateLocalStandaloneRelease = Effect.fn('developmentInstall.acti
       );
       if (Exit.isFailure(stagedRemoval)) cleanupIssues.add('staging-removal');
     }
-    const pruning = yield* Effect.exit(pruneStandaloneReleases(input.releaseRoot, false));
+    const pruning = yield* Effect.exit(pruneStandaloneReleases(input.releaseRoot, false, input.threadnoteHome));
     if (Exit.isFailure(pruning) || !pruning.value.complete) cleanupIssues.add('release-pruning');
     return {
       ...activeEvidence,

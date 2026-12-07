@@ -71,6 +71,7 @@ const startStandaloneWatch = (
   Effect.gen(function* () {
     const commands = yield* CommandExecutor;
     const context = yield* Effect.context<FileSystem.FileSystem | Path.Path | SecureRandom.SecureRandom>();
+    const collectorProcess = {pid: 77777, startIdentity: 'fixture-process'};
     const [, owner, repo, , number] = EffectString.split(new URL(prUrl).pathname, '/');
     const standaloneCommands = CommandExecutor.of({
       ...commands,
@@ -100,7 +101,10 @@ const startStandaloneWatch = (
           if (!starting?.envelope.collector) return false;
           yield* writeNativeWatch(
             f.config,
-            {...starting.envelope, collector: {...starting.envelope.collector, pid: 77777, status: 'running'}},
+            {
+              ...starting.envelope,
+              collector: {...starting.envelope.collector, ...collectorProcess, status: 'running'},
+            },
             starting.revision,
           );
           return true;
@@ -116,7 +120,21 @@ const startStandaloneWatch = (
         wakeup,
       }).pipe(
         Effect.provideService(CommandExecutor, standaloneCommands),
-        Effect.provideService(SystemInfo, SystemInfo.of({...system, isProcessRunning: pid => pid === 77777})),
+        Effect.provideService(
+          SystemInfo,
+          SystemInfo.of({
+            ...system,
+            isProcessRunning: pid => pid === collectorProcess.pid,
+            processStartIdentity: pid =>
+              pid === collectorProcess.pid
+                ? Effect.succeed(collectorProcess.startIdentity)
+                : system.processStartIdentity(pid),
+            canonicalProcessStartIdentity: pid =>
+              pid === collectorProcess.pid
+                ? Effect.succeed(collectorProcess.startIdentity)
+                : (system.canonicalProcessStartIdentity?.(pid) ?? system.processStartIdentity(pid)),
+          }),
+        ),
       ),
     );
   });

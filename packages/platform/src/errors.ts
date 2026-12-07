@@ -1,5 +1,13 @@
 import {Effect, Schema} from 'effect';
 
+export class SystemOperationError extends Schema.TaggedError<SystemOperationError, {readonly brand: unique symbol}>()(
+  'SystemOperationError',
+  {
+    cause: Schema.optionalKey(Schema.Defect()),
+    message: Schema.String,
+  },
+) {}
+
 export class ApplicationError extends Schema.TaggedError<ApplicationError, {readonly brand: unique symbol}>()(
   'ApplicationError',
   {

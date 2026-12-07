@@ -69,10 +69,12 @@ import {
 } from './threadnote_ignore.js';
 import {
   codeGraphExtractionPlanMetrics,
+  codeGraphParserLaneWork,
   codeGraphSourceSizeBucket,
   CODE_GRAPH_SCANNING_STARTED_PROGRESS,
 } from './progress/telemetry.js';
 import {type CodeGraphInventoryFile, type RepositoryIdentity} from './types.js';
+import {isNativeTypeScriptSource} from './typescript_runtime.js';
 import type {CodeGraphInventoryPolicyExclusionSummary, CodeGraphReusableCleanBase} from './store/models.js';
 import {CODE_GRAPH_INVENTORY_REUSE_RECEIPT_VERSION} from './store/models.js';
 import type {
@@ -1373,6 +1375,20 @@ const readCommittedFiles = Effect.fn('codeGraph.readCommittedFiles')(function* (
     0,
     (count, entry) => count + (entry.parse ? 1 : 0),
   );
+  // Static work units split by lane (every planned file has at least one), so the pool warms and the materializer
+  // runs only the lanes the planned work needs.
+  const parserLaneWork = codeGraphParserLaneWork(
+    EffectArray.flatMap(orderedNeedsContent, entry =>
+      entry.parse
+        ? [
+            {
+              ...committedInventoryFile(identity, entry, languagePacks),
+              native: isNativeTypeScriptSource(entry.path, languagePacks.typeScriptBackend ?? 'bundled'),
+            },
+          ]
+        : [],
+    ),
+  );
   let parserWorkPrepared = false;
   for (let offset = 0; offset < metadataOnlyContent.length; offset += CODE_GRAPH_CAT_FILE_BATCH_ENTRIES) {
     const batch = metadataOnlyContent.slice(offset, offset + CODE_GRAPH_CAT_FILE_BATCH_ENTRIES);
@@ -1432,7 +1448,13 @@ const readCommittedFiles = Effect.fn('codeGraph.readCommittedFiles')(function* (
       !parserWorkPrepared && parserWorkFileCount > 0
         ? Effect.suspend(() => {
             parserWorkPrepared = true;
-            return onParserWorkPlanned?.(parserWorkFileCount) ?? Effect.void;
+            return (
+              onParserWorkPlanned?.(parserWorkFileCount, {
+                general: parserLaneWork.generalWorkUnits > 0,
+                nativeTypeScript: parserLaneWork.nativeWorkUnits > 0,
+                ...parserLaneWork,
+              }) ?? Effect.void
+            );
           })
         : Effect.void;
     const [, {readingMilliseconds, result}] = yield* Effect.all(
@@ -1488,6 +1510,7 @@ const readCommittedFiles = Effect.fn('codeGraph.readCommittedFiles')(function* (
       yield* onContentBatch?.(contentBatch, {
         ...(blobReuseCounts.size === 0 ? {} : {blobReuseCounts}),
         extractionPlan,
+        parserLaneWork,
         progress: {
           accepted: files.length,
           completed,

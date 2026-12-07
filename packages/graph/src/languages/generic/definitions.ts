@@ -19,6 +19,9 @@ import {createGenericTreeSitterLanguagePack} from './factory.js';
 import {genericReferenceLookupTiers, genericSymbolLookupKeys, simpleImport} from './lookup.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
+import {collectGoNavigationFacts} from '../go/navigation_facts.js';
+import {collectPythonNavigationFacts} from '../python/navigation_facts.js';
+import {collectRustNavigationFacts} from '../rust/navigation_facts.js';
 
 const SOURCE_CAPABILITIES = new Set(['calls', 'declarations', 'imports', 'inheritance'] as const);
 
@@ -49,8 +52,9 @@ export const pythonLanguagePack = createGenericTreeSitterLanguagePack({
         ? Option.getOrElse(pythonImport(node.text), () => emptyImport()).module
         : node.text,
     resolutionDomain: 'python',
+    navigationFacts: collectPythonNavigationFacts,
   }),
-  definitionVersion: 'python-structural-v1',
+  definitionVersion: 'python-structural-v3-open-write-navigation-proofs-call-assignments',
   files: [
     {kind: 'extension', language: 'python', role: 'source', value: '.py'},
     {kind: 'extension', language: 'python', role: 'source', value: '.pyi'},
@@ -94,8 +98,9 @@ export const goLanguagePack = createGenericTreeSitterLanguagePack({
     referenceTarget: (capture, node) =>
       capture === 'reference.import' ? Option.getOrElse(goImport(node.text), () => emptyImport()).module : node.text,
     resolutionDomain: 'go',
+    navigationFacts: collectGoNavigationFacts,
   }),
-  definitionVersion: 'go-structural-v1',
+  definitionVersion: 'go-structural-v2-os-write-navigation-proofs',
   files: [{kind: 'extension', language: 'go', role: 'source', value: '.go'}],
 });
 
@@ -121,10 +126,16 @@ export const rustLanguagePack = createGenericTreeSitterLanguagePack({
     importFromNode: node => rustImport(node.text),
     metadataQuery: `(use_declaration) @metadata.import`,
     namespaceFromNode: () => Option.none(),
+    // Assertion macro arguments are token trees, not expressions: their leading call, such as the `save_note` of
+    // `assert_eq!(save_note(...), ...)`, is the only call they give a test.
     referenceQuery: `
       (use_declaration) @reference.import
       (call_expression function: (_) @reference.call)
       (macro_invocation macro: (_) @reference.call)
+      (macro_invocation
+        macro: (identifier) @_assertion
+        (token_tree . (identifier) @reference.call . (token_tree))
+        (#match? @_assertion "^(debug_)?assert(_eq|_ne)?$"))
       (struct_expression name: (_) @reference.construct)
       (impl_item trait: (_) @reference.implement)
     `,
@@ -132,8 +143,9 @@ export const rustLanguagePack = createGenericTreeSitterLanguagePack({
     referenceTarget: (capture, node) =>
       capture === 'reference.import' ? Option.getOrElse(rustImport(node.text), () => emptyImport()).module : node.text,
     resolutionDomain: 'rust',
+    navigationFacts: collectRustNavigationFacts,
   }),
-  definitionVersion: 'rust-structural-v1',
+  definitionVersion: 'rust-structural-v3-fs-write-navigation-proofs-assertion-calls',
   files: [{kind: 'extension', language: 'rust', role: 'source', value: '.rs'}],
 });
 

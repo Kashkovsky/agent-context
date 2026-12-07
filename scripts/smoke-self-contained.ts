@@ -35,11 +35,50 @@ import {SecureRandom} from 'effect/crypto';
 import {Clock, Console, Effect, Exit, FileSystem, Layer, Option, Path, Schema} from 'effect';
 import {SystemInfo} from '@threadnote/platform/system';
 import {recallIndexDatabaseFilename} from '@threadnote/recall/index';
+import {
+  nativeTypeScriptHostKey,
+  nativeTypeScriptReviewedBinarySha256,
+} from '@threadnote/graph/typescript_native_asset_pins';
+import {nativeTypeScriptSourceModeRefused} from '@threadnote/graph/test/helpers/native-typescript-kernel';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
 const ROOT_URL = new URL('..', import.meta.url);
+const expectSignedNativeTypeScript = process.env.THREADNOTE_EXPECT_SIGNED_NATIVE_TYPESCRIPT === '1';
+
+const StandaloneReleaseSchema = Schema.Struct({
+  target: Schema.String,
+  typescriptNativeAsset: Schema.optionalKey(Schema.Struct({manifest: Schema.String})),
+  typescriptNativeAssetPending: Schema.optionalKey(Schema.Literal(true)),
+});
+const TypeScriptPathEvidence = Schema.Struct({
+  operation: Schema.Literal('path'),
+  edges: Schema.Array(Schema.Struct({sourceName: Schema.String, relation: Schema.String, targetName: Schema.String})),
+});
+
+const checkStandaloneRelease = Effect.fn('smoke.checkStandaloneRelease')(function* (releaseJson: string) {
+  const release = yield* Schema.decodeEffect(Schema.fromJsonString(StandaloneReleaseSchema))(releaseJson).pipe(
+    Effect.mapError(cause => ScriptError.make({message: 'dist/release.json is not a release manifest.', cause})),
+  );
+  if (release.typescriptNativeAssetPending === true)
+    return yield* ScriptError.make({
+      message: 'Native TypeScript staging is still pending; run scripts/stage-native-typescript-release.ts first.',
+    });
+  const hasNativeTypeScript = release.typescriptNativeAsset !== undefined;
+  const pinned =
+    !/musl/u.test(release.target) &&
+    nativeTypeScriptReviewedBinarySha256(nativeTypeScriptHostKey(process.platform, process.arch)) !== undefined;
+  if (pinned && !hasNativeTypeScript)
+    return yield* ScriptError.make({
+      message: `The ${release.target} payload has no runtime/typescript. Build it with THREADNOTE_TYPESCRIPT_NATIVE_ASSET_DIR set to the verified payload.`,
+    });
+  if (hasNativeTypeScript && nativeTypeScriptSourceModeRefused && !expectSignedNativeTypeScript) {
+    yield* Console.log('Native TypeScript graph smoke requires a signed release on this macOS kernel.');
+    return false;
+  }
+  return hasNativeTypeScript;
+});
 const COMMAND_TIMEOUT_MILLISECONDS = 300_000;
 const TOTAL_TIMEOUT_MILLISECONDS = 600_000;
 const CLEANUP_RESERVE_MILLISECONDS = 30_000;
@@ -54,7 +93,11 @@ const smokeSelfContained = Effect.scoped(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const root = yield* path.fromFileUrl(ROOT_URL);
-    const executable = path.join(root, 'dist', process.platform === 'win32' ? 'threadnote.exe' : 'threadnote');
+    const windows = process.platform === 'win32';
+    const releaseDirectory =
+      (windows && Bun.env.THREADNOTE_WINDOWS_NATIVE_SMOKE_RELEASE_DIR) || path.join(root, 'dist');
+    const nativeTemporaryDirectory = windows ? Bun.env.THREADNOTE_WINDOWS_NATIVE_SMOKE_TEMP_DIR : undefined;
+    const executable = path.join(releaseDirectory, windows ? 'threadnote.exe' : 'threadnote');
     const packageManifest: unknown = JSON.parse(yield* fs.readFileString(path.join(root, 'package.json')));
     if (
       typeof packageManifest !== 'object' ||
@@ -68,6 +111,9 @@ const smokeSelfContained = Effect.scoped(
     if (!(yield* fs.exists(executable))) {
       return yield* ScriptError.make({message: 'Standalone executable is missing; run bun run build first.'});
     }
+    const verifyNativeTypeScript = yield* checkStandaloneRelease(
+      yield* fs.readFileString(path.join(releaseDirectory, 'release.json')),
+    );
 
     const bodyDeadline = monotonicDeadline - CLEANUP_RESERVE_MILLISECONDS;
     const temporaryRoot = yield* fs.makeTempDirectory({prefix: 'threadnote-standalone-smoke-'});
@@ -123,7 +169,12 @@ const smokeSelfContained = Effect.scoped(
         USER: 'standalone-smoke',
         USERPROFILE: userHome,
       };
-      const run = (stage: FixtureCommandStage, arguments_: readonly string[], commandDeadline?: number) =>
+      const run = (
+        stage: FixtureCommandStage,
+        arguments_: readonly string[],
+        commandDeadline?: number,
+        experimentalTypeScript?: 'native',
+      ) =>
         Effect.suspend(() => {
           if (Schema.is(smokeEvidenceStageSchema)(stage)) {
             progress.stage = stage;
@@ -134,7 +185,15 @@ const smokeSelfContained = Effect.scoped(
               runFixtureCommand(processes, candidate, arguments_, {
                 stage,
                 cwd: invocationDirectory,
-                env: environment,
+                env: experimentalTypeScript
+                  ? {
+                      ...environment,
+                      ...(nativeTemporaryDirectory
+                        ? {TEMP: nativeTemporaryDirectory, TMP: nativeTemporaryDirectory}
+                        : {}),
+                      THREADNOTE_EXPERIMENTAL_TYPESCRIPT_PARSER: experimentalTypeScript,
+                    }
+                  : environment,
                 maxOutputBytes: 512 * 1024,
                 deadline: commandDeadline ?? Math.min(bodyDeadline, performance.now() + COMMAND_TIMEOUT_MILLISECONDS),
               }),
@@ -255,17 +314,36 @@ const smokeSelfContained = Effect.scoped(
       if (!/14 symbols|symbols/i.test(indexed)) {
         return yield* ScriptError.make({message: `Standalone graph index did not complete:\n${indexed}`});
       }
+      const typeScriptPath = ['graph', 'path', '--from', 'typescriptBoot', '--to', 'typescriptHelper', '--json'];
+      const typeScriptCall = /"targetName"\s*:\s*"typescriptHelper"/u;
+      const checks = [
+        {expected: 'java', command: ['graph', 'query', '--query', 'Greeter', '--json'], stage: 'graph-query'},
+        {
+          expected: 'KotlinApp',
+          command: ['graph', 'explain', '--symbol', 'KotlinApp', '--json'],
+          stage: 'graph-explain',
+        },
+        {
+          expected: 'typescriptHelper',
+          command: typeScriptPath,
+          stage: 'graph-path',
+        },
+        {
+          expected: 'swiftBoot',
+          command: ['graph', 'impact', '--query', 'makeService', '--json'],
+          stage: 'graph-impact',
+        },
+      ] as const;
       const graphOperations = yield* Effect.all(
-        [
-          run('graph-query', ['graph', 'query', '--query', 'Greeter', '--json']),
-          run('graph-explain', ['graph', 'explain', '--symbol', 'KotlinApp', '--json']),
-          run('graph-path', ['graph', 'path', '--from', 'typescriptBoot', '--to', 'typescriptHelper', '--json']),
-          run('graph-impact', ['graph', 'impact', '--query', 'makeService', '--json']),
-        ],
+        EffectArray.map(checks, check => run(check.stage, check.command)),
         {concurrency: 1},
       );
-      for (const [index, expected] of ['java', 'KotlinApp', 'typescriptHelper', 'swiftBoot'].entries()) {
-        if (!Effect2.pipe(graphOperations[index], EffectString.includes(expected))) {
+      for (const [index, {expected, stage}] of checks.entries()) {
+        const matches =
+          stage === 'graph-path'
+            ? typeScriptCall.test(graphOperations[index])
+            : Effect2.pipe(graphOperations[index], EffectString.includes(expected));
+        if (!matches) {
           return yield* ScriptError.make({
             message: `Standalone graph operation ${index + 1} missed ${expected}:\n${graphOperations[index]}`,
           });
@@ -276,6 +354,14 @@ const smokeSelfContained = Effect.scoped(
       progress.completed = false;
       yield* verifyMcp(candidate, invocationDirectory, environment, processes, bodyDeadline);
       progress.completed = true;
+      if (verifyNativeTypeScript) {
+        yield* run('graph-index', ['graph', 'index'], undefined, 'native');
+        const nativePath = yield* run('graph-path', typeScriptPath, undefined, 'native');
+        if (!typeScriptCall.test(nativePath))
+          return yield* ScriptError.make({
+            message: 'The packaged native TypeScript parser did not resolve the fixture call.',
+          });
+      }
     });
     const remaining = Effect.gen(function* () {
       return Math.min(deadline - (yield* Clock.currentTimeMillis), monotonicDeadline - performance.now());
@@ -610,6 +696,7 @@ const verifyMcp = Effect.fn('smokeSelfContained.verifyMcp')(function* (
                 callerCwd: cwd,
                 from: 'typescriptBoot',
                 operation: 'path',
+                responseFormat: 'dual',
                 to: 'typescriptHelper',
               },
               expected: 'typescriptHelper',
@@ -626,7 +713,19 @@ const verifyMcp = Effect.fn('smokeSelfContained.verifyMcp')(function* (
               {timeout: Math.max(1, Math.min(COMMAND_TIMEOUT_MILLISECONDS, processes.remaining(bodyDeadline)))},
             );
             const graphText = contentText(inspected.content);
-            if (inspected.isError === true || !Effect2.pipe(graphText, EffectString.includes(graph.expected))) {
+            const payload = inspected.structuredContent;
+            const matches =
+              graph.arguments.operation === 'path'
+                ? Schema.is(TypeScriptPathEvidence)(payload) &&
+                  EffectArray.some(
+                    payload.edges,
+                    edge =>
+                      edge.sourceName === 'typescriptBoot' &&
+                      edge.relation === 'calls' &&
+                      edge.targetName === 'typescriptHelper',
+                  )
+                : Effect2.pipe(graphText, EffectString.includes(graph.expected));
+            if (inspected.isError === true || !matches) {
               throw ScriptError.make({
                 message: `Standalone MCP graph inspection missed ${graph.expected}:\n${graphText}`,
               });

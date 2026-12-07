@@ -23,7 +23,7 @@ import type {CodeGraphCliPurgeProgress} from './cli/progress.js';
 import {CodeGraphStore, type CodeGraphDatabaseHealth} from './store.js';
 import {CODE_GRAPH_SCHEMA_VERSION} from './types.js';
 import {CODE_GRAPH_PERSISTENT_SCHEMA_CITATION_PREDECESSOR} from './store/schema/revision.js';
-import {BUILTIN_LANGUAGE_PACK_REGISTRY} from './languages/registry.js';
+import {RETAINED_BUILTIN_PARSER_CACHE_IDENTITIES} from './languages/registry.js';
 import {diagnoseCodeGraphDatabaseReadOnly} from './store/health.js';
 import {diagnoseCodeGraphDatabase} from './deep_diagnostics.js';
 import {CODE_GRAPH_EXPLICIT_SCHEMA_PREPARATION_STEP_LIMIT} from './store/reconciliation/preparation.js';
@@ -139,7 +139,7 @@ type CodeGraphQuickCheck =
 
 const OBSOLETE_GRAPH_FILE_PATTERN = /^graph-v([1-9]\d*)\.sqlite(?:-(wal|shm))?$/;
 const MATERIALIZATION_SPOOL_FILE_PATTERN =
-  /^materialization-spool-v(?:1|2)-(cgsn_[0-9a-f]{40}(?:-direct|-full-[0-9a-f]{16})?)\.sqlite(?:-(?:journal|shm|wal))?$/u;
+  /^materialization-spool-v(?:1|2|3)-(cgsn_[0-9a-f]{40}(?:-direct|-full-[0-9a-f]{16}|-lx2)?)\.sqlite(?:-(?:journal|shm|wal))?$/u;
 
 /**
  * Inventories obsolete checkout-local SQLite artifacts using directory metadata only.
@@ -496,7 +496,7 @@ export const repairCodeGraphIndexes = Effect.fn('codeGraph.repairIndexes')(funct
                     // it is safe to collect cache facts shared by its linked worktrees.
                     if (!dryRun) {
                       yield* store.pruneRetiredSnapshots(database);
-                      yield* store.pruneCachedFacts(database, BUILTIN_LANGUAGE_PACK_REGISTRY.cacheIdentities);
+                      yield* store.pruneCachedFacts(database, RETAINED_BUILTIN_PARSER_CACHE_IDENTITIES);
                     }
                     yield* progress({phase: 'cleaning-vectors'});
                     yield* options.interlock?.beforeSpoolCleanupVerification?.(repositoryTarget.path) ?? Effect.void;

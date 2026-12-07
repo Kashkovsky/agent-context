@@ -14,7 +14,7 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {createHash} from '@threadnote/testing/node-crypto';
 import {execFile} from '@threadnote/testing/node-child-process';
-import {watch} from '@threadnote/testing/node-fs';
+import {readFileSync, watch} from '@threadnote/testing/node-fs';
 import {access, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from '@threadnote/testing/node-fs-promises';
 import {tmpdir} from '@threadnote/testing/node-os';
 import {join} from '@threadnote/testing/node-path';
@@ -125,6 +125,15 @@ const CLOUD_TOOL_NAMES = [
 const CLOUD_LOCAL_TOOL_NAMES = [
   'inspect_code_graph',
   'analyze_code_graph',
+  'semantic_capabilities',
+  'semantic_readiness',
+  'semantic_change_prepare',
+  'semantic_change_status',
+  'semantic_change_preflight',
+  'semantic_change_apply',
+  'semantic_change_recover',
+  'semantic_view',
+  'semantic_query',
   'cursor_cloud_status',
   'complete_cursor_attestation',
   'threadnote_guide',
@@ -904,6 +913,9 @@ describe('Cursor Cloud integration', () => {
           }
 
           await expect(callError(client, 'list_context', {})).resolves.toContain('requires team or uri');
+          await expect(callError(client, 'list_context', {uri: 'threadnote://'})).resolves.toContain(
+            'must stay within a configured',
+          );
           await expect(callText(client, 'list_context', {recursive: true, team: 'docs'})).resolves.toContain(
             'docs-contract.md',
           );
@@ -1858,14 +1870,41 @@ async function armLexicalSyncCompletionFence(
     rejectSettlement(error);
   };
   const timer = setTimeout(
-    () =>
+    () => {
+      let freshObservation: unknown;
+      try {
+        // This synchronous fixture-only read records the durable state at the
+        // deadline without granting completion another asynchronous turn.
+        const current: unknown = JSON.parse(readFileSync(join(directory, filename), 'utf8'));
+        freshObservation =
+          current !== null && typeof current === 'object'
+            ? {
+                state: 'read',
+                revisionPresent: 'revision' in current && typeof current.revision === 'string',
+                failures: 'failures' in current && typeof current.failures === 'number' ? current.failures : null,
+                completedAt:
+                  'completedAt' in current && typeof current.completedAt === 'number' ? current.completedAt : null,
+                notBefore: 'notBefore' in current && typeof current.notBefore === 'number' ? current.notBefore : null,
+              }
+            : {state: 'invalid'};
+      } catch (cause) {
+        freshObservation = {
+          state:
+            cause !== null && typeof cause === 'object' && 'code' in cause && cause.code === 'ENOENT'
+              ? 'absent'
+              : 'read-failed',
+        };
+      }
+      // A successful deadline read is diagnostic only; the original timeout
+      // remains unconditional, including when the persisted demand is complete.
       fail(
         lexicalSyncFenceFailure(
-          'Deferred lexical synchronization timed out; last observed demand state.',
+          `Deferred lexical synchronization timed out; last observed demand state; fresh durable demand state: ${JSON.stringify(freshObservation)}.`,
           scope,
           lastObserved,
         ),
-      ),
+      );
+    },
     Math.max(0, deadline - performance.now()),
   );
   void wait.catch(() => undefined);
