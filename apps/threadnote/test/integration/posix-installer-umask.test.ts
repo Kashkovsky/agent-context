@@ -57,9 +57,23 @@ const fixture = async () => {
       .digest('hex');
     await writeFile(join(downloads, `${artifact}.sha256`), `${digest}  ${artifact}\n`);
   }
+  // GitHub returns about 100 releases with long notes on one line. Notes can contain quotes, braces, backslashes and
+  // text that looks like release fields; only real top-level fields select a release.
+  const notes = (index: number) =>
+    `Release ${index} {"draft":false,"immutable":true,"tag_name":"v99.0.${index}"} \\"quoted\\" \\ ${EffectString.repeat(24_000)('x')}`;
   await writeFile(
     join(root, 'releases.json'),
-    JSON.stringify([{draft: false, immutable: true, prerelease: false, tag_name: 'v5.5.1'}]),
+    JSON.stringify([
+      {draft: true, immutable: true, prerelease: false, tag_name: 'v6.0.0', body: notes(0)},
+      ...Array.from({length: 98}, (_, index) => ({
+        draft: false,
+        immutable: false,
+        prerelease: false,
+        tag_name: `v7.0.${index}`,
+        body: notes(index + 1),
+      })),
+      {draft: false, immutable: true, prerelease: false, tag_name: 'v5.5.1', body: notes(99)},
+    ]),
   );
   await mkdir(join(root, 'home'));
   const install = (umask: string) =>
@@ -81,9 +95,13 @@ const recordedUmask = async (root: string) =>
   EffectString.trim(await readFile(join(root, 'home', 'release-install-umask'), 'utf8'));
 
 describe.skipIf(process.platform === 'win32')('POSIX installer permissions', () => {
-  it('runs an earlier release install with the caller umask', async () => {
+  it('selects the release from a large releases page quickly and runs its install with the caller umask', async () => {
     const f = await fixture();
-    await f.install('077');
+    const started = performance.now();
+    const {stdout} = await f.install('077');
+    // A per-character walk of the 2.4 MB page took minutes in macOS awk; the installer looked hung.
+    expect(performance.now() - started).toBeLessThan(20_000);
+    expect(stdout).toContain('Downloading Threadnote 5.5.1');
     expect(await recordedUmask(f.root)).toBe('0077');
   });
 
