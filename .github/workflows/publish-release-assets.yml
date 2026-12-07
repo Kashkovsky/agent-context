@@ -61,7 +61,12 @@ jobs:
           fi
           verify_release_source() {
             git fetch --force --no-tags origin "refs/tags/${RELEASE_TAG}:refs/threadnote-release-tag"
-            git fetch --force --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+            # 5.x patch releases come from the protected 5.x.x maintenance branch; every other release from protected main.
+            release_branch=main
+            if [[ "$RELEASE_TAG" == v5.* ]]; then
+              release_branch=5.x.x
+            fi
+            git fetch --force --no-tags origin "+refs/heads/${release_branch}:refs/remotes/origin/${release_branch}"
             verified_commit="$(git rev-parse "${RELEASE_SHA}^{commit}")"
             remote_tag_commit="$(git rev-parse 'refs/threadnote-release-tag^{commit}')"
             checkout_commit="$(git rev-parse 'HEAD^{commit}')"
@@ -69,8 +74,8 @@ jobs:
               echo "::error::Release tag moved away from the exact verified source commit."
               exit 1
             fi
-            if ! git rev-parse --verify refs/remotes/origin/main >/dev/null || ! git merge-base --is-ancestor "$verified_commit" refs/remotes/origin/main; then
-              echo "::error::Release source is no longer present on protected origin/main; refusing publication."
+            if ! git rev-parse --verify "refs/remotes/origin/${release_branch}" >/dev/null || ! git merge-base --is-ancestor "$verified_commit" "refs/remotes/origin/${release_branch}"; then
+              echo "::error::Release source is no longer present on protected origin/${release_branch}; refusing publication."
               exit 1
             fi
           }
@@ -81,7 +86,7 @@ jobs:
           if [[ "$RELEASE_TAG" == *-* ]]; then
             release_flags+=(--prerelease)
           fi
-          # This is the final practical gate: revalidate the immutable tag source and protected-main provenance.
+          # This is the final practical gate: revalidate the immutable tag source and protected-main provenance (protected 5.x.x for 5.x tags).
           verify_release_source
           gh release create "$RELEASE_TAG" artifacts/* "${release_flags[@]}" --notes "$release_notes"
 

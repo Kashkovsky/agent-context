@@ -188,6 +188,7 @@ describe('standalone release workflows', () => {
         ),
       );
       expect(websiteRefresh).toContain('needs: publish-release');
+      expect(websiteRefresh).toContain("!startsWith(github.ref_name, 'v5.')");
       expect(websiteRefresh).toContain('Refresh website after stable release publication');
       expect(websiteRefresh).toContain(
         'gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main -f release_tag="$RELEASE_TAG"',
@@ -322,7 +323,7 @@ describe('standalone release workflows', () => {
     }),
   );
 
-  it.effect('builds stable and beta releases from canonical tags whose commits are present on protected main', () =>
+  it.effect('builds releases from canonical tags on protected main, or 5.x patches on protected 5.x.x', () =>
     Effect.gen(function* () {
       const workflow = yield* readProjectFile('.github/workflows/publish.yml');
       const publisher = yield* readProjectFile('.github/workflows/publish-release-assets.yml');
@@ -357,12 +358,16 @@ describe('standalone release workflows', () => {
       expect(verifyJob).toContain('RELEASE_TAG: ${{ github.ref_name }}');
       expect(verifyJob).toContain('name: Validate release tag syntax');
       expect(verifyJob).toContain('refs/tags/${RELEASE_TAG}^{commit}');
-      expect(verifyJob).toContain('git merge-base --is-ancestor "$head_commit" refs/remotes/origin/main');
+      expect(verifyJob).toContain('release_branch=main');
+      expect(verifyJob).toContain('if [[ "$RELEASE_TAG" == v5.* ]]; then\n            release_branch=5.x.x');
+      expect(verifyJob).toContain(
+        'git merge-base --is-ancestor "$head_commit" "refs/remotes/origin/${release_branch}"',
+      );
       expect(verifyJob).toContain('await import("./scripts/release-version.ts")');
       expect(verifyJob).toContain('isSupportedReleaseVersion(tag.slice(1))');
       expect(verifyJob).toContain('canonical safe-integer stable vX.Y.Z');
       expect(verifyJob).toContain('canonical safe-integer stable vX.Y.Z or numbered beta vX.Y.Z-beta.N.');
-      expect(verifyJob).toContain('A release tag commit must be present on protected origin/main.');
+      expect(verifyJob).toContain('A release tag commit must be present on protected origin/${release_branch}.');
       expect(verifyJob).not.toContain('release/5.0.0');
       expect(verifyJob).toContain('printf \'release_commit=%s\\n\' "$head_commit"');
       expect(verifyJob).not.toContain('code-memory-link');
@@ -427,9 +432,12 @@ describe('standalone release workflows', () => {
       expect(publisher).toContain('remote_tag_commit');
       expect(publisher).toContain('await import("./scripts/release-version.ts")');
       expect(publisher).toContain('isSupportedReleaseVersion(tag.slice(1))');
-      expect(publisher).toContain('git merge-base --is-ancestor "$verified_commit" refs/remotes/origin/main');
+      expect(publisher).toContain('if [[ "$RELEASE_TAG" == v5.* ]]; then\n              release_branch=5.x.x');
       expect(publisher).toContain(
-        'Release source is no longer present on protected origin/main; refusing publication.',
+        'git merge-base --is-ancestor "$verified_commit" "refs/remotes/origin/${release_branch}"',
+      );
+      expect(publisher).toContain(
+        'Release source is no longer present on protected origin/${release_branch}; refusing publication.',
       );
       expect(
         Effect2.pipe(
