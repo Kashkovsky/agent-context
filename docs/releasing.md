@@ -111,6 +111,11 @@ when that tag's commit is present on protected `main`, and rechecks both protect
 remote tag immediately before creating the release. It rejects unnumbered or zero-padded betas, other prerelease channels,
 and unsafe-integer version components. Stable tags follow the same protected-main source rule.
 
+5.x patch releases come from the protected `5.x.x` maintenance branch after `main` moved to 6.0. Open the release pull
+request against `5.x.x`, merge it there and tag that exact `5.x.x` commit. The verifier and the publisher check a `v5.*`
+tag against protected `origin/5.x.x` instead of `origin/main`, and the stable website refresh is skipped for `v5.*` tags
+because the website builds from `main`. Every other tag still requires protected `main`.
+
 1. Add `.github/release-notes/vX.Y.Z.md` for the exact version being released. Begin with `## What's new`, then open
    with one sentence (at most 240 characters after the `Threadnote X.Y.Z` prefix) that states the release's main
    feature; the website uses that sentence to generate the release social card automatically. Describe user-visible

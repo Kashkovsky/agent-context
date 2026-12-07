@@ -20,7 +20,7 @@ on:
       - 'infra/telemetry-gateway/**'
       - 'infra/telemetry-gateway/test/telemetry-gateway-*.test.ts'
   pull_request:
-    branches: [main, codex/4.0.0, release/5.0.0]
+    branches: [main, codex/4.0.0, release/5.0.0, 5.x.x]
     # Branch rules require the completion status on every PR. The classifier
     # below still decides whether validation is needed for the changed paths.
 

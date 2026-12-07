@@ -167,7 +167,11 @@ export const prepareRelease = Effect.fn('prepareRelease.run')(function* (
     nextSteps: [
       'Commit package.json and the release notes on the release PR.',
       'Open or update the PR and let CI run the full suite.',
-      'After merge onto protected main, tag v' + version + ' on that exact commit and push the tag immediately.',
+      'After merge onto protected ' +
+        (EffectString.startsWith('5.')(version) ? '5.x.x' : 'main') +
+        ', tag v' +
+        version +
+        ' on that exact commit and push the tag immediately.',
       'Do not create the GitHub Release manually; wait for Publish standalone release.',
     ],
     previousVersion: manifest.version,

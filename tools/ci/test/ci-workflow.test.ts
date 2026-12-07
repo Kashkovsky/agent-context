@@ -178,7 +178,13 @@ it('routes native Bun caches through step-scoped runner paths before the first B
 });
 
 it('runs affected-target Bazel CI for every maintained pull-request base', () => {
-  expect(workflow.on?.pull_request?.branches).toEqual(['main', 'codex/4.0.0', 'release/5.0.0', 'release/5.1.0']);
+  expect(workflow.on?.pull_request?.branches).toEqual([
+    'main',
+    'codex/4.0.0',
+    'release/5.0.0',
+    'release/5.1.0',
+    '5.x.x',
+  ]);
 });
 
 it('uses one authoritative Bazel plan and parallel execution matrix', async () => {
