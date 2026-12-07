@@ -21,6 +21,11 @@ function nativeTypeScriptAssetDirectory(
   return prepared ? {compilerAssetDirectory: prepared} : {};
 }
 
+/** The native TypeScript asset this process may use: the packaged one beside a compiled executable, else the prepared one. */
+export function nativeTypeScriptAssetDirectoryFor(system: SystemInfoShape): string | undefined {
+  return nativeTypeScriptAssetDirectory(system, developmentStandaloneScript(system)).compilerAssetDirectory;
+}
+
 export function parserWorkerSpawnOptions(
   system: SystemInfoShape,
   threadnoteHome: string,

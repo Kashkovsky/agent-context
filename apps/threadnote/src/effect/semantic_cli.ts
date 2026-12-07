@@ -22,9 +22,15 @@ import {LspFault} from '../semantic/lsp_transport.js';
 import {Array as EffectArray, Console, Effect, Schema, Stdio, Stream} from 'effect';
 import {Command} from 'effect/cli';
 import {Identifier} from '@threadnote/semantic/contracts';
-import {runtimePlatform, runtimeArchitecture, runtimeNativePlatformSupport} from '@threadnote/platform/system';
+import {
+  runtimePlatform,
+  runtimeArchitecture,
+  runtimeNativePlatformSupport,
+  SystemInfo,
+} from '@threadnote/platform/system';
 import {boolean, optionalString} from './cli/flags.js';
 import {runSemanticDoctor} from '../semantic/doctor.js';
+import {runSemanticGuidedSetup} from './semantic_setup_cli.js';
 import {runSemanticJavaImport} from '../semantic/java_import.js';
 
 const CapabilityRequest = Schema.Struct({language: Schema.optionalKey(Identifier)});
@@ -197,6 +203,8 @@ export function formatSemanticCapabilities(result: SemanticCapabilities): string
 
 export const readSemanticAgentQueryInputWithLimit = (maxBytes: number) =>
   Effect.gen(function* () {
+    // A terminal is not a request: answer at once instead of waiting for input that never comes.
+    if ((yield* SystemInfo).stdinIsTTY) return null;
     const stdio = yield* Stdio.Stdio;
     const decoder = new TextDecoder('utf-8', {fatal: true});
     const raw = yield* stdio.stdin.pipe(
@@ -303,7 +311,26 @@ export function makeSemanticCommand(withRuntime: CliRuntimeRunner) {
   );
   return Command.make('semantic').pipe(
     Command.withSubcommands([
-      ...EffectArray.map(['doctor', 'status', 'setup', 'disable'] as const, action =>
+      Command.make(
+        'setup',
+        {
+          json: boolean('json', 'Read a version:1 JSON request on stdin and print JSON, for agents and scripts'),
+          yes: boolean('yes', 'Confirm guided setup without a prompt'),
+        },
+        ({json, yes}) =>
+          withRuntime(config =>
+            Effect.gen(function* () {
+              if (!json) return yield* runSemanticGuidedSetup(config, {yes});
+              const result = yield* runSemanticDoctor(config, yield* readSemanticAgentQueryInput, 'setup');
+              return yield* Console.log(JSON.stringify(result));
+            }),
+          ),
+      ).pipe(
+        Command.withDescription(
+          'Turn on TypeScript analysis for this project with the bundled compiler; asks before it saves. --json reads a request on stdin',
+        ),
+      ),
+      ...EffectArray.map(['doctor', 'status', 'disable'] as const, action =>
         Command.make(action, {json: boolean('json', 'Print bounded operational JSON')}, () =>
           withRuntime(config =>
             Effect.gen(function* () {

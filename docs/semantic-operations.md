@@ -39,11 +39,21 @@ macro or dependency-download permission; operational commands reject such fields
 
 ## Configure or disable deliberately
 
-`threadnote semantic setup --json` accepts the inspection request plus a `profile` conforming to the existing private host
+Run `threadnote semantic setup` in a project to turn on TypeScript analysis. Guided setup finds the Git worktree root,
+checks the TypeScript compiler bundled with this release against its reviewed pins, shows what it will change and asks
+before it saves the profile. `--yes` confirms without a prompt; without a terminal, setup saves nothing unless `--yes` is
+given. Run it again after an update to use the compiler of the new release. Nothing is downloaded and no provider starts.
+
+Agents and scripts use `threadnote semantic setup --json` with a request on stdin. If the request has no `profile`, setup
+selects the bundled TypeScript compiler, keeps the other saved providers and reports `providerSource: "bundled"`. A setup
+preview reports `profileChange` (`create`, `update` or `none`). A JSON command whose stdin is a terminal answers at once
+with `invalid-request` instead of waiting for input.
+
+`threadnote semantic setup --json` also accepts the inspection request plus a `profile` conforming to the existing private host
 profile schema: `version`, `enabled`, canonical `worktree` file URI and the host `catalog`. The catalog supplies exact local
 artifact paths and SHA-256 digests using the existing TypeScript, Python, Go, Rust or Java candidate contracts. The
 qualification basis is [the provider lock](../config/semantic-providers/qualification-lock.json); an upstream `latest`
-version is never selected. No providers are bundled by this command.
+version is never selected. Only the TypeScript compiler is bundled with a release.
 
 Private profile read/publication uses the existing native descriptor, ownership, identity and ACL boundary, available on
 the current Darwin arm64 candidate. This is not production qualification. Missing or unsupported ACL proof fails closed. Publication requires a canonical private

@@ -1575,18 +1575,26 @@ describe('semantic capability discovery', () => {
     'stdin rejects oversized, malformed UTF-8 and incomplete JSON while preserving split codepoints',
     () =>
       Effect.gen(function* () {
+        const stdin = (input: Stream.Stream<Uint8Array>) =>
+          Layer.merge(Stdio.layerTest({stdin: input}), TestSystemInfoLayer);
         for (const bytes of [new Uint8Array(65537), new Uint8Array([0xff]), new TextEncoder().encode('{')]) {
-          expect(
-            yield* readSemanticAgentQueryInput.pipe(provideTestLayer(Stdio.layerTest({stdin: Stream.make(bytes)}))),
-          ).toBeNull();
+          expect(yield* readSemanticAgentQueryInput.pipe(provideTestLayer(stdin(Stream.make(bytes))))).toBeNull();
         }
         const bytes = new TextEncoder().encode(JSON.stringify({file: 'é.ts'}));
         const split = bytes.indexOf(0xc3) + 1;
         expect(
           yield* readSemanticAgentQueryInput.pipe(
-            provideTestLayer(Stdio.layerTest({stdin: Stream.make(bytes.slice(0, split), bytes.slice(split))})),
+            provideTestLayer(stdin(Stream.make(bytes.slice(0, split), bytes.slice(split)))),
           ),
         ).toEqual({file: 'é.ts'});
+        // A terminal never ends its input; the reader answers at once instead of waiting for it.
+        const system = yield* SystemInfo.pipe(provideTestLayer(TestSystemInfoLayer));
+        expect(
+          yield* readSemanticAgentQueryInput.pipe(
+            Effect.provideService(SystemInfo, {...system, stdinIsTTY: true}),
+            provideTestLayer(Stdio.layerTest({stdin: Stream.never})),
+          ),
+        ).toBeNull();
       }),
   );
 });

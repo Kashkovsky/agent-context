@@ -12,6 +12,8 @@ import {SystemInfo} from '@threadnote/platform/system';
 import * as Native from '@threadnote/platform/system';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {runSemanticDoctor} from '../../src/semantic/doctor.js';
+import {runSemanticGuidedSetup} from '../../src/effect/semantic_setup_cli.js';
+import {CliOutput} from '../../src/effect/cli/output.js';
 import {
   inspectSemanticHostProfile,
   semanticHostProfileName,
@@ -111,6 +113,67 @@ describe.skipIf(!privateProfileSupported)('semantic operational inspection', () 
         });
         expect(JSON.stringify(status)).not.toContain(candidate.executable);
         expect(yield* f.fs.exists(f.path.join(f.home, 'semantic', 'admission-v1'))).toBe(false);
+      }).pipe(provideTestLayer(layer), TestClock.withLive),
+  );
+
+  native(effectIt.effect)(
+    'setup without a profile selects the bundled compiler, and guided setup saves it only after confirmation',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        const bundled = Effect.succeedSome(yield* nativeTypeScriptTestCandidate());
+        const typescript = {...f.request, language: 'typescript'};
+        expect(yield* runSemanticDoctor(f.config, typescript, 'setup', bundled)).toMatchObject({
+          state: 'preview',
+          profileChange: 'create',
+          providerSource: 'bundled',
+          providers: [{id: 'typescript-native', state: 'pinned-candidate'}],
+        });
+        expect(yield* runSemanticDoctor(f.config, typescript, 'setup', Effect.succeedNone)).toMatchObject({
+          state: 'missing',
+        });
+
+        const system = yield* SystemInfo;
+        const exitCodes: number[] = [];
+        const guided = (yes: boolean) =>
+          runSemanticGuidedSetup(f.config, {yes, bundledTypeScript: bundled}).pipe(
+            Effect.provideService(SystemInfo, {
+              ...system,
+              currentDirectory: () => f.root,
+              stdinIsTTY: false,
+              setExitCode: code => {
+                exitCodes.push(code);
+              },
+            }),
+            // The project root lookup is the only process; outside Git it falls back to the current directory.
+            Effect.provideService(CommandExecutor, {
+              execute: () => Effect.succeed({exitCode: 128, stdout: '', stderr: ''}),
+              executeStreaming: () => Effect.die('Guided setup never streams a process'),
+            }),
+            Effect.provideService(
+              CliOutput,
+              CliOutput.of({
+                drain: Effect.void,
+                flush: Effect.void,
+                enqueueOutput: () => undefined,
+                enqueueError: () => undefined,
+                writeError: () => Effect.void,
+                writeFinal: () => Effect.void,
+              }),
+            ),
+          );
+        // Without a terminal or --yes, nothing is saved.
+        yield* guided(false);
+        expect(exitCodes).toEqual([1]);
+        expect(yield* runSemanticDoctor(f.config, f.request, 'status')).toMatchObject({state: 'missing'});
+        yield* guided(true);
+        expect(yield* runSemanticDoctor(f.config, f.request, 'status')).toMatchObject({state: 'configured'});
+        expect(yield* runSemanticDoctor(f.config, typescript, 'setup', bundled)).toMatchObject({
+          state: 'preview',
+          profileChange: 'none',
+        });
+        yield* guided(true);
+        expect(exitCodes).toEqual([1]);
       }).pipe(provideTestLayer(layer), TestClock.withLive),
   );
 
