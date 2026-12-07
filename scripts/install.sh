@@ -633,13 +633,20 @@ staged_root="$versions_root/.$version.bootstrap.staging"
 backup_root="$versions_root/.$version.promotion-backup"
 promotion_journal="$versions_root/.$version.promotion.json"
 # The native TypeScript runtime refuses an asset with a group- or other-writable member or a group-writable ancestor
-# that is not the user's own private group. Keep everything this installer creates private whatever the caller's umask
-# (Ubuntu and Fedora default to 002). Only the installer-owned versions directory is tightened if an earlier run left it
-# writable; a pre-existing install root (possibly a user-chosen THREADNOTE_INSTALL_ROOT) and its parents are never
-# changed.
+# that is not the user's own private group. Keep the release files this installer extracts unwritable by others whatever
+# the caller's umask (Ubuntu and Fedora default to 002). The caller's umask is restored before the release's own install
+# command runs, so a release (including 5.x) creates its data home with the user's chosen mask. Only the
+# installer-owned versions directory is tightened, and only when an earlier run left it group- or other-writable; a
+# pre-existing install root (possibly a user-chosen THREADNOTE_INSTALL_ROOT) and its parents are never changed. If the
+# directory cannot be changed (another owner, or a filesystem without POSIX modes), installation continues with a warning.
+caller_umask="$(umask)"
 umask 022
 mkdir -p "$versions_root"
-chmod go-w "$versions_root"
+if [ -n "$(find "$versions_root" -prune \( -perm -020 -o -perm -002 \) -print)" ] &&
+  ! chmod go-w "$versions_root" 2>/dev/null; then
+  say "WARNING: Could not remove group and other write access from $versions_root." >&2
+  say "TypeScript semantic analysis refuses a bundled compiler below a directory that others can write." >&2
+fi
 acquire_installation_lock "$install_root/.installation.lock"
 recover_release_promotion
 mkdir -p "$staged_root"
@@ -682,6 +689,7 @@ rm -f "$promotion_journal"
 staged_root=""
 chmod 755 "$release_root/threadnote"
 release_installation_lock
+umask "$caller_umask"
 
 say "Installed standalone Threadnote $version"
 THREADNOTE_INSTALL_ROOT="$install_root" "$release_root/threadnote" install "$@"
