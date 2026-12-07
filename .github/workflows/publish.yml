@@ -430,6 +430,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
+          # The Windows ARM64 image moved the workspace to D:, and a restored Bun cache misses C:\Users\runneradmin\.bun.
+          no-cache: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' }}
 
       - run: bun install --frozen-lockfile
 
