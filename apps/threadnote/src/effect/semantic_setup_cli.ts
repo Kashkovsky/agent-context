@@ -82,7 +82,7 @@ export const runSemanticGuidedSetup = Effect.fn('semantic.guidedSetup')(function
         warning('Setup needs your confirmation.'),
         `Run ${command('threadnote semantic setup --yes')} to confirm without a prompt.`,
       ]);
-    if (!(yield* promptForConfirmation('Turn on TypeScript analysis? [Y/n] ', true))) {
+    if (!(yield* promptForConfirmation('Turn on TypeScript analysis? [y/N] '))) {
       yield* Console.log('No change made.');
       return;
     }
