@@ -631,7 +631,8 @@ describe('owned native ready-read boundary', () => {
         });
         stage = 'connections-assertions';
         expect(connections.outcome).toBe('unavailable');
-        expect(connections.maintenanceRequested).toBe(true);
+        // The accepted active-scope demand covers both cold reads.
+        expect((yield* readRecallLexicalDemand({...config, includeInactive: false}))?.revision).toBeDefined();
         stage = 'database-absence';
         expect(yield* fs.exists(path.join(home, 'indexes/lexical', recallIndexDatabaseFilename(false)))).toBe(false);
       }).pipe(
