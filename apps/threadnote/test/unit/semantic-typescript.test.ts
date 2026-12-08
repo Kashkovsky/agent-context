@@ -1454,7 +1454,12 @@ describe('selected TypeScript configuration resolution', () => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-selected-config-'}));
-      const cases: readonly {name: string; incomplete: boolean; files: Readonly<Record<string, Schema.Json>>}[] = [
+      const cases: readonly {
+        name: string;
+        incomplete: boolean;
+        plugins?: true;
+        files: Readonly<Record<string, Schema.Json>>;
+      }[] = [
         {
           name: 'cycle',
           incomplete: true,
@@ -1497,6 +1502,12 @@ describe('selected TypeScript configuration resolution', () => {
           incomplete: false,
           files: {'tsconfig.json': {references: [{path: './other.json'}]}, 'other.json': {extends: './other.json'}},
         },
+        {
+          name: 'plugins',
+          incomplete: false,
+          plugins: true,
+          files: {'tsconfig.json': {compilerOptions: {plugins: [{name: 'p'}]}}},
+        },
       ];
       for (const fixture of cases) {
         const project = path.join(root, fixture.name);
@@ -1507,7 +1518,8 @@ describe('selected TypeScript configuration resolution', () => {
         yield* fs.writeFileString(path.join(project, 'main.ts'), text);
         const configuration = yield* semanticTreeDigest(project, true);
         const selected = path.join(project, 'tsconfig.json');
-        expect(yield* typeScriptConfigurationHasExtendsCycle(project, selected)).toBe(fixture.incomplete);
+        if (!fixture.plugins)
+          expect(yield* typeScriptConfigurationHasExtendsCycle(project, selected)).toBe(fixture.incomplete);
         const uri = (yield* path.toFileUrl(project)).href;
         const basis = observation(text, {worktree: uri, project: uri, uri: uri + '/main.ts', configuration});
         let queryCalls = 0;
@@ -1542,6 +1554,17 @@ describe('selected TypeScript configuration resolution', () => {
             ),
         });
         const current = yield* session.upsert(basis, text, 'typescript', 1000);
+        if (fixture.plugins) {
+          // Plugins refuse every operation before any provider request; only queries report extends cycles.
+          expect(yield* session.diagnostics(current, 1000).pipe(Effect.flip)).toMatchObject({code: 'prerequisite'});
+          expect(
+            yield* session.query('references', current, {line: 1, character: 1}, 1000).pipe(Effect.flip),
+          ).toMatchObject({
+            code: 'prerequisite',
+          });
+          expect(queryCalls).toBe(0);
+          continue;
+        }
         const result = yield* session.query('references', current, {line: 1, character: 1}, 1000);
         if (fixture.incomplete) {
           expect(result).toMatchObject({
