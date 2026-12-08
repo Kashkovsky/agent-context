@@ -17,7 +17,6 @@ describe('context brief whole paths', () => {
     expect(new TextEncoder().encode(CARD_PATH).byteLength).toBeLessThanOrEqual(256);
   });
 
-
   it.effect('keeps whole paths in the answer, graph cards and contract evidence', () =>
     Effect.gen(function* () {
       for (const [mode, budgetTokens] of [
