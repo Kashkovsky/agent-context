@@ -19,7 +19,7 @@ import {
 } from './types.js';
 import {contextBriefAnswerWithSourceReadSignal} from './source_projection.js';
 import {isContextBriefExactCurrentContinuation} from './memory_projection.js';
-import {jsonStringPrefix, utf8Prefix} from './projection_text.js';
+import {CONTEXT_BRIEF_PATH_BYTES, jsonStringPrefix, utf8Prefix} from './projection_text.js';
 
 type AgentViewFieldDisposition = 'agent-view' | 'audit-only' | 'represented';
 
@@ -249,7 +249,7 @@ export function projectContextBriefAgentView(brief: ContextBriefV1, includeAnswe
   const cards = EffectArray.map(brief.graph.cards, card => ({
     kind: card.symbol.kind,
     line: card.symbol.line,
-    path: utf8Prefix(card.symbol.path, 96),
+    path: utf8Prefix(card.symbol.path, CONTEXT_BRIEF_PATH_BYTES),
     qualifiedName: utf8Prefix(card.symbol.qualifiedName, 96),
     reason: utf8Prefix(card.reason, 46),
     ref: card.ref,
@@ -341,6 +341,9 @@ export function projectContextBriefAgentView(brief: ContextBriefV1, includeAnswe
   };
 }
 
+/** The answer names up to two locations in this many bytes; one location is always named whole. */
+const ANSWER_LOCATIONS_BYTES = 160;
+
 function projectAgentAnswer(
   brief: ContextBriefV1,
   cards: readonly {readonly line: number; readonly path: string; readonly qualifiedName: string}[],
@@ -367,13 +370,11 @@ function projectAgentAnswer(
       return contextBriefAnswerWithSourceReadSignal(
         brief,
         utf8Prefix(`${label}: ${rationale.excerpt}`, 128),
-        utf8Prefix,
       );
     }
     return contextBriefAnswerWithSourceReadSignal(
       brief,
       projectMissingAgentAnswer(brief, 'No rationale memory retained', cards[0]),
-      utf8Prefix,
     );
   }
   if (brief.mode === 'trace' || brief.mode === 'impact') {
@@ -382,25 +383,22 @@ function projectAgentAnswer(
       return contextBriefAnswerWithSourceReadSignal(
         brief,
         projectMissingAgentAnswer(brief, 'No direct relationship retained', cards[0]),
-        utf8Prefix,
       );
     }
     const label =
       brief.scope.freshness === 'fresh' ? 'Relationship' : `Candidate relationship (${brief.scope.freshness} graph)`;
     return contextBriefAnswerWithSourceReadSignal(
       brief,
-      utf8Prefix(
-        `${label}: ${contract.relation} at ${utf8Prefix(contract.evidence.path, 56)}:${contract.evidence.line}.`,
-        128,
-      ),
-      utf8Prefix,
+      `${utf8Prefix(`${label}: ${contract.relation}`, 72)} at ${utf8Prefix(contract.evidence.path, CONTEXT_BRIEF_PATH_BYTES)}:${contract.evidence.line}.`,
     );
   }
   if (cards.length > 0) {
-    const locations = EffectArray.join(
-      EffectArray.map(cards.slice(0, 2), card => `${utf8Prefix(card.path, 56)}:${card.line}`),
-      '; ',
-    );
+    // Paths stay whole: a cut path cannot be opened. A second location is added only while the line stays short.
+    const [first = '', second] = EffectArray.map(cards.slice(0, 2), card => `${card.path}:${card.line}`);
+    const locations =
+      second === undefined || Buffer.byteLength(`${first}; ${second}`, 'utf8') > ANSWER_LOCATIONS_BYTES
+        ? first
+        : `${first}; ${second}`;
     const label =
       brief.scope.freshness === 'fresh'
         ? brief.mode === 'locate'
@@ -409,12 +407,11 @@ function projectAgentAnswer(
         : brief.mode === 'locate'
           ? `Candidate locations (${brief.scope.freshness} graph)`
           : `Candidate source evidence (${brief.scope.freshness} graph)`;
-    return contextBriefAnswerWithSourceReadSignal(brief, utf8Prefix(`${label}: ${locations}.`, 128), utf8Prefix);
+    return contextBriefAnswerWithSourceReadSignal(brief, `${label}: ${locations}.`);
   }
   return contextBriefAnswerWithSourceReadSignal(
     brief,
     projectMissingAgentAnswer(brief, 'No direct source evidence retained'),
-    utf8Prefix,
   );
 }
 

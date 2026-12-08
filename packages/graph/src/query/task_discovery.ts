@@ -57,7 +57,40 @@ const TASK_STOP_WORDS: ReadonlySet<string> = new Set([
   'who',
   'why',
   'with',
+  // Request words. "Add a setting to ...", "make an option for ...": they name the kind of change, not the code
+  // to change, and they occur in a large part of any repository. A ranking that sums matched terms lets them win.
+  'add',
+  'adding',
+  'allow',
+  'change',
+  'control',
+  'create',
+  'enable',
+  'implement',
+  'make',
+  'new',
+  'number',
+  'option',
+  'options',
+  'per',
+  'setting',
+  'settings',
+  'support',
+  'update',
 ]);
+
+/**
+ * The task as a ranked symbol search query: the task words without question, function and request words.
+ * Other tokens (identifiers, paths, quoted names) stay exactly as written, so an explicit identity still resolves.
+ * A task that has only such words is returned unchanged.
+ */
+export function taskSearchQuery(task: string): string {
+  const kept = EffectArray.filter(EffectString.split(/\s+/u)(EffectString.trim(task)), token => {
+    const word = EffectString.toLowerCase(EffectString.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')(token));
+    return word.length > 0 && !(/^\p{L}+$/u.test(word) && TASK_STOP_WORDS.has(word));
+  });
+  return kept.length === 0 ? task : EffectArray.join(kept, ' ');
+}
 
 export interface TaskDiscoveryBudget {
   remainingReads: number;

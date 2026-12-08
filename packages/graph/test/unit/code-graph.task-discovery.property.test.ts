@@ -15,9 +15,26 @@ import {
   taskExpansionStatement,
 } from '@threadnote/graph/store/query/core';
 import {CODE_GRAPH_QUERY_INDEX_DEFINITIONS} from '@threadnote/graph/store/query/indexes';
-import {rankTaskPostings, selectTaskSeeds, type TaskPosting} from '@threadnote/graph/query/task_discovery';
+import {
+  rankTaskPostings,
+  selectTaskSeeds,
+  taskSearchQuery,
+  type TaskPosting,
+} from '@threadnote/graph/query/task_discovery';
 
 const id = (n: number) => `cgs_${EffectString.padStart(32, '0')(n.toString(16))}`;
+it('drops request and function words from a task search query and keeps explicit identities as written', () => {
+  // A ranking that sums matched terms lets "add", "setting" and "number" outrank the words that name the code.
+  expect(taskSearchQuery('Add a setting that limits the number of editor tabs per group')).toBe(
+    'limits editor tabs group',
+  );
+  expect(taskSearchQuery('Make `IEditorPartOptions.limit` support src/vs/workbench/common/editor.ts')).toBe(
+    '`IEditorPartOptions.limit` src/vs/workbench/common/editor.ts',
+  );
+  // A task of only such words still searches as written, instead of searching nothing.
+  expect(taskSearchQuery('Add a new setting')).toBe('Add a new setting');
+});
+
 it('keeps body admission under bounded metadata decoy injection and finite input permutations', () => {
   fc.assert(
     fc.property(
