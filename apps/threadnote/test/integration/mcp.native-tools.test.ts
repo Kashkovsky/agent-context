@@ -1108,9 +1108,9 @@ describe('Threadnote MCP toolsets', () => {
         // The NAV04 navigate mode raises the baseline to 67,400, and main's +200 raise for #1196 (67,100 -> 67,300)
         // raises the baseline to 67,600; the whole-catalog bound is unchanged.
         // workflow_task_compact_expand now advertises the complete strict plan business schema that the runtime
-        // decodes, instead of a phase and decision preflight shape: +4,050 on both caps (67,600 -> 71,650 and
-        // 72,092 -> 76,142).
-        expect(baselineCatalogBytes).toBeLessThanOrEqual(71_650);
+        // decodes, instead of a phase and decision preflight shape: +4,150 on both caps (67,600 -> 71,750 and
+        // 72,092 -> 76,242).
+        expect(baselineCatalogBytes).toBeLessThanOrEqual(71_750);
         const snapshotBytes = Buffer.byteLength(JSON.stringify(workflowTaskSnapshot));
         const sameLabelBranchBytes = snapshotBytes - Buffer.byteLength(JSON.stringify(baselineSnapshot));
         expect(sameLabelBranchBytes).toBeGreaterThan(0);
@@ -1118,14 +1118,14 @@ describe('Threadnote MCP toolsets', () => {
         // The unchanged 2,500-byte full snapshot guard above bounds this exact delta, including its comma.
         // Each added semantic descriptor contributes one comma to the nonempty compact JSON array.
         const composedCatalogLimit =
-          71_650 +
+          71_750 +
           sameLabelBranchBytes +
           EffectArray.reduce(semanticDescriptorBudgets, 0, (total, [, maximum]) => total + maximum) +
           semanticDescriptorBudgets.length;
         const fullCatalogBytes = Buffer.byteLength(JSON.stringify(tools.tools));
         expect(fullCatalogBytes).toBeLessThanOrEqual(composedCatalogLimit);
         // Published D57 already includes this branch and retains the stronger whole-catalog bound.
-        expect(fullCatalogBytes).toBeLessThanOrEqual(76_142);
+        expect(fullCatalogBytes).toBeLessThanOrEqual(76_242);
         process.stdout.write(
           `MCP_CATALOG_COMPOSITION ${JSON.stringify({baselineCatalogBytes, sameLabelBranchBytes, snapshotBytes, composedCatalogLimit, fullCatalogBytes})}\n`,
         );

@@ -268,13 +268,17 @@ const businessArchitecture = Schema.Struct({
   ...architecture.fields,
   diagram: Schema.optionalKey(architecture.fields.diagram),
 });
-const planBusinessFields = Struct.omit(nativePlanSchema.fields, [
+/** Document fields that the runtime owns; callers omit them from business JSON. */
+export const NativeAuthoringMetadataKeys = [
   'format',
   'schemaVersion',
   'id',
   'project',
   'source',
   'sourceFreeReason',
+] as const;
+const planBusinessFields = Struct.omit(nativePlanSchema.fields, [
+  ...NativeAuthoringMetadataKeys,
   'kind',
   'spec',
   'compactOrigin',

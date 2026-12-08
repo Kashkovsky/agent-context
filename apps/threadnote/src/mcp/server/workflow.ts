@@ -146,7 +146,7 @@ export function registerWorkflowTaskTool(server: EffectMcpServerAdapter, config:
     {
       annotations: {readOnlyHint: false, destructiveHint: false},
       description:
-        'Expand the compact-origin root with full plan business JSON, as for workflow_task_author; omit kind and metadata.',
+        'Expand the compact-origin root with full plan business JSON, as for workflow_task_author; omit kind and metadata. Needs a decision, no openQuestions, paths in the source snapshot.',
       inputSchema: {
         runId: McpInput.requiredString('runId from workflow_task_start'),
         callerCwd: McpInput.requiredString(),

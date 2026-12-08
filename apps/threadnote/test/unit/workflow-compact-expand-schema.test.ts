@@ -136,8 +136,14 @@ describe('workflow_task_compact_expand input contract', () => {
         arguments: {runId: 'run-1', callerCwd: '/repo', document: refused},
       });
       expect(result.isError).toBe(true);
-      const text = JSON.stringify(result.content);
-      for (const field of ['kind', 'title', 'codeRefs', 'components']) expect(text).toContain(field);
+      const {text} = yield* Schema.decodeUnknownEffect(Schema.Struct({text: Schema.String}))(result.content[0]);
+      for (const path of [
+        '["document"]["kind"]',
+        '["document"]["title"]',
+        '["document"]["context"]["codeRefs"]',
+        '["document"]["current"]["components"][0]',
+      ])
+        expect(text).toContain(path);
       expect(mocks.runNativeTaskAction).not.toHaveBeenCalled();
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
