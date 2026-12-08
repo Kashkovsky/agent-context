@@ -127,7 +127,7 @@ interface ToolDefinition<Fields extends ToolFields> {
 }
 
 const toolInputParseOptions = (definition: {readonly strictInput?: true}) =>
-  definition.strictInput ? ({onExcessProperty: 'error'} as const) : undefined;
+  definition.strictInput ? ({errors: 'all', onExcessProperty: 'error'} as const) : undefined;
 
 interface ToolResult {
   readonly _meta?: Readonly<Record<string, unknown>>;

@@ -3485,19 +3485,25 @@ describe('native task actions', () => {
         compactOrigin: _compactOrigin,
         ...expandedBusiness
       } = expandedDocument;
-      // The strict MCP input refuses an unknown item key instead of dropping it.
-      const misspelled = yield* mcp
-        .invokeTool('workflow_task_compact_expand', {
-          runId: 'native-run',
-          callerCwd: f.repo,
-          document: {
-            ...expandedBusiness,
-            phases: [{...expandedBusiness.phases[0], acceptance: [{...firstAcceptance, scenarioId: ['typo']}]}],
-          },
-        })
-        .pipe(Effect.result);
+      // Both the strict MCP input and the runtime decode refuse an unknown item key instead of dropping it.
+      const misspelledRequest = {
+        runId: 'native-run',
+        callerCwd: f.repo,
+        document: {
+          ...expandedBusiness,
+          phases: [{...expandedBusiness.phases[0], acceptance: [{...firstAcceptance, scenarioId: ['typo']}]}],
+        },
+      };
+      const misspelled = yield* mcp.invokeTool('workflow_task_compact_expand', misspelledRequest).pipe(Effect.result);
       expect(misspelled).toMatchObject({
         failure: {message: expect.stringContaining('["acceptance"][0]["scenarioId"]')},
+      });
+      const misspelledAtRuntime = yield* runNativeTaskAction(f.config, {
+        command: 'compact-expand',
+        ...misspelledRequest,
+      }).pipe(Effect.result);
+      expect(misspelledAtRuntime).toMatchObject({
+        failure: {code: 'invalid-content', message: expect.stringContaining('acceptance[0]')},
       });
       const expanded = object(
         yield* mcp.invokeTool('workflow_task_compact_expand', {
