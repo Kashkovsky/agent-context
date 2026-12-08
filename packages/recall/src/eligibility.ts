@@ -223,6 +223,22 @@ export function recallProjectIsEligible(policy: RecallProjectEligibility, projec
   return normalizedProject === undefined || policy.projects.includes(normalizedProject);
 }
 
+/**
+ * A handoff is task state, not shared guidance. A project-scoped recall keeps projectless durable guidance, but a
+ * projectless handoff belongs to some other unscoped task and only adds noise.
+ */
+export function recallProjectlessHandoffIsExcluded(
+  policy: RecallProjectEligibility,
+  kind: MemoryKind | undefined,
+  project: string | undefined,
+): boolean {
+  return (
+    policy.mode === 'allow-projects-and-projectless' &&
+    kind === 'handoff' &&
+    normalizeRecallProject(project) === undefined
+  );
+}
+
 export function recallAuthorityIsEligible(
   policy: RecallAuthorityEligibility,
   authority: MemoryAuthority | undefined,
@@ -240,6 +256,7 @@ export function recallCandidateIsEligible(
   // An explicitly empty resolved workset fails closed for every kind,
   // including global preferences.
   if (policy.projects.mode === 'deny-all') return false;
+  if (recallProjectlessHandoffIsExcluded(policy.projects, candidate.kind, candidate.project)) return false;
   return (
     (recallKindIsProjectGlobal(candidate.kind) || recallProjectIsEligible(policy.projects, candidate.project)) &&
     recallAuthorityIsEligible(policy.authority, candidate.authority, candidate.trust)

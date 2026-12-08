@@ -353,7 +353,10 @@ export const inspectHandoffSaveOperation = Effect.fn('handoffSave.inspect')(
     }
     const alive = yield* sameLiveOwner(value);
     yield* scope.assert;
-    const result = value.stage === 'complete' && alive ? pendingResult(operationId, true) : resultForReceipt(value);
+    const result =
+      value.stage === 'complete' && alive
+        ? pendingResult(operationId, true, value.prepared?.uri)
+        : resultForReceipt(value);
     return {
       ...result,
       structuredContent: {
@@ -371,6 +374,7 @@ export const inspectHandoffSaveOperation = Effect.fn('handoffSave.inspect')(
                 : 'unknown',
         updatedAt: value.updatedAt,
         authorized: value.authorized,
+        ...(value.authorized && value.prepared ? {memoryUri: value.prepared.uri} : {}),
         possiblyApplied: value.possiblyApplied,
         canonicalObserved: value.canonicalObserved,
         lexicalVerified: value.lexicalVerified,
@@ -401,6 +405,7 @@ const parentFrameSchema = Schema.Union([
     source: Schema.Unknown,
     processId: Schema.Int,
     processStartIdentity: Schema.String,
+    memoryUri: Schema.optionalKey(Schema.String),
   }),
   Schema.Struct({
     type: Schema.Literal('result'),
@@ -436,16 +441,22 @@ process.once('exit', () => {
       }
     }
 });
-const pendingResult = (operationId: string, authorized: boolean): CallToolResult => ({
+/** An authorized save already owns its final URI; only durability and indexing remain. */
+const pendingResult = (operationId: string, authorized: boolean, memoryUri?: string): CallToolResult => ({
   content: [
     {
       type: 'text',
       text: authorized
-        ? 'Handoff save admitted and pending. Call memory_write_status with this operationId; do not resubmit.'
+        ? `${memoryUri === undefined ? 'Handoff save is authorized' : `Handoff save is authorized for ${memoryUri}`} and finishes in the background. Do not resubmit. To confirm completion, call memory_write_status {"operationId":"${operationId}"}.`
         : 'Handoff save was not authorized. Inspect memory_write_status before retrying this operation.',
     },
   ],
-  structuredContent: {operationId, state: authorized ? 'pending' : 'not-started', authorized},
+  structuredContent: {
+    operationId,
+    state: authorized ? 'pending' : 'not-started',
+    authorized,
+    ...(authorized && memoryUri !== undefined ? {memoryUri} : {}),
+  },
 });
 const anotherSaveInProgress = {
   content: [
@@ -604,6 +615,7 @@ export const launchOwnedHandoffSave = Effect.fn('handoffSave.launch')(function* 
   const spawn = yield* CurrentHandoffSaveSpawn;
   const operationId = yield* (yield* SecureRandom.SecureRandom).uuidV4();
   let owned: {child: HandoffSaveChild; authorized: boolean} | undefined;
+  let preparedUri: string | undefined;
   let stopped = false;
   const stopUnapproved = Effect.sync(() => {
     if (owned && !owned.authorized && !stopped) {
@@ -657,6 +669,7 @@ export const launchOwnedHandoffSave = Effect.fn('handoffSave.launch')(function* 
     });
     const frame = yield* fromPromise('handoffSave.ready', () => frames.ready);
     if (frame.type === 'result') return {refused: frame.receipt};
+    preparedUri = frame.memoryUri;
     const observed = yield* observeCanonicalProcessInstanceIdentity(system, child.pid);
     const after = yield* fs.stat(system.executablePath);
     if (
@@ -698,11 +711,11 @@ export const launchOwnedHandoffSave = Effect.fn('handoffSave.launch')(function* 
       await owner.child.stdin.end();
       return await frames.result;
     }).pipe(Effect.timeoutOption(HANDOFF_SAVE_RESULT_MILLISECONDS));
-    return Option.isSome(completed) ? resultForReceipt(completed.value) : pendingResult(operationId, true);
+    return Option.isSome(completed) ? resultForReceipt(completed.value) : pendingResult(operationId, true, preparedUri);
   }).pipe(
     Effect.catchCauseIf(
       cause => !Cause.hasInterrupts(cause),
-      () => (owned?.authorized ? Effect.succeed(pendingResult(operationId, true)) : notStarted),
+      () => (owned?.authorized ? Effect.succeed(pendingResult(operationId, true, preparedUri)) : notStarted),
     ),
     Effect.ensuring(stopUnapproved),
   );
@@ -858,7 +871,12 @@ export const runHandoffSaveWorker = Effect.fn('handoffSave.worker')(function* ()
             : {previousRevision: sha256HexSync(canonicalMemoryDocumentContent(prepared.expectedReplaceContent))}),
         },
       });
-      yield* send({type: 'ready', processId: system.processId, processStartIdentity: start});
+      yield* send({
+        type: 'ready',
+        processId: system.processId,
+        processStartIdentity: start,
+        memoryUri: prepared.memoryUri,
+      });
       const decision = yield* fromPromise('handoffSave.readDecision', next);
       const go =
         Schema.is(goSchema)(decision) &&
