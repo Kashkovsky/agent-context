@@ -138,7 +138,7 @@ export const mcpServerEffect = (brokerChild: boolean) =>
             ? 'Personal Cursor Cloud discovers registered writable Git memory shares for each operation. Optional team environment selectors restrict that set; no default share is chosen. Call recall_context with an absolute callerCwd; optionally pass team to narrow recall. Results are unread pointers, so read relevant threadnote:// URIs with read_context. With multiple shares, new durable remember_context writes require team; writes are committed and pushed only to that share. Memory tools reject URIs outside the effective share set.'
             : toolset === CURSOR_CLOUD_LOCAL_MCP_TOOLSET
               ? 'Cursor Cloud remote-hybrid mode uses this local server only for checkout-specific code graph evidence, diagnostics, and workload attestation. All historical memory reads and writes belong to the managed threadnote-memory HTTP server. Never fall back to local personal memory or a Git memory share.'
-              : 'Threadnote offers bounded context, graph, and memory tools. Choose the tool whose description matches the evidence gap; verify returned evidence in source. Writes stay private unless sharing is confirmed. Never auto-apply/share or store secrets, credentials, customer data, or raw logs.';
+              : 'Threadnote offers bounded context, graph, semantic, and memory tools. Choose the tool whose description matches the evidence gap; verify returned evidence in source. Writes stay private unless sharing is confirmed. Never auto-apply/share or store secrets, credentials, customer data, or raw logs.';
           const server = new EffectMcpServerAdapter(
             'threadnote-local-adapter',
             '0.2.0',

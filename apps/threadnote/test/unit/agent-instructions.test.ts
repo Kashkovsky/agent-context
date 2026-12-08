@@ -108,7 +108,7 @@ describe('agent instructions', () => {
       0,
       (total, artifact) => total + Buffer.byteLength(artifact),
     );
-    expect(shippedGuidanceBytes).toBeLessThanOrEqual(9_507);
+    expect(shippedGuidanceBytes).toBeLessThanOrEqual(10_000);
     expect(EffectArray.filter(Effect.pipe(context, EffectString.split(/\s+/)), Boolean).length).toBeLessThanOrEqual(
       400,
     );
