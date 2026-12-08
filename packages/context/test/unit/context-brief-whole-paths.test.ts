@@ -7,14 +7,26 @@ import {renderContextBriefAgentViewText} from '../../src/agent_view_text.js';
 import type {ContextBriefGraphEvidenceV1} from '../../src/types.js';
 
 // Real repository paths are often longer than the earlier 32 to 96 byte caps; a cut path cannot be opened.
-const CARD_PATH = 'src/vs/workbench/services/filesConfiguration/common/filesConfigurationServiceImplementation.ts';
+const CARD_PATH = `src/vs/workbench/services/${EffectString.repeat(10)('filesConfiguration/')}filesConfigurationService.ts`;
 const SECOND_PATH = 'src/vs/workbench/browser/parts/editor/editorsObserver.ts';
 const CONTRACT_PATH = 'src/vs/sessions/browser/parts/editor/sessionEditorGroupTabsControlImplementation.ts';
 
 describe('context brief whole paths', () => {
+  it('uses a card path close to the projected path cap', () => {
+    expect(new TextEncoder().encode(CARD_PATH).byteLength).toBeGreaterThan(200);
+    expect(new TextEncoder().encode(CARD_PATH).byteLength).toBeLessThanOrEqual(256);
+  });
+
+
   it.effect('keeps whole paths in the answer, graph cards and contract evidence', () =>
     Effect.gen(function* () {
-      for (const mode of ['locate', 'brief'] as const) {
+      for (const [mode, budgetTokens] of [
+        ['locate', 1_250],
+        ['brief', 1_250],
+        // The minimum budget still fits whole paths close to the 256-byte cap.
+        ['locate', 800],
+        ['brief', 800],
+      ] as const) {
         const result = yield* compileContextBriefWith(
           {
             graphEvidence: () => Effect.succeed(graphEvidence()),
@@ -27,7 +39,7 @@ describe('context brief whole paths', () => {
               } as const),
           },
           {
-            budgetTokens: 1_250,
+            budgetTokens,
             mode,
             responseFormat: 'agent',
             scope: {callerCwd: '/workspace/repository', kind: 'repository'},

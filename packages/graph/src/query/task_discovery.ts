@@ -57,8 +57,14 @@ const TASK_STOP_WORDS: ReadonlySet<string> = new Set([
   'who',
   'why',
   'with',
-  // Request words. "Add a setting to ...", "make an option for ...": they name the kind of change, not the code
-  // to change, and they occur in a large part of any repository. A ranking that sums matched terms lets them win.
+]);
+
+/**
+ * Request words of a task sentence: "add a setting to ...", "make an option for ...". They name the kind of change,
+ * not the code to change, and occur in a large part of any repository, so a ranking that sums matched terms lets
+ * them win. Only a standalone task word is dropped; the same word inside an identifier (`updateSettings`) stays.
+ */
+const TASK_REQUEST_WORDS: ReadonlySet<string> = new Set([
   'add',
   'adding',
   'allow',
@@ -80,14 +86,20 @@ const TASK_STOP_WORDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The task as a ranked symbol search query: the task words without question, function and request words.
- * Other tokens (identifiers, paths, quoted names) stay exactly as written, so an explicit identity still resolves.
- * A task that has only such words is returned unchanged.
+ * The task as a ranked symbol search query: the task words without question, function and request words, and
+ * without trailing sentence punctuation. A token that is not only letters (an identifier in backticks, a call,
+ * a path or a dotted name) stays as written, so an explicit identity still resolves. A task that has only such
+ * words is returned unchanged.
  */
 export function taskSearchQuery(task: string): string {
-  const kept = EffectArray.filter(EffectString.split(/\s+/u)(EffectString.trim(task)), token => {
-    const word = EffectString.toLowerCase(EffectString.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')(token));
-    return word.length > 0 && !(/^\p{L}+$/u.test(word) && TASK_STOP_WORDS.has(word));
+  const tokens = EffectArray.map(EffectString.split(/\s+/u)(EffectString.trim(task)), token =>
+    EffectString.replace(/[.,;:!?]+$/u, '')(token),
+  );
+  const kept = EffectArray.filter(tokens, token => {
+    const word = EffectString.toLowerCase(token);
+    return (
+      token.length > 0 && !(/^\p{L}+$/u.test(token) && (TASK_STOP_WORDS.has(word) || TASK_REQUEST_WORDS.has(word)))
+    );
   });
   return kept.length === 0 ? task : EffectArray.join(kept, ' ');
 }
@@ -385,7 +397,7 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
       return;
     }
     const terms = EffectArray.filter(
-      discoveryTerms(EffectString.slice(0, 4_096)(input.task)),
+      discoveryTerms(taskSearchQuery(EffectString.slice(0, 4_096)(input.task))),
       term => Buffer.byteLength(term, 'utf8') <= 128 && !TASK_STOP_WORDS.has(term),
     );
     if (terms.length === 0) {

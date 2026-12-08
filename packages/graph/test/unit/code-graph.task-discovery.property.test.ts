@@ -31,6 +31,10 @@ it('drops request and function words from a task search query and keeps explicit
   expect(taskSearchQuery('Make `IEditorPartOptions.limit` support src/vs/workbench/common/editor.ts')).toBe(
     '`IEditorPartOptions.limit` src/vs/workbench/common/editor.ts',
   );
+  // A name that is a request word stays when it is written as a name, and the same word inside an identifier stays.
+  expect(taskSearchQuery('Where is `update` defined?')).toBe('`update` defined');
+  expect(taskSearchQuery('Fix update() in the store')).toBe('Fix update() store');
+  expect(taskSearchQuery('Where is updateSettings?')).toBe('updateSettings');
   // A task of only such words still searches as written, instead of searching nothing.
   expect(taskSearchQuery('Add a new setting')).toBe('Add a new setting');
 });
