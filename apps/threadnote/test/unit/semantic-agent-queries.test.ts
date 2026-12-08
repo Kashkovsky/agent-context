@@ -2274,29 +2274,25 @@ describe('public owned semantic buffers', () => {
           file: 'source.ts',
           language,
         }).pipe(
-          Effect.map(result => {
-            expect(result.status).toBe('unavailable');
-            return 'reason' in result ? result.reason : '';
-          }),
+          Effect.map(result => (result.status === 'unavailable' ? result.reason : `unexpected ${result.status}`)),
         );
-      const reasons = new Set<string>();
       const missing = yield* reasonOf('typescript');
-      expect(missing).toContain('threadnote semantic setup --yes');
-      reasons.add(missing);
       yield* f.write({...f.profile, enabled: false});
-      reasons.add(yield* reasonOf('go'));
+      const disabled = yield* reasonOf('go');
       yield* f.write(f.profile);
       const noTypeScript = yield* reasonOf('typescript');
-      expect(noTypeScript).toContain('threadnote semantic setup --yes');
-      reasons.add(noTypeScript);
-      reasons.add(yield* reasonOf('go'));
-      reasons.add(
-        yield* reasonOf('go', {
-          runtimeIdentity: SemanticHostProfileFault.make({reason: 'incompatible'}),
-          connect: () => Effect.die('A source runtime must not reach the coordinator'),
-        }),
-      );
-      expect(reasons.size).toBe(5);
+      const coordinator = yield* reasonOf('go');
+      const sourceRuntime = yield* reasonOf('go', {
+        runtimeIdentity: SemanticHostProfileFault.make({reason: 'incompatible'}),
+        connect: () => Effect.die('A source runtime must not reach the coordinator'),
+      });
+      for (const reason of [missing, disabled, noTypeScript])
+        expect(reason).toContain('threadnote semantic setup --yes');
+      for (const reason of [coordinator, sourceRuntime]) expect(reason).not.toContain('semantic setup');
+      expect(disabled).toContain('disabled');
+      expect(coordinator).toContain('coordinator');
+      expect(sourceRuntime).toContain('standalone threadnote binary');
+      expect(new Set([missing, disabled, noTypeScript, coordinator, sourceRuntime]).size).toBe(5);
     }).pipe(provideTestLayer(queryIo)),
   );
   effectIt.effect('saved-disk readiness and preview use one private attachment namespace without granting writes', () =>
