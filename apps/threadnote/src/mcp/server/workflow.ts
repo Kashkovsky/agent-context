@@ -15,7 +15,7 @@ import {NativeCyclePacketOptionsSchema} from '@threadnote/workflow-automations/c
 import {NativeCycleReviewSchema} from '@threadnote/workflow-automations/cycle-review';
 import {NativeCycleValidationInputSchema, nativeCyclePublicationField} from '@threadnote/workflow-automations/cycle';
 import {NativeTaskAnchorSchema} from '@threadnote/workflow-automations/task';
-import {NativeCompactIntentSchema, NativePlanBusinessShapeSchema} from '@threadnote/workflow-automations/authoring';
+import {NativeCompactIntentSchema, NativePlanBusinessContentSchema} from '@threadnote/workflow-automations/authoring';
 import {
   fillNativeNext,
   nativeNextForTaskAction,
@@ -145,12 +145,14 @@ export function registerWorkflowTaskTool(server: EffectMcpServerAdapter, config:
     'workflow_task_compact_expand',
     {
       annotations: {readOnlyHint: false, destructiveHint: false},
-      description: 'Expand workflow_task_author plan business JSON on the compact-origin root.',
+      description:
+        'Expand the compact-origin root with full plan business JSON, as for workflow_task_author; omit kind and metadata.',
       inputSchema: {
         runId: McpInput.requiredString('runId from workflow_task_start'),
         callerCwd: McpInput.requiredString(),
-        document: NativePlanBusinessShapeSchema,
+        document: NativePlanBusinessContentSchema,
       },
+      strictInput: true,
     },
     Effect.fn('mcp_server.workflowTaskCompactExpand')(function* ({runId, callerCwd, document}) {
       const result = yield* runNativeTaskAction(config, {command: 'compact-expand', runId, callerCwd, document});

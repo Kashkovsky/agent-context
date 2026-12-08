@@ -25,7 +25,7 @@ import {parseMemoryDocument} from '@threadnote/memory/document';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {
   NativeAuthoringSpecDocumentSchema,
-  NativeAuthoringPlanDocumentSchema,
+  NativePlanBusinessContentSchema,
   decodeNativeAuthoringDocument,
   canonicalAuthoringJson,
   nativeAuthoringSchemaDiagnostic,
@@ -62,20 +62,7 @@ const metadata = ['format', 'schemaVersion', 'id', 'project', 'source', 'sourceF
 const specContent = Schema.Struct(Struct.omit(NativeAuthoringSpecDocumentSchema.fields, [...metadata, 'kind']));
 const evidenceRefsSchema = NativeAuthoringSpecDocumentSchema.fields.context.fields.evidenceRefs;
 const maximumEvidenceRefs = 16;
-const planFields = Struct.omit(NativeAuthoringPlanDocumentSchema.fields, [
-  ...metadata,
-  'kind',
-  'spec',
-  'compactOrigin',
-]);
-const architecture = (fields: typeof planFields.current.fields) =>
-  Schema.Struct({...fields, diagram: Schema.optionalKey(fields.diagram)});
-const planContent = Schema.Struct({
-  ...planFields,
-  requirements: Schema.optionalKey(planFields.requirements),
-  current: architecture(planFields.current.fields),
-  target: architecture(planFields.target.fields),
-});
+const planContent = NativePlanBusinessContentSchema;
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
 const id = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u));
 const refSchema = Schema.Struct({

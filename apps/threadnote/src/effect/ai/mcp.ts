@@ -119,7 +119,15 @@ interface ToolDefinition<Fields extends ToolFields> {
   readonly annotations?: ToolAnnotations;
   readonly description?: string;
   readonly inputSchema: Fields;
+  /**
+   * Refuse unknown keys at every depth, and advertise `additionalProperties: false` for nested objects. Use it when the
+   * handler decodes strictly, so the adapter does not drop a key that the handler would refuse.
+   */
+  readonly strictInput?: true;
 }
+
+const toolInputParseOptions = (definition: {readonly strictInput?: true}) =>
+  definition.strictInput ? ({onExcessProperty: 'error'} as const) : undefined;
 
 interface ToolResult {
   readonly _meta?: Readonly<Record<string, unknown>>;
@@ -288,7 +296,10 @@ export class EffectMcpServerRegistry {
     definition: ToolDefinition<Fields>,
     handle: (args: Schema.Struct.Type<Fields>, context: McpToolCallContext) => ToolHandlerResult,
   ): void {
-    const decodeInput = Schema.decodeUnknownSync(Schema.Struct(definition.inputSchema));
+    const decodeInput = Schema.decodeUnknownSync(
+      Schema.Struct(definition.inputSchema),
+      toolInputParseOptions(definition),
+    );
     this.#tools.push({
       definition,
       handle: (args, context) => handle(decodeInput(args), context),
@@ -361,7 +372,10 @@ export class EffectMcpServerRegistry {
             }
             for (const registration of registrations) {
               const input = Schema.Struct(registration.definition.inputSchema);
-              const flattenedInputSchema = flattenJsonSchemaConstraints(Schema.toJsonSchemaDocument(input).schema);
+              const parseOptions = toolInputParseOptions(registration.definition);
+              const flattenedInputSchema = flattenJsonSchemaConstraints(
+                Schema.toJsonSchemaDocument(input, parseOptions).schema,
+              );
               const inputSchema =
                 EffectRecord.keys(registration.definition.inputSchema).length === 0
                   ? {additionalProperties: false, properties: {}, type: 'object'}
@@ -402,7 +416,9 @@ export class EffectMcpServerRegistry {
                                   ),
                               );
                         return Effect.flatMap(CurrentMcpRequestContext, requestContext => {
-                          const handling = Schema.decodeUnknownEffect(input, {errors: 'all'})(payload).pipe(
+                          const handling = Schema.decodeUnknownEffect(input, {errors: 'all', ...parseOptions})(
+                            payload,
+                          ).pipe(
                             Effect.flatMap(parsed =>
                               withThreadnoteProcessRequestContext(
                                 {

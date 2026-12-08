@@ -284,7 +284,7 @@ const WORKFLOW_TASK_MUTATING_TOOL_MAX_BYTES = {
   workflow_task_author: 3_200,
   workflow_task_start: 3_200,
   workflow_task_compact_start: 2_500,
-  workflow_task_compact_expand: 2_300,
+  workflow_task_compact_expand: 6_100,
   workflow_task_compact_confirm: 2_500,
   workflow_task_work: 1_800,
   workflow_task_control: 2_400,
@@ -1107,7 +1107,10 @@ describe('Threadnote MCP toolsets', () => {
         // for #1106 (65,200 -> 67,100): baseline 65,250 -> 67,150 and whole catalog 70,192 -> 72,092.
         // The NAV04 navigate mode raises the baseline to 67,400, and main's +200 raise for #1196 (67,100 -> 67,300)
         // raises the baseline to 67,600; the whole-catalog bound is unchanged.
-        expect(baselineCatalogBytes).toBeLessThanOrEqual(67_600);
+        // workflow_task_compact_expand now advertises the complete strict plan business schema that the runtime
+        // decodes, instead of a phase and decision preflight shape: +4,050 on both caps (67,600 -> 71,650 and
+        // 72,092 -> 76,142).
+        expect(baselineCatalogBytes).toBeLessThanOrEqual(71_650);
         const snapshotBytes = Buffer.byteLength(JSON.stringify(workflowTaskSnapshot));
         const sameLabelBranchBytes = snapshotBytes - Buffer.byteLength(JSON.stringify(baselineSnapshot));
         expect(sameLabelBranchBytes).toBeGreaterThan(0);
@@ -1115,14 +1118,14 @@ describe('Threadnote MCP toolsets', () => {
         // The unchanged 2,500-byte full snapshot guard above bounds this exact delta, including its comma.
         // Each added semantic descriptor contributes one comma to the nonempty compact JSON array.
         const composedCatalogLimit =
-          67_600 +
+          71_650 +
           sameLabelBranchBytes +
           EffectArray.reduce(semanticDescriptorBudgets, 0, (total, [, maximum]) => total + maximum) +
           semanticDescriptorBudgets.length;
         const fullCatalogBytes = Buffer.byteLength(JSON.stringify(tools.tools));
         expect(fullCatalogBytes).toBeLessThanOrEqual(composedCatalogLimit);
         // Published D57 already includes this branch and retains the stronger whole-catalog bound.
-        expect(fullCatalogBytes).toBeLessThanOrEqual(72_092);
+        expect(fullCatalogBytes).toBeLessThanOrEqual(76_142);
         process.stdout.write(
           `MCP_CATALOG_COMPOSITION ${JSON.stringify({baselineCatalogBytes, sameLabelBranchBytes, snapshotBytes, composedCatalogLimit, fullCatalogBytes})}\n`,
         );
