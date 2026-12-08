@@ -961,7 +961,12 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
           path.join(repo, 'base.json'),
           JSON.stringify({compilerOptions: {plugins: [{name: 'trap-plugin'}]}}),
         );
-        expect(yield* semanticTreeDigest(repo, true).pipe(Effect.flip)).toMatchObject({code: 'prerequisite'});
+        yield* semanticTreeDigest(repo, true);
+        expect(
+          yield* typeScriptConfigurationHasExtendsCycle(repo, path.join(repo, 'left', 'tsconfig.json')).pipe(
+            Effect.flip,
+          ),
+        ).toMatchObject({code: 'prerequisite'});
         expect(yield* fs.exists(marker)).toBe(false);
         yield* fs.writeFileString(path.join(repo, 'base.json'), '{"compilerOptions":{"strict":true}}');
         // An external config cannot supply an analysis basis that the selected worktree fingerprint never covers.
@@ -1411,6 +1416,37 @@ describe('selected TypeScript configuration resolution', () => {
         Effect.provide(coordinatorIo),
       ),
     {arbitrary: {runs: 16}},
+  );
+
+  effectIt.effect('refuses plugins only in the selected configuration closure', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-plugin-scope-'}));
+      const write = (name: string, config: Schema.Json) =>
+        fs
+          .makeDirectory(path.join(root, path.dirname(name)), {recursive: true})
+          .pipe(Effect.andThen(fs.writeFileString(path.join(root, name), JSON.stringify(config))));
+      const plugin = (name: string) => ({compilerOptions: {plugins: [{name}]}});
+      yield* write('a/tsconfig.json', {});
+      yield* write('b/tsconfig.json', plugin('p'));
+      const before = yield* semanticTreeDigest(root, true);
+      yield* write('b/tsconfig.json', plugin('q'));
+      expect(yield* semanticTreeDigest(root, true)).not.toBe(before);
+      const a = path.join(root, 'a', 'tsconfig.json');
+      const b = path.join(root, 'b', 'tsconfig.json');
+      expect(yield* typeScriptConfigurationHasExtendsCycle(root, a)).toBe(false);
+      expect(yield* typeScriptConfigurationHasExtendsCycle(root, b).pipe(Effect.flip)).toMatchObject({
+        code: 'prerequisite',
+      });
+      yield* write('a/tsconfig.json', {extends: '../b/tsconfig.json'});
+      expect(yield* typeScriptConfigurationHasExtendsCycle(root, a).pipe(Effect.flip)).toMatchObject({
+        code: 'prerequisite',
+      });
+    }).pipe(
+      // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Filesystem validator boundary.
+      Effect.provide(coordinatorIo),
+    ),
   );
 
   effectIt.effect('classifies extends cycles without confusing shared bases, foreign configs or reference cycles', () =>
