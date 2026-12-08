@@ -1444,3 +1444,37 @@ describe('hybrid recall ranker', () => {
     expect(scopedWithIndexStatistics.results[0]?.signals.bm25).toBe(scoped.results[0]?.signals.bm25);
   });
 });
+
+describe('superseded lineage', () => {
+  const query = 'semantic readiness project digest';
+  const text = 'Semantic readiness compares the project digest before it opens a TypeScript project.';
+  const version = (id: string, supersedes?: string): RecallCandidate => ({
+    uri: `threadnote://user/me/memories/durable/projects/p/arch-${id}.md`,
+    memoryId: `tn_${id}`,
+    text: `${text} Revision ${id}.`,
+    semantic: 0.9,
+    ...(supersedes ? {relations: [{type: 'supersedes' as const, uri: `threadnote://memory/tn_${supersedes}`}]} : {}),
+  });
+  const chain = [version('v1'), version('v2', 'v1'), version('v3', 'v2')];
+  const uris = (result: ReturnType<typeof rankRecallCandidates>) =>
+    EffectArray.map(result.results, row => row.candidate.uri);
+
+  it('returns only the head of a supersedes chain and keeps history for inactive recall', () => {
+    expect(uris(rankRecallCandidates(query, chain))).toEqual([chain[2].uri]);
+    const history = rankRecallCandidates(query, chain, {includeInactive: true});
+    expect(uris(history)[0]).toBe(chain[2].uri);
+    expect(new Set(uris(history))).toEqual(new Set(EffectArray.map(chain, candidate => candidate.uri)));
+  });
+
+  it('hides a memory that the link index reports as superseded by a memory outside the candidates', () => {
+    const result = rankRecallCandidates(query, [version('v1'), version('v2')], {
+      supersededMemoryIds: new Set(['tn_v1']),
+    });
+    expect(uris(result)).toEqual([version('v2').uri]);
+  });
+
+  it('keeps both sides of a mutual supersedes pair', () => {
+    const result = rankRecallCandidates(query, [version('a', 'b'), version('b', 'a')]);
+    expect(result.results).toHaveLength(2);
+  });
+});

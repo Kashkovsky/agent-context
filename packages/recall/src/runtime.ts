@@ -30,6 +30,7 @@ import {
   readRecallIndexData,
   readRecallIndexDataBatch,
   readRecallExactMatches,
+  readRecallMemoryLinks,
   recallUriMatchesScopes,
 } from './index.js';
 import {recallWorkspaceScopeMatches} from './index/scope.js';
@@ -681,6 +682,7 @@ const prepareRecallSectionsAttempt = Effect.fn('recall.prepareSectionsAttempt')(
     },
   );
   const indexedCandidates = navigationOnly && !closingRead ? semanticCandidates : yield* rerank(semanticCandidates);
+  const supersededMemoryIds = yield* readSupersededRecallMemoryIds(config, indexedCandidates, input);
   const unreadIndexedMemoryUris = unreadIndexedMemoryRecordUris(indexedCandidates, records);
   const extraRecords = unreadIndexedMemoryUris.length > 0 ? yield* input.readRecords(unreadIndexedMemoryUris) : [];
   const liveRecords = extraRecords.length > 0 ? [...records, ...extraRecords] : records;
@@ -726,6 +728,7 @@ const prepareRecallSectionsAttempt = Effect.fn('recall.prepareSectionsAttempt')(
         ),
       ),
       seedUris: input.seedUris,
+      supersededMemoryIds,
       workspaceBranch: input.workspaceBranch,
       workspaceScope,
     },
@@ -735,6 +738,47 @@ const prepareRecallSectionsAttempt = Effect.fn('recall.prepareSectionsAttempt')(
     operationalWarnings,
     sections: {...sections, expansionCandidates, ...(memoryConnections ? {memoryConnections} : {})},
   };
+});
+
+const SUPERSEDER_LINKS_PER_CANDIDATE = 2;
+
+/**
+ * Active candidates that an eligible active memory supersedes, from one bounded incoming-link read. The index proves
+ * each source before it returns a link. Recall stays available when the link snapshot is not ready.
+ */
+const readSupersededRecallMemoryIds = Effect.fn('recall.readSupersededMemoryIds')(function* <R>(
+  config: RecallRuntimeConfig,
+  candidates: readonly RecallCandidate[],
+  input: PrepareRecallSectionsInput<R>,
+) {
+  const memoryIds = [
+    ...new Set(
+      EffectArray.flatMap(candidates, candidate =>
+        candidate.memoryId !== undefined && (candidate.status ?? 'active') === 'active' ? [candidate.memoryId] : [],
+      ),
+    ),
+  ];
+  if (memoryIds.length === 0) return new Set<string>();
+  const links = yield* readRecallMemoryLinks(config, {
+    allowedUriScopes: input.allowedUriScopes?.length ? input.allowedUriScopes : undefined,
+    directions: ['incoming'],
+    eligibility: input.eligibility,
+    includeInactive: false,
+    limit: memoryIds.length * SUPERSEDER_LINKS_PER_CANDIDATE,
+    limitPerSeed: SUPERSEDER_LINKS_PER_CANDIDATE,
+    memorySeeds: EffectArray.map(memoryIds, (memoryId, requestedOrdinal) => ({memoryId, requestedOrdinal})),
+    relationTypes: ['supersedes'],
+    sourceCurrentAt: yield* DateTime.nowAsDate,
+  }).pipe(Effect.orElseSucceed(() => []));
+  return new Set(
+    EffectArray.flatMap(links, link =>
+      link.relationType === 'supersedes' &&
+      link.targetMemoryId !== undefined &&
+      link.targetMemoryId !== link.sourceMemoryId
+        ? [link.targetMemoryId]
+        : [],
+    ),
+  );
 });
 
 /** Reuse the existing cache from the completed authorized baseline before closing reads. */

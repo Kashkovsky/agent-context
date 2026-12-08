@@ -2,7 +2,9 @@ import {Array as EffectArray} from 'effect';
 import type {ExternalResourceMetadata} from '@threadnote/store/external-resource';
 import type {MemoryAuthority, MemoryRelation, MemoryTrust} from '@threadnote/memory/document';
 import {stripGeneratedMemoryHygieneSources} from '@threadnote/memory/hygiene/provenance';
+import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {stripFragment} from '@threadnote/platform/string-boundaries';
 import type {MemoryKind, MemoryStatus} from '@threadnote/memory/types';
 import {hasExactCasedCodeIdentifierMatch} from './identifier.js';
 import {recallRankCandidateIsEligible, type RecallEligibilityPolicy} from './eligibility.js';
@@ -72,6 +74,8 @@ export interface RecallRankContext {
   readonly protectedUris?: readonly string[];
   readonly queryVariants?: readonly string[];
   readonly seedUris?: readonly string[];
+  /** Memory IDs that an eligible active memory supersedes, from the authorized link index. */
+  readonly supersededMemoryIds?: ReadonlySet<string>;
   readonly workspaceBranch?: string;
   readonly workspaceScope?: string;
 }
@@ -302,7 +306,10 @@ export function rankRecallCandidates(
           __effectArrayIndex in candidates && recallRankCandidateIsEligible(eligibility, candidate),
       )
     : candidates;
-  const logicalCandidates = deduplicateLogicalRecallCandidates(eligibleCandidates);
+  const logicalCandidates = markSupersededRecallCandidates(
+    deduplicateLogicalRecallCandidates(eligibleCandidates),
+    context.supersededMemoryIds,
+  );
   const queryTermVariants = [
     tokenize(query),
     ...EffectOption.getOrElse(
@@ -584,6 +591,45 @@ export function originalQueryRequestsRecency(originalQuery: string): boolean {
  * request. A reused memory_id with divergent bodies deliberately remains as
  * separate conflict evidence.
  */
+/**
+ * An active memory that another eligible active memory supersedes is superseded history. Ranking then treats it like
+ * a memory with superseded status: hidden by default, kept with includeInactive, and still readable by URI.
+ * Edges come from the authorized link index and from the relations of the candidates themselves. A mutual pair is
+ * malformed lineage, so neither side hides the other.
+ */
+export function markSupersededRecallCandidates(
+  candidates: readonly RecallCandidate[],
+  indexedSupersededMemoryIds: ReadonlySet<string> = new Set(),
+): readonly RecallCandidate[] {
+  const isActive = (candidate: RecallCandidate) => (candidate.status ?? 'active') === 'active';
+  const keyByUri = new Map<string, string>();
+  for (const candidate of candidates) {
+    const key = candidate.memoryId ?? stripFragment(candidate.uri);
+    for (const uri of [candidate.uri, ...(candidate.equivalentUris ?? [])]) keyByUri.set(stripFragment(uri), key);
+  }
+  const edges = new Set<string>();
+  const localEdges: (readonly [string, string])[] = [];
+  for (const candidate of candidates) {
+    if (!isActive(candidate)) continue;
+    const source = candidate.memoryId ?? stripFragment(candidate.uri);
+    for (const relation of candidate.relations ?? []) {
+      if (relation.type !== 'supersedes') continue;
+      const target = memoryIdFromIdentityAlias(relation.uri) ?? keyByUri.get(stripFragment(relation.uri));
+      if (target === undefined || target === source) continue;
+      edges.add(`${source}\u0000${target}`);
+      localEdges.push([source, target]);
+    }
+  }
+  const superseded = new Set(indexedSupersededMemoryIds);
+  for (const [source, target] of localEdges) if (!edges.has(`${target}\u0000${source}`)) superseded.add(target);
+  if (superseded.size === 0) return candidates;
+  return EffectArray.map(candidates, candidate =>
+    isActive(candidate) && superseded.has(candidate.memoryId ?? stripFragment(candidate.uri))
+      ? {...candidate, status: 'superseded' as const}
+      : candidate,
+  );
+}
+
 export function deduplicateLogicalRecallCandidates(candidates: readonly RecallCandidate[]): readonly RecallCandidate[] {
   if (candidates.length < 2) return candidates;
 

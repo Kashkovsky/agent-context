@@ -1986,6 +1986,13 @@ describe('native authoring lifecycle', () => {
         yield* f.store.read(f.location, newRoot.previous!.uri),
       );
       expect(priorMemory?.body).toBe(originalRootContent.body);
+      const currentUris = new Set([
+        newRoot.data.uri,
+        ...EffectArray.map(newRoot.documents, item => item.reference.uri),
+      ]);
+      const superseded = EffectArray.filter(priorMemory?.metadata.relations ?? [], link => link.type === 'supersedes');
+      expect(superseded.length).toBeGreaterThan(0);
+      expect(EffectArray.some(superseded, link => currentUris.has(link.uri))).toBe(false);
       const replay = authoring(yield* authoringRequest(f, 'save', replacement));
       expect(replay.changed).toBe(false);
       expect(reference(replay.root)).toEqual(reference(recovered.root));
