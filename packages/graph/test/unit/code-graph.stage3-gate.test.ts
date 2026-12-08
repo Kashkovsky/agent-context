@@ -49,8 +49,12 @@ function executeOptions() {
   return options;
 }
 
-async function gitResult(directory: string): Promise<Stage3CommandResult> {
-  const child = Bun.spawn(['git', '-C', directory, 'rev-parse', '--show-toplevel'], {stdout: 'pipe', stderr: 'pipe'});
+async function gitResult(directory: string, env?: Record<string, string>): Promise<Stage3CommandResult> {
+  const child = Bun.spawn(['git', '-C', directory, 'rev-parse', '--show-toplevel'], {
+    env,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
   const [exitCode, stdout, stderr] = await Promise.all([
     child.exited,
     new Response(child.stdout).text(),
@@ -221,6 +225,9 @@ describe('Stage 3 live release gate contract', () => {
     const corruptDirectoryOutput = join(corruptDirectory, 'output');
     const corruptFileOutput = join(corruptFile, 'output');
     const markerDriver = new Stage3Driver(executeOptions());
+    const gitEnvironment = markerDriver.outputParentGitEnvironment({environment: () => ({PATH: process.env.PATH})});
+    // Git must cross mount points, or a mounted volume prints a different "outside" diagnostic and is refused.
+    expect(gitEnvironment.GIT_DISCOVERY_ACROSS_FILESYSTEM).toBe('1');
     try {
       expect(Bun.spawnSync(['git', '-C', worktree, 'init', '-q']).exitCode).toBe(0);
       mkdirSync(join(corruptDirectory, '.git'));
@@ -228,7 +235,7 @@ describe('Stage 3 live release gate contract', () => {
       mkdirSync(corruptDirectoryOutput);
       mkdirSync(corruptFileOutput);
       for (const directory of [outsideDirectory, worktree, corruptDirectoryOutput, corruptFileOutput]) {
-        const result = await gitResult(directory);
+        const result = await gitResult(directory, gitEnvironment);
         const markers = await markerDriver.inspectOutputParentMarkers(directory);
         const expected =
           directory === outsideDirectory ? 'outside-worktree' : directory === worktree ? 'inside-worktree' : 'unknown';
