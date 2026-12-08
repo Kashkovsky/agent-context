@@ -75,6 +75,55 @@ export function propertyName(compiler: typeof ts, name: ts.PropertyName): string
     : undefined;
 }
 
+export function heritageTargetName(
+  compiler: typeof ts,
+  type: ts.HeritageClause['types'][number],
+  localBindings: ReadonlyMap<ts.Node, ReadonlySet<string>>,
+): string | undefined {
+  const qualified = dottedEntityName(
+    compiler,
+    compiler.isExpressionWithTypeArguments(type) ? type.expression : type.typeName,
+  );
+  if (qualified !== undefined && Effect.pipe(qualified, EffectString.includes('.'))) return qualified;
+  if (compiler.isExpressionWithTypeArguments(type))
+    return relationshipExpressionName(compiler, type.expression, localBindings);
+  return compiler.isIdentifier(type.typeName)
+    ? relationshipExpressionName(compiler, type.typeName, localBindings)
+    : `property.${type.typeName.right.text}`;
+}
+
+/** Joins an identifier, property access, or qualified name chain such as `a.b.C`; undefined for other shapes. */
+function dottedEntityName(compiler: typeof ts, node: ts.Node): string | undefined {
+  if (compiler.isIdentifier(node)) return node.text;
+  if (compiler.isPropertyAccessExpression(node)) {
+    const head = dottedEntityName(compiler, node.expression);
+    return head === undefined || !compiler.isIdentifier(node.name) ? undefined : `${head}.${node.name.text}`;
+  }
+  if (compiler.isQualifiedName(node)) {
+    const head = dottedEntityName(compiler, node.left);
+    return head === undefined ? undefined : `${head}.${node.right.text}`;
+  }
+  return undefined;
+}
+
+/**
+ * Maps a dotted heritage target such as `ns.Base` or `ns.inner.Base` to the member imported through a namespace
+ * binding (`import * as ns` or `import ns = require()`). Namespace declarations are not graph symbols, so a nested
+ * member resolves by its final name.
+ */
+export function namespaceMemberImport(
+  relation: string,
+  targetName: string,
+  imports: ReadonlyMap<string, {readonly imported: string; readonly specifier: string}> | undefined,
+): {readonly imported: string; readonly specifier: string} | undefined {
+  if (imports === undefined || (relation !== 'extends' && relation !== 'implements')) return undefined;
+  const [head, ...path] = Effect.pipe(targetName, EffectString.split('.'));
+  const namespace = imports.get(head);
+  const member = path.at(-1);
+  if (namespace?.imported !== '*' || !member || EffectArray.some(path, segment => segment === '')) return undefined;
+  return {imported: member, specifier: namespace.specifier};
+}
+
 export function relationshipExpressionName(
   compiler: typeof ts,
   expression: ts.Expression,
