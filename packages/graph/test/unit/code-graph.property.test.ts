@@ -24,6 +24,7 @@ import {
   type CodeGraphTraversalQueryStore,
 } from '@threadnote/graph/query';
 import type {CodeGraphEdge, CodeGraphQueryNode, CodeGraphQueryResult} from '@threadnote/graph/types';
+import {neighborQueryFromSelector} from '../../src/query/neighbors.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
@@ -846,3 +847,50 @@ function referenceNeighborReachability(
   }
   return visited;
 }
+
+describe('neighbors seed selection', () => {
+  const selectorStore = (exact: readonly CodeGraphQueryNode[], fuzzy: readonly CodeGraphQueryNode[]) => {
+    const nodes = [...exact, ...fuzzy];
+    return {
+      ...graphStore(nodes, nodes[0], graphEdges(nodes.length, [])),
+      searchSymbols: (_databasePath: string, _snapshotId: string, _query: string, _limit: number, mode?: string) =>
+        Effect.succeed(mode === 'exact-preview' ? exact : fuzzy),
+    };
+  };
+
+  it.effect('traverses from one exact query match and returns candidates when the query is ambiguous', () =>
+    Effect.gen(function* () {
+      const target = {...graphNode(0), name: 'Widget', qualifiedName: 'Widget'};
+      const fuzzy = [graphNode(1), graphNode(2)];
+      const resolved = yield* neighborQueryFromSelector(
+        selectorStore([target], fuzzy),
+        'db',
+        'snapshot',
+        {query: 'Widget'},
+        'outgoing',
+        5,
+        5,
+        1,
+        ['resolved'],
+      );
+      expect(resolved.nodes[0]?.id).toBe(target.id);
+      expect(resolved.searchCoverage?.status).toBe('exhaustive');
+
+      const twin = {...graphNode(3), name: 'Widget', qualifiedName: 'Widget'};
+      const ambiguous = yield* neighborQueryFromSelector(
+        selectorStore([target, twin], fuzzy),
+        'db',
+        'snapshot',
+        {query: 'Widget'},
+        'outgoing',
+        5,
+        5,
+        1,
+        ['resolved'],
+      );
+      expect(EffectArray.map(ambiguous.nodes, node => node.id)).toEqual([target.id, twin.id]);
+      expect(ambiguous.edges).toEqual([]);
+      expect(ambiguous.warnings).toHaveLength(1);
+    }),
+  );
+});

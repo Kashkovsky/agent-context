@@ -1173,9 +1173,19 @@ function effectiveAdjacentEdgesCte(
   allowedProvenances: readonly CodeGraphProvenance[],
   branchLimit?: number,
   projection: 'full' | 'traversal' = 'full',
+  relations?: readonly CodeGraphRelation[],
 ): CodeGraphSqlQueryStatement {
   const ids = [...new Set(nodeIds)].slice(0, 500);
   const provenances = [...new Set(allowedProvenances)];
+  const relationFilter = relations === undefined ? [] : [...new Set(relations)];
+  const relationClause = (alias: string) =>
+    relationFilter.length === 0
+      ? ''
+      : `
+        AND ${alias}.relation IN (${EffectArray.join(
+          EffectArray.map(relationFilter, () => '?'),
+          ', ',
+        )})`;
   const idPlaceholders = EffectArray.join(
     EffectArray.map(ids, () => '?'),
     ', ',
@@ -1213,7 +1223,7 @@ function effectiveAdjacentEdgesCte(
       WHERE current_edges.snapshot_id = ?
         AND current_edges.${axis.column} IN (${idPlaceholders})
         AND current_edges.${axis.column} IS NOT NULL
-        AND current_edges.provenance IN (${provenancePlaceholders})`;
+        AND current_edges.provenance IN (${provenancePlaceholders})${relationClause('current_edges')}`;
     branches.push(
       boundedBranchLimit === undefined
         ? currentBranch
@@ -1221,7 +1231,7 @@ function effectiveAdjacentEdgesCte(
           ORDER BY ${edgePriorityOrder('current_edges')}
           LIMIT ?)`,
     );
-    parameters.push(snapshotId, ...ids, ...provenances);
+    parameters.push(snapshotId, ...ids, ...provenances, ...relationFilter);
     if (boundedBranchLimit !== undefined) parameters.push(boundedBranchLimit);
     if (baseSnapshotId === undefined) continue;
     const baseBranch = `SELECT ${columns('base_edges')}
@@ -1229,7 +1239,7 @@ function effectiveAdjacentEdgesCte(
       WHERE base_edges.snapshot_id = ?
         AND base_edges.${axis.column} IN (${idPlaceholders})
         AND base_edges.${axis.column} IS NOT NULL
-        AND base_edges.provenance IN (${provenancePlaceholders})
+        AND base_edges.provenance IN (${provenancePlaceholders})${relationClause('base_edges')}
         AND NOT EXISTS (
           SELECT 1 FROM edges AS overrides
           WHERE overrides.snapshot_id = ? AND overrides.id = base_edges.id
@@ -1245,7 +1255,7 @@ function effectiveAdjacentEdgesCte(
           ORDER BY ${edgePriorityOrder('base_edges')}
           LIMIT ?)`,
     );
-    parameters.push(baseSnapshotId ?? '', ...ids, ...provenances, snapshotId, snapshotId);
+    parameters.push(baseSnapshotId ?? '', ...ids, ...provenances, ...relationFilter, snapshotId, snapshotId);
     if (boundedBranchLimit !== undefined) parameters.push(boundedBranchLimit);
   }
   return {
@@ -1421,6 +1431,7 @@ export function codeGraphAdjacencyQueryStatement(
   direction: 'both' | 'incoming' | 'outgoing',
   limit: number,
   allowedProvenances: readonly CodeGraphProvenance[],
+  relations?: readonly CodeGraphRelation[],
 ): CodeGraphSqlQueryStatement {
   const safeLimit = Math.max(1, Math.min(5_000, Math.floor(limit)));
   const adjacent = effectiveAdjacentEdgesCte(
@@ -1430,6 +1441,8 @@ export function codeGraphAdjacencyQueryStatement(
     direction,
     allowedProvenances,
     safeLimit,
+    'full',
+    relations,
   );
   return {
     parameters: [...adjacent.parameters, safeLimit],

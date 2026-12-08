@@ -1281,6 +1281,44 @@ describe('code graph query budgets', () => {
     }),
   );
 
+  it.effect('keeps impact seeds in the node result when dependents reach the node limit', () =>
+    Effect.gen(function* () {
+      const dependents = EffectArray.map([0, 1, 2], index => ({...stableDependent, id: `dependent-${index}`}));
+      const edges = EffectArray.map(dependents, node => ({
+        ...stableEdge,
+        id: `edge-${node.id}`,
+        sourceId: node.id,
+      }));
+      const store = traversalStore({
+        edgesForNodes: (_databasePath: string, _snapshotId: string, ids: readonly string[]) =>
+          Effect.succeed(ids.includes(stableSeed.id) ? edges : []),
+        searchSymbolsMany: () => Effect.succeed([[stableSeed]]),
+        symbolsByIds: (_databasePath: string, _snapshotId: string, ids: readonly string[]) =>
+          Effect.succeed(EffectArray.filter([stableSeed, ...dependents], node => ids.includes(node.id))),
+      });
+
+      const result = yield* traversalQuery(
+        store,
+        layout.databasePath,
+        'snapshot',
+        stableSeed.name,
+        'incoming',
+        2,
+        40,
+        1,
+        ['resolved'],
+        {search: () => Effect.succeed(new Map<string, number>())},
+        '/fixture/home',
+        layout,
+        true,
+      );
+
+      expect(EffectArray.map(result.nodes, node => node.id)).toEqual([dependents[0].id, stableSeed.id]);
+      expect(result.edges).toHaveLength(3);
+      expect(result.warnings).toContain('Graph traversal reached a configured result limit.');
+    }),
+  );
+
   for (const phase of ['search', 'adjacency', 'hydration'] as const) {
     it.effect(`enforces the absolute deadline after ${phase}`, () =>
       Effect.gen(function* () {

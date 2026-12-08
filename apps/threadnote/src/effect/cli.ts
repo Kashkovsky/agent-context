@@ -715,6 +715,10 @@ const graphNeighbors = Command.make(
       'both',
     ),
     nodeId: requiredString('node-id', 'Exact local cgs_ ID or repository-qualified cgr_ handle'),
+    relation: optionalString(
+      'relation',
+      'Comma-separated relation types to traverse, for example implements,extends; default all',
+    ),
   },
   options => withRuntimeEffect(config => runCodeGraphInspect(config, {...options, operation: 'neighbors'})),
 ).pipe(Command.withDescription('Traverse a bounded neighborhood from one exact stable node ID'));

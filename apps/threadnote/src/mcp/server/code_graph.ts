@@ -26,6 +26,7 @@ import {
 } from '@threadnote/graph/isolated/impact_query';
 import type {CodeGraphQueryTelemetryObservation} from '@threadnote/graph/query/contract';
 import {CODE_GRAPH_DIAGRAM_TYPES} from '@threadnote/graph/query/diagram_contract';
+import {CODE_GRAPH_RELATIONS} from '@threadnote/graph/fact/validation';
 import type {CodeGraphDiagramResources} from '../code_graph_diagram_resource.js';
 import {codeGraphDiagramMcpResponse, MCP_DIAGRAM_DEFAULT_TOKENS} from '../code_graph_diagram_projection.js';
 import type {CodeGraphProgress, CodeGraphQueryResult} from '@threadnote/graph/types';
@@ -303,7 +304,10 @@ export function registerCodeGraphTool(
         output: McpInput.literals(['mermaid'], 'Mermaid for a local query. Read parts if supplied.'),
         package: McpInput.string('Exact query package'),
         project: McpInput.string(`${MCP_CODE_GRAPH_PROJECT_SELECTOR_DESCRIPTION} Keep the context_brief project.`),
-        query: McpInput.string('Query/path/impact target'),
+        query: McpInput.string('Query/path/impact target; neighbors seed when nodeId omitted'),
+        relationTypes: McpInput.literalsOrLiterals(CODE_GRAPH_RELATIONS, 'Neighbors relation filter', {
+          maximumItems: CODE_GRAPH_RELATIONS.length,
+        }),
         responseFormat: McpInput.literals(
           ['dual', 'text', 'agent'],
           'Default local agent; Workset text; dual structure.',
@@ -333,6 +337,7 @@ export function registerCodeGraphTool(
         package: packageName,
         project,
         query,
+        relationTypes,
         responseFormat,
         symbol,
         to,
@@ -423,6 +428,11 @@ export function registerCodeGraphTool(
           return argumentError('inspect_code_graph package is valid only for operation=query.');
         }
 
+        const requestedRelationTypes =
+          relationTypes === undefined ? undefined : typeof relationTypes === 'string' ? [relationTypes] : relationTypes;
+        if (requestedRelationTypes !== undefined && operation !== 'neighbors') {
+          return argumentError('inspect_code_graph relationTypes is valid only for operation=neighbors.');
+        }
         if (diagramType !== undefined && !mermaid) {
           return argumentError('inspect_code_graph diagramType requires output=mermaid.');
         }
@@ -715,6 +725,9 @@ export function registerCodeGraphTool(
               effectOptionalString == null ? undefined : Effect2.pipe(effectOptionalString, EffectString.trim),
             ) || undefined,
           query: requestedQuery,
+          ...(requestedRelationTypes === undefined || requestedRelationTypes.length === 0
+            ? {}
+            : {relationTypes: requestedRelationTypes}),
           symbol,
           to,
           ...(changes?.baseCommit === undefined ? {} : {baseCommit: changes.baseCommit}),
@@ -1882,8 +1895,10 @@ function missingCodeGraphSelector(
 ): string | undefined {
   const present = (value: string | undefined) =>
     value !== undefined && Effect2.pipe(value, EffectString.trim, EffectString.isNonEmpty);
-  if ((operation === 'node' || operation === 'neighbors') && !present(selectors.nodeId))
+  if (operation === 'node' && !present(selectors.nodeId))
     return `inspect_code_graph operation=${operation} requires nodeId: a cgs_ or cgr_ ID from a query result.`;
+  if (operation === 'neighbors' && !present(selectors.nodeId) && !present(selectors.query))
+    return 'inspect_code_graph operation=neighbors requires nodeId (a cgs_ or cgr_ ID) or a query that names one symbol.';
   if (operation === 'path' && (!present(selectors.from) || !present(selectors.to)))
     return 'inspect_code_graph operation=path requires from and to.';
   if (operation === 'explain' && !present(selectors.symbol) && !present(selectors.query))

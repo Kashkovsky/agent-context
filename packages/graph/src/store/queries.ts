@@ -35,6 +35,7 @@ import {
   type CodeGraphFileFacts,
   type CodeGraphInventoryFile,
   type CodeGraphProvenance,
+  type CodeGraphRelation,
   CodeGraphStoreError,
 } from '../types.js';
 import {
@@ -1769,6 +1770,7 @@ const selectEdgesForNodes = Effect.fn('codeGraph.selectEdgesForNodes')(function*
   direction: 'both' | 'incoming' | 'outgoing',
   limit: number,
   allowedProvenances: readonly CodeGraphProvenance[],
+  relations?: readonly CodeGraphRelation[],
 ) {
   if (nodeIds.length === 0 || limit <= 0 || allowedProvenances.length === 0) return [];
   const sql = yield* SqlClient.SqlClient;
@@ -1782,6 +1784,7 @@ const selectEdgesForNodes = Effect.fn('codeGraph.selectEdgesForNodes')(function*
     direction,
     limit,
     allowedProvenances,
+    relations,
   );
   const rows = yield* sql.unsafe<EdgeRow>(statement.text, statement.parameters);
   return EffectArray.map(rows, edgeFromRow);

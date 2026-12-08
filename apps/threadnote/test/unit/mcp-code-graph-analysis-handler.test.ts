@@ -269,7 +269,8 @@ describe('registered analyze_code_graph snapshot resolution', () => {
 
     return Effect.gen(function* () {
       for (const [input, expected] of [
-        [{operation: 'neighbors', query: 'value'}, 'operation=neighbors requires nodeId'],
+        [{operation: 'neighbors', nodeId: ' '}, 'operation=neighbors requires nodeId'],
+        [{operation: 'query', query: 'value', relationTypes: ['calls']}, 'relationTypes is valid only'],
         [{operation: 'node', nodeId: ' '}, 'operation=node requires nodeId'],
         [{operation: 'path', from: 'value'}, 'operation=path requires from and to'],
         [{operation: 'explain'}, 'operation=explain requires symbol or query'],

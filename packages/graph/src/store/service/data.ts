@@ -446,12 +446,12 @@ export function makeCodeGraphStoreDataMethods(runtime: CodeGraphStoreRuntime): C
         ),
         Effect.mapError(cause => storeError('discard invalid cached code graph facts', cause)),
       ),
-    edgesForNodes: (databasePath, snapshotId, nodeIds, direction, limit, allowedProvenances) =>
+    edgesForNodes: (databasePath, snapshotId, nodeIds, direction, limit, allowedProvenances, relations) =>
       prepare(databasePath).pipe(
         Effect.andThen(
           useReadOnlyDatabase(
             databasePath,
-            selectEdgesForNodes(snapshotId, nodeIds, direction, limit, allowedProvenances),
+            selectEdgesForNodes(snapshotId, nodeIds, direction, limit, allowedProvenances, relations),
           ),
         ),
         Effect.mapError(cause => storeError('load code graph adjacency', cause)),

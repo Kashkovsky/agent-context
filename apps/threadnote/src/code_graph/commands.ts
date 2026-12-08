@@ -1,5 +1,6 @@
 import {SecureRandom} from 'effect/crypto';
 import {Array as EffectArray} from 'effect';
+import {CODE_GRAPH_RELATIONS, parseCodeGraphRelationList} from '@threadnote/graph/fact/validation';
 import {Clock, Console, Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {startProgress, withProgressLine} from '../cli_ui.js';
 import {writeFinalCliOutput} from '../effect/cli/output.js';
@@ -1199,10 +1200,17 @@ export const runCodeGraphInspect = Effect.fn('codeGraph.command.inspect')(functi
       readonly readTimeoutMilliseconds?: number;
       readonly budgetTokens?: number;
       readonly cursor?: string;
+      /** Comma-separated relation types for graph neighbors. */
+      readonly relation?: string;
       readonly seedQueries?: readonly string[];
       readonly workset?: string;
     },
 ) {
+  const relationTypes = options.relation === undefined ? undefined : parseCodeGraphRelationList(options.relation);
+  if (options.relation !== undefined && relationTypes === undefined)
+    return yield* CodeGraphCommandError.make({
+      message: `--relation accepts a comma-separated list of: ${EffectArray.join(CODE_GRAPH_RELATIONS, ', ')}.`,
+    });
   // oxlint-disable-next-line effecttsgo/prefer-effect-string -- Keep native optional chaining so the branch narrows `options.workset`.
   if (options.workset?.trim()) {
     // oxlint-disable-next-line effecttsgo/prefer-effect-string -- This read uses the value narrowed by the guard above.
@@ -1282,8 +1290,12 @@ export const runCodeGraphInspect = Effect.fn('codeGraph.command.inspect')(functi
   const qualifiedTarget = options.nodeId?.startsWith('cgr_')
     ? yield* resolveCodeGraphQualifiedRefTarget(config, options.nodeId, options.cwd, options.project)
     : undefined;
+  const {relation: _relation, ...inspectOptions} = options;
+  const relationOptions = relationTypes === undefined ? inspectOptions : {...inspectOptions, relationTypes};
   const effectiveOptions =
-    qualifiedTarget === undefined ? options : {...options, cwd: qualifiedTarget.cwd, nodeId: qualifiedTarget.nodeId};
+    qualifiedTarget === undefined
+      ? relationOptions
+      : {...relationOptions, cwd: qualifiedTarget.cwd, nodeId: qualifiedTarget.nodeId};
   const service = yield* CodeGraphQueryService;
   const cwd = yield* commandCwd(effectiveOptions.cwd);
   const freshness = options.freshness ?? defaultCodeGraphCliFreshness(options.operation);
