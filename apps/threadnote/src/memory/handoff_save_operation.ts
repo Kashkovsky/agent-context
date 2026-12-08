@@ -374,7 +374,7 @@ export const inspectHandoffSaveOperation = Effect.fn('handoffSave.inspect')(
                 : 'unknown',
         updatedAt: value.updatedAt,
         authorized: value.authorized,
-        ...(value.authorized && value.prepared ? {memoryUri: value.prepared.uri} : {}),
+        ...(value.authorized && value.prepared && value.stage !== 'failed' ? {memoryUri: value.prepared.uri} : {}),
         possiblyApplied: value.possiblyApplied,
         canonicalObserved: value.canonicalObserved,
         lexicalVerified: value.lexicalVerified,
@@ -447,7 +447,7 @@ const pendingResult = (operationId: string, authorized: boolean, memoryUri?: str
     {
       type: 'text',
       text: authorized
-        ? `${memoryUri === undefined ? 'Handoff save is authorized' : `Handoff save is authorized for ${memoryUri}`} and finishes in the background. Do not resubmit. To confirm completion, call memory_write_status {"operationId":"${operationId}"}.`
+        ? `Handoff save is authorized and finishes in the background${memoryUri === undefined ? '' : `; on success it is stored at ${memoryUri}`}. Do not resubmit. To confirm, call memory_write_status {"operationId":"${operationId}"}.`
         : 'Handoff save was not authorized. Inspect memory_write_status before retrying this operation.',
     },
   ],
