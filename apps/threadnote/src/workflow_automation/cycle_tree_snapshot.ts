@@ -41,7 +41,8 @@ const git = (repo: string, args: readonly string[]) =>
 
 /**
  * Partition every changed path against the declared base. Unowned paths that match preserved work or the upstream
- * base are incoming; any other unowned change refuses, or becomes out-of-plan when `outOfPlan` collects it.
+ * base are incoming; any other unowned change refuses, or becomes out-of-plan when `outOfPlan` collects it. Preserved
+ * work that returns to the upstream base, such as a transient untracked file that is gone, is upstream incoming.
  */
 export const readNativeCycleIncoming = Effect.fn('workflowAutomation.cycle.incoming')(function* (
   repo: string,
@@ -64,17 +65,15 @@ export const readNativeCycleIncoming = Effect.fn('workflowAutomation.cycle.incom
     baseline.tree,
     EffectArray.filter(paths, file => preservedPaths.has(file)),
   );
-  const upstreamEntries = yield* readNativeCycleTreeEntries(
-    repo,
-    common,
-    EffectArray.filter(paths, file => !preservedPaths.has(file)),
-  );
+  const upstreamEntries = yield* readNativeCycleTreeEntries(repo, common, paths);
+  const matches = (expected: {mode: string; blob: string} | undefined, actual: {mode: string; blob: string}) =>
+    expected !== undefined && expected.blob === actual.blob && expected.mode === actual.mode;
   const incoming = [];
   for (const file of paths) {
     const actual = captured.entries[file] ?? scope.entries[file];
-    const preserved = preservedPaths.has(file);
+    const preserved = actual !== undefined && preservedPaths.has(file) && matches(preservedEntries[file], actual);
     const expected = (preserved ? preservedEntries : upstreamEntries)[file];
-    if (!actual || expected.blob !== actual.blob || expected.mode !== actual.mode) {
+    if (!actual || !matches(expected, actual)) {
       if (outOfPlan) {
         outOfPlan.push(file);
         continue;

@@ -293,6 +293,32 @@ describe('standard-profile derived ownership', () => {
     }).pipe(runCycle),
   );
 
+  effectIt.effect('drops a transient untracked baseline file from out-of-plan once it is gone', () =>
+    Effect.gen(function* () {
+      const f = yield* cycleFixture(
+        ['one'],
+        'local',
+        false,
+        false,
+        true,
+        undefined,
+        repo => FileSystem.FileSystem.use(fs => fs.writeFileString(`${repo}/probe.md`, 'Transient probe.\n')),
+        {},
+        {policy: 'standard'},
+      );
+      const record = () =>
+        runNativeTaskAction(f.config, {command: 'record-snapshot', runId: 'native-run', callerCwd: f.repo}).pipe(
+          Effect.map(object),
+        );
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = 1;\n');
+      expect((yield* record()).warnings).toBeUndefined();
+      yield* f.fs.remove(f.path.join(f.repo, 'probe.md'));
+      yield* f.git(['commit', '-qam', 'phase one']);
+      expect((yield* record()).warnings).toBeUndefined();
+      expect(yield* storedSnapshot(f.config)).toMatchObject({dirty: false, outOfPlan: []});
+    }).pipe(runCycle),
+  );
+
   effectIt.effect('names the first 20 out-of-plan paths and counts the rest', () =>
     Effect.gen(function* () {
       const f = yield* cycleFixture(
