@@ -367,10 +367,7 @@ function projectAgentAnswer(
     if (rationale !== undefined) {
       const label =
         rationale.freshness === 'fresh' ? 'Rationale' : `Candidate rationale (${rationale.freshness} memory)`;
-      return contextBriefAnswerWithSourceReadSignal(
-        brief,
-        utf8Prefix(`${label}: ${rationale.excerpt}`, 128),
-      );
+      return contextBriefAnswerWithSourceReadSignal(brief, utf8Prefix(`${label}: ${rationale.excerpt}`, 128));
     }
     return contextBriefAnswerWithSourceReadSignal(
       brief,
