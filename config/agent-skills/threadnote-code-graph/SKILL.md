@@ -1,6 +1,6 @@
 ---
 name: threadnote-code-graph
-description: Investigate unfamiliar local source relationships with Threadnote's code graph before broad text search.
+description: Investigate unfamiliar local source relationships with Threadnote's code graph and compiler queries before broad text search.
 ---
 
 <!-- BEGIN THREADNOTE USER INSTRUCTIONS -->
@@ -45,5 +45,12 @@ never guess, silently widen, or force a full rebuild.
 For fresher Workset evidence run `threadnote workset prepare <name>`. If unavailable, disclose and search narrowly. Skip
 graph for remote reviews without a checkout or binary/visual evidence. Carry consequential graph anchors into the memory
 handoff.
+
+## Compiler queries
+
+After `threadnote semantic setup`, prefer compiler evidence for TypeScript/JavaScript definitions, references, types,
+implementations, and hierarchies. Call `semantic_readiness` `start` for the file, follow `status` until ready, then
+`semantic_query`; `context` with `task` + `position` returns a bounded brief. `semantic_view` covers unsaved text. If no
+profile or not ready, use the graph and say so. `semantic_change_*` previews; apply only after user approval.
 
 <!-- END THREADNOTE USER INSTRUCTIONS -->

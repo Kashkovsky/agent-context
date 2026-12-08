@@ -1,7 +1,7 @@
 import {Array as EffectArray} from 'effect';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {it as effectIt} from '@effect/vitest';
-import {Effect, FileSystem, Option, Path} from 'effect';
+import {DateTime, Effect, FileSystem, Option, Path} from 'effect';
 import {TestClock} from 'effect/testing';
 import {expect} from 'vitest';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
@@ -292,6 +292,8 @@ effectIt.effect(
         filename: `sibling-${Effect2.pipe(String(index), EffectString.padStart(3, '0'))}.md`,
       }));
       const targetFilename = 'zz-billing-governing-contract.md';
+      // The test runs on the live clock; a fixed date would age the target out of freshness ranking.
+      const targetTimestamp = DateTime.formatIso(DateTime.subtract(yield* DateTime.now, {days: 1}));
       yield* Effect.forEach(
         [
           ...currentDecoys,
@@ -301,6 +303,9 @@ effectIt.effect(
               'billing-retry-policy',
               'apps/billing',
               'The current governing decision is the bounded checkout retry contract.',
+              'monorepo',
+              'durable',
+              targetTimestamp,
             ),
             filename: targetFilename,
           },
