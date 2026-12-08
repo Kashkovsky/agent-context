@@ -690,8 +690,8 @@ const prepareRecallSectionsAttempt = Effect.fn('recall.prepareSectionsAttempt')(
     ],
     {concurrency: 2},
   );
-  // Without proved edges, recall still answers; candidate relations still collapse a visible chain.
-  if (Result.isFailure(supersedesResult)) operationalWarnings.push(lexicalReadFailureWarning(supersedesResult.failure));
+  // The edges only refine lifecycle. Without them recall stays complete and candidate relations still collapse a
+  // visible chain, so a failed link read is not a lexical read failure.
   const supersedesEdges = Result.isSuccess(supersedesResult) ? supersedesResult.success : [];
   const liveRecords = extraRecords.length > 0 ? [...records, ...extraRecords] : records;
   const liveRecordUris = new Set(EffectArray.map(liveRecords, record => stripFragment(record.uri)));

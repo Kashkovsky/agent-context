@@ -613,8 +613,14 @@ export function markSupersededRecallCandidates(
     edge => [edge.sourceMemoryId, edge.targetMemoryId] as const,
   );
   for (const candidate of candidates) {
-    if (!isActive(candidate) || temporalScore(candidate.validFrom, candidate.validTo, now) !== 1) continue;
-    const source = keyOf(candidate);
+    const source = candidate.memoryId;
+    // Index edges use memory IDs, so a local source needs one for the mutual-pair guard to see both directions.
+    if (
+      source === undefined ||
+      !isActive(candidate) ||
+      temporalScore(candidate.validFrom, candidate.validTo, now) !== 1
+    )
+      continue;
     for (const relation of candidate.relations ?? []) {
       if (relation.type !== 'supersedes') continue;
       const target = memoryIdFromIdentityAlias(relation.uri) ?? keyByUri.get(stripFragment(relation.uri));
