@@ -117,8 +117,9 @@ const nativeCycleTreeSnapshotId = (identity: {
 }) => `tree-${EffectString.slice(0, 48)(sha256HexSync(stableJson(identity)))}`;
 
 /**
- * Record the current tree, clean or dirty, for the selected phase. The same tree under the same intent and declared base
- * replays; a new tree supersedes an unreviewed latest snapshot whatever its contract, and keeps the last reviewed
+ * Record the current tree, clean or dirty, for the selected phase. The same tree and HEAD under the same intent and
+ * declared base replays. A commit of the same tree records a new snapshot of the new HEAD, which the review of that tree
+ * still covers. A new snapshot supersedes an unreviewed latest snapshot whatever its contract, and keeps the last reviewed
  * snapshot of the same intent as its review basis.
  */
 export const recordNativeCycleTreeSnapshot = Effect.fn('workflowAutomation.cycle.treeSnapshot')(function* <
@@ -186,6 +187,7 @@ export const recordNativeCycleTreeSnapshot = Effect.fn('workflowAutomation.cycle
   if (
     current?.snapshot.version === 4 &&
     current.snapshot.tree === captured.tree &&
+    current.snapshot.head === captured.head &&
     current.snapshot.scopeBase === scope.scopeBase &&
     current.snapshot.declaredBaseHead === scope.declaredBaseHead &&
     current.snapshot.phaseHash === state.phases[phase.id].phaseHash
