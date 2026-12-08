@@ -316,6 +316,10 @@ describe('standard-profile derived ownership', () => {
       yield* f.git(['commit', '-qam', 'phase one']);
       expect((yield* record()).warnings).toBeUndefined();
       expect(yield* storedSnapshot(f.config)).toMatchObject({dirty: false, outOfPlan: []});
+      const stored = yield* readNativeWorkflowState(f.config, 'native-run');
+      expect(stored?.state.cycle?.snapshots.at(-1)?.incoming).toEqual([
+        expect.objectContaining({path: 'probe.md', source: 'upstream', mode: '000000'}),
+      ]);
     }).pipe(runCycle),
   );
 
