@@ -2257,6 +2257,48 @@ describe('public owned semantic buffers', () => {
       expect(f.attachedViews).toHaveLength(0);
     }).pipe(provideTestLayer(queryIo), TestClock.withLive),
   );
+  effectIt.effect('readiness names the next step for each unavailable prerequisite', () =>
+    Effect.gen(function* () {
+      const f = yield* profileFixture;
+      const runtime = sha256HexSync('readiness-guidance-runtime');
+      const reasonOf = (
+        language: string,
+        host: Pick<SemanticAgentQueryHost, 'runtimeIdentity' | 'connect'> = {
+          runtimeIdentity: Effect.succeed(runtime),
+          connect: () => Effect.fail(LspFault.make({code: 'prerequisite'})),
+        },
+      ) =>
+        runSemanticReadinessWith(host, f.config, {
+          action: 'start',
+          callerCwd: f.root,
+          file: 'source.ts',
+          language,
+        }).pipe(
+          Effect.map(result => {
+            expect(result.status).toBe('unavailable');
+            return 'reason' in result ? result.reason : '';
+          }),
+        );
+      const reasons = new Set<string>();
+      const missing = yield* reasonOf('typescript');
+      expect(missing).toContain('threadnote semantic setup --yes');
+      reasons.add(missing);
+      yield* f.write({...f.profile, enabled: false});
+      reasons.add(yield* reasonOf('go'));
+      yield* f.write(f.profile);
+      const noTypeScript = yield* reasonOf('typescript');
+      expect(noTypeScript).toContain('threadnote semantic setup --yes');
+      reasons.add(noTypeScript);
+      reasons.add(yield* reasonOf('go'));
+      reasons.add(
+        yield* reasonOf('go', {
+          runtimeIdentity: SemanticHostProfileFault.make({reason: 'incompatible'}),
+          connect: () => Effect.die('A source runtime must not reach the coordinator'),
+        }),
+      );
+      expect(reasons.size).toBe(5);
+    }).pipe(provideTestLayer(queryIo)),
+  );
   effectIt.effect('saved-disk readiness and preview use one private attachment namespace without granting writes', () =>
     Effect.gen(function* () {
       const f = yield* ownedBufferFixture;

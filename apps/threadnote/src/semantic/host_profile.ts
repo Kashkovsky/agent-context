@@ -120,6 +120,28 @@ export class SemanticHostProfileFault extends Schema.TaggedError<
   writerReason: Schema.optionalKey(Native.RuntimeWriterFault.fields.reason),
 }) {}
 
+const setupHere = 'run `threadnote semantic setup --yes` from the root of this worktree';
+const doctorHere = 'Run `threadnote semantic doctor` with version:1 JSON and this worktree root as callerCwd';
+const profileGuidance = {
+  missing: `No semantic profile for this worktree. Each Git worktree needs its own setup: ${setupHere}`,
+  disabled: `Semantic analysis is disabled for this worktree. To turn it on, ${setupHere}`,
+  // The compiled-runtime check also reports `incompatible` when the caller is not the installed standalone binary.
+  incompatible: `The semantic profile of this worktree or this threadnote binary is incompatible. Use the installed threadnote command. ${doctorHere}`,
+  invalid: `The semantic profile of this worktree is not valid. ${doctorHere}`,
+  untrusted: `Threadnote cannot prove that the semantic profile of this worktree is private. ${doctorHere}`,
+  'unsupported-platform':
+    'Semantic analysis is not available on this platform. Structural graph and memory stay available',
+  indeterminate: `An earlier semantic setup did not finish. ${doctorHere} before you run setup again`,
+} as const satisfies Record<SemanticHostProfileFault['reason'], string>;
+
+/** Short agent guidance for a profile refusal: it names the next command, never a path or a value. */
+export const semanticProfileGuidance = (error: unknown) =>
+  !Schema.is(SemanticHostProfileFault)(error)
+    ? profileGuidance.untrusted
+    : error.writerReason === 'private-storage'
+      ? 'Another account can access the Threadnote data home. Run `threadnote install` to restrict it to its owner'
+      : profileGuidance[error.reason];
+
 export const semanticHostProfileName = (config: Pick<RuntimeConfig, 'account' | 'user'>, worktree: string) =>
   sha256HexSync(JSON.stringify([config.account, config.user, worktree])) + '.json';
 

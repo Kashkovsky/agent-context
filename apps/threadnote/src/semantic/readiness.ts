@@ -8,17 +8,25 @@ import {
   SemanticReadinessResult,
   type SemanticEndpointReadiness,
 } from './agent_query_protocol.js';
-import {readSemanticHostProfile, semanticHostProfileName} from './host_profile.js';
+import {readSemanticHostProfile, semanticHostProfileName, semanticProfileGuidance} from './host_profile.js';
 import {SemanticLanguage} from './provider.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {LspFault} from './lsp_transport.js';
 import {semanticHostSelection} from './host_catalog.js';
 
-const unavailable = (): SemanticReadinessResult => ({
-  version: 1,
-  status: 'unavailable',
-  reason: 'Readiness requires the current protected profile and standalone coordinator; inspect semantic setup',
-});
+const unavailable = (reason: string): SemanticReadinessResult => ({version: 1, status: 'unavailable', reason});
+const coordinatorUnavailable = unavailable(
+  'The standalone semantic coordinator is not available. Run `threadnote semantic doctor` with version:1 JSON and this worktree root as callerCwd',
+);
+const runtimeUnavailable = unavailable(
+  'Semantic analysis needs the installed standalone threadnote binary. Use the installed threadnote command',
+);
+const noProvider = (language: SemanticLanguage) =>
+  unavailable(
+    semanticHostSelection[language].provider === 'typescript-native'
+      ? 'The semantic profile of this worktree has no TypeScript provider. Run `threadnote semantic setup --yes` from the root of this worktree'
+      : `The semantic profile of this worktree has no ${language} provider. Structural graph and memory stay available`,
+  );
 /** CLI and MCP share host-derived identity; no public request can supply a provider command, witness or job budget. */
 export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(function* (
   host: Pick<SemanticAgentQueryHost, 'runtimeIdentity' | 'connect'>,
@@ -59,17 +67,22 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
       reason: 'callerCwd must be an existing directory',
     } satisfies SemanticReadinessResult;
   const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
-  const selected = yield* readSemanticHostProfile(config, worktree);
-  const runtimeIdentity = yield* host.runtimeIdentity;
+  const read = yield* readSemanticHostProfile(config, worktree).pipe(Effect.result);
+  if (read._tag === 'Failure') {
+    const guidance = semanticProfileGuidance(read.failure);
+    return unavailable(guidance);
+  }
+  const selected = read.success;
+  const identity = yield* host.runtimeIdentity.pipe(Effect.result);
+  if (identity._tag === 'Failure') return runtimeUnavailable;
+  const runtimeIdentity = identity.success;
   const principal = EffectString.slice(0, -5)(semanticHostProfileName(config, worktree));
   const scope = {worktree, profile: selected.digest, principal};
   let body: SemanticEndpointReadiness;
   if (request.action === 'start') {
-    if (
-      !Schema.is(SemanticLanguage)(request.language) ||
-      !selected.profile.catalog[semanticHostSelection[request.language].slot]
-    )
-      return unavailable();
+    if (!Schema.is(SemanticLanguage)(request.language))
+      return unavailable('Semantic analysis does not support this language');
+    if (!selected.profile.catalog[semanticHostSelection[request.language].slot]) return noProvider(request.language);
     const projectPath = path.resolve(root, request.project ?? '.');
     const file = EffectString.startsWith('file:')(request.file)
       ? yield* Effect.try({try: () => new URL(request.file), catch: () => LspFault.make({code: 'protocol'})}).pipe(
@@ -107,16 +120,19 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
       ...(request.environment === undefined ? {} : {environment: request.environment}),
     };
   } else body = {...scope, action: request.action, job: request.job};
-  const endpoint = yield* host.connect({
-    enabled: true,
-    dataHome: selected.home,
-    worktree,
-    runtimeIdentity,
-    ...selected.profile.catalog,
-  });
-  const result = yield* Schema.decodeUnknownEffect(SemanticReadinessResult)(
-    yield* endpoint.request({operation: 'agent-readiness', request: body}),
-  );
+  const connected = yield* host
+    .connect({enabled: true, dataHome: selected.home, worktree, runtimeIdentity, ...selected.profile.catalog})
+    .pipe(
+      Effect.flatMap(endpoint =>
+        endpoint.request({operation: 'agent-readiness', request: body}).pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(SemanticReadinessResult)),
+          Effect.map(result => ({endpoint, result})),
+        ),
+      ),
+      Effect.result,
+    );
+  if (connected._tag === 'Failure') return coordinatorUnavailable;
+  const {endpoint, result} = connected.success;
   const closing = yield* readSemanticHostProfile(config, worktree).pipe(Effect.result);
   if (closing._tag === 'Failure' || closing.success.digest !== selected.digest) {
     if (request.action === 'start' && result.status === 'ok' && result.job)
@@ -132,4 +148,10 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
   return result;
 });
 export const runSemanticReadiness = (config: RuntimeConfig, input: unknown) =>
-  runSemanticReadinessWith(semanticAgentQueryHost, config, input).pipe(Effect.orElseSucceed(unavailable));
+  runSemanticReadinessWith(semanticAgentQueryHost, config, input).pipe(
+    Effect.orElseSucceed(() =>
+      unavailable(
+        'Semantic readiness failed on this host. Run `threadnote semantic doctor` with version:1 JSON and this worktree root as callerCwd',
+      ),
+    ),
+  );
