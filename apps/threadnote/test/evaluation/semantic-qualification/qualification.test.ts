@@ -276,7 +276,7 @@ describe('final combined qualification preparation', () => {
             cleanup: cancelling || failed ? 'unknown' : 'retained',
           },
         };
-        return {structuredContent: value, content: [{type: 'text' as const, text: JSON.stringify(value)}]};
+        return {structuredContent: value, content: [{type: 'text' as const, text: 'READINESS/1'}]};
       };
       const operation = runProviderReadiness(
         inputs,

@@ -41,14 +41,39 @@ import {
 } from './agent_query_protocol.js';
 import {semanticHostSelection} from './host_catalog.js';
 
+const semanticAgentOperationNames = [...SemanticAgentReadOperation.literals, 'context'];
+
 const fail = (status: Exclude<SemanticAgentQueryResult['status'], 'ok'>, reason: string): SemanticAgentQueryResult => ({
   version: 1,
   status,
   reason,
   evidence: null,
 });
-const EndpointRefusal = Schema.Struct({status: Schema.Literal('unavailable'), reason: Schema.String});
-const endpointFailure = (cause: string) =>
+const EndpointRefusal = Schema.Struct({
+  status: Schema.Literal('unavailable'),
+  reason: Schema.String,
+  nextAction: Schema.optionalKey(Schema.String),
+});
+/** The coordinator refuses with a value-free code; name that check and the next step an agent can take. */
+const UNAVAILABLE_CAUSES: Readonly<Record<string, string>> = {
+  prerequisite:
+    'Semantic project preparation failed a prerequisite check (for example a tracked symlink or an unsupported project layout); run semantic_readiness start for this file and read its failureOrigin and preparationFailureCode',
+  capacity:
+    'Semantic analysis is over capacity for this worktree (tracked file count, bytes to hash, request size or open sessions); if Git index stat data is stale after a mass touch or copy, run git status in the worktree; otherwise narrow the project with request.project or close unused buffers',
+  setup:
+    'The semantic provider setup is missing or out of date for this worktree; run threadnote semantic setup in the worktree root',
+  exit: 'The semantic provider process exited; run semantic_readiness start for this file to restart it',
+  write: 'The semantic provider stopped accepting requests; run semantic_readiness start for this file to restart it',
+  protocol: 'The semantic provider returned an invalid reply; run semantic_readiness start for this file to restart it',
+  closing: 'The semantic provider session is closing; retry after semantic_readiness reports ready',
+  provider: 'The semantic provider did not confirm the source view; retry the query',
+};
+const unavailableReason = (cause: string, nextAction?: string) =>
+  (cause === 'setup' && nextAction !== undefined
+    ? `The semantic provider setup is incomplete for this worktree; ${nextAction}`
+    : UNAVAILABLE_CAUSES[cause]) ??
+  `Semantic provider is unavailable (${cause})${nextAction === undefined ? '; inspect semantic_readiness for this file' : `; ${nextAction}`}`;
+const endpointFailure = (cause: string, nextAction?: string) =>
   fail(
     cause === 'invalid'
       ? 'invalid-request'
@@ -67,7 +92,7 @@ const endpointFailure = (cause: string) =>
           ? 'Source view or analysis prerequisites changed; start a new query'
           : cause === 'conflict'
             ? 'Source view ownership conflicts with this query'
-            : 'Semantic provider prerequisites or capacity are unavailable; inspect host setup without running a build or download',
+            : unavailableReason(cause, nextAction),
   );
 
 const compiledRuntimeIdentity = semanticCompiledRuntimeIdentity;
@@ -138,10 +163,12 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
       request.language === 'kotlin' ? 'Kotlin remains deferred' : 'No semantic provider is selected for this language',
     );
   if (!contextQuery && !Schema.is(SemanticAgentReadOperation)(request.operation))
-    return fail(
-      'unsupported',
-      'This surface supports saved-disk navigation, document diagnostics and context; changes remain pending',
-    );
+    return request.operation === 'rename' || request.operation === 'code-action'
+      ? fail('unsupported', `Use semantic_change_prepare for ${request.operation}; semantic_query only reads`)
+      : fail(
+          'invalid-request',
+          `Unknown operation ${JSON.stringify(request.operation)}; use one of ${EffectArray.join(semanticAgentOperationNames, ', ')}`,
+        );
   const language = request.language;
   const operation = contextQuery ? 'hover' : request.operation;
   if (!Schema.is(SemanticAgentReadOperation)(operation)) return invalid();
@@ -236,7 +263,7 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
   let result = yield* Schema.decodeUnknownEffect(SemanticAgentQueryResult)(raw).pipe(
     Effect.catch(() => {
       if (!Schema.is(EndpointRefusal)(raw)) return Effect.fail(LspFault.make({code: 'protocol'}));
-      return Effect.succeed(endpointFailure(raw.reason));
+      return Effect.succeed(endpointFailure(raw.reason, raw.nextAction));
     }),
   );
   if (result.evidence) {
@@ -515,7 +542,11 @@ export const runSemanticAgentQueryWith = <ContextR = never>(
             ? 'Semantic host profile is ' +
                 error.reason +
                 '; configure an explicit private host profile and use a standalone runtime. Structural graph and memory remain available.'
-            : 'Semantic read prerequisites are unavailable; inspect the selected host profile and source view',
+            : Schema.is(LspFault)(error)
+              ? error.code === 'timeout'
+                ? 'Semantic query deadline expired'
+                : unavailableReason(error.code)
+              : 'Semantic read prerequisites are unavailable; inspect the selected host profile and source view',
         ),
       ),
     ),

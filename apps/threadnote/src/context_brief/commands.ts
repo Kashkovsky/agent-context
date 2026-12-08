@@ -55,7 +55,9 @@ export const runContextBrief = Effect.fn('contextBrief.command.compile')(functio
     ...(options.budgetTokens === undefined ? {} : {budgetTokens: options.budgetTokens}),
     codeRefs: options.codeRefs ?? [],
     ...(options.detail === undefined ? {} : {detail: options.detail}),
-    responseFormat: 'agent' as const,
+    // Navigate --json prints the dual projection, the same structured answer as MCP responseFormat dual.
+    responseFormat:
+      options.json === true && options.mode === CONTEXT_BRIEF_NAVIGATION_MODE ? ('dual' as const) : ('agent' as const),
     scope,
     // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The optional-chain guard narrows `options.surface` for the property value.
     ...(options.surface?.trim() ? {surface: options.surface.trim()} : {}),

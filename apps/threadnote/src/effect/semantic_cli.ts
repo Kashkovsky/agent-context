@@ -12,8 +12,8 @@ import {
 import type {CliRuntimeRunner} from './cli_runtime_contract.js';
 import {runSemanticAgentQuery, runSemanticAgentView} from '../semantic/agent_queries.js';
 import {runSemanticReadiness} from '../semantic/readiness.js';
+import {formatSemanticAgentQuery, formatSemanticAgentView, formatSemanticReadiness} from '../semantic/agent_text.js';
 import {
-  formatSemanticAgentQuery,
   SemanticAgentReadOperation,
   semanticAgentBufferLimits,
   semanticReadinessLimits,
@@ -233,6 +233,16 @@ export const readSemanticAgentQueryInputWithLimit = (maxBytes: number) =>
 
 export const readSemanticAgentQueryInput = readSemanticAgentQueryInputWithLimit(65536);
 
+/** Read-only inspection defaults to the current folder, so `semantic status` works with no stdin request. */
+const readSemanticInspectionInput = Effect.gen(function* () {
+  const input = yield* readSemanticAgentQueryInput;
+  const callerCwd = (yield* SystemInfo).currentDirectory();
+  if (input === null) return {version: 1, callerCwd};
+  return typeof input === 'object' && !EffectArray.isArray(input) && !('callerCwd' in input)
+    ? {...input, callerCwd}
+    : input;
+});
+
 export function makeSemanticCommand(withRuntime: CliRuntimeRunner) {
   const capabilities = Command.make(
     'capabilities',
@@ -244,7 +254,7 @@ export function makeSemanticCommand(withRuntime: CliRuntimeRunner) {
       const result = semanticCapabilities(language === undefined ? {} : {language});
       return Console.log(json ? JSON.stringify(result) : formatSemanticCapabilities(result));
     },
-  );
+  ).pipe(Command.withDescription('List the semantic providers in this release by language; inspects no project'));
   const query = Command.make('query', {json: boolean('json', 'Print versioned semantic evidence JSON')}, ({json}) =>
     withRuntime(config =>
       Effect.gen(function* () {
@@ -258,20 +268,27 @@ export function makeSemanticCommand(withRuntime: CliRuntimeRunner) {
       'Read saved-disk or explicitly owned buffer evidence; provide bounded request JSON on stdin',
     ),
   );
-  const view = Command.make('view', {json: boolean('json', 'Print versioned owned-view JSON')}, () =>
+  const view = Command.make('view', {json: boolean('json', 'Print versioned owned-view JSON')}, ({json}) =>
     withRuntime(config =>
       Effect.gen(function* () {
         const result = yield* runSemanticAgentView(
           config,
           yield* readSemanticAgentQueryInputWithLimit(2 * 1024 * 1024),
         );
-        return yield* Console.log(JSON.stringify(result));
+        return yield* Console.log(json ? JSON.stringify(result) : formatSemanticAgentView(result));
       }),
     ),
   );
+  const changeDescriptions = {
+    prepare: 'Preview a rename or code action as a read-only proposal; request JSON on stdin',
+    status: 'Read one page of a prepared proposal by its private handle; request JSON on stdin',
+    preflight: 'Check a whole prepared proposal for conflicts without writing; request JSON on stdin',
+    apply: 'Apply a locally admitted proposal to closed files on disk; request JSON on stdin',
+    recover: 'Reconcile an interrupted apply against the actual source without replay; request JSON on stdin',
+  } as const;
   const change = Command.make('change').pipe(
     Command.withSubcommands([
-      ...EffectArray.map(['prepare', 'status', 'preflight', 'apply', 'recover'], action =>
+      ...EffectArray.map(['prepare', 'status', 'preflight', 'apply', 'recover'] as const, action =>
         Command.make(action, {json: boolean('json', 'Print versioned proposal JSON')}, () =>
           withRuntime(config =>
             Effect.gen(function* () {
@@ -281,7 +298,7 @@ export function makeSemanticCommand(withRuntime: CliRuntimeRunner) {
               return yield* Console.log(JSON.stringify(result));
             }),
           ),
-        ),
+        ).pipe(Command.withDescription(changeDescriptions[action])),
       ),
       Command.make('admit', {json: boolean('json', 'Print private writer admission JSON')}, () =>
         withRuntime(config =>
@@ -308,7 +325,21 @@ export function makeSemanticCommand(withRuntime: CliRuntimeRunner) {
         ),
       ),
     ]),
+    Command.withDescription('Preview, check and apply compiler-backed source changes such as rename'),
   );
+  const operationalDescriptions = {
+    doctor:
+      'Check the private semantic host profile for this folder (or callerCwd in version:1 JSON on stdin); never downloads or starts a provider',
+    status:
+      'Show whether semantic analysis is set up for this folder (or callerCwd in version:1 JSON on stdin); read-only',
+    disable: 'Turn off semantic analysis for the worktree named by callerCwd in version:1 JSON on stdin',
+  } as const;
+  const importDescriptions = {
+    preview: 'Show the import policy for this Java build without running it; request JSON on stdin',
+    apply: 'Save the previewed Java import policy; needs --authorize-import and the exact preview digests',
+    revoke: 'Remove a recorded Java build import authorization',
+    run: 'Run the authorized Java build import; request JSON on stdin',
+  } as const;
   return Command.make('semantic').pipe(
     Command.withSubcommands([
       Command.make(
@@ -334,15 +365,13 @@ export function makeSemanticCommand(withRuntime: CliRuntimeRunner) {
         Command.make(action, {json: boolean('json', 'Print bounded operational JSON')}, () =>
           withRuntime(config =>
             Effect.gen(function* () {
-              const result = yield* runSemanticDoctor(config, yield* readSemanticAgentQueryInput, action);
+              const input =
+                action === 'disable' ? yield* readSemanticAgentQueryInput : yield* readSemanticInspectionInput;
+              const result = yield* runSemanticDoctor(config, input, action);
               return yield* Console.log(JSON.stringify(result));
             }),
           ),
-        ).pipe(
-          Command.withDescription(
-            'Inspect or explicitly configure a private pinned host profile using version:1 JSON on stdin; never downloads or starts an analysis provider',
-          ),
-        ),
+        ).pipe(Command.withDescription(operationalDescriptions[action])),
       ),
       Command.make('import').pipe(
         Command.withSubcommands([
@@ -373,21 +402,21 @@ export function makeSemanticCommand(withRuntime: CliRuntimeRunner) {
                     return yield* Console.log(JSON.stringify(result));
                   }),
                 ),
-            ),
+            ).pipe(Command.withDescription(importDescriptions[action])),
           ),
         ]),
+        Command.withDescription('Preview, authorize, run or revoke a trusted Java build import for analysis'),
       ),
       capabilities,
       query,
       Command.make(
         'readiness',
         {json: boolean('json', 'Print explicit disk or owned-buffer startup progress JSON')},
-        () =>
+        ({json}) =>
           withRuntime(config =>
             Effect.gen(function* () {
-              return yield* Console.log(
-                JSON.stringify(yield* runSemanticReadiness(config, yield* readSemanticAgentQueryInput)),
-              );
+              const result = yield* runSemanticReadiness(config, yield* readSemanticAgentQueryInput);
+              return yield* Console.log(json ? JSON.stringify(result) : formatSemanticReadiness(result));
             }),
           ),
       ).pipe(
@@ -402,5 +431,8 @@ export function makeSemanticCommand(withRuntime: CliRuntimeRunner) {
         ),
       ),
     ]),
+    Command.withDescription(
+      'Set up and query compiler-backed code intelligence (definitions, references, diagnostics)',
+    ),
   );
 }

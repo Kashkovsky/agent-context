@@ -70,7 +70,7 @@ export function navigationAnswersProject(manifest: NavigationAnswersManifestV1, 
   return {sources: files(spec.sources), projectFiles: files(spec.projectFiles), action: undefined};
 }
 
-/** The navigate agent text is the JSON answer; any other text is an invalid response for the scorer. */
+/** CLI --json prints the structured answer; any other text is an invalid response for the scorer. */
 function parseAnswer(text: string): unknown {
   try {
     return JSON.parse(text);
@@ -156,6 +156,7 @@ export async function runNavigationAnswers(options: NavigationAnswersOptions) {
         String(entry.run.budgetTokens),
         ...EffectArray.flatMap(codeRefs, path => ['--code-ref', path]),
         ...(continuation === undefined ? [] : ['--continuation', continuation]),
+        '--json',
       ];
       const result = await within(options.cli(args), deadline - Date.now());
       return {
@@ -176,8 +177,8 @@ export async function runNavigationAnswers(options: NavigationAnswersOptions) {
             budgetTokens: entry.run.budgetTokens,
             ...(codeRefs.length === 0 ? {} : {codeRefs}),
             mode: 'navigate',
-            // The agent text is what an agent reads on both surfaces, and it is the structured answer.
-            responseFormat: 'agent',
+            // Dual carries the same structured answer as CLI --json; the default agent text is compact lines.
+            responseFormat: 'dual',
             ...(continuation === undefined ? {} : {continuation}),
           },
         },
@@ -191,7 +192,7 @@ export async function runNavigationAnswers(options: NavigationAnswersOptions) {
     const text = isJsonObject(first) && typeof first.text === 'string' ? first.text : '';
     return {
       kind,
-      response: parseAnswer(text),
+      response: result.structuredContent ?? null,
       text,
       elapsedMilliseconds: Date.now() - started,
       exitStatus: result.isError === true ? 1 : 0,

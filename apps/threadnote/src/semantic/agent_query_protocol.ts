@@ -282,11 +282,6 @@ export const SemanticAgentViewSuccess = Schema.Union([
 ]);
 export type SemanticAgentQueryResult = typeof SemanticAgentQueryResult.Type;
 
-export function formatSemanticAgentQuery(result: SemanticAgentQueryResult): string {
-  // Canonical compact JSON preserves all outcomes, provenance and continuations without a second lossy projection.
-  return JSON.stringify(result);
-}
-
 /** Internal selected-verifier reply; never a public permission or caller input. */
 export const SemanticVerificationPairMode = Schema.Literals([
   'configuration-then-candidate',

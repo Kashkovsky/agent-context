@@ -869,7 +869,7 @@ export async function runProviderReadiness(
   const call = async (action: 'status' | 'cancel', milliseconds: number) => {
     const response = await within(
       client.callTool(
-        {name: 'semantic_readiness', arguments: {request: {action, callerCwd: project, job}}},
+        {name: 'semantic_readiness', arguments: {request: {action, callerCwd: project, job}, responseFormat: 'dual'}},
         undefined,
         {timeout: Math.max(1, milliseconds)},
       ),
@@ -884,9 +884,7 @@ export async function runProviderReadiness(
         typeof response.content[0].text === 'string',
       'One canonical readiness response',
     );
-    return Schema.decodeUnknownSync(SemanticReadinessResult, {onExcessProperty: 'error'})(
-      JSON.parse(response.content[0].text),
-    );
+    return Schema.decodeUnknownSync(SemanticReadinessResult, {onExcessProperty: 'error'})(response.structuredContent);
   };
   let ready = false;
   try {

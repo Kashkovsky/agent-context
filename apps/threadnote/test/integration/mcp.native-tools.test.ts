@@ -697,9 +697,12 @@ describe('Threadnote MCP toolsets', () => {
           language: 'go',
           command: 'foreign',
         };
-        const response = await client.callTool({name: 'semantic_readiness', arguments: {request}});
+        const response = await client.callTool({
+          name: 'semantic_readiness',
+          arguments: {request, responseFormat: 'dual'},
+        });
         expect(response.isError).not.toBe(true);
-        const mcp: unknown = JSON.parse(contentText(response.content));
+        const mcp: unknown = response.structuredContent;
         const cli: unknown = JSON.parse(
           execFileSync(
             process.execPath,
@@ -732,16 +735,17 @@ describe('Threadnote MCP toolsets', () => {
       const agent = await client.callTool({name: 'semantic_query', arguments: {request}});
       expect(agent.isError).not.toBe(true);
       expect(agent.structuredContent).toBeUndefined();
+      // The default agent text is compact lines; dual adds the canonical result as structured content.
       const text = readRequiredStringField(agent.content[0], 'text');
-      expect(JSON.parse(text)).toMatchObject({
+      expect(EffectString.startsWith('SEMANTIC/1 unsupported')(text)).toBe(true);
+      const dual = await client.callTool({name: 'semantic_query', arguments: {request, responseFormat: 'dual'}});
+      expect(dual.content).toEqual(agent.content);
+      expect(dual.structuredContent).toMatchObject({
         version: 1,
         status: 'unsupported',
         reason: 'Kotlin remains deferred',
         evidence: null,
       });
-      const dual = await client.callTool({name: 'semantic_query', arguments: {request, responseFormat: 'dual'}});
-      expect(dual.content).toEqual(agent.content);
-      expect(dual.structuredContent).toEqual(JSON.parse(text));
     });
   });
   it('advertises only the core tools by default', async () => {
@@ -1106,8 +1110,9 @@ describe('Threadnote MCP toolsets', () => {
         // fields; keep the additive baseline catalog budget explicit. Both caps mirror main's approved +1,900 raise
         // for #1106 (65,200 -> 67,100): baseline 65,250 -> 67,150 and whole catalog 70,192 -> 72,092.
         // The NAV04 navigate mode raises the baseline to 67,400, and main's +200 raise for #1196 (67,100 -> 67,300)
-        // raises the baseline to 67,600; the whole-catalog bound is unchanged.
-        expect(baselineCatalogBytes).toBeLessThanOrEqual(67_600);
+        // raises the baseline to 67,600. The responseFormat argument on semantic_readiness (agent text or dual
+        // structured content) raises it to 67,700; the whole-catalog bound is unchanged.
+        expect(baselineCatalogBytes).toBeLessThanOrEqual(67_700);
         const snapshotBytes = Buffer.byteLength(JSON.stringify(workflowTaskSnapshot));
         const sameLabelBranchBytes = snapshotBytes - Buffer.byteLength(JSON.stringify(baselineSnapshot));
         expect(sameLabelBranchBytes).toBeGreaterThan(0);
@@ -1115,7 +1120,7 @@ describe('Threadnote MCP toolsets', () => {
         // The unchanged 2,500-byte full snapshot guard above bounds this exact delta, including its comma.
         // Each added semantic descriptor contributes one comma to the nonempty compact JSON array.
         const composedCatalogLimit =
-          67_600 +
+          67_700 +
           sameLabelBranchBytes +
           EffectArray.reduce(semanticDescriptorBudgets, 0, (total, [, maximum]) => total + maximum) +
           semanticDescriptorBudgets.length;

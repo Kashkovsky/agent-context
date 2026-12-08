@@ -147,12 +147,15 @@ describe('navigation answer scorer', () => {
     ]);
   });
 
-  it('compares CLI and MCP text byte for byte', () => {
+  it('compares the CLI and MCP structured answers step by step', () => {
     const cli = attempt('N8', [step(answer(route))]);
     expect(scoreNavigationAnswerParity(cli, attempt('N8', cli.steps, 'mcp')).result).toBe('pass');
+    // The surfaces print different text (CLI JSON, MCP dual summary); only the structured answer must agree.
     expect(
-      scoreNavigationAnswerParity(cli, attempt('N8', [{...cli.steps[0], text: `${cli.steps[0].text} `}], 'mcp'))
-        .failures,
-    ).toEqual(['parity-text:0']);
+      scoreNavigationAnswerParity(cli, attempt('N8', [{...cli.steps[0], text: `${cli.steps[0].text} `}], 'mcp')).result,
+    ).toBe('pass');
+    expect(
+      scoreNavigationAnswerParity(cli, attempt('N8', [step(answer(route, {outcome: 'partial'}))], 'mcp')).failures,
+    ).toEqual(['parity-response:0']);
   });
 });

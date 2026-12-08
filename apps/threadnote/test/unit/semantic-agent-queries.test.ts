@@ -53,8 +53,9 @@ import {
   SemanticAgentBufferHandle,
   SemanticAgentViewSuccess,
   SemanticAgentQueryResult,
-  formatSemanticAgentQuery,
+  SemanticAgentReadOperation,
 } from '../../src/semantic/agent_query_protocol.js';
+import {formatSemanticAgentQuery} from '../../src/semantic/agent_text.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {TestCommandExecutorLayer, TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {LspFault} from '../../src/semantic/lsp_transport.js';
@@ -735,7 +736,10 @@ describe('private semantic host profiles and the canonical application read', ()
             position: {line: 0, character: 13},
           });
           expect(result).toEqual(reply);
-          expect(JSON.parse(formatSemanticAgentQuery(result))).toEqual(reply);
+          // Agent text is compact lines, not the canonical JSON that dual and --json carry.
+          const text = formatSemanticAgentQuery(result);
+          expect(EffectString.startsWith(`SEMANTIC/1 ${result.status}`)(text)).toBe(true);
+          expect(() => JSON.parse(text)).toThrow();
           if (result.status !== 'ok') expect('items' in result).toBe(false);
           else expect(result.evidence.completeness).toBe('partial');
         }
@@ -818,6 +822,11 @@ describe('private semantic host profiles and the canonical application read', ()
       expect((yield* runSemanticAgentQueryWith(host, f.config, {...input, operation: 'rename'})).status).toBe(
         'unsupported',
       );
+      // A misspelled read operation is the caller's error, and the refusal lists every valid name.
+      const misspelled = yield* runSemanticAgentQueryWith(host, f.config, {...input, operation: 'definitions'});
+      expect(misspelled.status).toBe('invalid-request');
+      if (misspelled.status === 'ok') throw new Error('Expected a refusal');
+      for (const name of [...SemanticAgentReadOperation.literals, 'context']) expect(misspelled.reason).toContain(name);
       for (const file of ['file://[', 'file://remote/source.ts', 'file:///bad%zz']) {
         expect((yield* runSemanticAgentQueryWith(host, f.config, {...input, file})).status).toBe('invalid-request');
       }
@@ -1180,6 +1189,16 @@ describe('document-linked semantic context', () => {
         expect(result.evidence).toBeNull();
         expect(result).not.toHaveProperty('items');
       }
+      // Distinct coordinator refusal codes stay distinguishable for the agent; an unknown code is named.
+      const reasons = new Set<string>();
+      for (const reason of ['prerequisite', 'capacity', 'setup', 'exit', 'unlisted-code']) {
+        f.closing({status: 'unavailable', readOnly: true, reason});
+        const result = yield* runSemanticAgentQueryWith(f.host, f.config, f.input);
+        if (result.status === 'ok') throw new Error('Expected a refusal');
+        reasons.add(result.reason);
+        if (reason === 'unlisted-code') expect(result.reason).toContain(reason);
+      }
+      expect(reasons.size).toBe(5);
       const malformedReplies: readonly Schema.Json[] = [null, {notAnObservation: true}, {status: 'unavailable'}];
       for (const malformed of malformedReplies) {
         f.closing(malformed);
