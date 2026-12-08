@@ -323,6 +323,39 @@ describe('standard-profile derived ownership', () => {
     }).pipe(runCycle),
   );
 
+  effectIt.effect('still warns when a phase deletes a committed file with a preserved edit', () =>
+    Effect.gen(function* () {
+      const f = yield* cycleFixture(
+        ['one'],
+        'local',
+        false,
+        false,
+        true,
+        undefined,
+        repo =>
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            yield* fs.writeFileString(`${repo}/notes.md`, 'Committed note.\n');
+            yield* runCommandEffect('git', ['-C', repo, 'add', 'notes.md']);
+            yield* runCommandEffect('git', ['-C', repo, 'commit', '-qm', 'note']);
+            yield* fs.writeFileString(`${repo}/notes.md`, 'Edited note.\n');
+          }),
+        {},
+        {policy: 'standard'},
+      );
+      const record = () =>
+        runNativeTaskAction(f.config, {command: 'record-snapshot', runId: 'native-run', callerCwd: f.repo}).pipe(
+          Effect.map(object),
+        );
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = 1;\n');
+      expect((yield* record()).warnings).toBeUndefined();
+      yield* f.fs.remove(f.path.join(f.repo, 'notes.md'));
+      expect((yield* record()).warnings).toEqual([
+        {_tag: 'warn', gate: 'scope.out-of-plan', detail: {files: ['notes.md']}},
+      ]);
+    }).pipe(runCycle),
+  );
+
   effectIt.effect('names the first 20 out-of-plan paths and counts the rest', () =>
     Effect.gen(function* () {
       const f = yield* cycleFixture(

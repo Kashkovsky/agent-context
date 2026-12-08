@@ -63,7 +63,8 @@ export const readNativeCycleIncoming = Effect.fn('workflowAutomation.cycle.incom
   const preservedPaths = new Set(baseline.preservedFiles);
   const preservedList = EffectArray.filter(paths, file => preservedPaths.has(file));
   const preservedEntries = yield* readNativeCycleTreeEntries(repo, baseline.tree, preservedList);
-  const pinnedHeadEntries = yield* readNativeCycleTreeEntries(repo, baseline.head, preservedList);
+  // Only advisory scope uses the pinned HEAD entries; exact scope keeps every preserved path.
+  const pinnedHeadEntries = yield* readNativeCycleTreeEntries(repo, baseline.head, outOfPlan ? preservedList : []);
   const upstreamEntries = yield* readNativeCycleTreeEntries(repo, common, paths);
   const absent = (entry: {readonly mode: string} | undefined) => entry?.mode === '000000';
   const incoming = [];
@@ -71,7 +72,7 @@ export const readNativeCycleIncoming = Effect.fn('workflowAutomation.cycle.incom
     const actual = captured.entries[file] ?? scope.entries[file];
     // A reverted tracked edit stays visible; only a removed addition returns to the upstream base.
     const transient =
-      outOfPlan !== undefined && absent(actual) && absent(pinnedHeadEntries[file]) && absent(upstreamEntries[file]);
+      preservedPaths.has(file) && absent(actual) && absent(pinnedHeadEntries[file]) && absent(upstreamEntries[file]);
     const preserved = preservedPaths.has(file) && !transient;
     const expected = (preserved ? preservedEntries : upstreamEntries)[file];
     if (!actual || expected.blob !== actual.blob || expected.mode !== actual.mode) {
