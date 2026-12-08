@@ -1482,10 +1482,14 @@ describe('superseded lineage', () => {
       ],
     });
     expect(indexed.results).toHaveLength(2);
-    const mixed = rankRecallCandidates(query, [version('a', 'b'), version('b')], {
+  });
+
+  it('needs a source memory ID, so an anonymous source cannot dodge the mutual-pair guard', () => {
+    const anonymous = {...version('a', 'b'), memoryId: undefined};
+    const result = rankRecallCandidates(query, [anonymous, version('b')], {
       supersedesEdges: [{sourceMemoryId: 'tn_b', targetMemoryId: 'tn_a'}],
     });
-    expect(mixed.results).toHaveLength(2);
+    expect(result.results).toHaveLength(2);
   });
 
   it('ignores a supersedes relation from a memory outside its validity window', () => {
