@@ -1468,13 +1468,26 @@ describe('superseded lineage', () => {
 
   it('hides a memory that the link index reports as superseded by a memory outside the candidates', () => {
     const result = rankRecallCandidates(query, [version('v1'), version('v2')], {
-      supersededMemoryIds: new Set(['tn_v1']),
+      supersedesEdges: [{sourceMemoryId: 'tn_outside', targetMemoryId: 'tn_v1'}],
     });
     expect(uris(result)).toEqual([version('v2').uri]);
   });
 
-  it('keeps both sides of a mutual supersedes pair', () => {
-    const result = rankRecallCandidates(query, [version('a', 'b'), version('b', 'a')]);
-    expect(result.results).toHaveLength(2);
+  it('keeps both sides of a mutual supersedes pair from relations or from the link index', () => {
+    expect(rankRecallCandidates(query, [version('a', 'b'), version('b', 'a')]).results).toHaveLength(2);
+    const indexed = rankRecallCandidates(query, [version('a'), version('b')], {
+      supersedesEdges: [
+        {sourceMemoryId: 'tn_a', targetMemoryId: 'tn_b'},
+        {sourceMemoryId: 'tn_b', targetMemoryId: 'tn_a'},
+      ],
+    });
+    expect(indexed.results).toHaveLength(2);
+  });
+
+  it('ignores a supersedes relation from a memory outside its validity window', () => {
+    const now = new Date('2026-12-01T00:00:00.000Z');
+    const expired = {...version('v2', 'v1'), validTo: '2026-11-01T00:00:00.000Z'};
+    const result = rankRecallCandidates(query, [version('v1'), expired], {includeTemporallyInvalid: true, now});
+    expect(new Set(uris(result))).toEqual(new Set([version('v1').uri, expired.uri]));
   });
 });

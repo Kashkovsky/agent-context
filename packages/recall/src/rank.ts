@@ -74,8 +74,8 @@ export interface RecallRankContext {
   readonly protectedUris?: readonly string[];
   readonly queryVariants?: readonly string[];
   readonly seedUris?: readonly string[];
-  /** Memory IDs that an eligible active memory supersedes, from the authorized link index. */
-  readonly supersededMemoryIds?: ReadonlySet<string>;
+  /** Supersedes edges from current, eligible active memories, proved by the authorized link index. */
+  readonly supersedesEdges?: readonly RecallSupersedesEdge[];
   readonly workspaceBranch?: string;
   readonly workspaceScope?: string;
 }
@@ -308,7 +308,8 @@ export function rankRecallCandidates(
     : candidates;
   const logicalCandidates = markSupersededRecallCandidates(
     deduplicateLogicalRecallCandidates(eligibleCandidates),
-    context.supersededMemoryIds,
+    context.supersedesEdges,
+    context.now ?? DETERMINISTIC_DEFAULT_NOW,
   );
   const queryTermVariants = [
     tokenize(query),
@@ -584,6 +585,54 @@ export function originalQueryRequestsRecency(originalQuery: string): boolean {
   );
 }
 
+/** A supersedes edge between two memory IDs, proved by the authorized link index. */
+export interface RecallSupersedesEdge {
+  readonly sourceMemoryId: string;
+  readonly targetMemoryId: string;
+}
+
+/**
+ * An active memory that another current, eligible active memory supersedes is superseded history. Ranking then
+ * treats it like a memory with superseded status: hidden by default, kept with includeInactive, and still readable by
+ * URI. Edges come from the authorized link index and from the relations of the candidates themselves. A mutual pair
+ * is malformed lineage, so neither side hides the other.
+ */
+export function markSupersededRecallCandidates(
+  candidates: readonly RecallCandidate[],
+  indexedEdges: readonly RecallSupersedesEdge[] = [],
+  now: Date = DETERMINISTIC_DEFAULT_NOW,
+): readonly RecallCandidate[] {
+  const isActive = (candidate: RecallCandidate) => (candidate.status ?? 'active') === 'active';
+  const keyOf = (candidate: RecallCandidate) => candidate.memoryId ?? stripFragment(candidate.uri);
+  const keyByUri = new Map<string, string>();
+  for (const candidate of candidates)
+    for (const uri of [candidate.uri, ...(candidate.equivalentUris ?? [])])
+      keyByUri.set(stripFragment(uri), keyOf(candidate));
+  const edges: (readonly [string, string])[] = EffectArray.map(
+    indexedEdges,
+    edge => [edge.sourceMemoryId, edge.targetMemoryId] as const,
+  );
+  for (const candidate of candidates) {
+    if (!isActive(candidate) || temporalScore(candidate.validFrom, candidate.validTo, now) !== 1) continue;
+    const source = keyOf(candidate);
+    for (const relation of candidate.relations ?? []) {
+      if (relation.type !== 'supersedes') continue;
+      const target = memoryIdFromIdentityAlias(relation.uri) ?? keyByUri.get(stripFragment(relation.uri));
+      if (target !== undefined) edges.push([source, target]);
+    }
+  }
+  const edgeKeys = new Set(EffectArray.map(edges, ([source, target]) => `${source}\u0000${target}`));
+  const superseded = new Set(
+    EffectArray.flatMap(edges, ([source, target]) =>
+      source !== target && !edgeKeys.has(`${target}\u0000${source}`) ? [target] : [],
+    ),
+  );
+  if (superseded.size === 0) return candidates;
+  return EffectArray.map(candidates, candidate =>
+    isActive(candidate) && superseded.has(keyOf(candidate)) ? {...candidate, status: 'superseded' as const} : candidate,
+  );
+}
+
 /**
  * Collapse only aliases that have both the same logical identity and the same
  * canonical body digest. This must run after URI authorization: the aliases on
@@ -591,45 +640,6 @@ export function originalQueryRequestsRecency(originalQuery: string): boolean {
  * request. A reused memory_id with divergent bodies deliberately remains as
  * separate conflict evidence.
  */
-/**
- * An active memory that another eligible active memory supersedes is superseded history. Ranking then treats it like
- * a memory with superseded status: hidden by default, kept with includeInactive, and still readable by URI.
- * Edges come from the authorized link index and from the relations of the candidates themselves. A mutual pair is
- * malformed lineage, so neither side hides the other.
- */
-export function markSupersededRecallCandidates(
-  candidates: readonly RecallCandidate[],
-  indexedSupersededMemoryIds: ReadonlySet<string> = new Set(),
-): readonly RecallCandidate[] {
-  const isActive = (candidate: RecallCandidate) => (candidate.status ?? 'active') === 'active';
-  const keyByUri = new Map<string, string>();
-  for (const candidate of candidates) {
-    const key = candidate.memoryId ?? stripFragment(candidate.uri);
-    for (const uri of [candidate.uri, ...(candidate.equivalentUris ?? [])]) keyByUri.set(stripFragment(uri), key);
-  }
-  const edges = new Set<string>();
-  const localEdges: (readonly [string, string])[] = [];
-  for (const candidate of candidates) {
-    if (!isActive(candidate)) continue;
-    const source = candidate.memoryId ?? stripFragment(candidate.uri);
-    for (const relation of candidate.relations ?? []) {
-      if (relation.type !== 'supersedes') continue;
-      const target = memoryIdFromIdentityAlias(relation.uri) ?? keyByUri.get(stripFragment(relation.uri));
-      if (target === undefined || target === source) continue;
-      edges.add(`${source}\u0000${target}`);
-      localEdges.push([source, target]);
-    }
-  }
-  const superseded = new Set(indexedSupersededMemoryIds);
-  for (const [source, target] of localEdges) if (!edges.has(`${target}\u0000${source}`)) superseded.add(target);
-  if (superseded.size === 0) return candidates;
-  return EffectArray.map(candidates, candidate =>
-    isActive(candidate) && superseded.has(candidate.memoryId ?? stripFragment(candidate.uri))
-      ? {...candidate, status: 'superseded' as const}
-      : candidate,
-  );
-}
-
 export function deduplicateLogicalRecallCandidates(candidates: readonly RecallCandidate[]): readonly RecallCandidate[] {
   if (candidates.length < 2) return candidates;
 

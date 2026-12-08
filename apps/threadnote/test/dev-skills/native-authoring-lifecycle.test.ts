@@ -6,6 +6,7 @@ import {describe, expect} from 'vitest';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
 import {CodeGraphStore} from '@threadnote/graph/store';
 import {parseMemoryDocument} from '@threadnote/memory/document';
+import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {loadRecallIndexData, recallIndexStatus} from '@threadnote/recall/index';
 import {runCommandEffect} from '@threadnote/platform/command';
@@ -1986,13 +1987,34 @@ describe('native authoring lifecycle', () => {
         yield* f.store.read(f.location, newRoot.previous!.uri),
       );
       expect(priorMemory?.body).toBe(originalRootContent.body);
-      const currentUris = new Set([
-        newRoot.data.uri,
-        ...EffectArray.map(newRoot.documents, item => item.reference.uri),
+      const priorRoot = decodeAuthoringArtifact(
+        Effect2.pipe(originalRootContent.body, EffectString.trimEnd) + '\n',
+        AuthoringRootSchema,
+      );
+      const linkIds = (memory: typeof priorMemory, type: string) =>
+        new Set(
+          EffectArray.flatMap(memory?.metadata.relations ?? [], link =>
+            link.type === type ? [memoryIdFromIdentityAlias(link.uri) ?? link.uri] : [],
+          ),
+        );
+      const currentIds = new Set([
+        newRoot.data.memoryId,
+        ...EffectArray.map(newRoot.documents, item => item.reference.memoryId),
       ]);
-      const superseded = EffectArray.filter(priorMemory?.metadata.relations ?? [], link => link.type === 'supersedes');
-      expect(superseded.length).toBeGreaterThan(0);
-      expect(EffectArray.some(superseded, link => currentUris.has(link.uri))).toBe(false);
+      const priorIds = [
+        priorRoot.data.memoryId,
+        ...EffectArray.map(priorRoot.documents, item => item.reference.memoryId),
+        ...(priorRoot.previous ? [priorRoot.previous.memoryId] : []),
+      ];
+      // The history child supersedes exactly the prior artifacts that the new root no longer uses.
+      expect(linkIds(priorMemory, 'supersedes')).toEqual(
+        new Set(EffectArray.filter(priorIds, id => !currentIds.has(id))),
+      );
+      expect(EffectArray.filter(priorIds, id => !currentIds.has(id)).length).toBeGreaterThan(0);
+      for (const id of EffectArray.filter(priorIds, id => currentIds.has(id)))
+        expect(linkIds(priorMemory, 'references').has(id)).toBe(true);
+      // The root supersedes the history child that holds its replaced body.
+      expect(linkIds(recoveredMemory, 'supersedes')).toEqual(new Set([newRoot.previous!.memoryId]));
       const replay = authoring(yield* authoringRequest(f, 'save', replacement));
       expect(replay.changed).toBe(false);
       expect(reference(replay.root)).toEqual(reference(recovered.root));
