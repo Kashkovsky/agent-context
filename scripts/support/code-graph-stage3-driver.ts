@@ -441,6 +441,9 @@ export class Stage3Driver {
   outputParentGitEnvironment(system: {environment(): Record<string, string | undefined>}) {
     const inherited = system.environment();
     return {
+      // Without this, Git stops at a mount point and prints a different diagnostic, so a mounted volume cannot prove it
+      // is outside source control. Crossing the boundary keeps Git the authority on every ancestor and one diagnostic.
+      GIT_DISCOVERY_ACROSS_FILESYSTEM: '1',
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_TERMINAL_PROMPT: '0',
