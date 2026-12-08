@@ -40,6 +40,7 @@ import {
   semanticAgentQueryKey,
 } from './agent_query_protocol.js';
 import {semanticHostSelection} from './host_catalog.js';
+import {relativeFileBase, resolveProjectPath, resolveWorktreeRoot} from './worktree_root.js';
 
 const fail = (status: Exclude<SemanticAgentQueryResult['status'], 'ok'>, reason: string): SemanticAgentQueryResult => ({
   version: 1,
@@ -157,10 +158,11 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
   const fs = yield* FileSystem.FileSystem;
   if (!path.isAbsolute(request.callerCwd))
     return fail('invalid-request', 'callerCwd must identify an absolute worktree root');
-  const worktreePath = yield* fs.realPath(request.callerCwd);
+  const cwd = yield* fs.realPath(request.callerCwd);
+  const worktreePath = yield* resolveWorktreeRoot(cwd);
   const contained = (root: string, target: string) =>
     target === root || EffectString.startsWith(root + path.sep)(target);
-  const requestedProject = path.resolve(worktreePath, request.project ?? '.');
+  const requestedProject = yield* resolveProjectPath(worktreePath, cwd, request.project);
   if (!contained(worktreePath, requestedProject))
     return fail('invalid-request', 'Project must remain inside the selected worktree');
   const projectPath = yield* fs.realPath(requestedProject);
@@ -169,7 +171,7 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
       ? Effect.try({try: () => new URL(request.file), catch: () => LspFault.make({code: 'protocol'})}).pipe(
           Effect.flatMap(url => path.fromFileUrl(url)),
         )
-      : Effect.succeed(path.resolve(projectPath, request.file))
+      : Effect.succeed(path.resolve(relativeFileBase(cwd, projectPath, request.project), request.file))
   ).pipe(Effect.result);
   if (resolvedFile._tag === 'Failure')
     return fail('invalid-request', 'File must identify a valid local file URI or project path');
@@ -564,7 +566,8 @@ export const runSemanticAgentViewWith = <ContextR = never>(
     const path = yield* Path.Path;
     if (!path.isAbsolute(parsed.callerCwd))
       return fail('invalid-request', 'callerCwd must identify an absolute worktree root');
-    const root = yield* fs.realPath(parsed.callerCwd);
+    const cwd = yield* fs.realPath(parsed.callerCwd);
+    const root = yield* resolveWorktreeRoot(cwd);
     const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
     const selected = yield* readSemanticHostProfile(config, worktree);
     const runtimeIdentity = yield* services.runtimeIdentity;
@@ -574,12 +577,12 @@ export const runSemanticAgentViewWith = <ContextR = never>(
         return fail('unsupported', 'No semantic provider is selected for this language');
       if (!selected.profile.catalog[semanticHostSelection[parsed.language].slot])
         return fail('unavailable', 'The selected provider is not configured');
-      const project = path.resolve(root, parsed.project ?? '.');
+      const project = yield* resolveProjectPath(root, cwd, parsed.project);
       const file = EffectString.startsWith('file:')(parsed.file)
         ? yield* Effect.try({try: () => new URL(parsed.file), catch: () => LspFault.make({code: 'protocol'})}).pipe(
             Effect.flatMap(url => path.fromFileUrl(url)),
           )
-        : path.resolve(project, parsed.file);
+        : path.resolve(relativeFileBase(cwd, project, parsed.project), parsed.file);
       if (
         !(project === root || EffectString.startsWith(root + path.sep)(project)) ||
         !EffectString.startsWith(project + path.sep)(file) ||
