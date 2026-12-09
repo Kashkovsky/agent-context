@@ -21,7 +21,8 @@ const DECLARATIONS = `
 (annotation_type_declaration name: (identifier) @name) @definition.annotation
 (method_declaration name: (identifier) @name) @definition.method
 (constructor_declaration name: (identifier) @name) @definition.constructor
-(field_declaration declarator: (variable_declarator name: (identifier) @name)) @definition.field
+(field_declaration declarator: (variable_declarator name: (identifier) @name) @definition.field)
+(constant_declaration declarator: (variable_declarator name: (identifier) @name) @definition.field)
 (enum_constant name: (identifier) @name) @definition.enum_case
 (module_declaration name: (_) @name) @definition.module
 `;
@@ -35,8 +36,9 @@ const REFERENCES = `
 (import_declaration) @reference.import
 (method_invocation name: (identifier) @reference.call)
 (object_creation_expression type: (type_identifier) @reference.construct)
-(superclass (type_identifier) @reference.extend)
-(super_interfaces (type_list (type_identifier) @reference.implement))
+(superclass [(type_identifier) (scoped_type_identifier) (generic_type)] @reference.extend)
+(super_interfaces (type_list [(type_identifier) (scoped_type_identifier) (generic_type)] @reference.implement))
+(extends_interfaces (type_list [(type_identifier) (scoped_type_identifier) (generic_type)] @reference.extend))
 (marker_annotation name: (identifier) @reference.annotation)
 (annotation name: (identifier) @reference.annotation)
 (requires_module_directive module: (_) @reference.import)
@@ -45,7 +47,8 @@ const REFERENCES = `
 const definition: TreeSitterLanguageDefinition = {
   asset: JAVA_GRAMMAR,
   declarationQuery: DECLARATIONS,
-  exported: node => !/\bprivate\b/.test(header(node)),
+  // A field symbol spans its own declarator, so `int a, b;` yields siblings; modifiers live on the declaration.
+  exported: node => !/\bprivate\b/.test(header(node.type === 'variable_declarator' ? (node.parent ?? node) : node)),
   id: 'java',
   importFromNode: node => parseJvmImport(node.text),
   lookupKeysForSymbol: jvmSymbolLookupKeys,
@@ -60,6 +63,7 @@ const definition: TreeSitterLanguageDefinition = {
       const object = invocation?.childForFieldName('object');
       return object ? `${object.text}.${node.text}` : node.text;
     }
+    if (capture === 'reference.extend' || capture === 'reference.implement') return supertypeTarget(node);
     return node.text;
   },
   resolutionDomain: 'jvm',
@@ -67,7 +71,7 @@ const definition: TreeSitterLanguageDefinition = {
 };
 
 const extractorVersion = sha256HexSync(
-  `tree-sitter-java-v2-files-write-navigation-proofs\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${JAVA_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
+  `tree-sitter-java-v3-interface-members-and-supertypes\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${JAVA_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
 );
 
 export const codeGraphLanguagePack: CodeGraphLanguagePack = {
@@ -92,6 +96,12 @@ function importTarget(value: string): string {
     EffectString.replace(/[;\s]+$/g, ''),
     EffectString.trim,
   );
+}
+
+/** Erases type arguments and whitespace so `java.util.List<String>` resolves as `java.util.List`. */
+function supertypeTarget(node: Node): string {
+  const erased = node.type === 'generic_type' ? (node.namedChildren[0]?.text ?? node.text) : node.text;
+  return Effect.pipe(erased, EffectString.replace(/\s+/g, ''));
 }
 
 function header(node: Node): string {

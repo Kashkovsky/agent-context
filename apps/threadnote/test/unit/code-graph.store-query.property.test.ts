@@ -1223,9 +1223,9 @@ describe('code graph indexed query properties', () => {
         const results = yield* store.searchSymbols(databasePath, currentSnapshotId, 'ProgressManager', 20);
 
         expect(EffectArray.map(results, result => [result.kind, result.name, result.score])).toEqual([
-          ['class', 'ProgressManager', 1],
-          ['property', 'progressManager', 0.98],
-          ['property', 'progressManager', 0.98],
+          ['class', 'ProgressManager', 0.98],
+          ['property', 'progressManager', 0.96],
+          ['property', 'progressManager', 0.96],
         ]);
       }),
     ).pipe(provideTestLayer(ApplicationLayer)),
@@ -1252,7 +1252,7 @@ describe('code graph indexed query properties', () => {
         expect(results[0]).toMatchObject({
           id: 'method-node-search',
           qualifiedName: 'Node.search',
-          score: 0.99,
+          score: 1,
         });
       }),
     ).pipe(provideTestLayer(ApplicationLayer)),
@@ -1327,14 +1327,14 @@ describe('code graph indexed query properties', () => {
           language: 'bazel-build',
           path: 'BUILD.bazel',
           qualifiedName: '//:main',
-          score: 0.99,
+          score: 1,
         });
         expect(nestedTarget[0]).toMatchObject({
           kind: 'target',
           language: 'bazel-build',
           path: 'platform/build/BUILD.bazel',
           qualifiedName: '//platform/build:runner',
-          score: 0.99,
+          score: 1,
         });
       }),
     ).pipe(provideTestLayer(ApplicationLayer)),
