@@ -56,6 +56,8 @@ import {prepareActivationTables} from '../staging_core.js';
 import {
   selectAnalysisSummary,
   selectSymbolPage,
+  selectAnalysisDegreeRankedSymbols,
+  selectAnalysisEdgeSamplePage,
   selectAnalysisSymbolAggregatePage,
   selectAnalysisEdgeAggregatePage,
   selectEmbeddingSymbolCount,
@@ -138,6 +140,8 @@ type CodeGraphStoreDataMethods = Pick<
   | 'loadSymbols'
   | 'loadEdgePage'
   | 'loadSymbolPage'
+  | 'loadAnalysisDegreeRankedSymbols'
+  | 'loadAnalysisEdgeSamplePage'
   | 'loadAnalysisSymbolAggregatePage'
   | 'loadAnalysisEdgeAggregatePage'
   | 'loadAnalysisSummary'
@@ -542,6 +546,16 @@ export function makeCodeGraphStoreDataMethods(runtime: CodeGraphStoreRuntime): C
       prepare(databasePath).pipe(
         Effect.andThen(useReadOnlyDatabase(databasePath, selectSymbolPage(snapshotId, cursor, limit))),
         Effect.mapError(cause => storeError('load code graph symbol page', cause)),
+      ),
+    loadAnalysisDegreeRankedSymbols: (databasePath, snapshotId, limit) =>
+      prepare(databasePath).pipe(
+        Effect.andThen(useReadOnlyDatabase(databasePath, selectAnalysisDegreeRankedSymbols(snapshotId, limit))),
+        Effect.mapError(cause => storeError('rank code graph analysis symbols', cause)),
+      ),
+    loadAnalysisEdgeSamplePage: (databasePath, snapshotId, cursorId, limit) =>
+      prepare(databasePath).pipe(
+        Effect.andThen(useReadOnlyDatabase(databasePath, selectAnalysisEdgeSamplePage(snapshotId, cursorId, limit))),
+        Effect.mapError(cause => storeError('load code graph analysis edge sample page', cause)),
       ),
     loadAnalysisSymbolAggregatePage: (databasePath, snapshotId, cursorId, limit) =>
       prepare(databasePath).pipe(
