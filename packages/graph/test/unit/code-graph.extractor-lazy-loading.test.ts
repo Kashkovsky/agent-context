@@ -22,6 +22,7 @@ import {
   skipWithoutNativeTypeScript,
 } from '../helpers/native-typescript-session.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {slowPlatformTimeout} from '@threadnote/testing/slow-platform-timeout';
 import {runtimeCurrentUserPrimaryGroup, runtimeTerminateOwnedProviderTree} from '@threadnote/platform/system';
 import type {CodeGraphInventoryFile} from '@threadnote/graph/types';
 import {
@@ -246,7 +247,7 @@ states.push(loaded());
 const packageVersion = (await import('typescript/package.json')).default.version;
 const compilerVersion = packageVersion;
 const expectedIdentity = new Bun.CryptoHasher('sha256')
-  .update('typescript-native-7.1-v3-full-utf16-finite-navigation-proofs-sync-writes\\ntypescript:' + compilerVersion + '\\nasset:' + JSON.stringify(nativeTypeScriptAssetPins))
+  .update('typescript-native-7.1-v4-full-utf16-finite-navigation-proofs-sync-writes-namespace-names\\ntypescript:' + compilerVersion + '\\nasset:' + JSON.stringify(nativeTypeScriptAssetPins))
   .digest('hex');
 process.stdout.write(JSON.stringify({
   states, compilerVersion, packageVersion, expectedIdentity, identityBefore,
@@ -584,17 +585,19 @@ native(it)(
     await third.withSourceFile({fileName: 'third.ts', text: 'export const third = 1;'}, () => 'parsed');
     await closeCleanly(third, 'final owner close');
   `;
+    // About 4-8 s on macOS arm64 and Linux; 8-48 s on macOS Intel runners.
+    const processLimit = slowPlatformTimeout(60_000);
     const started = Date.now();
     const result = Bun.spawnSync([process.execPath, '--eval', script], {
       stderr: 'pipe',
       stdout: 'pipe',
-      timeout: 60_000,
+      timeout: processLimit,
     });
     expect(result.exitCode, result.stderr.toString()).toBe(0);
     // Well under the reader's ten-second partial-frame timer plus the work itself.
-    expect(Date.now() - started).toBeLessThan(60_000);
+    expect(Date.now() - started).toBeLessThan(processLimit);
   },
-  90_000,
+  slowPlatformTimeout(90_000),
 );
 
 native(it)('charges a killed but drained owner to its own session only, never to the process', async () => {

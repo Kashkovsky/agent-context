@@ -22,7 +22,11 @@ import {RuntimeEntrypoint} from '@threadnote/platform/runtime-entrypoint';
 import {SystemInfo} from '@threadnote/platform/system';
 import {succeedUndefined} from '@threadnote/platform/optional';
 import {fcEffectProp} from '@threadnote/testing/fast-check-property';
-import {makeBackgroundInferenceAdmission} from '../src/background/admission.js';
+import {
+  BackgroundInferenceAdmissionUnavailable,
+  makeBackgroundInferenceAdmission,
+  withForegroundBestEffort,
+} from '../src/background/admission.js';
 
 const policy = Layer.mergeAll(
   Layer.succeed(RuntimeEntrypoint, {developmentEntrypoint: import.meta.path}),
@@ -199,6 +203,42 @@ describe('bounded process-local inference owners', () => {
           expect(Exit.isFailure(yield* Effect.exit(admission.withForeground(f.homes[0], Effect.void)))).toBe(true);
         failing = false;
         expect(yield* admission.withForeground(f.homes[0], Effect.succeed('ready'))).toBe('ready');
+      }),
+    );
+  });
+});
+
+describe('best-effort foreground admission', () => {
+  effectIt.layer(platform)(it => {
+    it.effect('runs foreground work once without a lease when admission metadata is unavailable', () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        const admission = yield* makeBackgroundInferenceAdmission.pipe(
+          Effect.provideService(SystemInfo, f.system),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...f.fs,
+            readFileString: (filename, encoding) =>
+              filename === f.filename(f.homes[0])
+                ? Effect.succeed('{corrupt')
+                : f.fs.readFileString(filename, encoding),
+          }),
+        );
+        // The strict lease still refuses, so background yield stays provable where it is required.
+        expect(Exit.isFailure(yield* Effect.exit(admission.withForeground(f.homes[0], Effect.void)))).toBe(true);
+        let runs = 0;
+        expect(
+          yield* withForegroundBestEffort(
+            admission,
+            f.homes[0],
+            Effect.sync(() => ++runs),
+          ),
+        ).toBe(1);
+        expect(runs).toBe(1);
+        // A failure from the work itself is never retried without a lease.
+        const own = BackgroundInferenceAdmissionUnavailable.make({message: 'work failed'});
+        const failing = Effect.sync(() => ++runs).pipe(Effect.andThen(Effect.fail(own)));
+        expect(Exit.isFailure(yield* Effect.exit(withForegroundBestEffort(admission, f.homes[1], failing)))).toBe(true);
+        expect(runs).toBe(2);
       }),
     );
   });

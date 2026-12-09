@@ -735,6 +735,33 @@ describe('whole native Context Brief read boundary', () => {
   );
 
   effectIt.effect(
+    'a worker read that expires at its base deadline reports an exhausted budget before the worker deadline',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        const native = yield* withNativeContextBriefReadSources(f.config, sources);
+        const plan = planContextBrief({scope: {kind: 'repository', callerCwd: f.repo}, mode: 'locate', task: 'answer'});
+        // About 50 ms of base allowance after the cleanup reserve: status cannot finish, the worker deadline is far.
+        const budget: ContextBriefGraphReadBudget = {
+          remaining: 2,
+          primaryRemaining: 17,
+          deadline: yield* makeReadDeadline(12_000),
+          baseDeadline: yield* makeReadDeadline(1150),
+        };
+        const start = yield* Clock.monotonicTimeNanos;
+        const result = yield* Effect.result(native.graphEvidence(plan.graph, budget));
+        expect(result._tag === 'Failure' && Schema.is(ReadDeadlineExceeded)(result.failure)).toBe(true);
+        expect(budget.statusObserved).not.toBe(true);
+        expect(Number((yield* Clock.monotonicTimeNanos) - start) / 1_000_000).toBeLessThan(10_000);
+      }).pipe(
+        Effect.provideService(ReadyRecallReadWorkerAdmission, {enabled: true}),
+        provideTestLayer(ApplicationLayer),
+        TestClock.withLive,
+      ),
+    {timeout: 20000},
+  );
+
+  effectIt.effect(
     'an actual status Git child inherits the owned group and is gone after request cancellation',
     () =>
       Effect.gen(function* () {

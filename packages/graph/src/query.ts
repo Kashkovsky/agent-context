@@ -295,19 +295,24 @@ export class CodeGraphQueryService extends Context.Service<
               {identity, projectScope, projectScopeObserved: true, manifestPath: options?.manifestPath},
             );
           }
+          // An untracked-file scan of a very large checkout can take longer than a whole bounded read.
+          const largeCheckout =
+            readySnapshot !== undefined &&
+            options?.worktreeObservationFileLimit !== undefined &&
+            readySnapshot.fileCount > options.worktreeObservationFileLimit;
           const runtimeRead = readySnapshot
             ? codeGraphSnapshotRuntimeCurrent(
                 store,
                 layout.databasePath,
                 readySnapshot,
                 languagePacks,
-                options?.observeWorktree === false ? undefined : {layout, identity},
+                options?.observeWorktree === false || largeCheckout ? undefined : {layout, identity},
               )
             : Effect.succeed(false);
           const telemetryPhase = options?.telemetryPhase ?? 'graph.query.status';
           const overlayRead =
-            options?.observeWorktree === false
-              ? skipCodeGraphQueryTelemetryStage(options.telemetry, telemetryPhase, 'query-worktree-observation').pipe(
+            options?.observeWorktree === false || largeCheckout
+              ? skipCodeGraphQueryTelemetryStage(options?.telemetry, telemetryPhase, 'query-worktree-observation').pipe(
                   Effect.as(undefined),
                 )
               : withCodeGraphQueryTelemetryStage(

@@ -6,7 +6,7 @@ import {
   CommandSpawnFailed,
   type CommandOptions,
 } from '@threadnote/platform/command';
-import {makeReadDeadline, readDeadlineRemaining} from '@threadnote/platform/read_deadline';
+import {makeReadDeadline, ReadDeadlineExceeded, readDeadlineRemaining} from '@threadnote/platform/read_deadline';
 import {CodeGraphScopeRoutingError} from '@threadnote/graph/scope/routing';
 import {retrieveContextBriefGraphEvidence, type ContextBriefGraphReadBudget} from '@threadnote/context/graph/evidence';
 import {retrieveContextBriefSourceEvidence} from '@threadnote/context/graph/source_evidence';
@@ -122,10 +122,15 @@ export const serveContextBriefNativeRead = Effect.fn('contextBrief.serveNativeRe
   progress?: Pick<ContextBriefGraphReadBudget, 'onStatusObserved' | 'onScopedReadyEvidence'>,
 ) {
   const deadline = yield* makeReadDeadline(request.remainingMilliseconds);
+  const baseDeadline =
+    request.operation === 'graph' && request.baseRemainingMilliseconds !== undefined
+      ? yield* makeReadDeadline(request.baseRemainingMilliseconds)
+      : undefined;
   const budget = {
     remaining: request.operation === 'graph' ? request.counters.remaining : 0,
     primaryRemaining: request.operation === 'graph' ? request.counters.primaryRemaining : 0,
     deadline,
+    ...(baseDeadline === undefined ? {} : {baseDeadline}),
     ...progress,
   };
   let cleanupUnconfirmed = false;
@@ -279,7 +284,10 @@ export const serveContextBriefNativeRead = Effect.fn('contextBrief.serveNativeRe
   );
   const result = yield* program.pipe(Effect.result);
   if (cleanupUnconfirmed) return yield* ContextBriefNativeReadFailed.make({reason: 'cleanup-unconfirmed'});
-  const expired = (yield* readDeadlineRemaining(deadline)) <= 0;
+  // A graph read can also end at its base or size-scaled deadline, before the worker deadline.
+  const expired =
+    (yield* readDeadlineRemaining(deadline)) <= 0 ||
+    (result._tag === 'Failure' && Schema.is(ReadDeadlineExceeded)(result.failure));
   if (!expired && result._tag === 'Success') return result.success satisfies ContextBriefNativeReadResponse;
   const routing =
     result._tag === 'Failure' && Schema.is(CodeGraphScopeRoutingError)(result.failure) ? result.failure : undefined;

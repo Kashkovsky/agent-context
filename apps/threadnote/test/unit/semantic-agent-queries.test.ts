@@ -44,6 +44,7 @@ import {
   readSemanticHostProfile,
   semanticHostProfileName,
   SemanticHostProfileFault,
+  semanticProfileGuidance,
 } from '../../src/semantic/host_profile.js';
 import {
   runSemanticAgentQueryWith,
@@ -124,7 +125,14 @@ const trustProtocolProfile = (config: RuntimeConfig, worktree: string) =>
             })(value).pipe(Effect.mapError(() => reject('invalid')));
             if (profile.worktree !== requested) return yield* reject('incompatible');
             if (!profile.enabled) return yield* reject('disabled');
-            return {home: current.agentContextHome, profile, digest: sha256HexSync(text)};
+            return {
+              home: current.agentContextHome,
+              profile,
+              digest: sha256HexSync(text),
+              scope: 'worktree' as const,
+              principal: EffectString.slice(0, -5)(semanticHostProfileName(current, requested)),
+              repository: undefined,
+            };
           }).pipe(
             Effect.mapError(error =>
               Schema.is(HostProfile.SemanticHostProfileFault)(error) ? error : reject('untrusted'),
@@ -850,6 +858,18 @@ describe('private semantic host profiles and the canonical application read', ()
             reason: semanticSetupGap(language),
           });
       }
+      // A malformed profile gets its own guidance before the Java gap, in readiness and queries alike.
+      yield* f.fs.writeFileString(f.profileFile, '{not json', {mode: 0o600});
+      const malformed = semanticProfileGuidance(SemanticHostProfileFault.make({reason: 'invalid'}));
+      expect(malformed).not.toBe(semanticSetupGap('java'));
+      expect(yield* runSemanticReadinessWith(host, f.config, {...start, language: 'java'})).toMatchObject({
+        status: 'unavailable',
+        reason: malformed,
+      });
+      expect(yield* runSemanticAgentQueryWith(host, f.config, java)).toMatchObject({
+        status: 'unavailable',
+        reason: malformed,
+      });
       expect(connections).toBe(0);
       // A host profile that does configure Java passes the gap check and reaches the provider binding.
       const digest = sha256HexSync('Java profile');
@@ -2316,6 +2336,44 @@ describe('public owned semantic buffers', () => {
         expect(yield* f.readiness(request)).toMatchObject({status: 'invalid-request'});
       expect(f.attachedViews).toHaveLength(0);
     }).pipe(provideTestLayer(queryIo), TestClock.withLive),
+  );
+  effectIt.effect('readiness names the next step for each unavailable prerequisite', () =>
+    Effect.gen(function* () {
+      const f = yield* profileFixture;
+      const runtime = sha256HexSync('readiness-guidance-runtime');
+      const reasonOf = (
+        language: string,
+        host: Pick<SemanticAgentQueryHost, 'runtimeIdentity' | 'connect'> = {
+          runtimeIdentity: Effect.succeed(runtime),
+          connect: () => Effect.fail(LspFault.make({code: 'prerequisite'})),
+        },
+      ) =>
+        runSemanticReadinessWith(host, f.config, {
+          action: 'start',
+          callerCwd: f.root,
+          file: 'source.ts',
+          language,
+        }).pipe(
+          Effect.map(result => (result.status === 'unavailable' ? result.reason : `unexpected ${result.status}`)),
+        );
+      const missing = yield* reasonOf('typescript');
+      yield* f.write({...f.profile, enabled: false});
+      const disabled = yield* reasonOf('go');
+      yield* f.write(f.profile);
+      const noTypeScript = yield* reasonOf('typescript');
+      const coordinator = yield* reasonOf('go');
+      const sourceRuntime = yield* reasonOf('go', {
+        runtimeIdentity: SemanticHostProfileFault.make({reason: 'incompatible'}),
+        connect: () => Effect.die('A source runtime must not reach the coordinator'),
+      });
+      for (const reason of [missing, disabled, noTypeScript])
+        expect(reason).toContain('threadnote semantic setup --yes');
+      for (const reason of [coordinator, sourceRuntime]) expect(reason).not.toContain('semantic setup');
+      expect(disabled).toContain('disabled');
+      expect(coordinator).toContain('coordinator');
+      expect(sourceRuntime).toContain('standalone threadnote binary');
+      expect(new Set([missing, disabled, noTypeScript, coordinator, sourceRuntime]).size).toBe(5);
+    }).pipe(provideTestLayer(queryIo)),
   );
   effectIt.effect(
     'readiness and queries from a subdirectory use the worktree root profile and resolve the file there',

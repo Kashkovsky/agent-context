@@ -191,6 +191,10 @@ export function runtimeCurrentUserPrimaryGroup(): UserPrimaryGroup | undefined {
 export function runtimeAssertProcessGroupExistsSync(processGroupId: number): void {
   process.kill(-processGroupId, 0);
 }
+/** Read-only presence probe for one process id; throws the kernel error when the process is gone or foreign. */
+export function runtimeAssertProcessExistsSync(processId: number): void {
+  process.kill(processId, 0);
+}
 export const {arch: runtimeArchitecture, platform: runtimePlatform} = process;
 
 export type LinuxLibc = 'glibc' | 'musl';

@@ -7,6 +7,7 @@ import {SystemInfo} from '@threadnote/platform/system';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
 import {RuntimeEntrypoint} from '@threadnote/platform/runtime-entrypoint';
 import {nativeVectorTestsEnabled} from '@threadnote/testing/native-vector-fixture';
+import {slowPlatformTimeout} from '@threadnote/testing/slow-platform-timeout';
 import {loadNativeVectorReader} from '../../src/vector/native-reader-payload.js';
 import {runNativeVectorRead} from '../../src/vector/native-reader.js';
 import type {NativeVectorReadRequest} from '../../src/vector/native-reader-contract.js';
@@ -182,6 +183,8 @@ describe.skipIf(!nativeVectorTestsEnabled)('required actual native numeric compa
         const result = yield* f.read({...f.request, limit: 1}, query);
         expect(result.status === 'success' && result.scores).toEqual(legacy(reverse, query, 1));
       }).pipe(provide),
+    // 4 s on macOS arm64; 6-23 s on Windows and macOS Intel runners.
+    slowPlatformTimeout(30_000),
   );
 
   effectIt.effect('preserves ordered non-FMA accumulation, signed infinities and UTF16 cutoff order', () =>

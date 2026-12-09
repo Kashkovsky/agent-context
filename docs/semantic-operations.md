@@ -42,7 +42,9 @@ macro or dependency-download permission; operational commands reject such fields
 
 ## Configure or disable deliberately
 
-Run `threadnote semantic setup` in a project to turn on TypeScript analysis. Guided setup finds the Git worktree root,
+Run `threadnote semantic setup` in a project to turn on TypeScript analysis. In a Git repository, one setup applies to
+all its worktrees (see [One setup for all worktrees of a repository](#one-setup-for-all-worktrees-of-a-repository)).
+Guided setup finds the Git worktree root,
 checks the TypeScript compiler bundled with this release against its reviewed pins, shows what it will change and asks
 before it saves the profile. `--yes` confirms without a prompt; without a terminal, setup saves nothing unless `--yes` is
 given. Run it again after an update to use the compiler of the new release. Nothing is downloaded and no provider starts.
@@ -97,6 +99,45 @@ Without `apply:true`, disable previews the action. Disable marks the known profi
 admission/publication through the existing profile checks. It does not signal arbitrary processes, remove caches,
 retire writer authority or delete journals. An already running coordinator follows its existing bounded cleanup and
 idle lifecycle. Graph and memory need no semantic process. Reactivation uses explicit setup with the current digest.
+
+### One setup for all worktrees of a repository
+
+Setup in a Git worktree saves one repository profile. Every linked worktree of the same repository uses it, including
+worktrees created later, so a new linked worktree needs no setup of its own. A separate clone of the same remote has its
+own Git directory and does not share the profile. A directory outside Git gets its own worktree profile, as before.
+
+- **Key.** The repository profile is keyed by account, user and the canonical common Git directory (the directory that
+  `git rev-parse --git-common-dir` names). Threadnote reads the Git layout directly and starts no process.
+- **What is shared.** Only the consent (`enabled`) and the provider `catalog` (pinned provider and SDK paths and
+  digests). Java import policy is never shared: it binds one worktree, project and source digest.
+- **What stays per worktree.** The coordinator and its key, the session, readiness jobs, owned buffers, writer
+  authority and their scope `{worktree, profile digest, principal}`, the `worktree` of every observation, source
+  digests and Java import state. The principal names the profile that applies, so worktrees that share the repository
+  profile share its principal, but every runtime binding still includes the worktree. A retained writer operation
+  authenticates against both principals of its worktree (own and repository), so `status` and `recover` still work
+  after setup moves the worktree between them.
+- **Lookup order.** First the worktree's own profile, then the repository profile. A worktree profile wins, also when
+  it is disabled. A worktree profile that is invalid or unreadable fails; the lookup never falls through to the
+  repository profile in that case. `status`, `doctor`, `setup` and `disable` report the profile that applies as
+  `profileScope` (`worktree` or `repository`).
+- **Disable.** Disable acts on the profile that applies. From a worktree that uses the repository profile, it disables
+  analysis for every worktree that uses it. From a worktree with its own profile, it affects only that worktree.
+- **Migration.** A profile saved by an earlier release is a worktree profile and keeps working. Setup in that worktree
+  promotes it: under the same setup lease and with the observed worktree digest, setup saves the repository profile and
+  then removes the worktree copy by its exact file identity. If the removal is not confirmed, setup returns
+  `indeterminate` and the worktree profile still applies. A worktree profile that holds a Java import policy is not
+  promoted. Setting a Java import policy in a worktree that uses the repository profile creates that worktree's own
+  profile with a copy of the inherited catalog, and only over the exact repository profile digest that the caller saw.
+- **Fail safe.** A worktree uses the repository profile only when its layout resolves exactly. A symlinked `.git`, a
+  `.git` directory with its own `commondir`, a linked worktree whose administrative `gitdir` file does not point back
+  to this worktree (a moved or copied worktree), a submodule, or a common directory without `HEAD`, `objects` and
+  `refs` resolves to no repository, and the worktree reports `missing` until it has its own setup. A repository whose
+  common directory moves gets a new key and needs setup again. The readiness and change workers in the coordinator
+  check again, for every request, that a repository profile names the common directory that their worktree resolves
+  to; writer admission binds the exact profile digest.
+
+Limit: coordinator-side checks cannot compute the account-bound name of a worktree profile. A worktree profile that is
+created while a request runs is seen by the next client request, which then reports `stale` or `unauthorized`.
 
 ## Budgets and pressure
 
