@@ -748,6 +748,23 @@ function readGroupMember(pid: number): Member {
     lib.close();
   }
 }
+/** True only when the kernel no longer has the PID: a reaped member, not an unreadable or foreign one. */
+function memberGone(pid: number): boolean {
+  if (runtimeCurrentPlatform() === 'linux') {
+    try {
+      fs.lstatSync(`/proc/${pid}`);
+      return false;
+    } catch (error) {
+      return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
+    }
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return isMissing(error);
+  }
+}
 function listGroup(group: number): readonly Member[] | undefined {
   if (runtimeCurrentPlatform() === 'linux') {
     const names = fs.readdirSync('/proc');
@@ -760,14 +777,9 @@ function listGroup(group: number): readonly Member[] | undefined {
             end = Option.getOrElse(EffectString.lastIndexOf(')')(value), () => -1),
             fields = EffectString.split(EffectString.trim(EffectString.slice(end + 2)(value)), /\s+/u);
           if (Number(fields[2]) === group) members.push(readGroupMember(Number(name)));
-        } catch (error) {
-          if (!(
-            typeof error === 'object' &&
-            error !== null &&
-            'code' in error &&
-            (error.code === 'ENOENT' || error.code === 'ESRCH')
-          ))
-            return undefined;
+        } catch {
+          // A member can be reaped between the listing and its identity read. It has then left the group.
+          if (!memberGone(Number(name))) return undefined;
         }
     return members;
   }
@@ -787,7 +799,7 @@ function listGroup(group: number): readonly Member[] | undefined {
           if (member.group !== group) return undefined;
           members.push(member);
         } catch {
-          return undefined;
+          if (!memberGone(pid)) return undefined;
         }
       }
     return members;
