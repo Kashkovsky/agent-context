@@ -14,7 +14,11 @@ export type CodeGraphAnalysisStore = Pick<CodeGraphStoreShape, 'loadEdgePage' | 
   Partial<
     Pick<
       CodeGraphStoreShape,
-      'loadAnalysisEdgeAggregatePage' | 'loadAnalysisSummary' | 'loadAnalysisSymbolAggregatePage'
+      | 'loadAnalysisDegreeRankedSymbols'
+      | 'loadAnalysisEdgeAggregatePage'
+      | 'loadAnalysisEdgeSamplePage'
+      | 'loadAnalysisSummary'
+      | 'loadAnalysisSymbolAggregatePage'
     >
   >;
 

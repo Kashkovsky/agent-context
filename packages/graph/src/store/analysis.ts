@@ -6,6 +6,7 @@ import {compareCodeUnits} from '../ordering.js';
 import {
   type CodeGraphAnalysisEdgeAggregate,
   type CodeGraphAnalysisEdgeAggregatePage,
+  type CodeGraphAnalysisRankedSymbol,
   type CodeGraphAnalysisSummary,
   type CodeGraphAnalysisSymbolAggregate,
   type CodeGraphAnalysisSymbolAggregatePage,
@@ -13,10 +14,16 @@ import {
 } from './models.js';
 import {configureConnection} from './session.js';
 import {type CodeGraphEdge, type CodeGraphProvenance} from '../types.js';
-import {effectiveSnapshotParameters, effectiveSymbolsCte, selectBaseSnapshotId} from './query/core.js';
-import {type SymbolRow} from './internal_models.js';
-import {boundedAggregatePageLimit, boundedPageLimit} from './utilities.js';
-import {symbolFromRow} from './rows.js';
+import {
+  codeGraphSymbolsByIdsQueryStatement,
+  effectiveEdgesCte,
+  effectiveSnapshotParameters,
+  effectiveSymbolsCte,
+  selectBaseSnapshotId,
+} from './query/core.js';
+import {type EdgeRow, type SymbolRow} from './internal_models.js';
+import {boundedAggregatePageLimit, boundedPageLimit, chunk} from './utilities.js';
+import {edgeFromRow, symbolFromRow} from './rows.js';
 import {type CodeGraphSqlQueryStatement} from './visualization_sql.js';
 
 const selectSymbolPage = Effect.fn('codeGraph.selectSymbolPage')(function* (
@@ -395,6 +402,116 @@ export function codeGraphAnalysisEdgeAggregatePageStatement(
   };
 }
 
+/**
+ * Rank effective symbols by incoming relationship rows (fan-in), highest first,
+ * ties by id. A plain snapshot groups the covering target index; an overlay
+ * snapshot ranks the effective edge set so shadowed and deleted base rows do
+ * not count. Fan-in is the blast-radius measure hubs report, and one indexed
+ * pass keeps the rank inside the interactive budget on multi-million-edge graphs.
+ */
+export function codeGraphAnalysisDegreeRankStatement(
+  snapshotId: string,
+  baseSnapshotId: string | undefined,
+  limit: number,
+): CodeGraphSqlQueryStatement {
+  const boundedLimit = Number.isSafeInteger(limit) ? Math.max(0, limit) : 0;
+  if (baseSnapshotId === undefined) {
+    return {
+      parameters: [snapshotId, boundedLimit],
+      text: `SELECT target_id AS id, COUNT(*) AS degree
+        FROM edges
+        WHERE snapshot_id = ? AND target_id IS NOT NULL
+        GROUP BY target_id
+        ORDER BY degree DESC, id
+        LIMIT ?`,
+    };
+  }
+  return {
+    parameters: [...effectiveSnapshotParameters(snapshotId, baseSnapshotId), boundedLimit],
+    text: `${effectiveEdgesCte()}
+      SELECT target_id AS id, COUNT(*) AS degree
+      FROM effective_edges
+      WHERE target_id IS NOT NULL
+      GROUP BY target_id
+      ORDER BY degree DESC, id
+      LIMIT ?`,
+  };
+}
+
+const selectAnalysisDegreeRankedSymbols = Effect.fn('codeGraph.selectAnalysisDegreeRankedSymbols')(function* (
+  snapshotId: string,
+  limit: number,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* configureConnection(sql);
+  const baseSnapshotId = yield* selectBaseSnapshotId(sql, snapshotId);
+  const ranking = codeGraphAnalysisDegreeRankStatement(snapshotId, baseSnapshotId, limit);
+  const ranked = yield* sql.unsafe<{readonly degree: number; readonly id: string}>(ranking.text, ranking.parameters);
+  const rankedIds = EffectArray.map(ranked, row => row.id);
+  const symbolsById = new Map<string, SymbolRow>();
+  for (const ids of chunk(rankedIds, 400)) {
+    const statement = codeGraphSymbolsByIdsQueryStatement(snapshotId, baseSnapshotId, ids);
+    for (const row of yield* sql.unsafe<SymbolRow>(statement.text, statement.parameters)) symbolsById.set(row.id, row);
+  }
+  // Endpoint IDs without an effective symbol are dangling references; they are not nodes.
+  const symbols: CodeGraphAnalysisRankedSymbol[] = [];
+  for (const rank of ranked) {
+    const row = symbolsById.get(rank.id);
+    if (row !== undefined) symbols.push({incoming: Number(rank.degree), symbol: symbolFromRow(row)});
+  }
+  return symbols;
+});
+
+/**
+ * Build one keyset page of effective edges in primary-key order. Edge IDs are
+ * content hashes, so any prefix of this order is a uniform sample that does not
+ * favour a directory or a symbol name, and a plain snapshot reads it as one
+ * sequential range of the table.
+ */
+export function codeGraphAnalysisEdgeSamplePageStatement(
+  snapshotId: string,
+  baseSnapshotId: string | undefined,
+  cursorId: string | undefined,
+  limit: number,
+): CodeGraphSqlQueryStatement {
+  const cursorPredicate = cursorId === undefined ? '' : 'AND id > ?';
+  const cursorParameters = cursorId === undefined ? [] : [cursorId];
+  if (baseSnapshotId === undefined) {
+    return {
+      parameters: [snapshotId, ...cursorParameters, boundedPageLimit(limit)],
+      text: `SELECT * FROM edges
+        WHERE snapshot_id = ? ${cursorPredicate}
+        ORDER BY id
+        LIMIT ?`,
+    };
+  }
+  return {
+    parameters: [
+      ...effectiveSnapshotParameters(snapshotId, baseSnapshotId),
+      ...cursorParameters,
+      boundedPageLimit(limit),
+    ],
+    text: `${effectiveEdgesCte()}
+      SELECT * FROM effective_edges
+      WHERE 1 = 1 ${cursorPredicate}
+      ORDER BY id
+      LIMIT ?`,
+  };
+}
+
+const selectAnalysisEdgeSamplePage = Effect.fn('codeGraph.selectAnalysisEdgeSamplePage')(function* (
+  snapshotId: string,
+  cursorId: string | undefined,
+  limit: number,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* configureConnection(sql);
+  const baseSnapshotId = yield* selectBaseSnapshotId(sql, snapshotId);
+  const statement = codeGraphAnalysisEdgeSamplePageStatement(snapshotId, baseSnapshotId, cursorId, limit);
+  const rows = yield* sql.unsafe<EdgeRow>(statement.text, statement.parameters);
+  return EffectArray.map(rows, edgeFromRow);
+});
+
 const EMBEDDING_SYMBOL_KINDS = [
   'class',
   'document',
@@ -469,6 +586,8 @@ export {
   AnalysisEdgeAggregateRow,
   ANALYSIS_EDGE_AGGREGATE_SELECT,
   selectSymbolPage,
+  selectAnalysisDegreeRankedSymbols,
+  selectAnalysisEdgeSamplePage,
   selectAnalysisSymbolAggregatePage,
   selectAnalysisEdgeAggregatePage,
   selectEmbeddingSymbolCount,

@@ -21,6 +21,7 @@ import {
   analysisEdge,
   analysisSnapshot,
   analysisSymbol,
+  degreeRankedAnalysisStore,
   pagedAnalysisStore,
   type AnalysisPagingObservation,
 } from '../helpers/code-graph-analysis.js';
@@ -162,6 +163,82 @@ describe('code graph analysis', () => {
         outgoing: 12,
       });
       expect(result.hubThresholds.godNode).toBeGreaterThan(result.hubThresholds.hub);
+    }),
+  );
+
+  it.effect(
+    'keeps the highest fan-in nodes with exact fan-in instead of the path prefix when the node budget is smaller',
+    () =>
+      Effect.gen(function* () {
+        // Isolated fillers sort before the hub's directory, so a path prefix would retain only them.
+        const fillers = Array.from({length: 6}, (_, index) => analysisSymbol(`filler-${index}`, 'a', `a/${index}.ts`));
+        const hub = analysisSymbol('hub', 'z', 'z/hub.ts');
+        const callers = Array.from({length: 5}, (_, index) =>
+          analysisSymbol(`caller-${index}`, `z-${index}`, `z/callers/${index}.ts`),
+        );
+        const symbols = [...fillers, hub, ...callers];
+        const edges = EffectArray.map(callers, (caller, index) => analysisEdge(`call-${index}`, caller, hub));
+        const options = {
+          budget: {maxNodes: 6, pageSize: 2},
+          databasePath: '/analysis/graph.sqlite',
+          limits: {hubs: 1, relationshipGroupMembers: 8, relationshipGroups: 1},
+          minimumHubDegree: 2,
+          snapshot: analysisSnapshot(symbols, edges),
+        } as const;
+
+        const prefix = yield* analyzeCodeGraph(pagedAnalysisStore(symbols, edges), options);
+        const ranked = yield* analyzeCodeGraph(degreeRankedAnalysisStore(symbols, edges), options);
+
+        expect(prefix.hubs).toEqual([]);
+        expect(ranked.hubs).toEqual([
+          expect.objectContaining({degree: 5, incoming: 5, node: expect.objectContaining({id: 'hub'})}),
+        ]);
+        expect(ranked.relationshipGroups).toEqual([
+          expect.objectContaining({direction: 'fan-in', relationshipCount: 5}),
+        ]);
+        expect(EffectArray.map(ranked.hubs, hub => hub.node.id)).not.toContain('filler-0');
+        expect(ranked.coverage).toMatchObject({edgeMetricsComplete: true, edgesComplete: true, nodesComplete: false});
+        expect(ranked.warnings).toContainEqual(
+          expect.stringContaining('highest fan-in (whole-snapshot rank) induced subgraph'),
+        );
+      }),
+  );
+
+  it.effect('keeps documents, notices, and URLs out of hubs and surprising links', () =>
+    Effect.gen(function* () {
+      const notices = analysisSymbol('notices', undefined, 'cli/ThirdPartyNotices.txt', {
+        kind: 'document',
+        language: 'document',
+      });
+      const sections = Array.from({length: 12}, (_, index) =>
+        analysisSymbol(`section-${index}`, undefined, 'cli/ThirdPartyNotices.txt', {
+          kind: 'section',
+          language: 'document',
+        }),
+      );
+      const readme = analysisSymbol('readme', 'docs', 'docs/README.md', {kind: 'document', language: 'markdown'});
+      const service = analysisSymbol('service', 'core', 'src/core/service.ts');
+      const client = analysisSymbol('client', 'app', 'src/app/client.ts');
+      const symbols = [notices, ...sections, readme, service, client];
+      const edges = [
+        ...EffectArray.map(sections, (section, index) =>
+          analysisEdge(`notice-${index}`, notices, section, 'contains', {provenance: 'declared'}),
+        ),
+        analysisEdge('readme-documents-service', readme, service, 'documents'),
+        analysisEdge('client-calls-service', client, service),
+      ];
+
+      const result = yield* analyzeCodeGraph(pagedAnalysisStore(symbols, edges), {
+        databasePath: '/analysis/graph.sqlite',
+        limits: {hubs: 5, relationshipGroups: 5, surprisingLinks: 5},
+        minimumHubDegree: 1,
+        snapshot: analysisSnapshot(symbols, edges),
+      });
+
+      expect(result.statistics.analyzedEdgeCount).toBe(14);
+      expect(EffectArray.map(result.hubs, hub => hub.node.id)).not.toContain('notices');
+      expect(EffectArray.map(result.relationshipGroups, group => group.center.id)).not.toContain('notices');
+      expect(EffectArray.map(result.surprisingLinks, link => link.edgeId)).toEqual(['client-calls-service']);
     }),
   );
 

@@ -75,7 +75,9 @@ export {nextPersistentActivationBatchRows} from './store/activation/core.js';
 export {codeGraphPersistedEndpointValidationPageStatement} from './store/activation/persistent.js';
 export {persistentFullShardPublicationPlan} from './store/activation/persistent.js';
 export {
+  codeGraphAnalysisDegreeRankStatement,
   codeGraphAnalysisEdgeAggregatePageStatement,
+  codeGraphAnalysisEdgeSamplePageStatement,
   codeGraphAnalysisSummaryDigest,
   codeGraphAnalysisSymbolAggregatePageStatement,
 } from './store/analysis.js';

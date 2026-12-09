@@ -30,6 +30,7 @@ import type {
   CodeGraphActiveViewFence,
   CodeGraphActiveViewIdentity,
   CodeGraphAnalysisEdgeAggregatePage,
+  CodeGraphAnalysisRankedSymbol,
   CodeGraphAnalysisSummary,
   CodeGraphAnalysisSymbolAggregatePage,
   CodeGraphCheckpointImportBuildBindingResult,
@@ -423,6 +424,23 @@ export interface CodeGraphStoreShape {
     cursor: CodeGraphSymbolCursor | undefined,
     limit: number,
   ) => Effect.Effect<readonly CodeGraphSymbol[], CodeGraphStoreFailure>;
+  /**
+   * Load up to `limit` symbols ranked by whole-snapshot fan-in (incoming
+   * relationship rows, any provenance), highest first, ties by id. Symbols
+   * without incoming relationships are never ranked.
+   */
+  readonly loadAnalysisDegreeRankedSymbols: (
+    databasePath: string,
+    snapshotId: string,
+    limit: number,
+  ) => Effect.Effect<readonly CodeGraphAnalysisRankedSymbol[], CodeGraphStoreFailure>;
+  /** Load one page of effective edges in edge-id order, after `cursorId`. */
+  readonly loadAnalysisEdgeSamplePage: (
+    databasePath: string,
+    snapshotId: string,
+    cursorId: string | undefined,
+    limit: number,
+  ) => Effect.Effect<readonly CodeGraphEdge[], CodeGraphStoreFailure>;
   readonly loadAnalysisSymbolAggregatePage: (
     databasePath: string,
     snapshotId: string,
