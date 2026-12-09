@@ -125,8 +125,8 @@ export function recallReadStateWarnings(
       ? [
           {
             code: 'lexical_maintenance_unavailable' as const,
-            message: 'Background lexical maintenance could not be queued.',
-            remediation: 'Run `threadnote repair` and retry recall.',
+            message: 'Background lexical maintenance was not confirmed within the read budget.',
+            remediation: 'Recall retries it on the next read; run `threadnote repair` only if this warning repeats.',
           },
         ]
       : []),
