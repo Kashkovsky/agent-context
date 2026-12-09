@@ -6,10 +6,10 @@ import {CODE_GRAPH_NAVIGATION_FACT_VERSION, navigationProofEdgeSpan} from '../na
 import type {CodeGraphNavigationFacts, CodeGraphQueryResult, CodeGraphSpan} from '../types.js';
 
 /** The reviewed native TypeScript pack. A parser change requires renewed proof checks before admission. */
-export const NAVIGATION_PROOF_CACHE_IDENTITY = 'e3ff2d20ab4f5072978247c29e57d51d0c08af35d188664d1a476d3489c4516f';
+export const NAVIGATION_PROOF_CACHE_IDENTITY = '026744d7d126a746074ee065a283d1312fe8d4a88e611548ed64c5d6110f8939';
 /** The reviewed bundled TypeScript 5.9.3 pack. Its facts have separate provenance from the native pack. */
 export const BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY =
-  '938a4bf32327bc4cd1a7795b9cdb16e99af4fcf7012c462be4eb8aa31c169845';
+  '49a99a0a307763a5c305c18479703bec9a12c53071440f3d2b3e42e7d9d88a73';
 /** The Python pack identity that carries open-write proofs; any Python pack policy change must update it. */
 export const PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY =
   '251dbdfeb2be61866dd96d03c0aaf5334b8aece9bb6c0231fc00cc46d4771211';

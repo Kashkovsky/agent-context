@@ -1,9 +1,12 @@
 import {createNavigationFactCollector} from './navigation_facts.js';
+import * as Namespaces from './extractor_namespaces.js';
 import {
   collectLocalBindings,
   declarationKind,
   expressionName,
   hasExportModifier,
+  importBindingTarget,
+  parseImportBindingTarget,
   isTypeScriptCallableImplementation,
   leadingDocumentation,
   propertyName,
@@ -402,20 +405,21 @@ function referenceForLegacyEdge(
           referenceForEdge(
             edge,
             'typescript',
-            typescriptReferenceLookupTiersForTargets(
-              factsByPath === undefined
-                ? [{name: imported.imported, path: targetPath}]
-                : transitiveTypeScriptReexportTargets(
-                    targetPath,
-                    imported.imported,
-                    factsByPath,
-                    existingPaths,
-                    packages,
-                    aliases,
-                    cache,
-                  ),
-              edge.relation,
-              arity,
+            Namespaces.namespaceMemberLookupTiers(
+              imported.imported,
+              name =>
+                factsByPath === undefined
+                  ? [{name, path: targetPath}]
+                  : transitiveTypeScriptReexportTargets(
+                      targetPath,
+                      name,
+                      factsByPath,
+                      existingPaths,
+                      packages,
+                      aliases,
+                      cache,
+                    ),
+              targets => typescriptReferenceLookupTiersForTargets(targets, edge.relation, arity),
             ),
             {arity, exportedOnly: true},
           ),
@@ -423,7 +427,8 @@ function referenceForLegacyEdge(
   }
   if (
     Effect.pipe(edge.targetName, EffectString.startsWith('this.')) ||
-    Effect.pipe(edge.targetName, EffectString.includes('.'))
+    (Effect.pipe(edge.targetName, EffectString.includes('.')) &&
+      !Namespaces.isLocalQualifiedHeritageTarget(edge.relation, edge.targetName))
   )
     return [];
   return [
@@ -481,8 +486,8 @@ function typescriptReferenceLookupTiersForTargets(
   relation: CodeGraphRelation,
   arity?: number,
 ): readonly (readonly string[])[] {
-  const perTarget = EffectArray.map(targets, target =>
-    typescriptReferenceLookupTiers(target.path, target.name, 'name', relation, arity),
+  const perTarget = EffectArray.map(targets, ({name, path}) =>
+    typescriptReferenceLookupTiers(path, name, Namespaces.memberLookupScope(name), relation, arity),
   );
   const tierCount = Math.max(0, ...EffectArray.map(perTarget, tiers => tiers.length));
   return EffectArray.filter(
@@ -647,6 +652,7 @@ function extractTypeScript(
   };
   facts.symbols.push(moduleSymbol);
   const declarationStack: CodeGraphSymbol[] = [moduleSymbol];
+  const namespaces: string[] = [];
   const declarationByNode = new Map<ts.Node, CodeGraphSymbol>([[sourceFile, moduleSymbol]]);
   const surfaceOnly = content.length > TYPESCRIPT_FULL_TRAVERSAL_CHARACTER_LIMIT;
   const localBindings = surfaceOnly
@@ -673,7 +679,9 @@ function extractTypeScript(
 
   const visit = (node: ts.Node): void => {
     navigation?.observe(node);
-    const declaration = declarationForNode(node, sourceFile, context, declarationStack, symbolIdentities);
+    const namespace = declarationStack.length === 1 ? Namespaces.namespaceDeclarationName(compiler, node) : undefined;
+    if (namespace) namespaces.push(namespace);
+    const declaration = declarationForNode(node, sourceFile, context, declarationStack, symbolIdentities, namespaces);
     let pushed = false;
     if (declaration) {
       facts.symbols.push(declaration);
@@ -771,6 +779,7 @@ function extractTypeScript(
     if (surfaceOnly || dynamicRelationshipsBounded) forEachTypeScriptStructuralChild(node, visit);
     else node.forEachChild(visit);
     if (pushed) declarationStack.pop();
+    if (namespace) namespaces.pop();
   };
   sourceFile.forEachChild(visit);
 
@@ -819,7 +828,9 @@ function declarationForNode(
   context: ExtractionContext,
   stack: readonly CodeGraphSymbol[],
   identities: SymbolIdentityAllocator,
+  namespaces: readonly string[],
 ): CodeGraphSymbol | undefined {
+  const qualify = (name: string) => Namespaces.qualifyDeclarationName(stack, namespaces, name);
   if (declarationKinds.has(node.kind)) {
     const nameNode = namedDeclarationName(node);
     if (!nameNode) return undefined;
@@ -828,7 +839,7 @@ function declarationForNode(
       sourceFile,
       declarationKind(compiler, node),
       nameNode.text,
-      qualify(stack, nameNode.text),
+      qualify(nameNode.text),
       hasExportModifier(compiler, node),
       node,
       identities,
@@ -840,7 +851,7 @@ function declarationForNode(
       sourceFile,
       'variable',
       node.name.text,
-      qualify(stack, node.name.text),
+      qualify(node.name.text),
       hasExportModifier(compiler, node.parent.parent),
       node,
       identities,
@@ -855,7 +866,7 @@ function declarationForNode(
   ) {
     const name = propertyName(compiler, node.name);
     if (!name) return undefined;
-    return makeSymbol(context, sourceFile, 'method', name, qualify(stack, name), false, node, identities);
+    return makeSymbol(context, sourceFile, 'method', name, qualify(name), false, node, identities);
   }
   if (compiler.isConstructorDeclaration(node)) {
     return makeSymbol(
@@ -863,7 +874,7 @@ function declarationForNode(
       sourceFile,
       'constructor',
       'constructor',
-      qualify(stack, 'constructor'),
+      qualify('constructor'),
       false,
       node,
       identities,
@@ -1205,24 +1216,37 @@ function resolveSourceRelationshipTarget(
   }
   const imported = imports?.get(edge.targetName) ?? namespaceMemberImport(edge.relation, edge.targetName, imports);
   if (imported && imported.imported !== '*') {
-    return resolveImportedSymbol(
-      edge.evidencePath,
-      {...imported, local: edge.targetName},
-      byPathAndName,
-      factsByPath,
-      existingPaths,
-      packages,
-      aliases,
-      cache,
-      {arity, relation: edge.relation},
+    const options = {arity, relation: edge.relation};
+    return (
+      Namespaces.qualifiedNamespaceMember(
+        resolveModulePath(edge.evidencePath, imported.specifier, existingPaths, packages, aliases, cache),
+        imported.imported,
+        byPathAndName,
+        candidates => selectTypeScriptCallableCandidate(candidates, options),
+      ) ??
+      resolveImportedSymbol(
+        edge.evidencePath,
+        {...imported, imported: Namespaces.finalNameSegment(imported.imported), local: edge.targetName},
+        byPathAndName,
+        factsByPath,
+        existingPaths,
+        packages,
+        aliases,
+        cache,
+        options,
+      )
     );
   }
   if (Effect.pipe(edge.targetName, EffectString.startsWith('this.'))) return undefined;
   const localName = edge.targetName;
-  if (Effect.pipe(localName, EffectString.includes('.'))) return undefined;
+  if (
+    Effect.pipe(localName, EffectString.includes('.')) &&
+    !Namespaces.isLocalQualifiedHeritageTarget(edge.relation, localName)
+  )
+    return undefined;
   return selectTypeScriptCallableCandidate(
     EffectArray.filter(
-      byPathAndName.get(`${edge.evidencePath}\0${localName}`) ?? [],
+      byPathAndName.get(`${edge.evidencePath}\0${Namespaces.finalNameSegment(localName)}`) ?? [],
       symbol => symbol.qualifiedName === localName,
     ) ?? [],
     {arity, relation: edge.relation},
@@ -1323,26 +1347,6 @@ function resolveImportedSymbol(
   }
   if (visited.size === 0) cache.importedSymbols.set(cacheKey, Option.none());
   return undefined;
-}
-
-function importBindingTarget(specifier: string, imported: string, local: string): string {
-  return `import:${encodeURIComponent(specifier)}:${encodeURIComponent(imported)}:${encodeURIComponent(local)}`;
-}
-
-function parseImportBindingTarget(
-  value: string,
-): {readonly imported: string; readonly local: string; readonly specifier: string} | undefined {
-  const match = /^import:([^:]*):([^:]*):([^:]*)$/.exec(value);
-  if (!match) return undefined;
-  try {
-    return {
-      imported: decodeURIComponent(match[2]),
-      local: decodeURIComponent(match[3]),
-      specifier: decodeURIComponent(match[1]),
-    };
-  } catch {
-    return undefined;
-  }
 }
 
 function resolveModuleTarget(
@@ -1923,13 +1927,6 @@ function edgeId(
     ),
     EffectString.slice(0, 32),
   )}`;
-}
-
-function qualify(stack: readonly CodeGraphSymbol[], name: string): string {
-  const parent = stack.at(-1);
-  return parent?.kind === 'module'
-    ? name
-    : Effect.pipe(`${parent?.qualifiedName ?? ''}.${name}`, EffectString.replace(/^\./, ''));
 }
 
 function moduleCandidates(base: string): readonly string[] {
