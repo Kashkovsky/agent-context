@@ -48,6 +48,7 @@ import {
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 import {skipWithoutNativeTypeScript} from '@threadnote/graph/test/helpers/native-typescript-session';
+import {semanticSetupGap} from '../../src/semantic/host_catalog.js';
 type TextContent = Extract<
   CallToolResult['content'][number],
   {
@@ -284,7 +285,7 @@ const WORKFLOW_TASK_MUTATING_TOOL_MAX_BYTES = {
   workflow_task_author: 3_200,
   workflow_task_start: 3_200,
   workflow_task_compact_start: 2_500,
-  workflow_task_compact_expand: 2_300,
+  workflow_task_compact_expand: 6_100,
   workflow_task_compact_confirm: 2_500,
   workflow_task_work: 1_800,
   workflow_task_control: 2_400,
@@ -736,7 +737,7 @@ describe('Threadnote MCP toolsets', () => {
       expect(JSON.parse(text)).toMatchObject({
         version: 1,
         status: 'unsupported',
-        reason: 'Kotlin remains deferred',
+        reason: semanticSetupGap('kotlin'),
         evidence: null,
       });
       const dual = await client.callTool({name: 'semantic_query', arguments: {request, responseFormat: 'dual'}});
@@ -1107,7 +1108,10 @@ describe('Threadnote MCP toolsets', () => {
         // for #1106 (65,200 -> 67,100): baseline 65,250 -> 67,150 and whole catalog 70,192 -> 72,092.
         // The NAV04 navigate mode raises the baseline to 67,400, and main's +200 raise for #1196 (67,100 -> 67,300)
         // raises the baseline to 67,600; the whole-catalog bound is unchanged.
-        expect(baselineCatalogBytes).toBeLessThanOrEqual(67_600);
+        // workflow_task_compact_expand now advertises the complete strict plan business schema that the runtime
+        // decodes, instead of a phase and decision preflight shape: +4,150 on both caps (67,600 -> 71,750 and
+        // 72,092 -> 76,242).
+        expect(baselineCatalogBytes).toBeLessThanOrEqual(71_750);
         const snapshotBytes = Buffer.byteLength(JSON.stringify(workflowTaskSnapshot));
         const sameLabelBranchBytes = snapshotBytes - Buffer.byteLength(JSON.stringify(baselineSnapshot));
         expect(sameLabelBranchBytes).toBeGreaterThan(0);
@@ -1115,14 +1119,14 @@ describe('Threadnote MCP toolsets', () => {
         // The unchanged 2,500-byte full snapshot guard above bounds this exact delta, including its comma.
         // Each added semantic descriptor contributes one comma to the nonempty compact JSON array.
         const composedCatalogLimit =
-          67_600 +
+          71_750 +
           sameLabelBranchBytes +
           EffectArray.reduce(semanticDescriptorBudgets, 0, (total, [, maximum]) => total + maximum) +
           semanticDescriptorBudgets.length;
         const fullCatalogBytes = Buffer.byteLength(JSON.stringify(tools.tools));
         expect(fullCatalogBytes).toBeLessThanOrEqual(composedCatalogLimit);
         // Published D57 already includes this branch and retains the stronger whole-catalog bound.
-        expect(fullCatalogBytes).toBeLessThanOrEqual(72_092);
+        expect(fullCatalogBytes).toBeLessThanOrEqual(76_242);
         process.stdout.write(
           `MCP_CATALOG_COMPOSITION ${JSON.stringify({baselineCatalogBytes, sameLabelBranchBytes, snapshotBytes, composedCatalogLimit, fullCatalogBytes})}\n`,
         );
@@ -5743,14 +5747,18 @@ describe('Threadnote MCP toolsets', () => {
           client.callTool({arguments: {uri}, name: 'read_context'}),
           client.callTool({arguments: {uri}, name: 'read'}),
         ]);
-        expect(aliasRead.content).toEqual(primaryRead.content);
-        expect(primaryRead.structuredContent).toBeUndefined();
+        const isWarning = (block: TextContent) => Effect.pipe(block.text, EffectString.startsWith('Warning: '));
         const warningBlocks = (read: typeof primaryRead) =>
           EffectArray.flatMap(textContents(read.content), block =>
-            Effect.pipe(block.text, EffectString.startsWith('Warning: '))
-              ? [Effect.pipe(block.text, EffectString.slice(9))]
-              : [],
+            isWarning(block) ? [Effect.pipe(block.text, EffectString.slice(9))] : [],
           );
+        // Both reads write one sync demand file under a short bounded lock wait, so the read that loses the lock can
+        // report "not confirmed" while the other reports "queued". The warnings are checked below; the memory must match.
+        expect(aliasRead.content).toHaveLength(primaryRead.content.length);
+        expect(EffectArray.filter(textContents(aliasRead.content), block => !isWarning(block))).toEqual(
+          EffectArray.filter(textContents(primaryRead.content), block => !isWarning(block)),
+        );
+        expect(primaryRead.structuredContent).toBeUndefined();
         for (const warnings of [warningBlocks(primaryRead), warningBlocks(aliasRead)]) {
           expect(warnings.length).toBeGreaterThan(0);
           expect(
