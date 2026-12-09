@@ -5743,14 +5743,18 @@ describe('Threadnote MCP toolsets', () => {
           client.callTool({arguments: {uri}, name: 'read_context'}),
           client.callTool({arguments: {uri}, name: 'read'}),
         ]);
-        expect(aliasRead.content).toEqual(primaryRead.content);
-        expect(primaryRead.structuredContent).toBeUndefined();
+        const isWarning = (block: TextContent) => Effect.pipe(block.text, EffectString.startsWith('Warning: '));
         const warningBlocks = (read: typeof primaryRead) =>
           EffectArray.flatMap(textContents(read.content), block =>
-            Effect.pipe(block.text, EffectString.startsWith('Warning: '))
-              ? [Effect.pipe(block.text, EffectString.slice(9))]
-              : [],
+            isWarning(block) ? [Effect.pipe(block.text, EffectString.slice(9))] : [],
           );
+        // Each concurrent read bounds its own sync enqueue at 100 ms, so one read can report "not confirmed"
+        // while the other reports "queued". The warnings are checked below; the projected memory must match.
+        expect(aliasRead.content).toHaveLength(primaryRead.content.length);
+        expect(EffectArray.filter(textContents(aliasRead.content), block => !isWarning(block))).toEqual(
+          EffectArray.filter(textContents(primaryRead.content), block => !isWarning(block)),
+        );
+        expect(primaryRead.structuredContent).toBeUndefined();
         for (const warnings of [warningBlocks(primaryRead), warningBlocks(aliasRead)]) {
           expect(warnings.length).toBeGreaterThan(0);
           expect(
