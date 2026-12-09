@@ -24,9 +24,16 @@ import {TreeSitterRuntime} from '@threadnote/graph/tree_sitter/runtime';
 import {CodeGraphEmbeddingIndex} from '@threadnote/graph/embedding';
 import {CodeGraphObservability, CodeGraphProcessActivity} from '@threadnote/graph/runtime_ports';
 import {codeGraphLayout} from '@threadnote/graph/layout';
-import {discoverCodeGraphTask, type TaskDiscoveryBudget} from '@threadnote/graph/query/task_discovery';
+import {
+  discoverCodeGraphTask,
+  rankTaskPostings,
+  taskDiscoveryTerms,
+  type TaskDiscoveryBudget,
+  type TaskPosting,
+} from '@threadnote/graph/query/task_discovery';
 import {BODY_DISCOVERY_PREFIX} from '@threadnote/graph/languages/body_discovery';
 import {
+  taskCooccurrenceV2Statement,
   taskPostingStatement,
   taskPostingV2Statement,
   taskExpansionStatement,
@@ -1480,6 +1487,109 @@ plainIt('seeks a saturated V2 shared group and coalesces owner collisions before
     );
     expect(invalid).toHaveLength(1);
     expect(invalid[0]).toMatchObject({id: null, weight: null, row_valid: 0});
+  } finally {
+    db.close();
+  }
+});
+
+plainIt('reads rare task terms first and ranks owners by co-occurring task terms within the posting bound', () => {
+  const db = new Database(':memory:');
+  try {
+    db.exec(`CREATE TABLE snapshots(id TEXT PRIMARY KEY);
+      CREATE TABLE symbols(snapshot_id TEXT,id TEXT,path TEXT,content_hash TEXT,package_name TEXT,PRIMARY KEY(snapshot_id,id));
+      CREATE TABLE snapshot_files(snapshot_id TEXT,path TEXT,content_hash TEXT,PRIMARY KEY(snapshot_id,path));
+      CREATE TABLE snapshot_symbol_deletions(snapshot_id TEXT,symbol_id TEXT,PRIMARY KEY(snapshot_id,symbol_id));
+      CREATE TABLE snapshot_file_deletions(snapshot_id TEXT,path TEXT,PRIMARY KEY(snapshot_id,path));`);
+    for (const table of EffectArray.filter(PERSISTENT_EXTENSION_TABLES, table =>
+      EffectString.startsWith('lexical_')(table.name),
+    ))
+      db.exec(table.createSql);
+    const snapshot = 'cooccurrence-lx2';
+    // `editor` is frequent and its files come first in path order; `limit` is rare. Only one `limit` file also
+    // names the other task terms. A path-ordered read would fill the bound with `editor` owners.
+    const files = [
+      ...Array.from({length: 40}, (_, i) => ({
+        path: `src/a${EffectString.padStart(2, '0')(String(i))}/editor.ts`,
+        names: [`editorPart${i}`, `editorWidget${i}`, `groupEditor${i}`],
+      })),
+      {path: 'src/z/retry.ts', names: ['limitRetries']},
+      {path: 'src/z/tabs.ts', names: ['editorTabsLimit', 'tabsGroupLimit']},
+    ];
+    const symbols = EffectArray.flatMap(files, (file, fileIndex) =>
+      EffectArray.map(file.names, (name, index) => ({
+        id: 'cgs_' + EffectString.padStart(32, '0')((fileIndex * 8 + index).toString(16)),
+        path: file.path,
+        contentHash: sha256HexSync(file.path),
+        language: 'typescript',
+        kind: 'function',
+        name,
+        qualifiedName: name,
+        packageName: '@scope/pkg',
+        exported: true,
+        span: {line: index + 1, column: 1, endLine: index + 1, endColumn: 2},
+      })),
+    );
+    const projection = projectLexicalSymbols(symbols);
+    db.query('INSERT INTO snapshots VALUES(?)').run(snapshot);
+    db.query('INSERT INTO lexical_compact_snapshots(snapshot_key,snapshot_id) VALUES(1,?)').run(snapshot);
+    for (const [i, term] of projection.terms.entries())
+      db.query('INSERT INTO lexical_compact_terms VALUES(?,?,?)').run(i + 1, 1, term);
+    for (const member of projection.members)
+      db.query('INSERT INTO lexical_v2_members VALUES(?,?,?,?)').run(
+        1,
+        member.scopeOrdinal,
+        member.memberOrdinal,
+        member.symbolId,
+      );
+    for (const owner of projection.owners)
+      db.query('INSERT INTO lexical_v2_owners VALUES(?,?,?,?,?,?)').run(
+        1,
+        owner.termOrdinal + 1,
+        owner.originMask,
+        owner.scopeOrdinal,
+        owner.memberOrdinal,
+        owner.metadataWeight,
+      );
+    for (const shared of projection.shared)
+      db.query('INSERT INTO lexical_v2_shared VALUES(?,?,?)').run(1, shared.termOrdinal + 1, shared.scopeOrdinal);
+    db.query('INSERT INTO lexical_v2_formats VALUES(?,?,?,?,?,?,?,?,?)').run(
+      snapshot,
+      2,
+      projection.physicalRowCount + 3,
+      projection.logicalPostingCount,
+      projection.members.length,
+      projection.terms.length,
+      projection.scopes.length,
+      projection.owners.length,
+      projection.shared.length,
+    );
+    for (const symbol of symbols) {
+      db.query('INSERT INTO symbols VALUES(?,?,?,?,?)').run(
+        snapshot,
+        symbol.id,
+        symbol.path,
+        symbol.contentHash,
+        symbol.packageName,
+      );
+      db.query('INSERT OR IGNORE INTO snapshot_files VALUES(?,?,?)').run(snapshot, symbol.path, symbol.contentHash);
+    }
+    const terms = taskDiscoveryTerms('Add a setting that limits the number of editor tabs per group');
+    expect(terms).toContain('limit');
+    const statement = taskCooccurrenceV2Statement(snapshot, terms, 4);
+    const rows = db
+      .query<TaskPosting & {accounting_only: number}, (string | number)[]>(statement.text)
+      .all(...statement.parameters);
+    const postings = EffectArray.filter(rows, row => row.accounting_only !== 1);
+    expect(postings.length).toBeGreaterThan(0);
+    expect(postings.length).toBeLessThanOrEqual(4);
+    expect(EffectArray.every(postings, row => row.eligible === 1 && row.row_valid === 1)).toBe(true);
+    const ranked = rankTaskPostings(postings, 'metadata', {});
+    expect(EffectArray.findFirst(postings, row => row.id === ranked[0].id).pipe(EffectOption.getOrThrow).path).toBe(
+      'src/z/tabs.ts',
+    );
+    expect(EffectArray.some(postings, row => row.path !== null && EffectString.endsWith('/editor.ts')(row.path))).toBe(
+      false,
+    );
   } finally {
     db.close();
   }

@@ -7,6 +7,7 @@ import {readDeadlineRemaining, withinReadDeadline, type ReadDeadline} from '@thr
 import {BODY_DISCOVERY_PREFIX, discoveryTerms} from '../languages/body_discovery.js';
 import {withFreshCodeGraphReadTransaction} from '../store/session.js';
 import {
+  taskCooccurrenceV2Statement,
   taskExpansionStatement,
   taskPostingStatement,
   taskPostingV2Statement,
@@ -102,6 +103,28 @@ export function taskSearchQuery(task: string): string {
     );
   });
   return kept.length === 0 ? task : EffectArray.join(kept, ' ');
+}
+
+/**
+ * Lexical terms of a task: the search query's discovery terms plus the singular of a plural task word
+ * (`limits` -> `limit`, `entries` -> `entry`), because code names the thing, not the task's plural.
+ */
+export function taskDiscoveryTerms(task: string): readonly string[] {
+  const terms = EffectArray.filter(
+    discoveryTerms(taskSearchQuery(EffectString.slice(0, 4_096)(task))),
+    term => Buffer.byteLength(term, 'utf8') <= 128 && !TASK_STOP_WORDS.has(term),
+  );
+  const singulars = EffectArray.flatMap(terms, term =>
+    !/^[a-z]{4,}s$/u.test(term) || /(ss|us|is)$/u.test(term)
+      ? []
+      : /ies$/u.test(term)
+        ? [EffectString.slice(0, -3)(term) + 'y']
+        : [EffectString.slice(0, -1)(term)],
+  );
+  return [...new Set([...terms, ...EffectArray.filter(singulars, singular => !TASK_STOP_WORDS.has(singular))])].slice(
+    0,
+    32,
+  );
 }
 
 export interface TaskDiscoveryBudget {
@@ -396,10 +419,7 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
       gaps.add('task-mixed-lexical-format-unsupported');
       return;
     }
-    const terms = EffectArray.filter(
-      discoveryTerms(taskSearchQuery(EffectString.slice(0, 4_096)(input.task))),
-      term => Buffer.byteLength(term, 'utf8') <= 128 && !TASK_STOP_WORDS.has(term),
-    );
+    const terms = taskDiscoveryTerms(input.task);
     if (terms.length === 0) {
       gaps.add('task-no-terms');
       return;
@@ -426,12 +446,14 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
     }
     for (const origin of ['body', 'metadata'] as const) {
       const started = yield* Clock.monotonicTimeNanos;
-      const statement = (header.compact_current === 2 ? taskPostingV2Statement : taskPostingStatement)(
-        snapshotId,
-        base,
-        origin === 'body' ? EffectArray.map(terms, term => BODY_DISCOVERY_PREFIX + term) : terms,
-        postingLimit,
-      );
+      const keys = origin === 'body' ? EffectArray.map(terms, term => BODY_DISCOVERY_PREFIX + term) : terms;
+      // A self-contained v2 snapshot takes the ranked co-occurrence read; an overlay keeps the merged cursor.
+      const statement =
+        header.compact_current !== 2
+          ? taskPostingStatement(snapshotId, base, keys, postingLimit)
+          : base === undefined
+            ? taskCooccurrenceV2Statement(snapshotId, keys, postingLimit)
+            : taskPostingV2Statement(snapshotId, base, keys, postingLimit);
       const postings = yield* read(
         sql.unsafe<TaskPosting>(statement.text, statement.parameters),
         postingLimit * POSTING_BYTES,
