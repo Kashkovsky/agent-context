@@ -32,7 +32,8 @@ const reasons: Readonly<Record<string, string>> = {
 };
 
 /**
- * Guided setup: turns on TypeScript analysis for the current project with the compiler bundled with this release.
+ * Guided setup: turns on TypeScript analysis for the current repository (every worktree of it) or, outside Git, the
+ * current project, with the compiler bundled with this release.
  * It shows what changes and asks before it saves anything. `yes` confirms without a prompt.
  */
 export const runSemanticGuidedSetup = Effect.fn('semantic.guidedSetup')(function* <R = never>(
@@ -67,14 +68,19 @@ export const runSemanticGuidedSetup = Effect.fn('semantic.guidedSetup')(function
     ]);
   const change = 'profileChange' in preview ? preview.profileChange : undefined;
   const digest = 'profileDigest' in preview ? preview.profileDigest : undefined;
+  // One setup covers every worktree of a Git repository; a directory outside Git gets its own setup.
+  const target =
+    'profileScope' in preview && preview.profileScope === 'repository'
+      ? 'this repository and all its worktrees'
+      : 'this project';
   if (change === 'none') {
     yield* Console.log(success('TypeScript analysis is already on for this project. Nothing to change.'));
     return;
   }
   yield* Console.log(
     change === 'create'
-      ? 'This turns on TypeScript analysis for this project with the TypeScript compiler bundled with Threadnote.'
-      : 'This updates the TypeScript analysis of this project to the TypeScript compiler bundled with this Threadnote release.',
+      ? `This turns on TypeScript analysis for ${target} with the TypeScript compiler bundled with Threadnote.`
+      : `This updates the TypeScript analysis of ${target} to the TypeScript compiler bundled with this Threadnote release.`,
   );
   yield* Console.log(
     muted(
@@ -103,7 +109,7 @@ export const runSemanticGuidedSetup = Effect.fn('semantic.guidedSetup')(function
       failure(reasons[applied.state] ?? `Setup did not save the profile (${applied.state}).`),
       muted(applied.nextAction),
     ]);
-  yield* Console.log(success('TypeScript analysis is on for this project.'));
+  yield* Console.log(success(`TypeScript analysis is on for ${target}.`));
   yield* Console.log('Agents can now ask for TypeScript definitions, references and types.');
   yield* Console.log(
     muted(`After a Threadnote update, run ${command('threadnote semantic setup')} again to use the new compiler.`),

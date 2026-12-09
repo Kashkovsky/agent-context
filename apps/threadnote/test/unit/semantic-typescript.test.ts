@@ -116,7 +116,14 @@ const trustProtocolProfile = (config: RuntimeConfig, worktree: string) =>
             })(value).pipe(Effect.mapError(() => reject('invalid')));
             if (profile.worktree !== requested) return yield* reject('incompatible');
             if (!profile.enabled) return yield* reject('disabled');
-            return {home: current.agentContextHome, profile, digest: sha256HexSync(text)};
+            return {
+              home: current.agentContextHome,
+              profile,
+              digest: sha256HexSync(text),
+              scope: 'worktree' as const,
+              principal: EffectString.slice(0, -5)(semanticHostProfileName(current, requested)),
+              repository: undefined,
+            };
           }).pipe(
             Effect.mapError(error =>
               Schema.is(HostProfile.SemanticHostProfileFault)(error) ? error : reject('untrusted'),

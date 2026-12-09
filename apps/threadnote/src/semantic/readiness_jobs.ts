@@ -40,7 +40,7 @@ import {
 } from '@threadnote/platform/system';
 import {sha256FileHex} from '@threadnote/platform/digest';
 import {getThreadnoteVersion, isStandaloneThreadnoteBuild} from '@threadnote/workspace/runtime-version';
-import {SemanticHostProfile, SemanticHostProfileFault} from './host_profile.js';
+import {decodeSemanticProfileForWorktree, SemanticHostProfileFault} from './host_profile.js';
 import {semanticCatalogKey, type SemanticHostCatalog} from './host_catalog.js';
 import {readBounded, semanticTreeDigest, semanticTypeScriptProjectDigest} from './fingerprint.js';
 import {nativeTypeScriptVerificationMilliseconds} from './providers/typescript_runtime.js';
@@ -178,16 +178,12 @@ export const verifyReadinessProfile = Effect.fn('semantic.readinessProfile')(fun
   });
   yield* proof;
   const bytes = yield* readBounded(file, 16384);
-  const profile = yield* Schema.decodeEffect(Schema.fromJsonString(SemanticHostProfile), {onExcessProperty: 'error'})(
-    new TextDecoder('utf-8', {fatal: true}).decode(bytes),
+  // A repository profile applies only to a worktree that still resolves to its common Git directory.
+  const {profile} = yield* decodeSemanticProfileForWorktree(bytes, scope.worktree).pipe(
+    Effect.mapError(() => LspFault.make({code: 'rejected'})),
   );
   yield* proof;
-  if (
-    !profile.enabled ||
-    profile.worktree !== scope.worktree ||
-    sha256HexSync(bytes) !== scope.profile ||
-    semanticCatalogKey(profile.catalog) !== catalog
-  )
+  if (!profile.enabled || sha256HexSync(bytes) !== scope.profile || semanticCatalogKey(profile.catalog) !== catalog)
     return yield* LspFault.make({code: 'rejected'});
 });
 

@@ -1,3 +1,4 @@
+import {execFileSync} from 'node:child_process';
 import * as BunFileSystem from '@effect/platform-bun/BunFileSystem';
 import * as BunPath from '@effect/platform-bun/BunPath';
 import {it as effectIt} from '@effect/vitest';
@@ -15,11 +16,14 @@ import {runSemanticDoctor} from '../../src/semantic/doctor.js';
 import {runSemanticGuidedSetup} from '../../src/effect/semantic_setup_cli.js';
 import {CliOutput} from '../../src/effect/cli/output.js';
 import {
+  decodeSemanticProfileForWorktree,
   inspectSemanticHostProfile,
   semanticHostProfileName,
   SemanticHostProfileFault,
+  semanticRepositoryProfileName,
   writeSemanticHostProfile,
 } from '../../src/semantic/host_profile.js';
+import {resolveSemanticRepository} from '../../src/semantic/repository_scope.js';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {makeSemanticAdmission, semanticSessionLimits} from '../../src/semantic/coordinator.js';
@@ -274,6 +278,177 @@ describe.skipIf(!privateProfileSupported)('semantic operational inspection', () 
   );
 });
 
+/** Real Git layouts: the test fixture runs git directly, outside the layer whose executor refuses processes. */
+const git = (cwd: string, ...args: string[]) =>
+  Effect.sync(() =>
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args], {
+      cwd,
+      stdio: 'ignore',
+      env: {...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null'},
+    }),
+  );
+const repositoryFixture = Effect.gen(function* () {
+  const f = yield* fixture;
+  yield* git(f.root, 'init', '-q');
+  yield* git(f.root, 'commit', '-q', '--allow-empty', '-m', 'initial');
+  const at = (root: string) =>
+    Effect.gen(function* () {
+      const canonical = yield* f.fs.realPath(root);
+      return {root: canonical, worktree: canonicalFileUri((yield* f.path.toFileUrl(canonical)).href)};
+    });
+  const linkedWorktree = (name: string) =>
+    Effect.gen(function* () {
+      const root = f.path.join(f.path.dirname(f.root), name);
+      yield* git(f.root, 'worktree', 'add', '-q', '-b', name, root);
+      return yield* at(root);
+    });
+  // Status reads the saved catalog without verifying it, so a fixed fake pin is enough here.
+  const profile = (worktree: string, enabled = true) => ({
+    version: 1,
+    enabled,
+    worktree,
+    catalog: {
+      go: {
+        executable: '/pinned/gopls',
+        executableDigest: sha256HexSync('gopls'),
+        sdkDirectory: '/pinned/go',
+        sdkTreeDigest: sha256HexSync('go'),
+      },
+    },
+  });
+  const status = (root: string) => runSemanticDoctor(f.config, {version: 1, callerCwd: root}, 'status');
+  return {...f, at, linkedWorktree, profile, status};
+});
+
+describe.skipIf(!privateProfileSupported)('repository-scoped semantic setup', () => {
+  effectIt.effect('shares one setup with linked worktrees created later, but not with a separate clone', () =>
+    Effect.gen(function* () {
+      const f = yield* repositoryFixture;
+      yield* writeSemanticHostProfile(f.config, f.worktree, f.profile(f.worktree), undefined, 'repository');
+      const linked = yield* f.linkedWorktree('linked');
+      expect(yield* f.status(linked.root)).toMatchObject({state: 'configured', profileScope: 'repository'});
+      const main = yield* inspectSemanticHostProfile(f.config, f.worktree);
+      const inherited = yield* inspectSemanticHostProfile(f.config, linked.worktree);
+      expect(inherited).toMatchObject({scope: 'repository', principal: main.principal, digest: main.digest});
+      // The runtime scope stays the caller's worktree.
+      expect(inherited.profile.worktree).toBe(linked.worktree);
+
+      const cloneRoot = f.path.join(f.path.dirname(f.root), 'clone');
+      yield* git(f.path.dirname(f.root), 'clone', '-q', f.root, cloneRoot);
+      const clone = yield* f.at(cloneRoot);
+      expect(yield* f.status(clone.root)).toMatchObject({state: 'missing'});
+
+      // Coordinators accept the shared profile only for a worktree of the same repository.
+      const file = yield* f.fs.readFile(f.path.join(f.home, 'semantic', 'profiles', main.principal + '.json'));
+      expect((yield* decodeSemanticProfileForWorktree(file, linked.worktree)).profile.enabled).toBe(true);
+      expect(yield* decodeSemanticProfileForWorktree(file, clone.worktree).pipe(Effect.result)).toMatchObject({
+        _tag: 'Failure',
+        failure: {reason: 'incompatible'},
+      });
+    }).pipe(provideTestLayer(layer)),
+  );
+
+  effectIt.effect('does not apply the shared profile to a moved worktree or a forged Git directory', () =>
+    Effect.gen(function* () {
+      const f = yield* repositoryFixture;
+      yield* writeSemanticHostProfile(f.config, f.worktree, f.profile(f.worktree), undefined, 'repository');
+      const linked = yield* f.linkedWorktree('linked');
+      // A copy keeps the `.git` pointer, but the administrative directory still names the original worktree.
+      const copyRoot = f.path.join(f.path.dirname(f.root), 'copy');
+      yield* f.fs.makeDirectory(copyRoot);
+      yield* f.fs.copyFile(f.path.join(linked.root, '.git'), f.path.join(copyRoot, '.git'));
+      const copy = yield* f.at(copyRoot);
+      expect(yield* resolveSemanticRepository(copy.worktree)).toMatchObject({_tag: 'None'});
+      expect(yield* f.status(copy.root)).toMatchObject({state: 'missing'});
+      // A `.git` pointer to a directory that is not a real Git directory resolves to nothing.
+      const forgedRoot = f.path.join(f.path.dirname(f.root), 'forged');
+      const forgedGit = f.path.join(f.path.dirname(f.root), 'forged-git');
+      yield* f.fs.makeDirectory(forgedRoot);
+      yield* f.fs.makeDirectory(forgedGit);
+      yield* f.fs.writeFileString(f.path.join(forgedGit, 'gitdir'), f.path.join(forgedRoot, '.git') + '\n');
+      yield* f.fs.writeFileString(f.path.join(forgedGit, 'commondir'), f.path.join(f.root, '.git') + '\n');
+      yield* f.fs.writeFileString(f.path.join(forgedRoot, '.git'), 'gitdir: ' + forgedGit + '\n');
+      const forged = yield* f.at(forgedRoot);
+      expect(yield* resolveSemanticRepository(forged.worktree)).toMatchObject({_tag: 'None'});
+      expect(yield* f.status(forged.root)).toMatchObject({state: 'missing'});
+    }).pipe(provideTestLayer(layer)),
+  );
+
+  effectIt.effect('disables the shared profile from any inheriting worktree; a worktree profile wins', () =>
+    Effect.gen(function* () {
+      const f = yield* repositoryFixture;
+      yield* writeSemanticHostProfile(f.config, f.worktree, f.profile(f.worktree), undefined, 'repository');
+      const linked = yield* f.linkedWorktree('linked');
+      const other = yield* f.linkedWorktree('other');
+      // A worktree's own profile overrides the shared one, here with analysis off for that worktree only.
+      yield* writeSemanticHostProfile(f.config, other.worktree, f.profile(other.worktree, false));
+      expect(yield* f.status(other.root)).toMatchObject({state: 'disabled', profileScope: 'worktree'});
+      expect(yield* f.status(f.root)).toMatchObject({state: 'configured', profileScope: 'repository'});
+
+      const preview = yield* runSemanticDoctor(f.config, {version: 1, callerCwd: linked.root}, 'disable');
+      const digest = 'profileDigest' in preview ? preview.profileDigest : undefined;
+      expect(
+        yield* runSemanticDoctor(
+          f.config,
+          {version: 1, callerCwd: linked.root, apply: true, expectedDigest: digest},
+          'disable',
+        ),
+      ).toMatchObject({state: 'disabled', profileScope: 'repository', changed: true});
+      expect(yield* f.status(f.root)).toMatchObject({state: 'disabled', profileScope: 'repository'});
+      expect(yield* f.status(linked.root)).toMatchObject({state: 'disabled', profileScope: 'repository'});
+    }).pipe(provideTestLayer(layer)),
+  );
+
+  effectIt.effect('keeps an existing worktree profile until setup promotes it to the repository profile', () =>
+    Effect.gen(function* () {
+      const f = yield* repositoryFixture;
+      // A profile saved by an earlier release is a worktree profile; it keeps working and is not shared.
+      const legacy = yield* writeSemanticHostProfile(f.config, f.worktree, f.profile(f.worktree));
+      const linked = yield* f.linkedWorktree('linked');
+      expect(yield* f.status(f.root)).toMatchObject({state: 'configured', profileScope: 'worktree'});
+      expect(yield* f.status(linked.root)).toMatchObject({state: 'missing'});
+      // Promotion requires the observed worktree digest.
+      expect(
+        yield* writeSemanticHostProfile(f.config, f.worktree, f.profile(f.worktree), 'stale', 'repository').pipe(
+          Effect.result,
+        ),
+      ).toMatchObject({_tag: 'Failure', failure: {reason: 'incompatible'}});
+      expect(
+        yield* writeSemanticHostProfile(f.config, f.worktree, f.profile(f.worktree), legacy.digest, 'repository'),
+      ).toMatchObject({changed: true});
+      const directory = f.path.join(f.home, 'semantic', 'profiles');
+      expect(yield* f.fs.exists(f.path.join(directory, semanticHostProfileName(f.config, f.worktree)))).toBe(false);
+      const repository = yield* resolveSemanticRepository(f.worktree);
+      expect(repository._tag).toBe('Some');
+      if (repository._tag === 'Some')
+        expect(
+          yield* f.fs.exists(f.path.join(directory, semanticRepositoryProfileName(f.config, repository.value))),
+        ).toBe(true);
+      expect(yield* f.status(f.root)).toMatchObject({state: 'configured', profileScope: 'repository'});
+      expect(yield* f.status(linked.root)).toMatchObject({state: 'configured', profileScope: 'repository'});
+    }).pipe(provideTestLayer(layer)),
+  );
+
+  native(effectIt.effect)('guided setup from a linked worktree turns analysis on for the whole repository', () =>
+    Effect.gen(function* () {
+      const f = yield* repositoryFixture;
+      const bundled = Effect.succeedSome(yield* nativeTypeScriptTestCandidate());
+      const linked = yield* f.linkedWorktree('linked');
+      const typescript = {version: 1, callerCwd: linked.root, language: 'typescript'};
+      const preview = yield* runSemanticDoctor(f.config, typescript, 'setup', bundled);
+      expect(preview).toMatchObject({state: 'preview', profileChange: 'create', profileScope: 'repository'});
+      expect(yield* runSemanticDoctor(f.config, {...typescript, apply: true}, 'setup', bundled)).toMatchObject({
+        state: 'configured',
+        profileScope: 'repository',
+      });
+      const later = yield* f.linkedWorktree('later');
+      expect(yield* runSemanticDoctor(f.config, {version: 1, callerCwd: later.root}, 'status')).toMatchObject({
+        state: 'configured',
+        profileScope: 'repository',
+      });
+    }).pipe(provideTestLayer(layer), TestClock.withLive),
+  );
+});
 describe('semantic private profile proof', () => {
   effectIt.effect.skipIf(privateProfileSupported || Native.runtimePlatform === 'win32')(
     'refuses real unsupported-host private proof without creating or rewriting profile state',
