@@ -135,7 +135,7 @@ export const agentIntegrationDocsSection: DocsSection = {
         {type: 'heading', text: 'Set up and manage the skills'},
         {
           type: 'paragraph',
-          text: 'Standard setup installs the skills on supported agents. The Threadnote executable runs the workflows without Python. Planning needs Git, ripgrep, and your agent’s Threadnote integration. Pull request operations also need the GitHub CLI (`gh`) and repository access.',
+          text: 'Standard setup installs the skills on supported agents. The Threadnote executable runs the workflows without Python. Planning needs Git and your agent’s Threadnote integration. Pull request operations also need the GitHub CLI (`gh`) and repository access.',
         },
         {
           type: 'paragraph',
