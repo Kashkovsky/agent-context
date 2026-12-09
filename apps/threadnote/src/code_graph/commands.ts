@@ -1,7 +1,6 @@
 import {SecureRandom} from 'effect/crypto';
-import {Array as EffectArray} from 'effect';
 import {CODE_GRAPH_RELATIONS, parseCodeGraphRelationList} from '@threadnote/graph/fact/validation';
-import {Clock, Console, Effect, FileSystem, Option, Path, Schema} from 'effect';
+import {Array as EffectArray, Clock, Console, Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {startProgress, withProgressLine} from '../cli_ui.js';
 import {writeFinalCliOutput} from '../effect/cli/output.js';
 import {readExclusiveFileLockOwner} from '@threadnote/platform/file/lock';
@@ -1207,7 +1206,6 @@ export const runCodeGraphInspect = Effect.fn('codeGraph.command.inspect')(functi
       readonly readTimeoutMilliseconds?: number;
       readonly budgetTokens?: number;
       readonly cursor?: string;
-      /** Comma-separated relation types for graph neighbors. */
       readonly relation?: string;
       readonly seedQueries?: readonly string[];
       readonly workset?: string;
