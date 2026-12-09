@@ -318,7 +318,14 @@ export function selectProjectIncrementalClosure(
       if (!closureResolutionDomains.has(domain)) continue;
       pathOwnershipChecks += 1;
       const owner = nearestProject(indexes, file.path);
-      if (owner.mode === 'ambiguous') return incompletePlan();
+      if (owner.mode === 'ambiguous') {
+        // A path claimed by several projects outside the closure (for example
+        // shared declaration files listed by many tsconfig projects) is owned
+        // by one of them, never by the closure. Only an ambiguity that may
+        // assign the path to a closure project leaves the closure undecided.
+        if (EffectArray.some(owner.projectIds, id => closure.has(id))) return incompletePlan();
+        continue;
+      }
       if (owner.projectId !== undefined && closure.has(owner.projectId)) {
         const project = projectsById.get(owner.projectId);
         if (
@@ -711,12 +718,12 @@ function projectPathIndexesByDomain(
 function nearestProject(
   indexes: ProjectPathIndexes,
   path: string,
-): {readonly mode: 'ambiguous' | 'unique'; readonly projectId?: string} {
-  const source = nearestPrefix(indexes.sourceRoots, path);
-  if (source !== undefined) return source.length === 1 ? {mode: 'unique', projectId: source[0]} : {mode: 'ambiguous'};
-  const root = nearestPrefix(indexes.roots, path);
-  if (root !== undefined) return root.length === 1 ? {mode: 'unique', projectId: root[0]} : {mode: 'ambiguous'};
-  return {mode: 'unique'};
+):
+  | {readonly mode: 'ambiguous'; readonly projectIds: readonly string[]}
+  | {readonly mode: 'unique'; readonly projectId?: string} {
+  const owners = nearestPrefix(indexes.sourceRoots, path) ?? nearestPrefix(indexes.roots, path);
+  if (owners === undefined) return {mode: 'unique'};
+  return owners.length === 1 ? {mode: 'unique', projectId: owners[0]} : {mode: 'ambiguous', projectIds: owners};
 }
 
 function nearestPrefix(index: ReadonlyMap<string, readonly string[]>, path: string): readonly string[] | undefined {
