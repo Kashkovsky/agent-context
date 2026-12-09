@@ -10,6 +10,8 @@ import {
   parseLocallyBoundTarget,
   groupSymbols,
   uniqueSymbol,
+  heritageTargetName,
+  namespaceMemberImport,
   relationshipExpressionName,
   spanFor,
   textSpan,
@@ -384,7 +386,7 @@ function referenceForLegacyEdge(
   if (!['calls', 'constructs', 'exports', 'extends', 'implements', 'overrides', 'references'].includes(edge.relation)) {
     return [];
   }
-  const imported = imports?.get(edge.targetName);
+  const imported = imports?.get(edge.targetName) ?? namespaceMemberImport(edge.relation, edge.targetName, imports);
   if (imported && imported.imported !== '*' && imported.imported !== 'default') {
     const targetPath = resolveModulePath(
       edge.evidencePath,
@@ -721,6 +723,15 @@ function extractTypeScript(
         );
       }
     } else if (
+      compiler.isImportEqualsDeclaration(node) &&
+      compiler.isExternalModuleReference(node.moduleReference) &&
+      compiler.isStringLiteralLikeNode(node.moduleReference.expression)
+    ) {
+      const specifier = node.moduleReference.expression.text;
+      addUnresolvedEdge(facts, context, node, owner, specifier, 'imports', 'syntactic');
+      const binding = importBindingTarget(specifier, '*', node.name.text);
+      addUnresolvedEdge(facts, context, node.name, owner, binding, 'imports', 'syntactic');
+    } else if (
       compiler.isExportDeclaration(node) &&
       node.moduleSpecifier &&
       compiler.isStringLiteralLikeNode(node.moduleSpecifier)
@@ -749,11 +760,7 @@ function extractTypeScript(
       const relation: CodeGraphRelation =
         node.token === compiler.SyntaxKind.ImplementsKeyword ? 'implements' : 'extends';
       for (const type of node.types) {
-        const target = compiler.isExpressionWithTypeArguments(type)
-          ? relationshipExpressionName(compiler, type.expression, localBindings)
-          : compiler.isIdentifier(type.typeName)
-            ? relationshipExpressionName(compiler, type.typeName, localBindings)
-            : `${compiler.isIdentifier(type.typeName.left) ? type.typeName.left.text : 'property'}.${type.typeName.right.text}`;
+        const target = heritageTargetName(compiler, type, localBindings);
         if (target) addUnresolvedEdge(facts, context, type, owner, target, relation, 'syntactic');
       }
     } else if (compiler.isExportAssignment(node)) {
@@ -1196,7 +1203,7 @@ function resolveSourceRelationshipTarget(
   if (!['calls', 'constructs', 'exports', 'extends', 'implements', 'overrides', 'references'].includes(edge.relation)) {
     return undefined;
   }
-  const imported = imports?.get(edge.targetName);
+  const imported = imports?.get(edge.targetName) ?? namespaceMemberImport(edge.relation, edge.targetName, imports);
   if (imported && imported.imported !== '*') {
     return resolveImportedSymbol(
       edge.evidencePath,
