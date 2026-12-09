@@ -78,6 +78,11 @@ export interface CodeGraphStatusOptions {
     project?: CodeGraphQueryScope['project'],
   ) => Effect.Effect<void, unknown>;
   readonly observeWorktree?: boolean;
+  /**
+   * @internal Skip the worktree observation when the ready full-repository snapshot has more files than this.
+   * Freshness is then `deferred` (or `stale` when the commit or runtime differs), never `current`.
+   */
+  readonly worktreeObservationFileLimit?: number;
   /** @internal Structural citation fences do not depend on semantic readiness. */
   readonly observeSemantic?: boolean;
   /** @internal Evidence harnesses can isolate status work from the detached maintenance lane. */

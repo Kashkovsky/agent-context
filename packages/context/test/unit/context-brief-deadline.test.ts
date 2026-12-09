@@ -6,10 +6,11 @@ import {readDeadlineRemaining, type ReadDeadline} from '@threadnote/platform/rea
 import {
   compileContextBriefWith,
   CONTEXT_BRIEF_CITATION_VALIDATION_RESERVE_MILLISECONDS,
+  CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS,
   CONTEXT_BRIEF_READ_MILLISECONDS,
   type ContextBriefCompilerDependencies,
 } from '../../src/compiler.js';
-import {unavailableContextBriefGraphEvidence} from '../../src/graph/evidence.js';
+import {contextBriefGraphQueryDeadline, unavailableContextBriefGraphEvidence} from '../../src/graph/evidence.js';
 import {projectContextBrief} from '../../src/projector.js';
 import type {
   ContextBriefGraphEvidenceV1,
@@ -61,6 +62,68 @@ const cited = {
 };
 
 describe('Context Brief shared elapsed budgets', () => {
+  effectIt.effect('scales the graph query deadline with symbols above one million, within the maximum', () =>
+    Effect.sync(() => {
+      const base = {expiresAtNanos: 5_000_000_000n};
+      const maximum = {expiresAtNanos: 12_900_000_000n};
+      const at = (symbols: number) => contextBriefGraphQueryDeadline(base, maximum, symbols).expiresAtNanos;
+      expect(at(0)).toBe(base.expiresAtNanos);
+      expect(at(1_000_000)).toBe(base.expiresAtNanos);
+      expect(at(2_000_000)).toBe(10_000_000_000n);
+      expect(at(5_000_000)).toBe(maximum.expiresAtNanos);
+    }),
+  );
+
+  effectIt.effect('gives a scaled graph source the maximum lane and the lanes after it one citation reserve', () =>
+    Effect.gen(function* () {
+      const fence = {kind: 'repository' as const, repositoryId: 'repository', snapshotId: 'snapshot'};
+      const start = yield* Clock.monotonicTimeNanos;
+      let base: ReadDeadline | undefined;
+      let graphLane: ReadDeadline | undefined;
+      let citationDeadline: ReadDeadline | undefined;
+      let logical: ContextBriefLogicalResultV1 | undefined;
+      const fiber = yield* compileContextBriefWith(
+        {
+          scaledGraphDeadline: true,
+          graphEvidence: (_plan, budget) =>
+            Effect.gen(function* () {
+              base = budget?.baseDeadline;
+              graphLane = budget?.deadline;
+              if (budget) budget.statusObserved = true;
+              // A large ready graph that the source allowed to query past the base deadline.
+              yield* Effect.sleep(9000);
+              return {
+                ...unavailableContextBriefGraphEvidence('graph-ready-snapshot-missing', 1),
+                citationValidationFence: fence,
+              };
+            }),
+          memoryEvidence: () => Effect.succeed(memory(cited)),
+          citationValidation: (_scope, _candidates, _fence, deadline) =>
+            Effect.sync(() => {
+              citationDeadline = deadline;
+              return [];
+            }),
+          projection: (value, budget, format) =>
+            Effect.sync(() => {
+              logical = value;
+              return projectContextBrief(value, budget, format);
+            }),
+        },
+        request,
+      ).pipe(Effect.forkScoped);
+      yield* TestClock.adjust(9000);
+      yield* Fiber.join(fiber);
+      const millis = (deadline: ReadDeadline | undefined) => Number((deadline!.expiresAtNanos - start) / 1_000_000n);
+      expect(millis(base)).toBe(CONTEXT_BRIEF_READ_MILLISECONDS);
+      expect(millis(graphLane)).toBe(
+        CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS - CONTEXT_BRIEF_CITATION_VALIDATION_RESERVE_MILLISECONDS,
+      );
+      expect(millis(citationDeadline)).toBe(9000 + CONTEXT_BRIEF_CITATION_VALIDATION_RESERVE_MILLISECONDS);
+      expect(logical?.coverage.gaps).not.toContain('graph-read-budget-exhausted');
+      expect(logical?.coverage.gaps).not.toContain('memory-citation-budget-exhausted');
+    }),
+  );
+
   effectIt.effect('shares the graph deadline with citation validation and preserves unknown proof on expiry', () =>
     Effect.gen(function* () {
       let graphDeadline: ReadDeadline | undefined;
