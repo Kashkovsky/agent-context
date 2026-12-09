@@ -44,6 +44,7 @@ import {
   readSemanticHostProfile,
   semanticHostProfileName,
   SemanticHostProfileFault,
+  semanticProfileGuidance,
 } from '../../src/semantic/host_profile.js';
 import {
   runSemanticAgentQueryWith,
@@ -850,6 +851,18 @@ describe('private semantic host profiles and the canonical application read', ()
             reason: semanticSetupGap(language),
           });
       }
+      // A malformed profile gets its own guidance before the Java gap, in readiness and queries alike.
+      yield* f.fs.writeFileString(f.profileFile, '{not json', {mode: 0o600});
+      const malformed = semanticProfileGuidance(SemanticHostProfileFault.make({reason: 'invalid'}));
+      expect(malformed).not.toBe(semanticSetupGap('java'));
+      expect(yield* runSemanticReadinessWith(host, f.config, {...start, language: 'java'})).toMatchObject({
+        status: 'unavailable',
+        reason: malformed,
+      });
+      expect(yield* runSemanticAgentQueryWith(host, f.config, java)).toMatchObject({
+        status: 'unavailable',
+        reason: malformed,
+      });
       expect(connections).toBe(0);
       // A host profile that does configure Java passes the gap check and reaches the provider binding.
       const digest = sha256HexSync('Java profile');
