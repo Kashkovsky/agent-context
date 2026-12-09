@@ -19,6 +19,7 @@ import * as Native from '@threadnote/platform/system';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {SemanticHostCatalog} from './host_catalog.js';
 import {withExclusiveFileLockLease} from '@threadnote/platform/file/lock';
+import {resolveSemanticRepository} from './repository_scope.js';
 
 /** Policy data selects a finite local operation; it is never a serialized execution capability. */
 const RestrictedJavaImportPolicy = Schema.Struct({
@@ -104,6 +105,18 @@ export const SemanticHostProfile = Schema.Struct({
   catalog: SemanticHostCatalog,
   javaImport: Schema.optional(JavaImportPolicy),
 });
+/**
+ * One consent for every linked worktree of a repository, keyed by its canonical common Git directory. It holds the
+ * provider catalog only: Java import policy binds an exact worktree and source and never enters this profile.
+ */
+export const SemanticRepositoryHostProfile = Schema.Struct({
+  version: Schema.Literal(1),
+  enabled: Schema.Boolean,
+  repository: FileUri,
+  catalog: SemanticHostCatalog,
+});
+/** Which saved profile applies: the worktree's own profile wins; otherwise its repository's profile. */
+export type SemanticHostProfileScope = 'worktree' | 'repository';
 export class SemanticHostProfileFault extends Schema.TaggedError<
   SemanticHostProfileFault,
   {readonly brand: unique symbol}
@@ -126,7 +139,7 @@ export const semanticSetupHint = 'run `threadnote semantic setup --yes` from the
 export const semanticDoctorHint =
   'Run `threadnote semantic doctor` with version:1 JSON and this worktree root as callerCwd';
 const profileGuidance = {
-  missing: `No semantic profile for this worktree. Each Git worktree needs its own setup. For TypeScript, ${semanticSetupHint}`,
+  missing: `No semantic profile for this worktree or its repository. One setup covers every worktree of a Git repository. For TypeScript, ${semanticSetupHint}`,
   disabled: `Semantic analysis is disabled for this worktree. To turn it on, ${semanticSetupHint}`,
   // The compiled-runtime check also reports `incompatible` when the caller is not the installed standalone binary.
   incompatible: `The semantic profile of this worktree or this threadnote binary is incompatible. Use the installed threadnote command. ${semanticDoctorHint}`,
@@ -147,6 +160,9 @@ export const semanticProfileGuidance = (error: unknown) =>
 
 export const semanticHostProfileName = (config: Pick<RuntimeConfig, 'account' | 'user'>, worktree: string) =>
   sha256HexSync(JSON.stringify([config.account, config.user, worktree])) + '.json';
+/** A distinct name domain: four elements, so it can never equal a worktree profile name. */
+export const semanticRepositoryProfileName = (config: Pick<RuntimeConfig, 'account' | 'user'>, repository: string) =>
+  sha256HexSync(JSON.stringify([config.account, config.user, 'git-common-dir', repository])) + '.json';
 
 const reject = (reason: typeof SemanticHostProfileFault.prototype.reason) => SemanticHostProfileFault.make({reason});
 const native = <A>(operation: () => A) =>
@@ -207,7 +223,15 @@ const openProfiles = Effect.fn('semantic.openProfiles')(function* (home: string,
   }
   return directory;
 });
-const decodeProfile = Effect.fn('semantic.decodeHostProfile')(function* (bytes: Uint8Array, worktree: string) {
+/**
+ * Decode saved bytes for one worktree. A repository profile decodes only for its expected repository and is returned as
+ * the worktree view the callers use, so the worktree, not the repository, stays the runtime scope.
+ */
+const decodeProfile = Effect.fn('semantic.decodeHostProfile')(function* (
+  bytes: Uint8Array,
+  worktree: string,
+  repository?: string,
+) {
   const text = yield* Effect.try({
     try: () => new TextDecoder('utf-8', {fatal: true}).decode(bytes),
     catch: () => reject('invalid'),
@@ -215,11 +239,52 @@ const decodeProfile = Effect.fn('semantic.decodeHostProfile')(function* (bytes: 
   const decoded = yield* Effect.try({try: () => JSON.parse(text), catch: () => reject('invalid')});
   if (typeof decoded === 'object' && decoded !== null && 'version' in decoded && decoded.version !== 1)
     return yield* reject('incompatible');
-  const profile = yield* Schema.decodeUnknownEffect(SemanticHostProfile, {onExcessProperty: 'error'})(decoded).pipe(
-    Effect.mapError(() => reject('invalid')),
-  );
-  if (profile.worktree !== worktree) return yield* reject('incompatible');
-  return {profile, digest: sha256HexSync(text)};
+  const digest = sha256HexSync(text);
+  if (repository === undefined) {
+    const profile = yield* Schema.decodeUnknownEffect(SemanticHostProfile, {onExcessProperty: 'error'})(decoded).pipe(
+      Effect.mapError(() => reject('invalid')),
+    );
+    if (profile.worktree !== worktree) return yield* reject('incompatible');
+    return {
+      profile,
+      stored: profile,
+      digest,
+    };
+  }
+  const stored = yield* Schema.decodeUnknownEffect(SemanticRepositoryHostProfile, {onExcessProperty: 'error'})(
+    decoded,
+  ).pipe(Effect.mapError(() => reject('invalid')));
+  if (stored.repository !== repository) return yield* reject('incompatible');
+  const profile: typeof SemanticHostProfile.Type = {
+    version: 1,
+    enabled: stored.enabled,
+    worktree,
+    catalog: stored.catalog,
+  };
+  return {
+    profile,
+    stored,
+    digest,
+  };
+});
+
+/**
+ * Decode profile text that a coordinator or writer selected by principal. A worktree profile must name this worktree;
+ * a repository profile must name the common Git directory that this worktree currently resolves to.
+ */
+export const decodeSemanticProfileForWorktree = Effect.fn('semantic.decodeProfileForWorktree')(function* (
+  bytes: Uint8Array,
+  worktree: string,
+) {
+  const text = yield* Effect.try({
+    try: () => new TextDecoder('utf-8', {fatal: true}).decode(bytes),
+    catch: () => reject('invalid'),
+  });
+  const decoded: unknown = yield* Effect.try({try: () => JSON.parse(text), catch: () => reject('invalid')});
+  if (!Predicate.isObject(decoded) || !('repository' in decoded)) return yield* decodeProfile(bytes, worktree);
+  const repository = yield* resolveSemanticRepository(worktree);
+  if (Option.isNone(repository)) return yield* reject('incompatible');
+  return yield* decodeProfile(bytes, worktree, repository.value);
 });
 
 /** Read desired host configuration only. Reads never create, migrate or repair setup state. */
@@ -231,10 +296,34 @@ export const inspectSemanticHostProfile = Effect.fn('semantic.inspectHostProfile
     Effect.gen(function* () {
       const location = yield* profileLocation(config, worktree);
       const directory = yield* openProfiles(location.home, false);
-      const file = yield* native(() => Native.runtimeReadPrivateWriterFile(directory, location.name, 16 * 1024));
-      if (!file) return yield* reject('missing');
-      const selected = yield* decodeProfile(file.bytes, worktree);
-      return {home: location.home, ...selected};
+      const read = (name: string) => native(() => Native.runtimeReadPrivateWriterFile(directory, name, 16 * 1024));
+      const own = yield* read(location.name);
+      // The worktree's own profile wins whatever it says; an invalid one fails and never falls through.
+      if (own) {
+        const {profile, digest} = yield* decodeProfile(own.bytes, worktree);
+        return {
+          home: location.home,
+          profile,
+          digest,
+          scope: 'worktree' as const,
+          principal: EffectString.slice(0, -5)(location.name),
+          repository: undefined as string | undefined,
+        };
+      }
+      const repository = yield* resolveSemanticRepository(worktree);
+      if (Option.isNone(repository)) return yield* reject('missing');
+      const name = semanticRepositoryProfileName(config, repository.value);
+      const shared = yield* read(name);
+      if (!shared) return yield* reject('missing');
+      const {profile, digest} = yield* decodeProfile(shared.bytes, worktree, repository.value);
+      return {
+        home: location.home,
+        profile,
+        digest,
+        scope: 'repository' as const,
+        principal: EffectString.slice(0, -5)(name),
+        repository: repository.value,
+      };
     }),
   );
 });
@@ -249,13 +338,22 @@ export const readSemanticHostProfile = Effect.fn('semantic.readHostProfile')(fun
   return selected;
 });
 
-/** Explicit local setup only. Unknown configuration is never migrated, replaced or removed. */
+/**
+ * Explicit local setup only. Unknown configuration is never migrated, replaced or removed.
+ *
+ * Repository scope with an existing worktree profile is a promotion: the worktree profile must be the observed one
+ * (`expectedDigest`) and hold no Java import policy; the repository profile observed under the same lease is replaced
+ * and the worktree profile is then removed by its exact identity, so the repository profile applies. `inherited` makes
+ * the observed repository profile the compare-and-swap anchor of a new worktree profile that overrides it.
+ */
 const publishSemanticHostProfile = Effect.fn('semantic.publishHostProfile')(function* (
   config: RuntimeConfig,
   worktree: string,
   input: unknown,
   expectedDigest: string | undefined,
   policyMutation: boolean,
+  scope: SemanticHostProfileScope,
+  inherited?: {readonly repository: string; readonly digest: string},
 ) {
   return yield* Effect.scoped(
     Effect.gen(function* () {
@@ -265,8 +363,24 @@ const publishSemanticHostProfile = Effect.fn('semantic.publishHostProfile')(func
         Effect.mapError(() => reject('invalid')),
       );
       if (profile.worktree !== worktree) return yield* reject('incompatible');
-      const location = yield* profileLocation(config, worktree, true);
-      const text = JSON.stringify(profile);
+      const worktreeLocation = yield* profileLocation(config, worktree, true);
+      let repository: string | undefined;
+      if (scope === 'repository') {
+        // Shared consent is catalog-only. Java import policy stays bound to one worktree.
+        if (profile.javaImport !== undefined) return yield* reject('incompatible');
+        const resolved = yield* resolveSemanticRepository(worktree);
+        if (Option.isNone(resolved)) return yield* reject('incompatible');
+        repository = resolved.value;
+      }
+      const location =
+        repository === undefined
+          ? worktreeLocation
+          : {...worktreeLocation, name: semanticRepositoryProfileName(config, repository)};
+      const text = JSON.stringify(
+        repository === undefined
+          ? profile
+          : {version: profile.version, enabled: profile.enabled, repository, catalog: profile.catalog},
+      );
       const bytes = new TextEncoder().encode(text);
       if (bytes.length > 16 * 1024) return yield* reject('invalid');
       const directory = yield* openProfiles(location.home, true);
@@ -288,51 +402,97 @@ const publishSemanticHostProfile = Effect.fn('semantic.publishHostProfile')(func
         },
         lease =>
           Effect.gen(function* () {
-            const read = () => Native.runtimeReadPrivateWriterFile(directory, location.name, 16 * 1024);
+            const readNamed = (name: string) => () => Native.runtimeReadPrivateWriterFile(directory, name, 16 * 1024);
+            const digestOf = (bytes: Uint8Array) =>
+              sha256HexSync(new TextDecoder('utf-8', {fatal: true}).decode(bytes));
+            const read = readNamed(location.name);
+            let retire: {readonly identity: Native.RuntimeWriterIdentity} | undefined;
+            if (repository !== undefined) {
+              const own = yield* native(readNamed(worktreeLocation.name));
+              if (own) {
+                const observed = yield* decodeProfile(own.bytes, worktree);
+                if (policyMutation || observed.digest !== expectedDigest || observed.profile.javaImport !== undefined)
+                  return yield* reject('incompatible');
+                retire = {identity: own.identity};
+              }
+            }
             const previousFile = yield* native(read);
-            const previous = previousFile ? yield* decodeProfile(previousFile.bytes, worktree) : undefined;
+            const previous = previousFile ? yield* decodeProfile(previousFile.bytes, worktree, repository) : undefined;
+            let anchor: {readonly name: string; readonly digest: string} | undefined;
+            if (inherited !== undefined) {
+              // An override is created only over the exact inherited profile that the caller observed.
+              const name = semanticRepositoryProfileName(config, inherited.repository);
+              const shared = yield* native(readNamed(name));
+              if (repository !== undefined || previous || !shared || digestOf(shared.bytes) !== inherited.digest)
+                return yield* reject('incompatible');
+              anchor = {name, digest: inherited.digest};
+            }
             yield* lease.assertCurrent;
+            // A promotion replaces the repository profile observed under this lease; an override creates a new file.
+            const expected = retire ? previous?.digest : anchor ? undefined : expectedDigest;
             // The preserve-only guard runs under the same lease/CAS as the actual publication.
             if (!policyMutation && JSON.stringify(previous?.profile.javaImport) !== JSON.stringify(profile.javaImport))
               return yield* reject('incompatible');
-            if (policyMutation && expectedDigest !== previous?.digest) return yield* reject('incompatible');
-            if (previous && JSON.stringify(previous.profile) === text) return {digest: previous.digest, changed: false};
-            if (expectedDigest !== previous?.digest) return yield* reject('incompatible');
-            const nonce = EffectString.replaceAll('-', '')(yield* random.uuidV4());
-            const published = yield* native(() =>
-              Native.runtimePublishPrivateWriterFile(directory, location.name, bytes, {
-                mode: previous ? 'replace' : 'exclusive',
-                nonce,
-                assertCurrentSync: () => {
-                  lease.assertCurrentSync();
-                  assertParentCurrent();
-                  if (previous) {
-                    const current = read();
-                    if (
-                      !current ||
-                      sha256HexSync(new TextDecoder('utf-8', {fatal: true}).decode(current.bytes)) !== previous.digest
-                    )
-                      throw reject('incompatible');
-                  }
-                },
-              }),
-            );
-            // Unknown publication is not proof of no write. Inspect the retained profile before any explicit retry.
-            if (published.status !== 'published') return yield* reject('indeterminate');
-            return {digest: sha256HexSync(text), changed: true};
+            if (policyMutation && expected !== previous?.digest) return yield* reject('incompatible');
+            let outcome: {digest: string; changed: boolean};
+            if (previous && JSON.stringify(previous.stored) === text)
+              outcome = {digest: previous.digest, changed: false};
+            else {
+              if (expected !== previous?.digest) return yield* reject('incompatible');
+              const nonce = EffectString.replaceAll('-', '')(yield* random.uuidV4());
+              const published = yield* native(() =>
+                Native.runtimePublishPrivateWriterFile(directory, location.name, bytes, {
+                  mode: previous ? 'replace' : 'exclusive',
+                  nonce,
+                  assertCurrentSync: () => {
+                    lease.assertCurrentSync();
+                    assertParentCurrent();
+                    if (previous) {
+                      const current = read();
+                      if (!current || digestOf(current.bytes) !== previous.digest) throw reject('incompatible');
+                    }
+                    if (anchor) {
+                      const current = readNamed(anchor.name)();
+                      if (!current || digestOf(current.bytes) !== anchor.digest) throw reject('incompatible');
+                    }
+                  },
+                }),
+              );
+              // Unknown publication is not proof of no write. Inspect the retained profile before any explicit retry.
+              if (published.status !== 'published') return yield* reject('indeterminate');
+              outcome = {digest: sha256HexSync(text), changed: true};
+            }
+            if (retire) {
+              const identity = retire.identity;
+              // The repository profile is saved; until this removal is confirmed the worktree profile still wins.
+              yield* Effect.try({
+                try: () =>
+                  Native.runtimeRemovePrivateWriterFile(directory, worktreeLocation.name, identity, () => {
+                    lease.assertCurrentSync();
+                    assertParentCurrent();
+                  }),
+                catch: () => reject('indeterminate'),
+              });
+              outcome = {...outcome, changed: true};
+            }
+            return outcome;
           }),
       );
     }),
   );
 });
 
-/** Generic setup can preserve a policy, but cannot establish, widen or revoke one. */
+/**
+ * Generic setup can preserve a policy, but cannot establish, widen or revoke one. The repository scope writes the
+ * catalog-only profile of the worktree's common Git directory and refuses when none resolves.
+ */
 export const writeSemanticHostProfile = (
   config: RuntimeConfig,
   worktree: string,
   input: unknown,
   expectedDigest?: string,
-) => publishSemanticHostProfile(config, worktree, input, expectedDigest, false);
+  scope: SemanticHostProfileScope = 'worktree',
+) => publishSemanticHostProfile(config, worktree, input, expectedDigest, false, scope);
 
 /** Dedicated same-user local CLI policy operation; caller intent is asserted, not human authentication. */
 export const writeSemanticJavaImportPolicy = Effect.fn('semantic.writeJavaImportPolicy')(function* (
@@ -348,9 +508,23 @@ export const writeSemanticJavaImportPolicy = Effect.fn('semantic.writeJavaImport
   );
   if (existing?.digest !== expectedDigest) return yield* reject('incompatible');
   if (!existing && !policy) return yield* reject('missing');
+  if (existing?.scope === 'repository') {
+    // An inherited repository profile never holds a policy. Establishing one creates this worktree's own profile,
+    // which copies the inherited catalog and then wins; the worktree file must still be absent (exclusive create).
+    if (!policy) return {digest: existing.digest, changed: false};
+    return yield* publishSemanticHostProfile(
+      config,
+      worktree,
+      {...existing.profile, javaImport: policy},
+      undefined,
+      true,
+      'worktree',
+      {repository: existing.repository, digest: existing.digest},
+    );
+  }
   const base = existing?.profile ?? {version: 1 as const, enabled: true, worktree, catalog: {}};
   const updated = {...base, javaImport: policy};
-  return yield* publishSemanticHostProfile(config, worktree, updated, expectedDigest, true);
+  return yield* publishSemanticHostProfile(config, worktree, updated, expectedDigest, true, 'worktree');
 });
 
 /**
@@ -395,7 +569,7 @@ export const readSemanticPrivateProfile = (home: string, principal: string, work
       const directory = yield* openProfiles(home, false);
       const file = yield* native(() => Native.runtimeReadPrivateWriterFile(directory, principal + '.json', 16384));
       if (!file) return yield* reject('missing');
-      const selected = yield* decodeProfile(file.bytes, worktree);
+      const selected = yield* decodeSemanticProfileForWorktree(file.bytes, worktree);
       if (!selected.profile.enabled) return yield* reject('disabled');
       return selected;
     }),
@@ -410,4 +584,29 @@ export const readOptionalSemanticHostProfile = (config: RuntimeConfig, worktree:
       () => Effect.succeedNone,
     ),
     Effect.map(Option.getOrUndefined),
+  );
+
+/**
+ * Every principal that this account can hold for a worktree: its own profile name and, when its common Git directory
+ * resolves, its repository profile name. Retained writer records authenticate against this set, not one selection.
+ */
+export const semanticWorktreePrincipals = Effect.fn('semantic.worktreePrincipals')(function* (
+  config: RuntimeConfig,
+  worktree: string,
+) {
+  const own = EffectString.slice(0, -5)(semanticHostProfileName(config, worktree));
+  const repository = yield* resolveSemanticRepository(worktree);
+  return Option.isSome(repository)
+    ? [own, EffectString.slice(0, -5)(semanticRepositoryProfileName(config, repository.value))]
+    : [own];
+});
+
+/**
+ * The principal of the profile that applies to a worktree: its own profile, else its repository profile. Without a
+ * readable profile it is the worktree profile name, so later profile reads still fail closed.
+ */
+export const semanticHostProfilePrincipal = (config: RuntimeConfig, worktree: string) =>
+  inspectSemanticHostProfile(config, worktree).pipe(
+    Effect.map(selected => selected.principal),
+    Effect.orElseSucceed(() => EffectString.slice(0, -5)(semanticHostProfileName(config, worktree))),
   );

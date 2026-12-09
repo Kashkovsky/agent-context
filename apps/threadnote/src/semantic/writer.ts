@@ -22,7 +22,12 @@ import * as Native from '@threadnote/platform/system';
 import {CodeGraphQueryService} from '@threadnote/graph/query';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import type {SemanticAgentQueryHost} from './agent_queries.js';
-import {readSemanticHostProfile, semanticHostProfileName, readSemanticPrivateProfile} from './host_profile.js';
+import {
+  readSemanticHostProfile,
+  semanticHostProfilePrincipal,
+  semanticWorktreePrincipals,
+  readSemanticPrivateProfile,
+} from './host_profile.js';
 import {
   SemanticWriterAdmissionRequest,
   SemanticWriterRequest,
@@ -83,10 +88,17 @@ const writerScope = (config: RuntimeConfig, callerCwd: string) =>
     const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
     const home = yield* fs.realPath(config.agentContextHome);
     if (home !== path.resolve(config.agentContextHome)) return yield* reject('unauthorized');
-    const principal = EffectString.slice(0, -5)(semanticHostProfileName(config, worktree));
-    return {root, worktree, home, principal};
+    const principal = yield* semanticHostProfilePrincipal(config, worktree);
+    // A retained operation stays this worktree's after setup moves it between its own and its repository profile.
+    const principals = yield* semanticWorktreePrincipals(config, worktree);
+    return {root, worktree, home, principal, principals};
   });
-type WriterScope = Effect.Success<ReturnType<typeof writerScope>>;
+// `principals` lists every principal of the worktree; a scope without it owns only its selected principal.
+type WriterScope = Omit<Effect.Success<ReturnType<typeof writerScope>>, 'principals'> & {
+  readonly principals?: readonly string[];
+};
+const owns = (scope: WriterScope, principal: string) =>
+  principal === scope.principal || (scope.principals ?? []).includes(principal);
 
 const resolveCurrent = <R>(
   services: SemanticAgentQueryHost<R>,
@@ -97,6 +109,8 @@ const resolveCurrent = <R>(
 ) =>
   Effect.gen(function* () {
     const selected = yield* readSemanticHostProfile(config, scope.worktree);
+    // The applying profile (own or inherited) must still be the one this writer scope was bound to.
+    if (selected.principal !== scope.principal) return yield* reject('unauthorized');
     const runtimeIdentity = yield* services.runtimeIdentity;
     const endpoint = yield* services.connect({
       enabled: true,
@@ -152,7 +166,8 @@ const resolveCurrent = <R>(
     }
     if (proposal.digest !== handle.digest) return yield* reject('identity-conflict');
     const closing = yield* readSemanticHostProfile(config, scope.worktree);
-    if (closing.digest !== selected.digest) return yield* reject('unauthorized');
+    if (closing.digest !== selected.digest || closing.principal !== scope.principal)
+      return yield* reject('unauthorized');
     return {
       proposal,
       session: resolved.session,
@@ -529,7 +544,7 @@ export const makeSemanticHostWriterFromAuthority = Effect.fn('semantic.makeHostW
       const home = canonicalFileUri((yield* path.toFileUrl(scope.home)).href);
       if (
         record.operation !== handle.operation ||
-        record.principal !== scope.principal ||
+        !owns(scope, record.principal) ||
         record.worktree !== scope.worktree ||
         record.home !== home ||
         !constantTimeHexEqual(
@@ -871,7 +886,7 @@ export const makeSemanticHostWriterFromAuthority = Effect.fn('semantic.makeHostW
               (Native.runtimePlatform === 'win32') !== (tombstone.version === 2) ||
               (tombstone.version === 1 && tombstone.nativeProofDigest !== undefined) ||
               tombstone.operation !== handle.operation ||
-              tombstone.principal !== scope.principal ||
+              !owns(scope, tombstone.principal) ||
               tombstone.worktree !== scope.worktree ||
               tombstone.home !== home ||
               !constantTimeHexEqual(tombstone.capabilityVerifier, retirementVerifier(handle.capability, tombstone))

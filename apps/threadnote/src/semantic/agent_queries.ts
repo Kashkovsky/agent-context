@@ -32,7 +32,6 @@ import {SemanticLanguage, SemanticSessionFault} from './provider.js';
 import {
   readOptionalSemanticHostProfile,
   readSemanticHostProfile,
-  semanticHostProfileName,
   SemanticHostProfileFault,
   semanticProfileGuidance,
 } from './host_profile.js';
@@ -659,9 +658,7 @@ export const runSemanticAgentViewWith = <ContextR = never>(
         ...('text' in parsed ? {text: parsed.text} : {}),
         ...('handle' in parsed ? {handle: parsed.handle} : {}),
         ...('expectedVersion' in parsed ? {expectedVersion: parsed.expectedVersion} : {}),
-        ...(parsed.action === 'open' && parsed.startup
-          ? {startup: parsed.startup, principal: EffectString.slice(0, -5)(semanticHostProfileName(config, worktree))}
-          : {}),
+        ...(parsed.action === 'open' && parsed.startup ? {startup: parsed.startup, principal: selected.principal} : {}),
         milliseconds: parsed.milliseconds ?? 10000,
       },
     });

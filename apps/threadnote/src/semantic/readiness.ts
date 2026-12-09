@@ -13,7 +13,6 @@ import {
   readSemanticHostProfile,
   semanticDoctorHint,
   SemanticHostProfileFault,
-  semanticHostProfileName,
   semanticProfileGuidance,
   semanticSetupHint,
 } from './host_profile.js';
@@ -97,8 +96,8 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
   if (identity._tag === 'Failure')
     return Schema.is(SemanticHostProfileFault)(identity.failure) ? runtimeUnavailable : hostUnavailable;
   const runtimeIdentity = identity.success;
-  const principal = EffectString.slice(0, -5)(semanticHostProfileName(config, worktree));
-  const scope = {worktree, profile: selected.digest, principal};
+  // The principal names the profile that applies: this worktree's own, or the repository profile it inherits.
+  const scope = {worktree, profile: selected.digest, principal: selected.principal};
   let body: SemanticEndpointReadiness;
   if (request.action === 'start') {
     if (!Schema.is(SemanticLanguage)(request.language))
