@@ -1,6 +1,6 @@
 import {pipe as EffectArrayPipe} from 'effect';
 import {Array as EffectArray} from 'effect';
-import {Effect, FileSystem, Option, Path, Predicate, Result} from 'effect';
+import {Clock, Effect, FileSystem, Option, Path, Predicate, Result} from 'effect';
 import {createRepositoryFactAttributor} from '../extractor.js';
 import {finalCodeGraphFactBatches} from '../fact/budget.js';
 import {
@@ -320,12 +320,11 @@ const resolutionCandidateSpill = Effect.fn('codeGraph.resolutionCandidateSpill')
     _tag: 'ProjectResolutionCandidateSpillError',
     cause,
   });
+  const directory = paths.value.dirname(databasePath);
+  yield* removeAbandonedResolutionCandidateSpills(fs, paths.value, directory);
   const opened = yield* Effect.result(
     Effect.gen(function* () {
-      const path = yield* fs.makeTempFileScoped({
-        directory: paths.value.dirname(databasePath),
-        prefix: 'resolution-candidate-spill-',
-      });
+      const path = yield* fs.makeTempFileScoped({directory, prefix: RESOLUTION_CANDIDATE_SPILL_PREFIX});
       return yield* fs.open(path, {flag: 'w+'});
     }),
   );
@@ -343,6 +342,27 @@ const resolutionCandidateSpill = Effect.fn('codeGraph.resolutionCandidateSpill')
       file.read(buffer, {position: BigInt(position)}).pipe(Effect.mapError(spillError)),
   } satisfies ProjectResolutionCandidateSpill;
 });
+
+const RESOLUTION_CANDIDATE_SPILL_PREFIX = 'resolution-candidate-spill-';
+/** A scan finishes in minutes, so an older spill directory belongs to a process that died before its scope closed. */
+const RESOLUTION_CANDIDATE_SPILL_ABANDONED_MILLISECONDS = 24 * 60 * 60 * 1_000;
+
+/** Best-effort removal of spill directories left by a crashed scan; never fails the caller. */
+const removeAbandonedResolutionCandidateSpills = Effect.fn('codeGraph.removeAbandonedResolutionCandidateSpills')(
+  function* (fs: FileSystem.FileSystem, path: Path.Path, directory: string) {
+    const now = yield* Clock.currentTimeMillis;
+    const entries = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed((): readonly string[] => []));
+    for (const entry of entries) {
+      if (!EffectString.startsWith(RESOLUTION_CANDIDATE_SPILL_PREFIX)(entry)) continue;
+      const candidate = path.join(directory, entry);
+      const info = yield* fs.stat(candidate).pipe(Effect.option);
+      if (Option.isNone(info) || info.value.type !== 'Directory') continue;
+      const modified = Option.map(info.value.mtime, value => value.getTime());
+      if (Option.isNone(modified) || now - modified.value < RESOLUTION_CANDIDATE_SPILL_ABANDONED_MILLISECONDS) continue;
+      yield* fs.remove(candidate, {recursive: true}).pipe(Effect.ignore);
+    }
+  },
+);
 
 function isProjectionSpillError(error: unknown): error is ProjectResolutionCandidateSpillError {
   return Predicate.isTagged(error, 'ProjectResolutionCandidateSpillError');

@@ -80,14 +80,14 @@ export function createProjectionRecordBuffer(input: {
    * References order by signed fingerprint and ordinal; symbols are distinct.
    */
   const sortedBuffer = (kind: ProjectionEntryKind): Uint8Array => {
-    const positions: number[] = [];
-    for (let record = 0; record < records; record += 1) {
-      const isSymbol =
-        recordKinds[Math.floor(record / PROJECTION_RECORDS_PER_CHUNK)][record % PROJECTION_RECORDS_PER_CHUNK] ===
-        PROJECTION_SYMBOL_RECORD;
-      if (isSymbol === (kind === 'symbol')) positions.push(record);
-    }
-    const count = positions.length;
+    const selected = (record: number): boolean =>
+      (recordKinds[Math.floor(record / PROJECTION_RECORDS_PER_CHUNK)][record % PROJECTION_RECORDS_PER_CHUNK] ===
+        PROJECTION_SYMBOL_RECORD) ===
+      (kind === 'symbol');
+    let count = 0;
+    for (let record = 0; record < records; record += 1) if (selected(record)) count += 1;
+    const positions = new Uint32Array(count);
+    for (let record = 0, index = 0; record < records; record += 1) if (selected(record)) positions[index++] = record;
     const high = new Int32Array(count);
     const low = new Uint32Array(count);
     const ordinal = new Uint32Array(count);
@@ -99,7 +99,6 @@ export function createProjectionRecordBuffer(input: {
       high[index] = recordWords[chunk][offset * 2 + 1] | 0;
       ordinal[index] = recordKinds[chunk][offset];
     }
-    positions.length = 0;
     const order = Uint32Array.from({length: count}, (_, position) => position).sort(
       (left, right) => high[left] - high[right] || low[left] - low[right] || ordinal[left] - ordinal[right],
     );
