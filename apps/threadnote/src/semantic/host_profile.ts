@@ -2,6 +2,7 @@ import {
   Array as EffectArray,
   Effect,
   FileSystem,
+  Option,
   Path,
   Predicate,
   Record as EffectRecord,
@@ -398,4 +399,15 @@ export const readSemanticPrivateProfile = (home: string, principal: string, work
       if (!selected.profile.enabled) return yield* reject('disabled');
       return selected;
     }),
+  );
+
+/** The profile, or undefined when none exists; other profile faults still fail. */
+export const readOptionalSemanticHostProfile = (config: RuntimeConfig, worktree: string) =>
+  readSemanticHostProfile(config, worktree).pipe(
+    Effect.asSome,
+    Effect.catchIf(
+      error => Schema.is(SemanticHostProfileFault)(error) && error.reason === 'missing',
+      () => Effect.succeedNone,
+    ),
+    Effect.map(Option.getOrUndefined),
   );

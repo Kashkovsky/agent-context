@@ -5,6 +5,8 @@ import type {RecallSqlPredicate} from './scope.js';
 import {recallSelectionDefersExternalAuthorization} from './read_policy.js';
 import * as EffectRecord from 'effect/Record';
 
+const PERSONAL_HANDOFF_URI_PATTERN = 'threadnote://user/%/memories/handoffs/%';
+
 export function recallApprovedAuthoritative(
   authority: MemoryAuthority | undefined,
   trust: MemoryTrust | undefined,
@@ -77,6 +79,10 @@ export function recallEligibilityPredicate(
     if (projects.length === 0) {
       return {params: [], restricted: true, sql: '0 = 1'};
     }
+    // Mirrors recallProjectlessHandoffIsExcluded. Handoffs live only under personal handoff URIs, and vector chunks
+    // carry no candidate JSON, so the URI identifies the kind for every index.
+    predicates.push(`(${alias}.project IS NOT NULL OR ${alias}.uri NOT LIKE ?)`);
+    params.push(PERSONAL_HANDOFF_URI_PATTERN);
     predicates.push(
       preferenceExemption === undefined
         ? `(${alias}.project IS NULL OR ${alias}.project IN (${EffectArray.join(

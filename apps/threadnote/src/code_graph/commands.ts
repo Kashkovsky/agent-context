@@ -19,6 +19,8 @@ import {
   formatCodeGraphPurgeProgressLine,
   formatCodeGraphRepairProgressLine,
   makeCodeGraphHumanProgressReporter,
+  makeCodeGraphHumanProgressSession,
+  withCodeGraphProgressHeartbeat,
 } from '@threadnote/graph/cli/progress';
 import {makeCodeGraphJsonProgressReporter} from '@threadnote/graph/json_progress';
 import {codeGraphLayout, codeGraphWorktreeLockPath} from '@threadnote/graph/layout';
@@ -97,6 +99,7 @@ import {
   codeGraphEtaBasisLabel as etaBasisLabel,
   formatCodeGraphStatusDuration as formatStatusDuration,
   renderCodeGraphBuildCounters as renderBuildCounters,
+  renderCodeGraphBuildOwner as renderBuildOwner,
   renderCodeGraphReadySnapshotStatus as renderReadySnapshotStatus,
 } from '@threadnote/graph/status/render';
 import {inspectAllCodeGraphsLocal, renderCodeGraphDiagnostics} from '@threadnote/graph/diagnostics';
@@ -459,10 +462,8 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
     yield* Console.log(
       `Build: ${current.state} · ${current.observation.liveness}${current.coordination?.progressSilent ? ' (progress silent)' : ''} · ${current.phase}/${current.subphase ?? 'unknown'}`,
     );
-    yield* Console.log(
-      `Owner: PID ${current.owner.processId} · Bun ${current.owner.runtimeVersion} · ` +
-        `heartbeat ${formatStatusDuration(current.observation.heartbeatAgeMilliseconds)} ago`,
-    );
+    const ownerLine = renderBuildOwner(current);
+    if (ownerLine !== undefined) yield* Console.log(ownerLine);
     if (current.scheduling?.queue) {
       const queue = current.scheduling.queue;
       yield* Console.log(
@@ -896,26 +897,31 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
     return;
   }
   yield* Console.log(`Indexing code graph: ${identity.displayName}`);
-  const formatProgress = yield* makeCodeGraphHumanProgressReporter();
+  const progressSession = yield* makeCodeGraphHumanProgressSession();
+  const formatProgress = progressSession.format;
   const summary = yield* withProgressLine('Scanning repository source from Git.', update =>
-    indexer
-      .index({
-        cwd,
-        vectorPolicy,
-        ...(options.expectedIdentity ? {expectedIdentity: options.expectedIdentity} : {}),
-        force: options.full,
-        onProgress: state => formatProgress(state).pipe(Effect.flatMap(update)),
-        ...(route.state === 'selected' ? {project: route.project} : {}),
-        threadnoteHome: config.agentContextHome,
-      })
-      .pipe(
-        Effect.tap(summary =>
-          update(
-            `Ready · ${summary.snapshot.fileCount} files · ${summary.snapshot.symbolCount} symbols · ` +
-              `${summary.snapshot.edgeCount} edges`,
+    withCodeGraphProgressHeartbeat(
+      progressSession,
+      update,
+      indexer
+        .index({
+          cwd,
+          vectorPolicy,
+          ...(options.expectedIdentity ? {expectedIdentity: options.expectedIdentity} : {}),
+          force: options.full,
+          onProgress: state => formatProgress(state).pipe(Effect.flatMap(update)),
+          ...(route.state === 'selected' ? {project: route.project} : {}),
+          threadnoteHome: config.agentContextHome,
+        })
+        .pipe(
+          Effect.tap(summary =>
+            update(
+              `Ready · ${summary.snapshot.fileCount} files · ${summary.snapshot.symbolCount} symbols · ` +
+                `${summary.snapshot.edgeCount} edges`,
+            ),
           ),
         ),
-      ),
+    ),
   );
   yield* Console.log(
     `Code graph ready for ${summary.identity.displayName}: ${summary.snapshot.fileCount} file(s), ` +

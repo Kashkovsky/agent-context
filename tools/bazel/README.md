@@ -66,6 +66,22 @@ the asset, how to construct one with `--prepare` when no artifact is available
 (construction artifacts last 14 days and exist only for construction pull
 requests and manual dispatches), CI provisioning and the supported hosts.
 
+Semantic test targets (for example
+`//apps/threadnote:test_standard_integration_all_semantic`) create private
+directories below `TEST_TMPDIR`. The runtime refuses a volume that ignores
+ownership. Bazel puts `TEST_TMPDIR` below its output root. If your own `.bazelrc`
+sets `--output_user_root` on such a volume, these tests fail with
+`private-storage`. On macOS, `mount` shows `noowners` and `diskutil info <volume>`
+shows `Owners: Disabled` for that volume. To fix this, turn ownership on for the
+volume, or pass a short `--test_tmpdir` on a volume that enforces ownership:
+
+```sh
+bun run bazel -- test //apps/threadnote:test_standard_integration_all_semantic --test_tmpdir="$HOME/.cache/threadnote-bazel-test"
+```
+
+Keep that path short. Some semantic budget tests are sensitive to long temporary
+paths.
+
 `bun run bazel:check` prepares and validates generated semantics, byte-stable
 regeneration, and target analysis. Direct `bun tools/bazel/generate.mjs --check`
 is verification-only: it requires existing prepared inputs and does not repair

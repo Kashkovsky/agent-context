@@ -26,6 +26,15 @@ export interface CodeGraphEtaTracker {
   readonly rateForecastErrorSamples: readonly number[];
   readonly rateSamples: readonly number[];
   readonly sampleCount: number;
+  /** Last ETA shown to the person, kept so a noisy raw estimate cannot make the displayed ETA jump. */
+  readonly published: Option.Option<CodeGraphEtaPublished>;
+  /** Consecutive raw estimates that disagreed with the published ETA. */
+  readonly disagreementStreak: number;
+}
+
+interface CodeGraphEtaPublished {
+  readonly atMilliseconds: number;
+  readonly remainingMilliseconds: number;
 }
 
 export interface CodeGraphEtaEstimate {
@@ -55,6 +64,11 @@ const ETA_CALIBRATION_WINDOW = 24;
 const ETA_MINIMUM_PROGRESS_FRACTION = 0.02;
 const ETA_MEDIUM_PROGRESS_FRACTION = 0.1;
 const ETA_HIGH_PROGRESS_FRACTION = 0.4;
+/** A raw estimate within this ratio of the countdown refines it; anything else is held back as noise. */
+const ETA_AGREEMENT_RATIO = 2;
+const ETA_SMOOTHING_WEIGHT = 0.3;
+/** After this many consecutive disagreeing estimates the new rate is treated as real and adopted. */
+const ETA_DISAGREEMENT_ADOPTION_STREAK = 8;
 
 export function makeCodeGraphEtaTracker(): CodeGraphEtaTracker {
   return {
@@ -63,6 +77,8 @@ export function makeCodeGraphEtaTracker(): CodeGraphEtaTracker {
     rateForecastErrorSamples: [],
     rateSamples: [],
     sampleCount: 0,
+    published: Option.none(),
+    disagreementStreak: 0,
   };
 }
 
@@ -155,8 +171,10 @@ export function observeCodeGraphEta(
     active.total !== value.total ||
     value.completed < active.lastCompleted
   ) {
+    const samePhase = active !== undefined && active.phase === value.phase;
     const tracker: CodeGraphEtaTracker = {
       ...makeCodeGraphEtaTracker(),
+      ...(samePhase ? {disagreementStreak: current.disagreementStreak, published: current.published} : {}),
       measurement: Option.some({
         ...value,
         lastCompleted: value.completed,
@@ -200,17 +218,29 @@ export function observeCodeGraphEta(
     rateForecastErrorSamples,
     rateSamples,
     sampleCount,
+    published: current.published,
+    disagreementStreak: current.disagreementStreak,
   };
-  return estimateCodeGraphEta(tracker, now);
+  const {disagreed, observation} = computeCodeGraphEta(tracker, now);
+  return {
+    ...observation,
+    tracker: commitPublishedEta(tracker, observation.estimate, now, disagreed),
+  };
 }
 
 export function estimateCodeGraphEta(tracker: CodeGraphEtaTracker, now: number): CodeGraphEtaObservation {
+  return computeCodeGraphEta(tracker, now).observation;
+}
+
+function computeCodeGraphEta(
+  tracker: CodeGraphEtaTracker,
+  now: number,
+): {readonly disagreed: boolean; readonly observation: CodeGraphEtaObservation} {
+  const unknown = {disagreed: false, observation: {confidence: Option.none(), estimate: Option.none(), tracker}};
   const measurement = Option.getOrUndefined(tracker.measurement);
-  if (!measurement || measurement.lastCompleted >= measurement.total) {
-    return {confidence: Option.none(), estimate: Option.none(), tracker};
-  }
+  if (!measurement || measurement.lastCompleted >= measurement.total) return unknown;
   const rate = cumulativeRate(measurement, now);
-  if (Option.isNone(rate)) return {confidence: Option.none(), estimate: Option.none(), tracker};
+  if (Option.isNone(rate)) return unknown;
   const confidence = calibratedCodeGraphEtaConfidence({
     completed: measurement.lastCompleted,
     cumulativeRate: rate.value,
@@ -222,17 +252,66 @@ export function estimateCodeGraphEta(tracker: CodeGraphEtaTracker, now: number):
     total: measurement.total,
   });
   if (confidence !== 'high' && confidence !== 'medium') {
-    return {confidence: Option.fromNullishOr(confidence), estimate: Option.none(), tracker};
+    return {
+      disagreed: false,
+      observation: {confidence: Option.fromNullishOr(confidence), estimate: Option.none(), tracker},
+    };
   }
-  const remaining = Math.max(0, measurement.total - measurement.lastCompleted) / rate.value;
+  const raw = roundUpToSecond(Math.max(0, measurement.total - measurement.lastCompleted) / rate.value);
+  const stabilized = stabilizedRemaining(tracker, raw, now);
   return {
-    confidence: Option.some(confidence),
-    estimate: Option.some({
-      basis: measurement.basis,
-      confidence,
-      remainingMilliseconds: roundUpToSecond(remaining),
-    }),
-    tracker,
+    disagreed: stabilized.disagreed,
+    observation: {
+      confidence: Option.some(confidence),
+      estimate:
+        stabilized.remaining === undefined
+          ? Option.none()
+          : Option.some({basis: measurement.basis, confidence, remainingMilliseconds: stabilized.remaining}),
+      tracker,
+    },
+  };
+}
+
+/**
+ * Burst-driven raw estimates can swing by orders of magnitude between lines.
+ * The displayed ETA counts down from the last published value and moves toward
+ * a new raw estimate only when the two agree within a factor of two. A raw
+ * estimate that keeps disagreeing is adopted after a streak; until then the
+ * countdown continues, and an exhausted countdown shows no ETA.
+ */
+function stabilizedRemaining(
+  tracker: CodeGraphEtaTracker,
+  raw: number,
+  now: number,
+): {readonly disagreed: boolean; readonly remaining: number | undefined} {
+  const published = Option.getOrUndefined(tracker.published);
+  if (!published) return {disagreed: false, remaining: raw};
+  const expected = Math.max(0, published.remainingMilliseconds - Math.max(0, now - published.atMilliseconds));
+  // An exhausted countdown means the phase ran past its estimate, so the new rate is the better guide.
+  if (expected <= 0) return {disagreed: false, remaining: raw};
+  const adopt = tracker.disagreementStreak + 1 >= ETA_DISAGREEMENT_ADOPTION_STREAK;
+  const ratio = Math.max(raw, expected) / Math.max(1, Math.min(raw, expected));
+  if (ratio <= ETA_AGREEMENT_RATIO) {
+    return {disagreed: false, remaining: roundUpToSecond(expected + (raw - expected) * ETA_SMOOTHING_WEIGHT)};
+  }
+  if (adopt) return {disagreed: false, remaining: raw};
+  return {disagreed: true, remaining: roundUpToSecond(expected)};
+}
+
+function commitPublishedEta(
+  tracker: CodeGraphEtaTracker,
+  estimate: Option.Option<CodeGraphEtaEstimate>,
+  now: number,
+  disagreed: boolean,
+): CodeGraphEtaTracker {
+  const disagreementStreak = disagreed ? tracker.disagreementStreak + 1 : 0;
+  if (Option.isNone(estimate)) {
+    return {...tracker, disagreementStreak, published: disagreed ? tracker.published : Option.none()};
+  }
+  return {
+    ...tracker,
+    disagreementStreak,
+    published: Option.some({atMilliseconds: now, remainingMilliseconds: estimate.value.remainingMilliseconds}),
   };
 }
 

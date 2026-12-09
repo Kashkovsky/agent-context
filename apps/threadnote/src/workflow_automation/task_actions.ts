@@ -917,7 +917,7 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
         if (previous.document.kind !== 'plan' || !previous.document.compactOrigin)
           return yield* fail('compact-origin-required', 'Only a compact-origin plan can be expanded in place.');
         const previousPlan = previous.document;
-        // Business JSON is the contract; a complete document with runtime metadata stays accepted.
+        // Business JSON is the contract. MCP accepts only business JSON; the CLI still accepts a complete document.
         const supplied =
           Predicate.isObject(request.document) && 'format' in request.document
             ? yield* Effect.try({

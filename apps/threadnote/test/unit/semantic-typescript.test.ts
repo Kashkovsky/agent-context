@@ -961,7 +961,12 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
           path.join(repo, 'base.json'),
           JSON.stringify({compilerOptions: {plugins: [{name: 'trap-plugin'}]}}),
         );
-        expect(yield* semanticTreeDigest(repo, true).pipe(Effect.flip)).toMatchObject({code: 'prerequisite'});
+        yield* semanticTreeDigest(repo, true);
+        expect(
+          yield* typeScriptConfigurationHasExtendsCycle(repo, path.join(repo, 'left', 'tsconfig.json')).pipe(
+            Effect.flip,
+          ),
+        ).toMatchObject({code: 'prerequisite'});
         expect(yield* fs.exists(marker)).toBe(false);
         yield* fs.writeFileString(path.join(repo, 'base.json'), '{"compilerOptions":{"strict":true}}');
         // An external config cannot supply an analysis basis that the selected worktree fingerprint never covers.
@@ -1413,12 +1418,48 @@ describe('selected TypeScript configuration resolution', () => {
     {arbitrary: {runs: 16}},
   );
 
+  effectIt.effect('refuses plugins only in the selected configuration closure', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-plugin-scope-'}));
+      const write = (name: string, config: Schema.Json) =>
+        fs
+          .makeDirectory(path.join(root, path.dirname(name)), {recursive: true})
+          .pipe(Effect.andThen(fs.writeFileString(path.join(root, name), JSON.stringify(config))));
+      const plugin = (name: string) => ({compilerOptions: {plugins: [{name}]}});
+      yield* write('a/tsconfig.json', {});
+      yield* write('b/tsconfig.json', plugin('p'));
+      const before = yield* semanticTreeDigest(root, true);
+      yield* write('b/tsconfig.json', plugin('q'));
+      expect(yield* semanticTreeDigest(root, true)).not.toBe(before);
+      const a = path.join(root, 'a', 'tsconfig.json');
+      const b = path.join(root, 'b', 'tsconfig.json');
+      expect(yield* typeScriptConfigurationHasExtendsCycle(root, a)).toBe(false);
+      expect(yield* typeScriptConfigurationHasExtendsCycle(root, b).pipe(Effect.flip)).toMatchObject({
+        code: 'prerequisite',
+      });
+      yield* write('a/tsconfig.json', {extends: '../b/tsconfig.json'});
+      expect(yield* typeScriptConfigurationHasExtendsCycle(root, a).pipe(Effect.flip)).toMatchObject({
+        code: 'prerequisite',
+      });
+    }).pipe(
+      // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Filesystem validator boundary.
+      Effect.provide(coordinatorIo),
+    ),
+  );
+
   effectIt.effect('classifies extends cycles without confusing shared bases, foreign configs or reference cycles', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-selected-config-'}));
-      const cases: readonly {name: string; incomplete: boolean; files: Readonly<Record<string, Schema.Json>>}[] = [
+      const cases: readonly {
+        name: string;
+        incomplete: boolean;
+        plugins?: true;
+        files: Readonly<Record<string, Schema.Json>>;
+      }[] = [
         {
           name: 'cycle',
           incomplete: true,
@@ -1461,6 +1502,12 @@ describe('selected TypeScript configuration resolution', () => {
           incomplete: false,
           files: {'tsconfig.json': {references: [{path: './other.json'}]}, 'other.json': {extends: './other.json'}},
         },
+        {
+          name: 'plugins',
+          incomplete: false,
+          plugins: true,
+          files: {'tsconfig.json': {compilerOptions: {plugins: [{name: 'p'}]}}},
+        },
       ];
       for (const fixture of cases) {
         const project = path.join(root, fixture.name);
@@ -1471,7 +1518,8 @@ describe('selected TypeScript configuration resolution', () => {
         yield* fs.writeFileString(path.join(project, 'main.ts'), text);
         const configuration = yield* semanticTreeDigest(project, true);
         const selected = path.join(project, 'tsconfig.json');
-        expect(yield* typeScriptConfigurationHasExtendsCycle(project, selected)).toBe(fixture.incomplete);
+        if (!fixture.plugins)
+          expect(yield* typeScriptConfigurationHasExtendsCycle(project, selected)).toBe(fixture.incomplete);
         const uri = (yield* path.toFileUrl(project)).href;
         const basis = observation(text, {worktree: uri, project: uri, uri: uri + '/main.ts', configuration});
         let queryCalls = 0;
@@ -1506,6 +1554,17 @@ describe('selected TypeScript configuration resolution', () => {
             ),
         });
         const current = yield* session.upsert(basis, text, 'typescript', 1000);
+        if (fixture.plugins) {
+          // Plugins refuse every operation before any provider request; only queries report extends cycles.
+          expect(yield* session.diagnostics(current, 1000).pipe(Effect.flip)).toMatchObject({code: 'prerequisite'});
+          expect(
+            yield* session.query('references', current, {line: 1, character: 1}, 1000).pipe(Effect.flip),
+          ).toMatchObject({
+            code: 'prerequisite',
+          });
+          expect(queryCalls).toBe(0);
+          continue;
+        }
         const result = yield* session.query('references', current, {line: 1, character: 1}, 1000);
         if (fixture.incomplete) {
           expect(result).toMatchObject({

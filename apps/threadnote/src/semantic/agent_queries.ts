@@ -30,6 +30,7 @@ import {isLspRetirementCode, LspFault} from './lsp_transport.js';
 import {semanticCompiledRuntimeIdentity} from './readiness_jobs.js';
 import {SemanticLanguage, SemanticSessionFault} from './provider.js';
 import {
+  readOptionalSemanticHostProfile,
   readSemanticHostProfile,
   semanticHostProfileName,
   SemanticHostProfileFault,
@@ -44,7 +45,7 @@ import {
   SemanticAgentReadOperation,
   semanticAgentQueryKey,
 } from './agent_query_protocol.js';
-import {semanticHostSelection} from './host_catalog.js';
+import {semanticHostSelection, semanticSetupGap} from './host_catalog.js';
 
 const fail = (status: Exclude<SemanticAgentQueryResult['status'], 'ok'>, reason: string): SemanticAgentQueryResult => ({
   version: 1,
@@ -140,7 +141,7 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
   if (!Schema.is(SemanticLanguage)(request.language))
     return fail(
       'unsupported',
-      request.language === 'kotlin' ? 'Kotlin remains deferred' : 'No semantic provider is selected for this language',
+      semanticSetupGap(request.language) ?? 'No semantic provider is selected for this language',
     );
   if (!contextQuery && !Schema.is(SemanticAgentReadOperation)(request.operation))
     return fail(
@@ -190,9 +191,13 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
   const worktree = canonicalFileUri((yield* path.toFileUrl(worktreePath)).href);
   const project = canonicalFileUri((yield* path.toFileUrl(projectPath)).href);
   const uri = canonicalFileUri((yield* path.toFileUrl(filePath)).href);
-  const selected = yield* readSemanticHostProfile(config, worktree);
-  if (!selected.profile.catalog[semanticHostSelection[language].slot])
-    return fail('unavailable', 'The selected provider is not configured in this worktree host profile');
+  // Java has no shipped setup path, so a missing profile gets the same honest reason as a missing provider.
+  const setupGap = semanticSetupGap(language);
+  const selected = yield* setupGap === undefined
+    ? readSemanticHostProfile(config, worktree)
+    : readOptionalSemanticHostProfile(config, worktree);
+  if (!selected?.profile.catalog[semanticHostSelection[language].slot])
+    return fail('unavailable', setupGap ?? 'The selected provider is not configured in this worktree host profile');
   const runtimeIdentity = yield* services.runtimeIdentity;
   const query = semanticAgentQueryKey(runtimeIdentity, selected.digest, {
     worktree,
@@ -574,9 +579,12 @@ export const runSemanticAgentViewWith = <ContextR = never>(
     let scope: {project?: string; uri?: string; language?: SemanticLanguage; environment?: string} = {};
     if (parsed.action === 'open') {
       if (!Schema.is(SemanticLanguage)(parsed.language))
-        return fail('unsupported', 'No semantic provider is selected for this language');
+        return fail(
+          'unsupported',
+          semanticSetupGap(parsed.language) ?? 'No semantic provider is selected for this language',
+        );
       if (!selected.profile.catalog[semanticHostSelection[parsed.language].slot])
-        return fail('unavailable', 'The selected provider is not configured');
+        return fail('unavailable', semanticSetupGap(parsed.language) ?? 'The selected provider is not configured');
       const project = path.resolve(root, parsed.project ?? '.');
       const file = EffectString.startsWith('file:')(parsed.file)
         ? yield* Effect.try({try: () => new URL(parsed.file), catch: () => LspFault.make({code: 'protocol'})}).pipe(
