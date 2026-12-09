@@ -140,7 +140,9 @@ const preserveWindowsAccess = Effect.fn('mcp.preserveWindowsCodexAccess')(functi
     powershell,
     ['-NoProfile', '-NonInteractive', '-Command', windowsAccessScript],
     {
-      timeoutMs: 5000,
+      // Add-Type compiles C# in each new PowerShell. A cold compile on a slow Windows host can exceed 5 s, and a
+      // timeout defers the Codex configuration update.
+      timeoutMs: 20_000,
       allowFailure: true,
       maxOutputBytes: 1024,
       env: {

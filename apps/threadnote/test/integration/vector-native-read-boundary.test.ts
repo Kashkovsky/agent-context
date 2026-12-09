@@ -52,6 +52,7 @@ import {RECALL_READY_READ_WORKER_ARGUMENT} from '../../src/worker_protocol.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {removeCompiledFixture} from '../helpers/native-release-cleanup.js';
 import {TestError} from '@threadnote/testing/test-error';
+import {slowPlatformTimeout} from '@threadnote/testing/slow-platform-timeout';
 import {advanceCanonicalMutationGeneration} from '@threadnote/store/resource/mutation_generation';
 import {
   externalResourceUri,
@@ -330,7 +331,7 @@ effectIt.effect.skipIf(!nativeVectorTestsRequired)(
 
 // Examples that compile a source worker include that compile in their timeout;
 // it is setup before any read deadline starts.
-const compiledWorkerExampleMilliseconds = 30_000;
+const compiledWorkerExampleMilliseconds = slowPlatformTimeout(30_000);
 
 const installSynchronousScoringStall = (database: string, stall = true) =>
   Effect.sync(() => {

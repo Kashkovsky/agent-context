@@ -1,6 +1,7 @@
 import {runtimeLinuxLibc} from '@threadnote/platform/system';
 import {Array as EffectArray} from 'effect';
 import {TestError} from '@threadnote/testing/test-error';
+import {slowPlatformTimeout} from '@threadnote/testing/slow-platform-timeout';
 import {execFile} from '@threadnote/testing/node-child-process';
 import {chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, utimes} from '@threadnote/testing/node-fs-promises';
 import {tmpdir} from '@threadnote/testing/node-os';
@@ -18,7 +19,10 @@ const execute = promisify(execFile);
 const JsonRecordSchema = Schema.Record(Schema.String, Schema.Unknown);
 const childProcessOutput = (cause: unknown, key: 'stdout' | 'stderr'): unknown =>
   typeof cause === 'object' && cause !== null && key in cause ? Reflect.get(cause, key) : undefined;
-const posixIt = process.platform === 'win32' ? it.skip : it;
+// About 18 sequential installer runs over the 186 MB release archive. macOS Intel
+// hosts need 177-545 s for this work, close to the 600 s default.
+const posixIt = (name: string, test: () => Promise<void>) =>
+  (process.platform === 'win32' ? it.skip : it)(name, test, slowPlatformTimeout(600_000));
 
 posixIt('POSIX bootstrap verifies and installs the standalone Bun release without Node or Bun in PATH', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'threadnote-posix-bootstrap-')));
