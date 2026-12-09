@@ -32,6 +32,7 @@ import {describe, expect, it, vi} from 'vitest';
 import {canonicalFileUri, Counter, type Observation, type QueryOutcome} from '@threadnote/semantic/contracts';
 import type {Continuation} from '@threadnote/semantic/views';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {runCommandEffect} from '@threadnote/platform/command';
 import * as PlatformSystem from '@threadnote/platform/system';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {
@@ -2296,6 +2297,47 @@ describe('public owned semantic buffers', () => {
         expect(yield* f.readiness(request)).toMatchObject({status: 'invalid-request'});
       expect(f.attachedViews).toHaveLength(0);
     }).pipe(provideTestLayer(queryIo), TestClock.withLive),
+  );
+  effectIt.effect(
+    'readiness and queries from a subdirectory use the worktree root profile and resolve the file there',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* ownedBufferFixture;
+        const subdirectory = f.path.join(f.root, 'pkg');
+        yield* runCommandEffect('git', ['-C', f.root, 'init', '-q']);
+        yield* f.fs.makeDirectory(subdirectory);
+        yield* f.fs.writeFileString(f.path.join(subdirectory, 'inner.ts'), 'export const inner = 1;\n');
+        const start = yield* f.readiness({action: 'start', callerCwd: subdirectory, file: 'inner.ts', language: 'go'});
+        if (start.status !== 'ok' || !start.job) throw new Error('Missing subdirectory readiness job');
+        let state = yield* f.readiness({action: 'status', callerCwd: subdirectory, job: start.job});
+        for (let poll = 0; poll < 20 && state.status === 'ok' && state.progress.state !== 'ready'; poll++) {
+          yield* Effect.sleep(5);
+          state = yield* f.readiness({action: 'status', callerCwd: subdirectory, job: start.job});
+        }
+        expect(state).toMatchObject({status: 'ok', progress: {state: 'ready'}});
+        const inner = canonicalFileUri((yield* f.path.toFileUrl(f.path.join(subdirectory, 'inner.ts'))).href);
+        expect(f.attachedViews[0]?.uri).toBe(inner);
+        const query = yield* runSemanticAgentQueryWith(f.host, f.config, {
+          callerCwd: subdirectory,
+          file: 'inner.ts',
+          language: 'go',
+          operation: 'hover',
+          maxItems: 1,
+          maxBytes: 8192,
+        });
+        expect(query).toMatchObject({status: 'ok'});
+        // With a project, a relative file resolves against that project, not the caller directory.
+        const scoped = {callerCwd: f.root, project: 'pkg', file: 'inner.ts', language: 'go'} as const;
+        expect(yield* f.readiness({action: 'start', ...scoped})).toMatchObject({status: 'ok'});
+        expect(
+          yield* runSemanticAgentQueryWith(f.host, f.config, {
+            ...scoped,
+            operation: 'hover',
+            maxItems: 1,
+            maxBytes: 8192,
+          }),
+        ).toMatchObject({status: 'ok'});
+      }).pipe(provideTestLayer(queryIo), TestClock.withLive),
   );
   effectIt.effect('saved-disk readiness and preview use one private attachment namespace without granting writes', () =>
     Effect.gen(function* () {

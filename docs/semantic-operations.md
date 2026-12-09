@@ -30,7 +30,10 @@ install` and each update restrict an owned data home to mode `0700`. A failed re
 `preparationFailureCode`, such as `capacity` when the bounded project tree check refuses the worktree. For TypeScript,
 that check does not hash Git-ignored paths such as `node_modules` and build output. It hashes the npm, pnpm and Yarn install
 records in an ignored `node_modules` directory, so a dependency install still starts a new analysis. The provider still
-reads ignored dependency types. Release pruning keeps
+reads ignored dependency types. In a Git worktree the check takes unchanged tracked files from Git's index and reads at most
+25,000 changed or untracked files and 512 MB. It also returns `capacity` for more than 20,000 untracked files, more than
+256 MB of untracked files, or one untracked file over 32 MB. A mass touch or copy can make Git's index stat data stale for more files and
+return `capacity`; run `git status` or `git update-index --refresh` in the worktree, then start readiness again. Release pruning keeps
 an earlier standalone release while a saved profile names a provider bundled in it; run setup again to use the current
 release's provider. Status exposes no
 source text, host artifact paths, provider stderr, environment values, bootstrap tokens or writer capabilities. Detailed

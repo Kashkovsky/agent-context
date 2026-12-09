@@ -274,6 +274,20 @@ describe.skipIf(!privateProfileSupported)('semantic operational inspection', () 
   );
 });
 
+describe('semantic caller directory', () => {
+  effectIt.effect('refuses a file callerCwd instead of walking up to the repository', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.fs.makeDirectory(f.path.join(f.root, '.git'));
+      const file = f.path.join(f.root, 'file.ts');
+      yield* f.fs.writeFileString(file, '');
+      expect(yield* runSemanticDoctor(f.config, {...f.request, callerCwd: file})).toMatchObject({
+        state: 'invalid-request',
+      });
+    }).pipe(provideTestLayer(layer), TestClock.withLive),
+  );
+});
+
 describe('semantic private profile proof', () => {
   effectIt.effect.skipIf(privateProfileSupported || Native.runtimePlatform === 'win32')(
     'refuses real unsupported-host private proof without creating or rewriting profile state',
