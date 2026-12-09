@@ -143,7 +143,7 @@ export const recordResolutionCandidateIndex = Effect.fn('codeGraph.recordResolut
               if (kind === REFERENCE_RUN && view.getUint32(offset + 8, true) >= index.paths.length) {
                 return yield* CodeGraphStoreError.of('Resolution-candidate reference ordinal is out of range.');
               }
-              const run = encoder.push(view, offset);
+              const run = encoder.push(block, view, offset);
               if (run !== undefined) pending.push(run);
               if (kind === REFERENCE_RUN) referenceEntries += 1;
               else symbolEntries += 1;
@@ -293,7 +293,8 @@ function createRunEncoder(kind: RunKind) {
     return run;
   };
   return {
-    push: (view: DataView, offset: number): EncodedRun | undefined => {
+    /** Copies one entry at `offset` of a sorted block; `view` spans the same bytes as `block`. */
+    push: (block: Uint8Array, view: DataView, offset: number): EncodedRun | undefined => {
       const key = view.getBigInt64(offset, true) >> RUN_KEY_SHIFT;
       const closed = entries >= RUN_ENTRIES && key !== lastKey ? close() : undefined;
       if (entries === 0) firstKey = Number(key);
@@ -302,7 +303,8 @@ function createRunEncoder(kind: RunKind) {
         grown.set(bytes);
         bytes = grown;
       }
-      bytes.set(new Uint8Array(view.buffer, view.byteOffset + offset, width), entries * width);
+      const target = entries * width;
+      for (let byte = 0; byte < width; byte += 1) bytes[target + byte] = block[offset + byte];
       entries += 1;
       lastKey = key;
       return closed;

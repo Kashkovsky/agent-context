@@ -1,6 +1,6 @@
 import {pipe as EffectArrayPipe} from 'effect';
 import {Array as EffectArray} from 'effect';
-import {Effect, FileSystem, Option, Result} from 'effect';
+import {Effect, FileSystem, Option, Path, Predicate, Result} from 'effect';
 import {createRepositoryFactAttributor} from '../extractor.js';
 import {finalCodeGraphFactBatches} from '../fact/budget.js';
 import {
@@ -175,10 +175,11 @@ interface ResolutionCandidateDiscoveryInput {
 }
 
 /**
- * Resolve from persisted evidence; `undefined` when it vanished before the
- * lookup. A path that was served degraded when the evidence was collected and
- * has active facts now can carry references the evidence never saw, so it
- * joins the closure and is rewritten from its current facts.
+ * Resolve from persisted evidence; `undefined` sends the caller to a fresh
+ * scan. That happens when the evidence vanished before the lookup, or when a
+ * path that was served degraded at collection time has active facts now: its
+ * references, reexports and symbols can differ from the recorded ones, and
+ * the fresh scan records evidence from the current facts.
  */
 const indexedResolutionCandidateClosure = Effect.fn('codeGraph.indexedResolutionCandidateClosure')(function* (
   input: ResolutionCandidateDiscoveryInput,
@@ -188,6 +189,18 @@ const indexedResolutionCandidateClosure = Effect.fn('codeGraph.indexedResolution
 ) {
   const {matchResolutionCandidateIndex} = input.store;
   if (matchResolutionCandidateIndex === undefined) return undefined;
+  if (degradedPaths.length > 0) {
+    const degraded = new Set(degradedPaths);
+    const degradedFiles = EffectArray.filter(input.baseFiles, file => degraded.has(file.path));
+    if (degradedFiles.length !== degraded.size) return undefined;
+    const active = yield* activeCachedFactPaths(
+      input.store,
+      input.layout.databasePath,
+      degradedFiles,
+      input.languagePacks,
+    );
+    if (active.size > 0) return undefined;
+  }
   const closure = yield* resolveIndexedProjectResolutionCandidateClosure({
     additionalReexports: input.candidateReexports,
     initialLookupKeys: input.initialLookupKeys,
@@ -198,22 +211,9 @@ const indexedResolutionCandidateClosure = Effect.fn('codeGraph.indexedResolution
   });
   // Evidence that disappeared between the receipt and the lookup is not a closure result.
   if (closure.mode === 'fallback' && closure.reason === 'cache-incomplete') return undefined;
-  if (closure.mode === 'fallback') return resolutionCandidateScanFallback(closure, input.currentChangedFiles.length);
-  if (degradedPaths.length === 0) return closure satisfies ResolutionCandidateDiscovery;
-  const degraded = new Set(degradedPaths);
-  const degradedFiles = EffectArray.filter(input.baseFiles, file => degraded.has(file.path));
-  if (degradedFiles.length !== degraded.size) return undefined;
-  const promoted = yield* activeCachedFactPaths(
-    input.store,
-    input.layout.databasePath,
-    degradedFiles,
-    input.languagePacks,
-  );
-  if (promoted.size === 0) return closure satisfies ResolutionCandidateDiscovery;
-  return {
-    ...closure,
-    paths: [...new Set([...closure.paths, ...promoted])].sort(compareCodeUnits),
-  } satisfies ResolutionCandidateDiscovery;
+  return closure.mode === 'fallback'
+    ? resolutionCandidateScanFallback(closure, input.currentChangedFiles.length)
+    : (closure satisfies ResolutionCandidateDiscovery);
 });
 
 /**
@@ -248,7 +248,7 @@ const scannedResolutionCandidateClosure = Effect.fn('codeGraph.scannedResolution
   );
   return yield* Effect.scoped(
     Effect.gen(function* () {
-      const spill = yield* resolutionCandidateSpill();
+      const spill = yield* resolutionCandidateSpill(input.layout.databasePath);
       let collected: ProjectResolutionCandidateIndex | undefined;
       const scan = yield* scanProjectResolutionCandidateClosure({
         ...(spill === undefined ? {} : {spill}),
@@ -306,12 +306,15 @@ const scannedResolutionCandidateClosure = Effect.fn('codeGraph.scannedResolution
 
 /**
  * Temporary append-only scratch file for spilled projection segments, removed
- * when the scan scope closes. Without a file system service the scan keeps
- * every record in memory under the aggregate caps.
+ * when the scan scope closes. It sits beside the graph database, on the same
+ * disk-backed file system, so a memory-backed system temporary directory never
+ * holds it. Without file system services the scan keeps every record in memory
+ * under the aggregate caps.
  */
-const resolutionCandidateSpill = Effect.fn('codeGraph.resolutionCandidateSpill')(function* () {
+const resolutionCandidateSpill = Effect.fn('codeGraph.resolutionCandidateSpill')(function* (databasePath: string) {
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
-  if (Option.isNone(fileSystem)) return undefined;
+  const paths = yield* Effect.serviceOption(Path.Path);
+  if (Option.isNone(fileSystem) || Option.isNone(paths)) return undefined;
   const fs = fileSystem.value;
   const spillError = (cause: unknown): ProjectResolutionCandidateSpillError => ({
     _tag: 'ProjectResolutionCandidateSpillError',
@@ -319,7 +322,10 @@ const resolutionCandidateSpill = Effect.fn('codeGraph.resolutionCandidateSpill')
   });
   const opened = yield* Effect.result(
     Effect.gen(function* () {
-      const path = yield* fs.makeTempFileScoped({prefix: 'threadnote-resolution-candidates-'});
+      const path = yield* fs.makeTempFileScoped({
+        directory: paths.value.dirname(databasePath),
+        prefix: 'resolution-candidate-spill-',
+      });
       return yield* fs.open(path, {flag: 'w+'});
     }),
   );
@@ -339,11 +345,7 @@ const resolutionCandidateSpill = Effect.fn('codeGraph.resolutionCandidateSpill')
 });
 
 function isProjectionSpillError(error: unknown): error is ProjectResolutionCandidateSpillError {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    (error as {readonly _tag?: unknown})._tag === 'ProjectResolutionCandidateSpillError'
-  );
+  return Predicate.isTagged(error, 'ProjectResolutionCandidateSpillError');
 }
 
 export interface CodeGraphResolutionEvidenceOwner {

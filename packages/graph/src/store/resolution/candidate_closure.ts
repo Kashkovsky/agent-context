@@ -26,7 +26,6 @@ export const PROJECT_RESOLUTION_CANDIDATE_MAX_PROJECTION_OBSERVED_KEY_BYTES = 25
 export const PROJECT_RESOLUTION_CANDIDATE_MAX_REEXPORTS = 10_000;
 export const PROJECT_RESOLUTION_CANDIDATE_MAX_REEXPORT_LOOKUP_KEYS = 100_000;
 export const PROJECT_RESOLUTION_CANDIDATE_MAX_REEXPORT_KEY_BYTES = 8 * 1_048_576;
-const PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK = PROJECTION_RECORDS_PER_CHUNK;
 /**
  * Scratch ceiling when the projection spills: 12 bytes per reference and 8 per
  * symbol entry keep a full spill below 768 MiB of temporary storage.
@@ -41,11 +40,8 @@ const PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORD_BYTES =
  * association and reexport-key limits.
  */
 export const PROJECT_RESOLUTION_CANDIDATE_PROJECTION_STORAGE_MAX_BYTES =
-  Math.ceil(
-    PROJECT_RESOLUTION_CANDIDATE_MAX_PROJECTION_OBSERVATIONS /
-      PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK,
-  ) *
-  PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK *
+  Math.ceil(PROJECT_RESOLUTION_CANDIDATE_MAX_PROJECTION_OBSERVATIONS / PROJECTION_RECORDS_PER_CHUNK) *
+  PROJECTION_RECORDS_PER_CHUNK *
   PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORD_BYTES;
 
 export type ProjectResolutionCandidateScanFallbackDetail =
@@ -901,27 +897,4 @@ function isNonNegativeSafeInteger(value: number): boolean {
 
 function isPositiveSafeInteger(value: number): boolean {
   return Number.isSafeInteger(value) && value > 0;
-}
-
-/**
- * Evidence from explicit entries in memory, for callers that already hold
- * them. Duplicate symbol fingerprints are allowed and recorded once.
- */
-export function projectResolutionCandidateIndexFromEntries(input: {
-  readonly degradedPaths?: readonly string[];
-  readonly paths: readonly string[];
-  readonly references: readonly {readonly fingerprint: bigint; readonly ordinal: number}[];
-  readonly reexports: readonly ProjectResolutionReexportKeys[];
-  readonly symbols: readonly bigint[];
-}): ProjectResolutionCandidateIndex {
-  const buffer = createProjectionRecordBuffer({capacity: input.references.length + input.symbols.length});
-  for (const reference of input.references) buffer.append(reference.fingerprint, reference.ordinal);
-  for (const symbol of input.symbols) buffer.append(symbol, PROJECTION_SYMBOL_RECORD);
-  return {
-    degradedPaths: input.degradedPaths ?? [],
-    forEachSortedBlock: buffer.forEachSortedBlock,
-    paths: input.paths,
-    referenceEntries: input.references.length,
-    reexports: input.reexports,
-  };
 }

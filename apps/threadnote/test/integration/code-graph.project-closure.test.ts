@@ -1403,8 +1403,8 @@ describe('project-closure incremental indexing', () => {
             expect(normalizeGraph(yield* store.loadGraph(layout.databasePath, discovered.snapshot.id))).toEqual(
               normalizeGraph(yield* store.loadGraph(fullLayout.databasePath, full.snapshot.id)),
             );
-            // The recorded evidence answers without decoding the base again.
-            expect(discovered.incrementalWork?.resolutionEvidenceFiles).toBeUndefined();
+            // Active facts for a recorded degraded path make the evidence stale, so the base is decoded again.
+            expect(discovered.incrementalWork?.resolutionEvidenceFiles).toBe(base.materialization?.totalFiles ?? 0);
             expect(resolutionCandidateIndexOwners(layout.databasePath)).toEqual([base.snapshot.id]);
           }),
         root => Effect.sync(() => rmSync(root, {force: true, recursive: true})),

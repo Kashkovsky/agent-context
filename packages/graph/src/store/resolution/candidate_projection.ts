@@ -72,78 +72,56 @@ export function createProjectionRecordBuffer(input: {
   let records = 0;
   let spilledRecords = 0;
 
-  const recordAt = (record: number): {readonly fingerprint: bigint; readonly kind: number} => {
-    const chunk = Math.floor(record / PROJECTION_RECORDS_PER_CHUNK);
-    const offset = record % PROJECTION_RECORDS_PER_CHUNK;
-    return {fingerprint: recordHashes[chunk][offset], kind: recordKinds[chunk][offset]};
-  };
+  /** Little-endian 32-bit word views of the fingerprint chunks: no BigInt work per record. */
+  const recordWords: Uint32Array[] = [];
 
-  const sortedBuffer = (): {readonly references: Uint8Array; readonly symbols: Uint8Array} => {
-    let referenceCount = 0;
+  /**
+   * Sorts the buffered records of one kind into persisted entry order.
+   * References order by signed fingerprint and ordinal; symbols are distinct.
+   */
+  const sortedBuffer = (kind: ProjectionEntryKind): Uint8Array => {
+    const positions: number[] = [];
     for (let record = 0; record < records; record += 1) {
-      if (recordAt(record).kind !== PROJECTION_SYMBOL_RECORD) referenceCount += 1;
+      const isSymbol =
+        recordKinds[Math.floor(record / PROJECTION_RECORDS_PER_CHUNK)][record % PROJECTION_RECORDS_PER_CHUNK] ===
+        PROJECTION_SYMBOL_RECORD;
+      if (isSymbol === (kind === 'symbol')) positions.push(record);
     }
-    const symbolCount = records - referenceCount;
-    const referenceHigh = new Int32Array(referenceCount);
-    const referenceLow = new Uint32Array(referenceCount);
-    const referenceOrdinal = new Uint32Array(referenceCount);
-    const symbolHigh = new Int32Array(symbolCount);
-    const symbolLow = new Uint32Array(symbolCount);
-    let references = 0;
-    let symbols = 0;
-    for (let record = 0; record < records; record += 1) {
-      const {fingerprint, kind} = recordAt(record);
-      const high = Number(BigInt.asIntN(32, fingerprint >> 32n));
-      const low = Number(fingerprint & 0xffff_ffffn);
-      if (kind === PROJECTION_SYMBOL_RECORD) {
-        symbolHigh[symbols] = high;
-        symbolLow[symbols] = low;
-        symbols += 1;
-      } else {
-        referenceHigh[references] = high;
-        referenceLow[references] = low;
-        referenceOrdinal[references] = kind;
-        references += 1;
-      }
+    const count = positions.length;
+    const high = new Int32Array(count);
+    const low = new Uint32Array(count);
+    const ordinal = new Uint32Array(count);
+    for (let index = 0; index < count; index += 1) {
+      const record = positions[index];
+      const chunk = Math.floor(record / PROJECTION_RECORDS_PER_CHUNK);
+      const offset = record % PROJECTION_RECORDS_PER_CHUNK;
+      low[index] = recordWords[chunk][offset * 2];
+      high[index] = recordWords[chunk][offset * 2 + 1] | 0;
+      ordinal[index] = recordKinds[chunk][offset];
     }
-    const referenceOrder = Uint32Array.from({length: referenceCount}, (_, position) => position).sort(
-      (left, right) =>
-        referenceHigh[left] - referenceHigh[right] ||
-        referenceLow[left] - referenceLow[right] ||
-        referenceOrdinal[left] - referenceOrdinal[right],
+    positions.length = 0;
+    const order = Uint32Array.from({length: count}, (_, position) => position).sort(
+      (left, right) => high[left] - high[right] || low[left] - low[right] || ordinal[left] - ordinal[right],
     );
-    const referenceBytes = new Uint8Array(referenceCount * REFERENCE_ENTRY_BYTES);
-    const referenceView = new DataView(referenceBytes.buffer);
-    for (let position = 0; position < referenceCount; position += 1) {
-      const source = referenceOrder[position];
-      const offset = position * REFERENCE_ENTRY_BYTES;
-      referenceView.setUint32(offset, referenceLow[source], true);
-      referenceView.setInt32(offset + 4, referenceHigh[source], true);
-      referenceView.setUint32(offset + 8, referenceOrdinal[source], true);
-    }
-    const symbolOrder = Uint32Array.from({length: symbolCount}, (_, position) => position).sort(
-      (left, right) => symbolHigh[left] - symbolHigh[right] || symbolLow[left] - symbolLow[right],
-    );
-    let distinct = 0;
-    const symbolBytes = new Uint8Array(symbolCount * SYMBOL_ENTRY_BYTES);
-    const symbolView = new DataView(symbolBytes.buffer);
-    for (let position = 0; position < symbolCount; position += 1) {
-      const source = symbolOrder[position];
-      if (distinct > 0) {
-        const previous = (distinct - 1) * SYMBOL_ENTRY_BYTES;
-        if (
-          symbolView.getInt32(previous + 4, true) === symbolHigh[source] &&
-          symbolView.getUint32(previous, true) === symbolLow[source]
-        ) {
+    const width = kind === 'reference' ? REFERENCE_ENTRY_BYTES : SYMBOL_ENTRY_BYTES;
+    const bytes = new Uint8Array(count * width);
+    const view = new DataView(bytes.buffer);
+    let written = 0;
+    for (let position = 0; position < count; position += 1) {
+      const source = order[position];
+      if (kind === 'symbol' && written > 0) {
+        const previous = (written - 1) * width;
+        if (view.getInt32(previous + 4, true) === high[source] && view.getUint32(previous, true) === low[source]) {
           continue;
         }
       }
-      const offset = distinct * SYMBOL_ENTRY_BYTES;
-      symbolView.setUint32(offset, symbolLow[source], true);
-      symbolView.setInt32(offset + 4, symbolHigh[source], true);
-      distinct += 1;
+      const offset = written * width;
+      view.setUint32(offset, low[source], true);
+      view.setInt32(offset + 4, high[source], true);
+      if (kind === 'reference') view.setUint32(offset + 8, ordinal[source], true);
+      written += 1;
     }
-    return {references: referenceBytes, symbols: symbolBytes.subarray(0, distinct * SYMBOL_ENTRY_BYTES)};
+    return bytes.subarray(0, written * width);
   };
 
   const spilledSource = (spill: ProjectionSpill, offset: number, entries: number, width: number): SegmentSource => ({
@@ -178,7 +156,9 @@ export function createProjectionRecordBuffer(input: {
       const chunk = Math.floor(records / PROJECTION_RECORDS_PER_CHUNK);
       const offset = records % PROJECTION_RECORDS_PER_CHUNK;
       if (recordHashes[chunk] === undefined) {
-        recordHashes.push(new BigUint64Array(PROJECTION_RECORDS_PER_CHUNK));
+        const hashes = new BigUint64Array(PROJECTION_RECORDS_PER_CHUNK);
+        recordHashes.push(hashes);
+        recordWords.push(new Uint32Array(hashes.buffer));
         recordKinds.push(new Uint32Array(PROJECTION_RECORDS_PER_CHUNK));
       }
       recordHashes[chunk][offset] = fingerprint;
@@ -188,13 +168,14 @@ export function createProjectionRecordBuffer(input: {
     flush: Effect.gen(function* () {
       const spill = input.spill;
       if (spill === undefined || records === 0) return;
-      const sorted = sortedBuffer();
-      const referenceOffset = yield* spill.append(sorted.references);
-      const symbolOffset = yield* spill.append(sorted.symbols);
+      const references = sortedBuffer('reference');
+      const referenceOffset = yield* spill.append(references);
+      const symbols = sortedBuffer('symbol');
+      const symbolOffset = yield* spill.append(symbols);
       segments.push({
-        referenceEntries: sorted.references.length / REFERENCE_ENTRY_BYTES,
+        referenceEntries: references.length / REFERENCE_ENTRY_BYTES,
         referenceOffset,
-        symbolEntries: sorted.symbols.length / SYMBOL_ENTRY_BYTES,
+        symbolEntries: symbols.length / SYMBOL_ENTRY_BYTES,
         symbolOffset,
       });
       spilledRecords += records;
@@ -205,8 +186,9 @@ export function createProjectionRecordBuffer(input: {
     forEachRecord: visit =>
       Effect.gen(function* () {
         for (let record = 0; record < records; record += 1) {
-          const value = recordAt(record);
-          visit(value.fingerprint, value.kind);
+          const chunk = Math.floor(record / PROJECTION_RECORDS_PER_CHUNK);
+          const offset = record % PROJECTION_RECORDS_PER_CHUNK;
+          visit(recordHashes[chunk][offset], recordKinds[chunk][offset]);
         }
         if (input.spill === undefined) return;
         for (const segment of segments) {
@@ -250,10 +232,7 @@ export function createProjectionRecordBuffer(input: {
             );
           }
         }
-        if (records > 0) {
-          const sorted = sortedBuffer();
-          sources.push(memorySource(kind === 'reference' ? sorted.references : sorted.symbols, width));
-        }
+        if (records > 0) sources.push(memorySource(sortedBuffer(kind), width));
         yield* mergeSortedSources(sources, width, kind === 'symbol', visit);
       }),
   };

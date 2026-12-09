@@ -13,7 +13,6 @@ import {
   resolveIndexedProjectResolutionCandidateClosure,
   scanProjectResolutionCandidateClosure,
   type ProjectResolutionCandidateClosure,
-  projectResolutionCandidateIndexFromEntries,
   type ProjectResolutionCandidateIndex,
   type ProjectResolutionCandidateSpill,
   type ProjectResolutionCandidateSpillError,
@@ -25,6 +24,10 @@ import type {
   CodeGraphReference,
   CodeGraphSymbol,
 } from '@threadnote/graph/types';
+import {
+  createProjectionRecordBuffer,
+  PROJECTION_SYMBOL_RECORD,
+} from '@threadnote/graph/store/resolution/candidate_projection';
 import {citationPlatformLayer} from '../helpers/citation-platform.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
@@ -95,6 +98,66 @@ describe('resolution-candidate closure oracle', () => {
         expect(yield* sortedIndexEntries(spilledIndex!)).toEqual(yield* sortedIndexEntries(memoryIndex!));
       }),
     {fastCheck: {numRuns: 150}},
+  );
+
+  effectIt.effect('merges spilled segments larger than one read block in persisted order', () =>
+    Effect.gen(function* () {
+      // 30 consumers of 400 distinct keys each: 12,000 references and as many symbols.
+      const model: ResolutionModel = {
+        barrels: [],
+        consumers: Array.from({length: 30}, (_, consumer) =>
+          Array.from({length: 400}, (_, key) => ({form: 'named' as const, name: `k${consumer}_${key}`, target: 0})),
+        ),
+        modules: [Array.from({length: 30 * 400}, (_, key) => `k${Math.floor(key / 400)}_${key % 400}`)],
+      };
+      const repository = repositoryFacts(model);
+      const query = {additionalReexports: [], initialLookupKeys: []};
+      let memoryIndex: ProjectResolutionCandidateIndex | undefined;
+      let spilledIndex: ProjectResolutionCandidateIndex | undefined;
+      yield* fullScanClosure(repository, query, {
+        onIndex: value => {
+          memoryIndex = value;
+        },
+      });
+      const spill = memorySpill();
+      yield* fullScanClosure(repository, query, {
+        onIndex: value => {
+          spilledIndex = value;
+        },
+        spill,
+        spillCapacity: 9_000,
+      });
+
+      expect(spill.appendedBytes()).toBeGreaterThan(9_000 * 8);
+      const spilledEntries = yield* sortedIndexEntries(spilledIndex!);
+      expect(spilledEntries).toEqual(yield* sortedIndexEntries(memoryIndex!));
+      expect(spilledEntries.references.length).toBeGreaterThan(4_096);
+    }),
+  );
+
+  effectIt.effect('bounds spilled records and surfaces scratch storage failures', () =>
+    Effect.gen(function* () {
+      const model: ResolutionModel = {
+        barrels: [],
+        consumers: [[{form: 'named', name: 'alpha', target: 0}], [{form: 'named', name: 'beta', target: 0}]],
+        modules: [['alpha', 'beta']],
+      };
+      const repository = repositoryFacts(model);
+      const query = {additionalReexports: [], initialLookupKeys: []};
+      const capped = yield* fullScanClosure(repository, query, {maximumSpilledRecords: 2, spillCapacity: 1});
+      expect(capped).toMatchObject({
+        detail: 'candidate-projection-spilled-records',
+        mode: 'fallback',
+        reason: 'project-closure-unbounded',
+      });
+
+      const failing: ProjectResolutionCandidateSpill = {
+        append: () => Effect.fail({_tag: 'ProjectResolutionCandidateSpillError', cause: new Error('disk full')}),
+        read: () => Effect.succeed(0),
+      };
+      const failed = yield* Effect.flip(fullScanClosure(repository, query, {spill: failing, spillCapacity: 1}));
+      expect(failed._tag).toBe('ProjectResolutionCandidateSpillError');
+    }),
   );
 });
 
@@ -678,6 +741,7 @@ function fullScanClosure(
     /** Buffered records per spilled segment; omitted keeps every record in memory. */
     readonly spillCapacity?: number;
     readonly spill?: ProjectResolutionCandidateSpill;
+    readonly maximumSpilledRecords?: number;
     readonly degradedPaths?: ReadonlySet<string>;
   } = {},
 ): Effect.Effect<ProjectResolutionCandidateClosure, ProjectResolutionCandidateSpillError> {
@@ -706,10 +770,35 @@ function fullScanClosure(
     ...(options.onIndex === undefined ? {} : {onIndex: options.onIndex}),
     ...(options.spillCapacity === undefined
       ? {}
-      : {maximumProjectionObservations: options.spillCapacity, spill: options.spill ?? memorySpill()}),
+      : {
+          maximumProjectionObservations: options.spillCapacity,
+          spill: options.spill ?? memorySpill(),
+          ...(options.maximumSpilledRecords === undefined
+            ? {}
+            : {maximumSpilledRecords: options.maximumSpilledRecords}),
+        }),
     plan,
     ...(options.projectionFingerprint === undefined ? {} : {projectionFingerprint: options.projectionFingerprint}),
   });
+}
+
+/** Evidence from explicit entries held in memory; duplicate symbols are recorded once. */
+function projectResolutionCandidateIndexFromEntries(input: {
+  readonly paths: readonly string[];
+  readonly references: readonly {readonly fingerprint: bigint; readonly ordinal: number}[];
+  readonly reexports: readonly ProjectResolutionReexportKeys[];
+  readonly symbols: readonly bigint[];
+}): ProjectResolutionCandidateIndex {
+  const buffer = createProjectionRecordBuffer({capacity: input.references.length + input.symbols.length});
+  for (const reference of input.references) buffer.append(reference.fingerprint, reference.ordinal);
+  for (const symbol of input.symbols) buffer.append(symbol, PROJECTION_SYMBOL_RECORD);
+  return {
+    degradedPaths: [],
+    forEachSortedBlock: buffer.forEachSortedBlock,
+    paths: input.paths,
+    referenceEntries: input.references.length,
+    reexports: input.reexports,
+  };
 }
 
 /** Append-only in-memory scratch storage with the file contract: reads may return fewer bytes than asked. */
