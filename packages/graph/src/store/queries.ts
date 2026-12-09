@@ -1654,7 +1654,7 @@ const selectSearchSymbolsWithSql = Effect.fn('codeGraph.selectSearchSymbolsWithS
   });
   const exactPath = normalizeExactSearchPath(query);
   // A common simple name can match far more declarations than the page holds; fetch a wider
-  // exact page so the path ranking, not SQL name order, decides which copies survive.
+  // exact page so the path ranking, not SQL name order, usually decides which copies survive.
   const exactLimit = Math.min(500, Math.max(64, safeLimit * 8));
   const exactStatement = codeGraphExactSymbolQueryStatement(snapshotId, baseSnapshotId, exactPath ?? query, exactLimit);
   const exactRows = [...(yield* sql.unsafe<SearchSymbolRow>(exactStatement.text, exactStatement.parameters))];

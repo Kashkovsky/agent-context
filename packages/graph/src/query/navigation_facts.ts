@@ -16,7 +16,7 @@ export const PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY =
 /** The Go, Rust and Java pack identities that carry qualified standard-library write proofs. */
 export const GO_NAVIGATION_PROOF_CACHE_IDENTITY = '1e2e0e2e822c043380052d87a200bad6f19ca25d37246b33f67092cbca642161';
 export const RUST_NAVIGATION_PROOF_CACHE_IDENTITY = '576e47f622cdd2ff39db3627d4ad11f7d209e524576dabaf39ad006889392018';
-export const JAVA_NAVIGATION_PROOF_CACHE_IDENTITY = '09cedffeb7ca94184cb27b5e214102f189d0af296d00f12edbf98fd963787ab7';
+export const JAVA_NAVIGATION_PROOF_CACHE_IDENTITY = '755349d52454221240995d735e4b49decc725e67505fb4a6d089d275cf71234d';
 /**
  * The extractor pack that owns proofs for a path; other files have no navigation proof capability.
  * These extensions mirror the TypeScript, Python, Go, Rust and Java pack matchers.

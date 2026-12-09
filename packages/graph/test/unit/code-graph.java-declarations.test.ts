@@ -12,6 +12,7 @@ const PROJECT = `package com.acme;
 import com.acme.base.ComponentManager;
 
 public interface Project extends ComponentManager, AreaInstance, Comparable<Project> {
+  /** Editor popup group. */
   String GROUP_EDITOR_POPUP = "EditorPopupMenu";
   int FIRST = 1, SECOND = 2;
   String name();
@@ -53,6 +54,10 @@ effectIt.layer(TreeSitterRuntime.layer.pipe(Layer.provideMerge(citationPlatformL
         ['com.acme.Project.Holder.hidden', false],
         ['com.acme.Project.Holder.alsoHidden', false],
       ]);
+      expect(fields[0]).toMatchObject({
+        documentation: expect.stringContaining('Editor popup group.'),
+        signature: expect.stringContaining('String GROUP_EDITOR_POPUP'),
+      });
       const project = byQualifiedName.get('com.acme.Project')!;
       const holder = byQualifiedName.get('com.acme.Project.Holder')!;
       expect(EffectArray.map(fields, field => parentOf.get(field.id))).toEqual([

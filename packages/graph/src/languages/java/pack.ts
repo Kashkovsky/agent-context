@@ -21,8 +21,8 @@ const DECLARATIONS = `
 (annotation_type_declaration name: (identifier) @name) @definition.annotation
 (method_declaration name: (identifier) @name) @definition.method
 (constructor_declaration name: (identifier) @name) @definition.constructor
-(field_declaration declarator: (variable_declarator name: (identifier) @name) @definition.field)
-(constant_declaration declarator: (variable_declarator name: (identifier) @name) @definition.field)
+(field_declaration declarator: (variable_declarator name: (identifier) @name)) @definition.field
+(constant_declaration declarator: (variable_declarator name: (identifier) @name)) @definition.field
 (enum_constant name: (identifier) @name) @definition.enum_case
 (module_declaration name: (_) @name) @definition.module
 `;
@@ -47,8 +47,7 @@ const REFERENCES = `
 const definition: TreeSitterLanguageDefinition = {
   asset: JAVA_GRAMMAR,
   declarationQuery: DECLARATIONS,
-  // A field symbol spans its own declarator, so `int a, b;` yields siblings; modifiers live on the declaration.
-  exported: node => !/\bprivate\b/.test(header(node.type === 'variable_declarator' ? (node.parent ?? node) : node)),
+  exported: node => !/\bprivate\b/.test(header(node)),
   id: 'java',
   importFromNode: node => parseJvmImport(node.text),
   lookupKeysForSymbol: jvmSymbolLookupKeys,
