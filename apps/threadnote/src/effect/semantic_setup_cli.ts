@@ -54,6 +54,11 @@ export const runSemanticGuidedSetup = Effect.fn('semantic.guidedSetup')(function
 
   yield* Console.log(heading('Threadnote semantic setup'));
   yield* Console.log(`Project: ${root}`);
+  yield* Console.log(
+    muted(
+      'This sets up TypeScript and JavaScript. Java and Kotlin semantic analysis are not available in this release.',
+    ),
+  );
   const preview = yield* runSemanticDoctor(config, request, 'setup', options.bundledTypeScript);
   if (preview.state !== 'preview')
     return yield* fail([

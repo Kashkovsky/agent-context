@@ -29,6 +29,7 @@ import {
   readSemanticAgentQueryInput,
 } from '../../src/effect/semantic_cli.js';
 import {threadnoteCommand} from '../../src/effect/cli.js';
+import {semanticSetupGap} from '../../src/semantic/host_catalog.js';
 import {EffectMcpServerRegistry} from '../../src/effect/ai/mcp.js';
 import {captureConsole} from '../../src/effect/console.js';
 import {ApplicationLayer} from '../../src/effect/runtime.js';
@@ -1325,7 +1326,12 @@ describe('semantic capability discovery', () => {
     const deferred = semanticCapabilities({language: 'kotlin'});
     expect(deferred.status).toBe('deferred');
     expect(deferred.providers).toEqual([]);
-    expect(deferred.reason).toContain('Kotlin is deferred');
+    expect(deferred.reason).toBe(semanticSetupGap('kotlin'));
+    expect(semanticCapabilities({language: 'java'})).toMatchObject({
+      status: 'ok',
+      reason: semanticSetupGap('java'),
+      nextAction: semanticSetupGap('java'),
+    });
     const unsupported = semanticCapabilities({language: 'ruby'});
     expect(unsupported.status).toBe('unsupported');
     expect(unsupported.providers).toEqual([]);
