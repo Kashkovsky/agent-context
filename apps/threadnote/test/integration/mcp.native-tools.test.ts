@@ -5748,8 +5748,8 @@ describe('Threadnote MCP toolsets', () => {
           EffectArray.flatMap(textContents(read.content), block =>
             isWarning(block) ? [Effect.pipe(block.text, EffectString.slice(9))] : [],
           );
-        // Each concurrent read bounds its own sync enqueue at 100 ms, so one read can report "not confirmed"
-        // while the other reports "queued". The warnings are checked below; the projected memory must match.
+        // Both reads write one sync demand file under a short bounded lock wait, so the read that loses the lock can
+        // report "not confirmed" while the other reports "queued". The warnings are checked below; the memory must match.
         expect(aliasRead.content).toHaveLength(primaryRead.content.length);
         expect(EffectArray.filter(textContents(aliasRead.content), block => !isWarning(block))).toEqual(
           EffectArray.filter(textContents(primaryRead.content), block => !isWarning(block)),
