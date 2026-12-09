@@ -186,8 +186,9 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
         contextBriefGraphQueryDeadline(baseDeadline, readBudget!.deadline!, status.readySnapshot?.symbolCount ?? 0),
         read,
       );
-  // Only a skipped worktree observation leaves a ready status deferred: never present it as current.
-  return status.freshness === 'deferred'
+  // A large checkout's skipped worktree observation leaves the status deferred: never present it as current.
+  return status.freshness === 'deferred' &&
+    (status.readySnapshot?.fileCount ?? 0) > CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT
     ? {
         ...evidence,
         gaps: stableGraphStrings([...evidence.gaps, 'graph-worktree-unverified']),

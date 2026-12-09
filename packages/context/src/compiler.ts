@@ -12,6 +12,7 @@ import {Clock, DateTime, Effect, Schema} from 'effect';
 import {
   makeReadDeadline,
   ReadDeadlineExceeded,
+  readDeadlineRemaining,
   withinReadDeadline,
   type ReadDeadline,
 } from '@threadnote/platform/read_deadline';
@@ -234,6 +235,8 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
     eagerGraph ??
     (yield* readGraph(withResumeMemoryGraphAnchors(plan.graph, lexicalMemory, plan.codeAnchors.candidateLimit)));
   if (scaledGraph && !graphExpired) afterGraphDeadline = yield* deadlineAfterGraph(readDeadline, maximumDeadline);
+  // A scaled source ends status at the shared deadline, so a later graph read can only expire: keep the first read.
+  const followUpGraphRead = Effect.map(readDeadlineRemaining(readDeadline), remaining => !scaledGraph || remaining > 0);
   const fallbackMemory = () =>
     mergeContextBriefMemoryEvidence(
       lexicalMemory,
@@ -282,9 +285,10 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
   if (ordinaryTaskAnchors) {
     const codeRefs = contextBriefTaskGraphAnchors(plan.graph.query, lexicalMemory, initialGraph, 8);
     if (codeRefs.length > 0) {
-      const anchored = yield* readGraph({...plan.graph, codeRefs});
+      const anchored = (yield* followUpGraphRead) ? yield* readGraph({...plan.graph, codeRefs}) : undefined;
       // Locators are hints. An unresolved locator must never erase the truthful task-only read.
       if (
+        anchored !== undefined &&
         anchored.citationValidationFence?.kind === 'repository' &&
         initialGraph.citationValidationFence?.kind === 'repository' &&
         anchored.citationValidationFence.repositoryId === initialGraph.citationValidationFence.repositoryId &&
@@ -328,7 +332,7 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
     );
     const selectedPlan = withSelectedResumeGraphAnchors(plan.graph, selected, plan.codeAnchors.candidateLimit);
     const initialPlan = withResumeMemoryGraphAnchors(plan.graph, lexicalMemory, plan.codeAnchors.candidateLimit);
-    if (!sameCodeRefs(selectedPlan.codeRefs, initialPlan.codeRefs)) {
+    if (!sameCodeRefs(selectedPlan.codeRefs, initialPlan.codeRefs) && (yield* followUpGraphRead)) {
       graph = yield* readGraph(selectedPlan);
       if (!sameGraphValidationFence(initialGraph, graph)) {
         const refreshedValidations = dependencies.citationValidation
