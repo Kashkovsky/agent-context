@@ -197,18 +197,38 @@ export const resolveCodeGraphScopeRoute = Effect.fn('codeGraph.resolveScopeRoute
   if (matches.length === 0) return {state: 'full'} as const satisfies CodeGraphScopeRoute;
   const [project] = matches;
   if (matches.length === 1 && project !== undefined) return selectedRoute(project);
-  const projects = [...matches].sort((left, right) => Effect2.pipe(left.name, EffectString.localeCompare(right.name)));
+  // A project without a graph block at this repository is the full-repository graph. Offer it next to the scopes.
+  const unscoped = yield* Effect.forEach(
+    EffectArray.filter(manifest.projects, project => project.graph === undefined),
+    project => expandPath(project.path).pipe(Effect.map(root => ({project, root}))),
+  );
+  const fullRepositoryProjects = yield* rootedProjectsInCallerRepository(
+    EffectArray.filter(unscoped, candidate => pathContains(path, candidate.root, caller)),
+    caller,
+  );
+  const byName = (left: ProjectManifest, right: ProjectManifest) =>
+    Effect2.pipe(left.name, EffectString.localeCompare(right.name));
+  const projects = [...[...matches].sort(byName), ...[...fullRepositoryProjects].sort(byName)];
   const scopeChoices = EffectArray.join(
     EffectArray.map(projects, project => {
-      const roots = project.graph?.roots.length ? EffectArray.join(project.graph.roots, ', ') : '.';
+      const roots =
+        project.graph === undefined
+          ? 'full repository'
+          : project.graph.roots.length
+            ? EffectArray.join(project.graph.roots, ', ')
+            : '.';
       return `- ${project.name}: ${roots}`;
     }),
     '\n',
   );
+  const fullRepositoryHint =
+    fullRepositoryProjects.length > 0
+      ? ''
+      : '\nFor the full-repository graph, run `threadnote project create <name> --path <repository>` and select that project.';
   return yield* CodeGraphScopeRoutingError.make({
     reason: 'ambiguous',
     projects: EffectArray.map(projects, project => ({name: project.name, roots: project.graph?.roots ?? []})),
-    message: `Graph scope is ambiguous for this cwd: ${matches.length} configured scopes match. Set project (or CLI --project) to one of:\n${scopeChoices}`,
+    message: `Graph scope is ambiguous for this cwd: ${matches.length} configured scopes match. Set project (or CLI --project) to one of:\n${scopeChoices}${fullRepositoryHint}`,
   });
 });
 

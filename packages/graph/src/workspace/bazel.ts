@@ -8,7 +8,12 @@ import {
   parseBazelSyntax,
   type BazelCall,
 } from '../languages/bazel/syntax.js';
-import type {CodeGraphWorkspace, CodeGraphWorkspaceDependency, CodeGraphWorkspaceProject} from '../languages/types.js';
+import type {
+  CodeGraphWorkspace,
+  CodeGraphWorkspaceDependency,
+  CodeGraphWorkspaceDependencyUsage,
+  CodeGraphWorkspaceProject,
+} from '../languages/types.js';
 import {compareCodeUnits} from '../ordering.js';
 import type {CodeGraphInventoryFile} from '../types.js';
 import {boundedCodeGraphWorkspaceDiagnostics, resolveCodeGraphWorkspaceDiagnostics} from './diagnostics.js';
@@ -16,8 +21,14 @@ import {basename, dirname, materializeBuildWorkspaces, relativeContainedPath, wo
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 
+interface BazelDependencyLabel {
+  readonly evidence: string;
+  readonly label: string;
+  readonly usage?: CodeGraphWorkspaceDependencyUsage;
+}
+
 interface BazelPackageCandidate {
-  readonly dependencyLabels: readonly {readonly evidence: string; readonly label: string}[];
+  readonly dependencyLabels: readonly BazelDependencyLabel[];
   readonly evidence: string;
   readonly name: string;
   readonly packagePath: string;
@@ -27,16 +38,21 @@ interface BazelPackageCandidate {
 
 const BAZEL_WORKSPACE_MARKERS = new Set(['module.bazel', 'workspace', 'workspace.bazel']);
 const BAZEL_BUILD_FILES = new Set(['build', 'build.bazel']);
-const BAZEL_DEPENDENCY_ATTRIBUTES = new Set([
-  'actual',
-  'deps',
-  'exports',
-  'implementation_deps',
-  'plugins',
-  'runtime_deps',
-  'toolchains',
-  'tools',
+/**
+ * Source attributes make the target's code depend on the label. The other attributes only affect how Bazel builds,
+ * tests, or runs the target, so they stay in the workspace model but do not widen a scoped graph closure.
+ */
+const BAZEL_DEPENDENCY_ATTRIBUTE_USAGE: ReadonlyMap<string, CodeGraphWorkspaceDependencyUsage | undefined> = new Map([
+  ['actual', undefined],
+  ['deps', undefined],
+  ['exports', undefined],
+  ['implementation_deps', undefined],
+  ['plugins', 'build'],
+  ['runtime_deps', 'runtime'],
+  ['toolchains', 'build'],
+  ['tools', 'build'],
 ]);
+const BAZEL_TEST_RULE = /(?:^|_)test(?:_suite)?$/u;
 
 /**
  * Discovers Bazel statically from checked-in Starlark. It deliberately does not invoke Bazel or evaluate macros.
@@ -94,7 +110,7 @@ export function discoverBazelWorkspace(files: readonly CodeGraphInventoryFile[])
       const syntax = parseBazelSyntax(file.content!);
       if (syntax.bounded) diagnostics.push(`${file.path}: workspace discovery reached its deterministic syntax bound`);
       return {
-        dependencyLabels: bazelDependencyLabels(syntax.calls, packagePath, file.path),
+        dependencyLabels: bazelDependencyLabels(syntax.calls, file.content!, packagePath, file.path),
         evidence: file.path,
         name: packagePath ? `//${packagePath}` : '//',
         packagePath,
@@ -149,7 +165,15 @@ export function discoverBazelWorkspace(files: readonly CodeGraphInventoryFile[])
         if (targetId === undefined) {
           diagnostics.push(`${dependency.evidence}: local Bazel package //${parsed.value.packagePath} was not indexed`);
         } else if (targetId !== id) {
-          dependencies.set(targetId, {evidence: dependency.evidence, provenance: 'declared', targetId});
+          const existing = dependencies.get(targetId);
+          if (existing === undefined || dependencyUsageRank(dependency.usage) < dependencyUsageRank(existing.usage)) {
+            dependencies.set(targetId, {
+              evidence: dependency.evidence,
+              provenance: 'declared',
+              targetId,
+              ...(dependency.usage === undefined ? {} : {usage: dependency.usage}),
+            });
+          }
         }
       }
       const dependencyDetails = [...dependencies.values()].sort((left, right) =>
@@ -203,27 +227,50 @@ export function discoverBazelWorkspace(files: readonly CodeGraphInventoryFile[])
 
 function bazelDependencyLabels(
   calls: readonly BazelCall[],
+  content: string,
   packagePath: string,
   evidence: string,
-): readonly {readonly evidence: string; readonly label: string}[] {
-  const output = new Map<string, {readonly evidence: string; readonly label: string}>();
+): readonly BazelDependencyLabel[] {
+  const output = new Map<string, BazelDependencyLabel>();
+  const add = (label: string, usage: CodeGraphWorkspaceDependencyUsage | undefined) => {
+    const existing = output.get(label);
+    if (existing !== undefined && dependencyUsageRank(existing.usage) <= dependencyUsageRank(usage)) return;
+    output.set(label, {evidence, label, ...(usage === undefined ? {} : {usage})});
+  };
   for (const call of calls) {
     const callee = Effect.pipe(call.callee, EffectString.replace(/\s+/gu, ''));
     if (callee === 'load') {
+      // A load() names Starlark rule code, not a source dependency of the package.
       const label = call.strings[0]?.value;
       const canonical = label ? canonicalBazelLabel(label, packagePath) : Option.none();
-      if (Option.isSome(canonical)) output.set(canonical.value, {evidence, label: canonical.value});
+      if (Option.isSome(canonical)) add(canonical.value, 'build');
       continue;
     }
+    const testTarget = isBazelTestTarget(call, callee, content);
     for (const attribute of call.attributes) {
-      if (!BAZEL_DEPENDENCY_ATTRIBUTES.has(attribute.name)) continue;
+      if (!BAZEL_DEPENDENCY_ATTRIBUTE_USAGE.has(attribute.name)) continue;
+      const usage = testTarget ? 'test' : BAZEL_DEPENDENCY_ATTRIBUTE_USAGE.get(attribute.name);
       for (const literal of attribute.strings) {
         const canonical = canonicalBazelLabel(literal.value, packagePath);
-        if (Option.isSome(canonical)) output.set(canonical.value, {evidence, label: canonical.value});
+        if (Option.isSome(canonical)) add(canonical.value, usage);
       }
     }
   }
   return [...output.values()].sort((left, right) => compareCodeUnits(left.label, right.label));
+}
+
+function isBazelTestTarget(call: BazelCall, callee: string, content: string): boolean {
+  if (BAZEL_TEST_RULE.test(Effect.pipe(callee, EffectString.split('.')).at(-1) ?? '')) return true;
+  const testOnly = bazelAttribute(call, 'testonly');
+  return (
+    Option.isSome(testOnly) &&
+    /^\s*(?:True|1)\s*$/u.test(Effect.pipe(content, EffectString.slice(testOnly.value.start, testOnly.value.end)))
+  );
+}
+
+/** Source dependencies (no usage) win over build, runtime, and test usage of the same target. */
+function dependencyUsageRank(usage: CodeGraphWorkspaceDependencyUsage | undefined): number {
+  return usage === undefined ? 0 : 1;
 }
 
 function bazelDeclaredWorkspaceName(file: CodeGraphInventoryFile): string | undefined {

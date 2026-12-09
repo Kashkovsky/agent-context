@@ -105,6 +105,45 @@ describe('fresh scope routing identity observations', () => {
           _tag: 'Failure',
           failure: {reason: 'ambiguous', projects: [{name: 'Alpha'}, {name: 'Beta'}]},
         });
+        if (result._tag === 'Failure') expect(result.failure.message).toContain('threadnote project create');
+      }).pipe(TestClock.withLive),
+    );
+    test.effect('offers the full-repository project next to ambiguous scopes', () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        yield* f.fs.writeFileString(
+          f.manifest,
+          JSON.stringify({
+            version: 1,
+            projects: [
+              ...EffectArray.map(['Alpha', 'Beta'], name => ({
+                name,
+                path: f.root,
+                seed: [],
+                uri: `threadnote://resources/repos/${name}`,
+                graph: {closure: 'dependencies', roots: [name]},
+              })),
+              {name: 'Whole', path: f.root, seed: [], uri: 'threadnote://resources/repos/whole'},
+              {name: 'Elsewhere', path: f.home, seed: [], uri: 'threadnote://resources/repos/elsewhere'},
+            ],
+          }),
+        );
+        const result = yield* resolveCodeGraphScopeRoute(f.manifest, f.root).pipe(Effect.result);
+        expect(result).toMatchObject({
+          _tag: 'Failure',
+          failure: {
+            reason: 'ambiguous',
+            projects: [
+              {name: 'Alpha', roots: ['Alpha']},
+              {name: 'Beta', roots: ['Beta']},
+              {name: 'Whole', roots: []},
+            ],
+          },
+        });
+        if (result._tag === 'Failure') {
+          expect(result.failure.message).toContain('- Whole: full repository');
+          expect(result.failure.message).not.toContain('project create');
+        }
       }).pipe(TestClock.withLive),
     );
     test.effect('obtains one fresh identity for identical caller and project paths on every invocation', () =>
