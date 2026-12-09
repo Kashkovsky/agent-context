@@ -9,6 +9,7 @@ import {
   type CodeGraphBlobReuseFile,
 } from '../../blob_reuse.js';
 import {configureConnection} from '../session.js';
+import {isCodeGraphFixturePath} from '../../resolution/fixture.js';
 import {CODE_GRAPH_FILE_BLOB_AUTHORITY_TABLE} from '../cache/authority.js';
 import {CODE_GRAPH_STORED_FACT_CODEC, storedCodeGraphFactRawBytesSql} from '../../fact/storage.js';
 import {type CodeGraphProvenance, type CodeGraphRelation, CodeGraphStoreError} from '../../types.js';
@@ -1025,13 +1026,8 @@ const TEST_PATH_DIRECTORIES = new Set([
 ]);
 
 /**
- * Fixture data directories hold input files for tests, often partial or
- * deliberately invalid copies of production declarations. In large JVM
- * repositories they can outnumber the production sources, so they rank
- * below both production code and the tests that use them.
+ * Fixture data ranks below both production code and the tests that use it.
  */
-const FIXTURE_PATH_DIRECTORIES = new Set(['__fixtures__', 'fixtures', 'test-data', 'test_data', 'testdata']);
-
 const FIXTURE_PATH_SCORE_MULTIPLIER = 0.5;
 
 const DOCUMENTATION_QUERY_TERMS = new Set([
@@ -1120,19 +1116,9 @@ export function codeGraphSymbolPathScoreMultiplier(path: string, queryTerms: rea
   if (pathClass === 'implementation') return 1;
   const requestedTerms = pathClass === 'test' ? TEST_QUERY_TERMS : DOCUMENTATION_QUERY_TERMS;
   if (EffectArray.some(queryTerms, term => requestedTerms.has(term))) return 1;
-  return pathClass === 'test' && isFixturePath(path)
+  return pathClass === 'test' && isCodeGraphFixturePath(path)
     ? FIXTURE_PATH_SCORE_MULTIPLIER
     : SYMBOL_PATH_CLASS_SCORE_MULTIPLIERS[pathClass];
-}
-
-function isFixturePath(path: string): boolean {
-  const directories = Effect2.pipe(
-    path,
-    EffectString.replaceAll('\\', '/'),
-    EffectString.toLowerCase,
-    EffectString.split('/'),
-  ).slice(0, -1);
-  return EffectArray.some(directories, segment => FIXTURE_PATH_DIRECTORIES.has(segment));
 }
 
 /** Prefer production methods that own a mutation or lifecycle transition over lexical copies of that behavior. */

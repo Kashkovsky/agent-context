@@ -36,7 +36,7 @@ export const CODE_GRAPH_PROTOCOL_VERSIONS = {
   checkpointSemantic: 2,
   inventoryReuseReceipt: 2,
   managerCatalogRevision: 2,
-  resolutionSurface: 1,
+  resolutionSurface: 2,
   reusableBaseReceipt: 2,
 } as const;
 
