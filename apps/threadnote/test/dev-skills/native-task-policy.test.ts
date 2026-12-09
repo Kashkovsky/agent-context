@@ -148,6 +148,90 @@ describe('standard-profile tree snapshots', () => {
     }).pipe(runCycle),
   );
 
+  const commitTreeSetup = () =>
+    Effect.gen(function* () {
+      const f = yield* standard();
+      const task = (command: string, fields: Record<string, unknown> = {}) =>
+        runNativeTaskAction(f.config, {command, runId: 'native-run', callerCwd: f.repo, ...fields}).pipe(
+          Effect.map(object),
+        );
+      const view = () => readNativeTaskView(f.config, {runId: 'native-run', callerCwd: f.repo});
+      const head = () => f.git(['rev-parse', 'HEAD']).pipe(Effect.map(result => EffectString.trim(result.stdout)));
+      const review = (snapshot: Record<string, unknown>) =>
+        f.mutate('validate-review', {
+          snapshotId: snapshot.snapshotId,
+          attemptId: 'a1',
+          report: {
+            snapshotId: snapshot.snapshotId,
+            phaseHash: snapshot.phaseHash,
+            snapshotTree: snapshot.tree,
+            status: 'complete',
+            mode: 'full',
+            selected: ['correctness', 'simplicity'],
+            lanes: [
+              {name: 'correctness', status: 'complete'},
+              {name: 'simplicity', status: 'complete'},
+            ],
+            findings: [],
+          },
+        });
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = 1;\n');
+      const dirty = yield* task('record-snapshot');
+      const first = object(object(dirty.snapshot).snapshot);
+      expect(first).toMatchObject({dirty: true, head: yield* head()});
+      return {f, task, view, head, review, first};
+    });
+
+  effectIt.effect('records the committed HEAD of a reviewed dirty tree and reuses its review', () =>
+    Effect.gen(function* () {
+      const {f, task, view, head, review, first} = yield* commitTreeSetup();
+      yield* review(first);
+      expect(yield* task('record-snapshot')).toMatchObject({replayed: true, snapshot: {snapshot: {head: first.head}}});
+      yield* f.git(['commit', '-qam', 'phase one']);
+      const committed = yield* task('record-snapshot');
+      const second = object(object(committed.snapshot).snapshot);
+      expect(committed.replayed).toBe(false);
+      expect(second).toMatchObject({
+        tree: first.tree,
+        head: yield* head(),
+        dirty: false,
+        reviewBasis: {snapshotId: first.snapshotId, tree: first.tree},
+      });
+      expect(second).not.toHaveProperty('supersedes');
+      expect(second.head).not.toBe(first.head);
+      // The review of the identical tree covers the new snapshot, so the card asks for validation, not a review.
+      expect((yield* view()).next).toMatchObject({action: 'validate', snapshotId: second.snapshotId});
+      expect(yield* task('record-snapshot')).toMatchObject({
+        replayed: true,
+        snapshot: {snapshot: {snapshotId: second.snapshotId}},
+      });
+      const validated = yield* task('record-validation', {
+        snapshotRef: String(committed.snapshotRef),
+        validation: {
+          checks: [{command: 'private flow', result: 'passed', evidence: 'Actual scoped source fixture.'}],
+          acceptance: [{criterion: 'one works', result: 'passed', evidence: 'Source readback.'}],
+        },
+      });
+      expect(yield* task('deliver-local', {validationRef: String(validated.validationRef)})).toMatchObject({
+        status: 'delivered',
+      });
+      const phase = (yield* readNativeWorkflowState(f.config, 'native-run'))?.state.cycle?.state.phases.one;
+      expect(phase).toMatchObject({head: second.head, tree: first.tree});
+    }).pipe(runCycle),
+  );
+
+  effectIt.effect('records the committed HEAD of an unreviewed dirty tree and still asks for its review', () =>
+    Effect.gen(function* () {
+      const {f, task, view, head, first} = yield* commitTreeSetup();
+      yield* f.git(['commit', '-qam', 'phase one']);
+      const committed = yield* task('record-snapshot');
+      const second = object(object(committed.snapshot).snapshot);
+      expect(committed.replayed).toBe(false);
+      expect(second).toMatchObject({tree: first.tree, head: yield* head(), supersedes: first.snapshotId});
+      expect((yield* view()).next).toMatchObject({action: 'review', snapshotId: second.snapshotId});
+    }).pipe(runCycle),
+  );
+
   effectIt.effect('refuses the strict recovery commands and points at record-snapshot', () =>
     Effect.gen(function* () {
       const f = yield* standard();
@@ -290,6 +374,69 @@ describe('standard-profile derived ownership', () => {
         status: 'ok',
         warnings: [{_tag: 'warn', gate: 'scope.out-of-plan', detail: {files: ['notes.md']}}],
       });
+    }).pipe(runCycle),
+  );
+
+  effectIt.effect('drops a transient untracked baseline file from out-of-plan once it is gone', () =>
+    Effect.gen(function* () {
+      const f = yield* cycleFixture(
+        ['one'],
+        'local',
+        false,
+        false,
+        true,
+        undefined,
+        repo => FileSystem.FileSystem.use(fs => fs.writeFileString(`${repo}/probe.md`, 'Transient probe.\n')),
+        {},
+        {policy: 'standard'},
+      );
+      const record = () =>
+        runNativeTaskAction(f.config, {command: 'record-snapshot', runId: 'native-run', callerCwd: f.repo}).pipe(
+          Effect.map(object),
+        );
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = 1;\n');
+      expect((yield* record()).warnings).toBeUndefined();
+      yield* f.fs.remove(f.path.join(f.repo, 'probe.md'));
+      yield* f.git(['commit', '-qam', 'phase one']);
+      expect((yield* record()).warnings).toBeUndefined();
+      expect(yield* storedSnapshot(f.config)).toMatchObject({dirty: false, outOfPlan: []});
+      const stored = yield* readNativeWorkflowState(f.config, 'native-run');
+      expect(stored?.state.cycle?.snapshots.at(-1)?.incoming).toEqual([
+        expect.objectContaining({path: 'probe.md', source: 'upstream', mode: '000000'}),
+      ]);
+    }).pipe(runCycle),
+  );
+
+  effectIt.effect('still warns when a phase deletes a committed file with a preserved edit', () =>
+    Effect.gen(function* () {
+      const f = yield* cycleFixture(
+        ['one'],
+        'local',
+        false,
+        false,
+        true,
+        undefined,
+        repo =>
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            yield* fs.writeFileString(`${repo}/notes.md`, 'Committed note.\n');
+            yield* runCommandEffect('git', ['-C', repo, 'add', 'notes.md']);
+            yield* runCommandEffect('git', ['-C', repo, 'commit', '-qm', 'note']);
+            yield* fs.writeFileString(`${repo}/notes.md`, 'Edited note.\n');
+          }),
+        {},
+        {policy: 'standard'},
+      );
+      const record = () =>
+        runNativeTaskAction(f.config, {command: 'record-snapshot', runId: 'native-run', callerCwd: f.repo}).pipe(
+          Effect.map(object),
+        );
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = 1;\n');
+      expect((yield* record()).warnings).toBeUndefined();
+      yield* f.fs.remove(f.path.join(f.repo, 'notes.md'));
+      expect((yield* record()).warnings).toEqual([
+        {_tag: 'warn', gate: 'scope.out-of-plan', detail: {files: ['notes.md']}},
+      ]);
     }).pipe(runCycle),
   );
 

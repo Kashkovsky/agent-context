@@ -55,6 +55,13 @@ artifact paths and SHA-256 digests using the existing TypeScript, Python, Go, Ru
 qualification basis is [the provider lock](../config/semantic-providers/qualification-lock.json); an upstream `latest`
 version is never selected. Only the TypeScript compiler is bundled with a release.
 
+Java semantic analysis is not available to users in this release. A Java profile needs a pinned jdtls candidate and
+a prepared Java project model. Threadnote does not bundle jdtls, and `semantic import run` is the only path that can
+prepare the model, but it refuses until a qualified import contract exists (see [Local Java import
+policy](#local-java-import-policy)). Kotlin is not supported. For a Java or Kotlin request without a configured Java
+provider, `semantic capabilities`, `setup`, `doctor`, `status`, `semantic_readiness` and `semantic_query` all return
+the same reason and point to the structural code graph and memory, which work for both languages.
+
 Private profile read/publication uses the existing native descriptor, ownership, identity and ACL boundary, available on
 the current Darwin arm64 candidate. This is not production qualification. Missing or unsupported ACL proof fails closed. Publication requires a canonical private
 data home and private descendants; `0700`/`0600` mode bits alone never prove ACL privacy. Unexpected grants are refused
