@@ -4,6 +4,7 @@ import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {
   inspectSemanticHostProfile,
   SemanticHostProfile,
+  type SemanticHostProfileScope,
   SemanticHostProfileFault,
   writeSemanticHostProfile,
 } from './host_profile.js';
@@ -20,6 +21,7 @@ import {bundledNativeTypeScriptCandidate, verifyNativeTypeScriptCandidate} from 
 import {SemanticLanguage, SemanticSetupFault} from './provider.js';
 import {semanticHostSelection, semanticSetupGap, type NativeTypeScriptHostCandidate} from './host_catalog.js';
 import {semanticAgentQueryHost} from './agent_queries.js';
+import {resolveSemanticRepository} from './repository_scope.js';
 import {resolveWorktreeRoot} from './worktree_root.js';
 
 const RuntimeStatus = Schema.Struct({
@@ -75,6 +77,8 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
 ) {
   let javaImportPolicy = 'not-assessed';
   let javaImportMode: string | undefined;
+  // Which saved profile applies (status, doctor, disable) or which one setup writes.
+  let profileScope: SemanticHostProfileScope | undefined;
   const result = (state: string, nextAction: string, details: object = {}) => ({
     version: 1 as const,
     action,
@@ -96,6 +100,7 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
       sourceReplay: false,
       productionQualified: false,
     },
+    ...(profileScope === undefined ? {} : {profileScope}),
     ...details,
   });
   // A language that no shipped setup path configures gets its honest reason instead of a pointer back to setup.
@@ -164,10 +169,21 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
       ...(selected?.profile.javaImport ? {javaImport: selected.profile.javaImport} : {}),
     };
     const profile = action === 'setup' ? (request.profile ?? bundledProfile ?? selected?.profile) : selected?.profile;
+    // Setup shares one catalog-only profile across the worktrees of a repository. A worktree that holds a Java import
+    // policy, or a directory outside a resolvable Git repository, keeps its own profile. An existing worktree profile
+    // without a policy is promoted: setup saves it as the repository profile and removes the worktree copy.
+    const setupScope: SemanticHostProfileScope =
+      action === 'setup' &&
+      profile?.javaImport === undefined &&
+      Option.isSome(yield* resolveSemanticRepository(worktree))
+        ? 'repository'
+        : 'worktree';
+    profileScope = action === 'setup' ? setupScope : selected?.scope;
     // What applying this setup would do to the saved profile: guided setup reports it before asking.
     const profileChange = !selected
       ? 'create'
-      : JSON.stringify(profile) === JSON.stringify(selected.profile)
+      : JSON.stringify(profile) === JSON.stringify(selected.profile) &&
+          (action !== 'setup' || selected.scope === setupScope)
         ? 'none'
         : 'update';
     if (!profile) return result('missing', actions.missing);
@@ -185,7 +201,15 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
           {profileDigest: selected?.digest},
         );
       if (!selected || request.expectedDigest !== selected.digest) return result('incompatible', actions.incompatible);
-      const written = yield* writeSemanticHostProfile(config, worktree, {...profile, enabled: false}, selected.digest);
+      // Disable acts on the profile that applies: an inherited repository profile is disabled for every worktree
+      // that inherits it; a worktree's own profile only for that worktree.
+      const written = yield* writeSemanticHostProfile(
+        config,
+        worktree,
+        {...profile, enabled: false},
+        selected.digest,
+        selected.scope,
+      );
       javaImportPolicy = profile.javaImport ? 'disabled' : 'absent';
       javaImportMode = profile.javaImport?.mode;
       return result('disabled', actions.disabled, {profileDigest: written.digest, changed: written.changed});
@@ -283,7 +307,7 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
             ...(bundledProfile ? {providerSource: 'bundled'} : {}),
           },
         );
-      const written = yield* writeSemanticHostProfile(config, worktree, profile, request.expectedDigest);
+      const written = yield* writeSemanticHostProfile(config, worktree, profile, request.expectedDigest, setupScope);
       javaImportPolicy = profile.javaImport ? (profile.enabled ? 'configured' : 'disabled') : 'absent';
       javaImportMode = profile.javaImport?.mode;
       return result(

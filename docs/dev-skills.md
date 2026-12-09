@@ -44,7 +44,7 @@ The preview lists the file changes and shared consumers. Confirm that preview to
 
 ## Readiness
 
-Installation status and workflow readiness are separate. The skills use Threadnote's compiled workflow command; Python is not required. Planning needs Git, ripgrep and the host's core Threadnote integration. PR operations also need GitHub CLI and repository credentials. Status reports missing prerequisites; installing workflows does not configure MCP, hooks or agent instructions.
+Installation status and workflow readiness are separate. The skills use Threadnote's compiled workflow command; Python is not required. Planning needs Git and the host's core Threadnote integration. PR operations also need GitHub CLI and repository credentials. Status reports missing prerequisites; installing workflows does not configure MCP, hooks or agent instructions.
 
 Configuration checks do not prove that a task's repository, publication credentials or approved content are ready. Those are checked when the workflow runs. Private local planning does not need a Git sharing team. Durable publication follows the user's sharing rules and requires the configured destination and concrete approved content.
 

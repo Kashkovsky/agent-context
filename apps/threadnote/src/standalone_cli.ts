@@ -952,10 +952,12 @@ async function handoffSaveWorkerProgram() {
     const home = (yield* systemModule.SystemInfo).environment().THREADNOTE_HANDOFF_SAVE_HOME;
     if (!home) return;
     yield* lease.withStandaloneProcessLease(
-      (yield* admission.BackgroundInferenceAdmission).withForeground(home, worker.runHandoffSaveWorker(), {
-        existingHomeOnly: true,
-        nativeFree: true,
-      }),
+      admission.withForegroundBestEffort(
+        yield* admission.BackgroundInferenceAdmission,
+        home,
+        worker.runHandoffSaveWorker(),
+        {existingHomeOnly: true, nativeFree: true},
+      ),
     );
   }).pipe(Effect.provide(runtime.HandoffSaveWorkerLayer));
 }

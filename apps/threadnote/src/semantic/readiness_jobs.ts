@@ -41,7 +41,7 @@ import {
 } from '@threadnote/platform/system';
 import {sha256FileHex} from '@threadnote/platform/digest';
 import {getThreadnoteVersion, isStandaloneThreadnoteBuild} from '@threadnote/workspace/runtime-version';
-import {SemanticHostProfile, SemanticHostProfileFault} from './host_profile.js';
+import {decodeSemanticProfileForWorktree, SemanticHostProfileFault} from './host_profile.js';
 import {semanticCatalogKey, type SemanticHostCatalog} from './host_catalog.js';
 import {readBounded, semanticTreeDigest, semanticTypeScriptProjectDigest} from './fingerprint.js';
 import {nativeTypeScriptVerificationMilliseconds} from './providers/typescript_runtime.js';
@@ -194,16 +194,12 @@ export const verifyReadinessProfile = Effect.fn('semantic.readinessProfile')(fun
   });
   yield* proof;
   const bytes = yield* readBounded(file, 16384);
-  const profile = yield* Schema.decodeEffect(Schema.fromJsonString(SemanticHostProfile), {onExcessProperty: 'error'})(
-    new TextDecoder('utf-8', {fatal: true}).decode(bytes),
+  // A repository profile applies only to a worktree that still resolves to its common Git directory.
+  const {profile} = yield* decodeSemanticProfileForWorktree(bytes, scope.worktree).pipe(
+    Effect.mapError(() => LspFault.make({code: 'rejected'})),
   );
   yield* proof;
-  if (
-    !profile.enabled ||
-    profile.worktree !== scope.worktree ||
-    sha256HexSync(bytes) !== scope.profile ||
-    semanticCatalogKey(profile.catalog) !== catalog
-  )
+  if (!profile.enabled || sha256HexSync(bytes) !== scope.profile || semanticCatalogKey(profile.catalog) !== catalog)
     return yield* LspFault.make({code: 'rejected'});
 });
 
@@ -225,16 +221,46 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
   const jobs = new Map<string, Job>();
   // Saved-disk jobs for one project, language and environment share a provider session. Its update hides the
   // observation of every open document, so one preparation and its final check run at a time per session; later
-  // starts wait in the queue. A key is removed with its last retained job.
-  const diskSessions = new Map<string, Semaphore.Semaphore>();
+  // starts wait in the queue. Status rechecks take no turn: they only compare the active writers and turn count. A
+  // key is removed with its last retained job.
+  const diskSessions = new Map<string, {readonly lock: Semaphore.Semaphore; writers: number; turns: number}>();
   const diskSessionKey = (source: SemanticReadinessSource) =>
     JSON.stringify([source.project, source.language, source.environment ?? null]);
   const diskSession = (source: SemanticReadinessSource) => {
     const key = diskSessionKey(source);
-    let lock = diskSessions.get(key);
-    if (!lock) diskSessions.set(key, (lock = Semaphore.makeUnsafe(1)));
-    return lock;
+    let session = diskSessions.get(key);
+    if (!session) diskSessions.set(key, (session = {lock: Semaphore.makeUnsafe(1), writers: 0, turns: 0}));
+    return session;
   };
+  const diskWriter = <A, E, R>(source: SemanticReadinessSource, effect: Effect.Effect<A, E, R>) => {
+    const session = diskSession(source);
+    return Effect.acquireUseRelease(
+      Effect.sync(() => {
+        session.writers++;
+        session.turns++;
+      }),
+      () => effect,
+      () =>
+        Effect.sync(() => {
+          session.writers--;
+        }),
+    );
+  };
+  const diskTurn = <A, E, R>(source: SemanticReadinessSource, effect: Effect.Effect<A, E, R>) =>
+    diskSession(source).lock.withPermit(diskWriter(source, effect));
+  /** Another ready saved-disk job uses the provider session that this job would otherwise clean up. */
+  const sharedWithReady = (job: Job) =>
+    !job.source.buffer &&
+    EffectArray.some(
+      [...jobs.values()],
+      other =>
+        other !== job &&
+        !other.source.buffer &&
+        !other.cancelled &&
+        other.progress.state === 'ready' &&
+        other.observation !== undefined &&
+        diskSessionKey(other.source) === diskSessionKey(job.source),
+    );
   const terminatePending = (job: Job) =>
     Effect.suspend(() => {
       if (
@@ -291,7 +317,8 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
         Effect.sync(() => {
           const retained = new Set<string>();
           for (const job of jobs.values()) if (!job.source.buffer) retained.add(diskSessionKey(job.source));
-          for (const key of diskSessions.keys()) if (!retained.has(key)) diskSessions.delete(key);
+          for (const [key, session] of diskSessions)
+            if (!retained.has(key) && session.writers === 0) diskSessions.delete(key);
         }),
       ),
     );
@@ -369,6 +396,7 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
             if (jobs.size >= semanticReadinessLimits.maxJobs) return refusal();
             jobs.set(id, job);
             adopted = true;
+            let shared = false;
             let initializationFailureCode: LspFault['code'] | undefined;
             let preparationFailureCode: LspFault['code'] | undefined;
             const control: SemanticStartupControl = {
@@ -380,11 +408,14 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
                     job.progress = {...job.progress, state: 'running', stage, sequence: job.progress.sequence + 1};
                   }
                 }),
+              // A detached shared write can report after its job ended; that session belongs to the ready job.
               termination: terminate => {
+                if (terminal(job)) return;
                 job.terminate = terminate;
                 job.progress = {...job.progress, cleanup: 'pending'};
               },
               cleanup: disposition => {
+                if (shared && terminal(job)) return;
                 if (job.progress.cleanup !== 'unknown') job.progress = {...job.progress, cleanup: disposition};
               },
               cleanupUnknown: () => job.progress.cleanup === 'unknown',
@@ -396,18 +427,27 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
               },
             };
             const work = Effect.gen(function* () {
-              const observation = yield* ports.prepare(job.source, job.content, control, reserved);
+              shared = sharedWithReady(job);
+              const prepare = ports.prepare(job.source, job.content, control, reserved);
+              // An interrupted write would invalidate the session that a ready job uses. A cancel or deadline stops
+              // only this wait; the write itself ends within its own startup budget. Its own writer count keeps
+              // rechecks inconclusive after this turn ends. A provider fault in that write still retires the session.
+              const observation = yield* shared
+                ? Effect.forkIn(diskWriter(job.source, prepare), scope).pipe(Effect.flatMap(Fiber.join))
+                : prepare;
               job.observation = observation;
               yield* control.stage('finalizing');
               if (!(yield* ports.current(job.source, observation))) return yield* Effect.fail('source' as const);
             });
             const program = withinReadDeadline(
               workDeadline,
-              job.source.buffer ? work : diskSession(job.source).withPermit(work),
+              job.source.buffer ? work : diskTurn(job.source, work),
             ).pipe(
               Effect.onExit(exit =>
                 Effect.gen(function* () {
+                  // A ready job still uses the shared session; this job's cleanup leaves it running.
                   if (
+                    !shared &&
                     (job.cancelled ||
                       Exit.isFailure(exit) ||
                       (job.source.buffer && job.progress.cleanup === 'unknown')) &&
@@ -436,7 +476,7 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
                     cleanup:
                       job.progress.cleanup === 'unknown'
                         ? 'unknown'
-                        : !job.cancelled && Exit.isSuccess(exit)
+                        : shared || (!job.cancelled && Exit.isSuccess(exit))
                           ? 'retained'
                           : job.progress.cleanup === 'pending'
                             ? 'pending'
@@ -522,16 +562,19 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
       }
       const current = (observation: Observation) =>
         ports.current(job.source, observation).pipe(Effect.orElseSucceed(() => false));
+      const currentDisk = (observation: Observation) =>
+        Effect.gen(function* () {
+          const session = diskSession(job.source);
+          const writers = session.writers;
+          const turns = session.turns;
+          // A miss during another saved-disk job's write is inconclusive; the last verified ready state stands.
+          return (yield* current(observation)) || writers > 0 || session.writers > 0 || session.turns !== turns;
+        });
       if (
         !cancel &&
         job.progress.state === 'ready' &&
         job.observation &&
-        // While another saved-disk job prepares the shared session, the last verified ready state stands.
-        !(yield* job.source.buffer
-          ? current(job.observation)
-          : diskSession(job.source)
-              .withPermitsIfAvailable(1)(current(job.observation))
-              .pipe(Effect.map(Option.getOrElse(() => true))))
+        !(yield* job.source.buffer ? current(job.observation) : currentDisk(job.observation))
       ) {
         job.progress = {...job.progress, state: 'stale', sequence: job.progress.sequence + 1, failureOrigin: 'source'};
         if (job.source.buffer && !job.claimed) yield* closeJob(job).pipe(Effect.forkIn(scope));
