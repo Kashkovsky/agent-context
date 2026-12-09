@@ -7,12 +7,7 @@ import {createSemanticProposal, proposalPage, type SemanticProposal} from '@thre
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {semanticAgentQueryHost, type SemanticAgentQueryHost} from './agent_queries.js';
-import {
-  SemanticHostProfile,
-  semanticHostProfileName,
-  readSemanticHostProfile,
-  readSemanticPrivateProfile,
-} from './host_profile.js';
+import {decodeSemanticProfileForWorktree, readSemanticHostProfile, readSemanticPrivateProfile} from './host_profile.js';
 import {semanticHostSelection} from './host_catalog.js';
 import {SemanticLanguage, SemanticRange, type SemanticSession} from './provider.js';
 import * as Native from '@threadnote/platform/system';
@@ -197,7 +192,7 @@ export const runSemanticAgentChangeWith = <R>(
                 version: 1,
                 worktree,
                 profile: selected.digest,
-                principal: EffectString.slice(0, -5)(semanticHostProfileName(config, worktree)),
+                principal: selected.principal,
                 action: request.action,
                 ...scope,
                 maxBytes: request.maxBytes ?? semanticAgentChangeLimits.defaultPageBytes,
@@ -338,16 +333,12 @@ export const makeSemanticAgentChanges = Effect.fn('semantic.agentChanges')(funct
       });
       yield* verify;
       const bytes = yield* readBounded(profileFile, 16384);
-      const raw = yield* Effect.try({
-        try: () => JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes)),
-        catch: () => LspFault.make({code: 'rejected'}),
-      });
-      const profile = yield* Schema.decodeUnknownEffect(SemanticHostProfile, {onExcessProperty: 'error'})(raw).pipe(
+      // A repository profile applies only to a worktree that still resolves to its common Git directory.
+      const {profile} = yield* decodeSemanticProfileForWorktree(bytes, options.worktree).pipe(
         Effect.mapError(() => LspFault.make({code: 'rejected'})),
       );
       yield* verify;
-      if (!profile.enabled || profile.worktree !== options.worktree || sha256HexSync(bytes) !== request.profile)
-        return yield* LspFault.make({code: 'rejected'});
+      if (!profile.enabled || sha256HexSync(bytes) !== request.profile) return yield* LspFault.make({code: 'rejected'});
     });
   const pageResult = (base: object, proposal: SemanticProposal, maxBytes: number, offset?: number) =>
     Effect.try({

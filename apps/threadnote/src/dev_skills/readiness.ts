@@ -11,7 +11,7 @@ import {
 } from '../agent_integration/skills.js';
 import {devSkillsCompatibility, devSkillsRuntimeVersion} from './manifest.js';
 
-/** Configuration/executable probes only; installation never depends on task/share readiness. */
+/** Configuration/executable probes only; installation never depends on task/share readiness; ripgrep is an agent search convenience, not a gate (manifest prerequisites still list it as a hashed contract). */
 export const devSkillsReadiness = Effect.fn('devSkills.readiness')(function* (
   config: RuntimeConfig,
   target: DevSkillsTarget,
@@ -21,7 +21,7 @@ export const devSkillsReadiness = Effect.fn('devSkills.readiness')(function* (
   const prerequisites: DevSkillsIssue[] = installed
     ? devSkillsCompatibility(installed, yield* devSkillsRuntimeVersion())
     : [];
-  for (const command of ['threadnote', 'git', 'rg'])
+  for (const command of ['threadnote', 'git'])
     if (!(yield* findExecutable([command])))
       prerequisites.push({code: 'missing-command', message: `Install ${command} and expose it in the agent's PATH.`});
   const path = yield* Path.Path;

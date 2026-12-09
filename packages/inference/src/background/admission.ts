@@ -739,3 +739,37 @@ export class BackgroundInferenceAdmission extends Context.Service<
 >()('@threadnote/inference/background/admission/BackgroundInferenceAdmission') {
   static readonly layer = Layer.effect(this, makeBackgroundInferenceAdmission);
 }
+
+/**
+ * Foreground leases only ask background inference to yield. When the admission metadata is contended or unreadable
+ * (for example many concurrent agents on one machine), foreground work still runs, without a lease: the cost is a
+ * background batch that may not yield, never a failed user request. A program that itself fails is not rerun.
+ */
+export const withForegroundBestEffort = <A, E, R>(
+  admission: BackgroundInferenceAdmissionShape,
+  home: string,
+  program: Effect.Effect<A, E, R>,
+  options?: {readonly existingHomeOnly?: boolean; readonly nativeFree?: boolean},
+): Effect.Effect<A, E, R> =>
+  Effect.suspend(() => {
+    let started = false;
+    return admission
+      .withForeground(
+        home,
+        Effect.suspend(() => {
+          started = true;
+          return program;
+        }),
+        options,
+      )
+      .pipe(
+        Effect.catchIf(
+          (error): error is BackgroundInferenceAdmissionUnavailable =>
+            !started && Schema.is(BackgroundInferenceAdmissionUnavailable)(error),
+          () =>
+            Effect.logWarning(
+              'Background inference admission is unavailable; running foreground work without a lease.',
+            ).pipe(Effect.andThen(program)),
+        ),
+      );
+  });

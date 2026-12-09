@@ -214,7 +214,15 @@ const fixture = Effect.gen(function* () {
       },
     },
   };
-  return {config, request, input, profile, home, worktree};
+  const selected = {
+    home,
+    profile,
+    digest: sha256HexSync('profile'),
+    scope: 'worktree' as const,
+    principal: sha256HexSync('principal'),
+    repository: undefined,
+  };
+  return {config, request, input, profile, home, worktree, selected};
 });
 
 /** Keep the host profile boundary narrow: the fixture returns the selected profile or the given fault. */
@@ -233,7 +241,7 @@ describe('navigation semantic adapter', () => {
   effectIt.effect('answers not-running from one probe and starts nothing when no coordinator runs', () =>
     Effect.gen(function* () {
       const f = yield* fixture;
-      yield* withProfile(Effect.succeed({home: f.home, profile: f.profile, digest: sha256HexSync('profile')}));
+      yield* withProfile(Effect.succeed(f.selected));
       const results: SemanticAgentQueryResult[] = [];
       const original = AgentQueries.runSemanticAgentQueryWith;
       yield* Effect.acquireRelease(
@@ -274,7 +282,7 @@ describe('navigation semantic adapter', () => {
   effectIt.effect('keeps the structural input with a gap when a port dies or no profile authorizes it', () =>
     Effect.gen(function* () {
       const f = yield* fixture;
-      yield* withProfile(Effect.succeed({home: f.home, profile: f.profile, digest: sha256HexSync('profile')}));
+      yield* withProfile(Effect.succeed(f.selected));
       // An attachment that fails or dies is the outcome for the whole answer: there is no second probe.
       for (const outcome of [Effect.die('fixture attach defect'), Effect.fail(LspFault.make({code: 'prerequisite'}))]) {
         let attaches = 0;
@@ -295,7 +303,7 @@ describe('navigation semantic adapter', () => {
   effectIt.effect('keeps the other anchor when one anchor source cannot be read', () =>
     Effect.gen(function* () {
       const f = yield* fixture;
-      yield* withProfile(Effect.succeed({home: f.home, profile: f.profile, digest: sha256HexSync('profile')}));
+      yield* withProfile(Effect.succeed(f.selected));
       let attaches = 0;
       const dependency = makeNavigationSemanticDependency(
         f.config,
@@ -381,7 +389,7 @@ describe('navigation semantic readiness probe', () => {
         navigationSemanticReadiness(f.config, f.request.identity.repoRoot, paths);
       yield* withProfile(Effect.fail(HostProfile.SemanticHostProfileFault.make({reason: 'missing'})));
       expect(yield* readiness(['main.go'])).toBe('unconfigured');
-      yield* withProfile(Effect.succeed({home: f.home, profile: f.profile, digest: sha256HexSync('profile')}));
+      yield* withProfile(Effect.succeed(f.selected));
       expect(yield* readiness(['main.go'])).toBe('not-running');
       yield* bootstrap(f);
       expect(yield* readiness(['main.go'])).toBe('ready');

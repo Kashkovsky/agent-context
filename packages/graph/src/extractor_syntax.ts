@@ -107,21 +107,21 @@ function dottedEntityName(compiler: typeof ts, node: ts.Node): string | undefine
 }
 
 /**
- * Maps a dotted heritage target such as `ns.Base` or `ns.inner.Base` to the member imported through a namespace
- * binding (`import * as ns` or `import ns = require()`). Namespace declarations are not graph symbols, so a nested
- * member resolves by its final name.
+ * Maps a dotted heritage, call, or construct target such as `ns.Base`, `ns.fn`, or `ns.inner.Base` to the member
+ * imported through a namespace binding (`import * as ns` or `import ns = require()`). The member keeps its namespace
+ * path (`inner.Base`), which is its qualified name in the target module.
  */
 export function namespaceMemberImport(
   relation: string,
   targetName: string,
   imports: ReadonlyMap<string, {readonly imported: string; readonly specifier: string}> | undefined,
 ): {readonly imported: string; readonly specifier: string} | undefined {
-  if (imports === undefined || (relation !== 'extends' && relation !== 'implements')) return undefined;
+  if (imports === undefined || !['calls', 'constructs', 'extends', 'implements'].includes(relation)) return undefined;
   const [head, ...path] = Effect.pipe(targetName, EffectString.split('.'));
   const namespace = imports.get(head);
-  const member = path.at(-1);
-  if (namespace?.imported !== '*' || !member || EffectArray.some(path, segment => segment === '')) return undefined;
-  return {imported: member, specifier: namespace.specifier};
+  if (namespace?.imported !== '*' || path.length === 0 || EffectArray.some(path, segment => segment === ''))
+    return undefined;
+  return {imported: EffectArray.join(path, '.'), specifier: namespace.specifier};
 }
 
 export function relationshipExpressionName(
@@ -264,6 +264,47 @@ export function parseLocallyBoundTarget(value: string): string | undefined {
   if (!match) return undefined;
   try {
     return decodeURIComponent(match[1]);
+  } catch {
+    return undefined;
+  }
+}
+
+export function typescriptNameKey(path: string, name: string): string {
+  return `typescript:path:${encodeURIComponent(path)}:name:${encodeURIComponent(name)}`;
+}
+
+export function typescriptQualifiedKey(path: string, qualifiedName: string): string {
+  return `typescript:path:${encodeURIComponent(path)}:qualified:${encodeURIComponent(qualifiedName)}`;
+}
+
+export function typescriptCallableKey(
+  path: string,
+  value: string,
+  scope: 'name' | 'qualified',
+  discriminator: `arity:${number}` | 'implementation',
+): string {
+  return `${scope === 'name' ? typescriptNameKey(path, value) : typescriptQualifiedKey(path, value)}:${discriminator}`;
+}
+
+export function typescriptMergeCanonicalKey(path: string, value: string, scope: 'name' | 'qualified'): string {
+  return `${scope === 'name' ? typescriptNameKey(path, value) : typescriptQualifiedKey(path, value)}:merge-canonical`;
+}
+
+export function importBindingTarget(specifier: string, imported: string, local: string): string {
+  return `import:${encodeURIComponent(specifier)}:${encodeURIComponent(imported)}:${encodeURIComponent(local)}`;
+}
+
+export function parseImportBindingTarget(
+  value: string,
+): {readonly imported: string; readonly local: string; readonly specifier: string} | undefined {
+  const match = /^import:([^:]*):([^:]*):([^:]*)$/.exec(value);
+  if (!match) return undefined;
+  try {
+    return {
+      imported: decodeURIComponent(match[2]),
+      local: decodeURIComponent(match[3]),
+      specifier: decodeURIComponent(match[1]),
+    };
   } catch {
     return undefined;
   }
