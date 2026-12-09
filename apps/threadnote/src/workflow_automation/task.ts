@@ -147,8 +147,15 @@ const canonicalPhaseWatchProof = (
       item.snapshot.repo === baseline.repo &&
       item.snapshot.baseTree === baseline.tree,
   );
-  if (snapshots.length !== 1 || !snapshots[0]) return undefined;
-  const snapshot = snapshots[0].snapshot;
+  // A commit of a snapshotted dirty tree records another snapshot of that tree. Prefer the one at the proven head; a tree
+  // validated dirty and committed only at delivery has none, so its latest snapshot answers.
+  const snapshot = EffectOption.getOrUndefined(
+    EffectOption.orElse(
+      EffectArray.findLast(snapshots, item => item.snapshot.head === proof.head),
+      () => EffectArray.last(snapshots),
+    ),
+  )?.snapshot;
+  if (!snapshot) return undefined;
   if (!nativeCycleCoverageAccepts(nativeCycleCoverage(runtime, snapshot))) return undefined;
   const watchIdentity = nativeTaskWatchIdentityForConsumer(
     stored.state.runId,

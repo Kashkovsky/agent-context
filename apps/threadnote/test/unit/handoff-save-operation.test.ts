@@ -148,7 +148,8 @@ const fixture = Effect.gen(function* () {
       resolveExit(0);
     }
   };
-  const ready = () => emit({type: 'ready', processId: system.processId, processStartIdentity: 'fixture-start'});
+  const ready = (extra: object = {}) =>
+    emit({type: 'ready', processId: system.processId, processStartIdentity: 'fixture-start', ...extra});
   const receipt = (): HandoffSaveReceipt => ({
     format: 'threadnote-handoff-save',
     version: 1,
@@ -262,10 +263,13 @@ describe('owned handoff parent protocol', () => {
     withSource(
       Effect.gen(function* () {
         const f = yield* fixture;
-        f.onRequest(f.ready);
+        const memoryUri = 'threadnote://user/tester/memories/handoffs/active/threadnote/fixture.md';
+        f.onRequest(() => f.ready({memoryUri}));
         const started = yield* Clock.currentTimeMillis;
         const result = yield* f.launch;
-        expect(result.structuredContent).toMatchObject({state: 'pending', authorized: true});
+        // The first reply already names the final memory and the single status step.
+        expect(result.structuredContent).toMatchObject({state: 'pending', authorized: true, memoryUri});
+        expect(result.content[0]).toMatchObject({text: expect.stringContaining(memoryUri)});
         expect((yield* Clock.currentTimeMillis) - started).toBeLessThan(1_750);
         expect(f.go()).toBe(1);
         expect(f.kills()).toBe(0);

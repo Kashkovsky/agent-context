@@ -18,7 +18,7 @@ import {
 } from './coordinator.js';
 import {bundledNativeTypeScriptCandidate, verifyNativeTypeScriptCandidate} from './providers/typescript_runtime.js';
 import {SemanticLanguage, SemanticSetupFault} from './provider.js';
-import {semanticHostSelection, type NativeTypeScriptHostCandidate} from './host_catalog.js';
+import {semanticHostSelection, semanticSetupGap, type NativeTypeScriptHostCandidate} from './host_catalog.js';
 import {semanticAgentQueryHost} from './agent_queries.js';
 
 const RuntimeStatus = Schema.Struct({
@@ -55,7 +55,7 @@ const actions = {
     'Setup publication is indeterminate; inspect the retained profile with a qualified client before retrying. Do not assume no write or remove recovery evidence',
 } as const;
 const privateStorageAction =
-  'Another account can read or write the Threadnote data home or one of its private directories. Run threadnote install to restrict the data home to its owner, or remove the group and other permissions yourself; setup never repairs permissions automatically';
+  'Another account can read or write the Threadnote data home or one of its private directories. Run threadnote install to restrict the data home to its owner, or remove the group and other permissions yourself. The data home may also be on a volume that ignores ownership (on macOS, "Ignore ownership on this volume", mount option noowners). Files cannot stay private there. Move the data home to a volume that enforces ownership, or turn that option off. Setup never repairs permissions automatically';
 
 /** The saved catalog without a legacy Node TypeScript candidate, which a native candidate replaces. */
 const withoutLegacyTypeScript = (catalog: typeof SemanticHostProfile.Type.catalog | undefined) => {
@@ -97,6 +97,10 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
     },
     ...details,
   });
+  // A language that no shipped setup path configures gets its honest reason instead of a pointer back to setup.
+  const language = typeof input === 'object' && input !== null && 'language' in input ? input.language : undefined;
+  const setupGap = action === 'disable' ? undefined : semanticSetupGap(language);
+  if (setupGap !== undefined && !Schema.is(SemanticLanguage)(language)) return result('unsupported-language', setupGap);
   const parsed = yield* Schema.decodeUnknownEffect(Request, {onExcessProperty: 'error'})(input).pipe(Effect.result);
   if (parsed._tag === 'Failure')
     return result(
@@ -130,6 +134,14 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
           )
         : undefined;
     const existing = yield* inspectSemanticHostProfile(config, worktree).pipe(Effect.result);
+    if (
+      setupGap !== undefined &&
+      !request.profile &&
+      (existing._tag === 'Success'
+        ? !existing.success.profile.catalog.java
+        : Schema.is(SemanticHostProfileFault)(existing.failure) && existing.failure.reason === 'missing')
+    )
+      return result('missing', setupGap);
     if (
       existing._tag === 'Failure' &&
       !(

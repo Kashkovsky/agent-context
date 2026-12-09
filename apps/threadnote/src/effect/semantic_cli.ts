@@ -32,6 +32,7 @@ import {boolean, optionalString} from './cli/flags.js';
 import {runSemanticDoctor} from '../semantic/doctor.js';
 import {runSemanticGuidedSetup} from './semantic_setup_cli.js';
 import {runSemanticJavaImport} from '../semantic/java_import.js';
+import {semanticSetupGap} from '../semantic/host_catalog.js';
 
 const CapabilityRequest = Schema.Struct({language: Schema.optionalKey(Identifier)});
 
@@ -65,6 +66,7 @@ export function semanticLanguageProductionQualified(language: string): boolean {
 export function semanticCapabilities(input: unknown = {}) {
   const {language} = Schema.decodeUnknownSync(CapabilityRequest, {onExcessProperty: 'error'})(input);
   const deferred = language === 'kotlin';
+  const setupGap = semanticSetupGap(language);
   const providers = EffectArray.flatMap(candidates, provider => {
     const languages = EffectArray.filter(provider.languages, value => language === undefined || language === value);
     return languages.length > 0
@@ -173,12 +175,9 @@ export function semanticCapabilities(input: unknown = {}) {
       pending: ['qualified-action-resolution', 'resource-application', 'qualified-editor-writer'],
     },
     providers,
-    reason: deferred
-      ? 'Kotlin is deferred from the current semantic release scope'
-      : providers.length === 0
-        ? 'No selected provider for this language'
-        : null,
+    reason: setupGap ?? (providers.length === 0 ? 'No selected provider for this language' : null),
     nextAction:
+      setupGap ??
       'Saved-disk navigation, diagnostics and document-linked context require an enabled private host profile and standalone runtime. Context requires task and position. Owned buffers require an explicit capability and documentVersion; graph and memory remain available.',
   });
 }
@@ -194,7 +193,7 @@ export function formatSemanticCapabilities(result: SemanticCapabilities): string
         provider =>
           `${EffectArray.join(provider.languages, '/')}: ${provider.id} ${provider.candidateVersion}; production qualification: ${provider.productionQualified ? 'qualified' : 'pending'}; license review: release-gated`,
       ),
-      ...(result.reason ? [result.reason] : []),
+      ...(result.reason && result.reason !== result.nextAction ? [result.reason] : []),
       result.nextAction,
     ],
     '\n',
@@ -237,7 +236,7 @@ export function makeSemanticCommand(withRuntime: CliRuntimeRunner) {
   const capabilities = Command.make(
     'capabilities',
     {
-      language: optionalString('language', 'Filter selected providers by language; Kotlin remains deferred'),
+      language: optionalString('language', 'Filter selected providers by language; Kotlin is not supported'),
       json: boolean('json', 'Print the canonical capability catalog as JSON'),
     },
     ({language, json}) => {
@@ -327,7 +326,7 @@ export function makeSemanticCommand(withRuntime: CliRuntimeRunner) {
           ),
       ).pipe(
         Command.withDescription(
-          'Turn on TypeScript analysis for this project with the bundled compiler; asks before it saves. --json reads a request on stdin',
+          'Turn on TypeScript analysis for this project with the bundled compiler; asks before it saves. --json reads a request on stdin. Java and Kotlin analysis are not available in this release',
         ),
       ),
       ...EffectArray.map(['doctor', 'status', 'disable'] as const, action =>

@@ -1,5 +1,5 @@
 import {Array as EffectArray} from 'effect';
-import {Predicate, Schema, SchemaIssue} from 'effect';
+import {Predicate, Schema, SchemaIssue, Struct} from 'effect';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {WorkflowAutomationError} from './contracts.js';
 import * as EffectRecord from 'effect/Record';
@@ -13,13 +13,17 @@ const AUTHORING_CONTROL_CHARACTER = /[^\u0020-\u007e\u00a0-\u{10ffff}]/u;
 const AUTHORING_TEXT_CONTROL_CHARACTER = /(?!\n)[^\u0020-\u007e\u00a0-\u{10ffff}]/u;
 const boundedText = (maximum: number, nonblank = false, singleLine = false) =>
   Schema.String.check(
-    Schema.makeFilter(value => {
-      if (new TextEncoder().encode(value).byteLength > maximum) return `Text exceeds ${maximum} UTF-8 bytes.`;
-      if (nonblank && Effect.pipe(value, EffectString.trim).length === 0) return 'Text must not be blank.';
-      if (AUTHORING_TEXT_CONTROL_CHARACTER.test(value)) return 'Text contains a control character.';
-      if (singleLine && /[\r\n]/u.test(value)) return 'Text must be a single line.';
-      return undefined;
-    }),
+    Schema.makeFilter(
+      value => {
+        if (new TextEncoder().encode(value).byteLength > maximum) return `Text exceeds ${maximum} UTF-8 bytes.`;
+        if (nonblank && Effect.pipe(value, EffectString.trim).length === 0) return 'Text must not be blank.';
+        if (AUTHORING_TEXT_CONTROL_CHARACTER.test(value)) return 'Text contains a control character.';
+        if (singleLine && /[\r\n]/u.test(value)) return 'Text must be a single line.';
+        return undefined;
+      },
+      // Advertise only the nonblank rule; the byte and control-character limits stay runtime checks.
+      nonblank ? {toJsonSchema: () => [{pattern: '\\S'}, true]} : undefined,
+    ),
   );
 const portableId = Schema.String.check(
   Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u),
@@ -260,51 +264,40 @@ export const NativeCompactIntentSchema = NativeCompactIntentInputSchema;
 export type NativeCompactIntent = typeof NativeCompactIntentSchema.Type;
 export const NativeCompactSourceSnapshotSchema = source;
 
-const shapeText = Schema.String;
-const shapeList = Schema.Array(shapeText);
-/** Unknown item keys pass through, so the strict runtime decode refuses them instead of the MCP adapter dropping them. */
-const shapeItem = <const Fields extends Schema.Struct.Fields>(fields: Fields) =>
-  Schema.StructWithRest(Schema.Struct(fields), [Schema.Record(Schema.String, Schema.Unknown)]);
-// `satisfies` keeps each shape's field names equal to the bounded runtime schema above.
-const acceptanceShape = {
-  id: shapeText,
-  criterion: shapeText,
-  verification: shapeText,
-  requirementIds: shapeList,
-  scenarioIds: Schema.optionalKey(shapeList),
-} satisfies {readonly [Key in keyof typeof acceptance.fields]: Schema.Top};
-const phaseShape = {
-  id: shapeText,
-  title: shapeText,
-  outcome: shapeText,
-  dependsOn: shapeList,
-  affectedPaths: shapeList,
-  newPaths: shapeList,
-  contracts: shapeList,
-  acceptance: Schema.Array(shapeItem(acceptanceShape)),
-  safeBoundary: shapeText,
-} satisfies {readonly [Key in keyof typeof phase.fields]: Schema.Top};
-const alternativeShape = {id: shapeText, design: shapeText, tradeoffs: shapeText} satisfies {
-  readonly [Key in keyof typeof alternative.fields]: Schema.Top;
-};
-const decisionShape = {
-  id: shapeText,
-  question: shapeText,
-  selection: decision.fields.selection,
-  selected: shapeText,
-  alternatives: Schema.Array(shapeItem(alternativeShape)).check(decisionAlternativesLimit),
-  rationale: shapeText,
-  affectedPhases: shapeList,
-  authority: decision.fields.authority,
-} satisfies {readonly [Key in keyof typeof decision.fields]: Schema.Top};
+const businessArchitecture = Schema.Struct({
+  ...architecture.fields,
+  diagram: Schema.optionalKey(architecture.fields.diagram),
+});
+/** Document fields that the runtime owns; callers omit them from business JSON. */
+export const NativeAuthoringMetadataKeys = [
+  'format',
+  'schemaVersion',
+  'id',
+  'project',
+  'source',
+  'sourceFreeReason',
+] as const;
+const planBusinessFields = Struct.omit(nativePlanSchema.fields, [
+  ...NativeAuthoringMetadataKeys,
+  'kind',
+  'spec',
+  'compactOrigin',
+]);
 /**
- * MCP preflight shape for plan business JSON: it names the phase and decision fields so callers can check them before
- * the call. Other keys pass through, and the runtime still applies the bounded plan schema above.
+ * Plan business JSON: the plan fields a caller supplies. The runtime adds format, identity, source and origin
+ * metadata. Decode it with `onExcessProperty: 'error'`. Evidence references may be plain threadnote:// URIs; the
+ * runtime pins each one to its memory identity and revision before it saves the plan.
  */
-export const NativePlanBusinessShapeSchema = Schema.StructWithRest(
-  Schema.Struct({phases: Schema.Array(shapeItem(phaseShape)), decisions: Schema.Array(shapeItem(decisionShape))}),
-  [Schema.Record(Schema.String, Schema.Unknown)],
-);
+export const NativePlanBusinessContentSchema = Schema.Struct({
+  ...planBusinessFields,
+  requirements: Schema.optionalKey(planBusinessFields.requirements),
+  context: Schema.Struct({
+    ...context.fields,
+    evidenceRefs: Schema.Array(Schema.Union([memoryUri, evidenceReference])).check(Schema.isMaxLength(16)),
+  }),
+  current: businessArchitecture,
+  target: businessArchitecture,
+});
 
 export const NativePlanIntentPolicyVersion = 2 as const;
 /** Version 3 leaves ownership out of plan intent: phase paths and the compact expansion marker need no confirmation. */

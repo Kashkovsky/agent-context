@@ -1101,19 +1101,21 @@ const PERSISTENT_MATERIALIZATION_TRANSACTION_BATCHES = 4;
 export const PERSISTENT_MATERIALIZATION_TRANSACTION_FILES = 512;
 export const PERSISTENT_MATERIALIZATION_TRANSACTION_SOURCE_BYTES = 64 * 1_048_576;
 export const PERSISTENT_MATERIALIZATION_TRANSACTION_FACT_BYTES = 32 * 1_048_576;
-// Conservative, warning-only planning factors informed by beta.30's observed
-// production-shaped live amplification. They cover indexed TEMP rows, the durable candidate
-// plus WAL, rollback/subjournals, and one concurrent worktree/repository build.
+// Warning-only planning factors calibrated from measured full builds. The
+// intellij-community build (239k files, 2.0M symbols) ended at 2.46x the basis
+// bytes and peaked at 3.6x including WAL and journals, so durable 3x plus
+// journal 1.25x covers the measured peak with about 15% headroom. The
+// estimate describes one build; it is not doubled for a hypothetical second one.
 // Actual high-water telemetry remains authoritative and should recalibrate
 // these factors as retained release evidence grows.
 const FACT_MATERIALIZATION_TEMP_FACT_AMPLIFICATION_HEURISTIC = 5;
-const FACT_MATERIALIZATION_DURABLE_FACT_AMPLIFICATION_HEURISTIC = 5;
-const FACT_MATERIALIZATION_JOURNAL_FACT_AMPLIFICATION_HEURISTIC = 3;
+const FACT_MATERIALIZATION_DURABLE_FACT_AMPLIFICATION_HEURISTIC = 3;
+const FACT_MATERIALIZATION_JOURNAL_FACT_AMPLIFICATION_HEURISTIC = 1.25;
 const FACT_MATERIALIZATION_TEMP_MINIMUM_ESTIMATE_BYTES = 512 * 1_048_576;
 const FACT_MATERIALIZATION_DIRECT_TEMP_ESTIMATE_BYTES = 16 * 1_048_576;
 const FACT_MATERIALIZATION_DURABLE_MINIMUM_ESTIMATE_BYTES = 512 * 1_048_576;
 const FACT_MATERIALIZATION_JOURNAL_MINIMUM_ESTIMATE_BYTES = 256 * 1_048_576;
-export const CODE_GRAPH_MATERIALIZATION_STORAGE_HEURISTIC_MODEL_VERSION = 1 as const;
+export const CODE_GRAPH_MATERIALIZATION_STORAGE_HEURISTIC_MODEL_VERSION = 2 as const;
 
 export function estimatedMaterializationStorageBytes(
   factBytes: number | undefined,
@@ -1149,7 +1151,7 @@ export function estimatedMaterializationStorageBytes(
     estimatedConcurrentBuildBytes,
     estimatedDurableSnapshotBytes,
     estimatedJournalBytes,
-    estimatedRequiredBytes: saturatingAdd(estimatedConcurrentBuildBytes, estimatedConcurrentBuildBytes),
+    estimatedRequiredBytes: estimatedConcurrentBuildBytes,
     estimatedTemporaryDatabaseBytes,
     materializationMode,
     modelVersion: CODE_GRAPH_MATERIALIZATION_STORAGE_HEURISTIC_MODEL_VERSION,
@@ -1171,25 +1173,20 @@ export type MaterializationStoragePlan = ReturnType<typeof estimatedMaterializat
 
 /**
  * Plans warning-only materialization headroom for SQLite's durable and TEMP
- * filesystems. A second complete allowance covers one concurrent worktree or
- * repository build without imposing a repository-size rejection.
+ * filesystems for one build without imposing a repository-size rejection.
  */
 export function materializationStoragePlan(
   estimate: ReturnType<typeof estimatedMaterializationStorageBytes>,
   availability: MaterializationStorageAvailability,
 ): MaterializationStoragePlan {
-  const estimatedDurableFilesystemRequiredBytes = saturatingMultiply(
+  const estimatedDurableFilesystemRequiredBytes =
     estimate.materializationMode === 'direct-persistent'
       ? saturatingAdd(estimate.estimatedDurableSnapshotBytes, estimate.estimatedJournalBytes)
-      : estimate.estimatedDurableSnapshotBytes,
-    2,
-  );
-  const estimatedTemporaryFilesystemRequiredBytes = saturatingMultiply(
+      : estimate.estimatedDurableSnapshotBytes;
+  const estimatedTemporaryFilesystemRequiredBytes =
     estimate.materializationMode === 'direct-persistent'
       ? estimate.estimatedTemporaryDatabaseBytes
-      : saturatingAdd(estimate.estimatedTemporaryDatabaseBytes, estimate.estimatedJournalBytes),
-    2,
-  );
+      : saturatingAdd(estimate.estimatedTemporaryDatabaseBytes, estimate.estimatedJournalBytes);
   const sharedAvailableBytes =
     availability.filesystemsShared === true
       ? minimumDefined(availability.durableAvailableBytes, availability.temporaryAvailableBytes)
@@ -1244,7 +1241,7 @@ function minimumDefined(left: number | undefined, right: number | undefined): nu
 }
 
 function saturatingMultiply(value: number, multiplier: number): number {
-  return Math.min(Number.MAX_SAFE_INTEGER, value * multiplier);
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(value * multiplier));
 }
 
 function saturatingAdd(...values: readonly number[]): number {
