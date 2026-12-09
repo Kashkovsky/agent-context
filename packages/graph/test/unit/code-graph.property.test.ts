@@ -503,10 +503,10 @@ describe('native code graph traversal properties', () => {
     }),
   );
 
-  it.effect('records neighbor deadline exhaustion with the test clock', () =>
+  it.effect('keeps a completed but late neighbor layer and records deadline exhaustion', () =>
     Effect.gen(function* () {
-      const seed = graphNode(0);
-      const base = graphStore([seed], seed, []);
+      const nodes = [graphNode(0), graphNode(1), graphNode(2)];
+      const base = graphStore(nodes, nodes[0], graphEdges(3, []));
       const store: CodeGraphTraversalQueryStore = {
         ...base,
         edgesForNodes: (...args) => TestClock.adjust('2 seconds').pipe(Effect.andThen(base.edgesForNodes(...args))),
@@ -515,14 +515,20 @@ describe('native code graph traversal properties', () => {
         store,
         'db',
         'snapshot',
-        seed.id,
+        nodes[0].id,
         'outgoing',
         5,
         5,
-        1,
+        2,
         ['resolved'],
       );
-      expect(result.searchCoverage).toMatchObject({status: 'timed-out', limitsReached: ['time-budget']});
+      expect(result.searchCoverage).toMatchObject({
+        status: 'timed-out',
+        limitsReached: ['time-budget'],
+        neighborScope: {completedDepth: 0},
+      });
+      expect(EffectArray.map(result.nodes, node => node.id)).toEqual([nodes[0].id, nodes[1].id]);
+      expect(result.edges).toHaveLength(1);
     }),
   );
 

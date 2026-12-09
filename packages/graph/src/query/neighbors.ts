@@ -151,10 +151,9 @@ export const neighborQuery = Effect.fn('codeGraph.neighborQuery')(function* (
     if (fetched.length > remainingEdges) limitsReached.add('edge-limit');
     const adjacent = fetched.slice(0, remainingEdges);
     inspectedEdges += adjacent.length;
-    if (yield* deadlineReached(deadline)) {
-      timedOut = true;
-      break;
-    }
+    // A slow but completed read (for example a cold high fan-in node) still returns its bounded layer:
+    // hydrating at most nodeLimit symbols is cheap, and discarding the layer would return no evidence.
+    const fetchedLate = yield* deadlineReached(deadline);
 
     unresolvedEdges += EffectArray.filter(adjacent, edge => !edge.sourceId || !edge.targetId).length;
     const frontierDepths = new Map(EffectArray.map(frontier, id => [id, currentDepth] as const));
@@ -173,10 +172,7 @@ export const neighborQuery = Effect.fn('codeGraph.neighborQuery')(function* (
     }
     const selectedIds = candidateIds.slice(0, remainingNodes);
     const hydrated = yield* store.symbolsByIds(databasePath, snapshotId, selectedIds);
-    if (yield* deadlineReached(deadline)) {
-      timedOut = true;
-      break;
-    }
+    if (fetchedLate || (yield* deadlineReached(deadline))) timedOut = true;
     const selectedIdSet = new Set(selectedIds);
     const next = EffectArray.filter(
       hydrated,
@@ -192,7 +188,7 @@ export const neighborQuery = Effect.fn('codeGraph.neighborQuery')(function* (
       if (edge.sourceId && edge.targetId && nodes.has(edge.sourceId) && nodes.has(edge.targetId))
         edges.set(edge.id, edge);
     }
-    if (limitsReached.size || missingNodes || unresolvedEdges) break;
+    if (timedOut || limitsReached.size || missingNodes || unresolvedEdges) break;
     completedDepth = currentDepth + 1;
     frontier = EffectArray.map(next, symbol => symbol.id);
   }

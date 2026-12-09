@@ -116,7 +116,10 @@ export function renderCodeGraphAgentProvenance(value: unknown): string {
           : evidence.freshness === 'deferred'
             ? // A ready read matched the snapshot to HEAD but skipped the worktree scan; say so plainly.
               'freshness deferred (snapshot matches HEAD; uncommitted changes not checked)'
-            : `freshness ${oneLine(graphAgentString(evidence.freshness)!)}`,
+            : evidence.freshness === 'unavailable'
+              ? // Analysis reports this when its read ended before any graph status was observed.
+                'freshness unknown (graph status was not observed before the read ended)'
+              : `freshness ${oneLine(graphAgentString(evidence.freshness)!)}`,
         evidence.dirty === true ? 'dirty worktree' : undefined,
         graphAgentString(evidence.commit) === undefined
           ? undefined

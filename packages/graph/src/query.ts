@@ -104,6 +104,7 @@ import {
   type CodeGraphQueryNode,
   type CodeGraphQueryOptions,
   type CodeGraphQueryResult,
+  type CodeGraphRelation,
   type CodeGraphSnapshot,
   type CodeGraphStatus,
   type RepositoryIdentity,
@@ -1204,6 +1205,9 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
       direction,
       Math.min(impact ? MAX_IMPACT_ANALYSIS_EDGES : remainingEdges, remainingEdges),
       allowedProvenances,
+      // The default adjacency order ranks imports first. Impact ranks behavioral dependents
+      // (subclasses, callers) first so a hub's import fan-in does not crowd them out of the limit.
+      ...(impact ? [undefined, IMPACT_BEHAVIORAL_RELATIONS] : []),
     );
     if (yield* deadlineReached(deadline)) {
       timedOut = true;
@@ -1954,6 +1958,13 @@ function boundedInteger(value: number | undefined, fallback: number, minimum: nu
 }
 export const QUERY_SEMANTIC_TIME_BUDGET_MILLISECONDS = 10_000;
 const MAX_IMPACT_ANALYSIS_EDGES = 5_000;
+const IMPACT_BEHAVIORAL_RELATIONS = [
+  'calls',
+  'constructs',
+  'extends',
+  'implements',
+  'overrides',
+] as const satisfies readonly CodeGraphRelation[];
 const MAX_IMPACT_SEED_QUERIES = 200;
 const MAX_IMPACT_SEED_SYMBOLS = 200;
 const MAX_IMPACT_SYMBOLS_PER_SEED_QUERY = 20;

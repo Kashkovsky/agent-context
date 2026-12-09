@@ -311,6 +311,27 @@ describe('code graph traversal projection SQL', () => {
     });
   });
 
+  it('ranks preferred relations ahead of import fan-in before the limit', () => {
+    const current = [
+      ...EffectArray.map([0, 1, 2], index =>
+        edge(currentSnapshot, `import-${index}`, {relation: 'imports', target_id: 'node-0'}),
+      ),
+      edge(currentSnapshot, 'call', {relation: 'calls', target_id: 'node-0'}),
+    ];
+    withDatabase([], current, [], database => {
+      const args = [currentSnapshot, undefined, ['node-0'], 'incoming', 1, provenances] as const;
+      expect(
+        EffectArray.map(rows<EdgeRow>(database, codeGraphAdjacencyQueryStatement(...args)), row => row.id),
+      ).toEqual(['import-0']);
+      expect(
+        EffectArray.map(
+          rows<EdgeRow>(database, codeGraphAdjacencyQueryStatement(...args, undefined, ['calls'])),
+          row => row.id,
+        ),
+      ).toEqual(['call']);
+    });
+  });
+
   it('suppresses base rows even when their replacements no longer match the requested node or provenance', () => {
     const base = EffectArray.map(['moved', 'disallowed', 'deleted', 'recreated', 'retained'], id =>
       edge(baseSnapshot, id),
