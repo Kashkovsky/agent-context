@@ -52,7 +52,9 @@ export const currentNativeCycleSnapshot = Effect.fn('workflowAutomation.cycle.ch
         ' Merge or rebase the base into the phase branch, then record a new snapshot (reopen the phase first if it is already validated).';
       // Case-folded, NFC-normalized keys so a case-insensitive or normalizing checkout still counts as overlap.
       const pathKey = (path: string) => EffectString.toLowerCase(EffectString.normalize('NFC')(path));
-      const reviewed = new Set(EffectArray.map([...snapshot.files, ...snapshot.scopeFiles], pathKey));
+      // Only the phase's own diff against its merge base with the declared base counts. Files that arrived through a
+      // base merge are in `files` but equal the base, so a later base change to them is not a review overlap.
+      const reviewed = new Set(EffectArray.map(snapshot.scopeFiles, pathKey));
       const advance: 'rewritten' | 'unverified' | readonly string[] = historicalComparison
         ? 'rewritten'
         : yield* Effect.gen(function* () {

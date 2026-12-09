@@ -652,7 +652,14 @@ function portableInventory(
     version: inventory.version,
     workspace: {
       ...inventory.workspace,
-      projects: [...inventory.workspace.projects].sort((left, right) => compareCodeUnits(left.id, right.id)),
+      // Dependency usage only narrows local scope closures. Keep portable checkpoints readable by earlier receivers.
+      projects: EffectArray.map(
+        [...inventory.workspace.projects].sort((left, right) => compareCodeUnits(left.id, right.id)),
+        project => ({
+          ...project,
+          dependencyDetails: EffectArray.map(project.dependencyDetails, ({usage: _usage, ...detail}) => detail),
+        }),
+      ),
       workspaces: [...inventory.workspace.workspaces].sort((left, right) => compareCodeUnits(left.id, right.id)),
     },
   };

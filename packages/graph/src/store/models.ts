@@ -281,6 +281,12 @@ export interface CodeGraphSymbolCursor {
   readonly qualifiedName: string;
 }
 
+/** One symbol with its exact whole-snapshot fan-in, from the analysis degree rank. */
+export interface CodeGraphAnalysisRankedSymbol {
+  readonly incoming: number;
+  readonly symbol: CodeGraphSymbol;
+}
+
 export interface CodeGraphAnalysisSymbolAggregate {
   readonly count: number;
   readonly kind: string;

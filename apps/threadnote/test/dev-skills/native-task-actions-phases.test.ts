@@ -29,7 +29,11 @@ import {applyDevSkills} from '../../src/dev_skills/index.js';
 import {SystemInfo} from '@threadnote/platform/system';
 import {nativeCloseoutJournalPath, readNativeWorkflowState} from '../../src/workflow_automation/store.js';
 import {sha256HexSync} from '../../src/workflow_memory/native_digest.js';
-import {CurrentNativeJobAutoLaunch, runNativeJobWorker} from '../../src/workflow_automation/native_jobs.js';
+import {
+  CurrentNativeJobAutoLaunch,
+  CurrentNativeJobBoundary,
+  runNativeJobWorker,
+} from '../../src/workflow_automation/native_jobs.js';
 import {readNativeCloseoutJournal, writeNativeCloseoutJournal} from '../../src/workflow_automation/closeout_store.js';
 import {decodeJournal} from '../../src/workflow_automation/closeout_request_schema.js';
 import {stableJson} from '../../src/workflow_memory/protocol.js';
@@ -2714,6 +2718,102 @@ describe('native task actions', () => {
       expect(yield* f.fs.readFileString(closeoutFile)).toBe(completedBytes);
       expect(yield* f.fs.readFileString(f.statePath())).toBe(completedState);
       expect(yield* f.fs.readDirectory(jobsDirectory)).toEqual(jobsBeforeReplay);
+    }).pipe(run),
+  );
+
+  effectIt.effect('continues a busy finish on the current closeout revision after partial progress', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture(['one'], 'local');
+      yield* completeLocalPhase(f, 'one');
+      const finish = (fields: Record<string, unknown>) =>
+        runNativeTaskAction(f.config, {
+          command: 'finish',
+          runId: 'native-run',
+          callerCwd: f.repo,
+          ...fields,
+        }).pipe(Effect.provideService(CurrentNativeJobAutoLaunch, false), Effect.map(object));
+      const prepareRef = String((yield* finish({proposal})).prepareRef);
+      const prepareJobId = String(decodeNativeTaskActionRef(prepareRef)?.jobId);
+      expect(object(yield* runNativeJobWorker(f.config, 'native-run', prepareJobId, f.call)).status).toBe('completed');
+      const prepared = yield* readNativeCloseoutJournal(f.config, 'native-run', decodeJournal);
+      expect(prepared?.state.status).toBe('prepared');
+      const finishRef = String((yield* finish({prepareRef})).finishRef);
+      const finishJobId = String(decodeNativeTaskActionRef(finishRef)?.jobId);
+      // Refuse as busy at the first job boundary that observes the given number of recorded outputs.
+      const busyAfter = (outputs: number) => (work: unknown) => {
+        const busy = Effect.gen(function* () {
+          const current = yield* readNativeCloseoutJournal(f.config, 'native-run', decodeJournal).pipe(Effect.orDie);
+          if (EffectRecord.size(current?.state.outputs ?? {}) >= outputs)
+            return yield* WorkflowAutomationError.make({
+              code: 'admission-busy',
+              message: 'Admission busy',
+              retryable: true,
+            });
+        });
+        return f.call(work).pipe(Effect.provideService(CurrentNativeJobBoundary, busy));
+      };
+      // A busy refusal before any progress keeps the revision, so resume is a genuine replay of the same job.
+      expect(object(yield* runNativeJobWorker(f.config, 'native-run', finishJobId, busyAfter(0)))).toMatchObject({
+        status: 'blocked-with-progress',
+        code: 'admission-busy',
+      });
+      expect((yield* readNativeCloseoutJournal(f.config, 'native-run', decodeJournal))?.revision).toBe(
+        prepared?.revision,
+      );
+      const replayed = yield* finish({finishRef, resume: true});
+      expect(replayed).toMatchObject({status: 'pending', stage: 'finish', finishRef});
+      // A busy refusal after one recorded output advances the revision the job was bound to.
+      expect(object(yield* runNativeJobWorker(f.config, 'native-run', finishJobId, busyAfter(1)))).toMatchObject({
+        status: 'blocked-with-progress',
+        code: 'admission-busy',
+      });
+      const progressed = yield* readNativeCloseoutJournal(f.config, 'native-run', decodeJournal);
+      expect(progressed?.revision).not.toBe(prepared?.revision);
+      const progressedOutputs = progressed?.state.outputs ?? {};
+      expect(EffectRecord.size(progressedOutputs)).toBe(1);
+      // The original job replays its stale revision and refuses; that refusal names a resume that progresses.
+      yield* finish({finishRef, resume: true});
+      expect(object(yield* runNativeJobWorker(f.config, 'native-run', finishJobId, f.call))).toMatchObject({
+        status: 'blocked-with-progress',
+        code: 'closeout-conflict',
+      });
+      // Make the stale original job the observed state for the next calls.
+      const blocked = yield* finish({finishRef});
+      expect(blocked).toMatchObject({
+        status: 'blocked',
+        finishRef,
+        job: {code: 'closeout-conflict', nextAction: expect.stringContaining('resume:true')},
+      });
+      // A fresh proposal and its preparation reference find the same transaction and its stopped finish.
+      expect(yield* finish({proposal})).toMatchObject({status: 'pending', stage: 'prepare', prepareRef});
+      expect(yield* finish({prepareRef})).toMatchObject({status: 'blocked', stage: 'finish', finishRef});
+      const continued = yield* finish({prepareRef, resume: true});
+      const continuedRef = String(continued.finishRef);
+      const continuedJobId = String(decodeNativeTaskActionRef(continuedRef)?.jobId);
+      expect(continued).toMatchObject({status: 'pending', stage: 'finish'});
+      expect(continuedJobId).not.toBe(finishJobId);
+      // The same stopped reference resolves to the same continued job instead of another one.
+      expect(yield* finish({finishRef, resume: true})).toMatchObject({finishRef: continuedRef});
+      expect(object(yield* runNativeJobWorker(f.config, 'native-run', continuedJobId, f.call)).status).toBe(
+        'completed',
+      );
+      const completed = yield* finish({finishRef: continuedRef});
+      const canonical = yield* readNativeCloseoutJournal(f.config, 'native-run', decodeJournal);
+      expect(canonical?.state.status).toBe('complete');
+      expect(canonical?.state.transactionId).toBe(prepared?.state.transactionId);
+      // The continued job keeps the output that the stopped job already recorded.
+      for (const [key, output] of EffectRecord.toEntries(progressedOutputs))
+        expect(canonical?.state.outputs[key]).toEqual(output);
+      expect(completed).toMatchObject({status: 'complete', replayed: true, finishRef: continuedRef});
+      // The stale original reference and its preparation reference report the completed closeout, as the view does.
+      for (const fields of [{finishRef}, {finishRef, resume: true}, {prepareRef}])
+        expect(yield* finish(fields)).toMatchObject({
+          status: 'complete',
+          closeout: {transactionId: canonical?.state.transactionId},
+        });
+      expect(yield* readNativeTaskView(f.config, {runId: 'native-run', callerCwd: f.repo})).toMatchObject({
+        status: 'complete',
+      });
     }).pipe(run),
   );
 

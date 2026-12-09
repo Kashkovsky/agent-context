@@ -50,23 +50,28 @@ const taskJobSummary = (value: unknown): Record<string, unknown> => {
     status: value.status,
     ...(Predicate.isObject(value.progress) ? {progress: value.progress} : {}),
     ...(typeof value.code === 'string' ? {code: value.code} : {}),
-    ...(value.code === 'invalid-closeout' && value.status === 'failed'
+    ...(value.code === 'closeout-conflict'
       ? {
           nextAction:
-            'This preparation proposal cannot be retried. Match its phase evidence, decisions, and scenarios to the pinned plan and spec, then submit a corrected new finish request.',
+            'The closeout journal advanced after this job started. Retry with resume:true and the same reference; while the same closeout is still in progress, the runtime continues it in a new job on its current revision.',
         }
-      : value.status === 'blocked-with-progress' ||
-          value.status === 'stopped-with-progress' ||
-          value.status === 'failed'
+      : value.code === 'invalid-closeout' && value.status === 'failed'
         ? {
             nextAction:
-              'Resolve the reported issue, then explicitly retry this task action with resume:true and the same reference.',
+              'This preparation proposal cannot be retried. Match its phase evidence, decisions, and scenarios to the pinned plan and spec, then submit a corrected new finish request.',
           }
-        : value.status === 'accepted'
-          ? {nextAction: 'Wait for this accepted task action, then query again with the same reference.'}
-          : value.status === 'running'
-            ? {nextAction: 'Wait for this task action, then query again with the same reference.'}
-            : {}),
+        : value.status === 'blocked-with-progress' ||
+            value.status === 'stopped-with-progress' ||
+            value.status === 'failed'
+          ? {
+              nextAction:
+                'Resolve the reported issue, then explicitly retry this task action with resume:true and the same reference.',
+            }
+          : value.status === 'accepted'
+            ? {nextAction: 'Wait for this accepted task action, then query again with the same reference.'}
+            : value.status === 'running'
+              ? {nextAction: 'Wait for this task action, then query again with the same reference.'}
+              : {}),
   };
 };
 
@@ -398,6 +403,74 @@ export const runNativeTaskFinish = (
           proposal: closeoutProposal,
         }
       : undefined;
+    const finishWorkAt = (revision: string) => ({
+      protocolVersion: 1,
+      executorVersion: 1,
+      action: 'closeout',
+      command: 'finish',
+      runId: request.runId,
+      generation: stored.state.generation,
+      expectedRevision: revision,
+    });
+    // A finish job binds its work to the journal revision it started from, and the finish worker advances that
+    // revision as it records each output. A replay of a stopped job after such progress can only refuse with
+    // closeout-conflict, so a resume continues the same transaction in a new job bound to the current revision.
+    // When the revision is unchanged, the caller resumes the original job as a genuine replay. A stopped job whose
+    // transaction another job already completed reports that completion, so the task view and finish agree.
+    const continueFinishOnCurrentRevision = (
+      stoppedJobId: string,
+      transactionId: string,
+      payloadDigest: string,
+      currentFinishRef: string,
+      resume: boolean,
+    ) =>
+      Effect.gen(function* () {
+        const latest = yield* readNativeCloseoutJournal(config, request.runId, decodeJournal);
+        if (
+          !latest ||
+          latest.state.transactionId !== transactionId ||
+          latest.state.generation !== stored.state.generation ||
+          latest.state.bindingId !== stored.state.bindingId ||
+          sha256HexSync(stableJson(latest.state.proposal)) !== payloadDigest
+        )
+          return undefined;
+        if (latest.state.status === 'complete')
+          return {
+            status: 'complete',
+            stage: 'finish',
+            replayed: true,
+            finishRef: currentFinishRef,
+            closeout: {
+              transactionId: latest.state.transactionId,
+              documentDigest: latest.state.documentDigest,
+              outputs: latest.state.outputs,
+              archives: latest.state.archives,
+            },
+          };
+        if (!resume || (latest.state.status !== 'prepared' && latest.state.status !== 'archiving')) return undefined;
+        const work = finishWorkAt(latest.revision);
+        const jobId = nativeJobId(stored.state.bindingId, work, latest.state.admissionEpoch);
+        if (jobId === stoppedJobId) return undefined;
+        const submitted = yield* inCheckout(jobRequest('submit', undefined, work), checkout);
+        const submittedValue: unknown = submitted;
+        if (!Predicate.isObject(submittedValue) || submittedValue.jobId !== jobId)
+          return yield* fail('closeout-job-not-admitted', 'The continued closeout finish job was not admitted.');
+        return {
+          status: 'pending',
+          stage: 'finish',
+          finishRef: encodeNativeTaskActionRef({
+            version: 1,
+            kind: 'closeout-finish',
+            runId: request.runId,
+            generationHash: sha256HexSync(stored.state.generation),
+            payloadDigest,
+            closeoutRevision: latest.revision,
+            transactionId,
+            jobId,
+          }),
+          job: taskJobSummary(submittedValue),
+        };
+      });
     if (request.finishRef) {
       const ref = decodedFinishRef;
       if (
@@ -419,6 +492,14 @@ export const runNativeTaskFinish = (
       const status = Predicate.isObject(result) && typeof result.status === 'string' ? result.status : 'unknown';
       if (status !== 'completed') {
         if (status === 'blocked-with-progress' || status === 'stopped-with-progress' || status === 'failed') {
+          const continued = yield* continueFinishOnCurrentRevision(
+            ref.jobId,
+            ref.transactionId,
+            ref.payloadDigest,
+            request.finishRef,
+            request.resume === true,
+          );
+          if (continued) return continued;
           if (!request.resume)
             return {status: 'blocked', stage: 'finish', finishRef: request.finishRef, job: taskJobSummary(result)};
           const resumed = yield* inCheckout(jobRequest('resume', ref.jobId), checkout);
@@ -523,15 +604,7 @@ export const runNativeTaskFinish = (
         journal.state.admissionEpoch === preparedAdmissionEpoch &&
         ['prepared', 'archiving', 'complete'].includes(journal.state.status)
       ) {
-        const admittedFinishWork = {
-          protocolVersion: 1,
-          executorVersion: 1,
-          action: 'closeout',
-          command: 'finish',
-          runId: request.runId,
-          generation: stored.state.generation,
-          expectedRevision: preparedRevision,
-        };
+        const admittedFinishWork = finishWorkAt(preparedRevision);
         const admittedFinishJobId = nativeJobId(stored.state.bindingId, admittedFinishWork, preparedAdmissionEpoch);
         const finishRef = encodeNativeTaskActionRef({
           version: 1,
@@ -582,8 +655,21 @@ export const runNativeTaskFinish = (
             finishStatus === 'blocked-with-progress' ||
             finishStatus === 'stopped-with-progress' ||
             finishStatus === 'failed'
-          )
+          ) {
+            const continued = yield* continueFinishOnCurrentRevision(
+              admittedFinishJobId,
+              journal.state.transactionId,
+              proposalDigest,
+              finishRef,
+              request.resume === true,
+            );
+            if (continued) return continued;
+            if (request.resume) {
+              const resumed = yield* inCheckout(jobRequest('resume', admittedFinishJobId), checkout);
+              return {status: 'pending', stage: 'finish', finishRef, job: taskJobSummary(resumed)};
+            }
             return {status: 'blocked', stage: 'finish', finishRef, job: taskJobSummary(admittedFinish.success)};
+          }
           if (finishStatus === 'accepted' || finishStatus === 'running')
             return {status: 'pending', stage: 'finish', finishRef, job: taskJobSummary(admittedFinish.success)};
         }
@@ -647,15 +733,7 @@ export const runNativeTaskFinish = (
         'closeout-not-prepared',
         'The preparation job completed without its exact prepared transaction.',
       );
-    const finishWork = {
-      protocolVersion: 1,
-      executorVersion: 1,
-      action: 'closeout',
-      command: 'finish',
-      runId: request.runId,
-      generation: stored.state.generation,
-      expectedRevision: expectedPreparedRevision ?? prepared.revision,
-    };
+    const finishWork = finishWorkAt(expectedPreparedRevision ?? prepared.revision);
     const submitted = yield* inCheckout(jobRequest('submit', undefined, finishWork), checkout);
     const submittedValue: unknown = submitted;
     if (!Predicate.isObject(submittedValue) || typeof submittedValue.jobId !== 'string')

@@ -30,6 +30,9 @@ export function jvmReferenceLookupTiers(input: TreeSitterReferenceInput): readon
       tiers.push(...withArity(`jvm:q:${EffectArray.join([imported.value.module, ...tail], '.')}`, input.arity));
     } else if (/^[A-Z]/.test(head)) {
       tiers.push(...withArity(`jvm:q:${namespace ? `${namespace}.` : ''}${target}`, input.arity));
+    } else if (input.relation === 'extends' || input.relation === 'implements') {
+      // A supertype is always a type, so a lowercase dotted head is a package-qualified name.
+      tiers.push(...withArity(`jvm:q:${target}`, input.arity));
     }
     return tiers;
   }

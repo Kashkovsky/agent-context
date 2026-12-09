@@ -1,5 +1,5 @@
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Cause, Clock, Deferred, Effect, Fiber, Schema} from 'effect';
+import {Array as EffectArray, Cause, Clock, Deferred, Effect, Fiber, Schema, Semaphore} from 'effect';
 import {SecureRandom} from 'effect/crypto';
 import {TestClock} from 'effect/testing';
 import {expect} from 'vitest';
@@ -12,7 +12,11 @@ import {
   type SemanticReadinessResult,
   type SemanticReadinessSource,
 } from '../../src/semantic/agent_query_protocol.js';
-import {makeSemanticReadinessJobs, makeSemanticStartupBinding} from '../../src/semantic/readiness_jobs.js';
+import {
+  makeSemanticReadinessJobs,
+  makeSemanticStartupBinding,
+  semanticReadinessObservationCurrent,
+} from '../../src/semantic/readiness_jobs.js';
 import {LspFault} from '../../src/semantic/lsp_transport.js';
 
 const source: SemanticReadinessSource = {
@@ -560,6 +564,58 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
       expect((yield* Fiber.join(pending)).status).toBe('unavailable');
       expect(closes).toBe(1);
       expect(bufferPreparations).toBe(0);
+    }),
+  );
+  layerIt.effect('brings concurrent saved-disk starts for one project session to ready', () =>
+    Effect.gen(function* () {
+      // One provider session per project: an update hides every observation, and opening a file advances the epoch.
+      const startup = yield* Semaphore.make(1);
+      const documents = new Map<string, Observation>();
+      let epoch = 1;
+      let updating = false;
+      let closes = 0;
+      const jobs = yield* makeSemanticReadinessJobs({
+        worktree: source.worktree,
+        prepare: actual =>
+          startup.withPermit(
+            Effect.gen(function* () {
+              updating = true;
+              yield* Effect.sleep(1000);
+              if (documents.size) epoch++;
+              for (const [uri, document] of documents) documents.set(uri, {...document, projectEpoch: epoch});
+              const opened = {...observation, uri: actual.uri, projectEpoch: epoch};
+              documents.set(actual.uri, opened);
+              updating = false;
+              return opened;
+            }),
+          ),
+        current: (actual, prepared) =>
+          Effect.sleep(100).pipe(
+            Effect.map(() =>
+              semanticReadinessObservationCurrent(actual, prepared, updating ? undefined : documents.get(actual.uri)),
+            ),
+          ),
+        close: () =>
+          Effect.sync(() => {
+            closes++;
+          }),
+      });
+      const other = {...source, uri: 'file:///readiness/other.go'};
+      const [first, second] = yield* Effect.all(
+        [jobs.start(source, observation.content), jobs.start(other, observation.content)],
+        {concurrency: 'unbounded'},
+      ).pipe(Effect.map(EffectArray.map(accepted)));
+      yield* TestClock.adjust(500);
+      expect(progress(yield* jobs.status(second, ...scope)).stage).toBe('queued');
+      yield* TestClock.adjust(5000);
+      for (const job of [first, second]) {
+        // Each status recheck observes the shared session again.
+        const status = yield* jobs.status(job, ...scope).pipe(Effect.forkChild);
+        yield* TestClock.adjust(100);
+        expect(progress(yield* Fiber.join(status))).toMatchObject({state: 'ready', cleanup: 'retained'});
+      }
+      expect(documents.get(source.uri)?.projectEpoch).toBe(2);
+      expect(closes).toBe(0);
     }),
   );
 });

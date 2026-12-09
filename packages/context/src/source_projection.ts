@@ -34,14 +34,11 @@ export const CONTEXT_BRIEF_AGENT_VIEW_SOURCE_EXCERPT_FIELD_POLICY = {
   truncated: 'agent-view',
 } as const satisfies Readonly<Record<keyof ContextBriefSourceExcerptV1, 'agent-view' | 'audit-only' | 'represented'>>;
 
-export function contextBriefAnswerWithSourceReadSignal(
-  brief: ContextBriefV1,
-  answer: string,
-  utf8Prefix: (value: string, maximumBytes: number) => string,
-): string {
+export function contextBriefAnswerWithSourceReadSignal(brief: ContextBriefV1, answer: string): string {
   return (brief.graph.sources?.length ?? 0) === 0
     ? answer
-    : utf8Prefix(`${answer} Source excerpts are included and already read.`, 192);
+    : // The answer is already bounded and may end with a whole path, so the signal is appended without a cut.
+      `${answer} Source excerpts are included and already read.`;
 }
 
 export function contextBriefSourceProjectionItems(

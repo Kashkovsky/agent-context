@@ -637,9 +637,9 @@ export function writeDurableMemory(config: RuntimeConfig, inputParams: WriteDura
           undefined,
           observer?.stage,
         );
+        // The canonical commit succeeded, so this is a warning on a success, never a tool error.
         if (refresh.state === 'blocked')
           return {
-            isError: true,
             content: [
               {
                 type: 'text' as const,
@@ -1066,9 +1066,9 @@ export function writeCursorCloudSharedMemory(
           EffectArray.filter([memoryUri, params.replaceUri], (uri): uri is string => uri !== undefined),
         );
         if (refresh.state !== 'blocked') return result;
+        // The canonical commit succeeded, so this is a warning on a success, never a tool error.
         return {
           ...result,
-          isError: true,
           content: [
             ...result.content,
             {

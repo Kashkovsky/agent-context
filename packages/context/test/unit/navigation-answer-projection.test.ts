@@ -346,6 +346,12 @@ describe('shared final navigation projection', () => {
           expect(view.nodes[from]).toBeDefined();
           expect(view.nodes[to]).toBeDefined();
         }
+        if (format === 'agent') {
+          // Agent text is readable lines that cite every retained node by id and source line, not JSON.
+          expect(() => JSON.parse(result.text)).toThrow();
+          for (const [id, source, start, end] of view.nodes)
+            expect(result.text).toContain(`${id} ${view.sources[source]?.[0]}:${start}-${end}`);
+        }
       }
     expect(JSON.stringify(input)).toBe(before);
   });

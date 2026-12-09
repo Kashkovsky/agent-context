@@ -355,6 +355,7 @@ export const startSimulatedTaskWatch = (
   deliveryRef: string,
   prUrl: string,
   expectedWatchId?: string,
+  startFields: Readonly<Record<string, unknown>> = {},
 ) =>
   Effect.gen(function* () {
     const attempt = yield* attemptSimulatedTaskWatch(
@@ -365,6 +366,8 @@ export const startSimulatedTaskWatch = (
       deliveryRef,
       prUrl,
       expectedWatchId,
+      Effect.void,
+      startFields,
     );
     if (!attempt.result.ok) return yield* attempt.result.failure;
     const started = object(attempt.result.value);

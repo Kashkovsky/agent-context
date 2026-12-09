@@ -21,6 +21,7 @@ import {SemanticLanguage} from './provider.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {LspFault} from './lsp_transport.js';
 import {semanticHostSelection, semanticSetupGap} from './host_catalog.js';
+import {relativeFileBase, resolveProjectPath, resolveWorktreeRoot} from './worktree_root.js';
 
 const unavailable = (reason: string): SemanticReadinessResult => ({version: 1, status: 'unavailable', reason});
 const hostUnavailable = unavailable(`Semantic readiness failed on this host. ${semanticDoctorHint}`);
@@ -68,13 +69,14 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
     } satisfies SemanticReadinessResult;
   // A missing path is a request error, not a setup fault: report it before the profile or coordinator is read.
   const existing = (target: string) => fs.realPath(target).pipe(Effect.option, Effect.map(Option.getOrUndefined));
-  const root = yield* existing(request.callerCwd);
-  if (root === undefined)
+  const cwd = yield* existing(request.callerCwd);
+  if (cwd === undefined || (yield* fs.stat(cwd).pipe(Effect.orElseSucceed(() => undefined)))?.type !== 'Directory')
     return {
       version: 1,
       status: 'invalid-request',
       reason: 'callerCwd must be an existing directory',
     } satisfies SemanticReadinessResult;
+  const root = yield* resolveWorktreeRoot(cwd);
   const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
   // Java and Kotlin have no shipped setup path: say so instead of pointing back to setup.
   const setupGap = request.action === 'start' ? semanticSetupGap(request.language) : undefined;
@@ -102,12 +104,12 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
     if (!Schema.is(SemanticLanguage)(request.language))
       return unavailable('Semantic analysis does not support this language');
     if (!selected.profile.catalog[semanticHostSelection[request.language].slot]) return noProvider(request.language);
-    const projectPath = path.resolve(root, request.project ?? '.');
+    const projectPath = yield* resolveProjectPath(root, cwd, request.project);
     const file = EffectString.startsWith('file:')(request.file)
       ? yield* Effect.try({try: () => new URL(request.file), catch: () => LspFault.make({code: 'protocol'})}).pipe(
           Effect.flatMap(url => path.fromFileUrl(url)),
         )
-      : path.resolve(projectPath, request.file);
+      : path.resolve(relativeFileBase(cwd, projectPath, request.project), request.file);
     if ((yield* existing(projectPath)) === undefined || (yield* existing(file)) === undefined)
       return {
         version: 1,

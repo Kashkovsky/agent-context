@@ -77,6 +77,38 @@ export function pagedAnalysisStore(
   } satisfies CodeGraphAnalysisStore;
 }
 
+/** Paged store that also ranks nodes by fan-in and samples edges in edge-id order. */
+export function degreeRankedAnalysisStore(
+  inputSymbols: readonly CodeGraphSymbol[],
+  inputEdges: readonly CodeGraphEdge[],
+): CodeGraphAnalysisStore {
+  const fanIn = new Map<string, number>();
+  for (const edge of inputEdges) {
+    if (edge.targetId !== undefined) fanIn.set(edge.targetId, (fanIn.get(edge.targetId) ?? 0) + 1);
+  }
+  const ranked = EffectArray.map(
+    EffectArray.filter(inputSymbols, symbol => fanIn.has(symbol.id)).sort(
+      (left, right) => fanIn.get(right.id)! - fanIn.get(left.id)! || compareText(left.id, right.id),
+    ),
+    symbol => ({incoming: fanIn.get(symbol.id)!, symbol}),
+  );
+  const byId = [...inputEdges].sort((left, right) => compareText(left.id, right.id));
+  return {
+    ...pagedAnalysisStore(inputSymbols, inputEdges),
+    loadAnalysisDegreeRankedSymbols: (_databasePath: string, _snapshotId: string, limit: number) =>
+      Effect.sync(() => ranked.slice(0, limit)),
+    loadAnalysisEdgeSamplePage: (
+      _databasePath: string,
+      _snapshotId: string,
+      cursorId: string | undefined,
+      limit: number,
+    ) =>
+      Effect.sync(() =>
+        EffectArray.filter(byId, edge => cursorId === undefined || compareText(edge.id, cursorId) > 0).slice(0, limit),
+      ),
+  } satisfies CodeGraphAnalysisStore;
+}
+
 function symbolAggregatePage(symbols: readonly CodeGraphSymbol[]): CodeGraphAnalysisSymbolAggregatePage {
   const grouped = new Map<string, {count: number; kind: string; language: string}>();
   for (const symbol of symbols) {
