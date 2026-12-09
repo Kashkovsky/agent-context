@@ -1,13 +1,14 @@
-import {Array as EffectArray, Effect, Result, Schema} from 'effect';
+import {Array as EffectArray, Effect, Option, Result, Schema} from 'effect';
 import {it as effectIt} from '@effect/vitest';
 import {TestClock} from 'effect/testing';
-import {describe, expect} from 'vitest';
-import {parseMemoryDocument} from '@threadnote/memory/document';
+import {describe, expect, it} from 'vitest';
+import {parseMemoryDocument, type MemoryRecord} from '@threadnote/memory/document';
 import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {decodeNativeAuthoringDocument} from '@threadnote/workflow-automations/authoring';
 import {captureConsole} from '../../src/effect/console.js';
 import {runRecall} from '../../src/memory/commands.js';
-import {runWorkflowLineageRepair} from '../../src/workflow_automation/lineage_repair.js';
+import {planLineageProject, runWorkflowLineageRepair} from '../../src/workflow_automation/lineage_repair.js';
+import {readAuthoringTrailerPayload} from '../../src/workflow_automation/authoring_trailer.js';
 import {AuthoringRootSchema, decodeAuthoringArtifact} from '../../src/workflow_automation/authoring_artifacts.js';
 import {nativeFixture, provideNative} from './native-automation-fixture.js';
 import * as EffectString from 'effect/String';
@@ -15,6 +16,12 @@ import * as EffectString from 'effect/String';
 type Fixture = Effect.Success<ReturnType<typeof nativeFixture>>;
 const run = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(TestClock.withLive, provideNative);
 const Reference = Schema.Struct({uri: Schema.String, memoryId: Schema.String, revision: Schema.String});
+const Link = Schema.Struct({memoryId: Schema.String});
+const TrailerLinks = Schema.Struct({
+  data: Schema.optionalKey(Link),
+  documents: Schema.optionalKey(Schema.Array(Schema.Struct({reference: Link}))),
+  children: Schema.optionalKey(Schema.Array(Link)),
+});
 const SaveResult = Schema.Struct({authoring: Schema.Struct({root: Reference})});
 
 const specDocument = (objective: string) =>
@@ -67,6 +74,37 @@ const corpus = (f: Fixture) =>
       EffectArray.map(records, record => [EffectString.replace(/^.*\/|\.md$/gu, '')(record.uri), record] as const),
     );
   });
+
+/** Independent oracle: every memory a root reaches by references and trailer links, without its history child. */
+const currentClosure = (records: ReadonlyMap<string, MemoryRecord>, root: MemoryRecord, historyId: string) => {
+  const byId = new Map(EffectArray.map([...records.values()], record => [record.metadata.memoryId, record] as const));
+  const reached = new Set<string>();
+  const pending = [root];
+  while (pending.length > 0) {
+    const next = pending.pop()!;
+    const id = next.metadata.memoryId!;
+    if (reached.has(id) || id === historyId) continue;
+    reached.add(id);
+    const payload = Schema.decodeUnknownOption(TrailerLinks)(readAuthoringTrailerPayload(next.body));
+    const links = [
+      ...EffectArray.flatMap(next.metadata.relations ?? [], relation =>
+        relation.type === 'references' ? [memoryIdFromIdentityAlias(relation.uri)] : [],
+      ),
+      ...(Option.isSome(payload)
+        ? [
+            payload.value.data?.memoryId,
+            ...EffectArray.map(payload.value.documents ?? [], item => item.reference.memoryId),
+            ...EffectArray.map(payload.value.children ?? [], child => child.memoryId),
+          ]
+        : []),
+    ];
+    for (const link of links) {
+      const target = link === undefined ? undefined : byId.get(link);
+      if (target !== undefined) pending.push(target);
+    }
+  }
+  return reached;
+};
 
 /** Native runs in progress protect their families; moving the run file aside ends that protection. */
 const parkRun = (f: Fixture, parked: boolean) =>
@@ -137,10 +175,9 @@ describe('workflow lineage repair', () => {
         EffectString.trimEnd(before.get('workflow-feature-spec')!.body) + '\n',
         AuthoringRootSchema,
       );
-      const currentIds = new Set([
-        root.data.memoryId,
-        ...EffectArray.map(root.documents, item => item.reference.memoryId),
-      ]);
+      const currentIds = currentClosure(before, before.get('workflow-feature-spec')!, root.previous!.memoryId);
+      // The closure holds the data index, its source chunks and the document children, not just the root's links.
+      expect(currentIds.size).toBeGreaterThan(2 + root.documents.length);
       const preview = yield* runWorkflowLineageRepair(f.config, {project: 'fixture'});
       expect(preview.status).toBe('preview');
       expect(yield* corpus(f)).toEqual(before);
@@ -165,16 +202,26 @@ describe('workflow lineage repair', () => {
       // Before the repair, recall still returns legacy versions that nothing supersedes.
       expect(EffectArray.some(yield* recalled(f), uri => members.includes(uri))).toBe(true);
 
-      const stale = yield* runWorkflowLineageRepair(f.config, {apply: true, intent: EffectString.repeat(64)('0')}).pipe(
+      // One more old version after the preview makes the previewed plan stale: apply refuses and writes nothing.
+      yield* f.store.write(
+        f.location,
+        `${directory}/workflow-feature-source-v120.md`,
+        legacyPage('workflow-feature-source-v120', 20, '2020-01-01T00:00:00.000Z'),
+        {mode: 'create'},
+      );
+      const changed = yield* corpus(f);
+      const stale = yield* runWorkflowLineageRepair(f.config, {apply: true, intent: preview.intentHash}).pipe(
         Effect.result,
       );
       expect(Result.isFailure(stale)).toBe(true);
-      expect(yield* corpus(f)).toEqual(before);
+      expect(yield* corpus(f)).toEqual(changed);
 
+      const refreshed = yield* runWorkflowLineageRepair(f.config, {project: 'fixture'});
+      expect(refreshed.intentHash).not.toBe(preview.intentHash);
       const applied = yield* runWorkflowLineageRepair(f.config, {
         project: 'fixture',
         apply: true,
-        intent: preview.intentHash,
+        intent: refreshed.intentHash,
       });
       expect(applied.status).toBe('applied');
       const after = yield* corpus(f);
@@ -186,12 +233,13 @@ describe('workflow lineage repair', () => {
       expect(superseded('workflow-feature-lineage-v1')).toHaveLength(16);
       expect(superseded('workflow-feature-lineage-v2')[0]).toBe(v1.metadata.memoryId);
       expect(superseded('workflow-feature-lineage-v2').length).toBeLessThanOrEqual(16);
-      for (const [name, record] of before) expect(after.get(name)).toEqual(record);
+      for (const [name, record] of changed) expect(after.get(name)).toEqual(record);
       expect((yield* runWorkflowLineageRepair(f.config, {project: 'fixture'})).families).toEqual([]);
 
       const recalledAfter = yield* recalled(f);
       expect(recalledAfter).toContain(root.documents[0].reference.uri);
       for (const uri of members) expect(recalledAfter).not.toContain(uri);
+      expect(recalledAfter).not.toContain(v1.uri);
 
       // A third save leaves more old versions; the next lineage memory supersedes the previous head first.
       yield* parkRun(f, false);
@@ -202,6 +250,76 @@ describe('workflow lineage repair', () => {
       yield* runWorkflowLineageRepair(f.config, {apply: true, intent: next.intentHash});
       const v3 = (yield* corpus(f)).get('workflow-feature-lineage-v3')!;
       expect(memoryIdFromIdentityAlias(v3.metadata.relations![0].uri)).toBe(v2.metadata.memoryId);
+      const recalledLast = yield* recalled(f);
+      expect(recalledLast).not.toContain(v1.uri);
+      expect(recalledLast).not.toContain(v2.uri);
     }).pipe(run),
   );
+
+  it('keeps every root history out of the current set, whatever the root order', () => {
+    const record = (name: string, id: string, updatedAt: string, payload: object, references: readonly string[] = []) =>
+      parseMemoryDocument(
+        `${directory}/${name}.md`,
+        EffectArray.join(
+          [
+            'MEMORY',
+            'kind: durable',
+            'status: active',
+            'project: fixture',
+            `topic: ${name}`,
+            'source_agent_client: threadnote',
+            `timestamp: ${updatedAt}`,
+            `memory_id: ${id}`,
+            `updated_at: ${updatedAt}`,
+            ...EffectArray.map(references, target => `relation: references threadnote://memory/${target}`),
+            'visibility: personal',
+            '',
+            `# ${name}`,
+            '',
+            `<!-- threadnote-authoring:v1 ${JSON.stringify(payload)} -->`,
+            '',
+          ],
+          '\n',
+        ),
+      )!;
+    const root = (kind: string, data: string, previous?: string) => ({
+      format: 'threadnote-native-authoring-root',
+      kind,
+      featureId: 'x',
+      data: {memoryId: data},
+      documents: [],
+      ...(previous === undefined ? {} : {previous: {memoryId: previous}}),
+    });
+    const data = {format: 'threadnote-native-authoring-data'};
+    const old = '2026-01-01T00:00:00.000Z';
+    // The plan root references the spec root; each root replaced a prior save held by its own history child.
+    const plan = record('workflow-x-plan', 'tn_plan', '2026-03-01T00:00:00.000Z', root('plan', 'tn_d2', 'tn_h2'), [
+      'tn_spec',
+    ]);
+    const others = [
+      record('workflow-x-spec', 'tn_spec', '2026-02-01T00:00:00.000Z', root('spec', 'tn_d1', 'tn_h1')),
+      record('workflow-x-history', 'tn_h1', old, root('spec', 'tn_d0')),
+      record('workflow-x-history-v2', 'tn_h2', old, root('plan', 'tn_d3')),
+      record('workflow-x-source', 'tn_d0', old, data),
+      record('workflow-x-source-v2', 'tn_d1', old, data),
+      record('workflow-x-source-v3', 'tn_d2', old, data),
+      record('workflow-x-source-v4', 'tn_d3', old, data),
+    ];
+    const plans = EffectArray.map(
+      [
+        [plan, ...others],
+        [...others, plan],
+      ],
+      records => planLineageProject('fixture', records, new Set(), ['workflow-x-lineage-v4']),
+    );
+    expect(plans[0]).toEqual(plans[1]);
+    const [family] = plans[0].families;
+    expect(EffectArray.map(family.lineages, lineage => lineage.name)).toEqual(['workflow-x-lineage-v5']);
+    expect(EffectArray.map(family.lineages[0].members, member => member.memoryId).sort()).toEqual([
+      'tn_d0',
+      'tn_d3',
+      'tn_h1',
+      'tn_h2',
+    ]);
+  });
 });

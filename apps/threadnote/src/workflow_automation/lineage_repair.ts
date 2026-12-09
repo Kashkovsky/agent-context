@@ -4,6 +4,7 @@ import * as EffectString from 'effect/String';
 import {parseMemoryDocument, type MemoryRecord, type MemoryRelation} from '@threadnote/memory/document';
 import {memoryIdFromIdentityAlias, memoryIdentityAlias} from '@threadnote/memory/identity-alias';
 import {MEMORY_SCHEMA_VERSION} from '@threadnote/memory/code/citation';
+import {refreshRecallDerivedIndexesAfterCanonicalMutation} from '@threadnote/recall/mcp/refresh';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {uriSegment} from '@threadnote/store/resource-segment';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
@@ -14,7 +15,7 @@ import {resourceStoreLocation} from '../memory/migrations.js';
 import {resolveAuthoredMemoryRelations} from '../memory/relations.js';
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {stableJson} from '../workflow_memory/protocol.js';
-import {authoringMarker, authoringTrailerStart} from './authoring_trailer.js';
+import {readAuthoringTrailerPayload} from './authoring_trailer.js';
 import {readNativeCorpusWorkflowOwners} from './store.js';
 
 /** One lineage memory carries at most this many supersedes relations, the memory relation limit. */
@@ -74,17 +75,8 @@ const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
  * children carry their document envelope, which has no authoring format field.
  */
 function readTrailer(body: string): Trailer | undefined {
-  const normalized = EffectString.trimEnd(body) + '\n';
-  const start = authoringTrailerStart(normalized);
-  if (start === undefined) return undefined;
-  try {
-    const value: unknown = JSON.parse(
-      EffectString.slice(start + 1 + authoringMarker.length, -' -->\n'.length)(normalized),
-    );
-    return isObject(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
+  const value = readAuthoringTrailerPayload(body);
+  return isObject(value) ? value : undefined;
 }
 
 const timeOf = (record: MemoryRecord) => {
@@ -140,28 +132,43 @@ const loadProjectEntries = Effect.fn('workflowLineage.loadProject')(function* (
       store.read(location, file.uri).pipe(
         Effect.map(content => {
           const record = parseMemoryDocument(file.uri, content);
-          if (record === undefined || record.metadata.status !== 'active') return [];
-          const entry: Entry = {
-            record,
-            name: EffectString.replace(/\.md$/u, '')(baseName(file.uri)),
-            ...(record.metadata.memoryId === undefined ? {} : {memoryId: record.metadata.memoryId}),
-            updatedAt: timeOf(record),
-            ...(readTrailer(record.body) === undefined ? {} : {trailer: readTrailer(record.body)}),
-          };
-          return [entry];
+          return record === undefined ? [] : [record];
         }),
       ),
     {concurrency: 8},
   );
-  return EffectArray.flatten(entries);
+  // Lineage ordinals are never reused: names of every status count, also files that do not parse as active memories.
+  const inactive = yield* Effect.forEach(['archived', 'expired', 'superseded'], status =>
+    store
+      .list(location, EffectString.replace(/\/projects\/([^/]+)$/u, `/${status}/$1`)(directoryUri))
+      .pipe(Effect.catchTag('ResourceNotFound', () => Effect.succeed([]))),
+  );
+  const names = EffectArray.flatMap([files, ...inactive], listing =>
+    EffectArray.map(listing, entry => EffectString.replace(/\.md$/u, '')(baseName(entry.uri))),
+  );
+  return {records: EffectArray.flatten(entries), names};
 });
 
-/** Plan one project directory: roots, their current sets, family members and lineage chains. */
-function planProject(
+/** Plan one project directory from its listed memories: roots, their current sets, family members and lineage chains. */
+export function planLineageProject(
   project: string,
-  entries: readonly Entry[],
+  records: readonly MemoryRecord[],
   activeFamilies: ReadonlySet<string>,
+  names: readonly string[] = [],
 ): {readonly families: LineageFamilyPlan[]; readonly skipped: LineageRepairPlan['skipped'][number][]} {
+  const entries = EffectArray.flatMap(records, (record): Entry[] => {
+    if (record.metadata.status !== 'active') return [];
+    const trailer = readTrailer(record.body);
+    return [
+      {
+        record,
+        name: EffectString.replace(/\.md$/u, '')(baseName(record.uri)),
+        ...(record.metadata.memoryId === undefined ? {} : {memoryId: record.metadata.memoryId}),
+        updatedAt: timeOf(record),
+        ...(trailer === undefined ? {} : {trailer}),
+      },
+    ];
+  });
   const byUri = new Map(EffectArray.map(entries, entry => [entry.record.uri, entry] as const));
   const byId = new Map(
     EffectArray.flatMap(entries, entry => (entry.memoryId === undefined ? [] : [[entry.memoryId, entry] as const])),
@@ -182,25 +189,31 @@ function planProject(
       : [];
   });
   const rootUris = new Set(EffectArray.map(roots, root => root.entry.record.uri));
-  // The current set of every root: references and trailer links, never the replaced root's history child.
+  // Every root's replaced history child is an old version. Exclude all of them before any traversal, so a plan root
+  // that reaches its spec root cannot pull the spec's history into the current set, whatever the root order.
+  const histories = new Set(
+    EffectArray.flatMap(roots, ({entry}) => {
+      const previous = resolve(entry.trailer?.previous);
+      return previous === undefined ? [] : [previous.record.uri];
+    }),
+  );
+  // The current set of every root: references and trailer links, never a history child.
   const current = new Set<string>();
-  for (const {entry} of roots) {
-    const previous = resolve(entry.trailer?.previous);
-    const pending = [entry];
-    while (pending.length > 0) {
-      const next = pending.pop()!;
-      if (current.has(next.record.uri) || next === previous) continue;
-      current.add(next.record.uri);
-      const links = [
-        ...EffectArray.flatMap(next.record.metadata.relations ?? [], relation =>
-          relation.type === 'references' ? [{uri: relation.uri}] : [],
-        ),
-        ...trailerLinks(next.trailer),
-      ];
-      for (const link of links) {
-        const target = resolve(link);
-        if (target !== undefined && target !== previous && !current.has(target.record.uri)) pending.push(target);
-      }
+  const pending = EffectArray.map(roots, root => root.entry);
+  while (pending.length > 0) {
+    const next = pending.pop()!;
+    if (current.has(next.record.uri) || histories.has(next.record.uri)) continue;
+    current.add(next.record.uri);
+    const links = [
+      ...EffectArray.flatMap(next.record.metadata.relations ?? [], relation =>
+        relation.type === 'references' ? [{uri: relation.uri}] : [],
+      ),
+      ...trailerLinks(next.trailer),
+    ];
+    for (const link of links) {
+      const target = resolve(link);
+      if (target !== undefined && !histories.has(target.record.uri) && !current.has(target.record.uri))
+        pending.push(target);
     }
   }
   const families = new Map<string, {roots: Entry[]; members: Entry[]; lineages: {entry: Entry; ordinal: number}[]}>();
@@ -253,7 +266,11 @@ function planProject(
     const previousHead = Option.isSome(head)
       ? {memoryId: head.value.entry.memoryId!, uri: head.value.entry.record.uri}
       : null;
-    const nextOrdinal = Math.max(0, ...EffectArray.map(known.lineages, lineage => lineage.ordinal)) + 1;
+    const ordinals = EffectArray.flatMap(names, name => {
+      const match = /^lineage-v(\d+)$/u.exec(EffectString.slice(family.length + 1)(name));
+      return EffectString.startsWith(family + '-')(name) && match !== null ? [Number(match[1])] : [];
+    });
+    const nextOrdinal = Math.max(0, ...ordinals, ...EffectArray.map(known.lineages, lineage => lineage.ordinal)) + 1;
     planned.push({
       project,
       projectName: known.roots[0].record.metadata.project ?? project,
@@ -293,11 +310,11 @@ export const planWorkflowLineageRepair = Effect.fn('workflowLineage.plan')(funct
   const families: LineageFamilyPlan[] = [];
   const skipped: LineageRepairPlan['skipped'][number][] = [];
   for (const project of projects) {
-    const entries = yield* loadProjectEntries(config, `${projectsUri}/${project}`);
+    const {records, names} = yield* loadProjectEntries(config, `${projectsUri}/${project}`);
     const active = new Set<string>();
     for (const [owner, stems] of ownership.activeFamilies)
       if (uriSegment(owner) === project) for (const stem of stems) active.add(stem);
-    const planned = planProject(project, entries, active);
+    const planned = planLineageProject(project, records, active, names);
     families.push(...planned.families);
     skipped.push(...planned.skipped);
   }
@@ -369,6 +386,8 @@ const writeLineage = Effect.fn('workflowLineage.write')(function* (
       title: 'MEMORY',
       dryRun: false,
       createOnly: true,
+      // The caller refreshes recall once for every lineage write; relation preparation loads identities itself.
+      deferRecallIndexRefresh: true,
       bodyText:
         `Superseded workflow versions of ${family.featureId}.\n\n` +
         `This lineage record hides ${members.length} earlier native authoring saves of the ${family.family} ` +
@@ -410,13 +429,26 @@ export const runWorkflowLineageRepair = Effect.fn('workflowLineage.run')(functio
   if (plan.intentHash !== options.intent)
     return yield* fail('The lineage plan changed since the preview. Nothing was written; run the preview again.');
   const written: Effect.Success<ReturnType<typeof writeLineage>>[] = [];
-  for (const family of plan.families) {
-    let predecessor = family.previousHead;
-    for (const lineage of family.lineages) {
-      const result = yield* writeLineage(config, family, lineage.name, predecessor, lineage.members);
-      written.push(result);
-      predecessor = {memoryId: result.memoryId, uri: result.uri};
+  yield* Effect.gen(function* () {
+    for (const family of plan.families) {
+      let predecessor = family.previousHead;
+      for (const lineage of family.lineages) {
+        const result = yield* writeLineage(config, family, lineage.name, predecessor, lineage.members);
+        written.push(result);
+        predecessor = {memoryId: result.memoryId, uri: result.uri};
+      }
     }
-  }
+  }).pipe(
+    Effect.ensuring(
+      Effect.suspend(() =>
+        written.length === 0
+          ? Effect.void
+          : refreshRecallDerivedIndexesAfterCanonicalMutation(
+              config,
+              EffectArray.map(written, item => item.uri),
+            ).pipe(Effect.asVoid),
+      ),
+    ),
+  );
   return {status: 'applied' as const, ...summarize(plan), written};
 });
