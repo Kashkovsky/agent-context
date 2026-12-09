@@ -1,7 +1,12 @@
 import {Array as EffectArray, Effect, FileSystem, Schema} from 'effect';
 import * as EffectString from 'effect/String';
 import {taskSearchQuery} from '@threadnote/graph/query/task_discovery';
-import {CommandExecutor, CommandOutputLimitExceeded, CommandTimedOut} from '@threadnote/platform/command';
+import {
+  CommandExecutor,
+  CommandFailed,
+  CommandOutputLimitExceeded,
+  CommandTimedOut,
+} from '@threadnote/platform/command';
 import {isReadCleanupUnconfirmed, readDeadlineRemaining, type ReadDeadline} from '@threadnote/platform/read_deadline';
 import {SystemInfo} from '@threadnote/platform/system';
 import type {ContextBriefLexicalEvidenceV1, ContextBriefLexicalHitV1} from './types.js';
@@ -25,6 +30,8 @@ export const CONTEXT_BRIEF_LEXICAL_CODE_SCAN_INDEX_BYTES = 16_777_216;
 export const CONTEXT_BRIEF_LEXICAL_OUTPUT_BYTES = 2_097_152;
 export const CONTEXT_BRIEF_LEXICAL_MAXIMUM_LINES_PER_FILE = 50;
 
+export const CONTEXT_BRIEF_LEXICAL_SCAN_DEADLINE_GAP = 'lexical-scan-deadline';
+export const CONTEXT_BRIEF_LEXICAL_SCAN_UNAVAILABLE_GAP = 'lexical-scan-unavailable';
 export const CONTEXT_BRIEF_LEXICAL_CODE_SCAN_DEADLINE_GAP = 'lexical-code-scan-deadline';
 export const CONTEXT_BRIEF_LEXICAL_CODE_SCAN_OUTPUT_GAP = 'lexical-code-scan-output-limit';
 export const CONTEXT_BRIEF_LEXICAL_CODE_SCAN_SKIPPED_GAP = 'lexical-code-scan-skipped-large-repository';
@@ -156,15 +163,17 @@ export interface ContextBriefLexicalMatch {
   readonly text: string;
 }
 
-/** Parse `git grep -z -n -o` output: `path NUL line NUL match` per line. Malformed lines are skipped. */
+/**
+ * Parse `git grep -z -n -o` output: `path NUL line NUL match LF` per match. With `-z` a path is not quoted and may
+ * contain a line feed, so records are read by their NUL fields, not split on line feeds.
+ */
 export function parseContextBriefLexicalGrepOutput(stdout: string): readonly ContextBriefLexicalMatch[] {
   const matches: ContextBriefLexicalMatch[] = [];
-  for (const record of EffectString.split('\n')(stdout)) {
-    const fields = EffectString.split('\0')(record);
-    const [path, lineText, text] = fields;
-    if (fields.length !== 3 || path === undefined || lineText === undefined || text === undefined) continue;
+  const record = /([^\0]+)\0(\d+)\0([^\0\n]+)\n/gu;
+  for (let found = record.exec(stdout); found !== null; found = record.exec(stdout)) {
+    const [, path, lineText, text] = found;
     const line = Number(lineText);
-    if (path === '' || text === '' || !Number.isSafeInteger(line) || line < 1) continue;
+    if (path === undefined || text === undefined || !Number.isSafeInteger(line) || line < 1) continue;
     matches.push({line, path, text});
   }
   return matches;
@@ -231,13 +240,15 @@ type ScanOutcome =
   | {readonly kind: 'matches'; readonly matches: readonly ContextBriefLexicalMatch[]}
   | {readonly kind: 'deadline' | 'output-limit' | 'skipped' | 'unavailable'};
 
+const isCommandFailed = Schema.is(CommandFailed);
 const isTimedOut = Schema.is(CommandTimedOut);
 const isOutputLimit = Schema.is(CommandOutputLimitExceeded);
 
 /**
  * Two concurrent scans inside the brief's shared read deadline: registration and configuration files always, and
  * all tracked files only in a repository that is not very large and only when that scan ends in its shorter time.
- * A scan that does not run or ends early leaves an explicit gap.
+ * A scan that does not run or ends early leaves an explicit gap. A directory outside a Git checkout has no scan and
+ * no gap. A Git process whose exit is unconfirmed fails the read.
  */
 export const readContextBriefLexicalEvidence = Effect.fn('contextBrief.lexicalEvidence')(function* (
   callerCwd: string,
@@ -259,6 +270,32 @@ export const readContextBriefLexicalEvidence = Effect.fn('contextBrief.lexicalEv
     GIT_TRACE_SETUP: '0',
   };
   const remaining = yield* readDeadlineRemaining(deadline, 100);
+  // A zero command timeout means no timeout, so an expired deadline never starts a process.
+  if (remaining <= 0)
+    return {gaps: [CONTEXT_BRIEF_LEXICAL_SCAN_DEADLINE_GAP], hits: []} satisfies ContextBriefLexicalEvidenceV1;
+  const index = yield* command
+    .execute(
+      'git',
+      ['--no-optional-locks', '-C', callerCwd, 'rev-parse', '--path-format=absolute', '--git-path', 'index'],
+      {env: environment, maxOutputBytes: 8_192, timeoutMs: Math.min(remaining, 1_000)},
+    )
+    .pipe(
+      Effect.flatMap(result =>
+        // A checkout without an index has no tracked files yet.
+        fs.stat(EffectString.trim(result.stdout)).pipe(
+          Effect.map(info => ({bytes: Number(info.size)}) as const),
+          Effect.orElseSucceed(() => ({bytes: 0}) as const),
+        ),
+      ),
+      Effect.catchIf(
+        error => !isReadCleanupUnconfirmed(error),
+        error => Effect.succeed(isCommandFailed(error) ? ('not-a-checkout' as const) : ('unavailable' as const)),
+      ),
+    );
+  if (index === 'not-a-checkout') return {gaps: [], hits: []} satisfies ContextBriefLexicalEvidenceV1;
+  if (index === 'unavailable')
+    return {gaps: [CONTEXT_BRIEF_LEXICAL_SCAN_UNAVAILABLE_GAP], hits: []} satisfies ContextBriefLexicalEvidenceV1;
+  const left = yield* readDeadlineRemaining(deadline, 100);
   const scan = (pathspecs: readonly string[], timeoutMs: number) =>
     timeoutMs <= 0
       ? Effect.succeed<ScanOutcome>({kind: 'deadline'})
@@ -292,54 +329,31 @@ export const readContextBriefLexicalEvidence = Effect.fn('contextBrief.lexicalEv
               '--',
               ...pathspecs,
             ],
-            {allowFailure: true, env: environment, maxOutputBytes: CONTEXT_BRIEF_LEXICAL_OUTPUT_BYTES, timeoutMs},
+            {env: environment, maxOutputBytes: CONTEXT_BRIEF_LEXICAL_OUTPUT_BYTES, timeoutMs},
           )
           .pipe(
-            Effect.map((result): ScanOutcome =>
-              result.exitCode === 0 || result.exitCode === 1
-                ? {kind: 'matches', matches: parseContextBriefLexicalGrepOutput(result.stdout)}
-                : {kind: 'unavailable'},
-            ),
+            Effect.map((result): ScanOutcome => ({
+              kind: 'matches',
+              matches: parseContextBriefLexicalGrepOutput(result.stdout),
+            })),
             Effect.catchIf(
               error => !isReadCleanupUnconfirmed(error),
-              error =>
-                Effect.succeed<ScanOutcome>({
-                  kind: isTimedOut(error) ? 'deadline' : isOutputLimit(error) ? 'output-limit' : 'unavailable',
-                }),
+              (error): Effect.Effect<ScanOutcome> =>
+                Effect.succeed(
+                  // `git grep` exits 1 when nothing matches.
+                  isCommandFailed(error) && error.exitCode === 1
+                    ? {kind: 'matches', matches: []}
+                    : {kind: isTimedOut(error) ? 'deadline' : isOutputLimit(error) ? 'output-limit' : 'unavailable'},
+                ),
             ),
           );
-  const indexBytes = command
-    .execute(
-      'git',
-      ['--no-optional-locks', '-C', callerCwd, 'rev-parse', '--path-format=absolute', '--git-path', 'index'],
-      {allowFailure: true, env: environment, maxOutputBytes: 8_192, timeoutMs: Math.min(remaining, 1_000)},
-    )
-    .pipe(
-      Effect.flatMap(result =>
-        result.exitCode !== 0 || remaining <= 0
-          ? Effect.void
-          : Effect.map(fs.stat(EffectString.trim(result.stdout)), info => Number(info.size)),
-      ),
-      Effect.catchIf(
-        error => !isReadCleanupUnconfirmed(error),
-        () => Effect.void,
-      ),
-    );
   const [config, code] = yield* Effect.all(
     [
-      scan(CONTEXT_BRIEF_LEXICAL_CONFIG_PATHSPECS, Math.min(remaining, CONTEXT_BRIEF_LEXICAL_CONFIG_SCAN_MILLISECONDS)),
+      scan(CONTEXT_BRIEF_LEXICAL_CONFIG_PATHSPECS, Math.min(left, CONTEXT_BRIEF_LEXICAL_CONFIG_SCAN_MILLISECONDS)),
       // A scan of every tracked file in a very large repository competes with the other brief lanes for the CPU.
-      indexBytes.pipe(
-        Effect.flatMap(bytes =>
-          bytes === undefined
-            ? Effect.succeed<ScanOutcome>({kind: 'unavailable'})
-            : bytes > CONTEXT_BRIEF_LEXICAL_CODE_SCAN_INDEX_BYTES
-              ? Effect.succeed<ScanOutcome>({kind: 'skipped'})
-              : Effect.flatMap(readDeadlineRemaining(deadline, 100), left =>
-                  scan([], Math.min(left, CONTEXT_BRIEF_LEXICAL_CODE_SCAN_MILLISECONDS)),
-                ),
-        ),
-      ),
+      index.bytes > CONTEXT_BRIEF_LEXICAL_CODE_SCAN_INDEX_BYTES
+        ? Effect.succeed<ScanOutcome>({kind: 'skipped'})
+        : scan([], Math.min(left, CONTEXT_BRIEF_LEXICAL_CODE_SCAN_MILLISECONDS)),
     ],
     {concurrency: 2},
   );

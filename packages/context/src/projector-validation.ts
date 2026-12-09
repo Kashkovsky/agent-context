@@ -119,7 +119,7 @@ const SourceExcerptSchema: Schema.Schema<ContextBriefSourceExcerptV1> = Schema.S
   truncated: Schema.Boolean,
 });
 const LexicalHitSchema: Schema.Schema<ContextBriefProjectedLexicalHitV1> = Schema.Struct({
-  line: NonNegative,
+  line: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   path: Schema.String,
   terms: StringArray,
 });

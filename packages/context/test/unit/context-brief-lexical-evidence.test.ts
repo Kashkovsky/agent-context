@@ -1,13 +1,24 @@
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Effect, Fiber} from 'effect';
+import * as BunServices from '@effect/platform-bun/BunServices';
+import {Array as EffectArray, Effect, Fiber, Layer} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect, it} from 'vitest';
+import {
+  CommandCleanupUnconfirmed,
+  CommandExecutor,
+  CommandFailed,
+  CommandOutputLimitExceeded,
+  CommandTimedOut,
+} from '@threadnote/platform/command';
+import {makeReadDeadline} from '@threadnote/platform/read_deadline';
+import {citationSystemInfoLayer} from '../helpers/citation-platform.js';
 import {compileContextBriefWith} from '../../src/compiler.js';
 import {unavailableContextBriefGraphEvidence} from '../../src/graph/evidence.js';
 import {
   contextBriefLexicalPatterns,
   parseContextBriefLexicalGrepOutput,
   rankContextBriefLexicalHits,
+  readContextBriefLexicalEvidence,
 } from '../../src/lexical_evidence.js';
 import {projectContextBrief} from '../../src/projector.js';
 import type {ContextBriefLogicalResultV1, ContextBriefMemoryRetrievalV1} from '../../src/types.js';
@@ -54,14 +65,16 @@ describe('Context Brief lexical hits', () => {
         'src/c.ts\x002\x00TabGroup',
         'resources/actions.xml\x007\x00EditorTab',
         'src/e.ts\x001\x00EditorTab',
+        'odd\nname.ts\x002\x00tabGroup',
         'malformed line',
         'src/d.ts\x00zero\x00EditorTab',
       ],
       '\n',
     );
     const matches = parseContextBriefLexicalGrepOutput(output);
-    expect(matches).toHaveLength(8);
-    const hits = rankContextBriefLexicalHits(matches);
+    expect(matches).toHaveLength(9);
+    expect(matches[8]).toEqual({line: 2, path: 'odd\nname.ts', text: 'tabGroup'});
+    const hits = rankContextBriefLexicalHits(EffectArray.take(matches, 8));
     // Two texts rank first; editor.limit matches one file, so b.ts leads. A configuration file wins a tie.
     expect(EffectArray.map(hits, hit => hit.path)).toEqual([
       'src/b.ts',
@@ -159,4 +172,85 @@ describe('Context Brief lexical lane', () => {
       expect(scans).toBe(0);
     }),
   );
+});
+
+type FakeOutcome = 'matches' | 'none' | 'timeout' | 'output-limit' | 'cleanup' | 'not-a-checkout';
+
+/** A Git stand-in: `rev-parse` answers first, then each scan answers by its pathspec. */
+const fakeGit = (outcomes: {
+  readonly index?: FakeOutcome;
+  readonly config: FakeOutcome;
+  readonly code: FakeOutcome;
+}) => {
+  const calls: string[] = [];
+  const fields = (args: readonly string[]) => ({args, executable: 'git', message: 'fake'});
+  const answer = (outcome: FakeOutcome, args: readonly string[], stdout: string) => {
+    switch (outcome) {
+      case 'matches':
+        return Effect.succeed({exitCode: 0, stderr: '', stdout});
+      case 'none':
+        return Effect.fail(CommandFailed.make({...fields(args), exitCode: 1, stderr: '', stdout: ''}));
+      case 'not-a-checkout':
+        return Effect.fail(CommandFailed.make({...fields(args), exitCode: 128, stderr: '', stdout: ''}));
+      case 'timeout':
+        return Effect.fail(CommandTimedOut.make({...fields(args), timeoutMs: 1}));
+      case 'output-limit':
+        return Effect.fail(CommandOutputLimitExceeded.make({...fields(args), maxOutputBytes: 1}));
+      case 'cleanup':
+        return Effect.fail(CommandCleanupUnconfirmed.make(fields(args)));
+    }
+  };
+  const executor = CommandExecutor.of({
+    execute: (_executable, args) => {
+      if (EffectArray.contains(args, 'rev-parse')) {
+        calls.push('rev-parse');
+        return answer(outcomes.index ?? 'matches', args, '/missing/lexical/index\n');
+      }
+      const config = EffectArray.contains(args, '*.xml');
+      calls.push(config ? 'config' : 'code');
+      return config
+        ? answer(outcomes.config, args, 'res/actions.xml\x003\x00EditorPopupMenu\n')
+        : answer(outcomes.code, args, 'src/menu.ts\x009\x00editorPopupMenu\n');
+    },
+    executeStreaming: () => Effect.die('not used'),
+  });
+  return {calls, executor};
+};
+
+describe('Context Brief lexical scan outcomes', () => {
+  const read = (git: ReturnType<typeof fakeGit>) =>
+    makeReadDeadline(5_000).pipe(
+      Effect.flatMap(deadline =>
+        readContextBriefLexicalEvidence('/workspace/editor', 'Add an action to the Editor popup menu', deadline),
+      ),
+      Effect.provideService(CommandExecutor, git.executor),
+    );
+  effectIt.layer(Layer.mergeAll(BunServices.layer, citationSystemInfoLayer))(effectIt => {
+    effectIt.effect('maps a timed-out or oversized code scan to its gap and keeps the configuration hits', () =>
+      Effect.gen(function* () {
+        const timedOut = yield* read(fakeGit({config: 'matches', code: 'timeout'}));
+        expect(timedOut.gaps).toEqual(['lexical-code-scan-deadline']);
+        expect(EffectArray.map(timedOut.hits, hit => hit.path)).toEqual(['res/actions.xml']);
+        const oversized = yield* read(fakeGit({config: 'matches', code: 'output-limit'}));
+        expect(oversized.gaps).toEqual(['lexical-code-scan-output-limit']);
+      }),
+    );
+
+    effectIt.effect('treats exit 1 as no match and a directory outside Git as no scan, both without a gap', () =>
+      Effect.gen(function* () {
+        const none = yield* read(fakeGit({config: 'none', code: 'none'}));
+        expect(none).toEqual({gaps: [], hits: []});
+        const outside = fakeGit({index: 'not-a-checkout', config: 'matches', code: 'matches'});
+        expect(yield* read(outside)).toEqual({gaps: [], hits: []});
+        expect(outside.calls).toEqual(['rev-parse']);
+      }),
+    );
+
+    effectIt.effect('fails the read when a Git process exit is unconfirmed', () =>
+      Effect.gen(function* () {
+        const failure = yield* Effect.flip(read(fakeGit({config: 'matches', code: 'cleanup'})));
+        expect(failure._tag).toBe('CommandCleanupUnconfirmed');
+      }),
+    );
+  });
 });
