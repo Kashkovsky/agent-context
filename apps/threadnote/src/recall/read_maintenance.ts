@@ -51,6 +51,8 @@ export const deferRecallReadMaintenance = Effect.fn('recall.deferReadMaintenance
           // launch and strand the accepted demand until an unrelated later wake.
           Effect.andThen(() => (wake ? Effect.forkDetach(wake(home).pipe(Effect.ignore)) : Effect.void)),
           Effect.asVoid,
+          // Accepted demand always gets its wake.
+          Effect.uninterruptible,
         ),
       ),
     );

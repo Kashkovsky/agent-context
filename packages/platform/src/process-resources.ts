@@ -54,8 +54,9 @@ export function processCpuObservation(
  * Windows ARM64 hosts, so the POSIX bound would drop most Windows samples.
  */
 export function processResourceProbeTimeoutMilliseconds(platform: NodeJS.Platform): number {
-  return platform === 'win32' ? 5_000 : 1_500;
+  return platform === 'win32' ? 5_000 : POSIX_PROBE_TIMEOUT_MILLISECONDS;
 }
+const POSIX_PROBE_TIMEOUT_MILLISECONDS = 1_500;
 const PROBE_OUTPUT_LIMIT = 128 * 1_024;
 
 /** Reads only bounded PIDs and numeric counters; never command lines or environment values. */
@@ -188,7 +189,7 @@ export function parseDarwinWorkingDirectories(
 function probeCommand(
   command: readonly string[],
   environment: NodeJS.ProcessEnv,
-  timeoutMilliseconds = processResourceProbeTimeoutMilliseconds('linux'),
+  timeoutMilliseconds = POSIX_PROBE_TIMEOUT_MILLISECONDS,
 ): Effect.Effect<string> {
   return Effect.acquireUseRelease(
     Effect.try(() =>

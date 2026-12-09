@@ -1,6 +1,6 @@
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {it as effectIt} from '@effect/vitest';
-import {Clock, Deferred, Effect, Fiber, FileSystem, Layer, Path, PlatformError} from 'effect';
+import {Cause, Clock, Deferred, Effect, Exit, Fiber, FileSystem, Layer, Path, PlatformError} from 'effect';
 import {TestClock} from 'effect/testing';
 import {expect} from 'vitest';
 import fc from 'fast-check';
@@ -99,6 +99,35 @@ effectIt.effect('acknowledges durable acceptance without waiting for, or interru
     expect(completed).toBe(1);
     expect(finalized).toBe(1);
     expect((yield* readRecallLexicalDemand(f.scope))?.revision).toBe(revision);
+  }).pipe(provide),
+);
+
+effectIt.effect('external cancellation during persistence stays interrupted and never wakes', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const writing = yield* Deferred.make<void>();
+    let wakes = 0;
+    const fs = FileSystem.FileSystem.of({
+      ...f.fs,
+      rename: (from, to) =>
+        to === f.state
+          ? Deferred.succeed(writing, undefined).pipe(Effect.andThen(Effect.never))
+          : f.fs.rename(from, to),
+    });
+    const reader = yield* deferRecallReadMaintenance(f.config, work).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(RecallEmbeddingWakePort, () =>
+        Effect.sync(() => {
+          wakes++;
+        }),
+      ),
+      Effect.forkScoped,
+    );
+    yield* Deferred.await(writing);
+    yield* Fiber.interrupt(reader);
+    const exit = yield* Fiber.await(reader);
+    expect(Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)).toBe(true);
+    expect(wakes).toBe(0);
   }).pipe(provide),
 );
 
