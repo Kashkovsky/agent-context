@@ -234,7 +234,12 @@ export function taskPostingStatement(
   );
 }
 
-/** V2 successor enumeration admits only finite integer keys before hydration. */
+const TASK_TERM_FREQUENCY_CAP = 4096;
+
+/**
+ * V2 successor enumeration admits only finite integer keys before hydration. Terms are read rarest first, by a
+ * bounded document frequency, and each term takes at most a fair share of the posting bound.
+ */
 export function taskPostingV2Statement(
   snapshotId: string,
   baseSnapshotId: string | undefined,
@@ -242,6 +247,7 @@ export function taskPostingV2Statement(
   limit: number,
 ): CodeGraphSqlQueryStatement {
   const body = terms.length > 0 && EffectArray.every(terms, term => EffectString.startsWith('~body:v1:')(term));
+  // Input order is only a tie-break: the statement reads rare terms first (see `positions` below).
   const keys = [...new Set(EffectArray.map(terms, term => (body ? EffectString.slice(9)(term) : term)))]
     .sort(compareCodeUnits)
     .slice(0, 32);
@@ -317,6 +323,19 @@ export function taskPostingV2Statement(
     '+',
   );
   const advance = `(SELECT MIN(position) FROM positions WHERE position>c.position)`;
+  // Bounded document frequency of a term for this origin. Shared rows stand for a whole scope of members.
+  const frequency = `(SELECT count(*) FROM (SELECT 1 FROM lexical_v2_owners o WHERE o.snapshot_key=compact.snapshot_key
+      AND o.term_key=dictionary.term_key AND o.origin_mask IN (${body ? '2,3' : '1,3'}) LIMIT ${TASK_TERM_FREQUENCY_CAP}))${
+        body
+          ? ''
+          : `+64*(SELECT count(*) FROM (SELECT 1 FROM lexical_v2_shared g WHERE g.snapshot_key=compact.snapshot_key
+      AND g.term_key=dictionary.term_key LIMIT ${TASK_TERM_FREQUENCY_CAP / 64}))`
+      }`;
+  // A term may take an equal share of the postings still unread when the cursor reaches it, so a frequent
+  // term cannot use the whole bound; a rare term that needs less leaves its share to the terms after it.
+  const quota = (used: string, at: string) =>
+    `max(1,((SELECT maximum FROM bounds)-(${used})+(SELECT count(*) FROM positions WHERE position>=${at})-1)
+      /max(1,(SELECT count(*) FROM positions WHERE position>=${at})))`;
   const skipContributor = `(SELECT MIN(position) FROM positions WHERE position>=(c.position/32+1)*32)`;
   const raw = `WITH RECURSIVE input(position,snapshot_id,term) AS (VALUES ${
     positions.length
@@ -326,17 +345,22 @@ export function taskPostingV2Statement(
         )
       : "(0,'','')"
   }),
-    positions AS MATERIALIZED (
-      SELECT input.*,compact.snapshot_key,dictionary.term_key FROM input
+    found AS MATERIALIZED (
+      SELECT input.*,compact.snapshot_key,dictionary.term_key,${frequency} AS frequency FROM input
       JOIN lexical_compact_snapshots compact ON compact.snapshot_id=input.snapshot_id
       JOIN lexical_v2_formats format ON format.snapshot_id=input.snapshot_id AND format.format_version=2
       JOIN lexical_compact_terms dictionary ON dictionary.snapshot_key=compact.snapshot_key AND dictionary.term=input.term
+    ), positions AS MATERIALIZED (
+      SELECT (found.position/32)*32+(SELECT count(*) FROM found peer WHERE peer.position/32=found.position/32
+          AND (peer.frequency<found.frequency OR (peer.frequency=found.frequency AND peer.position<found.position)))
+          AS position,
+        found.snapshot_id,found.term,found.snapshot_key,found.term_key FROM found
     ), bounds AS (SELECT ? AS maximum),
-    cursor(position,scope_ordinal,member_ordinal,raw_count,steps,selected_position,selected_scope,selected_member,weight,valid,${EffectArray.join(
+    cursor(position,scope_ordinal,member_ordinal,raw_count,steps,selected_position,selected_scope,selected_member,weight,valid,term_rows,term_quota,quota_cut,${EffectArray.join(
       EffectArray.map(streams, (_, index) => `head${index}`),
       ',',
     )}) AS (
-      SELECT (SELECT MIN(position) FROM positions),-1,-1,0,0,NULL,NULL,NULL,NULL,0,${EffectArray.join(
+      SELECT (SELECT MIN(position) FROM positions),-1,-1,0,0,NULL,NULL,NULL,NULL,0,0,${quota('0', '(SELECT MIN(position) FROM positions)')},0,${EffectArray.join(
         EffectArray.map(streams, () => "'?'"),
         ',',
       )}
@@ -350,6 +374,10 @@ export function taskPostingV2Statement(
         CASE WHEN seek.value IN ('~','!') THEN NULL ELSE CAST(substr(seek.value,17,16) AS INTEGER) END,
         CASE WHEN seek.value IN ('~','!') THEN NULL ELSE 9-CAST(substr(seek.value,33,1) AS INTEGER) END,
         seek.value NOT IN ('~','!'),
+        CASE WHEN seek.value IN ('~','!') THEN 0 ELSE c.term_rows+1 END,
+        CASE WHEN seek.value IN ('~','!') THEN ${quota(`c.raw_count+${examined}`, `CASE WHEN seek.value='~' THEN ${advance} ELSE ${skipContributor} END`)}
+          ELSE c.term_quota END,
+        c.quota_cut OR (c.term_rows>=c.term_quota AND ${next}<>'~'),
         ${EffectArray.join(
           EffectArray.map(
             streams,
@@ -360,7 +388,7 @@ export function taskPostingV2Statement(
         )}
       FROM cursor c JOIN positions p ON p.position=c.position
       JOIN json_each(json_array(json_array(${fetched}))) heads
-      JOIN json_each(json_array(${next})) seek
+      JOIN json_each(json_array(CASE WHEN c.term_rows>=c.term_quota THEN '~' ELSE ${next} END)) seek
       WHERE c.raw_count+${missing}<=(SELECT maximum FROM bounds) AND c.steps<192
     ), raw AS MATERIALIZED (
       SELECT p.snapshot_id,p.snapshot_key,c.selected_scope AS scope_ordinal,c.selected_member AS member_ordinal,
@@ -372,7 +400,7 @@ export function taskPostingV2Statement(
         (position IS NOT NULL AND (raw_count+${EffectArray.join(
           EffectArray.map(streams, (_, index) => `(head${index}='?')`),
           '+',
-        )}>(SELECT maximum FROM bounds) OR steps>=192)) AS posting_cap_reached
+        )}>(SELECT maximum FROM bounds) OR steps>=192 OR quota_cut)) AS posting_cap_reached
       FROM cursor WHERE steps=(SELECT MAX(steps) FROM cursor)
     ), mapped AS MATERIALIZED (
       SELECT raw.snapshot_id,${taskBoundedText('dictionary.symbol_id', 128)} AS symbol_id,raw.term,
@@ -380,6 +408,129 @@ export function taskPostingV2Statement(
       FROM raw LEFT JOIN lexical_v2_members dictionary ON dictionary.snapshot_key=raw.snapshot_key
         AND dictionary.scope_ordinal=raw.scope_ordinal AND dictionary.member_ordinal=raw.member_ordinal
     )`;
+  return taskV2PostingRows(raw, parameters);
+}
+
+/** Owners of the rarest task terms that one co-occurrence read may examine. */
+export const TASK_COOCCURRENCE_ANCHOR_OWNERS = 1024;
+
+/**
+ * Ranked task read for a self-contained v2 snapshot (no base contributor). The one or two rarest task terms, by
+ * bounded document frequency, are anchors: each anchor contributes up to half of
+ * {@link TASK_COOCCURRENCE_ANCHOR_OWNERS} owners (shared path and package terms name every member of their file),
+ * rarest anchor first, and each distinct owner is scored by how many task terms its own symbol and its file also contain. Only the
+ * best `limit` owners are returned, with that score (1-5) as weight. Frequent terms therefore rank candidates
+ * but never use the bound, and the read does not depend on the alphabetical order of the task words.
+ */
+export function taskCooccurrenceV2Statement(
+  snapshotId: string,
+  terms: readonly string[],
+  limit: number,
+): CodeGraphSqlQueryStatement {
+  const body = terms.length > 0 && EffectArray.every(terms, term => EffectString.startsWith('~body:v1:')(term));
+  const keys = [...new Set(EffectArray.map(terms, term => (body ? EffectString.slice(9)(term) : term)))]
+    .sort(compareCodeUnits)
+    .slice(0, 32);
+  const masks = body ? '2,3' : '1,3';
+  const maximum = Math.max(0, Math.min(128, Math.floor(limit)));
+  const parameters: (string | number)[] = [
+    ...EffectArray.flatMap(keys, (term, ordinal) => [ordinal, term]),
+    snapshotId,
+    maximum,
+    snapshotId,
+    snapshotId,
+    snapshotId,
+    snapshotId,
+    snapshotId,
+    '',
+    snapshotId,
+    snapshotId,
+  ];
+  const typed = (column: string) => `typeof(${column})='integer' AND ${column} BETWEEN 0 AND 9007199254740991`;
+  const owned = (scope: string, member?: string) =>
+    `EXISTS(SELECT 1 FROM lexical_v2_owners x WHERE x.snapshot_key=h.snapshot_key AND x.term_key=t.term_key
+      AND x.origin_mask IN (${masks}) AND x.scope_ordinal=${scope}${member === undefined ? '' : ` AND x.member_ordinal=${member}`})`;
+  const raw = `WITH input(ordinal,term) AS (VALUES ${
+    keys.length
+      ? EffectArray.join(
+          EffectArray.map(keys, () => '(?,?)'),
+          ',',
+        )
+      : "(0,'')"
+  }),
+    found AS MATERIALIZED (
+      SELECT input.ordinal,${body ? "'~body:v1:'||input.term" : 'input.term'} AS term,compact.snapshot_key,
+        dictionary.term_key,
+        (SELECT count(*) FROM (SELECT 1 FROM lexical_v2_owners o WHERE o.snapshot_key=compact.snapshot_key
+          AND o.term_key=dictionary.term_key AND o.origin_mask IN (${masks}) LIMIT ${TASK_TERM_FREQUENCY_CAP}))${
+            body
+              ? ''
+              : `+64*(SELECT count(*) FROM (SELECT 1 FROM lexical_v2_shared g WHERE g.snapshot_key=compact.snapshot_key
+          AND g.term_key=dictionary.term_key LIMIT ${TASK_TERM_FREQUENCY_CAP / 64}))`
+          } AS frequency
+      FROM input JOIN lexical_compact_snapshots compact ON compact.snapshot_id=?
+      JOIN lexical_v2_formats format ON format.snapshot_id=compact.snapshot_id AND format.format_version=2
+      JOIN lexical_compact_terms dictionary ON dictionary.snapshot_key=compact.snapshot_key AND dictionary.term=input.term
+    ), anchors AS MATERIALIZED (
+      SELECT * FROM (SELECT found.*,(SELECT count(*) FROM found peer WHERE peer.frequency>0
+        AND (peer.frequency<found.frequency OR (peer.frequency=found.frequency AND peer.ordinal<found.ordinal)))
+        AS anchor_rank FROM found WHERE found.frequency>0) WHERE anchor_rank<2
+    ), bounds AS (SELECT ? AS maximum),
+    hits AS MATERIALIZED (${EffectArray.join(
+      EffectArray.map(
+        [0, 1],
+        rank => `SELECT * FROM (SELECT * FROM (
+        SELECT anchors.anchor_rank,anchors.term,anchors.snapshot_key,o.scope_ordinal,o.member_ordinal FROM anchors
+        JOIN lexical_v2_owners o ON o.snapshot_key=anchors.snapshot_key AND o.term_key=anchors.term_key
+          AND o.origin_mask IN (${masks})
+        WHERE anchors.anchor_rank=${rank} AND ${typed('o.scope_ordinal')} AND ${typed('o.member_ordinal')}${
+          body
+            ? ''
+            : `
+        UNION ALL
+        SELECT anchors.anchor_rank,anchors.term,anchors.snapshot_key,m.scope_ordinal,m.member_ordinal FROM anchors
+        JOIN lexical_v2_shared g ON g.snapshot_key=anchors.snapshot_key AND g.term_key=anchors.term_key
+        JOIN lexical_v2_members m ON m.snapshot_key=g.snapshot_key AND m.scope_ordinal=g.scope_ordinal
+        WHERE anchors.anchor_rank=${rank} AND ${typed('m.scope_ordinal')} AND ${typed('m.member_ordinal')}`
+        }) LIMIT ${TASK_COOCCURRENCE_ANCHOR_OWNERS / 2})`,
+      ),
+      ' UNION ALL ',
+    )}
+    ), members AS MATERIALIZED (
+      SELECT min(hits.term) AS term,hits.snapshot_key,hits.scope_ordinal,hits.member_ordinal FROM hits
+      GROUP BY hits.snapshot_key,hits.scope_ordinal,hits.member_ordinal
+    ), scored AS MATERIALIZED (
+      SELECT h.*,
+        (SELECT count(*) FROM found t WHERE ${owned('h.scope_ordinal', 'h.member_ordinal')}) AS member_terms,
+        (SELECT count(*) FROM found t WHERE ${owned('h.scope_ordinal')}${
+          body
+            ? ''
+            : ` OR EXISTS(SELECT 1 FROM lexical_v2_shared g WHERE g.snapshot_key=h.snapshot_key
+              AND g.term_key=t.term_key AND g.scope_ordinal=h.scope_ordinal)`
+        }) AS scope_terms
+      FROM members h
+    ), ranked AS MATERIALIZED (
+      SELECT scored.* FROM scored
+      ORDER BY scored.member_terms+scored.scope_terms DESC,scored.scope_ordinal,scored.member_ordinal,scored.term
+      LIMIT (SELECT maximum FROM bounds)
+    ), accounting AS MATERIALIZED (
+      SELECT (SELECT count(*) FROM hits) AS examined_count,
+        (EXISTS(SELECT 1 FROM hits GROUP BY hits.anchor_rank HAVING count(*)>=${TASK_COOCCURRENCE_ANCHOR_OWNERS / 2})
+          OR (SELECT count(*) FROM members)>(SELECT maximum FROM bounds)) AS posting_cap_reached
+    ), mapped AS MATERIALIZED (
+      SELECT ? AS snapshot_id,${taskBoundedText('dictionary.symbol_id', 128)} AS symbol_id,ranked.term,
+        min(5,max(1,ranked.member_terms+ranked.scope_terms-1)) AS weight
+      FROM ranked LEFT JOIN lexical_v2_members dictionary ON dictionary.snapshot_key=ranked.snapshot_key
+        AND dictionary.scope_ordinal=ranked.scope_ordinal AND dictionary.member_ordinal=ranked.member_ordinal
+    )`;
+  return taskV2PostingRows(raw, parameters);
+}
+
+/**
+ * Shared tail of the v2 task posting statements: `raw` defines `mapped(snapshot_id,symbol_id,term,weight)`,
+ * `bounds(maximum)` and `accounting(examined_count,posting_cap_reached)`; this projects eligibility and bounds.
+ */
+function taskV2PostingRows(raw: string, parameters: (string | number)[]): CodeGraphSqlQueryStatement {
   const projection = `SELECT mapped.symbol_id AS id, mapped.term, mapped.weight,
       ${taskBoundedText('symbol.path', 4096)} AS path,
       ${taskBoundedText('symbol.package_name', 256)} AS package_name,

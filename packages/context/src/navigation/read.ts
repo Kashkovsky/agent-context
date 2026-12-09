@@ -17,6 +17,7 @@ import type {
   RepositoryIdentity,
 } from '@threadnote/graph/types';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
+import {CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT} from '../graph/evidence.js';
 import type {ContextBriefNavigationMemoryProjects} from '../memory-evidence.js';
 import type {ContextBriefMemoryRetrievalV1, ContextBriefScopeV1} from '../types.js';
 import {navigationRelativePath, type NavigationEffectsLocator} from './continuation.js';
@@ -111,9 +112,11 @@ export const readNavigationEvidence = Effect.fn('navigation.readEvidence')(funct
   if ((yield* readDeadlineRemaining(deadline)) <= 0) return yield* ReadDeadlineExceeded.make({});
   const query = yield* CodeGraphQueryService;
   const scopeOptions = {project: request.scope.project, manifestPath: config.manifestPath};
+  // As for the brief: above the file limit, skip the worktree scan; the status is then deferred, never current.
   let status: CodeGraphStatus = yield* query.status(config.agentContextHome, request.scope.callerCwd, {
     ...scopeOptions,
     requestMaintenance: false,
+    worktreeObservationFileLimit: CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT,
   });
   if (status.readySnapshot === undefined)
     status = yield* query.attachSharedReadySnapshot(config.agentContextHome, status.identity, status, {
