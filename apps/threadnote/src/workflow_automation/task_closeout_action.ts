@@ -53,7 +53,7 @@ const taskJobSummary = (value: unknown): Record<string, unknown> => {
     ...(value.code === 'closeout-conflict'
       ? {
           nextAction:
-            'This closeout advanced after the job stopped. Retry with resume:true and the same reference; the runtime continues the same closeout on its current revision.',
+            'The closeout journal advanced after this job started. Retry with resume:true and the same reference; while the same closeout is still in progress, the runtime continues it in a new job on its current revision.',
         }
       : value.code === 'invalid-closeout' && value.status === 'failed'
         ? {
@@ -429,7 +429,6 @@ export const runNativeTaskFinish = (
         if (
           !latest ||
           latest.state.transactionId !== transactionId ||
-          latest.state.runId !== request.runId ||
           latest.state.generation !== stored.state.generation ||
           latest.state.bindingId !== stored.state.bindingId ||
           sha256HexSync(stableJson(latest.state.proposal)) !== payloadDigest
