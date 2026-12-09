@@ -71,6 +71,19 @@ describe('recall eligibility policy', () => {
     expect(recallCandidateIsEligible(policy, {})).toBe(true);
   });
 
+  it('drops projectless handoffs from a project scope but keeps projectless guidance', () => {
+    const scoped = deriveRecallEligibilityPolicy({explicitProject: 'battle-vscode', originalQuery: 'battle test'});
+
+    expect(recallCandidateIsEligible(scoped, {kind: 'handoff'})).toBe(false);
+    expect(recallCandidateIsEligible(scoped, {kind: 'handoff', project: 'battle-vscode'})).toBe(true);
+    expect(recallCandidateIsEligible(scoped, {kind: 'durable'})).toBe(true);
+    expect(recallCandidateIsEligible(scoped, {kind: 'preference', project: 'style'})).toBe(true);
+    const unrestricted = deriveRecallEligibilityPolicy({originalQuery: 'battle test'});
+    expect(recallCandidateIsEligible(unrestricted, {kind: 'handoff'})).toBe(true);
+    const projectless = {...unrestricted, projects: {mode: 'projectless-only' as const}};
+    expect(recallCandidateIsEligible(projectless, {kind: 'handoff'})).toBe(true);
+  });
+
   it('does not partition same-project monorepo siblings', () => {
     const policy = deriveRecallEligibilityPolicy({explicitProject: 'monorepo', originalQuery: 'shared build behavior'});
 

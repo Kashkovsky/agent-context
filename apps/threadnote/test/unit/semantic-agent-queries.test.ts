@@ -1588,6 +1588,8 @@ describe('document-linked semantic context', () => {
             ...knowledge.brief!,
             graph: {
               ...knowledge.brief?.graph,
+              cards: [],
+              contracts: [],
               sources: EffectArray.map(knowledge.brief?.graph?.sources ?? [], source => ({
                 ...source,
                 content: 'short',

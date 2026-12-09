@@ -441,6 +441,48 @@ describe('project-closure incremental indexing', () => {
     ).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
   );
 
+  native(it.effect)('keeps the project closure when projects outside it share a declaration file', () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => createProjectClosureRepository({sharedDeclarationSources: true})),
+      root =>
+        Effect.gen(function* () {
+          const indexer = yield* CodeGraphIndexer;
+          const path = yield* Path.Path;
+          const store = yield* CodeGraphStore;
+          const incrementalHome = join(root, '.threadnote-shared-declaration-incremental');
+          const fullHome = join(root, '.threadnote-shared-declaration-full');
+          yield* indexer.index({cwd: root, threadnoteHome: incrementalHome});
+          yield* Effect.sync(() =>
+            writeFile(
+              root,
+              'src/main.ts',
+              'export function main() { return "main"; }\nexport const newlyPublished = 1;\n',
+            ),
+          );
+
+          const incremental = yield* indexer.index({cwd: root, threadnoteHome: incrementalHome});
+          const full = yield* indexer.index({cwd: root, incrementalOverlay: false, threadnoteHome: fullHome});
+          const incrementalLayout = codeGraphLayout(
+            path,
+            incrementalHome,
+            incremental.identity.checkoutId,
+            incremental.identity.worktreeId,
+          );
+          const fullLayout = codeGraphLayout(path, fullHome, full.identity.checkoutId, full.identity.worktreeId);
+
+          expect(incremental.materialization).toMatchObject({
+            mode: 'incremental-overlay',
+            resolutionClosure: 'project',
+          });
+          expect(incremental.materialization?.fallbackReason).toBeUndefined();
+          expect(
+            normalizeGraph(yield* store.loadGraph(incrementalLayout.databasePath, incremental.snapshot.id)),
+          ).toEqual(normalizeGraph(yield* store.loadGraph(fullLayout.databasePath, full.snapshot.id)));
+        }),
+      root => Effect.sync(() => rmSync(root, {force: true, recursive: true})),
+    ).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
+  );
+
   native(it.effect)('reparses and replaces a valid cache tuple whose payload names another path', () =>
     Effect.acquireUseRelease(
       Effect.sync(createProjectClosureRepository),
@@ -1458,7 +1500,11 @@ describe('project-closure incremental indexing', () => {
 });
 
 function createProjectClosureRepository(
-  options: {readonly orphanProjectBoundary?: boolean; readonly overlappingTypeScriptConfigs?: boolean} = {},
+  options: {
+    readonly orphanProjectBoundary?: boolean;
+    readonly overlappingTypeScriptConfigs?: boolean;
+    readonly sharedDeclarationSources?: boolean;
+  } = {},
 ): string {
   const root = mkdtempSync(join(tmpdir(), 'threadnote-project-closure-'));
   writeFile(root, '.gitignore', '/.threadnote-*/\n');
@@ -1494,6 +1540,15 @@ function createProjectClosureRepository(
       compilerOptions: {rootDir: '..'},
       include: ['../packages/**/*.ts'],
     });
+  }
+  if (options.sharedDeclarationSources) {
+    // Two packages outside the closure list one shared declaration file, as
+    // editor extensions list a host API declaration that lives outside them.
+    writeFile(root, 'shared/api.d.ts', 'export declare const sharedApi: string;\n');
+    writeFile(root, 'src/main.ts', 'export function main() { return "main"; }\n');
+    for (const name of ['other', 'unrelated']) {
+      write(root, `packages/${name}/tsconfig.json`, {include: ['index.ts', '../../shared/api.d.ts']});
+    }
   }
   if (options.orphanProjectBoundary) {
     write(root, 'unmodeled/tsconfig.json', {references: [{path: '../not-indexed'}]});

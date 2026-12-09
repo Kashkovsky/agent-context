@@ -3474,25 +3474,42 @@ describe('native task actions', () => {
         ],
         review: {required: true, reason: 'The expanded scope adds a dependent persistence check.'},
       };
-      // The MCP shape passes an unknown item key on, so the strict runtime decode refuses it instead of dropping it.
-      const misspelled = yield* mcp
-        .invokeTool('workflow_task_compact_expand', {
-          runId: 'native-run',
-          callerCwd: f.repo,
-          document: {
-            ...expandedDocument,
-            phases: [{...expandedDocument.phases[0], acceptance: [{...firstAcceptance, scenarioId: ['typo']}]}],
-          },
-        })
-        .pipe(Effect.result);
+      // MCP takes plan business JSON only; the runtime derives format, identity, source and origin metadata.
+      const {
+        format: _format,
+        schemaVersion: _schemaVersion,
+        kind: _kind,
+        id: _id,
+        project: _project,
+        source: _source,
+        compactOrigin: _compactOrigin,
+        ...expandedBusiness
+      } = expandedDocument;
+      // Both the strict MCP input and the runtime decode refuse an unknown item key instead of dropping it.
+      const misspelledRequest = {
+        runId: 'native-run',
+        callerCwd: f.repo,
+        document: {
+          ...expandedBusiness,
+          phases: [{...expandedBusiness.phases[0], acceptance: [{...firstAcceptance, scenarioId: ['typo']}]}],
+        },
+      };
+      const misspelled = yield* mcp.invokeTool('workflow_task_compact_expand', misspelledRequest).pipe(Effect.result);
       expect(misspelled).toMatchObject({
-        failure: {code: 'invalid-document', message: expect.stringContaining('acceptance[0]')},
+        failure: {message: expect.stringContaining('["acceptance"][0]["scenarioId"]')},
+      });
+      const misspelledAtRuntime = yield* runNativeTaskAction(f.config, {
+        command: 'compact-expand',
+        ...misspelledRequest,
+      }).pipe(Effect.result);
+      expect(misspelledAtRuntime).toMatchObject({
+        failure: {code: 'invalid-content', message: expect.stringContaining('acceptance[0]')},
       });
       const expanded = object(
         yield* mcp.invokeTool('workflow_task_compact_expand', {
           runId: 'native-run',
           callerCwd: f.repo,
-          document: expandedDocument,
+          document: expandedBusiness,
         }),
       );
       expect(expanded.isError).not.toBe(true);

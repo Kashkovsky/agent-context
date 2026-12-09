@@ -755,6 +755,30 @@ describe('project incremental closure', () => {
     });
   });
 
+  it('decides shared same-domain path ownership only when the closure may own the path', () => {
+    const seed = project('a');
+    const shared = (id: string) => ({...project(id), sourceRoots: [`packages/${id}`, 'shared']});
+    const changed = inventory('packages/a/index.ts', 1);
+    const sharedFile = inventory('shared/api.d.ts', 1);
+    const common = {
+      cachedFactBytesByPath: new Map([[changed.path, 1]]),
+      files: [changed, sharedFile],
+      modifiedPaths: [changed.path],
+      seedProjectIds: ['a'],
+      workspaceDiagnostics: [] as readonly string[],
+    };
+
+    expect(planProjectIncrementalClosure({...common, projects: [seed, shared('b'), shared('c')]})).toEqual(
+      planProjectIncrementalClosure({...common, projects: [seed]}),
+    );
+    expect(
+      planProjectIncrementalClosure({
+        ...common,
+        projects: [{...seed, sourceRoots: ['packages/a', 'shared']}, shared('b')],
+      }),
+    ).toEqual({mode: 'fallback', reason: 'project-closure-incomplete'});
+  });
+
   it('fails closed for inferred, ambiguous, diagnostic, incomplete, missing-cache, and oversized closure evidence', () => {
     const base = project('a');
     const file = inventory('packages/a/index.ts', 1);

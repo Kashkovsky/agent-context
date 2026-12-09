@@ -56,7 +56,7 @@ const actions = {
     'Setup publication is indeterminate; inspect the retained profile with a qualified client before retrying. Do not assume no write or remove recovery evidence',
 } as const;
 const privateStorageAction =
-  'Another account can read or write the Threadnote data home or one of its private directories. Run threadnote install to restrict the data home to its owner, or remove the group and other permissions yourself; setup never repairs permissions automatically';
+  'Another account can read or write the Threadnote data home or one of its private directories. Run threadnote install to restrict the data home to its owner, or remove the group and other permissions yourself. The data home may also be on a volume that ignores ownership (on macOS, "Ignore ownership on this volume", mount option noowners). Files cannot stay private there. Move the data home to a volume that enforces ownership, or turn that option off. Setup never repairs permissions automatically';
 
 /** The saved catalog without a legacy Node TypeScript candidate, which a native candidate replaces. */
 const withoutLegacyTypeScript = (catalog: typeof SemanticHostProfile.Type.catalog | undefined) => {
