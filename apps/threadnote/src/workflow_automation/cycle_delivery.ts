@@ -510,7 +510,7 @@ const mergedObject = (value: string | undefined) =>
   value !== undefined && gitObjectId.test(value) ? value : undefined;
 
 /** Check a base-only tree advance without running Git merge drivers or changing the checkout. */
-const verifyNativeMergeTreeOnAdvancedBase = Effect.fn('workflowAutomation.cycle.verifyMergeTreeOnAdvancedBase')(
+export const verifyNativeMergeTreeOnAdvancedBase = Effect.fn('workflowAutomation.cycle.verifyMergeTreeOnAdvancedBase')(
   function* (checkout: string, head: string, mergeCommit: string) {
     const mismatch = fail('pr-source-mismatch', 'The merge result tree does not preserve the verified PR changes.');
     const read = (args: readonly string[], maxOutputBytes = 4096) =>
@@ -547,13 +547,46 @@ const verifyNativeMergeTreeOnAdvancedBase = Effect.fn('workflowAutomation.cycle.
         64_000,
       ).pipe(Effect.map(value => (value ? EffectString.split(value, '\n') : [])));
     const prPaths = new Set(yield* paths(base, head));
-    const changedFromHead = yield* paths(head, mergeCommit);
     const changedFromTarget = yield* paths(target, mergeCommit);
-    if (
-      EffectArray.some(changedFromHead, path => prPaths.has(path)) ||
-      EffectArray.some(changedFromTarget, path => !prPaths.has(path))
-    )
-      return yield* mismatch;
+    if (EffectArray.some(changedFromTarget, path => !prPaths.has(path))) return yield* mismatch;
+    const changedFromHead = yield* paths(head, mergeCommit);
+    if (!EffectArray.some(changedFromHead, path => prPaths.has(path))) return;
+    // The target also changed a PR file, so the merged file differs from the PR head. Accept the merge only when
+    // it applies exactly the PR's own changed lines: zero-context patches ignore line offsets and nearby target
+    // edits, and a verbatim patch ID keeps whitespace and binary content significant.
+    const patchId = (from: string, to: string) =>
+      Effect.gen(function* () {
+        const patch = yield* readNativeCycleGitProof(
+          checkout,
+          [
+            '-c',
+            'core.quotePath=true',
+            'diff',
+            '-U0',
+            '--binary',
+            '--no-renames',
+            '--no-ext-diff',
+            '--no-textconv',
+            '--no-color',
+            '--ignore-submodules=none',
+            from,
+            to,
+            '--',
+          ],
+          undefined,
+          64 * 1024 * 1024,
+        );
+        if (patch.exitCode !== 0 || EffectString.trim(patch.stderr) || !patch.stdout) return yield* mismatch;
+        const id = yield* readNativeCycleGitProof(
+          checkout,
+          ['patch-id', '--verbatim'],
+          new TextEncoder().encode(patch.stdout),
+        );
+        const value = /^([a-f0-9]{40}|[a-f0-9]{64}) /u.exec(id.stdout)?.[1];
+        if (id.exitCode !== 0 || EffectString.trim(id.stderr) || !value) return yield* mismatch;
+        return value;
+      }).pipe(Effect.mapError(() => mismatch));
+    if ((yield* patchId(base, head)) !== (yield* patchId(target, mergeCommit))) return yield* mismatch;
   },
 );
 
