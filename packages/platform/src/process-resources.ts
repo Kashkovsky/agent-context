@@ -49,7 +49,14 @@ export function processCpuObservation(
     : {state: 'unavailable', sampledAt};
 }
 
-const PROBE_TIMEOUT_MILLISECONDS = 1_500;
+/**
+ * One OS probe's bound. A cold `powershell.exe` start alone takes about 1.2 s on
+ * Windows ARM64 hosts, so the POSIX bound would drop most Windows samples.
+ */
+export function processResourceProbeTimeoutMilliseconds(platform: NodeJS.Platform): number {
+  return platform === 'win32' ? 5_000 : POSIX_PROBE_TIMEOUT_MILLISECONDS;
+}
+const POSIX_PROBE_TIMEOUT_MILLISECONDS = 1_500;
 const PROBE_OUTPUT_LIMIT = 128 * 1_024;
 
 /** Reads only bounded PIDs and numeric counters; never command lines or environment values. */
@@ -105,6 +112,7 @@ export const readProcessResourceCounters = Effect.fn('system.processResources')(
           'start=$_.StartTime.ToUniversalTime().Ticks.ToString()} } catch {} } | ConvertTo-Json -Compress',
       ],
       {...env, THREADNOTE_PROCESS_IDS: EffectArray.join(EffectArray.map(ids, String), ',')},
+      processResourceProbeTimeoutMilliseconds(platform),
     );
     return parseWindowsProcessResources(output, ids);
   }
@@ -178,7 +186,11 @@ export function parseDarwinWorkingDirectories(
   return result;
 }
 
-function probeCommand(command: readonly string[], environment: NodeJS.ProcessEnv): Effect.Effect<string> {
+function probeCommand(
+  command: readonly string[],
+  environment: NodeJS.ProcessEnv,
+  timeoutMilliseconds = POSIX_PROBE_TIMEOUT_MILLISECONDS,
+): Effect.Effect<string> {
   return Effect.acquireUseRelease(
     Effect.try(() =>
       Bun.spawn({
@@ -207,7 +219,7 @@ function probeCommand(command: readonly string[], environment: NodeJS.ProcessEnv
         }
       }),
   ).pipe(
-    Effect.timeoutOrElse({duration: PROBE_TIMEOUT_MILLISECONDS, orElse: () => Effect.succeed('')}),
+    Effect.timeoutOrElse({duration: timeoutMilliseconds, orElse: () => Effect.succeed('')}),
     Effect.orElseSucceed(() => ''),
   );
 }

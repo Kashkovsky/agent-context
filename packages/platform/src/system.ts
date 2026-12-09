@@ -4,6 +4,7 @@ export * from './writer-system/provider.js';
 import {readProcessResourceCounters, type ProcessResourceCounters} from './process-resources.js';
 export {
   processCpuObservation,
+  processResourceProbeTimeoutMilliseconds,
   type ProcessCpuObservation,
   type TimedProcessResourceCounters,
   type ProcessResourceCounters,
