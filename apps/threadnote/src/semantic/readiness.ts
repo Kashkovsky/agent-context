@@ -79,12 +79,16 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
   const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
   // Java and Kotlin have no shipped setup path: say so instead of pointing back to setup.
   const setupGap = request.action === 'start' ? semanticSetupGap(request.language) : undefined;
-  if (
-    request.action === 'start' &&
-    setupGap !== undefined &&
-    (request.language !== 'java' || !(yield* readOptionalSemanticHostProfile(config, worktree))?.profile.catalog.java)
-  )
-    return {version: 1, status: 'unavailable', reason: setupGap} satisfies SemanticReadinessResult;
+  if (request.action === 'start' && setupGap !== undefined) {
+    // A profile fault is more actionable than the Java gap, so it takes precedence as it does for other languages.
+    const optional =
+      request.language === 'java'
+        ? yield* readOptionalSemanticHostProfile(config, worktree).pipe(Effect.result)
+        : undefined;
+    if (optional?._tag === 'Failure') return unavailable(optional.failure.pipe(semanticProfileGuidance));
+    if (!optional?.success?.profile.catalog.java)
+      return {version: 1, status: 'unavailable', reason: setupGap} satisfies SemanticReadinessResult;
+  }
   const read = yield* readSemanticHostProfile(config, worktree).pipe(Effect.result);
   if (read._tag === 'Failure') {
     const guidance = semanticProfileGuidance(read.failure);
