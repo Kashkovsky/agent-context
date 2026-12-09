@@ -811,11 +811,40 @@ const selectBaseSnapshotId = Effect.fn('codeGraph.selectBaseSnapshotId')(functio
   return Option.getOrUndefined(sqlTextOption(rows[0].base_snapshot_id));
 });
 
+/**
+ * Exact identity tiers, strongest first: the full qualified name, a dotted
+ * qualified-name suffix such as `Owner.member`, then the simple name. A
+ * qualified identity names one declaration, while a simple name such as
+ * `getApplication` can name hundreds, so the qualified tiers rank first.
+ */
+const EXACT_QUALIFIED_SUFFIX_RANK = 7;
 const EXACT_SYMBOL_FIELDS = [
   {column: 'name', index: 'symbols_name_nocase', insensitiveRank: 4, sensitiveRank: 6},
-  {column: 'qualified_name', index: 'symbols_qualified_nocase', insensitiveRank: 3, sensitiveRank: 5},
+  {column: 'qualified_name', index: 'symbols_qualified_nocase', insensitiveRank: 5, sensitiveRank: 8},
   {column: 'path', index: 'symbols_path_nocase', insensitiveRank: 1, sensitiveRank: 2},
 ] as const;
+const EXACT_RANK_SCORES = `CASE exact_rank
+          WHEN 8 THEN 100 WHEN 7 THEN 99 WHEN 6 THEN 98 WHEN 5 THEN 97
+          WHEN 4 THEN 96 WHEN 2 THEN 90 ELSE 89
+        END`;
+const EXACT_RANKED_SELECTION = `ranked_exact_symbols AS (
+        SELECT exact_candidates.*,
+          ROW_NUMBER() OVER (PARTITION BY id ORDER BY exact_rank DESC) AS exact_row
+        FROM exact_candidates
+      )
+      SELECT ranked_exact_symbols.*, ${EXACT_RANK_SCORES} AS score
+      FROM ranked_exact_symbols
+      WHERE exact_row = 1
+      ORDER BY exact_rank DESC, exported DESC,
+        CASE kind
+          WHEN 'class' THEN 0 WHEN 'interface' THEN 1 WHEN 'protocol' THEN 2
+          WHEN 'struct' THEN 3 WHEN 'enum' THEN 4 WHEN 'type_alias' THEN 5
+          WHEN 'function' THEN 6 WHEN 'method' THEN 7 WHEN 'constructor' THEN 8
+          WHEN 'module' THEN 9 WHEN 'package' THEN 10 WHEN 'field' THEN 11
+          WHEN 'property' THEN 12 ELSE 13
+        END,
+        name, path, id
+      LIMIT ?`;
 
 /**
  * Build exact-match candidates with the equality predicate inside every
@@ -884,28 +913,58 @@ export function codeGraphExactSymbolQueryStatement(
     text: `WITH ${samples.length === 0 ? '' : `${EffectArray.join(samples, ',\n')},\n`}exact_candidates AS (
         ${EffectArray.join(branches, '\n        UNION ALL\n        ')}
       ),
-      ranked_exact_symbols AS (
-        SELECT exact_candidates.*,
-          ROW_NUMBER() OVER (PARTITION BY id ORDER BY exact_rank DESC) AS exact_row
-        FROM exact_candidates
-      )
-      SELECT ranked_exact_symbols.*,
-        CASE exact_rank
-          WHEN 6 THEN 100 WHEN 5 THEN 99 WHEN 4 THEN 98
-          WHEN 3 THEN 97 WHEN 2 THEN 90 ELSE 89
-        END AS score
-      FROM ranked_exact_symbols
-      WHERE exact_row = 1
-      ORDER BY exact_rank DESC, exported DESC,
-        CASE kind
-          WHEN 'class' THEN 0 WHEN 'interface' THEN 1 WHEN 'protocol' THEN 2
-          WHEN 'struct' THEN 3 WHEN 'enum' THEN 4 WHEN 'type_alias' THEN 5
-          WHEN 'function' THEN 6 WHEN 'method' THEN 7 WHEN 'constructor' THEN 8
-          WHEN 'module' THEN 9 WHEN 'package' THEN 10 WHEN 'field' THEN 11
-          WHEN 'property' THEN 12 ELSE 13
-        END,
-        name, path, id
-      LIMIT ?`,
+      ${EXACT_RANKED_SELECTION}`,
+  };
+}
+
+/**
+ * Match a dotted selector such as `ApplicationManager.getApplication` against
+ * the tail of each qualified name. The simple-name index bounds the scan to
+ * declarations named like the selector's last segment.
+ */
+export function codeGraphQualifiedSuffixSymbolQueryStatement(
+  snapshotId: string,
+  baseSnapshotId: string | undefined,
+  selector: string,
+  limit: number,
+): CodeGraphSqlQueryStatement | undefined {
+  if (/[/\\\s]/u.test(selector)) return undefined;
+  const segments = EffectArray.filter(Effect2.pipe(selector, EffectString.split(/[.:]+/u)), Boolean);
+  const leaf = segments.at(-1);
+  if (!leaf || segments.length < 2) return undefined;
+  const length = [...selector].length;
+  const predicate = (alias: string) => `${alias}.name = ? COLLATE NOCASE AND ${alias}.name = ?
+          AND substr(${alias}.qualified_name, -?) = ?
+          AND substr(${alias}.qualified_name, -? - 1, 1) IN ('.', ':')`;
+  const predicateParameters = [leaf, leaf, length, selector, length];
+  return {
+    parameters: [
+      snapshotId,
+      ...predicateParameters,
+      baseSnapshotId ?? '',
+      ...predicateParameters,
+      snapshotId,
+      snapshotId,
+      Math.max(1, Math.min(500, Math.floor(limit))),
+    ],
+    text: `WITH exact_candidates AS (
+        SELECT current_symbols.*, ${EXACT_QUALIFIED_SUFFIX_RANK} AS exact_rank
+        FROM symbols AS current_symbols INDEXED BY symbols_name_nocase
+        WHERE current_symbols.snapshot_id = ? AND ${predicate('current_symbols')}
+        UNION ALL
+        SELECT base_symbols.*, ${EXACT_QUALIFIED_SUFFIX_RANK} AS exact_rank
+        FROM symbols AS base_symbols INDEXED BY symbols_name_nocase
+        WHERE base_symbols.snapshot_id = ? AND ${predicate('base_symbols')}
+          AND NOT EXISTS (
+            SELECT 1 FROM symbols AS overrides
+            WHERE overrides.snapshot_id = ? AND overrides.id = base_symbols.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM snapshot_symbol_deletions AS deletions
+            WHERE deletions.snapshot_id = ? AND deletions.symbol_id = base_symbols.id
+          )
+      ),
+      ${EXACT_RANKED_SELECTION}`,
   };
 }
 
@@ -951,15 +1010,29 @@ const DOCUMENTATION_PATH_DIRECTORIES = new Set(['doc', 'docs', 'documentation'])
 const DOCUMENTATION_PATH_EXTENSIONS = new Set(['.adoc', '.markdown', '.md', '.mdx', '.rst', '.txt']);
 
 const TEST_PATH_DIRECTORIES = new Set([
+  '__fixtures__',
   '__mocks__',
   '__tests__',
   'fixtures',
   'spec',
   'specs',
   'test',
+  'test-data',
+  'test_data',
   'testdata',
   'tests',
+  'testsrc',
 ]);
+
+/**
+ * Fixture data directories hold input files for tests, often partial or
+ * deliberately invalid copies of production declarations. In large JVM
+ * repositories they can outnumber the production sources, so they rank
+ * below both production code and the tests that use them.
+ */
+const FIXTURE_PATH_DIRECTORIES = new Set(['__fixtures__', 'fixtures', 'test-data', 'test_data', 'testdata']);
+
+const FIXTURE_PATH_SCORE_MULTIPLIER = 0.5;
 
 const DOCUMENTATION_QUERY_TERMS = new Set([
   'adoc',
@@ -1046,9 +1119,20 @@ export function codeGraphSymbolPathScoreMultiplier(path: string, queryTerms: rea
   const pathClass = codeGraphSymbolPathClass(path);
   if (pathClass === 'implementation') return 1;
   const requestedTerms = pathClass === 'test' ? TEST_QUERY_TERMS : DOCUMENTATION_QUERY_TERMS;
-  return EffectArray.some(queryTerms, term => requestedTerms.has(term))
-    ? 1
+  if (EffectArray.some(queryTerms, term => requestedTerms.has(term))) return 1;
+  return pathClass === 'test' && isFixturePath(path)
+    ? FIXTURE_PATH_SCORE_MULTIPLIER
     : SYMBOL_PATH_CLASS_SCORE_MULTIPLIERS[pathClass];
+}
+
+function isFixturePath(path: string): boolean {
+  const directories = Effect2.pipe(
+    path,
+    EffectString.replaceAll('\\', '/'),
+    EffectString.toLowerCase,
+    EffectString.split('/'),
+  ).slice(0, -1);
+  return EffectArray.some(directories, segment => FIXTURE_PATH_DIRECTORIES.has(segment));
 }
 
 /** Prefer production methods that own a mutation or lifecycle transition over lexical copies of that behavior. */
