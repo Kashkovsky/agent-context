@@ -1,6 +1,7 @@
 import {
   runtimeCurrentPlatform,
   runtimeCurrentUserId,
+  runtimeAssertProcessExistsSync,
   runtimeAssertProcessGroupExistsSync,
   runtimeNativeDescriptorOperations,
 } from '../system.js';
@@ -759,7 +760,7 @@ function memberGone(pid: number): boolean {
     }
   }
   try {
-    process.kill(pid, 0);
+    runtimeAssertProcessExistsSync(pid);
     return false;
   } catch (error) {
     return isMissing(error);

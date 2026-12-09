@@ -1,7 +1,12 @@
 import {Array as EffectArray} from 'effect';
 import {Effect, Result, Schedule, Schema} from 'effect';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {ReadDeadlineExceeded, readDeadlineRemaining, type ReadDeadline} from '@threadnote/platform/read_deadline';
+import {
+  ReadDeadlineExceeded,
+  readDeadlineRemaining,
+  withinReadDeadline,
+  type ReadDeadline,
+} from '@threadnote/platform/read_deadline';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
 import {
   isCodeGraphStoreError,
@@ -43,6 +48,31 @@ const CONTEXT_BRIEF_GRAPH_READ_FAILED_WARNING =
 const CONTEXT_BRIEF_GRAPH_QUERY_READ_FAILED_WARNING =
   'The ready graph query failed after bounded retry; results are partial.';
 
+/** A brief skips the untracked-file scan of a checkout with more indexed files than this and says so. */
+export const CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT = 100_000;
+/** Graphs up to this many symbols keep the base brief deadline. */
+export const CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS = 1_000_000;
+/** Extra graph query time for each symbol above the base size: 5 s for each further million symbols. */
+const CONTEXT_BRIEF_GRAPH_EXTENSION_NANOS_PER_SYMBOL = 5_000n;
+const CONTEXT_BRIEF_WORKTREE_UNVERIFIED_WARNING =
+  'Uncommitted and untracked changes were not checked in this large checkout; graph results describe the indexed snapshot.';
+
+/**
+ * The query deadline of a ready graph: the base deadline, extended in proportion to the symbols above
+ * the base size, and never later than the maximum graph deadline.
+ */
+export function contextBriefGraphQueryDeadline(
+  base: ReadDeadline,
+  maximum: ReadDeadline,
+  symbolCount: number,
+): ReadDeadline {
+  const extra = BigInt(Math.max(0, Math.ceil(symbolCount) - CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS));
+  const extended = base.expiresAtNanos + extra * CONTEXT_BRIEF_GRAPH_EXTENSION_NANOS_PER_SYMBOL;
+  return Object.freeze({
+    expiresAtNanos: extended < maximum.expiresAtNanos ? extended : maximum.expiresAtNanos,
+  });
+}
+
 class ContextBriefGraphBudgetExhausted extends Schema.TaggedError<
   ContextBriefGraphBudgetExhausted,
   {readonly brand: unique symbol}
@@ -52,6 +82,11 @@ export interface ContextBriefGraphReadBudget {
   remaining: number;
   primaryRemaining: number;
   readonly deadline?: ReadDeadline;
+  /**
+   * Repository status must finish before this deadline. A larger ready graph then gets a query deadline scaled by its
+   * symbol count, never later than `deadline`. Without it, `deadline` bounds every phase.
+   */
+  readonly baseDeadline?: ReadDeadline;
   /** Sticky: a repository read finished its status and attach phase before any deadline expiry. */
   statusObserved?: boolean;
   /** Native worker only: report the completed status phase to the parent before inspection starts. */
@@ -80,7 +115,9 @@ const retrieveWorksetGraphEvidence = Effect.fn('contextBrief.retrieveWorksetGrap
   readBudget?: ContextBriefGraphReadBudget,
 ) {
   if (plan.scope.kind !== 'workset') throw new Error('Context Brief workset graph plan has the wrong scope.');
-  const remaining = readBudget?.deadline === undefined ? undefined : yield* readDeadlineRemaining(readBudget.deadline);
+  // Only a ready repository graph earns size-scaled time; a workset keeps the base deadline.
+  const deadline = readBudget?.deadline === undefined ? undefined : (readBudget.baseDeadline ?? readBudget.deadline);
+  const remaining = deadline === undefined ? undefined : yield* readDeadlineRemaining(deadline);
   if (remaining !== undefined && remaining <= 0) return yield* ReadDeadlineExceeded.make({});
   const options: QueryCodeGraphWorksetV2OptionsV1 = {
     ...(remaining === undefined ? {} : {deadlineMilliseconds: remaining}),
@@ -91,7 +128,9 @@ const retrieveWorksetGraphEvidence = Effect.fn('contextBrief.retrieveWorksetGrap
     query: taskSearchQuery(plan.query),
     worksetName: plan.scope.name,
   };
-  const result = yield* queryCodeGraphWorksetV2(config, options);
+  const result = yield* deadline === undefined
+    ? queryCodeGraphWorksetV2(config, options)
+    : withinReadDeadline(deadline, queryCodeGraphWorksetV2(config, options));
   const evidence = fromWorksetProjection(result.structuredContent);
   return plan.detail === 'source' ? withSourceGap(evidence, 'graph-source-scope-unsupported') : evidence;
 });
@@ -109,38 +148,53 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
   const query = yield* CodeGraphQueryService;
   const scopeOptions = {project: plan.scope.project, manifestPath: config.manifestPath};
   const emitScopedReady = readBudget?.onScopedReadyEvidence;
-  let status = yield* query.status(config.agentContextHome, callerCwd, {
-    ...scopeOptions,
-    requestMaintenance: false,
-    ...(emitScopedReady === undefined || readBudget === undefined
-      ? {}
-      : {
-          onScopedReadyStatus: ready =>
-            Effect.gen(function* () {
-              const evidence = yield* retrieveScopedReadyPreview(query, config, plan, callerCwd, ready, readBudget);
-              if (evidence !== undefined) yield* emitScopedReady(evidence);
-            }).pipe(Effect.ignore),
-        }),
-  });
-  if (status.readySnapshot === undefined) {
-    status = yield* query.attachSharedReadySnapshot(config.agentContextHome, status.identity, status, {
-      allowBorrowedStale: true,
+  const baseDeadline = readBudget?.deadline === undefined ? undefined : readBudget.baseDeadline;
+  const withinBase = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    baseDeadline === undefined ? effect : withinReadDeadline(baseDeadline, effect);
+  let status = yield* withinBase(
+    query.status(config.agentContextHome, callerCwd, {
+      ...scopeOptions,
       requestMaintenance: false,
-    });
+      worktreeObservationFileLimit: CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT,
+      ...(emitScopedReady === undefined || readBudget === undefined
+        ? {}
+        : {
+            onScopedReadyStatus: ready =>
+              Effect.gen(function* () {
+                const evidence = yield* retrieveScopedReadyPreview(query, config, plan, callerCwd, ready, readBudget);
+                if (evidence !== undefined) yield* emitScopedReady(evidence);
+              }).pipe(Effect.ignore),
+          }),
+    }),
+  );
+  if (status.readySnapshot === undefined) {
+    status = yield* withinBase(
+      query.attachSharedReadySnapshot(config.agentContextHome, status.identity, status, {
+        allowBorrowedStale: true,
+        requestMaintenance: false,
+      }),
+    );
   }
   if (readBudget !== undefined) {
     readBudget.statusObserved = true;
     if (readBudget.onStatusObserved !== undefined) yield* readBudget.onStatusObserved();
   }
-  return yield* retrieveReadyRepositoryGraphEvidence(
-    query,
-    config,
-    plan,
-    callerCwd,
-    status,
-    sourceEvidence,
-    readBudget,
-  );
+  const read = retrieveReadyRepositoryGraphEvidence(query, config, plan, callerCwd, status, sourceEvidence, readBudget);
+  const evidence = yield* baseDeadline === undefined
+    ? read
+    : withinReadDeadline(
+        contextBriefGraphQueryDeadline(baseDeadline, readBudget!.deadline!, status.readySnapshot?.symbolCount ?? 0),
+        read,
+      );
+  // A large checkout's skipped worktree observation leaves the status deferred: never present it as current.
+  return status.freshness === 'deferred' &&
+    (status.readySnapshot?.fileCount ?? 0) > CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT
+    ? {
+        ...evidence,
+        gaps: stableGraphStrings([...evidence.gaps, 'graph-worktree-unverified']),
+        warnings: stableGraphStrings([...evidence.warnings, CONTEXT_BRIEF_WORKTREE_UNVERIFIED_WARNING]).slice(0, 16),
+      }
+    : evidence;
 });
 
 const retrieveScopedReadyPreview = Effect.fn('contextBrief.retrieveScopedReadyPreview')(function* (

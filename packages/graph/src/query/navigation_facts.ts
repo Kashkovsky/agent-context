@@ -12,11 +12,11 @@ export const BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY =
   '49a99a0a307763a5c305c18479703bec9a12c53071440f3d2b3e42e7d9d88a73';
 /** The Python pack identity that carries open-write proofs; any Python pack policy change must update it. */
 export const PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY =
-  '251dbdfeb2be61866dd96d03c0aaf5334b8aece9bb6c0231fc00cc46d4771211';
+  'b09c2567be2edbae8ca06eb83160dc3cbe61622768785e2fc8e9e1b1218a76d8';
 /** The Go, Rust and Java pack identities that carry qualified standard-library write proofs. */
-export const GO_NAVIGATION_PROOF_CACHE_IDENTITY = '1e2e0e2e822c043380052d87a200bad6f19ca25d37246b33f67092cbca642161';
-export const RUST_NAVIGATION_PROOF_CACHE_IDENTITY = '576e47f622cdd2ff39db3627d4ad11f7d209e524576dabaf39ad006889392018';
-export const JAVA_NAVIGATION_PROOF_CACHE_IDENTITY = '755349d52454221240995d735e4b49decc725e67505fb4a6d089d275cf71234d';
+export const GO_NAVIGATION_PROOF_CACHE_IDENTITY = '01063c910cf284786ce4afae6cab13e4e7e16a5d4d69cd43f3bd17df76f62785';
+export const RUST_NAVIGATION_PROOF_CACHE_IDENTITY = '98b9f1a938377f2925be2f2a7ca5a8331db02da2243a8dae8b52a8f820d4cf50';
+export const JAVA_NAVIGATION_PROOF_CACHE_IDENTITY = '8eccf5287ad103a1b32b03dcbb372f0f919a86d13f4dc83c3214aea3c30f8fb6';
 /**
  * The extractor pack that owns proofs for a path; other files have no navigation proof capability.
  * These extensions mirror the TypeScript, Python, Go, Rust and Java pack matchers.

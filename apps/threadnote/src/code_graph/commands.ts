@@ -1,16 +1,12 @@
 import {SecureRandom} from 'effect/crypto';
+import {Array as EffectArray} from 'effect';
 import {CODE_GRAPH_RELATIONS, parseCodeGraphRelationList} from '@threadnote/graph/fact/validation';
-import {Array as EffectArray, Clock, Console, Effect, FileSystem, Option, Path, Schema} from 'effect';
+import {Clock, Console, Effect, FileSystem, Option, Path, Schema} from 'effect';
+import {CodeGraphCommandError} from './commands/error.js';
 import {startProgress, withProgressLine} from '../cli_ui.js';
 import {writeFinalCliOutput} from '../effect/cli/output.js';
 import {readExclusiveFileLockOwner} from '@threadnote/platform/file/lock';
-import {
-  runtimeFileDescriptorStatSync,
-  runtimePathStatSync,
-  runtimePlatform,
-  SystemInfo,
-  type RuntimeNativeFileStat,
-} from '@threadnote/platform/system';
+import {SystemInfo} from '@threadnote/platform/system';
 import {healAnchorsAfterWorksetPrepare} from '../memory/deferred/code_anchor_recovery.js';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
@@ -109,6 +105,14 @@ import {
   resolveCodeGraphCliReadContinuity,
 } from '@threadnote/graph/commands/read_continuity';
 export {runCodeGraphInventory} from './commands/inventory.js';
+import {
+  removeOpenedExportTemporary,
+  removeOwnedExportTemporary,
+  requireExportTemporaryIdentity,
+  syncExportDirectory,
+  verifyOwnedExportTemporary,
+  verifyPublishedExportOutput,
+} from './commands/export_files.js';
 import {removeCodeGraphView} from '@threadnote/graph/view_removal';
 import {
   codeGraphViewRemovalTargetFailure,
@@ -140,14 +144,6 @@ interface CwdOption {
 }
 export {CODE_GRAPH_CLI_READ_TIMEOUT_MILLISECONDS, codeGraphCliReadPlan, codeGraphCliUsesBorrowedContinuity};
 export type {CodeGraphCliFreshnessPolicy, CodeGraphCliReadPlan};
-
-class CodeGraphCommandError extends Schema.TaggedError<CodeGraphCommandError, {readonly brand: unique symbol}>()(
-  'CodeGraphCommandError',
-  {
-    cause: Schema.optionalKey(Schema.Defect()),
-    message: Schema.String,
-  },
-) {}
 
 export function defaultCodeGraphCliFreshness(
   operation: CodeGraphQueryOptions['operation'],
@@ -320,15 +316,6 @@ export const runCodeGraphDiagnostics = Effect.fn('codeGraph.command.diagnostics'
     options.json ? JSON.stringify(report) : Effect2.pipe(renderCodeGraphDiagnostics(report), EffectString.trimEnd),
   );
 });
-
-interface CodeGraphExportTemporaryIdentity {
-  readonly birthtimeMilliseconds: number;
-  readonly dev: string;
-  readonly ino: string;
-  readonly mode: number;
-  readonly modifiedAtMilliseconds: number;
-  readonly size: bigint;
-}
 
 export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function* (
   config: RuntimeConfig,
@@ -1206,6 +1193,7 @@ export const runCodeGraphInspect = Effect.fn('codeGraph.command.inspect')(functi
       readonly readTimeoutMilliseconds?: number;
       readonly budgetTokens?: number;
       readonly cursor?: string;
+      /** Comma-separated relation types for graph neighbors. */
       readonly relation?: string;
       readonly seedQueries?: readonly string[];
       readonly workset?: string;
@@ -1823,178 +1811,4 @@ function parseCodeGraphExportLimit(
     return Effect.fail(CodeGraphCommandError.make({message: `${flag} must be "all" or a non-negative safe integer.`}));
   }
   return Effect.succeed(parsed);
-}
-
-function verifyOwnedExportTemporary(
-  fs: FileSystem.FileSystem,
-  temporary: string,
-  expected: CodeGraphExportTemporaryIdentity,
-) {
-  return Effect.gen(function* () {
-    if (Option.isSome(yield* fs.readLink(temporary).pipe(Effect.option))) {
-      return yield* CodeGraphCommandError.make({message: 'Export temporary path was replaced by a symbolic link.'});
-    }
-    const current = yield* exportTemporaryIdentityAtPath(fs, temporary);
-    if (Option.isNone(current) || !sameExportFile(expected, current.value)) {
-      return yield* CodeGraphCommandError.make({
-        message: 'Export temporary path no longer identifies the private output file.',
-      });
-    }
-  });
-}
-
-function verifyPublishedExportOutput(
-  fs: FileSystem.FileSystem,
-  output: string,
-  expected: CodeGraphExportTemporaryIdentity,
-) {
-  return Effect.gen(function* () {
-    if (Option.isSome(yield* fs.readLink(output).pipe(Effect.option))) {
-      yield* fs.remove(output, {force: true});
-      return yield* CodeGraphCommandError.make({message: 'Export publication did not link the private output file.'});
-    }
-    const identity = yield* exportTemporaryIdentityAtPath(fs, output);
-    if (
-      Option.isSome(identity) &&
-      sameExportFile(expected, identity.value) &&
-      Option.isNone(yield* fs.readLink(output).pipe(Effect.option))
-    ) {
-      return;
-    }
-    if (Option.isSome(yield* fs.readLink(output).pipe(Effect.option))) {
-      yield* fs.remove(output, {force: true});
-      return yield* CodeGraphCommandError.make({message: 'Export publication did not link the private output file.'});
-    }
-    if (Option.isSome(identity)) yield* removeOwnedExportTemporary(fs, output, identity.value);
-    return yield* CodeGraphCommandError.make({message: 'Export publication did not link the private output file.'});
-  });
-}
-
-function removeOwnedExportTemporary(
-  fs: FileSystem.FileSystem,
-  temporary: string,
-  expected: CodeGraphExportTemporaryIdentity,
-): Effect.Effect<void, never> {
-  return Effect.gen(function* () {
-    if (Option.isSome(yield* fs.readLink(temporary).pipe(Effect.option))) return;
-    const currentIdentity = yield* exportTemporaryIdentityAtPath(fs, temporary);
-    if (Option.isSome(currentIdentity) && sameExportFile(expected, currentIdentity.value)) {
-      yield* fs.remove(temporary, {force: true});
-    }
-  }).pipe(Effect.ignore);
-}
-
-function removeOpenedExportTemporary(
-  fs: FileSystem.FileSystem,
-  temporary: string,
-  file: FileSystem.File,
-): Effect.Effect<void, never> {
-  return Effect.gen(function* () {
-    const identity = yield* exportTemporaryIdentityFromFile(file);
-    if (Option.isSome(identity)) yield* removeOwnedExportTemporary(fs, temporary, identity.value);
-  }).pipe(Effect.ignore);
-}
-
-function requireExportTemporaryIdentity(file: FileSystem.File) {
-  return Effect.flatMap(exportTemporaryIdentityFromFile(file), identity =>
-    Effect.fromOption(identity, () =>
-      CodeGraphCommandError.make({
-        message: 'Export temporary file has insufficient identity metadata for safe publication.',
-      }),
-    ),
-  );
-}
-
-function exportTemporaryIdentity(info: FileSystem.File.Info): Option.Option<CodeGraphExportTemporaryIdentity> {
-  const birthtime = Option.getOrUndefined(info.birthtime);
-  const ino = Option.getOrUndefined(info.ino);
-  const modifiedAt = Option.getOrUndefined(info.mtime);
-  return info.type !== 'File' || birthtime === undefined || ino === undefined || modifiedAt === undefined
-    ? Option.none()
-    : Option.some({
-        birthtimeMilliseconds: birthtime.getTime(),
-        dev: String(info.dev),
-        ino: String(ino),
-        mode: info.mode,
-        modifiedAtMilliseconds: modifiedAt.getTime(),
-        size: info.size,
-      });
-}
-
-function nativeExportTemporaryIdentity(stat: RuntimeNativeFileStat): Option.Option<CodeGraphExportTemporaryIdentity> {
-  if (!stat.isFile() || stat.ino <= 0n) return Option.none();
-  const birthtimeMilliseconds = stat.birthtime.getTime();
-  const modifiedAtMilliseconds = stat.mtime.getTime();
-  const mode = Number(stat.mode);
-  if (
-    !Number.isFinite(birthtimeMilliseconds) ||
-    !Number.isFinite(modifiedAtMilliseconds) ||
-    !Number.isSafeInteger(mode)
-  ) {
-    return Option.none();
-  }
-  return Option.some({
-    birthtimeMilliseconds,
-    dev: String(stat.dev),
-    ino: String(stat.ino),
-    mode,
-    modifiedAtMilliseconds,
-    size: stat.size,
-  });
-}
-
-function exportTemporaryIdentityFromFile(file: FileSystem.File) {
-  return Effect.gen(function* () {
-    if (runtimePlatform !== 'win32') return exportTemporaryIdentity(yield* file.stat);
-    // Effect's File.Info stores inode numbers as safe JS numbers. Windows file
-    // IDs can exceed that range, so compare the open descriptor's native ID.
-    const fd = 'fd' in file ? file.fd : undefined;
-    if (typeof fd !== 'number' || !Number.isSafeInteger(fd)) return Option.none();
-    return yield* Effect.sync(() => {
-      try {
-        return nativeExportTemporaryIdentity(runtimeFileDescriptorStatSync(fd));
-      } catch {
-        return Option.none();
-      }
-    });
-  });
-}
-
-function exportTemporaryIdentityAtPath(fs: FileSystem.FileSystem, path: string) {
-  return Effect.gen(function* () {
-    if (runtimePlatform !== 'win32') {
-      const info = yield* fs.stat(path).pipe(Effect.option);
-      return Option.flatMap(info, exportTemporaryIdentity);
-    }
-    return yield* Effect.sync(() => {
-      try {
-        return nativeExportTemporaryIdentity(runtimePathStatSync(path));
-      } catch {
-        return Option.none();
-      }
-    });
-  });
-}
-
-function sameExportFile(
-  expected: CodeGraphExportTemporaryIdentity,
-  current: CodeGraphExportTemporaryIdentity,
-): boolean {
-  return (
-    expected.dev === current.dev &&
-    expected.ino === current.ino &&
-    expected.size === current.size &&
-    expected.mode === current.mode &&
-    expected.modifiedAtMilliseconds === current.modifiedAtMilliseconds &&
-    expected.birthtimeMilliseconds === current.birthtimeMilliseconds
-  );
-}
-
-function syncExportDirectory(fs: FileSystem.FileSystem, directory: string): Effect.Effect<void, never> {
-  return Effect.scoped(
-    fs.open(directory, {flag: 'r'}).pipe(
-      Effect.flatMap(file => file.sync),
-      Effect.ignore,
-    ),
-  );
 }
