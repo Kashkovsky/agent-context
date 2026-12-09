@@ -223,9 +223,16 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
   const scope = yield* Effect.scope;
   const random = yield* SecureRandom.SecureRandom;
   const jobs = new Map<string, Job>();
-  // Saved-disk jobs of one worktree can share a provider session. Its update hides the observation of every open
-  // document, so one saved-disk preparation and its final check run at a time; later starts wait in the queue.
-  const diskReadiness = yield* Semaphore.make(1);
+  // Saved-disk jobs for one project, language and environment share a provider session. Its update hides the
+  // observation of every open document, so one preparation and its final check run at a time per session; later
+  // starts wait in the queue. The keys are the few projects of this worktree.
+  const diskSessions = new Map<string, Semaphore.Semaphore>();
+  const diskSession = (source: SemanticReadinessSource) => {
+    const key = JSON.stringify([source.project, source.language, source.environment ?? null]);
+    let lock = diskSessions.get(key);
+    if (!lock) diskSessions.set(key, (lock = Semaphore.makeUnsafe(1)));
+    return lock;
+  };
   const terminatePending = (job: Job) =>
     Effect.suspend(() => {
       if (
@@ -386,7 +393,7 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
             });
             const program = withinReadDeadline(
               workDeadline,
-              job.source.buffer ? work : diskReadiness.withPermit(work),
+              job.source.buffer ? work : diskSession(job.source).withPermit(work),
             ).pipe(
               Effect.onExit(exit =>
                 Effect.gen(function* () {
@@ -512,7 +519,7 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
         // While another saved-disk job prepares the shared session, the last verified ready state stands.
         !(yield* job.source.buffer
           ? current(job.observation)
-          : diskReadiness
+          : diskSession(job.source)
               .withPermitsIfAvailable(1)(current(job.observation))
               .pipe(Effect.map(Option.getOrElse(() => true))))
       ) {
