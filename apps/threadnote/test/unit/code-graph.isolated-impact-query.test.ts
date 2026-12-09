@@ -267,6 +267,30 @@ describe('isolated code graph impact query', () => {
     });
   });
 
+  it('carries a query-seeded neighbors relation filter and rejects it elsewhere', () => {
+    const neighbors = {
+      cwd: input.cwd,
+      edgeLimit: input.edgeLimit,
+      nodeLimit: input.nodeLimit,
+      operation: 'neighbors',
+      protocol: 1,
+      query: 'Widget',
+      relationTypes: ['extends', 'implements'],
+      threadnoteHome: input.threadnoteHome,
+    };
+    const request = decodeImpactQueryRequest(JSON.stringify(neighbors));
+    expect(impactQueryWorkerInspectOptions(request!, input.threadnoteHome)).toMatchObject({
+      operation: 'neighbors',
+      query: 'Widget',
+      relationTypes: ['extends', 'implements'],
+    });
+    expect(decodeImpactQueryRequest(JSON.stringify({...neighbors, relationTypes: ['bogus']}))).toBeUndefined();
+    expect(decodeImpactQueryRequest(JSON.stringify({...neighbors, operation: 'query'}))).toBeUndefined();
+    expect(
+      decodeImpactQueryRequest(JSON.stringify({...neighbors, query: '', relationTypes: undefined})),
+    ).toBeUndefined();
+  });
+
   effectIt.effect('keeps very large monorepo scope manifests out of the isolated request', () =>
     Effect.gen(function* () {
       let encodedRequest: Uint8Array | undefined;

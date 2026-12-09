@@ -56,7 +56,7 @@ import {
 import {codeGraphScopeAdmitsPath} from './scope/applicability.js';
 import {isCodeGraphCapacityPause} from './disk/capacity.js';
 import {pathQuery, QUERY_TRAVERSAL_TIME_BUDGET_MILLISECONDS} from './query/path.js';
-import {adjacentNodeIds, exactNodeQuery, neighborQuery} from './query/neighbors.js';
+import {adjacentNodeIds, exactNodeQuery, neighborQueryFromSelector} from './query/neighbors.js';
 import {sanitizeSelection} from './query/selection.js';
 export {exactNodeQuery, neighborQuery} from './query/neighbors.js';
 export {pathQuery, QUERY_TRAVERSAL_TIME_BUDGET_MILLISECONDS} from './query/path.js';
@@ -104,6 +104,7 @@ import {
   type CodeGraphQueryNode,
   type CodeGraphQueryOptions,
   type CodeGraphQueryResult,
+  type CodeGraphRelation,
   type CodeGraphSnapshot,
   type CodeGraphStatus,
   type RepositoryIdentity,
@@ -1180,6 +1181,11 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
   const seedNodes = new Map(EffectArray.map(seeds, node => [node.id, node]));
   const seedIds = new Set(EffectArray.map(seeds, node => node.id));
   const seedOrder = new Map(EffectArray.map(seeds, (node, index) => [node.id, index]));
+  // Impact edges point at the seeds, so reserve result slots for them. Otherwise dependents fill the
+  // node limit, the seeds fall off the ordered result, and every returned relationship loses an endpoint.
+  const traversalNodeLimit = impact
+    ? nodeLimit - Math.min(seeds.length, Math.max(1, Math.floor(nodeLimit / 2)))
+    : nodeLimit;
   const edges = new Map<string, CodeGraphEdge>();
   let frontier = new Map(
     EffectArray.map(seeds, node => [node.id, recovered.remainingDepthById.get(node.id) ?? depth] as const),
@@ -1201,6 +1207,10 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
       direction,
       Math.min(impact ? MAX_IMPACT_ANALYSIS_EDGES : remainingEdges, remainingEdges),
       allowedProvenances,
+      // The default adjacency order ranks imports first. Impact ranks behavioral dependents
+      // (subclasses, callers) first so a hub's import fan-in does not crowd them out of the limit.
+      undefined,
+      impact ? IMPACT_BEHAVIORAL_RELATIONS : undefined,
     );
     if (yield* deadlineReached(deadline)) {
       timedOut = true;
@@ -1218,7 +1228,7 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
         edge.targetId ? (frontier.get(edge.targetId) ?? 0) : 0,
       );
       for (const id of adjacentNodeIds(edge, direction, frontier)) {
-        if (id && !nodes.has(id) && !seedIds.has(id) && nodes.size + discovered.length < nodeLimit) {
+        if (id && !nodes.has(id) && !seedIds.has(id) && nodes.size + discovered.length < traversalNodeLimit) {
           if (!discoveredScores.has(id)) discovered.push(id);
           discoveredDepths.set(id, Math.max(discoveredDepths.get(id) ?? 0, parentDepth - 1));
           discoveredScores.set(
@@ -1286,7 +1296,7 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
   }
   if (timedOut) {
     warnings.push('Graph traversal reached its elapsed-time budget; results are partial.');
-  } else if (edges.size >= edgeLimit || nodes.size >= nodeLimit) {
+  } else if (edges.size >= edgeLimit || nodes.size >= traversalNodeLimit) {
     warnings.push('Graph traversal reached a configured result limit.');
   }
   return {
@@ -1629,16 +1639,17 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
                 required(input.options.nodeId, 'node-id'),
               );
             case 'neighbors':
-              return neighborQuery(
+              return neighborQueryFromSelector(
                 input.store,
                 input.layout.databasePath,
                 snapshot.id,
-                required(input.options.nodeId, 'node-id'),
+                {nodeId: input.options.nodeId, query: input.options.query},
                 input.options.direction ?? 'both',
                 nodeLimit,
                 edgeLimit,
                 depth,
                 allowedProvenances,
+                input.options.relationTypes,
               );
             case 'path':
               return pathQuery(
@@ -1950,6 +1961,13 @@ function boundedInteger(value: number | undefined, fallback: number, minimum: nu
 }
 export const QUERY_SEMANTIC_TIME_BUDGET_MILLISECONDS = 10_000;
 const MAX_IMPACT_ANALYSIS_EDGES = 5_000;
+const IMPACT_BEHAVIORAL_RELATIONS = [
+  'calls',
+  'constructs',
+  'extends',
+  'implements',
+  'overrides',
+] as const satisfies readonly CodeGraphRelation[];
 const MAX_IMPACT_SEED_QUERIES = 200;
 const MAX_IMPACT_SEED_SYMBOLS = 200;
 const MAX_IMPACT_SYMBOLS_PER_SEED_QUERY = 20;

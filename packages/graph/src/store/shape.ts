@@ -513,6 +513,10 @@ export interface CodeGraphStoreShape {
     direction: 'both' | 'incoming' | 'outgoing',
     limit: number,
     allowedProvenances: readonly CodeGraphProvenance[],
+    /** Optional relation filter applied in SQL before the limit. */
+    relations?: readonly CodeGraphRelation[],
+    /** Optional relations ranked ahead of the default adjacency priority. */
+    preferredRelations?: readonly CodeGraphRelation[],
   ) => Effect.Effect<readonly CodeGraphEdge[], CodeGraphStoreFailure>;
   readonly diagramAdjacentCandidates: (
     databasePath: string,

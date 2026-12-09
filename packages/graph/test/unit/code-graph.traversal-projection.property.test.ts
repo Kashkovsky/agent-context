@@ -78,8 +78,9 @@ describe('code graph traversal projection SQL', () => {
       ),
       allowed: FC.array(FC.constantFrom(...provenances), {minLength: 1, maxLength: 7}),
       limit: FC.integer({min: -2, max: 25}).map(value => value + 0.75),
+      relationFilter: FC.subarray([...relations], {minLength: 1}),
     },
-    ({base, current, deleted, overlay, nodes, allowed, limit}) => {
+    ({base, current, deleted, overlay, nodes, allowed, limit, relationFilter}) => {
       const baseRows = EffectArray.map(base, row => ({...row, snapshot_id: baseSnapshot}));
       const currentRows = EffectArray.map(current, row => ({...row, snapshot_id: currentSnapshot}));
       const effective = effectiveRows(overlay ? baseRows : [], currentRows, deleted);
@@ -91,6 +92,16 @@ describe('code graph traversal projection SQL', () => {
           const traversal = rows<TraversalRow>(database, codeGraphTraversalQueryStatement(...args));
 
           expect(baseline).toEqual(expected);
+          // A relation filter selects before the limit, so filtered hub edges are not crowded out.
+          expect(rows<EdgeRow>(database, codeGraphAdjacencyQueryStatement(...args, relationFilter))).toEqual(
+            adjacentRows(
+              EffectArray.filter(effective, row => (relationFilter as readonly string[]).includes(row.relation)),
+              nodes,
+              direction,
+              limit,
+              allowed,
+            ),
+          );
           if (!overlay) {
             // An explicit empty base retains the former SQL path; the model
             // above independently checks its selection, priority and dedup.
@@ -297,6 +308,27 @@ describe('code graph traversal projection SQL', () => {
           );
         }
       }
+    });
+  });
+
+  it('ranks preferred relations ahead of import fan-in before the limit', () => {
+    const current = [
+      ...EffectArray.map([0, 1, 2], index =>
+        edge(currentSnapshot, `import-${index}`, {relation: 'imports', target_id: 'node-0'}),
+      ),
+      edge(currentSnapshot, 'call', {relation: 'calls', target_id: 'node-0'}),
+    ];
+    withDatabase([], current, [], database => {
+      const args = [currentSnapshot, undefined, ['node-0'], 'incoming', 1, provenances] as const;
+      expect(
+        EffectArray.map(rows<EdgeRow>(database, codeGraphAdjacencyQueryStatement(...args)), row => row.id),
+      ).toEqual(['import-0']);
+      expect(
+        EffectArray.map(
+          rows<EdgeRow>(database, codeGraphAdjacencyQueryStatement(...args, undefined, ['calls'])),
+          row => row.id,
+        ),
+      ).toEqual(['call']);
     });
   });
 

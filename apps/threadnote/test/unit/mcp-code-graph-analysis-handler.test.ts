@@ -269,7 +269,8 @@ describe('registered analyze_code_graph snapshot resolution', () => {
 
     return Effect.gen(function* () {
       for (const [input, expected] of [
-        [{operation: 'neighbors', query: 'value'}, 'operation=neighbors requires nodeId'],
+        [{operation: 'neighbors', nodeId: ' '}, 'operation=neighbors requires nodeId'],
+        [{operation: 'query', query: 'value', relationTypes: ['calls']}, 'relationTypes is valid only'],
         [{operation: 'node', nodeId: ' '}, 'operation=node requires nodeId'],
         [{operation: 'path', from: 'value'}, 'operation=path requires from and to'],
         [{operation: 'explain'}, 'operation=explain requires symbol or query'],
@@ -293,6 +294,7 @@ describe('registered analyze_code_graph snapshot resolution', () => {
           {operation: 'query' as const, query: 'value'},
           {edgeLimit: 17, nodeLimit: 9, operation: 'query' as const, query: 'value'},
           {nodeId: `cgs_${Effect2.pipe('a', EffectString.repeat(32))}`, operation: 'neighbors' as const},
+          {operation: 'neighbors' as const, query: 'Widget', relationTypes: ['extends' as const]},
         ]) {
           const result = yield* harness.invokeInspect({
             callerCwd: ready.identity.repoRoot,
@@ -306,6 +308,7 @@ describe('registered analyze_code_graph snapshot resolution', () => {
           expect.objectContaining({edgeLimit: 12, nodeLimit: 8, operation: 'query'}),
           expect.objectContaining({edgeLimit: 17, nodeLimit: 9, operation: 'query'}),
           expect.objectContaining({edgeLimit: 40, nodeLimit: 20, operation: 'neighbors'}),
+          expect.objectContaining({operation: 'neighbors', query: 'Widget', relationTypes: ['extends']}),
         ]);
       }).pipe(provideTestLayer(harness.layer));
     },
