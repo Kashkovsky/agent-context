@@ -273,6 +273,28 @@ export interface ContextBriefGraphCoverageV1 {
   readonly states: Readonly<Record<string, number>>;
 }
 
+/** One untrusted `git grep` text match: a change-site hint that the code graph does not index. */
+export interface ContextBriefLexicalHitV1 {
+  readonly id: string;
+  readonly line: number;
+  readonly path: string;
+  readonly rank: number;
+  /** Distinct matched texts, as written in the file. */
+  readonly terms: readonly string[];
+}
+
+export interface ContextBriefLexicalEvidenceV1 {
+  readonly gaps: readonly string[];
+  readonly hits: readonly ContextBriefLexicalHitV1[];
+}
+
+/** Public projection of a lexical hit. It is a text match, never graph or semantic evidence. */
+export interface ContextBriefProjectedLexicalHitV1 {
+  readonly line: number;
+  readonly path: string;
+  readonly terms: readonly string[];
+}
+
 export interface ContextBriefGraphEvidenceV1 {
   readonly projectCoverage?: import('@threadnote/graph/types').CodeGraphProjectCoverage;
   readonly cards: readonly ContextBriefGraphCardV1[];
@@ -282,6 +304,8 @@ export interface ContextBriefGraphEvidenceV1 {
   readonly contracts: readonly ContextBriefGraphContractV1[];
   readonly coverage: ContextBriefGraphCoverageV1;
   readonly gaps: readonly string[];
+  /** Untrusted live text matches for the task; repository scope only. */
+  readonly lexicalHits?: readonly ContextBriefLexicalHitV1[];
   /** Populated only when the scope resolves unambiguously enough for coarse memory freshness. */
   readonly resolvedSnapshots: readonly ContextBriefSnapshotV1[];
   readonly sourceExcerpts?: readonly ContextBriefSourceExcerptV1[];
@@ -562,6 +586,7 @@ export interface ContextBriefV1 {
       readonly recommendedFollowUps: number;
       readonly graphCards: number;
       readonly graphContracts: number;
+      readonly lexicalHits?: number;
       readonly sourceExcerpts?: number;
       readonly activeHandoffs: number;
       readonly stalenessAndConflicts: number;
@@ -581,6 +606,7 @@ export interface ContextBriefV1 {
           readonly upstreamRemainingEstimate?: number;
         };
     readonly contracts: readonly ContextBriefGraphContractV1[];
+    readonly lexical?: readonly ContextBriefProjectedLexicalHitV1[];
     readonly sources?: readonly ContextBriefSourceExcerptV1[];
   };
   readonly activeHandoffs: readonly ContextBriefMemoryEvidenceV1[];
@@ -704,6 +730,7 @@ export interface ContextBriefAgentViewV1 {
       readonly sourceRef: string;
       readonly targetRef: string;
     }[];
+    readonly lexical?: readonly ContextBriefProjectedLexicalHitV1[];
     readonly sources?: readonly ContextBriefSourceExcerptV1[];
   };
   readonly mode: ContextBriefMode;

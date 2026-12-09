@@ -5,6 +5,7 @@ export const CONTEXT_BRIEF_PROJECTION_LANES = [
   'graph-card',
   'graph-contract',
   'source-excerpt',
+  'lexical-hit',
   'issue',
   'follow-up',
   'verified-procedure',

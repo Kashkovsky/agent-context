@@ -1,3 +1,4 @@
+import {isContextBriefLexicalGap} from './lexical_projection.js';
 import {Array as EffectArray, Option as EffectOption} from 'effect';
 import {isMemoryId} from '@threadnote/memory/identity-alias';
 import type {
@@ -76,7 +77,10 @@ export function deriveContextBriefEvidenceState(input: {
   const requiresSource = input.sources !== undefined || input.gaps.includes(CONTEXT_BRIEF_SOURCE_EXCERPT_BUDGET_GAP);
   const requiresContinuation = input.logical.mode === 'resume';
   const hasContinuation = EffectArray.some(retainedMemories, memory => memory.continuationCard !== undefined);
-  const mandatoryGap = EffectArray.some(input.gaps, gap => gap !== 'no-relevant-active-memory');
+  const mandatoryGap = EffectArray.some(
+    input.gaps,
+    gap => gap !== 'no-relevant-active-memory' && !isContextBriefLexicalGap(gap),
+  );
   if (
     input.cards.length === 0 ||
     input.cards.length < input.logical.graph.cards.length ||
