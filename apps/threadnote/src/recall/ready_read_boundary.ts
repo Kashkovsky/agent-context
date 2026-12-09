@@ -28,6 +28,7 @@ import {
   recallReadyReadRequestSchema,
   recallReadyReadResponseSchema,
   type RecallReadyReadRequest,
+  type RecallReadyReadTiming,
 } from '@threadnote/recall/read_boundary';
 import {
   RECALL_READY_READ_INPUT_BYTES,
@@ -181,6 +182,7 @@ export const makeReadyRecallReadBoundary = Effect.fn('recall.makeReadyReadBounda
           deadline === undefined ? 0 : yield* readDeadlineRemaining(deadline, CLEANUP_AND_DECODE_RESERVE_MILLISECONDS);
         if (deadline !== undefined && timeoutMs <= 0)
           return yield* RecallReadyReadBoundaryError.make({reason: 'budget-exhausted'});
+        const commandStartedAt = performance.now();
         const result = yield* command
           .execute(
             invocation.executable,
@@ -210,6 +212,7 @@ export const makeReadyRecallReadBoundary = Effect.fn('recall.makeReadyReadBounda
               }),
             ),
           );
+        const decodeStartedAt = performance.now();
         // Only scoped command completion is usable; no detached ownership or late output.
         const response = yield* Schema.decodeEffect(Schema.fromJsonString(recallReadyReadResponseSchema), {
           onExcessProperty: 'error',
@@ -218,10 +221,18 @@ export const makeReadyRecallReadBoundary = Effect.fn('recall.makeReadyReadBounda
           return yield* RecallReadyReadBoundaryError.make({reason: 'invalid-protocol'});
         if (response.outcome === 'failed' && response.failure !== undefined)
           return yield* RecallReadyReadBoundaryError.make({reason: response.failure});
+        const timing: RecallReadyReadTiming = {
+          commandMilliseconds: decodeStartedAt - commandStartedAt,
+          decodeMilliseconds: performance.now() - decodeStartedAt,
+          ...(response.workerMilliseconds === undefined ? {} : {workerMilliseconds: response.workerMilliseconds}),
+          ...(response.workerBootMilliseconds === undefined
+            ? {}
+            : {workerBootMilliseconds: response.workerBootMilliseconds}),
+        };
         yield* wakeQueuedMaintenance(request, response.maintenanceRequested);
         if (deadline !== undefined && (yield* readDeadlineRemaining(deadline)) <= 0)
           return yield* RecallReadyReadBoundaryError.make({reason: 'budget-exhausted'});
-        return response;
+        return {...response, timing};
       }).pipe(
         Effect.onError(cause => {
           if (Cause.hasInterrupts(cause)) return Effect.void;

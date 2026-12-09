@@ -75,6 +75,7 @@
     "bench:recall:cross-scope-sqlite": "bun scripts/benchmark-recall-cross-scope-sqlite.ts",
     "bench:recall:eligibility": "bun scripts/benchmark-recall-eligibility-production.ts",
     "bench:recall:vectors": "bun scripts/benchmark-recall-vectors.ts",
+    "bench:recall:concurrency": "bun scripts/benchmark-recall-concurrency.ts",
     "bench:recall:micro": "bun scripts/benchmark-recall-micro.ts",
     "bench:code-graph": "bun scripts/benchmark-code-graph.ts",
     "gate:code-graph:windows-replicas": "bun scripts/adjudicate-code-graph-windows-replicas.ts",
