@@ -1,7 +1,7 @@
 import type {Page} from '@playwright/test';
 import {expect} from '@playwright/test';
 import {watch} from '@threadnote/testing/node-fs';
-import {readFile} from '@threadnote/testing/node-fs-promises';
+import {readFile, stat} from '@threadnote/testing/node-fs-promises';
 import {join} from '@threadnote/testing/node-path';
 import {isJsonObject} from '@threadnote/platform/json';
 import {recallLexicalDemandKey} from '@threadnote/recall/background/lexical-demand';
@@ -25,20 +25,23 @@ export async function withReadyConnections(
   manager: ManagerRuntime,
   action: () => Promise<void>,
 ): Promise<void> {
-  const response = page.waitForResponse(value => new URL(value.url()).pathname === '/api/context/connections');
+  const connections = () => page.waitForResponse(value => new URL(value.url()).pathname === '/api/context/connections');
+  const response = connections();
   await action();
-  const initial = await response;
-  if (initial.status() === 200) return;
-  expect(initial.status()).toBe(503);
-  expect(await initial.json()).toEqual(readiness);
-  const reader = page.getByRole('complementary', {name: 'Canonical context reader'});
-  await expect(reader.getByRole('status')).toContainText('prepared in the background');
-  const retry = reader.getByRole('button', {name: 'Retry connections', exact: true});
-  await expect(retry).toBeVisible();
-  await waitForLexicalCompletion(manager, true);
-  const retried = page.waitForResponse(value => new URL(value.url()).pathname === '/api/context/connections');
-  await retry.click();
-  expect((await retried).status()).toBe(200);
+  let current = await response;
+  for (let attempt = 1; current.status() !== 200; attempt++) {
+    expect(current.status()).toBe(503);
+    expect(await current.json()).toEqual(readiness);
+    const reader = page.getByRole('complementary', {name: 'Canonical context reader'});
+    await expect(reader.getByRole('status')).toContainText('prepared in the background');
+    const retry = reader.getByRole('button', {name: 'Retry connections', exact: true});
+    await expect(retry).toBeVisible();
+    const lexical = await waitForLexicalCompletion(manager, true, attempt);
+    const retried = connections();
+    await retry.click();
+    current = await retried;
+    if (lexical === 'complete') expect(current.status()).toBe(200);
+  }
 }
 
 /** Wait for the exact active lexical receipt before retrying an unavailable Recall read. */
@@ -53,18 +56,33 @@ export async function withReadyRecall(page: Page, manager: ManagerRuntime, actio
       throw new Error('Recall did not return results and warnings.');
     return {results: body.results, warnings: body.warnings};
   };
-  const initial = await recall();
-  if (
-    initial.results.length !== 0 ||
-    !EffectArray.some(initial.warnings, value => isJsonObject(value) && value.code === 'lexical_index_unavailable')
-  )
-    return;
-  expect(initial.warnings).toEqual([lexicalIndexUnavailableWarning()]);
-  await waitForLexicalCompletion(manager, false);
-  expect((await recall()).results.length).toBeGreaterThan(0);
+  let current = await recall();
+  for (let attempt = 1; ; attempt++) {
+    if (
+      current.results.length !== 0 ||
+      !EffectArray.some(current.warnings, value => isJsonObject(value) && value.code === 'lexical_index_unavailable')
+    )
+      return;
+    expect(current.warnings).toEqual([lexicalIndexUnavailableWarning()]);
+    const lexical = await waitForLexicalCompletion(manager, false, attempt);
+    current = await recall();
+    if (lexical === 'complete') {
+      expect(current.results.length).toBeGreaterThan(0);
+      return;
+    }
+  }
 }
 
-async function waitForLexicalCompletion(manager: ManagerRuntime, includeInactive: boolean): Promise<void> {
+/**
+ * An unavailable read enqueues lexical demand only within its bounded read deadline, so a 503 may leave no
+ * durable demand for the current generation. Report that as `not-queued`; the caller retries the read, which
+ * records the demand again. Recorded demand must still complete.
+ */
+async function waitForLexicalCompletion(
+  manager: ManagerRuntime,
+  includeInactive: boolean,
+  attempt: number,
+): Promise<'complete' | 'not-queued'> {
   const account = 'manager-e2e';
   const user = 'playwright';
   const generation = EffectString.trim(
@@ -73,7 +91,22 @@ async function waitForLexicalCompletion(manager: ManagerRuntime, includeInactive
   const directory = join(manager.home, 'recall', 'lexical-demand-v1');
   const key = recallLexicalDemandKey({account, user, includeInactive, manifestPath: manager.manifest});
   const filename = key + '.json';
-  await new Promise<void>((resolve, reject) => {
+  const current = (state: Record<string, unknown>) =>
+    typeof state.completedAt === 'number' && state.failures === 0 && state.sourceGeneration === generation;
+  const notQueued = (): 'not-queued' => {
+    if (attempt >= 5) throw new Error('Unavailable reads did not record lexical demand after 5 attempts.');
+    return 'not-queued';
+  };
+  // The first recorded demand creates the directory; watch needs it to exist.
+  const absent = await stat(directory).then(
+    () => false,
+    (cause: unknown) => {
+      if (cause instanceof Error && 'code' in cause && cause.code === 'ENOENT') return true;
+      throw cause;
+    },
+  );
+  if (absent) return notQueued();
+  return new Promise((resolve, reject) => {
     let closed = false;
     let inspecting = false;
     let dirty = false;
@@ -89,7 +122,17 @@ async function waitForLexicalCompletion(manager: ManagerRuntime, includeInactive
       try {
         while (dirty && !closed) {
           dirty = false;
-          const state: unknown = JSON.parse(await readFile(join(directory, filename), 'utf8'));
+          const text = await readFile(join(directory, filename), 'utf8').catch((cause: unknown) => {
+            if (cause instanceof Error && 'code' in cause && cause.code === 'ENOENT') return undefined;
+            throw cause;
+          });
+          const state: unknown = text === undefined ? undefined : JSON.parse(text);
+          if (state === undefined || (isJsonObject(state) && state.revision === undefined && !current(state))) {
+            const result = notQueued();
+            close();
+            resolve(result);
+            return;
+          }
           if (
             !isJsonObject(state) ||
             state.account !== account ||
@@ -100,14 +143,10 @@ async function waitForLexicalCompletion(manager: ManagerRuntime, includeInactive
           )
             throw new Error('Lexical demand does not match the exact fixture scope.');
           if (state.failures === 8) throw new Error('Lexical maintenance exhausted its failure budget.');
-          if (
-            state.revision === undefined &&
-            typeof state.completedAt === 'number' &&
-            state.failures === 0 &&
-            state.sourceGeneration === generation
-          ) {
+          if (state.revision === undefined) {
             close();
-            resolve();
+            resolve('complete');
+            return;
           }
         }
       } catch (cause) {

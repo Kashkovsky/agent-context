@@ -21,7 +21,7 @@ const pr = {2: `export const line2 = 2;\n${added}`};
 const main = {15: 'export const line15 = "main";'};
 
 /** Build base, PR head and an advanced target in a new repository; squash() commits a merge on the target. */
-const scenario = (baseFiles: Files, prFiles: Files, targetFiles: Files) =>
+const scenario = (baseFiles: Files, prFiles: Files, targetFiles: Files, earlyMainFiles?: Files) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -50,8 +50,16 @@ const scenario = (baseFiles: Files, prFiles: Files, targetFiles: Files) =>
     yield* git(['init', '--initial-branch=main']);
     yield* commit(baseFiles, 'Base');
     yield* git(['checkout', '-b', 'feature']);
-    const head = yield* commit(prFiles, 'PR change');
+    let head = yield* commit(prFiles, 'PR change');
     yield* git(['checkout', 'main']);
+    if (earlyMainFiles) {
+      // The PR head later merges main into the branch, then main moves again before the squash.
+      yield* commit(earlyMainFiles, 'Early main change');
+      yield* git(['checkout', 'feature']);
+      yield* git(['merge', '--no-ff', '-m', 'Merge main', 'main']);
+      head = yield* git(['rev-parse', 'HEAD']);
+      yield* git(['checkout', 'main']);
+    }
     const target = yield* commit(targetFiles, 'Target change');
     const verifySquash = (files: Files) =>
       Effect.gen(function* () {
@@ -83,6 +91,24 @@ describe('native merge tree verification', () => {
           _tag: 'Failure',
           failure: {code: 'pr-source-mismatch'},
         });
+    }).pipe(run),
+  );
+
+  effectIt.effect('accepts a squash of a PR head that merged main when main moved again before the squash', () =>
+    Effect.gen(function* () {
+      const verifySquash = yield* scenario(
+        {'shared.ts': lines(20), 'other.ts': lines(3), 'early.ts': lines(3)},
+        {'shared.ts': lines(20, pr)},
+        {'shared.ts': lines(20, main)},
+        {'early.ts': lines(4)},
+      );
+      expect((yield* verifySquash({'shared.ts': lines(20, {...pr, ...main}), 'early.ts': lines(4)}))._tag).toBe(
+        'Success',
+      );
+      expect(yield* verifySquash({'shared.ts': lines(20, main), 'early.ts': lines(4)})).toMatchObject({
+        _tag: 'Failure',
+        failure: {code: 'pr-source-mismatch'},
+      });
     }).pipe(run),
   );
 

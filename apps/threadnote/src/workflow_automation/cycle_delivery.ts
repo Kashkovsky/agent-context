@@ -710,8 +710,7 @@ const verifyNativeCyclePrDelivery = (
         );
       const advancedTree = expectedTree !== options.expectedMerge.tree ? expectedTree : undefined;
       if (EffectString.trim(tree.stdout) !== expectedTree) {
-        if (advancedTree)
-          return yield* fail('pr-source-mismatch', 'The merge result tree differs from the exact PR head tree.');
+        // Also covers a PR head that advanced after delivery: the base may have moved before the squash.
         yield* verifyNativeMergeTreeOnAdvancedBase(checkout, identity.headSha, commit);
       }
       return {...observed, advancedTree};

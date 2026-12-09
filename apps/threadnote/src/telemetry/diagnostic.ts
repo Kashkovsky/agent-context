@@ -1,4 +1,6 @@
 import {Schema} from 'effect';
+import {FileLockTimeout} from '@threadnote/platform/file/lock';
+import {ResourceIoFailed} from '@threadnote/store/resource-store';
 import {ApplicationError} from '@threadnote/platform/errors';
 import {diagnosticErrorType} from '../effect/production_log.js';
 import {
@@ -138,9 +140,11 @@ const SAFE_TELEMETRY_ERROR_TYPES = new Set([
   'ObsidianSourceError',
   'ParserWorkerError',
   'RangeError',
+  'RecallIdentityAdmissionBusy',
   'RecallIndexCorrupt',
   'RecallIndexOperationError',
   'RecallIndexSchemaIncompatible',
+  'RecallIndexSourceChanged',
   'ReferenceError',
   'ReleaseNotesError',
   'RepositoryMaintenanceInterrupted',
@@ -461,6 +465,7 @@ export function anonymousTelemetryDiagnosticFromError(error: unknown): Anonymous
           retryable: current.retryable,
         });
       }
+      if (isStoreFailureCausedByLockTimeout(current)) return Object.freeze({errorType: 'FileLockTimeout'});
       if (!Schema.is(ApplicationError)(current)) {
         return Object.freeze({errorType: directDiagnosticErrorType(current)});
       }
@@ -474,6 +479,11 @@ export function anonymousTelemetryDiagnosticFromError(error: unknown): Anonymous
 
 export function attachAnonymousTelemetryError<A extends object>(value: A, error: unknown): A {
   return attachAnonymousTelemetryDiagnostic(value, anonymousTelemetryDiagnosticFromError(error));
+}
+
+/** A lock wait surfaced through a store failure is still a lock wait; other I/O failures keep their own tag. */
+function isStoreFailureCausedByLockTimeout(error: unknown): boolean {
+  return Schema.is(ResourceIoFailed)(error) && Schema.is(FileLockTimeout)(error.cause);
 }
 
 function directDiagnosticErrorType(error: unknown): string {

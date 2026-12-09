@@ -62,6 +62,12 @@ import {
 } from './source_projection.js';
 import {jsonStringPrefix} from './projection_text.js';
 import {
+  contextBriefLexicalProjectionItems,
+  requiredContextBriefLexicalProjectionItems,
+  selectContextBriefProjectedLexicalHits,
+  validateContextBriefLexicalHit,
+} from './lexical_projection.js';
+import {
   compactContextBriefScope,
   compactMinimumContextBriefScope,
   preservesBaselineEvidence,
@@ -200,6 +206,7 @@ function projectContextBriefCore(
         ),
         requiredContextBriefAgentMemoryItem(logical, items, responseFormat),
         ...requiredContextBriefSourceProjectionItems(logical, items),
+        ...requiredContextBriefLexicalProjectionItems(logical, items),
         ...requiredAgentWorksetRecoveryItems(logical, items, responseFormat),
         ...(resumeFocusUri === undefined
           ? []
@@ -501,7 +508,7 @@ export function parseContextBriefJsonText(text: string): ContextBriefAgentViewV1
   }
   if (value.graph !== undefined) {
     if (!Predicate.isObject(value.graph)) throw invalid('graph must be an object');
-    assertAgentViewKeys(value.graph, ['cards', 'continuation', 'contracts', 'sources'], 'graph');
+    assertAgentViewKeys(value.graph, ['cards', 'continuation', 'contracts', 'lexical', 'sources'], 'graph');
     if (value.graph.cards !== undefined && !EffectArray.isArray(value.graph.cards))
       throw invalid('graph.cards must be an array');
     if (value.graph.contracts !== undefined && !EffectArray.isArray(value.graph.contracts)) {
@@ -517,6 +524,10 @@ export function parseContextBriefJsonText(text: string): ContextBriefAgentViewV1
     for (const [index, source] of (value.graph.sources ?? []).entries()) {
       validateContextBriefSourceExcerpt(source, index);
     }
+    if (value.graph.lexical !== undefined && !EffectArray.isArray(value.graph.lexical)) {
+      throw invalid('graph.lexical must be an array');
+    }
+    for (const [index, hit] of (value.graph.lexical ?? []).entries()) validateContextBriefLexicalHit(hit, index);
     if (value.graph.continuation !== undefined) validateAgentViewContinuation(value.graph.continuation);
   }
   if (value.output !== undefined && (!Predicate.isObject(value.output) || value.output.truncated !== true)) {
@@ -1044,6 +1055,10 @@ export function parseContextBriefV1(value: unknown): ContextBriefV1 {
       validateContextBriefSourceExcerpt(source, index);
     }
   }
+  if (object.graph.lexical !== undefined) {
+    if (!EffectArray.isArray(object.graph.lexical)) throw invalid('graph.lexical must be an array');
+    for (const [index, hit] of object.graph.lexical.entries()) validateContextBriefLexicalHit(hit, index);
+  }
   if (!Predicate.isObject(object.coverage) || !Predicate.isObject(object.trust) || !Predicate.isObject(object.output)) {
     throw invalid('coverage, trust, and output are required');
   }
@@ -1081,6 +1096,8 @@ function renderProjection(
     ...EffectArray.flatMap(contracts, contract => [contract.sourceRef, contract.targetRef]),
   ]);
   const sources = selectContextBriefProjectedSources(logical, selectedByLane.get('source-excerpt'), retainedGraphRefs);
+  const lexical = selectContextBriefProjectedLexicalHits(logical, selectedByLane.get('lexical-hit'));
+  const lexicalHits = (logical.graph.lexicalHits?.length ?? 0) - lexical.length;
   const durableDecisions = EffectArray.map(
     selectById(logical.durableDecisions, selectedByLane.get('durable-decision'), 'uri'),
     memory =>
@@ -1145,6 +1162,7 @@ function renderProjection(
     durableDecisions: logical.durableDecisions.length - durableDecisions.length,
     graphCards: logical.graph.cards.length - cards.length,
     graphContracts: logical.graph.contracts.length - contracts.length,
+    ...(lexicalHits === 0 ? {} : {lexicalHits}),
     ...(sourceExcerpts === 0 ? {} : {sourceExcerpts}),
     recommendedFollowUps: logical.recommendedFollowUps.length - recommendedFollowUps.length,
     stalenessAndConflicts: logical.stalenessAndConflicts.length - stalenessAndConflicts.length,
@@ -1195,6 +1213,7 @@ function renderProjection(
                 },
               }),
       contracts,
+      ...(lexical.length === 0 ? {} : {lexical}),
       ...(sources.length === 0 ? {} : {sources}),
     },
     mode: logical.mode,
@@ -1253,6 +1272,7 @@ function renderMinimumProjection(
     durableDecisions: logical.durableDecisions.length,
     graphCards: logical.graph.cards.length,
     graphContracts: logical.graph.contracts.length,
+    ...(logical.graph.lexicalHits === undefined ? {} : {lexicalHits: logical.graph.lexicalHits.length}),
     ...(sourceExcerpts === 0 ? {} : {sourceExcerpts}),
     recommendedFollowUps: logical.recommendedFollowUps.length - recommendedFollowUps.length,
     stalenessAndConflicts: logical.stalenessAndConflicts.length,
@@ -1394,6 +1414,7 @@ function projectionItems(
             : 0,
     })),
     ...contextBriefSourceProjectionItems(logical),
+    ...contextBriefLexicalProjectionItems(logical),
     ...EffectArray.map(logical.stalenessAndConflicts, issue => ({
       id: issue.id,
       lane: 'issue' as const,
@@ -1831,7 +1852,7 @@ function agentSemanticOptionalProjectionItems(
   });
 }
 function agentSemanticLaneLimit(lane: ProjectionLane): number {
-  if (lane === 'durable-decision' || lane === 'graph-card') return 2;
+  if (lane === 'durable-decision' || lane === 'graph-card' || lane === 'lexical-hit') return 2;
   return ['handoff', 'graph-contract', 'issue', 'follow-up', 'verified-procedure'].includes(lane) ? 1 : 0;
 }
 

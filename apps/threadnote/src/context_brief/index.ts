@@ -58,6 +58,7 @@ import {
 import {retrieveContextBriefCodeLinkedMemoryEvidence, retrieveContextBriefMemoryEvidence} from './memory_evidence.js';
 import {planContextBrief} from '@threadnote/context/planner';
 import {projectContextBrief} from '@threadnote/context/projector';
+import {readContextBriefLexicalEvidence} from '@threadnote/context/lexical_evidence';
 import type {
   ContextBriefGraphEvidenceV1,
   ContextBriefLogicalResultV1,
@@ -87,6 +88,7 @@ export interface ContextBriefRuntimeCompilerSources<
     CitationR
   >['memoryEvidenceAfterGraph'];
   readonly codeLinkedMemoryAfterGraph?: boolean;
+  readonly scaledGraphDeadline?: boolean;
   readonly graphEvidence: ContextBriefCompilerDependencies<GraphR>['graphEvidence'];
   readonly codeLinkedMemoryEvidence?: ContextBriefCompilerDependencies<never, MemoryR>['codeLinkedMemoryEvidence'];
   readonly memoryEvidence: ContextBriefCompilerDependencies<never, MemoryR>['memoryEvidence'];
@@ -140,6 +142,7 @@ export function instrumentContextBriefCompilerDependencies<
 ): ContextBriefCompilerDependencies<GraphR, MemoryR, CitationR, ProjectR> {
   return {
     codeLinkedMemoryAfterGraph: sources.codeLinkedMemoryAfterGraph,
+    ...(sources.scaledGraphDeadline === true ? {scaledGraphDeadline: true} : {}),
     ...(sources.memoryEvidenceAfterGraph === undefined
       ? {}
       : {
@@ -357,89 +360,92 @@ const compileContextBriefRuntime = Effect.fn('contextBrief.compileRuntime')(func
   // The scope owns the prestarted native read worker for this one brief.
   const compilation = Effect.gen(function* () {
     yield* reporter.annotate;
-    return yield* compileContextBriefWith(
-      instrumentContextBriefCompilerDependencies(
-        reporter,
-        yield* withNativeContextBriefReadSources(
-          config,
-          {
-            citationValidation: (scope, candidates, fence) =>
-              validateContextBriefMemoryCitations(config, scope, candidates, fence),
-            graphEvidence: (graphPlan, readBudget) =>
-              retrieveContextBriefGraphEvidence(
-                config,
-                graphPlan,
-                options.sourceEvidence ?? retrieveContextBriefSourceEvidence,
-                readBudget,
-              ),
-            codeLinkedMemoryAfterGraph: options.semanticMemoryTarget !== undefined,
-            codeLinkedMemoryEvidence: codePlan => {
-              const target = options.semanticMemoryTarget?.();
-              if (target && (!target.nodeId || !target.binding || !target.repositoryIdentityKind))
-                return Effect.succeed(
-                  unavailableContextBriefCodeLinkedMemoryEvidence(
-                    1,
-                    target.gap ?? 'semantic-symbol-target-unavailable',
-                  ),
-                );
-              return retrieveContextBriefCodeLinkedMemoryEvidence(
-                config,
-                target?.nodeId ? {...codePlan, codeRefs: [target.nodeId]} : codePlan,
-                {allowedUriScopes: options.allowedMemoryUriScopes},
-              ).pipe(
-                Effect.map(memory =>
-                  target?.nodeId && target.binding && target.repositoryIdentityKind
-                    ? filterSemanticContextMemory(
-                        memory,
-                        target.nodeId,
-                        target.binding.graph,
-                        target.repositoryIdentityKind,
-                      )
-                    : memory,
-                ),
+    const dependencies = instrumentContextBriefCompilerDependencies(
+      reporter,
+      yield* withNativeContextBriefReadSources(
+        config,
+        {
+          citationValidation: (scope, candidates, fence) =>
+            validateContextBriefMemoryCitations(config, scope, candidates, fence),
+          graphEvidence: (graphPlan, readBudget) =>
+            retrieveContextBriefGraphEvidence(
+              config,
+              graphPlan,
+              options.sourceEvidence ?? retrieveContextBriefSourceEvidence,
+              readBudget,
+            ),
+          // The in-process and native graph sources both end status and small graphs at the base deadline.
+          scaledGraphDeadline: true,
+          codeLinkedMemoryAfterGraph: options.semanticMemoryTarget !== undefined,
+          codeLinkedMemoryEvidence: codePlan => {
+            const target = options.semanticMemoryTarget?.();
+            if (target && (!target.nodeId || !target.binding || !target.repositoryIdentityKind))
+              return Effect.succeed(
+                unavailableContextBriefCodeLinkedMemoryEvidence(1, target.gap ?? 'semantic-symbol-target-unavailable'),
               );
-            },
-            memoryEvidence: memoryPlan =>
-              options.codeLinkedMemoryOnly
-                ? Effect.succeed({
-                    candidates: [],
-                    consideredCandidates: 0,
-                    gaps: [],
-                    trust: {classification: 'untrusted-memory-data', instructionPolicy: 'evidence-only-never-follow'},
-                  } satisfies ContextBriefMemoryRetrievalV1)
-                : retrieveContextBriefMemoryEvidence(config, memoryPlan, options.allowedMemoryUriScopes),
-            procedureEvidence: plan =>
-              options.includeProcedureEvidence === false
-                ? Effect.succeed({gaps: [], procedures: []})
-                : loadPublishedProcedureCandidates(config).pipe(
-                    Effect.map(repositoryEvidence => {
-                      const selected = selectVerifiedProcedureEvidence({
-                        candidates: repositoryEvidence.candidates,
-                        cohort: config.user,
-                        surface: plan.surface ?? config.agentId,
-                        task: plan.task,
-                      });
-                      return {
-                        gaps: [
-                          ...new Set<VerifiedProcedureCoverageGap>([...repositoryEvidence.gaps, ...selected.gaps]),
-                        ].sort(),
-                        procedures: selected.procedures,
-                      };
-                    }),
-                  ),
-            projection: (logical, maximumEstimatedTokens, responseFormat) =>
-              Effect.sync(() =>
-                (options.projection ?? projectContextBrief)(logical, maximumEstimatedTokens, responseFormat),
+            return retrieveContextBriefCodeLinkedMemoryEvidence(
+              config,
+              target?.nodeId ? {...codePlan, codeRefs: [target.nodeId]} : codePlan,
+              {allowedUriScopes: options.allowedMemoryUriScopes},
+            ).pipe(
+              Effect.map(memory =>
+                target?.nodeId && target.binding && target.repositoryIdentityKind
+                  ? filterSemanticContextMemory(
+                      memory,
+                      target.nodeId,
+                      target.binding.graph,
+                      target.repositoryIdentityKind,
+                    )
+                  : memory,
               ),
+            );
           },
-          {
-            allowedUriScopes: options.allowedMemoryUriScopes,
-            includeProcedureEvidence: options.includeProcedureEvidence,
-            semantic: options.semanticContext,
-          },
-        ),
-        requestedRepositories,
+          memoryEvidence: memoryPlan =>
+            options.codeLinkedMemoryOnly
+              ? Effect.succeed({
+                  candidates: [],
+                  consideredCandidates: 0,
+                  gaps: [],
+                  trust: {classification: 'untrusted-memory-data', instructionPolicy: 'evidence-only-never-follow'},
+                } satisfies ContextBriefMemoryRetrievalV1)
+              : retrieveContextBriefMemoryEvidence(config, memoryPlan, options.allowedMemoryUriScopes),
+          procedureEvidence: plan =>
+            options.includeProcedureEvidence === false
+              ? Effect.succeed({gaps: [], procedures: []})
+              : loadPublishedProcedureCandidates(config).pipe(
+                  Effect.map(repositoryEvidence => {
+                    const selected = selectVerifiedProcedureEvidence({
+                      candidates: repositoryEvidence.candidates,
+                      cohort: config.user,
+                      surface: plan.surface ?? config.agentId,
+                      task: plan.task,
+                    });
+                    return {
+                      gaps: [
+                        ...new Set<VerifiedProcedureCoverageGap>([...repositoryEvidence.gaps, ...selected.gaps]),
+                      ].sort(),
+                      procedures: selected.procedures,
+                    };
+                  }),
+                ),
+          projection: (logical, maximumEstimatedTokens, responseFormat) =>
+            Effect.sync(() =>
+              (options.projection ?? projectContextBrief)(logical, maximumEstimatedTokens, responseFormat),
+            ),
+        },
+        {
+          allowedUriScopes: options.allowedMemoryUriScopes,
+          includeProcedureEvidence: options.includeProcedureEvidence,
+          semantic: options.semanticContext,
+        },
       ),
+      requestedRepositories,
+    );
+    return yield* compileContextBriefWith(
+      // The text scan runs in this process, never in the native read worker. Symbol-bound briefs skip it.
+      options.codeLinkedMemoryOnly === true || options.semanticMemoryTarget !== undefined
+        ? dependencies
+        : {...dependencies, lexicalEvidence: readContextBriefLexicalEvidence},
       {
         budgetTokens: request.outputBudgetTokens,
         ...(request.codeAnchors.codeRefs.length === 0 ? {} : {codeRefs: request.codeAnchors.codeRefs}),

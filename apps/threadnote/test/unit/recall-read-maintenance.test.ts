@@ -60,36 +60,75 @@ const assertPersistedBeforeWake = (f: Effect.Success<typeof fixture>, home: stri
     return demand?.revision;
   }).pipe(Effect.provideService(FileSystem.FileSystem, f.fs), Effect.provideService(Path.Path, f.path), Effect.orDie);
 
-effectIt.effect(
-  'retains the durable queue acknowledgement when its post-commit wake reaches the original100ms limit',
-  () =>
-    Effect.gen(function* () {
-      const f = yield* fixture;
-      const waking = yield* Deferred.make<void>();
-      let finalized = 0;
-      const started = yield* Clock.monotonicTimeNanos;
-      const reader = yield* deferRecallReadMaintenance(f.config, work).pipe(
-        Effect.provideService(RecallEmbeddingWakePort, home =>
-          assertPersistedBeforeWake(f, home).pipe(
-            Effect.andThen(Deferred.succeed(waking, undefined)),
-            Effect.andThen(Effect.never),
-            Effect.ensuring(
-              Effect.sync(() => {
-                finalized++;
-              }),
-            ),
+effectIt.effect('acknowledges durable acceptance without waiting for, or interrupting, its post-commit wake', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const waking = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let finalized = 0;
+    let completed = 0;
+    const started = yield* Clock.monotonicTimeNanos;
+    const reader = yield* deferRecallReadMaintenance(f.config, work).pipe(
+      Effect.provideService(RecallEmbeddingWakePort, home =>
+        assertPersistedBeforeWake(f, home).pipe(
+          Effect.andThen(Deferred.succeed(waking, undefined)),
+          // A wake slower than the reader budget, as under heavy host load.
+          Effect.andThen(Deferred.await(release)),
+          Effect.andThen(
+            Effect.sync(() => {
+              completed++;
+            }),
+          ),
+          Effect.ensuring(
+            Effect.sync(() => {
+              finalized++;
+            }),
           ),
         ),
-        Effect.forkScoped,
-      );
-      yield* Deferred.await(waking);
-      const revision = (yield* readRecallLexicalDemand(f.scope))?.revision;
-      yield* TestClock.adjust(100);
-      expect(yield* Fiber.join(reader)).toBe('queued');
-      expect((yield* readRecallLexicalDemand(f.scope))?.revision).toBe(revision);
-      expect(finalized).toBe(1);
-      expect((yield* Clock.monotonicTimeNanos) - started).toBe(100_000_000n);
-    }).pipe(provide),
+      ),
+      Effect.forkScoped,
+    );
+    yield* Deferred.await(waking);
+    const revision = (yield* readRecallLexicalDemand(f.scope))?.revision;
+    expect(yield* Fiber.join(reader)).toBe('queued');
+    expect((yield* Clock.monotonicTimeNanos) - started).toBe(0n);
+    yield* TestClock.adjust(100);
+    expect(finalized).toBe(0);
+    yield* Deferred.succeed(release, undefined);
+    yield* Effect.yieldNow;
+    expect(completed).toBe(1);
+    expect(finalized).toBe(1);
+    expect((yield* readRecallLexicalDemand(f.scope))?.revision).toBe(revision);
+  }).pipe(provide),
+);
+
+effectIt.effect('external cancellation during persistence stays interrupted and never wakes', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const writing = yield* Deferred.make<void>();
+    let wakes = 0;
+    const fs = FileSystem.FileSystem.of({
+      ...f.fs,
+      rename: (from, to) =>
+        to === f.state
+          ? Deferred.succeed(writing, undefined).pipe(Effect.andThen(Effect.never))
+          : f.fs.rename(from, to),
+    });
+    const reader = yield* deferRecallReadMaintenance(f.config, work).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(RecallEmbeddingWakePort, () =>
+        Effect.sync(() => {
+          wakes++;
+        }),
+      ),
+      Effect.forkScoped,
+    );
+    yield* Deferred.await(writing);
+    yield* Fiber.interrupt(reader);
+    const exit = yield* Fiber.await(reader);
+    expect(Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)).toBe(true);
+    expect(wakes).toBe(0);
+  }).pipe(provide),
 );
 
 for (const oldPending of [false, true]) {
@@ -155,36 +194,6 @@ effectIt.effect('a persistence failure remains unavailable and never wakes', () 
   }).pipe(provide),
 );
 
-effectIt.effect('external cancellation stays interrupted after durable acceptance and finalizes its wake', () =>
-  Effect.gen(function* () {
-    const f = yield* fixture;
-    const waking = yield* Deferred.make<void>();
-    let finalized = 0;
-    const reader = yield* deferRecallReadMaintenance(f.config, work).pipe(
-      Effect.provideService(RecallEmbeddingWakePort, home =>
-        assertPersistedBeforeWake(f, home).pipe(
-          Effect.andThen(Deferred.succeed(waking, undefined)),
-          Effect.andThen(Effect.never),
-          Effect.ensuring(
-            Effect.sync(() => {
-              finalized++;
-            }),
-          ),
-        ),
-      ),
-      Effect.forkScoped,
-    );
-    yield* Deferred.await(waking);
-    const revision = (yield* readRecallLexicalDemand(f.scope))?.revision;
-    yield* Fiber.interrupt(reader);
-    const exit = yield* Fiber.await(reader);
-    expect(Exit.isFailure(exit)).toBe(true);
-    if (Exit.isFailure(exit)) expect(Cause.hasInterrupts(exit.cause)).toBe(true);
-    expect(finalized).toBe(1);
-    expect((yield* readRecallLexicalDemand(f.scope))?.revision).toBe(revision);
-  }).pipe(provide),
-);
-
 effectIt.effect('recent completed synchronization remains current without another wake', () =>
   Effect.gen(function* () {
     const f = yield* fixture;
@@ -206,13 +215,14 @@ effectIt.effect('recent completed synchronization remains current without anothe
 
 fcEffectProp(
   effectIt,
-  'durable acknowledgement survives every remaining wake window without resetting the100ms budget',
+  'durable acknowledgement returns at commit within the100ms budget while its wake continues',
   [fc.integer({min: 1, max: 99})],
   ([persistenceMilliseconds]) =>
     Effect.gen(function* () {
       const f = yield* fixture;
       const writing = yield* Deferred.make<void>();
       const waking = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
       const fs = FileSystem.FileSystem.of({
         ...f.fs,
         rename: (from, to) =>
@@ -229,7 +239,7 @@ fcEffectProp(
         Effect.provideService(RecallEmbeddingWakePort, home =>
           assertPersistedBeforeWake(f, home).pipe(
             Effect.andThen(Deferred.succeed(waking, undefined)),
-            Effect.andThen(Effect.never),
+            Effect.andThen(Deferred.await(release)),
           ),
         ),
         Effect.forkScoped,
@@ -237,10 +247,10 @@ fcEffectProp(
       yield* Deferred.await(writing);
       yield* TestClock.adjust(persistenceMilliseconds);
       yield* Deferred.await(waking);
-      yield* TestClock.adjust(100 - persistenceMilliseconds);
       expect(yield* Fiber.join(reader)).toBe('queued');
-      expect((yield* Clock.monotonicTimeNanos) - started).toBe(100_000_000n);
+      expect((yield* Clock.monotonicTimeNanos) - started).toBe(BigInt(persistenceMilliseconds) * 1_000_000n);
       expect((yield* readRecallLexicalDemand(f.scope))?.revision).toBeDefined();
+      yield* Deferred.succeed(release, undefined);
     }).pipe(provide),
   {fastCheck: {numRuns: 8}},
 );

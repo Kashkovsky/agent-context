@@ -141,6 +141,11 @@ describe('current graph admission freshness', () => {
             yield* fs.writeFileString(path.join(repo, 'src/included.ts'), 'export const includedSymbol = 3;\n');
           const indexed = yield* indexer.index({cwd: repo, threadnoteHome: home, ensureVectors: false});
           expect(indexed.snapshot.dirty).toBe(dirty);
+          // Above its file limit a status skips the worktree check: freshness is deferred, never current.
+          const status = (worktreeObservationFileLimit: number) =>
+            query.status(home, repo, {requestMaintenance: false, worktreeObservationFileLimit});
+          expect((yield* status(0)).freshness).toBe('deferred');
+          expect((yield* status(indexed.snapshot.fileCount)).freshness).toBe('current');
           if (!dirty) {
             const peer = path.join(root, 'peer');
             const restricted = path.join(root, 'restricted');

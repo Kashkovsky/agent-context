@@ -49,7 +49,7 @@ function codeGraphExtractorSetIdentityFromIdentities(
   const activeParsers = EffectArray.join([...cacheIdentities].sort(compareCodeUnits), '\n');
   const activeDerivations = EffectArray.join([...derivationIdentities].sort(compareCodeUnits), '\n');
   return sha256HexSync(
-    `${CODE_GRAPH_EXTRACTOR_SET_VERSION}\nactive-parser-packs:\n${activeParsers}\nactive-derivations:\n${activeDerivations}\nignore-policy:3\nresolution-context-policy:semantic-workspace-v1`,
+    `${CODE_GRAPH_EXTRACTOR_SET_VERSION}\nactive-parser-packs:\n${activeParsers}\nactive-derivations:\n${activeDerivations}\nignore-policy:3\nresolution-context-policy:semantic-workspace-v1\nfixture-lookup-scope:v1`,
   );
 }
 
