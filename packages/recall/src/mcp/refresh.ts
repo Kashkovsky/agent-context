@@ -1,7 +1,7 @@
 import {RECALL_INVENTORY_POLICY_CHANGED_REASON, RECALL_LOGICAL_SCOPE_CHANGED_REASON} from '../index/freshness.js';
 import {loadRecallVectorAuthorizationKey} from '../vector/preparation-identity.js';
 import * as EffectString from 'effect/String';
-import {Cause, Effect, Option, Schedule, Schema} from 'effect';
+import {Cause, Clock, Effect, Option, Schema} from 'effect';
 import {
   consumeResourceRecallInvalidationReceipt,
   type ResourceRecallInvalidationReceipt,
@@ -21,6 +21,7 @@ import {
 } from '../index.js';
 import {hasReadCleanupUnconfirmed} from '@threadnote/platform/read_deadline';
 import {emitRecallDiagnostic} from '../diagnostics.js';
+import {requestRecallLexicalRefresh} from '../background/lexical-demand.js';
 
 interface McpRecallRefreshConfig {
   readonly account: string;
@@ -147,7 +148,7 @@ export const refreshRecallDerivedIndexesFromSelection = Effect.fn('recall.refres
           );
     // Complete lexical freshness before deciding whether any vector caller needs candidate data.
     if (onStage) yield* onStage('lexical');
-    yield* refreshRecallLexicalIndex(config, forceRefresh, true);
+    yield* refreshRecallLexicalIndexAfterRaces(config, forceRefresh, true);
     if (onStage) yield* onStage('recall-demand');
     return yield* Effect.gen(function* () {
       const selection = yield* readModelSelection(config.agentContextHome);
@@ -203,16 +204,27 @@ export const refreshRecallDerivedIndexesAfterCanonicalMutation = Effect.fn(
   onStage?: (stage: 'lexical' | 'recall-demand') => Effect.Effect<void>,
 ) {
   const outcome = yield* refreshRecallDerivedIndexesFromSelection(config, invalidatedUris, receipt, onStage).pipe(
-    // Concurrent memory changes outlasted the retries. The commit is durable and the next refresh picks it up, so
-    // this is not a repair case.
+    // Concurrent memory changes outlasted the retries. The commit is durable; queue durable lexical demand so the
+    // background worker adds it. This is not a repair case.
     Effect.catchIf(
       error => Schema.is(RecallIndexSourceChanged)(error),
       () =>
-        Effect.succeed({
-          state: 'deferred' as const,
-          repair:
-            'Recall indexes are catching up with concurrent memory changes; background synchronization adds this memory.',
-        }),
+        requestRecallLexicalRefresh({...config, includeInactive: false}).pipe(
+          Effect.timeout('1 second'),
+          Effect.as({
+            state: 'deferred' as const,
+            repair: 'Recall indexes are catching up with concurrent memory changes; queued a background refresh.',
+          }),
+          Effect.catchCauseIf(
+            cause => !Cause.hasInterrupts(cause),
+            () =>
+              Effect.succeed({
+                state: 'deferred' as const,
+                repair:
+                  'Recall indexes are catching up with concurrent memory changes; the next recall refreshes them.',
+              }),
+          ),
+        ),
     ),
     Effect.catchCauseIf(
       cause => !Cause.hasInterrupts(cause),
@@ -256,17 +268,35 @@ const refreshRecallLexicalIndex = Effect.fn('recall.refreshDerivedLexicalIndex')
     forceRefresh,
     includeInactive: false,
     ...(metadataOnly ? {memoryIds: []} : {}),
-  }).pipe(
-    // Another writer or the sync worker changed canonical memories during this build. That is a race, not damage:
-    // rebuild from the new cut a few times before reporting the refresh as deferred.
-    Effect.retry({
-      times: LEXICAL_SOURCE_CHANGE_RETRIES,
-      schedule: Schedule.exponential(25),
-      while: error => Schema.is(RecallIndexSourceChanged)(error),
-    }),
-  );
+  });
 });
+/** Retries only fast supersession: a lock wait also surfaces as this error and must not be repeated. */
 const LEXICAL_SOURCE_CHANGE_RETRIES = 4;
+const LEXICAL_SOURCE_CHANGE_RETRY_WINDOW_MILLISECONDS = 2_000;
+const refreshRecallLexicalIndexAfterRaces = Effect.fn('recall.refreshDerivedLexicalIndexAfterRaces')(function* (
+  config: McpRecallRefreshConfig,
+  forceRefresh: boolean,
+  metadataOnly: boolean,
+) {
+  const started = yield* Clock.currentTimeMillis;
+  // Another writer or the sync worker changed canonical memories during this build. That is a race, not damage:
+  // rebuild from the new cut a few times, but only while the failures are quick.
+  const attempt = (retry: number): ReturnType<typeof refreshRecallLexicalIndex> =>
+    refreshRecallLexicalIndex(config, forceRefresh, metadataOnly).pipe(
+      Effect.catchIf(
+        error => Schema.is(RecallIndexSourceChanged)(error),
+        error =>
+          Effect.gen(function* () {
+            const elapsed = (yield* Clock.currentTimeMillis) - started;
+            if (retry >= LEXICAL_SOURCE_CHANGE_RETRIES || elapsed >= LEXICAL_SOURCE_CHANGE_RETRY_WINDOW_MILLISECONDS)
+              return yield* error;
+            yield* Effect.sleep(25 * 2 ** retry);
+            return yield* attempt(retry + 1);
+          }),
+      ),
+    );
+  return yield* attempt(0);
+});
 
 export function lexicalRefreshDisposition(status: RecallIndexStatus): 'current' | 'refreshable' | 'unsafe' {
   if (status.ready && status.generation) return 'current';
