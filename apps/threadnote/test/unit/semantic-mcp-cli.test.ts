@@ -54,6 +54,7 @@ import {SystemInfo} from '@threadnote/platform/system';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {compileContextBrief, compileSemanticContextKnowledge} from '../../src/context_brief/index.js';
 import {runSemanticAgentQueryWith, type SemanticAgentQueryHost} from '../../src/semantic/agent_queries.js';
+import {formatSemanticAgentQuery, formatSemanticAgentView} from '../../src/semantic/agent_text.js';
 import {semanticHostProfileName} from '../../src/semantic/host_profile.js';
 import {LspFault} from '../../src/semantic/lsp_transport.js';
 import type {SemanticContextKnowledgeV1} from '@threadnote/context/types';
@@ -1430,12 +1431,53 @@ describe('semantic capability discovery', () => {
       const canonical = JSON.parse(cli.output);
       const agent = yield* registry.invokeTool('semantic_query', {request}).pipe(provideTestLayer(ApplicationLayer));
       expect(agent.structuredContent).toBeUndefined();
-      expect(agent.content).toEqual([{type: 'text', text: JSON.stringify(canonical)}]);
+      expect(agent.content).toEqual([{type: 'text', text: formatSemanticAgentQuery(canonical)}]);
       const dual = yield* registry
         .invokeTool('semantic_query', {request, responseFormat: 'dual'})
         .pipe(provideTestLayer(ApplicationLayer));
       expect(dual.content).toEqual(agent.content);
       expect(dual.structuredContent).toEqual(canonical);
+    }),
+  );
+  effectIt.effect('semantic status inspects the current folder when the request omits callerCwd', () =>
+    Effect.gen(function* () {
+      for (const stdin of ['', JSON.stringify({version: 1})]) {
+        const cli = yield* captureConsole(
+          Command.runWith(threadnoteCommand, {version: 'test'})(['semantic', 'status', '--json']),
+        ).pipe(
+          provideTestLayer(Stdio.layerTest({stdin: Stream.make(new TextEncoder().encode(stdin))})),
+          provideTestLayer(ApplicationLayer),
+        );
+        expect(JSON.parse(cli.output)).toMatchObject({version: 1, action: 'status'});
+        expect(JSON.parse(cli.output).state).not.toBe('invalid-request');
+      }
+      // Malformed input is still the caller's error, never a silent inspection of the current folder.
+      const malformed = yield* captureConsole(
+        Command.runWith(threadnoteCommand, {version: 'test'})(['semantic', 'status', '--json']),
+      ).pipe(
+        provideTestLayer(Stdio.layerTest({stdin: Stream.make(new TextEncoder().encode('{not json'))})),
+        provideTestLayer(ApplicationLayer),
+      );
+      expect(JSON.parse(malformed.output)).toMatchObject({action: 'status', state: 'invalid-request'});
+    }),
+  );
+  effectIt.effect('every semantic command has its own help description', () =>
+    Effect.gen(function* () {
+      const help = yield* captureConsole(
+        Command.runWith(threadnoteCommand, {version: 'test'})(['semantic', '--help']),
+      ).pipe(provideTestLayer(ApplicationLayer));
+      const lines = EffectArray.filter(
+        EffectString.split('\n')(help.output),
+        line => EffectString.startsWith('  ')(line) && !EffectString.startsWith('  -')(line),
+      );
+      const rows = EffectArray.flatMap(lines, line => {
+        const match = /^ {2}([a-z]+) {2,}(\S.*)$/u.exec(line);
+        return match === null ? [] : [[match[1], match[2]] as const];
+      });
+      const names = EffectArray.map(rows, ([name]) => name);
+      for (const name of ['setup', 'doctor', 'status', 'disable', 'import', 'capabilities', 'query', 'change', 'view'])
+        expect(names).toContain(name);
+      expect(new Set(EffectArray.map(rows, ([, description]) => description)).size).toBe(rows.length);
     }),
   );
   effectIt.effect('CLI and MCP share the owned-view lifecycle and reject malformed scope identically', () =>
@@ -1462,8 +1504,12 @@ describe('semantic capability discovery', () => {
       const result = yield* registry.invokeTool('semantic_view', {request}).pipe(provideTestLayer(ApplicationLayer));
       const canonical = JSON.parse(cli.output);
       expect(canonical).toMatchObject({version: 1, status: 'invalid-request', evidence: null});
-      expect(result.content).toEqual([{type: 'text', text: JSON.stringify(canonical)}]);
+      expect(result.content).toEqual([{type: 'text', text: formatSemanticAgentView(canonical)}]);
       expect(JSON.stringify(result)).not.toContain(request.handle.capability);
+      const dual = yield* registry
+        .invokeTool('semantic_view', {request, responseFormat: 'dual'})
+        .pipe(provideTestLayer(ApplicationLayer));
+      expect(dual.structuredContent).toEqual(canonical);
     }),
   );
   effectIt.effect('CLI and MCP change actions share strict refusal semantics without disclosing capabilities', () =>

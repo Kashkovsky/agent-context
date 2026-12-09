@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./agent_view_text": "./src/agent_view_text.ts",
     "./citation/capture": "./src/citation/capture.ts",
     "./citation_validation": "./src/citation_validation.ts",
     "./compiler": "./src/compiler.ts",
