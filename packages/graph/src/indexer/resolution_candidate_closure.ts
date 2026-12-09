@@ -1005,7 +1005,11 @@ function enrichPersistedTypeScriptReference(
               EffectArray.map(
                 terminalResolver.resolve(target) ?? [],
                 terminal =>
-                  `${target.lookupPrefix}path:${encodeURIComponent(terminal.path)}:name:${encodeURIComponent(terminal.name)}${target.lookupSuffix}`,
+                  `${target.lookupPrefix}path:${encodeURIComponent(terminal.path)}:${
+                    target.member === undefined
+                      ? `name:${encodeURIComponent(terminal.name)}`
+                      : `qualified:${encodeURIComponent(`${terminal.name}.${target.member}`)}`
+                  }${target.lookupSuffix}`,
               ),
             );
           }),
@@ -1139,19 +1143,27 @@ function parseTypeScriptPathNameLookupKey(value: string): readonly CodeGraphReus
 interface TypeScriptPathNameLookupTarget extends CodeGraphReusableReexportSeed {
   readonly lookupPrefix: string;
   readonly lookupSuffix: string;
+  /** For a dotted qualified key such as `outer.inner.Deep`, the path after the reexportable namespace `outer`. */
+  readonly member?: string;
 }
 
 function parseTypeScriptPathNameLookupTarget(value: string): readonly TypeScriptPathNameLookupTarget[] {
   const match =
-    /^typescript:((?:[^:]+:)?)path:([^:]+):name:([^:]+)(:(?:arity:\d+|implementation|merge-canonical))?$/.exec(value);
+    /^typescript:((?:[^:]+:)?)path:([^:]+):(name|qualified):([^:]+)(:(?:arity:\d+|implementation|merge-canonical))?$/.exec(
+      value,
+    );
   if (!match) return [];
   try {
+    const name = decodeURIComponent(match[4]);
+    const [head, ...rest] = Effect2.pipe(name, EffectString.split('.'));
+    // Only a dotted qualified key names a member of a reexportable namespace; other qualified keys are file-local.
+    if (match[3] === 'qualified' && (head === '' || rest.length === 0)) return [];
     return [
       {
         lookupPrefix: `typescript:${match[1]}`,
-        lookupSuffix: match[4] ?? '',
-        name: decodeURIComponent(match[3]),
+        lookupSuffix: match[5] ?? '',
         path: decodeURIComponent(match[2]),
+        ...(match[3] === 'qualified' ? {member: EffectArray.join(rest, '.'), name: head} : {name}),
       },
     ];
   } catch {

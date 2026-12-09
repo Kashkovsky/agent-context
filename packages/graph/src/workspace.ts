@@ -903,7 +903,7 @@ function attributeReference(
 
 function typeScriptLookupPath(key: string): string | undefined {
   const match =
-    /^typescript:(?:module:([^:]+)|path:([^:]+):(?:name|qualified):[^:]+(?::(?:arity:\d+|implementation|merge-canonical))?)$/u.exec(
+    /^typescript:(?:module:([^:]+)|path:([^:]+):(?:name|qualified|namespace-relative):[^:]+(?::(?:arity:\d+|implementation|merge-canonical))?)$/u.exec(
       key,
     );
   if (!match) return undefined;
