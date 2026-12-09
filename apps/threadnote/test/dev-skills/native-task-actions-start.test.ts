@@ -41,6 +41,7 @@ import {
   runNativeTaskStart,
 } from '../../src/workflow_automation/task_actions.js';
 import {runNativeTaskAuthoring} from '../../src/workflow_automation/task_authoring.js';
+import {inspectNativeNewPaths, inspectNativeSourcePaths} from '../../src/workflow_automation/authoring.js';
 import {readNativeTaskInstalledTarget} from '../../src/workflow_automation/task_admission.js';
 import {applyDevSkills, statusDevSkills} from '../../src/dev_skills/index.js';
 import {DevSkillsSource, loadDevSkillsBundleAt} from '../../src/dev_skills/manifest.js';
@@ -3787,6 +3788,31 @@ describe('native task actions', () => {
       }).pipe(Effect.result);
       expect(refusal).toMatchObject({failure: {code: expect.stringMatching(/^(?:wrong-checkout|binding-drift)$/u)}});
       expect(yield* f.fs.readFileString(f.statePath())).toBe(before);
+    }).pipe(run),
+  );
+  effectIt.effect('checks that compact newPaths are absent, canonical, and inside the checkout', () =>
+    Effect.gen(function* () {
+      const f = yield* nativeFixture();
+      const repo = yield* f.fs.realPath(f.repo);
+      const outside = yield* f.fs.makeTempDirectoryScoped({prefix: 'threadnote-new-path-outside-'});
+      yield* f.fs.makeDirectory(f.path.join(repo, 'docs'), {recursive: true});
+      yield* f.fs.writeFileString(f.path.join(repo, 'docs', 'taken.md'), 'taken\n');
+      yield* f.fs.symlink(outside, f.path.join(repo, 'linked'));
+      yield* f.fs.symlink(f.path.join(repo, 'docs', 'missing.md'), f.path.join(repo, 'dangling.md'));
+      yield* inspectNativeNewPaths(repo, ['docs/fresh.md', 'new-dir/deeper/fresh.md']);
+      const refusal = (paths: readonly string[]) =>
+        inspectNativeNewPaths(repo, paths).pipe(
+          Effect.flip,
+          Effect.map(error => ('code' in error ? error.code : undefined)),
+        );
+      expect(yield* refusal(['docs/taken.md'])).toBe('new-path-exists');
+      expect(yield* refusal(['dangling.md'])).toBe('new-path-exists');
+      expect(yield* refusal(['linked/fresh.md'])).toBe('invalid-scope');
+      expect(yield* refusal(['../fresh.md'])).toBe('invalid-scope');
+      expect(yield* refusal(['docs//fresh.md'])).toBe('invalid-scope');
+      const missing = yield* inspectNativeSourcePaths(repo, ['docs/fresh.md']).pipe(Effect.flip);
+      expect('code' in missing ? missing.code : undefined).toBe('source-path-unavailable');
+      expect(missing.message).toContain('newPaths');
     }).pipe(run),
   );
 });

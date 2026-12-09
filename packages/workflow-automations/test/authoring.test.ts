@@ -864,6 +864,26 @@ describe('native authoring documents', () => {
     expect(issueCodes(proseDiagram)).not.toContain('diagram-invalid');
   });
 
+  it('maps compact newPaths into the plan phase and refuses overlapping or repeated paths', () => {
+    const identity = {featureId: 'cache-refresh', project: 'threadnote'};
+    const projected = projectNativeCompactIntent(
+      compactInput({newPaths: ['docs/release-notes.md']}),
+      identity,
+      compactSource,
+    );
+    if (projected.status !== 'eligible' || projected.document.kind !== 'plan')
+      throw new Error('Expected compact plan.');
+    expect(projected.document.phases[0]).toMatchObject({
+      affectedPaths: ['src/cache.ts'],
+      newPaths: ['docs/release-notes.md'],
+    });
+    for (const newPaths of [['src/cache.ts'], ['docs/a.md', 'docs/a.md'], ['../escape.md'], ['/abs.md']])
+      expect(() => projectNativeCompactIntent(compactInput({newPaths}), identity, compactSource)).toThrow();
+    const omitted = projectNativeCompactIntent(compactInput(), identity, compactSource);
+    if (omitted.status !== 'eligible' || omitted.document.kind !== 'plan') throw new Error('Expected compact plan.');
+    expect(omitted.document.phases[0]?.newPaths).toEqual([]);
+  });
+
   it('projects one compact intent into the canonical plan and requires exact intent confirmation', () => {
     const result = projectNativeCompactIntent(
       compactInput(),
