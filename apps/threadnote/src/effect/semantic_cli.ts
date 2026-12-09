@@ -19,7 +19,7 @@ import {
   semanticReadinessLimits,
 } from '../semantic/agent_query_protocol.js';
 import {LspFault} from '../semantic/lsp_transport.js';
-import {Array as EffectArray, Console, Effect, Schema, Stdio, Stream} from 'effect';
+import {Array as EffectArray, Console, Effect, Schema, Stdio, Stream, String as EffectString} from 'effect';
 import {Command} from 'effect/cli';
 import {Identifier} from '@threadnote/semantic/contracts';
 import {
@@ -201,10 +201,11 @@ export function formatSemanticCapabilities(result: SemanticCapabilities): string
   );
 }
 
-export const readSemanticAgentQueryInputWithLimit = (maxBytes: number) =>
+/** `whenAbsent` answers a terminal or empty stdin; malformed, oversized or late input stays null. */
+export const readSemanticAgentQueryInputWithLimit = (maxBytes: number, whenAbsent: unknown = null) =>
   Effect.gen(function* () {
     // A terminal is not a request: answer at once instead of waiting for input that never comes.
-    if ((yield* SystemInfo).stdinIsTTY) return null;
+    if ((yield* SystemInfo).stdinIsTTY) return whenAbsent;
     const stdio = yield* Stdio.Stdio;
     const decoder = new TextDecoder('utf-8', {fatal: true});
     const raw = yield* stdio.stdin.pipe(
@@ -221,8 +222,10 @@ export const readSemanticAgentQueryInputWithLimit = (maxBytes: number) =>
           }),
       ),
     );
+    const text = raw.text + decoder.decode();
+    if (EffectString.trim(text) === '') return whenAbsent;
     return yield* Effect.try({
-      try: (): unknown => JSON.parse(raw.text + decoder.decode()),
+      try: (): unknown => JSON.parse(text),
       catch: () => LspFault.make({code: 'protocol'}),
     });
   }).pipe(
@@ -235,10 +238,10 @@ export const readSemanticAgentQueryInput = readSemanticAgentQueryInputWithLimit(
 
 /** Read-only inspection defaults to the current folder, so `semantic status` works with no stdin request. */
 const readSemanticInspectionInput = Effect.gen(function* () {
-  const input = yield* readSemanticAgentQueryInput;
   const callerCwd = (yield* SystemInfo).currentDirectory();
-  if (input === null) return {version: 1, callerCwd};
-  return typeof input === 'object' && !EffectArray.isArray(input) && !('callerCwd' in input)
+  // Only absent input means "this folder"; malformed input still reaches the doctor as an invalid request.
+  const input = yield* readSemanticAgentQueryInputWithLimit(65536, {version: 1, callerCwd});
+  return typeof input === 'object' && input !== null && !EffectArray.isArray(input) && !('callerCwd' in input)
     ? {...input, callerCwd}
     : input;
 });

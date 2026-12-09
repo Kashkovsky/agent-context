@@ -1445,6 +1445,14 @@ describe('semantic capability discovery', () => {
         expect(JSON.parse(cli.output)).toMatchObject({version: 1, action: 'status'});
         expect(JSON.parse(cli.output).state).not.toBe('invalid-request');
       }
+      // Malformed input is still the caller's error, never a silent inspection of the current folder.
+      const malformed = yield* captureConsole(
+        Command.runWith(threadnoteCommand, {version: 'test'})(['semantic', 'status', '--json']),
+      ).pipe(
+        provideTestLayer(Stdio.layerTest({stdin: Stream.make(new TextEncoder().encode('{not json'))})),
+        provideTestLayer(ApplicationLayer),
+      );
+      expect(JSON.parse(malformed.output)).toMatchObject({action: 'status', state: 'invalid-request'});
     }),
   );
   effectIt.effect('every semantic command has its own help description', () =>

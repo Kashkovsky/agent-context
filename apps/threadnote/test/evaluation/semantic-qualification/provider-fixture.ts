@@ -50,7 +50,8 @@ import {providerFixture} from '../../../../../tools/semantic/semantic_provider_f
 import {checkProbeDefinition, checkProbeReferences} from '../../../../../tools/semantic/semantic_probe_assertions.js';
 import {checkProposalStatusTransportParity} from './transport-oracle.js';
 import type {Client} from '@modelcontextprotocol/sdk/client/index.js';
-import {SemanticReadinessResult} from '../../../src/semantic/agent_query_protocol.js';
+import {SemanticAgentQueryResult, SemanticReadinessResult} from '../../../src/semantic/agent_query_protocol.js';
+import {formatSemanticAgentQuery} from '../../../src/semantic/agent_text.js';
 import {semanticAgentChangeLimits} from '../../../src/semantic/agent_change_protocol.js';
 import {semanticActionChoiceLimits} from '../../../src/semantic/action_choices.js';
 
@@ -981,7 +982,11 @@ export async function runProviderNavigation(
         mcp.content[0].type === 'text' &&
         typeof mcp.content[0].text === 'string',
     );
-    assert.deepEqual(JSON.parse(mcp.content[0].text), canonical, 'Compact MCP canonical parity');
+    assert.equal(
+      mcp.content[0].text,
+      formatSemanticAgentQuery(Schema.decodeUnknownSync(SemanticAgentQueryResult)(canonical)),
+      'Compact MCP agent text parity',
+    );
     assert.ok(
       operation === 'definition'
         ? checkProbeDefinition(sources, canonical.items, pathToFileURL(project).href)
@@ -1363,8 +1368,10 @@ export async function runProviderActionPreview(
         typeof response.content[0].text === 'string',
       'Canonical MCP action response',
     );
-    const value: unknown = JSON.parse(response.content[0].text);
-    assert.ok(isDeepStrictEqual(value, response.structuredContent), 'Complete MCP action compact/canonical parity');
+    // semantic_query text is compact agent lines; change tools still print the canonical JSON as text.
+    const value: unknown = response.structuredContent;
+    if (name !== 'semantic_query')
+      assert.ok(isDeepStrictEqual(JSON.parse(response.content[0].text), value), 'MCP action text/canonical parity');
     return value;
   };
   const record = {

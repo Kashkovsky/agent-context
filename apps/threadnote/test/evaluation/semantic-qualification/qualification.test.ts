@@ -1,3 +1,4 @@
+import {isJsonObject} from '@threadnote/platform/json';
 import {
   redactCapabilities,
   protocolCapabilities,
@@ -54,7 +55,15 @@ const ledger = Schema.decodeUnknownSync(Ledger)(
     readFileSync(new URL('../../../../../config/semantic-providers/qualification-lock.json', import.meta.url), 'utf8'),
   ),
 );
-const wrap = (value: unknown) => ({structuredContent: value, content: [{type: 'text', text: JSON.stringify(value)}]});
+const wrap = (value: unknown) => ({
+  structuredContent: value,
+  content: [
+    {
+      type: 'text',
+      text: isJsonObject(value) ? `SEMANTIC/1 ${String(value.status)}: ${String(value.reason)}` : '',
+    },
+  ],
+});
 describe('final combined qualification preparation', () => {
   it('owns an early shutdown rejection before delayed transport shutdown consumes the result', async () => {
     const result = settleProviderShutdown(Promise.reject(new Error('Unknown fixture coordinator proof')));
