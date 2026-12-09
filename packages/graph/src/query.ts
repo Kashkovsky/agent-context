@@ -1209,7 +1209,8 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
       allowedProvenances,
       // The default adjacency order ranks imports first. Impact ranks behavioral dependents
       // (subclasses, callers) first so a hub's import fan-in does not crowd them out of the limit.
-      ...(impact ? [undefined, IMPACT_BEHAVIORAL_RELATIONS] : []),
+      undefined,
+      impact ? IMPACT_BEHAVIORAL_RELATIONS : undefined,
     );
     if (yield* deadlineReached(deadline)) {
       timedOut = true;

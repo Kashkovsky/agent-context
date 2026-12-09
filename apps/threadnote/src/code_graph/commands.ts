@@ -34,6 +34,7 @@ import {
   type ObsoleteCodeGraphStoreInventory,
 } from '@threadnote/graph/maintenance';
 import {CodeGraphQueryService, observationFromCodeGraphStatus, renderCodeGraphResult} from '@threadnote/graph/query';
+import {neighborSeedNodeId} from '@threadnote/graph/query/selector';
 import {
   repositoryChangesSince,
   repositoryIdentityMatchesExpectation,
@@ -1278,28 +1279,24 @@ export const runCodeGraphInspect = Effect.fn('codeGraph.command.inspect')(functi
   ) {
     return yield* CodeGraphCommandError.make({message: '--cursor and --budget-tokens require --workset.'});
   }
-  if (
-    options.operation === 'query' &&
-    !Effect2.pipe(options.query, effectOptionalString =>
-      effectOptionalString == null ? undefined : Effect2.pipe(effectOptionalString, EffectString.trim),
-    )
-  ) {
-    return yield* CodeGraphCommandError.make({message: 'A graph query requires --query.'});
-  }
   const present = (value: string | undefined) =>
     value !== undefined && Effect2.pipe(value, EffectString.trim, EffectString.isNonEmpty);
+  if (options.operation === 'query' && !present(options.query))
+    return yield* CodeGraphCommandError.make({message: 'A graph query requires --query.'});
   if (options.operation === 'neighbors' && !present(options.nodeId) && !present(options.query))
     return yield* CodeGraphCommandError.make({message: 'graph neighbors requires --node-id or --query.'});
+  const seedNodeId =
+    options.operation === 'neighbors' ? neighborSeedNodeId(options.nodeId, options.query) : options.nodeId;
   // oxlint-disable-next-line effecttsgo/prefer-effect-string -- Keep optional-chain narrowing for the qualified node identifier.
-  const qualifiedTarget = options.nodeId?.startsWith('cgr_')
-    ? yield* resolveCodeGraphQualifiedRefTarget(config, options.nodeId, options.cwd, options.project)
+  const qualifiedTarget = seedNodeId?.startsWith('cgr_')
+    ? yield* resolveCodeGraphQualifiedRefTarget(config, seedNodeId, options.cwd, options.project)
     : undefined;
   const {relation: _relation, ...inspectOptions} = options;
-  const relationOptions = relationTypes === undefined ? inspectOptions : {...inspectOptions, relationTypes};
-  const effectiveOptions =
-    qualifiedTarget === undefined
-      ? relationOptions
-      : {...relationOptions, cwd: qualifiedTarget.cwd, nodeId: qualifiedTarget.nodeId};
+  const effectiveOptions = {
+    ...inspectOptions,
+    ...(relationTypes === undefined ? {} : {relationTypes}),
+    ...(qualifiedTarget === undefined ? {} : {cwd: qualifiedTarget.cwd, nodeId: qualifiedTarget.nodeId}),
+  };
   const service = yield* CodeGraphQueryService;
   const cwd = yield* commandCwd(effectiveOptions.cwd);
   const freshness = options.freshness ?? defaultCodeGraphCliFreshness(options.operation);

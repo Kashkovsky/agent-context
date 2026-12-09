@@ -25,6 +25,7 @@ import {
 } from '@threadnote/graph/query';
 import type {CodeGraphEdge, CodeGraphQueryNode, CodeGraphQueryResult} from '@threadnote/graph/types';
 import {neighborQueryFromSelector} from '../../src/query/neighbors.js';
+import {neighborSeedNodeId} from '../../src/query/selector.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
@@ -855,6 +856,12 @@ function referenceNeighborReachability(
 }
 
 describe('neighbors seed selection', () => {
+  it('routes a cgr_ query to the node ID only when no node ID is given', () => {
+    expect(neighborSeedNodeId(undefined, ' cgr_abc ')).toBe('cgr_abc');
+    expect(neighborSeedNodeId('cgs_x', 'cgr_abc')).toBe('cgs_x');
+    expect(neighborSeedNodeId(undefined, 'Widget')).toBeUndefined();
+  });
+
   const selectorStore = (exact: readonly CodeGraphQueryNode[], fuzzy: readonly CodeGraphQueryNode[]) => {
     const nodes = [...exact, ...fuzzy];
     return {

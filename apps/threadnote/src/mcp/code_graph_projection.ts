@@ -714,14 +714,9 @@ export function renderCodeGraphAgentResponse(value: unknown): string {
     const span = graphAgentRecord(node.span);
     const line = graphAgentNumber(span?.line);
     // Module nodes are named by their path; repeating it only spends the relationship budget.
-    const location =
-      path === undefined
-        ? ''
-        : path === name
-          ? line === undefined
-            ? ''
-            : `:${line}`
-          : ` — ${oneLine(path)}${line === undefined ? '' : `:${line}`}`;
+    const lineSuffix = line === undefined ? '' : `:${line}`;
+    const shownPath = path === undefined || path === name ? '' : ` — ${oneLine(path)}`;
+    const location = path === undefined ? '' : `${shownPath}${lineSuffix}`;
     lines.push(`${alias}. ${node.exported === true ? 'exported ' : ''}${kind} ${oneLine(name)}${location} — ${id}`);
     const signature = graphAgentString(node.signature);
     if (signature !== undefined) lines.push(`   Signature: ${oneLine(signature)}`);

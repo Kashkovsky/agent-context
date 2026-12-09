@@ -27,6 +27,7 @@ import {
 import type {CodeGraphQueryTelemetryObservation} from '@threadnote/graph/query/contract';
 import {CODE_GRAPH_DIAGRAM_TYPES} from '@threadnote/graph/query/diagram_contract';
 import {CODE_GRAPH_RELATIONS} from '@threadnote/graph/fact/validation';
+import {neighborSeedNodeId} from '@threadnote/graph/query/selector';
 import type {CodeGraphDiagramResources} from '../code_graph_diagram_resource.js';
 import {codeGraphDiagramMcpResponse, MCP_DIAGRAM_DEFAULT_TOKENS} from '../code_graph_diagram_projection.js';
 import type {CodeGraphProgress, CodeGraphQueryResult} from '@threadnote/graph/types';
@@ -660,14 +661,7 @@ export function registerCodeGraphTool(
         ) {
           return argumentError('inspect_code_graph cursor requires a named workset query.');
         }
-        // A neighbors query that is a repository-qualified handle selects that node exactly.
-        const seedNodeId =
-          operation === 'neighbors' &&
-          (nodeId === undefined || !Effect2.pipe(nodeId, EffectString.trim, EffectString.isNonEmpty)) &&
-          requestedQuery !== undefined &&
-          Effect2.pipe(requestedQuery, EffectString.startsWith('cgr_'))
-            ? requestedQuery
-            : nodeId;
+        const seedNodeId = operation === 'neighbors' ? neighborSeedNodeId(nodeId, requestedQuery) : nodeId;
         // oxlint-disable-next-line effecttsgo/prefer-effect-string -- Keep optional-chain narrowing for the qualified node identifier.
         const qualifiedTarget = seedNodeId?.startsWith('cgr_')
           ? yield* queryTelemetry.stage(
