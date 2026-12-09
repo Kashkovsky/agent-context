@@ -1,6 +1,7 @@
 import {Array as EffectArray, Option, Order} from 'effect';
 import * as Effect from 'effect';
 import {expect, it} from 'vitest';
+import {assessCodeGraphResolutionSymbolPublication} from '../../src/resolution/surface.js';
 import {
   enrichPersistedTypeScriptReexports,
   reusableReexportSeeds,
@@ -175,6 +176,20 @@ for (const typed of [false, true]) {
     expect(resolved([library, barrel, consumer], ['calls'], typed)).toEqual(['useApi calls run']);
   });
 }
+
+it('keeps non-exported namespace members local to their file for incremental closure', () => {
+  const file = sourceFile('src/local.ts', ['export namespace a { class Hidden { m() {} } export class X { n() {} } }']);
+  const [facts] = createResolutionAttributor([file])([extractFileFacts(file)]);
+  const published = Effect.pipe(
+    EffectArray.filter(facts.symbols, symbol => ['a.Hidden', 'a.Hidden.m', 'a.X.n'].includes(symbol.qualifiedName)),
+    EffectArray.map(symbol => [symbol.qualifiedName, assessCodeGraphResolutionSymbolPublication(symbol).gate]),
+  );
+  expect(published).toEqual([
+    ['a.Hidden', 'own-path-local'],
+    ['a.Hidden.m', 'own-path-local'],
+    ['a.X.n', 'own-path-local'],
+  ]);
+});
 
 it('rewrites a qualified namespace-member key through persisted reexports when the barrel is not re-extracted', () => {
   const barrel = sourceFile('src/barrel.ts', ["export {outer} from './lib';"]);
