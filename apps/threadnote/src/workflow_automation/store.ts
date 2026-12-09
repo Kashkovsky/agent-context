@@ -173,10 +173,20 @@ interface CorpusNativeOwners {
   readonly activeFamilies: ReadonlyMap<string, ReadonlySet<string>>;
   readonly knownFeatures: ReadonlySet<string>;
   readonly activeRunIds: ReadonlySet<string>;
+  /** Every verified run with its name family, close-out state and whether its delivery is proven on the primary. */
+  readonly runs: readonly CorpusNativeRun[];
   readonly workflows: {readonly main: number; readonly closed: number; readonly protected: number};
   readonly revision?: string;
   readonly complete: boolean;
   readonly reason?: string;
+}
+
+export interface CorpusNativeRun {
+  readonly runId: string;
+  readonly project: string;
+  readonly family?: string;
+  readonly closed: boolean;
+  readonly onPrimary: boolean;
 }
 
 interface CorpusNativeOwnerSummary {
@@ -625,6 +635,7 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
   const activeFamilies = new Map<string, Set<string>>();
   const knownFeatures = new Set<string>();
   const activeRunIds = new Set<string>();
+  const verifiedRuns: CorpusNativeRun[] = [];
   const workflows = {main: 0, closed: 0, protected: 0};
   const active = new Set(policy?.activeFeatures);
   const result = (reason?: string, revision?: string): CorpusNativeOwners => ({
@@ -637,6 +648,7 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
     activeFamilies,
     knownFeatures,
     activeRunIds,
+    runs: verifiedRuns,
     workflows,
     revision,
     complete: reason === undefined,
@@ -726,6 +738,13 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
       summary.delivery.length > 0 &&
       policy?.onPrimary !== undefined &&
       (yield* policy.onPrimary(summary.project, summary.delivery));
+    verifiedRuns.push({
+      runId,
+      project: summary.project,
+      family: summary.family,
+      closed: summary.closed,
+      onPrimary: onMain,
+    });
     if (!active.has(summary.feature) && !summary.pending && (summary.closed || onMain)) {
       if (summary.closed) workflows.closed++;
       else workflows.main++;
@@ -762,6 +781,42 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
   if (EffectArray.some(policy?.activeRunIds ?? [], runId => !activeRunIds.has(runId)))
     return result('active-native-run-missing');
   return result(undefined, sha256HexSync(JSON.stringify([names, EffectArray.map(initial, stat => stat?.signature)])));
+});
+
+/** A held lock refreshes its file at least every third of this window; an older lock file is abandoned. */
+const NATIVE_LOCK_STALE_MILLISECONDS = 300_000;
+
+/**
+ * Read-only activity evidence of one native run: the newest modification of its state, close-out and job files (each
+ * recorded step rewrites one of them), and whether a run, authoring, job or worker lock is still heartbeating.
+ */
+export const readNativeRunActivity = Effect.fn('workflowAutomation.runActivity')(function* (
+  config: RuntimeConfig,
+  runId: string,
+  now: number,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = yield* stateDirectory(config, false).pipe(Effect.orElseSucceed(() => undefined));
+  if (directory === undefined) return {lastProgressAt: undefined, locked: false};
+  const list = (folder: string) => fs.readDirectory(folder).pipe(Effect.orElseSucceed((): string[] => []));
+  const jobs = path.join(directory, 'jobs', runId);
+  const files = [
+    ...EffectArray.flatMap(yield* list(directory), name =>
+      EffectString.startsWith(runId + '.json')(name) ? [path.join(directory, name)] : [],
+    ),
+    ...EffectArray.map(yield* list(jobs), name => path.join(jobs, name)),
+  ];
+  let lastProgressAt: number | undefined;
+  let locked = false;
+  for (const file of files) {
+    const info = yield* fromPromise('workflowAutomation.runActivityStat', () => runtimeLstat(file)).pipe(Effect.option);
+    if (Option.isNone(info) || !info.value.isFile()) continue;
+    const modified = Number(info.value.mtimeNs / 1_000_000n);
+    if (EffectString.endsWith('.lock')(file)) locked ||= now - modified <= NATIVE_LOCK_STALE_MILLISECONDS;
+    else lastProgressAt = Math.max(lastProgressAt ?? modified, modified);
+  }
+  return {lastProgressAt, locked};
 });
 
 /** Pure storage representation used by mutation-free transaction admission. */
