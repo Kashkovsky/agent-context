@@ -49,25 +49,25 @@ selects the bundled TypeScript compiler, keeps the other saved providers and rep
 preview reports `profileChange` (`create`, `update` or `none`). A JSON command whose stdin is a terminal answers at once
 with `invalid-request` instead of waiting for input.
 
-`threadnote semantic setup --json` also accepts the inspection request plus a `profile` conforming to the existing private host
-profile schema: `version`, `enabled`, canonical `worktree` file URI and the host `catalog`. The catalog supplies exact local
-artifact paths and SHA-256 digests using the existing TypeScript, Python, Go, Rust or Java candidate contracts. The
-qualification basis is [the provider lock](../config/semantic-providers/qualification-lock.json); an upstream `latest`
-version is never selected. Only the TypeScript compiler is bundled with a release.
+`threadnote semantic setup --json` also accepts the inspection request plus a `profile` conforming to the existing
+private host profile schema: `version`, `enabled`, canonical `worktree` file URI and the host `catalog`. The catalog
+supplies exact local artifact paths and SHA-256 digests using the existing TypeScript, Python, Go or Rust candidate
+contracts (the schema also has a Java slot, which is deferred to 6.1). The qualification basis is [the provider
+lock](../config/semantic-providers/qualification-lock.json); an upstream `latest` version is never selected.
 
-Only TypeScript and JavaScript have a shipped setup path. Python, Go and Rust are experimental host candidates. A host
-profile accepts them only with the exact provider and SDK files whose SHA-256 digests are pinned in the release: gopls
-v0.24.0 with Go 1.27.3, rust-analyzer 0.3.3097 with Rust 1.99.1, and basedpyright 1.40.2 on Node 24.19.0. Threadnote does
-not download, bundle or build these files, and this guide gives no steps to get them. Python also needs at least one
-static environment metadata file (`threadnote-static-python-environment-v1`, Python 3.12.13) that no shipped command
-creates. When a provider is not configured, use the structural code graph and memory.
+Only the TypeScript compiler is bundled with a release, and only TypeScript and JavaScript have a shipped setup path.
+Python, Go and Rust are experimental. A host profile accepts them only with these exact files, pinned by SHA-256
+digest: gopls v0.24.0 with Go 1.27.3, rust-analyzer 0.3.3097 with Rust 1.99.1, and basedpyright 1.40.2 on Node 24.19.0.
+Threadnote does not download, bundle or build these files, and this guide does not tell you how to get them. A Python
+profile also needs at least one static environment metadata file for Python 3.12.13. No shipped command creates this
+file. Without a configured provider, use the structural code graph and memory.
 
-Java semantic analysis is deferred to Threadnote 6.1 and is not available to users in this release. A Java profile needs a pinned jdtls candidate and
-a prepared Java project model. Threadnote does not bundle jdtls, and `semantic import run` is the only path that can
-prepare the model, but it refuses until a qualified import contract exists (see [Local Java import
-policy](#local-java-import-policy)). Kotlin is not supported. For a Java or Kotlin request without a configured Java
-provider, `semantic capabilities`, `setup`, `doctor`, `status`, `semantic_readiness` and `semantic_query` all return
-the same reason and point to the structural code graph and memory, which work for both languages.
+Java semantic analysis is deferred to Threadnote 6.1. A Java profile needs a pinned jdtls candidate and a prepared Java
+project model. Threadnote does not bundle jdtls, and `semantic import run` is the only path that can prepare the model,
+but it refuses until a qualified import contract exists (see [Local Java import policy](#local-java-import-policy)).
+Kotlin is not supported. For a Java or Kotlin request without a configured Java provider, `semantic capabilities`,
+`setup`, `doctor`, `status`, `semantic_readiness` and `semantic_query` all return the same reason and point to the
+structural code graph and memory, which work for both languages.
 
 Private profile read/publication uses the existing native descriptor, ownership, identity and ACL boundary, available on
 the current Darwin arm64 candidate. This is not production qualification. Missing or unsupported ACL proof fails closed. Publication requires a canonical private
