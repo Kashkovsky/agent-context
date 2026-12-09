@@ -192,6 +192,9 @@ export function isNativeTypeScriptSource(path: string, backend = codeGraphTypeSc
 
 const nativeApiRequestMaximum = 60_000;
 const nativeApiCloseMaximum = 500;
+// After a kill the owner is only known gone once its drain is observed. A slow host can take longer than the close
+// budget to report it, and an unconfirmed owner disables native TypeScript for the rest of the process.
+const nativeApiKillConfirmMaximum = 5_000;
 const nativeApiSourceMaximum = 16 * 1_048_576;
 let unknownNativeApiOwner = false;
 /** True once an original native owner could not be proved gone; new sessions are refused for this process. */
@@ -1204,18 +1207,25 @@ export async function createNativeTypeScriptSession(
   const finish = (deadline: number): Promise<void> =>
     (finishing ??= (async () => {
       let killed = false,
-        drained = false;
+        drained = false,
+        confirmBy = deadline;
+      const kill = () => {
+        native.runtimeTerminateOwnedProviderTree(child.handle, 'kill');
+        killed = true;
+        confirmBy = Math.max(deadline, Date.now() + nativeApiKillConfirmMaximum);
+      };
       try {
         try {
           await nativeApiBounded(child.closeInput(), Math.max(0, deadline - Date.now() - 100));
         } catch {
-          native.runtimeTerminateOwnedProviderTree(child.handle, 'kill');
-          killed = true;
+          kill();
         }
         for (;;) {
           const state = native.runtimeObserveOwnedProviderTree(child.handle);
           drained = state.state === 'drained';
-          if (state.state === 'unknown' || Date.now() >= deadline) throw nativeApiError();
+          // Kill before the expiry check, so a stalled event loop still starts the confirmation window.
+          if (!drained && !killed && deadline - Date.now() <= 100) kill();
+          if (state.state === 'unknown' || Date.now() >= confirmBy) throw nativeApiError();
           if (state.state === 'drained') {
             await nativeApiBounded(output, Math.max(0, deadline - Date.now()));
             native.runtimeCloseOwnedProviderTree(child.handle);
@@ -1224,10 +1234,6 @@ export async function createNativeTypeScriptSession(
             if (state.leaderExitCode !== 0 || outputFailed || outputBytes !== (windows ? marker.byteLength : 0))
               throw nativeApiError('stdio');
             return;
-          }
-          if (!killed && deadline - Date.now() <= 100) {
-            native.runtimeTerminateOwnedProviderTree(child.handle, 'kill');
-            killed = true;
           }
           await Bun.sleep(5);
         }

@@ -4,6 +4,7 @@ export * from './writer-system/provider.js';
 import {readProcessResourceCounters, type ProcessResourceCounters} from './process-resources.js';
 export {
   processCpuObservation,
+  processResourceProbeTimeoutMilliseconds,
   type ProcessCpuObservation,
   type TimedProcessResourceCounters,
   type ProcessResourceCounters,
@@ -190,6 +191,10 @@ export function runtimeCurrentUserPrimaryGroup(): UserPrimaryGroup | undefined {
 /** Read-only presence probe; ownership and every real signal remain with the retained backend capability. */
 export function runtimeAssertProcessGroupExistsSync(processGroupId: number): void {
   process.kill(-processGroupId, 0);
+}
+/** Read-only presence probe for one process id; throws the kernel error when the process is gone or foreign. */
+export function runtimeAssertProcessExistsSync(processId: number): void {
+  process.kill(processId, 0);
 }
 export const {arch: runtimeArchitecture, platform: runtimePlatform} = process;
 

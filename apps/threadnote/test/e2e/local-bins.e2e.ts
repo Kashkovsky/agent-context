@@ -43,6 +43,7 @@ import {
 const nativeTypeScriptAbsent = nativeTypeScriptSourceModeRefused || nativeTypeScriptHostUnpinned;
 import * as Schema from 'effect/Schema';
 import {windowsCommandLauncherInvocation} from '@threadnote/testing/windows-command-launcher';
+import {slowPlatformTimeout} from '@threadnote/testing/slow-platform-timeout';
 import {BUILTIN_MODEL_MANIFESTS, CORE_EMBEDDING_MODEL_ID} from '@threadnote/inference/models/builtin';
 import {recallIndexDatabaseFilename} from '@threadnote/recall/index';
 import {recallLexicalDemandKey, RECALL_LEXICAL_DEMAND_DIRECTORY} from '@threadnote/recall/background/lexical-demand';
@@ -243,7 +244,7 @@ const coreEmbeddingManifest = EffectOption.getOrUndefined(
   EffectArray.findFirst(BUILTIN_MODEL_MANIFESTS, candidate => candidate.id === coreEmbeddingModelId),
 );
 const realModelTimeoutMs = 300_000;
-const coldGraphReadTimeoutMs = process.platform === 'win32' && process.arch === 'arm64' ? 60_000 : 25_000;
+const coldGraphReadTimeoutMs = slowPlatformTimeout(25_000);
 const cliOutputMaxBytes = 16 * 1024 * 1024;
 let home: string;
 let temporaryRoot: string;

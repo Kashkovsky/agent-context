@@ -2769,6 +2769,45 @@ effectIt.effect(
     }).pipe(TestClock.withLive, provideNative),
 );
 
+effectIt.effect('starts a compact task that only creates files and resumes it after the file exists', () =>
+  Effect.gen(function* () {
+    const f = yield* setup;
+    const intent = {
+      title: 'Add a fixture note',
+      currentBehavior: 'The fixture has no note file.',
+      desiredChange: 'The fixture ships a note file.',
+      affectedPaths: [],
+      newPaths: ['fixture-note.md'],
+      acceptanceCriterion: 'The note file exists.',
+      verification: 'Read the note file.',
+      eligibilityRationale: 'One behavior and one new file are explicit with no unresolved decision.',
+      eligibility: {status: 'eligible' as const},
+      review: {required: false, reason: 'Routine addition.'},
+    };
+    const start = () =>
+      runNativeTaskStart(f.config, {
+        callerCwd: f.repo,
+        featureName: 'Create only note',
+        installationTarget: 'codex',
+        intent,
+      }).pipe(Effect.provideService(SystemInfo, f.scoped));
+    const started = object(yield* start());
+    const runId = String(started.taskRef);
+    expect(started.status).not.toBe('needs-planning');
+    // The change creates the declared file, then the same start is retried.
+    yield* f.fs.writeFileString(f.path.join(f.repo, 'fixture-note.md'), 'note\n');
+    const retried = object(yield* start());
+    expect(retried.taskRef).toBe(runId);
+    const other = yield* runNativeTaskStart(f.config, {
+      callerCwd: f.repo,
+      featureName: 'Different create only note',
+      installationTarget: 'codex',
+      intent: {...intent, title: 'Add the same note again'},
+    }).pipe(Effect.provideService(SystemInfo, f.scoped), Effect.result);
+    expect(other).toMatchObject({failure: {code: 'new-path-exists'}});
+  }).pipe(TestClock.withLive, provideNative),
+);
+
 effectIt.effect('refreshes compact-origin source through the current task-view authoring continuation', () =>
   Effect.gen(function* () {
     const f = yield* setup;

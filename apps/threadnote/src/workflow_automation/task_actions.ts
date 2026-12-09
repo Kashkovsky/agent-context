@@ -589,7 +589,8 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
         };
       }
       const source = yield* inCallerCheckout(inspectNativeSourcePaths(checkout, request.intent.affectedPaths));
-      yield* inCallerCheckout(inspectNativeNewPaths(checkout, request.intent.newPaths ?? []));
+      // The saved run proves this start is a resume: the change may already have created a declared file.
+      yield* inCallerCheckout(inspectNativeNewPaths(checkout, request.intent.newPaths ?? [], true));
       const projected = projectNativeCompactIntent(request.intent, identity, source);
       if (projected.status !== 'eligible') return projected;
       yield* requireGraphScope(stored.state.generation, stored.state.profile, stored.state.team);
@@ -856,6 +857,8 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
           paths: request.intent.affectedPaths,
           ...(request.intent.newPaths === undefined ? {} : {newPaths: request.intent.newPaths}),
           literalOnly: true,
+          // A fresh start checked absence before the run existed; a retry or resume may find created files.
+          allowExistingNewPaths: true,
         });
         const sourceSnapshot = yield* Schema.decodeUnknownEffect(NativeCompactSourceSnapshotSchema)(
           inspected.source,

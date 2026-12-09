@@ -82,7 +82,7 @@ const idList = (min: number, max: number) => Schema.Array(portableId).check(Sche
 const revisionFile = Schema.Struct({path: relativePath, sha256: revision});
 const source = Schema.Struct({
   head: Schema.String.check(Schema.isPattern(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u)),
-  files: Schema.Array(revisionFile).check(Schema.isBetweenLength(1, 128)),
+  files: Schema.Array(revisionFile).check(Schema.isMaxLength(128)),
 });
 const evidenceReference = Schema.Struct({uri: memoryUri, memoryId, revision});
 const context = Schema.Struct({
@@ -239,9 +239,10 @@ const NativeCompactIntentInputSchema = Schema.Struct({
   title: boundedText(256, true, true),
   currentBehavior: prose,
   desiredChange: prose,
-  affectedPaths: Schema.Array(relativePath)
-    .check(Schema.isBetweenLength(1, 16))
-    .annotate({description: 'Existing repository files the change edits.'}),
+  affectedPaths: Schema.Array(relativePath).check(Schema.isMaxLength(16)).annotate({
+    description:
+      'Existing repository files the change edits. May be empty when newPaths lists every file the change creates.',
+  }),
   newPaths: Schema.optionalKey(
     Schema.Array(relativePath).check(Schema.isMaxLength(16)).annotate({
       description:
@@ -618,6 +619,8 @@ export function projectNativeCompactIntent(
   if (Effect.pipe(compact.currentBehavior, EffectString.trim) === Effect.pipe(compact.desiredChange, EffectString.trim))
     throw invalid('Compact intent must describe a desired change from the current behavior.');
   const newPaths = compact.newPaths ?? [];
+  if (compact.affectedPaths.length + newPaths.length === 0)
+    throw invalid('Compact intent must declare at least one path in affectedPaths or newPaths.');
   if (new Set([...compact.affectedPaths, ...newPaths]).size !== compact.affectedPaths.length + newPaths.length)
     throw invalid('Compact affectedPaths and newPaths must be unique and must not overlap.');
   const sourcePaths = EffectArray.map(sourceSnapshot.files, item => item.path);
@@ -1090,7 +1093,7 @@ export function validateNativeAuthoring(
           compactPhase?.dependsOn.length !== 0 ||
           compactPhase?.acceptance.length !== 1 ||
           !decoded.source ||
-          compactPhase?.affectedPaths.length === 0 ||
+          compactPhase?.affectedPaths.length + compactPhase?.newPaths.length === 0 ||
           compactPhase?.affectedPaths.length > 16
         )
           add(

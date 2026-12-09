@@ -179,7 +179,7 @@ const inspectSource = Effect.fn('workflowAutomation.authoring.inspectSource')(fu
   if (admitted) {
     // The admitted view records the checkout storage that the bound path names.
     const root = yield* (yield* FileSystem.FileSystem).realPath(repo);
-    if (admitted.repo !== root || paths.length < 1 || paths.length > 128 || new Set(paths).size !== paths.length)
+    if (admitted.repo !== root || paths.length > 128 || new Set(paths).size !== paths.length)
       return yield* fail('invalid-scope', 'Admitted source view differs from the original bound source scope.');
     const files = [] as {path: string; sha256: string}[];
     for (const relative of paths) {
@@ -191,8 +191,8 @@ const inspectSource = Effect.fn('workflowAutomation.authoring.inspectSource')(fu
   }
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  if (paths.length < 1 || paths.length > 128 || new Set(paths).size !== paths.length)
-    return yield* fail('invalid-scope', 'Inspect between1and128unique existing relative source files.');
+  if (paths.length > 128 || new Set(paths).size !== paths.length)
+    return yield* fail('invalid-scope', 'Inspect at most 128 unique existing relative source files.');
   const root = yield* fs.realPath(repo);
   const files: {path: string; sha256: string}[] = [];
   for (const [index, relative] of paths.entries()) {
@@ -239,6 +239,7 @@ const inspectSource = Effect.fn('workflowAutomation.authoring.inspectSource')(fu
 export const inspectNativeNewPaths = Effect.fn('workflowAutomation.authoring.inspectNewPaths')(function* (
   repo: string,
   newPaths: readonly string[],
+  allowExisting = false,
 ) {
   if (newPaths.length === 0) return;
   const fs = yield* FileSystem.FileSystem;
@@ -263,8 +264,13 @@ export const inspectNativeNewPaths = Effect.fn('workflowAutomation.authoring.ins
       Effect.as(true),
       Effect.orElseSucceed(() => false),
     );
+    // A resumed task may find the change already created the declared file; a link is never a created file.
+    if (allowExisting && linked)
+      return yield* fail('invalid-scope', `newPaths ${relative}: must not be a symbolic link.`);
+    if (allowExisting && (yield* fs.stat(target).pipe(Effect.orElseSucceed(() => undefined)))?.type === 'Directory')
+      return yield* fail('invalid-scope', `newPaths ${relative}: must be a file, not a directory.`);
     const present = linked || (yield* fs.exists(target).pipe(Effect.orElseSucceed(() => true)));
-    if (present)
+    if (present && !allowExisting)
       return yield* fail(
         'new-path-exists',
         `newPaths ${relative}: file already exists. List existing files in affectedPaths instead.`,
@@ -463,7 +469,11 @@ export const runNativeAuthoring = <R>(
       if (!request.literalOnly) yield* call(base('graph-ready'));
       // currentBinding validation above admits this exact checkout.
       const journal = yield* withWorkflowLock(config, state.bindingId, inspectWorkflowJournal(config, state.bindingId));
-      yield* inspectNativeNewPaths(journal.state.binding.repo, request.newPaths ?? []);
+      yield* inspectNativeNewPaths(
+        journal.state.binding.repo,
+        request.newPaths ?? [],
+        request.allowExistingNewPaths === true,
+      );
       return {
         source: yield* inspectSource(journal.state.binding.repo, request.paths),
         discovery: request.literalOnly ? 'exact-literals' : 'ready-graph',
