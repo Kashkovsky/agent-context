@@ -34,7 +34,6 @@ export interface CodeGraphEtaTracker {
 
 interface CodeGraphEtaPublished {
   readonly atMilliseconds: number;
-  readonly phase: CodeGraphEtaPhase;
   readonly remainingMilliseconds: number;
 }
 
@@ -225,7 +224,7 @@ export function observeCodeGraphEta(
   const {disagreed, observation} = computeCodeGraphEta(tracker, now);
   return {
     ...observation,
-    tracker: commitPublishedEta(tracker, observation.estimate, measurement.value.phase, now, disagreed),
+    tracker: commitPublishedEta(tracker, observation.estimate, now, disagreed),
   };
 }
 
@@ -288,19 +287,20 @@ function stabilizedRemaining(
   const published = Option.getOrUndefined(tracker.published);
   if (!published) return {disagreed: false, remaining: raw};
   const expected = Math.max(0, published.remainingMilliseconds - Math.max(0, now - published.atMilliseconds));
+  // An exhausted countdown means the phase ran past its estimate, so the new rate is the better guide.
+  if (expected <= 0) return {disagreed: false, remaining: raw};
   const adopt = tracker.disagreementStreak + 1 >= ETA_DISAGREEMENT_ADOPTION_STREAK;
   const ratio = Math.max(raw, expected) / Math.max(1, Math.min(raw, expected));
-  if (expected > 0 && ratio <= ETA_AGREEMENT_RATIO) {
+  if (ratio <= ETA_AGREEMENT_RATIO) {
     return {disagreed: false, remaining: roundUpToSecond(expected + (raw - expected) * ETA_SMOOTHING_WEIGHT)};
   }
   if (adopt) return {disagreed: false, remaining: raw};
-  return {disagreed: true, remaining: expected > 0 ? roundUpToSecond(expected) : undefined};
+  return {disagreed: true, remaining: roundUpToSecond(expected)};
 }
 
 function commitPublishedEta(
   tracker: CodeGraphEtaTracker,
   estimate: Option.Option<CodeGraphEtaEstimate>,
-  phase: CodeGraphEtaPhase,
   now: number,
   disagreed: boolean,
 ): CodeGraphEtaTracker {
@@ -311,7 +311,7 @@ function commitPublishedEta(
   return {
     ...tracker,
     disagreementStreak,
-    published: Option.some({atMilliseconds: now, phase, remainingMilliseconds: estimate.value.remainingMilliseconds}),
+    published: Option.some({atMilliseconds: now, remainingMilliseconds: estimate.value.remainingMilliseconds}),
   };
 }
 
