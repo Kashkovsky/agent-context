@@ -1223,6 +1223,8 @@ export async function createNativeTypeScriptSession(
         for (;;) {
           const state = native.runtimeObserveOwnedProviderTree(child.handle);
           drained = state.state === 'drained';
+          // Kill before the expiry check, so a stalled event loop still starts the confirmation window.
+          if (!drained && !killed && deadline - Date.now() <= 100) kill();
           if (state.state === 'unknown' || Date.now() >= confirmBy) throw nativeApiError();
           if (state.state === 'drained') {
             await nativeApiBounded(output, Math.max(0, deadline - Date.now()));
@@ -1233,7 +1235,6 @@ export async function createNativeTypeScriptSession(
               throw nativeApiError('stdio');
             return;
           }
-          if (!killed && deadline - Date.now() <= 100) kill();
           await Bun.sleep(5);
         }
       } catch {

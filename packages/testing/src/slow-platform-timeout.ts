@@ -3,7 +3,7 @@
  * same native-process, compile and SQLite work. Scale a test budget that was set for a fast host by one shared
  * factor instead of per-test platform constants.
  */
-export const slowPlatformTimeoutMultiplier =
+const slowPlatformTimeoutMultiplier =
   process.platform === 'win32' || (process.platform === 'darwin' && process.arch === 'x64') ? 3 : 1;
 
 export function slowPlatformTimeout(milliseconds: number): number {
