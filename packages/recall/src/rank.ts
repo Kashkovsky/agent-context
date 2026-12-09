@@ -2,7 +2,9 @@ import {Array as EffectArray} from 'effect';
 import type {ExternalResourceMetadata} from '@threadnote/store/external-resource';
 import type {MemoryAuthority, MemoryRelation, MemoryTrust} from '@threadnote/memory/document';
 import {stripGeneratedMemoryHygieneSources} from '@threadnote/memory/hygiene/provenance';
+import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {stripFragment} from '@threadnote/platform/string-boundaries';
 import type {MemoryKind, MemoryStatus} from '@threadnote/memory/types';
 import {hasExactCasedCodeIdentifierMatch} from './identifier.js';
 import {recallRankCandidateIsEligible, type RecallEligibilityPolicy} from './eligibility.js';
@@ -72,6 +74,8 @@ export interface RecallRankContext {
   readonly protectedUris?: readonly string[];
   readonly queryVariants?: readonly string[];
   readonly seedUris?: readonly string[];
+  /** Supersedes edges from current, eligible active memories, proved by the authorized link index. */
+  readonly supersedesEdges?: readonly RecallSupersedesEdge[];
   readonly workspaceBranch?: string;
   readonly workspaceScope?: string;
 }
@@ -302,7 +306,11 @@ export function rankRecallCandidates(
           __effectArrayIndex in candidates && recallRankCandidateIsEligible(eligibility, candidate),
       )
     : candidates;
-  const logicalCandidates = deduplicateLogicalRecallCandidates(eligibleCandidates);
+  const logicalCandidates = markSupersededRecallCandidates(
+    deduplicateLogicalRecallCandidates(eligibleCandidates),
+    context.supersedesEdges,
+    context.now ?? DETERMINISTIC_DEFAULT_NOW,
+  );
   const queryTermVariants = [
     tokenize(query),
     ...EffectOption.getOrElse(
@@ -574,6 +582,60 @@ export function originalQueryRequestsRecency(originalQuery: string): boolean {
         return !EffectArray.some(precedingTerms, preceding => RECENCY_INTENT_NEGATION_TERMS.has(preceding));
       });
     },
+  );
+}
+
+/** A supersedes edge between two memory IDs, proved by the authorized link index. */
+export interface RecallSupersedesEdge {
+  readonly sourceMemoryId: string;
+  readonly targetMemoryId: string;
+}
+
+/**
+ * An active memory that another current, eligible active memory supersedes is superseded history. Ranking then
+ * treats it like a memory with superseded status: hidden by default, kept with includeInactive, and still readable by
+ * URI. Edges come from the authorized link index and from the relations of the candidates themselves. A mutual pair
+ * is malformed lineage, so neither side hides the other.
+ */
+export function markSupersededRecallCandidates(
+  candidates: readonly RecallCandidate[],
+  indexedEdges: readonly RecallSupersedesEdge[] = [],
+  now: Date = DETERMINISTIC_DEFAULT_NOW,
+): readonly RecallCandidate[] {
+  const isActive = (candidate: RecallCandidate) => (candidate.status ?? 'active') === 'active';
+  const keyOf = (candidate: RecallCandidate) => candidate.memoryId ?? stripFragment(candidate.uri);
+  const keyByUri = new Map<string, string>();
+  for (const candidate of candidates)
+    for (const uri of [candidate.uri, ...(candidate.equivalentUris ?? [])])
+      keyByUri.set(stripFragment(uri), keyOf(candidate));
+  const edges: (readonly [string, string])[] = EffectArray.map(
+    indexedEdges,
+    edge => [edge.sourceMemoryId, edge.targetMemoryId] as const,
+  );
+  for (const candidate of candidates) {
+    const source = candidate.memoryId;
+    // Index edges use memory IDs, so a local source needs one for the mutual-pair guard to see both directions.
+    if (
+      source === undefined ||
+      !isActive(candidate) ||
+      temporalScore(candidate.validFrom, candidate.validTo, now) !== 1
+    )
+      continue;
+    for (const relation of candidate.relations ?? []) {
+      if (relation.type !== 'supersedes') continue;
+      const target = memoryIdFromIdentityAlias(relation.uri) ?? keyByUri.get(stripFragment(relation.uri));
+      if (target !== undefined) edges.push([source, target]);
+    }
+  }
+  const edgeKeys = new Set(EffectArray.map(edges, ([source, target]) => `${source}\u0000${target}`));
+  const superseded = new Set(
+    EffectArray.flatMap(edges, ([source, target]) =>
+      source !== target && !edgeKeys.has(`${target}\u0000${source}`) ? [target] : [],
+    ),
+  );
+  if (superseded.size === 0) return candidates;
+  return EffectArray.map(candidates, candidate =>
+    isActive(candidate) && superseded.has(keyOf(candidate)) ? {...candidate, status: 'superseded' as const} : candidate,
   );
 }
 

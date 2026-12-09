@@ -30,6 +30,7 @@ import {
   readRecallIndexData,
   readRecallIndexDataBatch,
   readRecallExactMatches,
+  readRecallMemoryLinks,
   recallUriMatchesScopes,
 } from './index.js';
 import {recallWorkspaceScopeMatches} from './index/scope.js';
@@ -682,7 +683,16 @@ const prepareRecallSectionsAttempt = Effect.fn('recall.prepareSectionsAttempt')(
   );
   const indexedCandidates = navigationOnly && !closingRead ? semanticCandidates : yield* rerank(semanticCandidates);
   const unreadIndexedMemoryUris = unreadIndexedMemoryRecordUris(indexedCandidates, records);
-  const extraRecords = unreadIndexedMemoryUris.length > 0 ? yield* input.readRecords(unreadIndexedMemoryUris) : [];
+  const [supersedesResult, extraRecords] = yield* Effect.all(
+    [
+      readRecallSupersedesEdges(config, indexedCandidates, input).pipe(Effect.result),
+      unreadIndexedMemoryUris.length > 0 ? input.readRecords(unreadIndexedMemoryUris) : Effect.succeed([]),
+    ],
+    {concurrency: 2},
+  );
+  // The edges only refine lifecycle. Without them recall stays complete and candidate relations still collapse a
+  // visible chain, so a failed link read is not a lexical read failure.
+  const supersedesEdges = Result.isSuccess(supersedesResult) ? supersedesResult.success : [];
   const liveRecords = extraRecords.length > 0 ? [...records, ...extraRecords] : records;
   const liveRecordUris = new Set(EffectArray.map(liveRecords, record => stripFragment(record.uri)));
   const absentMemoryUris = EffectArray.filter(
@@ -726,6 +736,7 @@ const prepareRecallSectionsAttempt = Effect.fn('recall.prepareSectionsAttempt')(
         ),
       ),
       seedUris: input.seedUris,
+      supersedesEdges,
       workspaceBranch: input.workspaceBranch,
       workspaceScope,
     },
@@ -735,6 +746,38 @@ const prepareRecallSectionsAttempt = Effect.fn('recall.prepareSectionsAttempt')(
     operationalWarnings,
     sections: {...sections, expansionCandidates, ...(memoryConnections ? {memoryConnections} : {})},
   };
+});
+
+const SUPERSEDER_LINKS_PER_CANDIDATE = 2;
+
+/** One bounded incoming-link read; the index proves each current, eligible active source before it returns a link. */
+const readRecallSupersedesEdges = Effect.fn('recall.readSupersedesEdges')(function* <R>(
+  config: RecallRuntimeConfig,
+  candidates: readonly RecallCandidate[],
+  input: PrepareRecallSectionsInput<R>,
+) {
+  const memoryIds = [
+    ...new Set(
+      EffectArray.flatMap(candidates, candidate =>
+        candidate.memoryId !== undefined && (candidate.status ?? 'active') === 'active' ? [candidate.memoryId] : [],
+      ),
+    ),
+  ];
+  if (memoryIds.length === 0) return [];
+  const links = yield* readRecallMemoryLinks(config, {
+    allowedUriScopes: input.allowedUriScopes?.length ? input.allowedUriScopes : undefined,
+    directions: ['incoming'],
+    eligibility: input.eligibility,
+    includeInactive: false,
+    limit: memoryIds.length * SUPERSEDER_LINKS_PER_CANDIDATE,
+    limitPerSeed: SUPERSEDER_LINKS_PER_CANDIDATE,
+    memorySeeds: EffectArray.map(memoryIds, (memoryId, requestedOrdinal) => ({memoryId, requestedOrdinal})),
+    relationTypes: ['supersedes'],
+    sourceCurrentAt: yield* DateTime.nowAsDate,
+  });
+  return EffectArray.flatMap(links, ({sourceMemoryId, targetMemoryId}) =>
+    targetMemoryId === undefined ? [] : [{sourceMemoryId, targetMemoryId}],
+  );
 });
 
 /** Reuse the existing cache from the completed authorized baseline before closing reads. */

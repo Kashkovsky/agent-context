@@ -74,6 +74,7 @@ import {
   makeAuthoringArtifacts,
   nativePlanPhaseDefinitionHash,
   splitAuthoringText,
+  authoringHistoryRelations,
   authoringRelations,
   verifiedAuthoringRoot,
   type AuthoringReference,
@@ -1353,7 +1354,10 @@ const saveAuthoring = <R>(
                 ),
               ]
             : document.context.evidenceRefs;
-        if (stableJson(intent.relations ?? []) !== stableJson(authoringRelations(contextRelations, links)))
+        if (
+          stableJson(intent.relations ?? []) !==
+          stableJson(authoringRelations(contextRelations, links, root.previous ? [root.previous] : []))
+        )
           return yield* fail('pending-operation', 'The prepared root’s native child relations differ from its body.');
         const summary =
           document.objective +
@@ -1652,13 +1656,16 @@ const saveAuthoring = <R>(
               body: prior.body,
               nameHint: 'history',
               role: 'authoring-history',
-              relations: priorRoot
-                ? [
-                    priorRoot.data,
-                    ...EffectArray.map(priorRoot.documents, item => item.reference),
-                    ...(priorRoot.previous ? [priorRoot.previous] : []),
-                  ]
-                : [],
+              ...authoringHistoryRelations(
+                priorRoot
+                  ? [
+                      priorRoot.data,
+                      ...EffectArray.map(priorRoot.documents, item => item.reference),
+                      ...(priorRoot.previous ? [priorRoot.previous] : []),
+                    ]
+                  : [],
+                [data, ...EffectArray.map(documents, item => item.reference)],
+              ),
             }),
           )
         : undefined;
@@ -1709,6 +1716,8 @@ const saveAuthoring = <R>(
         expectedRevision: prior?.revision ?? null,
         ...(prior ? {uri: prior.uri} : {}),
         relations: links,
+        // The history child holds the replaced root body; the root is its current version.
+        ...(previous ? {supersedes: [previous]} : {}),
       });
       const artifact = yield* rootWrite.pipe(
         Effect.provideService(CurrentNativeJobReadyPromotion, readiness === 'ready'),
