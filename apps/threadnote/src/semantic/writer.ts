@@ -39,6 +39,7 @@ import {
   type SemanticAgentEndpointChange,
 } from './agent_change_protocol.js';
 import {makeSemanticWriterAuthority, type WriterResourceClaim} from './writer_authority.js';
+import {resolveWorktreeRoot} from './worktree_root.js';
 
 export const semanticWriterLimits = Object.freeze({
   maxOperations: 32,
@@ -83,7 +84,7 @@ const writerScope = (config: RuntimeConfig, callerCwd: string) =>
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     if (!path.isAbsolute(callerCwd)) return yield* reject('invalid-input');
-    const root = yield* fs.realPath(callerCwd);
+    const root = yield* resolveWorktreeRoot(callerCwd);
     const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
     const home = yield* fs.realPath(config.agentContextHome);
     if (home !== path.resolve(config.agentContextHome)) return yield* reject('unauthorized');

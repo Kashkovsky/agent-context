@@ -15,6 +15,7 @@ import {SystemInfo} from '@threadnote/platform/system';
 import {makeSemanticActionChoices, SemanticActionChoice} from './action_choices.js';
 import {LspFault} from './lsp_transport.js';
 import {readBounded} from './fingerprint.js';
+import {relativeFileBase, resolveProjectPath, resolveWorktreeRoot} from './worktree_root.js';
 import {makeSemanticProposalStore} from './proposal_store.js';
 import {
   runSemanticWriterRequestWith,
@@ -114,7 +115,8 @@ export const runSemanticAgentChangeWith = <R>(
             const path = yield* Path.Path;
             if (!path.isAbsolute(request.callerCwd))
               return changeRefusal('invalid-request', 'An absolute worktree is required');
-            const root = yield* fs.realPath(request.callerCwd);
+            const cwd = yield* fs.realPath(request.callerCwd);
+            const root = yield* resolveWorktreeRoot(cwd);
             const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
             const selected = yield* readSemanticHostProfile(config, worktree);
             const runtimeIdentity = yield* services.runtimeIdentity;
@@ -145,10 +147,10 @@ export const runSemanticAgentChangeWith = <R>(
                 return changeRefusal('unsupported', 'Language is unqualified');
               if (!selected.profile.catalog[semanticHostSelection[request.language].slot])
                 return changeRefusal('unavailable', 'Provider is not configured');
-              const project = path.resolve(root, request.project ?? '.');
+              const project = yield* resolveProjectPath(root, cwd, request.project);
               const file = EffectString.startsWith('file:')(request.file)
                 ? yield* path.fromFileUrl(new URL(request.file))
-                : path.resolve(project, request.file);
+                : path.resolve(relativeFileBase(cwd, project, request.project), request.file);
               if (
                 !(project === root || EffectString.startsWith(root + path.sep)(project)) ||
                 !EffectString.startsWith(project + path.sep)(file) ||

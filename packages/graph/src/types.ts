@@ -751,6 +751,8 @@ export interface CodeGraphQueryResult {
       readonly nodeLimit: number;
       readonly edgeLimit: number;
       readonly allowedProvenances: readonly CodeGraphProvenance[];
+      /** Present only when the traversal was restricted to these relation types. */
+      readonly relations?: readonly CodeGraphRelation[];
       readonly omittedNodes: number;
       readonly missingNodes: number;
       readonly unresolvedEdges: number;
@@ -804,6 +806,8 @@ export interface CodeGraphQueryOptions {
   readonly operation: CodeGraphQueryResult['operation'];
   readonly packageName?: string;
   readonly query?: string;
+  /** Neighbors only: restrict traversal to these relation types. */
+  readonly relationTypes?: readonly CodeGraphRelation[];
   readonly symbol?: string;
   readonly to?: string;
 }

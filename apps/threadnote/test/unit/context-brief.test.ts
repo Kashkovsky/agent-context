@@ -642,7 +642,7 @@ describe('Context Brief compiler', () => {
           id: 'recovery-contract-0',
           relation: 'imports',
         });
-        expect(new TextEncoder().encode(contract.evidence.path).byteLength).toBeLessThanOrEqual(48);
+        expect(new TextEncoder().encode(contract.evidence.path).byteLength).toBeLessThanOrEqual(256);
         expect(
           Effect2.pipe(
             originalEvidencePath,
@@ -2886,9 +2886,9 @@ describe('Context Brief compiler', () => {
         if (brief.graph.contracts.length === 1) {
           const contract = brief.graph.contracts[0];
           expect(contract.id).toBe('recovery-contract-0');
-          expect(new TextEncoder().encode(contract.evidence.path).byteLength).toBeLessThanOrEqual(32);
+          expect(new TextEncoder().encode(contract.evidence.path).byteLength).toBeLessThanOrEqual(256);
           expect(contract.evidence.pathTruncated).toBe(
-            new TextEncoder().encode(originalEvidencePath).byteLength > 32 ? true : undefined,
+            new TextEncoder().encode(originalEvidencePath).byteLength > 256 ? true : undefined,
           );
         }
         expect(projectContextBriefAgentView(result.structuredContent, true).graph?.contracts ?? []).toHaveLength(

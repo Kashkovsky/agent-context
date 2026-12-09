@@ -160,7 +160,7 @@ export function renderContextBriefAgentViewText(view: ContextBriefAgentViewV1): 
   return `${EffectArray.join(lines, '\n')}\n`;
 }
 
-function renderAgentViewMemories(
+export function renderAgentViewMemories(
   lines: string[],
   heading: string,
   memories: ContextBriefAgentViewV1['activeHandoffs'],

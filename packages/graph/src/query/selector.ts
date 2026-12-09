@@ -27,6 +27,13 @@ export function codeGraphEndpointMatches(
     : store.searchSymbols(databasePath, snapshotId, selector.symbol, 20);
 }
 
+/** A neighbors query that is a repository-qualified cgr_ handle selects that node, like a node ID. */
+export function neighborSeedNodeId(nodeId: string | undefined, query: string | undefined): string | undefined {
+  const trimmedNodeId = nodeId === undefined ? '' : EffectString.trim(nodeId);
+  const trimmedQuery = query === undefined ? '' : EffectString.trim(query);
+  return trimmedNodeId === '' && EffectString.startsWith('cgr_')(trimmedQuery) ? trimmedQuery : nodeId;
+}
+
 export function isStableCodeGraphNodeId(value: string): boolean {
   return /^cgs_[a-f0-9]{32,64}$/u.test(value);
 }

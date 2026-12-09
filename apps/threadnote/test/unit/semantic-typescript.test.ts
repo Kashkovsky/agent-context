@@ -8,19 +8,21 @@ import {it as effectIt} from '@effect/vitest';
 import * as BunFileSystem from '@effect/platform-bun/BunFileSystem';
 import * as BunPath from '@effect/platform-bun/BunPath';
 import {cryptoLayer} from '@threadnote/platform/crypto';
-import {Deferred, Effect, Exit, Fiber, FileSystem, Layer, Option, Path, Schema} from 'effect';
+import {Clock, Deferred, Effect, Exit, Fiber, FileSystem, Layer, Option, Path, Schema} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect, it, vi} from 'vitest';
 import fc from 'fast-check';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
+import * as PlatformSystem from '@threadnote/platform/system';
 import {SystemInfo} from '@threadnote/platform/system';
 import {RuntimeEntrypoint} from '@threadnote/platform/runtime-entrypoint';
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {extractRepositoryFileFacts} from '@threadnote/graph/extractor';
 import {selectSemanticContextSymbol} from '@threadnote/context/compiler';
 import {Observation, Position, observationKey} from '@threadnote/semantic/contracts';
+import {sortGitIndexEntries} from '../../src/semantic/git_index_digest.js';
 import {LspFault, makeLspClient, spawnLspWire, type LspClient} from '../../src/semantic/lsp_transport.js';
 import * as TypeScriptProviderRuntime from '../../src/semantic/providers/typescript_runtime.js';
 import * as NativeTypeScriptRuntime from '@threadnote/graph/typescript_runtime';
@@ -219,6 +221,13 @@ const tsDiagnostic = {
   category: 'error',
   code: 2322,
 };
+describe('Git index digest order', () => {
+  it('orders paths that localeCompare treats as equal by code unit', () => {
+    const left: [string, string] = ['ab.ts', 'x'];
+    const right: [string, string] = ['a\u200bb.ts', 'y'];
+    expect(sortGitIndexEntries([left, right])).toEqual(sortGitIndexEntries([right, left]));
+  });
+});
 describe('TypeScript observation fences', () => {
   effectIt.effect('does not publish configuration incompleteness across a changed selected project', () =>
     Effect.gen(function* () {
@@ -544,6 +553,19 @@ describe('TypeScript observation fences', () => {
 });
 const io = Layer.merge(BunFileSystem.layer, BunPath.layer);
 const coordinatorIo = Layer.mergeAll(io, cryptoLayer, TestSystemInfoLayer);
+/** A temporary repository with a TypeScript configuration; `initialize: false` leaves Git for the test to start. */
+const gitRepo = Effect.fn('test.gitRepo')(function* (prefix: string, initialize = true) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix}));
+  const git = (...args: string[]) => runCommandEffect('git', ['-C', root, ...args], {timeoutMs: 60_000});
+  const file = (name: string) => path.join(root, name);
+  // Host Git configuration must not make every path a conversion candidate.
+  if (initialize) yield* git('init', '-q').pipe(Effect.andThen(git('config', 'core.autocrlf', 'false')));
+  yield* fs.writeFileString(file('tsconfig.json'), '{"compilerOptions":{}}');
+  return {root, git, file};
+});
+type GitRepo = Effect.Success<ReturnType<typeof gitRepo>>;
 const gitIo = CommandExecutor.layer.pipe(
   Layer.provideMerge(
     SystemInfo.layer.pipe(
@@ -825,8 +847,10 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
         yield* fs.writeFileString(path.join(root, 'main.ts'), 'export const a = 1;\n');
         yield* fs.makeDirectory(path.join(root, 'node_modules', 'demo'), {recursive: true});
         yield* fs.writeFileString(path.join(root, 'node_modules', 'demo', 'index.d.ts'), 'export {};\n');
-        // A symlink anywhere in the hashed tree is refused, so an ignored one proves that ignored paths are not walked.
-        yield* fs.symlink(path.join(root, 'main.ts'), path.join(root, 'out.ts'));
+        // A symlink out of the root is refused, so an ignored one proves that ignored paths are not walked.
+        const outside = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-outside-'}));
+        yield* fs.writeFileString(path.join(outside, 'main.ts'), 'export const outside = 1;\n');
+        yield* fs.symlink(path.join(outside, 'main.ts'), path.join(root, 'out.ts'));
         const outsideGit = yield* semanticTypeScriptProjectDigest(root).pipe(Effect.flip);
         expect(outsideGit).toMatchObject({code: 'prerequisite'});
 
@@ -848,6 +872,328 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
         TestClock.withLive,
       ),
     30000,
+  );
+  effectIt.effect('keeps the tree digest of a fixed tree equal to the previous release', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-golden-'}));
+      yield* fs.writeFileString(path.join(root, 'tsconfig.json'), '{"compilerOptions":{}}');
+      yield* fs.makeDirectory(path.join(root, 'src', 'nested'), {recursive: true});
+      yield* fs.writeFileString(path.join(root, 'src', 'main.ts'), 'export const answer = 42;\n');
+      yield* fs.writeFileString(path.join(root, 'src', 'nested', 'b.ts'), 'export {};\n');
+      yield* fs.writeFileString(path.join(root, 'README.md'), '# fixture\n');
+      // Computed with the origin/main walk; SDK and native asset pins depend on this exact encoding.
+      const golden = '4889e6a8ac9f71e7dc0c0647a7697ef99ef0874d96d2634fbb64b2b33c38b5cc';
+      expect(yield* semanticTreeDigest(root)).toBe(golden);
+      expect(yield* semanticTreeDigest(root, true)).toBe(golden);
+    }).pipe(
+      // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Narrow filesystem test entrypoint.
+      Effect.provide(coordinatorIo),
+      TestClock.withLive,
+    ),
+  );
+  effectIt.effect(
+    'accepts contained symlinks in the TypeScript project basis and refuses escaping targets',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const {root, git, file} = yield* gitRepo('semantic-links-', false);
+        const digest = semanticTypeScriptProjectDigest(root);
+        const refused = (target: string) =>
+          Effect.gen(function* () {
+            yield* fs.symlink(target, file('escape'));
+            expect(yield* digest.pipe(Effect.flip)).toMatchObject({code: 'prerequisite'});
+            yield* fs.remove(file('escape'));
+          });
+        yield* fs.writeFileString(file('main.ts'), 'export const a = 1;\n');
+        yield* fs.symlink('main.ts', file('alias.ts'));
+        yield* fs.symlink('missing.ts', file('dangling.ts'));
+        // Outside Git the walk accepts the same contained and dangling links; other digests still refuse them.
+        expect(yield* digest).toMatch(/^[a-f0-9]{64}$/u);
+        expect(yield* semanticTreeDigest(root, true).pipe(Effect.flip)).toMatchObject({code: 'prerequisite'});
+        const outside = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-links-outside-'}));
+        const escaping = [outside, '.', file('later.ts'), '../escaped.ts'];
+        for (const target of escaping) yield* refused(target);
+
+        yield* git('init', '-q');
+        yield* git('config', 'core.autocrlf', 'false');
+        yield* fs.writeFileString(file('.gitignore'), 'dist/\n');
+        yield* fs.makeDirectory(file('dist'));
+        yield* fs.writeFileString(file('dist/out.js'), 'export {};\n');
+        yield* git('add', '-A');
+        const tracked = yield* digest;
+        yield* fs.writeFileString(file('main.ts'), 'export const a = 2;\n');
+        const target = yield* digest;
+        expect(target).not.toBe(tracked);
+        yield* fs.remove(file('alias.ts'));
+        yield* fs.symlink('./main.ts', file('alias.ts'));
+        expect(yield* digest).not.toBe(target);
+        for (const target of [...escaping, '.git/config', 'dist/out.js']) yield* refused(target);
+      }).pipe(
+        // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+        Effect.provide(gitIo),
+        TestClock.withLive,
+      ),
+    30000,
+  );
+  effectIt.effect(
+    'reads tracked TypeScript project identity from the Git index and hashes changed and untracked files',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const {root, git, file} = yield* gitRepo('semantic-index-');
+        yield* fs.writeFileString(file('.gitignore'), 'ignored.txt\n');
+        yield* fs.writeFileString(file('a.ts'), 'export const a = 1;\n');
+        yield* fs.writeFileString(file('b.ts'), 'export const b = 1;\n');
+        yield* git('add', '-A');
+        let current = yield* semanticTypeScriptProjectDigest(root);
+        // The index basis is its own format, so it never equals the walk.
+        expect(current).not.toBe(yield* semanticTreeDigest(root, true));
+        const expectDigest = (changed: boolean) =>
+          Effect.gen(function* () {
+            const next = yield* semanticTypeScriptProjectDigest(root);
+            if (changed) expect(next).not.toBe(current);
+            else expect(next).toBe(current);
+            current = next;
+          });
+        // A touch: millisecond times drop the nanoseconds, and ctime moves.
+        const touched = (yield* fs.stat(file('a.ts'))).mtime.pipe(Option.getOrThrow);
+        yield* fs.utimes(file('a.ts'), touched, touched);
+        yield* expectDigest(false);
+        yield* fs.writeFileString(file('ignored.txt'), 'ignored\n');
+        yield* expectDigest(false);
+        yield* fs.writeFileString(file('c.ts'), 'export const c = 1;\n');
+        // An untracked file that vanishes after Git lists it was not part of the tree.
+        const realLstat = PlatformSystem.runtimeLstat;
+        const vanished = vi
+          .spyOn(PlatformSystem, 'runtimeLstat')
+          .mockImplementation(async target =>
+            target === file('c.ts')
+              ? Promise.reject(Object.assign(new Error('gone'), {code: 'ENOENT'}))
+              : realLstat(target),
+          );
+        yield* expectDigest(false).pipe(Effect.ensuring(Effect.sync(() => vanished.mockRestore())));
+        yield* expectDigest(true);
+        yield* git('add', 'c.ts');
+        yield* expectDigest(false);
+        yield* fs.writeFileString(file('a.ts'), 'export const a = 2;\n');
+        yield* expectDigest(true);
+        // Same size and mtime, new inode: the inode and ctime comparison still detects it.
+        const swapped = (yield* fs.stat(file('a.ts'))).mtime.pipe(Option.getOrThrow);
+        yield* fs.writeFileString(file('a.swap'), 'export const a = 3;\n');
+        yield* fs.utimes(file('a.swap'), swapped, swapped);
+        yield* fs.rename(file('a.swap'), file('a.ts'));
+        yield* expectDigest(true);
+        yield* git('update-index', '--assume-unchanged', 'b.ts');
+        yield* expectDigest(false);
+        yield* fs.writeFileString(file('b.ts'), 'export const b = 2;\n');
+        yield* expectDigest(true);
+        yield* fs.chmod(file('a.ts'), 0o755);
+        yield* expectDigest(true);
+        yield* fs.remove(file('b.ts'));
+        yield* expectDigest(true);
+        // A tracked file over 32 MB streams into the content form once it is hashed directly.
+        const large = new Uint8Array(33 * 1024 * 1024);
+        yield* fs.writeFile(file('large.bin'), large);
+        yield* git('add', 'large.bin');
+        yield* expectDigest(true);
+        large[0] = 1;
+        yield* fs.writeFile(file('large.bin'), large);
+        yield* expectDigest(true);
+        yield* fs.utimes(file('large.bin'), touched, touched);
+        yield* expectDigest(false);
+      }).pipe(
+        // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+        Effect.provide(gitIo),
+        TestClock.withLive,
+      ),
+    30000,
+  );
+  effectIt.effect('detects a same-size rewrite of a converted path to its clean blob bytes', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const {root, git, file} = yield* gitRepo('semantic-filter-');
+      // A same-size filter leaves only the conversion attribute to detect the rewrite.
+      for (const key of ['filter.rot13.clean', 'filter.rot13.smudge'])
+        yield* git('config', key, 'tr A-Za-z N-ZA-Mn-za-m');
+      yield* fs.writeFileString(file('.gitattributes'), '*.ts filter=rot13\n');
+      yield* fs.writeFileString(file('a.ts'), 'export const a = 1;\n');
+      yield* git('add', '-A');
+      yield* fs.remove(file('a.ts'));
+      yield* git('checkout', '--', 'a.ts');
+      expect(yield* fs.readFileString(file('a.ts'))).toBe('export const a = 1;\n');
+      yield* git('status', '--porcelain');
+      const converted = yield* semanticTypeScriptProjectDigest(root);
+      // These bytes hash to the index blob ID, but Git converts this path, so the ID cannot stand for them.
+      yield* fs.writeFileString(file('a.ts'), 'rkcbeg pbafg n = 1;\n');
+      expect(yield* semanticTypeScriptProjectDigest(root)).not.toBe(converted);
+    }).pipe(
+      // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+      Effect.provide(gitIo),
+      TestClock.withLive,
+    ),
+  );
+  effectIt.effect('hashes a racy index entry whose stat data still matches after a same-size rewrite', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const {root, git, file} = yield* gitRepo('semantic-racy-');
+      // Whole seconds (utimes takes seconds), so the index and file times can be set equal.
+      const written = Math.floor((yield* Clock.currentTimeMillis) / 1000) - 10;
+      yield* fs.writeFileString(file('a.ts'), 'export const a = 1;\n');
+      yield* fs.utimes(file('a.ts'), written, written);
+      yield* git('add', '-A');
+      const indexed = yield* Effect.promise(() => PlatformSystem.runtimeLstat(file('a.ts')));
+      const clean = yield* semanticTypeScriptProjectDigest(root);
+      yield* fs.writeFileString(file('a.ts'), 'export const a = 2;\n');
+      yield* fs.utimes(file('a.ts'), written, written);
+      // Userland cannot restore ctime, so the seam reports the ctime and inode Git recorded: a full stat match.
+      const realLstat = PlatformSystem.runtimeLstat;
+      const lstat = vi.spyOn(PlatformSystem, 'runtimeLstat').mockImplementation(async target => {
+        const info = await realLstat(target);
+        if (target !== file('a.ts')) return info;
+        const forged = Object.create(info);
+        Object.defineProperties(forged, {ctimeNs: {value: indexed.ctimeNs}, ino: {value: indexed.ino}});
+        return forged;
+      });
+      const reads = vi
+        .spyOn(PlatformSystem, 'runtimeReadBoundedStableRegularFile')
+        // The stable reader checks its own lstat, which the forged one would fail; this read trusts the bytes.
+        .mockImplementation(async target => new Uint8Array(await Bun.file(target).arrayBuffer()));
+      yield* Effect.gen(function* () {
+        // A full stat match older than the index is trusted: this is Git's own limit.
+        expect(yield* semanticTypeScriptProjectDigest(root)).toBe(clean);
+        // In the index write's timestamp the entry is racy, so its bytes are hashed.
+        yield* fs.utimes(file('.git/index'), written, written);
+        expect(yield* semanticTypeScriptProjectDigest(root)).not.toBe(clean);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            lstat.mockRestore();
+            reads.mockRestore();
+          }),
+        ),
+      );
+    }).pipe(
+      // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+      Effect.provide(gitIo),
+      TestClock.withLive,
+    ),
+  );
+  effectIt.effect(
+    'digests a large Git index without reading unchanged tracked files, bounds direct reads and rejects a concurrent index change',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const {root, git} = yield* gitRepo('semantic-large-index-');
+        const sources = EffectArray.flatMap(EffectArray.range(0, 249), directory =>
+          EffectArray.map(EffectArray.range(0, 99), index =>
+            path.join(root, 'files', String(directory), `${index}.ts`),
+          ),
+        );
+        yield* Effect.forEach(
+          EffectArray.range(0, 249),
+          directory => fs.makeDirectory(path.join(root, 'files', String(directory)), {recursive: true}),
+          {concurrency: 16, discard: true},
+        );
+        // One shared blob keeps the Git setup cheap; the digest still sees 25,001 index entries.
+        yield* Effect.forEach(sources, source => fs.writeFileString(source, 'export {};\n'), {
+          concurrency: 64,
+          discard: true,
+        });
+        yield* git('add', '-A');
+        // Tracked identity comes from index stat data, so the 25,000 tracked sources are never opened.
+        const realLstat = PlatformSystem.runtimeLstat;
+        const reads = vi.spyOn(PlatformSystem, 'runtimeReadBoundedStableRegularFile');
+        const lstat = vi.spyOn(PlatformSystem, 'runtimeLstat');
+        const basis = yield* Effect.gen(function* () {
+          const basis = yield* semanticTypeScriptProjectDigest(root);
+          // The seam observes the configuration read; no tracked source read reaches it.
+          expect(reads).toHaveBeenCalled();
+          expect(
+            EffectArray.filter(reads.mock.calls, ([file]) =>
+              EffectString.includes(`${path.sep}files${path.sep}`)(file),
+            ),
+          ).toHaveLength(0);
+          const index = path.join(root, '.git', 'index');
+          let indexReads = 0;
+          lstat.mockImplementation(async file => {
+            const info = await realLstat(file);
+            if (file !== index || ++indexReads !== 2) return info;
+            const changed = Object.create(info);
+            Object.defineProperty(changed, 'mtimeNs', {value: info.mtimeNs + 1n});
+            return changed;
+          });
+          expect(yield* semanticTypeScriptProjectDigest(root).pipe(Effect.flip)).toMatchObject({code: 'rejected'});
+          expect(indexReads).toBe(2);
+          return basis;
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              reads.mockRestore();
+              lstat.mockRestore();
+            }),
+          ),
+        );
+        // A touch of every source reads 25,000 files directly: the most one digest reads.
+        const touched = (yield* Clock.currentTimeMillis) / 1000 + 60;
+        yield* Effect.forEach(sources, source => fs.utimes(source, touched, touched), {concurrency: 64, discard: true});
+        expect(yield* semanticTypeScriptProjectDigest(root)).toBe(basis);
+        // One more direct read, or more than 512 MB of them, is refused before any read.
+        yield* fs.writeFileString(path.join(root, 'extra.ts'), 'export {};\n');
+        expect(yield* semanticTypeScriptProjectDigest(root).pipe(Effect.flip)).toMatchObject({code: 'capacity'});
+        // A separate small repository keeps the file count far below its bound.
+        const sparse = yield* gitRepo('semantic-direct-bytes-');
+        yield* sparse.git('add', '-A');
+        const blob = EffectString.trim((yield* sparse.git('rev-parse', ':tsconfig.json')).stdout);
+        for (const name of ['large-0.bin', 'large-1.bin', 'large-2.bin']) {
+          // Sparse files: an index entry without stat data makes each one a 200 MB direct read.
+          yield* fs.writeFileString(sparse.file(name), '');
+          yield* fs.truncate(sparse.file(name), 200 * 1024 * 1024);
+          yield* sparse.git('update-index', '--add', '--cacheinfo', `100644,${blob},${name}`);
+        }
+        const largeReads = vi.spyOn(PlatformSystem, 'runtimeReadBoundedStableRegularFile');
+        yield* Effect.gen(function* () {
+          expect(yield* semanticTypeScriptProjectDigest(sparse.root).pipe(Effect.flip)).toMatchObject({
+            code: 'capacity',
+          });
+          expect(EffectArray.some(largeReads.mock.calls, ([file]) => EffectString.endsWith('.bin')(file))).toBe(false);
+        }).pipe(Effect.ensuring(Effect.sync(() => largeReads.mockRestore())));
+      }).pipe(
+        // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+        Effect.provide(gitIo),
+        TestClock.withLive,
+      ),
+    120000,
+  );
+  effectIt.effect('falls back to the walk for a gitlink or a nested repository', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fallbacks = {
+        gitlink: (repo: GitRepo) =>
+          repo.git('update-index', '--add', '--cacheinfo', `160000,${EffectString.repeat(40)('1')},vendor`),
+        nested: (repo: GitRepo) =>
+          Effect.gen(function* () {
+            yield* fs.makeDirectory(repo.file('nested'));
+            yield* runCommandEffect('git', ['-C', repo.file('nested'), 'init', '-q']);
+            yield* fs.writeFileString(repo.file('nested/inner.ts'), 'export {};\n');
+          }),
+      };
+      for (const [name, arrange] of EffectRecord.toEntries(fallbacks)) {
+        const repo = yield* gitRepo(`semantic-${name}-`);
+        yield* fs.writeFileString(repo.file('main.ts'), 'export const a = 1;\n');
+        yield* repo.git('add', '-A');
+        yield* arrange(repo);
+        const {root} = repo;
+        // Without ignored paths or symlinks the walk-based basis equals the plain tree digest.
+        expect(yield* semanticTypeScriptProjectDigest(root)).toBe(yield* semanticTreeDigest(root, true));
+      }
+    }).pipe(
+      // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+      Effect.provide(gitIo),
+      TestClock.withLive,
+    ),
   );
   native(effectIt.effect)(
     'caps rejected native candidate retries and releases each unused provider reservation',
@@ -1454,6 +1800,26 @@ describe('selected TypeScript configuration resolution', () => {
       // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Filesystem validator boundary.
       Effect.provide(coordinatorIo),
     ),
+  );
+  effectIt.effect(
+    'hashes plugin configs from the Git index without refusing the project',
+    () =>
+      Effect.gen(function* () {
+        const {git, file} = yield* gitRepo('semantic-plugin-index-');
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.makeDirectory(file('b'));
+        yield* fs.writeFileString(file('b/tsconfig.json'), '{"compilerOptions":{"plugins":[{"name":"p"}]}}');
+        yield* git('add', '-A');
+        const before = yield* semanticTypeScriptProjectDigest(file('.'));
+        yield* fs.writeFileString(file('b/tsconfig.json'), '{"compilerOptions":{"plugins":[{"name":"q"}]}}');
+        yield* git('add', '-A');
+        expect(yield* semanticTypeScriptProjectDigest(file('.'))).not.toBe(before);
+      }).pipe(
+        // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+        Effect.provide(gitIo),
+        TestClock.withLive,
+      ),
+    30000,
   );
 
   effectIt.effect('classifies extends cycles without confusing shared bases, foreign configs or reference cycles', () =>

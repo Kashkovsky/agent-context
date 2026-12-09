@@ -2,7 +2,7 @@ import {Array as EffectArray} from 'effect';
 import {isJsonObject} from '@threadnote/platform/json';
 import {isDeepStrictEqual} from 'node:util';
 
-/** Compare the complete canonical result and its compact MCP page, including nested provenance. */
+/** Compare the complete canonical result with MCP dual structured content; the agent text names status and reason. */
 export function checkMissingProfileTransportParity(cli: unknown, mcp: unknown): boolean {
   if (!(
     isJsonObject(cli) &&
@@ -20,11 +20,7 @@ export function checkMissingProfileTransportParity(cli: unknown, mcp: unknown): 
     return false;
   const page = mcp.content[0];
   if (!isJsonObject(page) || page.type !== 'text' || typeof page.text !== 'string') return false;
-  try {
-    return isDeepStrictEqual(cli, JSON.parse(page.text));
-  } catch {
-    return false;
-  }
+  return page.text === `SEMANTIC/1 ${cli.status}: ${cli.reason}`;
 }
 
 /** Status samples the same proposal twice; checkedAt must advance inside the actual call window. */

@@ -99,6 +99,7 @@ const watchRecoveryOperations: Readonly<Record<string, 'work' | 'relay' | 'view'
   'user-authority-required': 'deliver',
   'provisional-watch-not-eligible': 'view',
   'watch-proof-conflict': 'view',
+  'watch-pr-mismatch': 'view',
   'invalid-request': 'view',
   'invalid-supplemental-ref': 'view',
   'stale-supplemental-ref': 'view',

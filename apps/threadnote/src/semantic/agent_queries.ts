@@ -40,6 +40,9 @@ import {
   semanticAgentQueryKey,
 } from './agent_query_protocol.js';
 import {semanticHostSelection, semanticSetupGap} from './host_catalog.js';
+import {relativeFileBase, resolveProjectPath, resolveWorktreeRoot} from './worktree_root.js';
+
+const semanticAgentOperationNames = [...SemanticAgentReadOperation.literals, 'context'];
 
 const fail = (status: Exclude<SemanticAgentQueryResult['status'], 'ok'>, reason: string): SemanticAgentQueryResult => ({
   version: 1,
@@ -47,8 +50,31 @@ const fail = (status: Exclude<SemanticAgentQueryResult['status'], 'ok'>, reason:
   reason,
   evidence: null,
 });
-const EndpointRefusal = Schema.Struct({status: Schema.Literal('unavailable'), reason: Schema.String});
-const endpointFailure = (cause: string) =>
+const EndpointRefusal = Schema.Struct({
+  status: Schema.Literal('unavailable'),
+  reason: Schema.String,
+  nextAction: Schema.optionalKey(Schema.String),
+});
+/** The coordinator refuses with a value-free code; name that check and the next step an agent can take. */
+const UNAVAILABLE_CAUSES: Readonly<Record<string, string>> = {
+  prerequisite:
+    'A semantic prerequisite check failed (for example a tracked symlink, an unsupported project layout, or host access to the provider); run semantic_readiness start for this file and read its failureOrigin and preparationFailureCode',
+  capacity:
+    'Semantic analysis is over capacity for this worktree (tracked file count, bytes to hash, request size or open sessions); if Git index stat data is stale after a mass touch or copy, run git status in the worktree; otherwise narrow the project with request.project or close unused buffers',
+  setup:
+    'The semantic provider setup is missing or out of date for this worktree; run threadnote semantic setup in the worktree root',
+  exit: 'The semantic provider process exited; run semantic_readiness start for this file to restart it',
+  write: 'The semantic provider stopped accepting requests; run semantic_readiness start for this file to restart it',
+  protocol: 'The semantic provider returned an invalid reply; run semantic_readiness start for this file to restart it',
+  closing: 'The semantic provider session is closing; retry after semantic_readiness reports ready',
+  provider: 'The semantic provider did not confirm the source view; retry the query',
+};
+const unavailableReason = (cause: string, nextAction?: string) =>
+  (cause === 'setup' && nextAction !== undefined
+    ? `The semantic provider setup is incomplete for this worktree; ${nextAction}`
+    : UNAVAILABLE_CAUSES[cause]) ??
+  `Semantic provider is unavailable (${cause})${nextAction === undefined ? '; inspect semantic_readiness for this file' : `; ${nextAction}`}`;
+const endpointFailure = (cause: string, nextAction?: string) =>
   fail(
     cause === 'invalid'
       ? 'invalid-request'
@@ -67,7 +93,7 @@ const endpointFailure = (cause: string) =>
           ? 'Source view or analysis prerequisites changed; start a new query'
           : cause === 'conflict'
             ? 'Source view ownership conflicts with this query'
-            : 'Semantic provider prerequisites or capacity are unavailable; inspect host setup without running a build or download',
+            : unavailableReason(cause, nextAction),
   );
 
 const compiledRuntimeIdentity = semanticCompiledRuntimeIdentity;
@@ -138,10 +164,13 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
       semanticSetupGap(request.language) ?? 'No semantic provider is selected for this language',
     );
   if (!contextQuery && !Schema.is(SemanticAgentReadOperation)(request.operation))
-    return fail(
-      'unsupported',
-      'This surface supports saved-disk navigation, document diagnostics and context; changes remain pending',
-    );
+    return request.operation === 'rename' || request.operation === 'code-action'
+      ? fail('unsupported', `Use semantic_change_prepare for ${request.operation}; semantic_query only reads`)
+      : fail(
+          'invalid-request',
+          // The echo is bounded so the reason stays inside its own schema limit.
+          `Unknown operation ${JSON.stringify(EffectString.slice(0, 64)(request.operation))}; use one of ${EffectArray.join(semanticAgentOperationNames, ', ')}`,
+        );
   const language = request.language;
   const operation = contextQuery ? 'hover' : request.operation;
   if (!Schema.is(SemanticAgentReadOperation)(operation)) return invalid();
@@ -157,10 +186,11 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
   const fs = yield* FileSystem.FileSystem;
   if (!path.isAbsolute(request.callerCwd))
     return fail('invalid-request', 'callerCwd must identify an absolute worktree root');
-  const worktreePath = yield* fs.realPath(request.callerCwd);
+  const cwd = yield* fs.realPath(request.callerCwd);
+  const worktreePath = yield* resolveWorktreeRoot(cwd);
   const contained = (root: string, target: string) =>
     target === root || EffectString.startsWith(root + path.sep)(target);
-  const requestedProject = path.resolve(worktreePath, request.project ?? '.');
+  const requestedProject = yield* resolveProjectPath(worktreePath, cwd, request.project);
   if (!contained(worktreePath, requestedProject))
     return fail('invalid-request', 'Project must remain inside the selected worktree');
   const projectPath = yield* fs.realPath(requestedProject);
@@ -169,7 +199,7 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
       ? Effect.try({try: () => new URL(request.file), catch: () => LspFault.make({code: 'protocol'})}).pipe(
           Effect.flatMap(url => path.fromFileUrl(url)),
         )
-      : Effect.succeed(path.resolve(projectPath, request.file))
+      : Effect.succeed(path.resolve(relativeFileBase(cwd, projectPath, request.project), request.file))
   ).pipe(Effect.result);
   if (resolvedFile._tag === 'Failure')
     return fail('invalid-request', 'File must identify a valid local file URI or project path');
@@ -240,7 +270,7 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
   let result = yield* Schema.decodeUnknownEffect(SemanticAgentQueryResult)(raw).pipe(
     Effect.catch(() => {
       if (!Schema.is(EndpointRefusal)(raw)) return Effect.fail(LspFault.make({code: 'protocol'}));
-      return Effect.succeed(endpointFailure(raw.reason));
+      return Effect.succeed(endpointFailure(raw.reason, raw.nextAction));
     }),
   );
   if (result.evidence) {
@@ -519,7 +549,11 @@ export const runSemanticAgentQueryWith = <ContextR = never>(
             ? 'Semantic host profile is ' +
                 error.reason +
                 '; configure an explicit private host profile and use a standalone runtime. Structural graph and memory remain available.'
-            : 'Semantic read prerequisites are unavailable; inspect the selected host profile and source view',
+            : Schema.is(LspFault)(error)
+              ? error.code === 'timeout'
+                ? 'Semantic query deadline expired'
+                : unavailableReason(error.code)
+              : 'Semantic read prerequisites are unavailable; inspect the selected host profile and source view',
         ),
       ),
     ),
@@ -568,7 +602,8 @@ export const runSemanticAgentViewWith = <ContextR = never>(
     const path = yield* Path.Path;
     if (!path.isAbsolute(parsed.callerCwd))
       return fail('invalid-request', 'callerCwd must identify an absolute worktree root');
-    const root = yield* fs.realPath(parsed.callerCwd);
+    const cwd = yield* fs.realPath(parsed.callerCwd);
+    const root = yield* resolveWorktreeRoot(cwd);
     const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
     const selected = yield* readSemanticHostProfile(config, worktree);
     const runtimeIdentity = yield* services.runtimeIdentity;
@@ -581,12 +616,12 @@ export const runSemanticAgentViewWith = <ContextR = never>(
         );
       if (!selected.profile.catalog[semanticHostSelection[parsed.language].slot])
         return fail('unavailable', semanticSetupGap(parsed.language) ?? 'The selected provider is not configured');
-      const project = path.resolve(root, parsed.project ?? '.');
+      const project = yield* resolveProjectPath(root, cwd, parsed.project);
       const file = EffectString.startsWith('file:')(parsed.file)
         ? yield* Effect.try({try: () => new URL(parsed.file), catch: () => LspFault.make({code: 'protocol'})}).pipe(
             Effect.flatMap(url => path.fromFileUrl(url)),
           )
-        : path.resolve(project, parsed.file);
+        : path.resolve(relativeFileBase(cwd, project, parsed.project), parsed.file);
       if (
         !(project === root || EffectString.startsWith(root + path.sep)(project)) ||
         !EffectString.startsWith(project + path.sep)(file) ||

@@ -327,6 +327,10 @@ describe.skipIf(!privateProfileSupported)('repository-scoped semantic setup', ()
       yield* writeSemanticHostProfile(f.config, f.worktree, f.profile(f.worktree), undefined, 'repository');
       const linked = yield* f.linkedWorktree('linked');
       expect(yield* f.status(linked.root)).toMatchObject({state: 'configured', profileScope: 'repository'});
+      // A caller directory inside the linked worktree resolves to its root, then to the shared profile.
+      const nested = f.path.join(linked.root, 'pkg');
+      yield* f.fs.makeDirectory(nested);
+      expect(yield* f.status(nested)).toMatchObject({state: 'configured', profileScope: 'repository'});
       const main = yield* inspectSemanticHostProfile(f.config, f.worktree);
       const inherited = yield* inspectSemanticHostProfile(f.config, linked.worktree);
       expect(inherited).toMatchObject({scope: 'repository', principal: main.principal, digest: main.digest});
@@ -464,6 +468,21 @@ describe.skipIf(!privateProfileSupported)('repository-scoped semantic setup', ()
     }).pipe(provideTestLayer(layer), TestClock.withLive),
   );
 });
+
+describe('semantic caller directory', () => {
+  effectIt.effect('refuses a file callerCwd instead of walking up to the repository', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.fs.makeDirectory(f.path.join(f.root, '.git'));
+      const file = f.path.join(f.root, 'file.ts');
+      yield* f.fs.writeFileString(file, '');
+      expect(yield* runSemanticDoctor(f.config, {...f.request, callerCwd: file})).toMatchObject({
+        state: 'invalid-request',
+      });
+    }).pipe(provideTestLayer(layer), TestClock.withLive),
+  );
+});
+
 describe('semantic private profile proof', () => {
   effectIt.effect.skipIf(privateProfileSupported || Native.runtimePlatform === 'win32')(
     'refuses real unsupported-host private proof without creating or rewriting profile state',

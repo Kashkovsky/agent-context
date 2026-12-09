@@ -50,7 +50,7 @@ export interface TreeSitterReferenceInput {
 }
 
 export const TREE_SITTER_EXTRACTOR_POLICY_VERSION =
-  'tree-sitter-extractor-v4-unified-crlf-safe-source-spans-unique-symbol-identities';
+  'tree-sitter-extractor-v5-unified-crlf-safe-source-spans-unique-symbol-identities-sibling-declarators';
 
 type NodeSpan = (node: Node) => CodeGraphSpan;
 
@@ -265,7 +265,13 @@ function materializeDeclarations(
     while (open.length > 0 && !containsNode(open.at(-1)!.node, declaration.node)) {
       open.pop();
     }
-    const parent = open.at(-1);
+    // Names that share one declaration node, such as `int a, b;`, are siblings: only the first of
+    // them is open, so skip it when it spans exactly the same node.
+    const top = open.at(-1);
+    const parent =
+      top && top.node.startIndex === declaration.node.startIndex && top.node.endIndex === declaration.node.endIndex
+        ? open.at(-2)
+        : top;
     const namespace = Option.getOrUndefined(metadata.namespace);
     const qualifiedName = EffectArray.join(
       EffectArray.map(
@@ -410,6 +416,16 @@ function createDeclarationOwnerIndex(declarations: readonly MaterializedDeclarat
           node.endIndex,
         );
         if (groupIndex < 0) return undefined;
+        const group = intervalGroups[groupIndex];
+        // A declaration never owns the names that share its exact node, such as `int a, b;`.
+        if (
+          excludedSymbolId !== undefined &&
+          group.startIndex === node.startIndex &&
+          group.endIndex === node.endIndex
+        ) {
+          maximumGroupIndex = groupIndex - 1;
+          continue;
+        }
         const owner = Option.getOrUndefined(
           EffectArray.findFirst(
             intervalGroups[groupIndex].declarations,

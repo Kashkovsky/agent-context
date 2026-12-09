@@ -425,7 +425,8 @@ describe('MCP recall background vector refresh', () => {
         topic: 'partial-lexical',
         text: 'Canonical partial outcome remains independently readable.',
       });
-      expect(result.isError).toBe(true);
+      // The canonical commit succeeded, so the pending refresh is a warning, not a tool error.
+      expect(result.isError).not.toBe(true);
       expect(result.structuredContent).toMatchObject({
         mutationOutcome: 'canonical-committed',
         recallReadiness: 'lexical-pending',

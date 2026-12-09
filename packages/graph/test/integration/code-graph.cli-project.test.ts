@@ -93,6 +93,7 @@ describe('code graph CLI project selection', () => {
       expect(String(ambiguous.stderr)).toContain('Set project (or CLI --project)');
       expect(String(ambiguous.stderr)).toContain('- a: apps/a');
       expect(String(ambiguous.stderr)).toContain('- b: apps/b');
+      expect(String(ambiguous.stderr)).toContain('- full: full repository');
 
       const ambiguousBrief = await runCli(['context', 'brief', ...base, '--task', 'find a']).catch(asProcessError);
       expect(ambiguousBrief).toMatchObject({code: 1});
