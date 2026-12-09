@@ -18,7 +18,7 @@ import {
 } from './coordinator.js';
 import {bundledNativeTypeScriptCandidate, verifyNativeTypeScriptCandidate} from './providers/typescript_runtime.js';
 import {SemanticLanguage, SemanticSetupFault} from './provider.js';
-import {semanticHostSelection, type NativeTypeScriptHostCandidate} from './host_catalog.js';
+import {semanticHostSelection, semanticSetupGap, type NativeTypeScriptHostCandidate} from './host_catalog.js';
 import {semanticAgentQueryHost} from './agent_queries.js';
 
 const RuntimeStatus = Schema.Struct({
@@ -97,6 +97,10 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
     },
     ...details,
   });
+  // A language that no shipped setup path configures gets its honest reason instead of a pointer back to setup.
+  const language = typeof input === 'object' && input !== null && 'language' in input ? input.language : undefined;
+  const setupGap = action === 'disable' ? undefined : semanticSetupGap(language);
+  if (setupGap !== undefined && !Schema.is(SemanticLanguage)(language)) return result('unsupported-language', setupGap);
   const parsed = yield* Schema.decodeUnknownEffect(Request, {onExcessProperty: 'error'})(input).pipe(Effect.result);
   if (parsed._tag === 'Failure')
     return result(
@@ -130,6 +134,12 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
           )
         : undefined;
     const existing = yield* inspectSemanticHostProfile(config, worktree).pipe(Effect.result);
+    if (
+      setupGap !== undefined &&
+      !request.profile &&
+      !(existing._tag === 'Success' && existing.success.profile.catalog.java)
+    )
+      return result('missing', setupGap);
     if (
       existing._tag === 'Failure' &&
       !(

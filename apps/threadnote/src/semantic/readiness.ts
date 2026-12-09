@@ -12,7 +12,7 @@ import {readSemanticHostProfile, semanticHostProfileName} from './host_profile.j
 import {SemanticLanguage} from './provider.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {LspFault} from './lsp_transport.js';
-import {semanticHostSelection} from './host_catalog.js';
+import {semanticHostSelection, semanticSetupGap} from './host_catalog.js';
 
 const unavailable = (): SemanticReadinessResult => ({
   version: 1,
@@ -59,6 +59,13 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
       reason: 'callerCwd must be an existing directory',
     } satisfies SemanticReadinessResult;
   const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
+  // Java and Kotlin have no shipped setup path: say so instead of pointing back to setup.
+  const setupGap = request.action === 'start' ? semanticSetupGap(request.language) : undefined;
+  if (request.action === 'start' && setupGap !== undefined) {
+    const current = yield* readSemanticHostProfile(config, worktree).pipe(Effect.option);
+    if (request.language !== 'java' || Option.isNone(current) || !current.value.profile.catalog.java)
+      return {version: 1, status: 'unavailable', reason: setupGap} satisfies SemanticReadinessResult;
+  }
   const selected = yield* readSemanticHostProfile(config, worktree);
   const runtimeIdentity = yield* host.runtimeIdentity;
   const principal = EffectString.slice(0, -5)(semanticHostProfileName(config, worktree));
