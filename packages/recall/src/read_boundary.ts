@@ -317,8 +317,22 @@ export const recallReadyReadResponseSchema = Schema.Struct({
   maintenanceRequested: Schema.Boolean,
   observations: Schema.Array(observation).check(Schema.isMaxLength(1024)),
   value: optional(Schema.Unknown),
+  /** Worker-measured work time in milliseconds. A number only; an older worker omits it. */
+  workerMilliseconds: optional(Schema.Finite),
+  /** Worker-measured time from process start to the start of its work. A number only. */
+  workerBootMilliseconds: optional(Schema.Finite),
 });
 export type RecallReadyReadResponse = typeof recallReadyReadResponseSchema.Type;
+
+/** Parent-side durations of one owned worker read. Numbers only; never part of the wire protocol. */
+export interface RecallReadyReadTiming {
+  readonly commandMilliseconds: number;
+  readonly decodeMilliseconds: number;
+  readonly workerBootMilliseconds?: number;
+  readonly workerMilliseconds?: number;
+}
+/** A boundary may attach its measured timing to the response it returns. */
+export type RecallReadyReadResult = RecallReadyReadResponse & {readonly timing?: RecallReadyReadTiming};
 
 /** Transport failures contain enums only; private request/stdout/stderr never become errors or diagnostics. */
 export class RecallReadyReadBoundaryError extends Schema.TaggedError<
@@ -341,6 +355,6 @@ export class RecallReadyReadBoundary extends Context.Service<
   {
     readonly read: (
       request: RecallReadyReadRequest,
-    ) => Effect.Effect<RecallReadyReadResponse, RecallReadyReadBoundaryError>;
+    ) => Effect.Effect<RecallReadyReadResult, RecallReadyReadBoundaryError>;
   }
 >()('@threadnote/recall/read_boundary/RecallReadyReadBoundary') {}

@@ -297,7 +297,15 @@ const readRequest = Effect.gen(function* () {
 /** Signal-transparent one-shot worker; the parent owns its process and every pipe. */
 export const recallReadyReadWorkerProgram = Effect.gen(function* () {
   const request = yield* readRequest;
-  const served = yield* serveRecallReadyRead(request);
+  const workStartedAt = performance.now();
+  const completed = yield* serveRecallReadyRead(request);
+  // Numbers only. performance.now() counts from process start, so the value at work start is the worker's boot time
+  // up to and including reading the request. The parent derives the remaining overhead from the command duration.
+  const served: RecallReadyReadResponse = {
+    ...completed,
+    workerBootMilliseconds: Math.round(workStartedAt * 1000) / 1000,
+    workerMilliseconds: Math.round((performance.now() - workStartedAt) * 1000) / 1000,
+  };
   const encode = (value: RecallReadyReadResponse) => new TextEncoder().encode(`${JSON.stringify(value)}\n`);
   const complete = encode(served);
   // An oversize result stays bound to its request and names its reason instead of failing opaquely.
@@ -310,6 +318,10 @@ export const recallReadyReadWorkerProgram = Effect.gen(function* () {
           operation: served.operation,
           observations: [],
           maintenanceRequested: served.maintenanceRequested,
+          ...(served.workerMilliseconds === undefined ? {} : {workerMilliseconds: served.workerMilliseconds}),
+          ...(served.workerBootMilliseconds === undefined
+            ? {}
+            : {workerBootMilliseconds: served.workerBootMilliseconds}),
           outcome: 'failed',
           failure: 'output-limit',
         };

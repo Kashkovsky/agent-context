@@ -123,7 +123,7 @@ import {
   recallReadPhaseOutcome,
   mergeRecallOperationalWarnings,
 } from '@threadnote/recall/warning';
-import {withProductionPhaseTiming} from '../../effect/production_log.js';
+import {recordReadyReadSubPhases, withProductionPhaseTiming} from '../../effect/production_log.js';
 import {withAnonymousTelemetryPhase} from '../../effect/telemetry.js';
 import {recordRecallVectorRefreshAnonymousTelemetry} from '../../telemetry/recall_vector_refresh.js';
 import type {ApplyMemoryCandidateInput} from '../../memory/candidate_apply_contract.js';
@@ -1225,6 +1225,7 @@ function runRecallTool(
                   workspaceBranch,
                   workspaceScope: workspaceComponent?.scope,
                 });
+                yield* recordReadyReadSubPhases(prepared.readTiming);
                 semanticResult = prepared.semanticResult;
                 operationalWarnings = mergeRecallOperationalWarnings(operationalWarnings, prepared.operationalWarnings);
                 appendSemanticWarning(semanticResult);

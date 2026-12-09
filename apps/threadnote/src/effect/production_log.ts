@@ -64,7 +64,9 @@ const PRODUCTION_LOG_REPORTED_ERROR_TYPE = 'ReportedError';
 const PRODUCTION_LOG_DIAGNOSTIC_LABEL_MAX_CHARACTERS = 80;
 const PRODUCTION_LOG_ERROR_CAUSE_MAX_DEPTH = 4;
 const PRODUCTION_LOG_IDENTIFIER_MAX_CHARACTERS = 100;
-const PRODUCTION_LOG_PHASE_TIMING_MAX_COUNT = 32;
+// One recall runs at most seven lexical passes. Each pass records its outer phase plus up to four read
+// sub-phases (boot, work, io, decode), so 7 * 5 entries and the other recall phases must fit without dropping an outer entry.
+const PRODUCTION_LOG_PHASE_TIMING_MAX_COUNT = 64;
 const PRODUCTION_LOG_SUPPORT_FILE_READ_MAX_BYTES = 256 * 1024;
 const PRODUCTION_LOG_SUPPORT_UTF8_BYTES_PER_CHARACTER = 4;
 const PRODUCTION_LOG_SUPPORT_LINE_SLACK_BYTES = 4 * 1024;
@@ -89,6 +91,10 @@ export const PRODUCTION_LOG_PHASES = [
   'recall.workspace-context',
   'recall.semantic-retrieval',
   'recall.lexical-ranking',
+  'recall.lexical-ranking.worker-boot',
+  'recall.lexical-ranking.worker-io',
+  'recall.lexical-ranking.worker-work',
+  'recall.lexical-ranking.parent-decode',
 ] as const;
 
 export type ProductionLogPhase = (typeof PRODUCTION_LOG_PHASES)[number];
@@ -106,6 +112,7 @@ export interface ProductionLogPhaseTiming {
 
 interface ProductionLogPhaseRecorderShape {
   readonly unavailable: (phase: ProductionLogPhase) => Effect.Effect<void>;
+  readonly record: (phase: ProductionLogPhase, durationMilliseconds: number) => Effect.Effect<void>;
   readonly time: <A, E, R>(
     phase: ProductionLogPhase,
     effect: Effect.Effect<A, E, R>,
@@ -289,6 +296,15 @@ export function withProductionLogging<A, E, R>(
           if (phaseTimings.length < PRODUCTION_LOG_PHASE_TIMING_MAX_COUNT)
             phaseTimings.push({phase, outcome: 'unavailable', durationMilliseconds: 0});
         }),
+      record: (phase, durationMilliseconds) =>
+        Effect.sync(() => {
+          if (phaseTimings.length < PRODUCTION_LOG_PHASE_TIMING_MAX_COUNT)
+            phaseTimings.push({
+              phase,
+              outcome: 'success',
+              durationMilliseconds: Math.max(0, Math.round(durationMilliseconds)),
+            });
+        }),
       time: <PhaseValue, PhaseError, PhaseRequirements>(
         phase: ProductionLogPhase,
         phaseEffect: Effect.Effect<PhaseValue, PhaseError, PhaseRequirements>,
@@ -366,6 +382,41 @@ export function withProductionPhaseTiming<A, E, R>(
 export const recordUnavailableProductionPhase = (phase: ProductionLogPhase) =>
   Effect.serviceOption(ProductionLogPhaseRecorder).pipe(
     Effect.flatMap(recorder => (Option.isSome(recorder) ? recorder.value.unavailable(phase) : Effect.void)),
+  );
+
+/**
+ * Records the non-overlapping numeric parts of one owned ready-read worker call. Worker boot is the worker-reported
+ * time from process start to the start of its work. Worker work is its reported work time. Worker io is the rest of
+ * the command duration (stdin, stdout and exit), clamped at zero, and is recorded only when both boot and work are reported. Parent decode covers the boundary and package
+ * decode. Each pass adds its own entries; nothing is summed. Parts an older worker does not report are skipped.
+ */
+export const recordReadyReadSubPhases = (
+  timing:
+    | {
+        readonly commandMilliseconds: number;
+        readonly decodeMilliseconds: number;
+        readonly workerBootMilliseconds?: number;
+        readonly workerMilliseconds?: number;
+      }
+    | undefined,
+) =>
+  Effect.serviceOption(ProductionLogPhaseRecorder).pipe(
+    Effect.flatMap(recorder => {
+      if (Option.isNone(recorder) || timing === undefined) return Effect.void;
+      const service = recorder.value;
+      return Effect.gen(function* () {
+        const boot = timing.workerBootMilliseconds;
+        const work = timing.workerMilliseconds;
+        if (boot !== undefined) yield* service.record('recall.lexical-ranking.worker-boot', boot);
+        if (work !== undefined) yield* service.record('recall.lexical-ranking.worker-work', work);
+        if (boot !== undefined && work !== undefined)
+          yield* service.record(
+            'recall.lexical-ranking.worker-io',
+            Math.max(0, timing.commandMilliseconds - work - boot),
+          );
+        yield* service.record('recall.lexical-ranking.parent-decode', timing.decodeMilliseconds);
+      });
+    }),
   );
 
 export const runProductionLogs = Effect.fn('productionLog.runProductionLogs')(function* (config: RuntimeConfig) {
