@@ -4,10 +4,15 @@ This dossier records disposable P00 feasibility probes, later phase-labelled com
 service, ship providers, certify production support, or complete a release gate on its own. Native cycle receipts own
 phase acceptance; every provider's `productionQualified` flag remains false.
 
-The current release scope is TypeScript/JavaScript, Python, Go, Rust and Java. Kotlin is deferred by the user's
-2026-10-26 direction. Kotlin JVM, mixed Java/Kotlin, Android and Kotlin Multiplatform qualification are outside the
-current release gates. Existing Kotlin observations remain in the ledger as historical evidence; they do not qualify
-Java or block its independent qualification.
+The 6.0 release scope is TypeScript/JavaScript, Python, Go and Rust. Java is deferred to Threadnote 6.1 by the user's
+2026-12-09 decision. No JDT LS or m2e setup passed the examination that it imports a project without running the project
+build, and no Maven or Gradle import qualified. So the Java import contract registries in
+`apps/threadnote/src/semantic/java_import.ts` are empty, and no Java project can reach `ready`. Java code, tests and
+ledger evidence stay in place behind that gate as inputs for 6.1.
+
+Kotlin is deferred by the user's 2026-10-26 direction. Kotlin JVM, mixed Java/Kotlin, Android and Kotlin Multiplatform
+qualification are outside the current release gates. Existing Kotlin observations stay in the ledger as historical
+evidence. They do not qualify Java or block its independent qualification.
 
 ## Historical P00 probe ownership and execution
 

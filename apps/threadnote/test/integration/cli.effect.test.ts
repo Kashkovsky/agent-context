@@ -621,6 +621,8 @@ describe('Effect CLI', () => {
     }
     expect(path.stdout).toContain('--workset string');
     expect(impact.stdout).toContain('--workset string');
+    // `graph impact <symbol>` takes the target as a positional argument, like --query.
+    expect(impact.stdout).toContain('[<target>]');
     expect(topology.stdout).toContain('--workset string');
     expect(topology.stdout).toContain('--edge-limit integer');
     expect(topology.stdout).toContain('--node-limit, --limit integer');

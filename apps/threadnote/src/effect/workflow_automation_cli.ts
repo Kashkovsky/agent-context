@@ -183,6 +183,7 @@ export function makeWorkflowAutomationCommand(withRuntime: CliRuntimeRunner) {
               currentBehavior: fields.currentBehavior,
               desiredChange: fields.desiredChange,
               affectedPaths: fields.affectedPaths,
+              ...(fields.newPaths.length === 0 ? {} : {newPaths: fields.newPaths}),
               acceptanceCriterion: fields.acceptanceCriterion,
               verification: fields.verification,
               eligibilityRationale: fields.eligibilityRationale,

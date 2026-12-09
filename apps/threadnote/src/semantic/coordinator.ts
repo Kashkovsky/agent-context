@@ -50,6 +50,7 @@ import {
   makeSemanticStartupBinding,
   runSemanticSelectedVerification,
   runSemanticVerificationWorker,
+  semanticReadinessObservationCurrent,
   verifyReadinessProfile,
   type SemanticStartupControl,
 } from './readiness_jobs.js';
@@ -1303,7 +1304,7 @@ export const serveSemanticEndpoint = Effect.fn('semantic.serveEndpoint')(functio
                 ? coordinator.observe!(observation, Math.min(45000, remaining))
                 : agentQueries.observe(observation, Math.min(45000, remaining));
               if (source.buffer) yield* verifyReadinessProfile(options.dataHome!, source, coordinator.catalogKey!);
-              return current !== undefined && observationKey(current) === observationKey(observation);
+              return semanticReadinessObservationCurrent(source, observation, current);
             }),
           close: observation =>
             observation.view.kind === 'overlay'

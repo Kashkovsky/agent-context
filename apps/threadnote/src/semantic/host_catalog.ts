@@ -1,4 +1,4 @@
-import {Array as EffectArray, Schema, String as EffectString} from 'effect';
+import {Array as EffectArray, Record, Schema, String as EffectString} from 'effect';
 import {Digest} from '@threadnote/semantic/contracts';
 import {nativeTypeScriptAssetPins} from '@threadnote/graph/typescript_native_asset_pins';
 import {PythonEnvironment} from './providers/python_project.js';
@@ -68,6 +68,22 @@ export const semanticHostSelection = {
   rust: {provider: 'rust-analyzer', slot: 'rust'},
   java: {provider: 'jdtls', slot: 'java'},
 } as const;
+
+/**
+ * Languages that no shipped setup path can configure, with the reason an agent sees on every semantic surface.
+ * Java needs a jdtls candidate plus a prepared project model. Threadnote does not bundle jdtls, and only
+ * `semantic import run` can prepare the model; its enforcement and trusted contract registries are empty, so it refuses.
+ * Kotlin is deferred from the release scope.
+ */
+const semanticSetupGaps: Readonly<Record<string, string>> = {
+  java: 'Java semantic analysis is not available in this Threadnote release. Threadnote does not bundle the jdtls provider and cannot prepare a Java project model for it yet, so no shipped setup path or JDK install turns it on. Use the structural code graph (inspect_code_graph, analyze_code_graph) and memory for Java',
+  kotlin:
+    'Kotlin semantic analysis is not supported in this Threadnote release. Use the structural code graph (inspect_code_graph, analyze_code_graph) and memory for Kotlin',
+};
+
+/** The reason a language has no setup path in this release, or undefined when setup can configure it. */
+export const semanticSetupGap = (language: unknown): string | undefined =>
+  typeof language === 'string' && Record.has(semanticSetupGaps, language) ? semanticSetupGaps[language] : undefined;
 
 export const semanticCandidateKey = (candidate: TypeScriptHostCandidate) =>
   JSON.stringify([

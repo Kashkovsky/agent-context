@@ -351,6 +351,7 @@ export function makeNativeTaskStartCommand<E, R>(
     readonly currentBehavior?: string;
     readonly desiredChange?: string;
     readonly affectedPaths: readonly string[];
+    readonly newPaths: readonly string[];
     readonly acceptanceCriterion?: string;
     readonly verification?: string;
     readonly eligibilityRationale?: string;
@@ -381,7 +382,11 @@ export function makeNativeTaskStartCommand<E, R>(
       title: optionalString('title', 'Task title'),
       currentBehavior: optionalString('current-behavior', 'Current behavior'),
       desiredChange: optionalString('desired-change', 'Desired behavior'),
-      affectedPaths: repeatedString('affected-path', 'Repository-relative source path; repeat for each path'),
+      affectedPaths: repeatedString('affected-path', 'Existing repository-relative source path; repeat for each path'),
+      newPaths: repeatedString(
+        'new-path',
+        'Repository-relative file the change creates; must not exist yet; repeatable',
+      ),
       acceptanceCriterion: optionalString('acceptance', 'Acceptance criterion'),
       verification: optionalString('verification', 'How the acceptance criterion will be verified'),
       eligibilityRationale: optionalString('eligibility-rationale', 'Human-authored bounded-fix eligibility rationale'),

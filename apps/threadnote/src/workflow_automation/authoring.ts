@@ -74,6 +74,7 @@ import {
   makeAuthoringArtifacts,
   nativePlanPhaseDefinitionHash,
   splitAuthoringText,
+  authoringHistoryRelations,
   authoringRelations,
   verifiedAuthoringRoot,
   type AuthoringReference,
@@ -208,7 +209,11 @@ const inspectSource = Effect.fn('workflowAutomation.authoring.inspectSource')(fu
     )
       return yield* fail('invalid-scope', 'Source paths must be canonical repository-relative files.');
     const label = sourcePathLabel(origins?.[index], relative);
-    const unavailable = () => fail('source-path-unavailable', `${label}: file is missing or inaccessible.`);
+    const unavailable = () =>
+      fail(
+        'source-path-unavailable',
+        `${label}: file is missing or inaccessible. If the change creates this file, declare it in newPaths instead of affectedPaths.`,
+      );
     const actual = yield* fs.realPath(path.join(root, relative)).pipe(Effect.mapError(() => unavailable()));
     if (!Effect2.pipe(actual, EffectString.startsWith(root + path.sep)))
       return yield* fail('invalid-scope', 'Source files cannot escape the bound checkout.');
@@ -228,6 +233,65 @@ const inspectSource = Effect.fn('workflowAutomation.authoring.inspectSource')(fu
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(head))
     return yield* fail('invalid-scope', 'Source inspection requires an existing Git commit.');
   return {head, files};
+});
+
+/** Check that each file a change will create is absent, canonical, and has a parent inside the checkout. */
+export const inspectNativeNewPaths = Effect.fn('workflowAutomation.authoring.inspectNewPaths')(function* (
+  repo: string,
+  newPaths: readonly string[],
+) {
+  if (newPaths.length === 0) return;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.realPath(repo);
+  for (const relative of newPaths) {
+    if (
+      relative.length > 4096 ||
+      Effect2.pipe(relative, EffectString.includes('\\')) ||
+      Effect2.pipe(relative, EffectString.includes(':')) ||
+      hasControl(relative) ||
+      path.isAbsolute(relative) ||
+      EffectArray.some(
+        Effect2.pipe(relative, EffectString.split('/')),
+        segment => !segment || segment === '.' || segment === '..',
+      )
+    )
+      return yield* fail('invalid-scope', `newPaths ${relative}: must be a canonical repository-relative path.`);
+    const target = path.join(root, relative);
+    // A symlink, even a dangling one, means the path is taken.
+    const linked = yield* fs.readLink(target).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    );
+    const present = linked || (yield* fs.exists(target).pipe(Effect.orElseSucceed(() => true)));
+    if (present)
+      return yield* fail(
+        'new-path-exists',
+        `newPaths ${relative}: file already exists. List existing files in affectedPaths instead.`,
+      );
+    let ancestor = path.dirname(target);
+    while (!(yield* fs.exists(ancestor).pipe(Effect.orElseSucceed(() => true)))) {
+      if (
+        yield* fs.readLink(ancestor).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        )
+      )
+        return yield* fail('invalid-scope', `newPaths ${relative}: parent must be a directory inside the checkout.`);
+      const next = path.dirname(ancestor);
+      if (next === ancestor) break;
+      ancestor = next;
+    }
+    const actual = yield* fs
+      .realPath(ancestor)
+      .pipe(
+        Effect.mapError(() => fail('new-path-parent-unavailable', `newPaths ${relative}: parent is inaccessible.`)),
+      );
+    const inside = actual === root || Effect2.pipe(actual, EffectString.startsWith(root + path.sep));
+    const stat = yield* fs.stat(actual).pipe(Effect.orElseSucceed(() => undefined));
+    if (!inside || stat?.type !== 'Directory')
+      return yield* fail('invalid-scope', `newPaths ${relative}: parent must be a directory inside the checkout.`);
+  }
 });
 
 /** Preserve the first business-field origin for each source path in document order. */
@@ -399,6 +463,7 @@ export const runNativeAuthoring = <R>(
       if (!request.literalOnly) yield* call(base('graph-ready'));
       // currentBinding validation above admits this exact checkout.
       const journal = yield* withWorkflowLock(config, state.bindingId, inspectWorkflowJournal(config, state.bindingId));
+      yield* inspectNativeNewPaths(journal.state.binding.repo, request.newPaths ?? []);
       return {
         source: yield* inspectSource(journal.state.binding.repo, request.paths),
         discovery: request.literalOnly ? 'exact-literals' : 'ready-graph',
@@ -1353,7 +1418,10 @@ const saveAuthoring = <R>(
                 ),
               ]
             : document.context.evidenceRefs;
-        if (stableJson(intent.relations ?? []) !== stableJson(authoringRelations(contextRelations, links)))
+        if (
+          stableJson(intent.relations ?? []) !==
+          stableJson(authoringRelations(contextRelations, links, root.previous ? [root.previous] : []))
+        )
           return yield* fail('pending-operation', 'The prepared root’s native child relations differ from its body.');
         const summary =
           document.objective +
@@ -1652,13 +1720,16 @@ const saveAuthoring = <R>(
               body: prior.body,
               nameHint: 'history',
               role: 'authoring-history',
-              relations: priorRoot
-                ? [
-                    priorRoot.data,
-                    ...EffectArray.map(priorRoot.documents, item => item.reference),
-                    ...(priorRoot.previous ? [priorRoot.previous] : []),
-                  ]
-                : [],
+              ...authoringHistoryRelations(
+                priorRoot
+                  ? [
+                      priorRoot.data,
+                      ...EffectArray.map(priorRoot.documents, item => item.reference),
+                      ...(priorRoot.previous ? [priorRoot.previous] : []),
+                    ]
+                  : [],
+                [data, ...EffectArray.map(documents, item => item.reference)],
+              ),
             }),
           )
         : undefined;
@@ -1709,6 +1780,8 @@ const saveAuthoring = <R>(
         expectedRevision: prior?.revision ?? null,
         ...(prior ? {uri: prior.uri} : {}),
         relations: links,
+        // The history child holds the replaced root body; the root is its current version.
+        ...(previous ? {supersedes: [previous]} : {}),
       });
       const artifact = yield* rootWrite.pipe(
         Effect.provideService(CurrentNativeJobReadyPromotion, readiness === 'ready'),

@@ -207,12 +207,14 @@ function normalizeWorkspaceDependencies(
 ): readonly CodeGraphWorkspaceDependency[] {
   return uniqueBy(
     dependencies,
-    dependency => `${dependency.targetId}\0${dependency.provenance}\0${dependency.evidence ?? ''}`,
+    dependency =>
+      `${dependency.targetId}\0${dependency.provenance}\0${dependency.evidence ?? ''}\0${dependency.usage ?? ''}`,
   ).sort(
     (left, right) =>
       compareCodeUnits(left.targetId, right.targetId) ||
       compareCodeUnits(left.provenance, right.provenance) ||
-      compareCodeUnits(left.evidence ?? '', right.evidence ?? ''),
+      compareCodeUnits(left.evidence ?? '', right.evidence ?? '') ||
+      compareCodeUnits(left.usage ?? '', right.usage ?? ''),
   );
 }
 

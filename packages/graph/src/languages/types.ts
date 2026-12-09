@@ -81,10 +81,17 @@ export type CodeGraphWorkspaceBuildSystem =
 export type CodeGraphWorkspaceComponentKind = 'module' | 'package' | 'project' | 'target';
 export type CodeGraphWorkspaceProvenance = 'declared' | 'inferred';
 
+/**
+ * How a dependency is used when the build system says so. An absent usage is a source dependency. Build, runtime,
+ * and test dependencies stay in the workspace model for invalidation, but a scoped graph closure does not follow them.
+ */
+export type CodeGraphWorkspaceDependencyUsage = 'build' | 'runtime' | 'test';
+
 export interface CodeGraphWorkspaceDependency {
   readonly evidence?: string;
   readonly provenance: CodeGraphWorkspaceProvenance;
   readonly targetId: string;
+  readonly usage?: CodeGraphWorkspaceDependencyUsage;
 }
 
 export interface CodeGraphBuildWorkspace {
@@ -127,6 +134,7 @@ export const CodeGraphWorkspaceSchema = Schema.Struct({
           evidence: Schema.optionalKey(Schema.String),
           provenance: Schema.Literals(['declared', 'inferred']),
           targetId: Schema.String,
+          usage: Schema.optionalKey(Schema.Literals(['build', 'runtime', 'test'])),
         }),
       ),
       externalDependencies: Schema.optionalKey(Schema.Array(CodeGraphExternalDependencySchemaV1)),

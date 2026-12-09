@@ -1,5 +1,6 @@
 import {SecureRandom} from 'effect/crypto';
 import {Array as EffectArray} from 'effect';
+import {CODE_GRAPH_RELATIONS, parseCodeGraphRelationList} from '@threadnote/graph/fact/validation';
 import {Clock, Console, Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {startProgress, withProgressLine} from '../cli_ui.js';
 import {writeFinalCliOutput} from '../effect/cli/output.js';
@@ -19,6 +20,8 @@ import {
   formatCodeGraphPurgeProgressLine,
   formatCodeGraphRepairProgressLine,
   makeCodeGraphHumanProgressReporter,
+  makeCodeGraphHumanProgressSession,
+  withCodeGraphProgressHeartbeat,
 } from '@threadnote/graph/cli/progress';
 import {makeCodeGraphJsonProgressReporter} from '@threadnote/graph/json_progress';
 import {codeGraphLayout, codeGraphWorktreeLockPath} from '@threadnote/graph/layout';
@@ -33,6 +36,7 @@ import {
   type ObsoleteCodeGraphStoreInventory,
 } from '@threadnote/graph/maintenance';
 import {CodeGraphQueryService, observationFromCodeGraphStatus, renderCodeGraphResult} from '@threadnote/graph/query';
+import {neighborSeedNodeId} from '@threadnote/graph/query/selector';
 import {
   repositoryChangesSince,
   repositoryIdentityMatchesExpectation,
@@ -97,6 +101,7 @@ import {
   codeGraphEtaBasisLabel as etaBasisLabel,
   formatCodeGraphStatusDuration as formatStatusDuration,
   renderCodeGraphBuildCounters as renderBuildCounters,
+  renderCodeGraphBuildOwner as renderBuildOwner,
   renderCodeGraphReadySnapshotStatus as renderReadySnapshotStatus,
 } from '@threadnote/graph/status/render';
 import {inspectAllCodeGraphsLocal, renderCodeGraphDiagnostics} from '@threadnote/graph/diagnostics';
@@ -459,10 +464,8 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
     yield* Console.log(
       `Build: ${current.state} · ${current.observation.liveness}${current.coordination?.progressSilent ? ' (progress silent)' : ''} · ${current.phase}/${current.subphase ?? 'unknown'}`,
     );
-    yield* Console.log(
-      `Owner: PID ${current.owner.processId} · Bun ${current.owner.runtimeVersion} · ` +
-        `heartbeat ${formatStatusDuration(current.observation.heartbeatAgeMilliseconds)} ago`,
-    );
+    const ownerLine = renderBuildOwner(current);
+    if (ownerLine !== undefined) yield* Console.log(ownerLine);
     if (current.scheduling?.queue) {
       const queue = current.scheduling.queue;
       yield* Console.log(
@@ -896,26 +899,31 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
     return;
   }
   yield* Console.log(`Indexing code graph: ${identity.displayName}`);
-  const formatProgress = yield* makeCodeGraphHumanProgressReporter();
+  const progressSession = yield* makeCodeGraphHumanProgressSession();
+  const formatProgress = progressSession.format;
   const summary = yield* withProgressLine('Scanning repository source from Git.', update =>
-    indexer
-      .index({
-        cwd,
-        vectorPolicy,
-        ...(options.expectedIdentity ? {expectedIdentity: options.expectedIdentity} : {}),
-        force: options.full,
-        onProgress: state => formatProgress(state).pipe(Effect.flatMap(update)),
-        ...(route.state === 'selected' ? {project: route.project} : {}),
-        threadnoteHome: config.agentContextHome,
-      })
-      .pipe(
-        Effect.tap(summary =>
-          update(
-            `Ready · ${summary.snapshot.fileCount} files · ${summary.snapshot.symbolCount} symbols · ` +
-              `${summary.snapshot.edgeCount} edges`,
+    withCodeGraphProgressHeartbeat(
+      progressSession,
+      update,
+      indexer
+        .index({
+          cwd,
+          vectorPolicy,
+          ...(options.expectedIdentity ? {expectedIdentity: options.expectedIdentity} : {}),
+          force: options.full,
+          onProgress: state => formatProgress(state).pipe(Effect.flatMap(update)),
+          ...(route.state === 'selected' ? {project: route.project} : {}),
+          threadnoteHome: config.agentContextHome,
+        })
+        .pipe(
+          Effect.tap(summary =>
+            update(
+              `Ready · ${summary.snapshot.fileCount} files · ${summary.snapshot.symbolCount} symbols · ` +
+                `${summary.snapshot.edgeCount} edges`,
+            ),
           ),
         ),
-      ),
+    ),
   );
   yield* Console.log(
     `Code graph ready for ${summary.identity.displayName}: ${summary.snapshot.fileCount} file(s), ` +
@@ -1199,10 +1207,17 @@ export const runCodeGraphInspect = Effect.fn('codeGraph.command.inspect')(functi
       readonly readTimeoutMilliseconds?: number;
       readonly budgetTokens?: number;
       readonly cursor?: string;
+      /** Comma-separated relation types for graph neighbors. */
+      readonly relation?: string;
       readonly seedQueries?: readonly string[];
       readonly workset?: string;
     },
 ) {
+  const relationTypes = options.relation === undefined ? undefined : parseCodeGraphRelationList(options.relation);
+  if (options.relation !== undefined && relationTypes === undefined)
+    return yield* CodeGraphCommandError.make({
+      message: `--relation accepts a comma-separated list of: ${EffectArray.join(CODE_GRAPH_RELATIONS, ', ')}.`,
+    });
   // oxlint-disable-next-line effecttsgo/prefer-effect-string -- Keep native optional chaining so the branch narrows `options.workset`.
   if (options.workset?.trim()) {
     // oxlint-disable-next-line effecttsgo/prefer-effect-string -- This read uses the value narrowed by the guard above.
@@ -1270,20 +1285,24 @@ export const runCodeGraphInspect = Effect.fn('codeGraph.command.inspect')(functi
   ) {
     return yield* CodeGraphCommandError.make({message: '--cursor and --budget-tokens require --workset.'});
   }
-  if (
-    options.operation === 'query' &&
-    !Effect2.pipe(options.query, effectOptionalString =>
-      effectOptionalString == null ? undefined : Effect2.pipe(effectOptionalString, EffectString.trim),
-    )
-  ) {
+  const present = (value: string | undefined) =>
+    value !== undefined && Effect2.pipe(value, EffectString.trim, EffectString.isNonEmpty);
+  if (options.operation === 'query' && !present(options.query))
     return yield* CodeGraphCommandError.make({message: 'A graph query requires --query.'});
-  }
+  if (options.operation === 'neighbors' && !present(options.nodeId) && !present(options.query))
+    return yield* CodeGraphCommandError.make({message: 'graph neighbors requires --node-id or --query.'});
+  const seedNodeId =
+    options.operation === 'neighbors' ? neighborSeedNodeId(options.nodeId, options.query) : options.nodeId;
   // oxlint-disable-next-line effecttsgo/prefer-effect-string -- Keep optional-chain narrowing for the qualified node identifier.
-  const qualifiedTarget = options.nodeId?.startsWith('cgr_')
-    ? yield* resolveCodeGraphQualifiedRefTarget(config, options.nodeId, options.cwd, options.project)
+  const qualifiedTarget = seedNodeId?.startsWith('cgr_')
+    ? yield* resolveCodeGraphQualifiedRefTarget(config, seedNodeId, options.cwd, options.project)
     : undefined;
-  const effectiveOptions =
-    qualifiedTarget === undefined ? options : {...options, cwd: qualifiedTarget.cwd, nodeId: qualifiedTarget.nodeId};
+  const {relation: _relation, ...inspectOptions} = options;
+  const effectiveOptions = {
+    ...inspectOptions,
+    ...(relationTypes === undefined ? {} : {relationTypes}),
+    ...(qualifiedTarget === undefined ? {} : {cwd: qualifiedTarget.cwd, nodeId: qualifiedTarget.nodeId}),
+  };
   const service = yield* CodeGraphQueryService;
   const cwd = yield* commandCwd(effectiveOptions.cwd);
   const freshness = options.freshness ?? defaultCodeGraphCliFreshness(options.operation);

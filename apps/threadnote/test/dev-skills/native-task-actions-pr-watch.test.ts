@@ -18,7 +18,7 @@ import {
 import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
 import {EffectMcpServerAdapter} from '../../src/effect/ai/mcp.js';
 import {registerWorkflowTaskTool} from '../../src/mcp/server/workflow.js';
-import {readNativeTaskView} from '../../src/workflow_automation/task.js';
+import {nativeTaskPhaseWatchRefs, readNativeTaskView} from '../../src/workflow_automation/task.js';
 import {runWorkflowAutomation} from '../../src/workflow_automation/index.js';
 import {inCheckout} from '../../src/workflow_automation/task_action_helpers.js';
 import {inspectOldBindingOwners} from '../../src/workflow_automation/task_binding_transition.js';
@@ -381,6 +381,9 @@ describe('native task actions', () => {
           validationRef,
           String(watchCard.deliveryRef),
           openPr.url,
+          undefined,
+          // The delivery result names the PR as `pr`; passing it back must select the same canonical route.
+          {pr: openPr.url},
         );
         // The workflow-bound watch replaces the standalone one, so the session is woken once per PR event.
         expect(watch.result).toMatchObject({
@@ -777,6 +780,21 @@ describe('native task actions', () => {
         expect(watch.spawnCount()).toBe(2);
         return;
       }
+      const mismatchedPr = yield* attemptSimulatedTaskWatch(
+        f,
+        'native-run',
+        'one',
+        validationRef,
+        String(watchCard.deliveryRef),
+        openPr.url,
+        undefined,
+        Effect.void,
+        {pr: 'https://github.com/other-owner/other-repo/pull/99'},
+      );
+      expect(mismatchedPr.result).toMatchObject({ok: false, failure: {code: 'watch-pr-mismatch'}});
+      expect(mismatchedPr.collectorSpawns).toBe(0);
+      expect(mismatchedPr.startedWatch).toBeUndefined();
+      expect(yield* f.fs.readFileString(f.statePath())).toBe(beforeOpen);
       const forgedStart = yield* attemptSimulatedTaskWatch(
         f,
         'native-run',
@@ -995,6 +1013,71 @@ describe('native task actions', () => {
             deliveryRef: String(completed.deliveryRef),
           }),
         ),
+      ).toMatchObject({status: 'watch-updated'});
+    }).pipe(run),
+  );
+
+  effectIt.effect('delivers and watches the committed HEAD of a reviewed dirty tree without a second review', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture(['one'], 'pr', false, false, true, undefined, undefined, {}, {policy: 'standard'});
+      const task = (command: string, fields: Record<string, unknown> = {}) =>
+        runNativeTaskAction(f.config, {command, runId: 'native-run', callerCwd: f.repo, ...fields}).pipe(
+          Effect.map(object),
+        );
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "dirty reviewed";\n');
+      const dirty = yield* task('record-snapshot');
+      yield* task('record-review', {
+        snapshotRef: String(dirty.snapshotRef),
+        report: {mode: 'full', selected: ['correctness', 'simplicity'], findings: []},
+      });
+      yield* f.git(['commit', '-qam', 'Commit the reviewed tree']);
+      const headSha = EffectString.trim((yield* f.git(['rev-parse', 'HEAD'])).stdout);
+      const committed = yield* task('record-snapshot');
+      expect(committed).toMatchObject({replayed: false, snapshot: {snapshot: {head: headSha}}});
+      const validation = yield* task('record-validation', {
+        snapshotRef: String(committed.snapshotRef),
+        validation: {
+          checks: [{command: 'phase one check', result: 'passed', evidence: 'Private fixture passed.'}],
+          acceptance: [{id: 'accept-one', result: 'passed', evidence: 'Phase one source is committed.'}],
+        },
+      });
+      const pr = {
+        url: 'https://github.com/example/repo/pull/42',
+        headSha,
+        branch: 'feature/one',
+        baseBranch: 'main',
+        state: 'open' as const,
+      };
+      const delivered = yield* task('deliver-pr', {
+        validationRef: String(validation.validationRef),
+        commitEvidence: `Private fixture commit ${headSha}`,
+        pr,
+        publication: {exemption: 'small-fix', reason: 'Private bounded fixture publication authority.'},
+      });
+      expect(delivered).toMatchObject({status: 'watch-required'});
+      const watch = yield* startSimulatedTaskWatch(
+        f,
+        'native-run',
+        'one',
+        String(validation.validationRef),
+        String(delivered.deliveryRef),
+        pr.url,
+      );
+      expect(watch.result).toMatchObject({ok: true, value: {receipt: {pr, watch: {state: 'active'}}}});
+      const phase = (yield* readNativeWorkflowState(f.config, 'native-run'))?.state.cycle?.state.phases.one;
+      expect(phase).toMatchObject({status: 'published', head: headSha, delivery: {headSha}});
+      // The watch proof resolves the latest of the two snapshots of the validated tree.
+      const stored = yield* readNativeWorkflowState(f.config, 'native-run');
+      expect(stored && nativeTaskPhaseWatchRefs(stored, 'one')).toMatchObject({
+        prUrl: pr.url,
+        validationRef: validation.validationRef,
+      });
+      expect(
+        yield* task('watch-pr', {
+          operation: 'inspect',
+          validationRef: String(validation.validationRef),
+          deliveryRef: String(delivered.deliveryRef),
+        }),
       ).toMatchObject({status: 'watch-updated'});
     }).pipe(run),
   );

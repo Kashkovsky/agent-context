@@ -46,9 +46,11 @@ import {codeGraphScopeAdmitsPath} from '../scope/applicability.js';
 import {observeCodeGraphBackgroundDemand, type CodeGraphRefreshDemandIdentity} from '../refresh/demand.js';
 import {resolveRepositoryIdentity} from '../repository.js';
 import {NATIVE_TYPESCRIPT_PREPARED_ASSET_ENV} from '../typescript_native_asset_pins.js';
+import {CODE_GRAPH_RELATIONS} from '../fact/validation.js';
 import {
   CodeGraphSnapshotUnavailable,
   type CodeGraphQueryResult,
+  type CodeGraphRelation,
   type CodeGraphStatus,
   type RepositoryIdentity,
 } from '../types.js';
@@ -92,6 +94,7 @@ interface CodeGraphImpactQueryRequest {
   readonly nodeLimit: number;
   readonly operation: CodeGraphIsolatedQueryOperation;
   readonly packageName?: string;
+  readonly relationTypes?: readonly CodeGraphRelation[];
   readonly projectScopeReceipt?: CodeGraphQueryScopeReceipt;
   readonly protocol: typeof CODE_GRAPH_IMPACT_QUERY_PROTOCOL;
   readonly query: string;
@@ -197,6 +200,7 @@ export interface IsolatedCodeGraphQueryInput {
   readonly nodeLimit: number;
   readonly operation: CodeGraphIsolatedQueryOperation;
   readonly packageName?: string;
+  readonly relationTypes?: readonly CodeGraphRelation[];
   /** Parent-observed scope is reduced to a compact receipt at the worker boundary. */
   readonly projectScope?: CodeGraphQueryScope;
   readonly query?: string;
@@ -624,6 +628,7 @@ export const serveCodeGraphDiscoveryRead = Effect.fn('codeGraph.serveDiscoveryQu
       nodeLimit: request.nodeLimit,
       operation: request.operation,
       packageName: request.packageName,
+      ...(request.relationTypes === undefined ? {} : {relationTypes: request.relationTypes}),
       query:
         request.operation === 'impact'
           ? impactQueryTransportSelector(request.query, request.seedQueries)
@@ -782,6 +787,7 @@ export function impactQueryWorkerInspectOptions(
     nodeLimit: request.nodeLimit,
     operation: request.operation,
     packageName: request.packageName,
+    ...(request.relationTypes === undefined ? {} : {relationTypes: request.relationTypes}),
     query: request.query,
     deferProjectScopePresentation: request.projectScopeReceipt !== undefined,
     readyScopeReceipt: request.projectScopeReceipt,
@@ -820,6 +826,7 @@ function encodeImpactQueryRequest(
     nodeLimit: input.nodeLimit,
     operation: input.operation,
     ...(input.packageName === undefined ? {} : {packageName: input.packageName}),
+    ...(input.relationTypes === undefined ? {} : {relationTypes: input.relationTypes}),
     ...(projectScopeReceipt === undefined ? {} : {projectScopeReceipt}),
     protocol: CODE_GRAPH_IMPACT_QUERY_PROTOCOL,
     query:
@@ -909,6 +916,11 @@ function validImpactQueryRequest(value: unknown): value is CodeGraphImpactQueryR
     (record.includeModelAssociations !== undefined && typeof record.includeModelAssociations !== 'boolean') ||
     (record.nodeId !== undefined && !validProtocolText(record.nodeId)) ||
     (record.packageName !== undefined && !validProtocolText(record.packageName)) ||
+    (record.relationTypes !== undefined &&
+      (record.operation !== 'neighbors' ||
+        !EffectArray.isArray(record.relationTypes) ||
+        record.relationTypes.length > CODE_GRAPH_RELATIONS.length ||
+        !EffectArray.every(record.relationTypes, relation => isOneOf(CODE_GRAPH_RELATIONS, relation)))) ||
     (record.projectScopeReceipt !== undefined && !validCodeGraphQueryScopeReceipt(record.projectScopeReceipt)) ||
     (record.readySnapshotId !== undefined && !validSnapshotId(record.readySnapshotId)) ||
     (record.seedQueryCount !== undefined && !boundedInteger(record.seedQueryCount, 0, Number.MAX_SAFE_INTEGER)) ||
@@ -1007,8 +1019,9 @@ function validOperationSelectors(
     case 'query':
       return request.query !== '';
     case 'node':
-    case 'neighbors':
       return request.nodeId !== undefined;
+    case 'neighbors':
+      return request.nodeId !== undefined || request.query !== '';
     case 'path':
       return request.from !== undefined && request.to !== undefined;
     case 'explain':

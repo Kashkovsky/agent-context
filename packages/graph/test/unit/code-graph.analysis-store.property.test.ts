@@ -5,7 +5,9 @@ import {describe, expect, it} from '@effect/vitest';
 import {Effect} from 'effect';
 import * as FC from 'fast-check';
 import {
+  codeGraphAnalysisDegreeRankStatement,
   codeGraphAnalysisEdgeAggregatePageStatement,
+  codeGraphAnalysisEdgeSamplePageStatement,
   codeGraphAnalysisSymbolAggregatePageStatement,
 } from '@threadnote/graph/store';
 import * as EffectString from 'effect/String';
@@ -128,6 +130,51 @@ describe('code graph analysis aggregate store', () => {
       database.close(false);
     }
   }, 10_000);
+});
+
+describe('code graph degree-ranked analysis store', () => {
+  it('ranks fan-in and samples edges in id order over the effective overlay', () => {
+    const database = aggregateDatabase();
+    try {
+      const insertEdge = database.query(
+        `INSERT INTO edges (snapshot_id, id, provenance, relation, confidence, source_id, target_id)
+         VALUES (?, ?, 'resolved', ?, 1, ?, ?)`,
+      );
+      insertEdge.run(BASE, 'e1', 'calls', 'a', 'b');
+      insertEdge.run(BASE, 'e2', 'calls', 'a', 'c');
+      insertEdge.run(BASE, 'e3', 'calls', 'c', 'b');
+      insertEdge.run(CURRENT, 'e2', 'references', 'a', 'b');
+      insertEdge.run(CURRENT, 'e4', 'calls', 'd', 'b');
+      database.query('INSERT INTO snapshot_edge_deletions (snapshot_id, edge_id) VALUES (?, ?)').run(CURRENT, 'e3');
+      const rank = (snapshotId: string, baseSnapshotId: string | undefined) => {
+        const statement = codeGraphAnalysisDegreeRankStatement(snapshotId, baseSnapshotId, 10);
+        return EffectArray.map(
+          database
+            .query<{readonly degree: number; readonly id: string}, SQLQueryBindings[]>(statement.text)
+            .all(...statement.parameters),
+          row => `${row.id}:${row.degree}`,
+        );
+      };
+
+      expect(rank(BASE, undefined)).toEqual(['b:2', 'c:1']);
+      expect(rank(CURRENT, BASE)).toEqual(['b:3']);
+
+      const visited: string[] = [];
+      let cursorId: string | undefined;
+      while (true) {
+        const statement = codeGraphAnalysisEdgeSamplePageStatement(CURRENT, BASE, cursorId, 1);
+        const rows = database
+          .query<{readonly id: string; readonly relation: string}, SQLQueryBindings[]>(statement.text)
+          .all(...statement.parameters);
+        if (rows.length === 0) break;
+        visited.push(`${rows[0].id}/${rows[0].relation}`);
+        cursorId = rows[0].id;
+      }
+      expect(visited).toEqual(['e1/calls', 'e2/references', 'e4/calls']);
+    } finally {
+      database.close(false);
+    }
+  });
 });
 
 function aggregateDatabase(): Database {

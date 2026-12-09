@@ -58,24 +58,33 @@ export const readDeadlineRemaining = (deadline: ReadDeadline, reserveMillisecond
  * work additionally needs an owned process boundary; this helper cannot preempt it.
  */
 export function withinReadDeadline<A, E, R>(deadline: ReadDeadline, effect: Effect.Effect<A, E, R>) {
-  return Effect.gen(function* () {
-    const remaining = yield* readDeadlineRemaining(deadline);
-    if (remaining <= 0) return yield* ReadDeadlineExceeded.make({});
-    let cleanupFailure: Cause.Cause<E> | undefined;
-    const exit = yield* effect.pipe(
-      Effect.onExit(exit =>
-        Effect.sync(() => {
-          if (Exit.isFailure(exit) && hasReadCleanupUnconfirmed(exit.cause)) cleanupFailure = exit.cause;
-        }),
-      ),
-      Effect.timeoutOrElse({duration: remaining, orElse: () => Effect.fail(ReadDeadlineExceeded.make({}))}),
-      Effect.exit,
-    );
-    // Timeout fallback must not erase a failed owned-resource finalizer.
-    if (cleanupFailure !== undefined) return yield* Effect.failCause(cleanupFailure);
-    if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause);
-    const result = exit.value;
-    if ((yield* readDeadlineRemaining(deadline)) <= 0) return yield* ReadDeadlineExceeded.make({});
-    return result;
-  });
+  return Effect.uninterruptibleMask(restore =>
+    Effect.gen(function* () {
+      const remaining = yield* readDeadlineRemaining(deadline);
+      if (remaining <= 0) return yield* ReadDeadlineExceeded.make({});
+      let cleanupFailure: Cause.Cause<E> | undefined;
+      const exit = yield* restore(
+        effect.pipe(
+          Effect.onExit(exit =>
+            Effect.sync(() => {
+              if (Exit.isFailure(exit) && hasReadCleanupUnconfirmed(exit.cause)) cleanupFailure = exit.cause;
+            }),
+          ),
+          Effect.timeoutOrElse({duration: remaining, orElse: () => Effect.fail(ReadDeadlineExceeded.make({}))}),
+        ),
+      ).pipe(Effect.exit);
+      // Neither the timeout fallback nor the caller's interruption may erase a failed owned-resource finalizer:
+      // the race keeps only the interruption, so restore the captured cleanup failure next to it.
+      if (cleanupFailure !== undefined)
+        return yield* Effect.failCause(
+          Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
+            ? Cause.combine(exit.cause, cleanupFailure)
+            : cleanupFailure,
+        );
+      if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause);
+      const result = exit.value;
+      if ((yield* readDeadlineRemaining(deadline)) <= 0) return yield* ReadDeadlineExceeded.make({});
+      return result;
+    }),
+  );
 }

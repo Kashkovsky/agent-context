@@ -15,7 +15,7 @@ import {guidanceCommandMetadata, makeGuidanceCommand} from './guidance_cli.js';
 import {makeDevelopmentInstallRepairCommand} from './development_install_cli.js';
 import {makeRepairCommand} from './repair_cli.js';
 import {runCursorHook} from '../cursor/hook_runner.js';
-import {Console, Effect, Schema} from 'effect';
+import {Console, Effect, Option, Schema} from 'effect';
 import {Argument, CliError, Command, Flag} from 'effect/cli';
 import {THREADNOTE_MCP_NAME} from '../constants.js';
 import {makeComposerAttachFlags} from './composer/attach_flags.js';
@@ -714,10 +714,15 @@ const graphNeighbors = Command.make(
       'Relationship direction relative to each traversal frontier',
       'both',
     ),
-    nodeId: requiredString('node-id', 'Exact local cgs_ ID or repository-qualified cgr_ handle'),
+    nodeId: optionalString('node-id', 'Exact local cgs_ ID or repository-qualified cgr_ handle'),
+    query: optionalString('query', 'Symbol or path#symbol to start from when --node-id is omitted'),
+    relation: optionalString(
+      'relation',
+      'Comma-separated relation types to traverse, for example implements,extends; default all',
+    ),
   },
   options => withRuntimeEffect(config => runCodeGraphInspect(config, {...options, operation: 'neighbors'})),
-).pipe(Command.withDescription('Traverse a bounded neighborhood from one exact stable node ID'));
+).pipe(Command.withDescription('Traverse a bounded neighborhood from one node ID or one unambiguous symbol'));
 
 const graphExplain = Command.make(
   'explain',
@@ -752,9 +757,19 @@ const graphImpact = Command.make(
     nodeLimit: graphBounds.nodeLimit,
     project: graphBounds.project,
     query: optionalString('query', 'Local selector, or cgr_ / repository:cgp_ endpoint with --workset'),
+    target: Argument.String('target').pipe(
+      Argument.withDescription('Same as --query: a symbol, path or selector to trace'),
+      Argument.optional,
+    ),
     workset: optionalString('workset', 'Trace reverse impact across a prepared workset generation'),
   },
-  options => withRuntimeEffect(config => runCodeGraphImpact(config, options)),
+  ({target, ...options}) => {
+    // `graph impact <symbol>` reads like the other graph commands; --query stays the explicit form.
+    const query = options.query ?? Option.getOrUndefined(target);
+    return withRuntimeEffect(config =>
+      runCodeGraphImpact(config, {...options, ...(query === undefined ? {} : {query})}),
+    );
+  },
 ).pipe(Command.withDescription('Trace reverse impact from a symbol, path, or Git diff'));
 
 const graphTopology = Command.make(

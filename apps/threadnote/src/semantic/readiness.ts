@@ -8,11 +8,12 @@ import {
   SemanticReadinessResult,
   type SemanticEndpointReadiness,
 } from './agent_query_protocol.js';
-import {readSemanticHostProfile, semanticHostProfileName} from './host_profile.js';
+import {readOptionalSemanticHostProfile, readSemanticHostProfile, semanticHostProfileName} from './host_profile.js';
 import {SemanticLanguage} from './provider.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {LspFault} from './lsp_transport.js';
-import {semanticHostSelection} from './host_catalog.js';
+import {semanticHostSelection, semanticSetupGap} from './host_catalog.js';
+import {relativeFileBase, resolveProjectPath, resolveWorktreeRoot} from './worktree_root.js';
 
 const unavailable = (): SemanticReadinessResult => ({
   version: 1,
@@ -51,14 +52,23 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
     } satisfies SemanticReadinessResult;
   // A missing path is a request error, not a setup fault: report it before the profile or coordinator is read.
   const existing = (target: string) => fs.realPath(target).pipe(Effect.option, Effect.map(Option.getOrUndefined));
-  const root = yield* existing(request.callerCwd);
-  if (root === undefined)
+  const cwd = yield* existing(request.callerCwd);
+  if (cwd === undefined || (yield* fs.stat(cwd).pipe(Effect.orElseSucceed(() => undefined)))?.type !== 'Directory')
     return {
       version: 1,
       status: 'invalid-request',
       reason: 'callerCwd must be an existing directory',
     } satisfies SemanticReadinessResult;
+  const root = yield* resolveWorktreeRoot(cwd);
   const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
+  // Java and Kotlin have no shipped setup path: say so instead of pointing back to setup.
+  const setupGap = request.action === 'start' ? semanticSetupGap(request.language) : undefined;
+  if (
+    request.action === 'start' &&
+    setupGap !== undefined &&
+    (request.language !== 'java' || !(yield* readOptionalSemanticHostProfile(config, worktree))?.profile.catalog.java)
+  )
+    return {version: 1, status: 'unavailable', reason: setupGap} satisfies SemanticReadinessResult;
   const selected = yield* readSemanticHostProfile(config, worktree);
   const runtimeIdentity = yield* host.runtimeIdentity;
   const principal = EffectString.slice(0, -5)(semanticHostProfileName(config, worktree));
@@ -70,12 +80,12 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
       !selected.profile.catalog[semanticHostSelection[request.language].slot]
     )
       return unavailable();
-    const projectPath = path.resolve(root, request.project ?? '.');
+    const projectPath = yield* resolveProjectPath(root, cwd, request.project);
     const file = EffectString.startsWith('file:')(request.file)
       ? yield* Effect.try({try: () => new URL(request.file), catch: () => LspFault.make({code: 'protocol'})}).pipe(
           Effect.flatMap(url => path.fromFileUrl(url)),
         )
-      : path.resolve(projectPath, request.file);
+      : path.resolve(relativeFileBase(cwd, projectPath, request.project), request.file);
     if ((yield* existing(projectPath)) === undefined || (yield* existing(file)) === undefined)
       return {
         version: 1,

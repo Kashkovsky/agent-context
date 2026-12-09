@@ -409,7 +409,13 @@ function summarizeCorpusOwnership(
     if (operation.intent.uri !== undefined) pinUri(operation.intent.uri);
     for (const reference of operation.intent.evidenceRefs ?? []) pin(reference);
     for (const relation of operation.intent.relations ?? []) {
-      if (relation.type === 'depends_on' || relation.type === 'references' || relation.type === 'evidence_for')
+      // Superseded authoring artifacts remain approval history that the history chain reads by URI.
+      if (
+        relation.type === 'depends_on' ||
+        relation.type === 'references' ||
+        relation.type === 'evidence_for' ||
+        relation.type === 'supersedes'
+      )
         pinUri(relation.uri);
     }
   }

@@ -1171,13 +1171,18 @@ function parseWorkspaceProject(value: unknown): CodeGraphWorkspaceProject {
     array(input.dependencyDetails, 'Project dependency details'),
     detail => {
       const candidate = object(detail, 'Project dependency detail');
-      exactKeys(candidate, ['provenance', 'targetId'], ['evidence'], 'Project dependency detail');
+      exactKeys(candidate, ['provenance', 'targetId'], ['evidence', 'usage'], 'Project dependency detail');
       const evidence =
         candidate.evidence === undefined ? undefined : shortText(candidate.evidence, 'Project dependency evidence');
+      const usage =
+        candidate.usage === undefined
+          ? undefined
+          : oneOf(candidate.usage, ['build', 'runtime', 'test'], 'Project dependency usage');
       return {
         ...(evidence === undefined ? {} : {evidence}),
         provenance: workspaceProvenance(candidate.provenance, 'Project dependency provenance'),
         targetId: shortText(candidate.targetId, 'Project dependency target'),
+        ...(usage === undefined ? {} : {usage}),
       };
     },
   );

@@ -35,6 +35,7 @@ import {
   type CodeGraphFileFacts,
   type CodeGraphInventoryFile,
   type CodeGraphProvenance,
+  type CodeGraphRelation,
   CodeGraphStoreError,
 } from '../types.js';
 import {
@@ -60,6 +61,7 @@ import {
   codeGraphAdjacencyQueryStatement,
   codeGraphDirectEdgeQueryStatement,
   codeGraphExactSymbolQueryStatement,
+  codeGraphQualifiedSuffixSymbolQueryStatement,
   codeGraphSymbolSearchScoreMultiplier,
   codeGraphSymbolsByIdsQueryStatement,
   effectiveEdgesCte,
@@ -1409,6 +1411,11 @@ const selectSearchSymbols = Effect.fn('codeGraph.selectSearchSymbols')(function*
       const statement = codeGraphExactSymbolQueryStatement(snapshotId, baseSnapshotId, key, limit, true);
       const rows = yield* sql.unsafe<SearchSymbolRow>(statement.text, statement.parameters);
       if (rows.length > 0) return EffectArray.map(rows, row => ({...symbolFromRow(row), score: row.score / 100}));
+      const suffix = codeGraphQualifiedSuffixSymbolQueryStatement(snapshotId, baseSnapshotId, key, limit);
+      const suffixRows = suffix ? yield* sql.unsafe<SearchSymbolRow>(suffix.text, suffix.parameters) : [];
+      if (suffixRows.length > 0) {
+        return EffectArray.map(suffixRows, row => ({...symbolFromRow(row), score: row.score / 100}));
+      }
     }
     return [];
   }
@@ -1647,7 +1654,10 @@ const selectSearchSymbolsWithSql = Effect.fn('codeGraph.selectSearchSymbolsWithS
     ),
   });
   const exactPath = normalizeExactSearchPath(query);
-  const exactStatement = codeGraphExactSymbolQueryStatement(snapshotId, baseSnapshotId, exactPath ?? query, safeLimit);
+  // A common simple name can match far more declarations than the page holds; fetch a wider
+  // exact page so the path ranking, not SQL name order, usually decides which copies survive.
+  const exactLimit = Math.min(500, Math.max(64, safeLimit * 8));
+  const exactStatement = codeGraphExactSymbolQueryStatement(snapshotId, baseSnapshotId, exactPath ?? query, exactLimit);
   const exactRows = [...(yield* sql.unsafe<SearchSymbolRow>(exactStatement.text, exactStatement.parameters))];
   if (
     exactPath !== undefined &&
@@ -1664,8 +1674,10 @@ const selectSearchSymbolsWithSql = Effect.fn('codeGraph.selectSearchSymbolsWithS
     return EffectArray.map([...exactRows].sort(compareRows).slice(0, safeLimit), rankedNode);
   }
   for (const selector of codeGraphIdentitySelectors(query)) {
-    const statement = codeGraphExactSymbolQueryStatement(snapshotId, baseSnapshotId, selector, safeLimit);
+    const statement = codeGraphExactSymbolQueryStatement(snapshotId, baseSnapshotId, selector, exactLimit);
     exactRows.push(...(yield* sql.unsafe<SearchSymbolRow>(statement.text, statement.parameters)));
+    const suffix = codeGraphQualifiedSuffixSymbolQueryStatement(snapshotId, baseSnapshotId, selector, exactLimit);
+    if (suffix) exactRows.push(...(yield* sql.unsafe<SearchSymbolRow>(suffix.text, suffix.parameters)));
   }
   // Module correction lowers scores after SQL ranks the page, so widen the page until enough corrected
   // rows reach its lowest raw score: no unfetched candidate can score above that floor.
@@ -1769,6 +1781,8 @@ const selectEdgesForNodes = Effect.fn('codeGraph.selectEdgesForNodes')(function*
   direction: 'both' | 'incoming' | 'outgoing',
   limit: number,
   allowedProvenances: readonly CodeGraphProvenance[],
+  relations?: readonly CodeGraphRelation[],
+  preferredRelations?: readonly CodeGraphRelation[],
 ) {
   if (nodeIds.length === 0 || limit <= 0 || allowedProvenances.length === 0) return [];
   const sql = yield* SqlClient.SqlClient;
@@ -1782,6 +1796,8 @@ const selectEdgesForNodes = Effect.fn('codeGraph.selectEdgesForNodes')(function*
     direction,
     limit,
     allowedProvenances,
+    relations,
+    preferredRelations,
   );
   const rows = yield* sql.unsafe<EdgeRow>(statement.text, statement.parameters);
   return EffectArray.map(rows, edgeFromRow);

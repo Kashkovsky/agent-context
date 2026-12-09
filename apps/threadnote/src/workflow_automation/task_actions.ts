@@ -67,7 +67,7 @@ import {inspectWorkflowJournal, withWorkflowLock} from '../workflow_memory/journ
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {validateWorkflowGraphProject} from '../workflow_memory/graph_scope.js';
 import {stableJson} from '../workflow_memory/protocol.js';
-import {inspectNativeSourcePaths} from './authoring.js';
+import {inspectNativeNewPaths, inspectNativeSourcePaths} from './authoring.js';
 import {makeWorkflowGitAdapter} from './cycle_git.js';
 import {requireWorkflowGraphScope} from './graph.js';
 import {readNativeTaskInstalledTarget} from './task_admission.js';
@@ -408,6 +408,7 @@ const compactIntentMatchesDocument = (intent: NativeCompactIntent, value: unknow
     requirements[0].behavior === intent.desiredChange &&
     EffectArray.isArray(phase.affectedPaths) &&
     stableJson(phase.affectedPaths) === stableJson(intent.affectedPaths) &&
+    stableJson(phase.newPaths ?? []) === stableJson(intent.newPaths ?? []) &&
     EffectArray.isArray(acceptance) &&
     acceptance.length === 1 &&
     Predicate.isObject(acceptance[0]) &&
@@ -588,6 +589,7 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
         };
       }
       const source = yield* inCallerCheckout(inspectNativeSourcePaths(checkout, request.intent.affectedPaths));
+      yield* inCallerCheckout(inspectNativeNewPaths(checkout, request.intent.newPaths ?? []));
       const projected = projectNativeCompactIntent(request.intent, identity, source);
       if (projected.status !== 'eligible') return projected;
       yield* requireGraphScope(stored.state.generation, stored.state.profile, stored.state.team);
@@ -619,6 +621,7 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
       };
     const target = yield* readNativeTaskInstalledTarget(config, request.installationTarget, checkout);
     const source = yield* inCallerCheckout(inspectNativeSourcePaths(checkout, request.intent.affectedPaths));
+    yield* inCallerCheckout(inspectNativeNewPaths(checkout, request.intent.newPaths ?? []));
     const projected = projectNativeCompactIntent(request.intent, identity, source);
     if (projected.status !== 'eligible') return projected;
     yield* requireGraphScope(target.installedDigest, target.target.profile);
@@ -851,6 +854,7 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
           );
         const inspected = yield* authoring('scope-inspect', {
           paths: request.intent.affectedPaths,
+          ...(request.intent.newPaths === undefined ? {} : {newPaths: request.intent.newPaths}),
           literalOnly: true,
         });
         const sourceSnapshot = yield* Schema.decodeUnknownEffect(NativeCompactSourceSnapshotSchema)(
@@ -917,7 +921,7 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
         if (previous.document.kind !== 'plan' || !previous.document.compactOrigin)
           return yield* fail('compact-origin-required', 'Only a compact-origin plan can be expanded in place.');
         const previousPlan = previous.document;
-        // Business JSON is the contract; a complete document with runtime metadata stays accepted.
+        // Business JSON is the contract. MCP accepts only business JSON; the CLI still accepts a complete document.
         const supplied =
           Predicate.isObject(request.document) && 'format' in request.document
             ? yield* Effect.try({

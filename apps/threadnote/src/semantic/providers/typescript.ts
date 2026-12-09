@@ -510,6 +510,11 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
     reason: 'Source view or analysis basis changed',
     evidence: null,
   });
+  // Plugins in the selected config closure refuse every operation; only queries report extends cycles as unavailable.
+  const refuseUnsupportedConfiguration = (document: {readonly project?: {readonly configuration: string}}) =>
+    options.configurationIncomplete && document.project
+      ? Effect.asVoid(options.configurationIncomplete(document.project.configuration))
+      : Effect.void;
   const query = (
     operation: 'definition' | 'references' | 'hover' | 'symbols',
     observation: Observation,
@@ -656,6 +661,7 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
       const fixed = structuredClone(yield* decode(Observation, observation));
       const document = current(fixed);
       if (!document) return yield* SemanticSessionFault.make({reason: 'stale'});
+      yield* refuseUnsupportedConfiguration(document);
       const sequence = ++document.diagnosticRequest;
       const refresh = Effect.gen(function* () {
         const items = new Map<string, SemanticDiagnostic>();
@@ -760,6 +766,7 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
             } satisfies QueryOutcome;
           const initial = current(observation);
           if (!initial) return stale();
+          yield* refuseUnsupportedConfiguration(initial);
           if (
             !validTextPosition(initial.text, position) ||
             (operation === 'rename' &&
