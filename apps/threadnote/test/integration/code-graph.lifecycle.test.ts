@@ -7,6 +7,7 @@ import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {TestError} from '@threadnote/testing/test-error';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {
+  appendFileSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -1268,6 +1269,7 @@ describe('native code graph lifecycle', () => {
           const root = temporaryDirectory('threadnote-membership-');
           const home = join(root, '.threadnote-test-home');
           git(root, ['init', '-q']);
+          ignoreTestHomes(root);
           if (!committed) writeFileSync(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n');
           mkdirSync(join(root, 'packages/consumer'), {recursive: true});
           writeFileSync(
@@ -1680,6 +1682,7 @@ describe('native code graph lifecycle', () => {
           const root = temporaryDirectory('threadnote-membership-replacement-');
           const home = join(root, '.threadnote-test-home');
           git(root, ['init', '-q']);
+          ignoreTestHomes(root);
           mkdirSync(join(root, 'packages/old'), {recursive: true});
           mkdirSync(join(root, 'packages/consumer'), {recursive: true});
           writeFileSync(join(root, 'package.json'), '{"name":"replacement-root","workspaces":["packages/*"]}');
@@ -1762,6 +1765,7 @@ describe('native code graph lifecycle', () => {
       const root = temporaryDirectory('threadnote-membership-fold-forward-');
       const home = join(root, '.threadnote-test-home');
       git(root, ['init', '-q']);
+      ignoreTestHomes(root);
       writeFileSync(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n');
       writeFileSync(join(root, 'package.json'), '{"name":"fold-root","workspaces":["packages/*"]}');
       writeFileSync(join(root, 'index.ts'), 'export const baseline = 1;\n');
@@ -7254,6 +7258,7 @@ function createManySourceRepository(count: number): string {
   const root = temporaryDirectory('threadnote-code-graph-many-');
   mkdirSync(join(root, 'src'), {recursive: true});
   git(root, ['init', '-q']);
+  ignoreTestHomes(root);
   for (let index = 0; index < count; index += 1) {
     writeFileSync(
       join(root, `src/file-${Effect2.pipe(String(index), EffectString.padStart(3, '0'))}.ts`),
@@ -7721,6 +7726,16 @@ async function graphHealthAfterIndex(cwd: string, threadnoteHome: string) {
       return yield* store.diagnose(codeGraphDatabasePath(threadnoteHome, indexed));
     }),
   );
+}
+
+/**
+ * Oracle builds index the same worktree with a second home. Background work from the first home keeps writing its
+ * graph database after `index` returns; unignored, those writes change the oracle's dirty-overlay fingerprint and
+ * fail it with WorktreeChangedDuringIndex.
+ */
+function ignoreTestHomes(root: string): void {
+  mkdirSync(join(root, '.git/info'), {recursive: true});
+  appendFileSync(join(root, '.git/info/exclude'), '/.threadnote-test-home/\n/.threadnote-oracle-home/\n');
 }
 
 function git(cwd: string, args: readonly string[]): void {
