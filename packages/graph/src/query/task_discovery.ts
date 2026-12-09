@@ -107,7 +107,7 @@ export function taskSearchQuery(task: string): string {
 
 /**
  * Lexical terms of a task: the search query's discovery terms plus the singular of a plural task word
- * (`limits` -> `limit`, `entries` -> `entry`), because code names the thing, not the task's plural.
+ * (`limits` -> `limit`, `entries` -> `entry`, `matches` -> `match`), because code names the thing, not the task's plural.
  */
 export function taskDiscoveryTerms(task: string): readonly string[] {
   const terms = EffectArray.filter(
@@ -115,12 +115,13 @@ export function taskDiscoveryTerms(task: string): readonly string[] {
     term => Buffer.byteLength(term, 'utf8') <= 128 && !TASK_STOP_WORDS.has(term),
   );
   const singulars = EffectArray.flatMap(terms, term =>
-    !/^[a-z]{4,}s$/u.test(term) || /(ss|us|is|ews|eries)$/u.test(term)
+    !/^[a-z]{4,}s$/u.test(term) || /(ss|us|is)$/u.test(term) || term === 'news' || term === 'series'
       ? []
       : /ies$/u.test(term)
         ? [EffectString.slice(0, -3)(term) + 'y']
-        : /(ch|sh|x|ss)es$/u.test(term)
-          ? [EffectString.slice(0, -2)(term)]
+        : // `matches` -> `match`, `caches` -> `cache`: keep both; a form the index lacks matches nothing.
+          /(ch|sh|x|ss)es$/u.test(term)
+          ? [EffectString.slice(0, -2)(term), EffectString.slice(0, -1)(term)]
           : [EffectString.slice(0, -1)(term)],
   );
   return [...new Set([...terms, ...EffectArray.filter(singulars, singular => !TASK_STOP_WORDS.has(singular))])].slice(

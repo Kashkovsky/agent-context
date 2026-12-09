@@ -479,7 +479,7 @@ export function taskCooccurrenceV2Statement(
       EffectArray.map(
         [0, 1],
         rank => `SELECT * FROM (SELECT * FROM (
-        SELECT anchors.term,anchors.snapshot_key,o.scope_ordinal,o.member_ordinal FROM anchors
+        SELECT anchors.anchor_rank,anchors.term,anchors.snapshot_key,o.scope_ordinal,o.member_ordinal FROM anchors
         JOIN lexical_v2_owners o ON o.snapshot_key=anchors.snapshot_key AND o.term_key=anchors.term_key
           AND o.origin_mask IN (${masks})
         WHERE anchors.anchor_rank=${rank} AND ${typed('o.scope_ordinal')} AND ${typed('o.member_ordinal')}${
@@ -487,7 +487,7 @@ export function taskCooccurrenceV2Statement(
             ? ''
             : `
         UNION ALL
-        SELECT anchors.term,anchors.snapshot_key,m.scope_ordinal,m.member_ordinal FROM anchors
+        SELECT anchors.anchor_rank,anchors.term,anchors.snapshot_key,m.scope_ordinal,m.member_ordinal FROM anchors
         JOIN lexical_v2_shared g ON g.snapshot_key=anchors.snapshot_key AND g.term_key=anchors.term_key
         JOIN lexical_v2_members m ON m.snapshot_key=g.snapshot_key AND m.scope_ordinal=g.scope_ordinal
         WHERE anchors.anchor_rank=${rank} AND ${typed('m.scope_ordinal')} AND ${typed('m.member_ordinal')}`
@@ -514,7 +514,7 @@ export function taskCooccurrenceV2Statement(
       LIMIT (SELECT maximum FROM bounds)
     ), accounting AS MATERIALIZED (
       SELECT (SELECT count(*) FROM hits) AS examined_count,
-        ((SELECT count(*) FROM hits)>=${TASK_COOCCURRENCE_ANCHOR_OWNERS / 2}
+        (EXISTS(SELECT 1 FROM hits GROUP BY hits.anchor_rank HAVING count(*)>=${TASK_COOCCURRENCE_ANCHOR_OWNERS / 2})
           OR (SELECT count(*) FROM members)>(SELECT maximum FROM bounds)) AS posting_cap_reached
     ), mapped AS MATERIALIZED (
       SELECT ? AS snapshot_id,${taskBoundedText('dictionary.symbol_id', 128)} AS symbol_id,ranked.term,
