@@ -1,9 +1,9 @@
-import {Effect, String as EffectString} from 'effect';
+import {Array as EffectArray, Effect, String as EffectString} from 'effect';
 import {it as effectIt} from '@effect/vitest';
 import {describe, expect} from 'vitest';
 import {decodeNativeCycleRuntime} from '@threadnote/workflow-automations/cycle-runtime';
 import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
-import {reviewed, run, windowsCycleFixtureTimeout} from './native-cycle-lifecycle-fixture.js';
+import {fixture, object, reviewed, run, windowsCycleFixtureTimeout} from './native-cycle-lifecycle-fixture.js';
 
 type Reviewed = Effect.Success<ReturnType<typeof reviewed>>;
 type Git = (args: readonly string[]) => ReturnType<typeof runCommandEffect>;
@@ -24,7 +24,10 @@ const ready = (f: Reviewed) =>
     },
   });
 /** Advances `main` through a temporary linked worktree so the phase checkout is never disturbed. */
-const advanceMain = (f: Reviewed, edit: (git: Git, dir: string) => Effect.Effect<unknown, unknown, CommandExecutor>) =>
+const advanceMain = (
+  f: Effect.Success<ReturnType<typeof fixture>>,
+  edit: (git: Git, dir: string) => Effect.Effect<unknown, unknown, CommandExecutor>,
+) =>
   Effect.gen(function* () {
     const dir = f.path.join(yield* f.fs.makeTempDirectoryScoped({prefix: 'threadnote-advance-'}), 'wt');
     yield* f.git(['worktree', 'add', dir, 'main']);
@@ -111,6 +114,79 @@ describe('native cycle base advance', () => {
         expect(after.snapshots).toEqual(before.snapshots);
         const main = EffectString.trim((yield* f.git(['rev-parse', 'main'])).stdout);
         expect(main).not.toBe(before.snapshots.at(-1)?.snapshot.declaredBaseHead);
+      }).pipe(run),
+    windowsCycleFixtureTimeout,
+  );
+
+  /** A phase that merged `main` after its baseline was pinned, so `incoming.ts` arrived from the base. */
+  const reviewedAfterBaseMerge = Effect.fn('test.nativeCycle.reviewedAfterBaseMerge')(function* () {
+    const base = yield* fixture();
+    yield* base.mutate('begin-phase', {phaseId: 'one'});
+    yield* advanceMain(base, (git, dir) =>
+      Effect.gen(function* () {
+        yield* base.fs.writeFileString(base.path.join(dir, 'incoming.ts'), 'export const incoming = 1;\n');
+        yield* git(['add', 'incoming.ts']);
+        yield* git(['commit', '-m', 'Other pull request']);
+      }),
+    );
+    yield* base.git(['merge', '--no-ff', '--no-edit', 'main']);
+    yield* base.fs.writeFileString(base.path.join(base.repo, 'source.ts'), 'export const fixture = "phase one";\n');
+    const captured = yield* base.mutate('snapshot', {
+      phaseId: 'one',
+      snapshotId: 'one-review-1',
+      acceptedHead: EffectString.trim((yield* base.git(['rev-parse', 'HEAD'])).stdout),
+      reason: 'The phase merged its base.',
+    });
+    const snapshot = object(object(captured.snapshot).snapshot);
+    const report = {
+      snapshotId: snapshot.snapshotId,
+      phaseHash: snapshot.phaseHash,
+      snapshotTree: snapshot.tree,
+      status: 'complete',
+      mode: 'full',
+      selected: ['correctness', 'simplicity'],
+      lanes: [
+        {name: 'correctness', status: 'complete'},
+        {name: 'simplicity', status: 'complete'},
+      ],
+      findings: [],
+    };
+    const f: Reviewed = {...base, snapshot, report};
+    // The merged file is in the snapshot file list, but it is not part of the phase's own diff.
+    const runtime = decodeNativeCycleRuntime(JSON.parse(yield* f.fs.readFileString(f.statePath())).cycle);
+    const recorded = runtime.snapshots.at(-1)!;
+    expect(recorded.snapshot.files).toContain('incoming.ts');
+    expect(recorded.snapshot.scopeFiles).toEqual(['source.ts']);
+    expect(EffectArray.map(recorded.incoming, item => item.path)).toContain('incoming.ts');
+    yield* validate(f);
+    return f;
+  });
+  const editOnMain = (f: Reviewed, file: string) => (git: Git, dir: string) =>
+    Effect.gen(function* () {
+      yield* f.fs.writeFileString(f.path.join(dir, file), 'export const changed = "on main";\n');
+      yield* git(['commit', '-am', 'Later base advance']);
+    });
+
+  effectIt.effect(
+    'keeps the review current when the base advances over a file that only arrived through a base merge',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* reviewedAfterBaseMerge();
+        yield* advanceMain(f, editOnMain(f, 'incoming.ts'));
+        expect((yield* ready(f)).next).toEqual({action: 'deliver', phaseId: 'one'});
+      }).pipe(run),
+    windowsCycleFixtureTimeout,
+  );
+
+  effectIt.effect(
+    'refuses as review-stale when the base advances over a file the merged phase changes',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* reviewedAfterBaseMerge();
+        yield* advanceMain(f, editOnMain(f, 'source.ts'));
+        expect(yield* ready(f).pipe(Effect.result)).toMatchObject({
+          failure: {code: 'review-stale', message: expect.stringContaining('source.ts')},
+        });
       }).pipe(run),
     windowsCycleFixtureTimeout,
   );
