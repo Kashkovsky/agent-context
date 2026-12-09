@@ -305,9 +305,13 @@ export function planLineageProject(
 export interface LineageRunFacts {
   readonly project: string;
   readonly family?: string;
+  /** A save or prepared operation is in flight. */
+  readonly pending: boolean;
   readonly closed: boolean;
   readonly onPrimary: boolean;
   readonly locked: boolean;
+  /** Activity evidence could not be read; the run is treated as in progress. */
+  readonly unreadable?: boolean;
   readonly lastProgressAt?: number;
 }
 /** A run without a live lock or recorded progress for this long is abandoned. */
@@ -315,14 +319,18 @@ export const LINEAGE_STALE_DAYS = 14;
 const DAY = 86_400_000;
 
 /**
- * A run is in progress only with a live lock or progress within the stale window, and only while its delivery is not
- * closed out or proven on the primary branch. A family with any run in progress is skipped as `active`.
+ * A run with a save in flight is in progress. Otherwise a run is in progress only with a live lock, unreadable
+ * activity or progress within the stale window, and only while its delivery is not closed out or proven on the primary
+ * branch. A family with any run in progress is skipped as `active`.
  */
 export function classifyLineageFamily(runs: readonly LineageRunFacts[], now: number): LineageFamilyStatus {
   if (runs.length === 0) return {status: 'eligible', reason: 'no-native-run'};
+  if (EffectArray.some(runs, run => run.pending)) return {status: 'skipped', reason: 'active'};
   const open = EffectArray.filter(runs, run => !run.closed && !run.onPrimary);
   const idleDays = (run: LineageRunFacts) =>
-    run.locked ? 0 : Math.floor((now - (run.lastProgressAt ?? Number.NEGATIVE_INFINITY)) / DAY);
+    run.locked || run.unreadable === true
+      ? 0
+      : Math.floor((now - (run.lastProgressAt ?? Number.NEGATIVE_INFINITY)) / DAY);
   if (EffectArray.some(open, run => idleDays(run) < LINEAGE_STALE_DAYS)) return {status: 'skipped', reason: 'active'};
   if (open.length > 0) {
     const days = Math.min(...EffectArray.map(open, idleDays));
@@ -333,7 +341,7 @@ export function classifyLineageFamily(runs: readonly LineageRunFacts[], now: num
     : {status: 'eligible', reason: 'closed'};
 }
 
-/** Every verified native run with its activity evidence; activity is read only for runs not closed or merged. */
+/** Every verified native run with its activity evidence; activity is read only for runs that can still be active. */
 const readLineageRuns = Effect.fn('workflowLineage.readRuns')(function* (
   config: RuntimeConfig,
   callerCwd: string,
@@ -343,12 +351,13 @@ const readLineageRuns = Effect.fn('workflowLineage.readRuns')(function* (
   if (!ownership.complete)
     return yield* fail(`The native run registry could not be verified (${ownership.reason}). Nothing was planned.`);
   return yield* Effect.forEach(ownership.runs, run =>
-    run.closed || run.onPrimary
+    run.pending || run.closed || run.onPrimary
       ? Effect.succeed({...run, locked: false})
-      : readNativeRunActivity(config, run.runId, now).pipe(
+      : readNativeRunActivity(config, run, now).pipe(
           Effect.map(activity => ({
             ...run,
             locked: activity.locked,
+            unreadable: activity.unreadable,
             ...(activity.lastProgressAt === undefined ? {} : {lastProgressAt: activity.lastProgressAt}),
           })),
         ),

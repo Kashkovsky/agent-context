@@ -155,7 +155,7 @@ describe('workflow lineage repair', () => {
   effectIt.effect('previews, applies and chains lineage memories that hide superseded workflow versions', () =>
     Effect.gen(function* () {
       const f = yield* nativeFixture();
-      yield* f.init();
+      const {bindingId} = yield* f.init();
       const first = yield* save(f, 'Keep a verified lifecycle behavior available.', null);
       const second = yield* save(f, 'Keep a verified and revised lifecycle behavior available.', first.revision);
       // Legacy saves without supersedes links: twenty old data pages, and one page newer than the root.
@@ -184,6 +184,26 @@ describe('workflow lineage repair', () => {
         {...activeStatus, memberCount: 0},
       ]);
       yield* idleRun(f, 20);
+      // A heartbeating run, job or binding journal lock, or a fresh job file, keeps an idle run in progress.
+      const reason = Effect.map(
+        runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture'}),
+        plan => plan.statuses[0].reason,
+      );
+      const runLock = f.statePath() + '.lock';
+      const jobs = f.path.join(f.path.dirname(f.statePath()), 'jobs', 'native-run');
+      const journalLock = f.path.join(f.home, 'workflow-memory', `${bindingId}.json.lock`);
+      yield* f.fs.makeDirectory(jobs, {recursive: true});
+      for (const evidence of [runLock, f.path.join(jobs, 'job-1.json'), journalLock]) {
+        yield* f.fs.writeFileString(evidence, '{}\n');
+        expect(yield* reason).toBe('active');
+        if (evidence === runLock) {
+          // An abandoned lock is old evidence like any other file.
+          yield* idleRun(f, 20);
+          expect(yield* reason).toBe('stale-20-days');
+        }
+        yield* f.fs.remove(evidence);
+      }
+      expect(yield* reason).toBe('stale-20-days');
       const before = yield* corpus(f);
       const root = decodeAuthoringArtifact(
         EffectString.trimEnd(before.get('workflow-feature-spec')!.body) + '\n',
@@ -371,6 +391,7 @@ describe('workflow lineage repair', () => {
     const run = (changes: Partial<Parameters<typeof classifyLineageFamily>[0][number]> = {}) => ({
       project: 'fixture',
       family: 'workflow-x',
+      pending: false,
       closed: false,
       onPrimary: false,
       locked: false,
@@ -389,6 +410,10 @@ describe('workflow lineage repair', () => {
       reason: 'merged',
     });
     expect(classify(run({closed: true, lastProgressAt: daysAgo(1)}))).toEqual({status: 'eligible', reason: 'closed'});
+    // A save in flight keeps even a closed or merged run in progress; unreadable activity counts as in progress.
+    expect(classify(run({pending: true, closed: true}))).toEqual({status: 'skipped', reason: 'active'});
+    expect(classify(run({pending: true, onPrimary: true}))).toEqual({status: 'skipped', reason: 'active'});
+    expect(classify(run({unreadable: true}))).toEqual({status: 'skipped', reason: 'active'});
     expect(classify(run({onPrimary: true}), run({lastProgressAt: daysAgo(2)}))).toEqual({
       status: 'skipped',
       reason: 'active',
