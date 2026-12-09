@@ -47,7 +47,7 @@ describe('installed workflow readiness', () => {
         const bin = f.path.join(f.root, 'bin');
         yield* f.fs.makeDirectory(bin);
         const executableFiles = new Set<string>();
-        for (const command of ['threadnote', 'git', 'rg', 'gh']) {
+        for (const command of ['threadnote', 'git', 'gh']) {
           const file = f.path.join(bin, command);
           yield* f.fs.writeFileString(file, 'fixture executable');
           yield* f.fs.chmod(file, 0o700);
