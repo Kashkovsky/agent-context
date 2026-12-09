@@ -61,6 +61,43 @@ describe('external SQL admission', () => {
     },
   );
 
+  it('excludes projectless handoff rows from a project scope before a candidate limit', () => {
+    const sql = new Database(':memory:');
+    try {
+      sql.exec('CREATE TABLE documents (uri TEXT, project TEXT, approved_authoritative INTEGER, candidate_json TEXT)');
+      const insert = sql.query('INSERT INTO documents VALUES (?, ?, 0, ?)');
+      const memory = (path: string) => `threadnote://user/me/memories/${path}`;
+      insert.run(memory('handoffs/active/general/other-task.md'), null, '{"kind":"handoff"}');
+      insert.run(memory('handoffs/active/demo/this-task.md'), 'demo', '{"kind":"handoff"}');
+      insert.run(memory('durable/projects/general/guidance.md'), null, '{"kind":"durable"}');
+      insert.run(memory('handoffs/active/other/elsewhere.md'), 'other', '{"kind":"handoff"}');
+      const select = (policy: RecallEligibilityPolicy, alias: 'd' | false) => {
+        const predicate = recallEligibilityPredicate('d', policy, alias === false ? false : undefined);
+        const rows = sql
+          .query<{uri: string}, string[]>(`SELECT uri FROM documents AS d WHERE ${predicate.sql} ORDER BY uri`)
+          .all(...predicate.params);
+        return EffectArray.map(rows, row => row.uri);
+      };
+      const scoped: RecallEligibilityPolicy = {
+        kind: 'candidate-policy',
+        authority: 'any',
+        projects: {mode: 'allow-projects-and-projectless', projects: ['demo']},
+      };
+      // Vector chunks carry no candidate JSON; both index shapes must agree.
+      for (const shape of ['d', false] as const)
+        expect(select(scoped, shape)).toEqual([
+          memory('durable/projects/general/guidance.md'),
+          memory('handoffs/active/demo/this-task.md'),
+        ]);
+      expect(select({...scoped, projects: {mode: 'projectless-only'}}, 'd')).toEqual([
+        memory('durable/projects/general/guidance.md'),
+        memory('handoffs/active/general/other-task.md'),
+      ]);
+    } finally {
+      sql.close();
+    }
+  });
+
   it.each(providers)('denies the exact %s root and descendants without excluding neighboring roots', provider => {
     const sql = new Database(':memory:');
     try {

@@ -732,7 +732,7 @@ describe('recallHygieneNudges', () => {
         {records, user: 'me'},
       ),
     ).toEqual([
-      '3 active handoffs look overlapping for mobile-native/mobile-auth; run compact_context({"project":"mobile-native","topic":"mobile-auth","dryRun":true}).',
+      `3 active handoffs look overlapping for mobile-native/mobile-auth; run threadnote compact --dry-run --project 'mobile-native' --topic 'mobile-auth'.`,
     ]);
   });
 
@@ -748,7 +748,7 @@ describe('recallHygieneNudges', () => {
     ];
 
     expect(recallHygieneNudges(EffectArray.join([...active, ...ignored], '\n'), {user: 'me'})).toEqual([
-      'Many active handoffs surfaced for mobile-native; run compact_context({"project":"mobile-native","dryRun":true}).',
+      `Many active handoffs surfaced for mobile-native; run threadnote compact --dry-run --project 'mobile-native'.`,
     ]);
   });
 });

@@ -437,6 +437,15 @@ export function formatCompactPlan(plan: CompactPlan, options: {readonly apply: b
   return EffectArray.join(lines, '\n');
 }
 
+/**
+ * Every host can run the CLI, but the MCP `compact_context` tool is registered only in maintenance toolsets, so the
+ * hint names the command that always exists.
+ */
+function compactDryRunCommand(project: string, topic?: string): string {
+  const quote = (value: string) => `'${Effect.pipe(value, EffectString.replaceAll("'", `'\\''`))}'`;
+  return `threadnote compact --dry-run --project ${quote(project)}${topic === undefined ? '' : ` --topic ${quote(topic)}`}`;
+}
+
 export function recallHygieneNudges(
   text: string,
   options: {readonly records?: readonly MemoryRecord[]; readonly user: string},
@@ -476,7 +485,7 @@ export function recallHygieneNudges(
       continue;
     }
     nudges.push(
-      `${group.length} active ${memoryKindPlural(first.record.metadata.kind)} look overlapping for ${first.project}/${topic}; run compact_context({"project":"${first.project}","topic":"${topic}","dryRun":true}).`,
+      `${group.length} active ${memoryKindPlural(first.record.metadata.kind)} look overlapping for ${first.project}/${topic}; run ${compactDryRunCommand(first.project, topic)}.`,
     );
   }
 
@@ -494,9 +503,7 @@ export function recallHygieneNudges(
     if (count < 10) {
       continue;
     }
-    nudges.push(
-      `Many active handoffs surfaced for ${project}; run compact_context({"project":"${project}","dryRun":true}).`,
-    );
+    nudges.push(`Many active handoffs surfaced for ${project}; run ${compactDryRunCommand(project)}.`);
   }
   return [...new Set(nudges)];
 }
