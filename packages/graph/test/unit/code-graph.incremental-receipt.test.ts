@@ -5,6 +5,7 @@ import {assessIncrementalOverlay} from '@threadnote/graph/indexer/incremental';
 import {BUILTIN_LANGUAGE_PACK_REGISTRY} from '@threadnote/graph/languages/registry';
 import type {CodeGraphLayout} from '@threadnote/graph/layout';
 import {
+  CODE_GRAPH_RESOLUTION_SURFACE_VERSION,
   CODE_GRAPH_REUSABLE_BASE_RECEIPT_VERSION,
   CodeGraphStore,
   type CodeGraphReusableBaseReceipt,
@@ -106,7 +107,7 @@ function reusableReceipt(snapshotId: string): CodeGraphReusableBaseReceipt {
     lookupCount: 0,
     packProvenance: [],
     reexportCount: 0,
-    resolutionSurfaceVersion: 1,
+    resolutionSurfaceVersion: CODE_GRAPH_RESOLUTION_SURFACE_VERSION,
     snapshotId,
     workspaceFingerprint: workspace.fingerprint,
   };

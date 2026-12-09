@@ -12,6 +12,7 @@ import {
   runtimeTextDirectoryNamePage,
   SystemInfo,
   processCpuObservation,
+  processResourceProbeTimeoutMilliseconds,
   type ProcessCpuObservation,
   type TimedProcessResourceCounters,
   type ProcessResourceCounters,
@@ -1440,7 +1441,10 @@ function sampleProcessResources(
         const probe: Effect.Effect<ReadonlyMap<number, ProcessResourceCounters>> =
           system.processResourceCounters?.(ids) ?? Effect.succeed(new Map());
         const counters = yield* probe.pipe(
-          Effect.timeoutOrElse({duration: 1_500, orElse: () => Effect.succeed(new Map())}),
+          Effect.timeoutOrElse({
+            duration: processResourceProbeTimeoutMilliseconds(system.platform),
+            orElse: () => Effect.succeed(new Map()),
+          }),
           Effect.orElseSucceed(() => new Map()),
         );
         const observedAt = Number(yield* Clock.monotonicTimeNanos) / 1_000_000;

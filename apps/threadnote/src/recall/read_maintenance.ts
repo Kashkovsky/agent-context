@@ -45,14 +45,22 @@ export const deferRecallReadMaintenance = Effect.fn('recall.deferReadMaintenance
           // requestRecallLexicalRefresh reaches this port only after durable
           // publication and the demand lock's release finalizer have completed.
           persisted = true;
-        }).pipe(Effect.andThen(() => (wake ? wake(home) : Effect.void))),
+        }).pipe(
+          // The wake bounds its own lock waits and spawn. Detach it so the reader's
+          // latency budget or cancellation cannot interrupt it before the worker
+          // launch and strand the accepted demand until an unrelated later wake.
+          Effect.andThen(() => (wake ? Effect.forkDetach(wake(home).pipe(Effect.ignore)) : Effect.void)),
+          Effect.asVoid,
+          // Accepted demand always gets its wake.
+          Effect.uninterruptible,
+        ),
       ),
     );
     return value === 'current' ? ('current' as const) : ('queued' as const);
   }).pipe(
     Effect.timeout('100 millis'),
-    // A slow best-effort wake cannot revoke this request's durable acceptance.
-    // External interruption still propagates; only ordinary failures are recovered.
+    // Bounds durable acceptance only. External interruption still propagates;
+    // only ordinary failures are recovered.
     Effect.orElseSucceed(() => (persisted ? ('queued' as const) : ('unavailable' as const))),
   );
 });
