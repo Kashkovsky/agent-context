@@ -1,7 +1,7 @@
 import type {Page} from '@playwright/test';
 import {expect} from '@playwright/test';
 import {watch} from '@threadnote/testing/node-fs';
-import {readFile} from '@threadnote/testing/node-fs-promises';
+import {readFile, stat} from '@threadnote/testing/node-fs-promises';
 import {join} from '@threadnote/testing/node-path';
 import {isJsonObject} from '@threadnote/platform/json';
 import {recallLexicalDemandKey} from '@threadnote/recall/background/lexical-demand';
@@ -93,6 +93,19 @@ async function waitForLexicalCompletion(
   const filename = key + '.json';
   const current = (state: Record<string, unknown>) =>
     typeof state.completedAt === 'number' && state.failures === 0 && state.sourceGeneration === generation;
+  const notQueued = (): 'not-queued' => {
+    if (attempt >= 5) throw new Error('Unavailable reads did not record lexical demand after 5 attempts.');
+    return 'not-queued';
+  };
+  // The first recorded demand creates the directory; watch needs it to exist.
+  const absent = await stat(directory).then(
+    () => false,
+    (cause: unknown) => {
+      if (cause instanceof Error && 'code' in cause && cause.code === 'ENOENT') return true;
+      throw cause;
+    },
+  );
+  if (absent) return notQueued();
   return new Promise((resolve, reject) => {
     let closed = false;
     let inspecting = false;
@@ -115,9 +128,9 @@ async function waitForLexicalCompletion(
           });
           const state: unknown = text === undefined ? undefined : JSON.parse(text);
           if (state === undefined || (isJsonObject(state) && state.revision === undefined && !current(state))) {
-            if (attempt >= 5) throw new Error('Unavailable reads did not record lexical demand after 5 attempts.');
+            const result = notQueued();
             close();
-            resolve('not-queued');
+            resolve(result);
             return;
           }
           if (
