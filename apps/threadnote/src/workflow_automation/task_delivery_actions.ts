@@ -379,7 +379,7 @@ export const runNativeTaskPrDelivery = (
           phaseId: phase.id,
           validationRef: request.validationRef,
           deliveryRef,
-          expectedConsumer: `Start a task-bound watch with these fields and the host wakeup; the PR and head are in pr. A successful start records the delivery. ${nativeWatchHostRegistrationHint}`,
+          expectedConsumer: `A watch is needed only while the PR is open. If the PR is already merged on the provider, call workflow_task_deliver again with pr.state merged; that records the delivery without a watch. Otherwise start a task-bound watch with these fields and the host wakeup; the PR and head are in pr. A successful start records the delivery. ${nativeWatchHostRegistrationHint}`,
         },
       };
     }

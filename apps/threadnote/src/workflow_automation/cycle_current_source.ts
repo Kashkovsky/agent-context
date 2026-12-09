@@ -42,8 +42,8 @@ export const currentNativeCycleSnapshot = Effect.fn('workflowAutomation.cycle.ch
     const acceptedOwnBase = phase.baseBranch === phase.branch && acceptedHead !== undefined && base === acceptedHead;
     if (branch !== phase.branch)
       return yield* fail(
-        'review-stale',
-        'Snapshot belongs to a different declared base or phase branch; requalify current source.',
+        'branch-drift',
+        `This checkout is on ${branch === '' ? 'a detached HEAD' : `branch ${branch}`}, but the phase branch is ${phase.branch}. Check out ${phase.branch} at the reviewed commit (git switch ${phase.branch}), then retry. The reviewed snapshot is still valid.`,
       );
     if (base !== snapshot.declaredBaseHead && !acceptedOwnBase) {
       // Accepting a base advance means validation ran on the older base; pull-request CI is the backstop for the
@@ -69,9 +69,22 @@ export const currentNativeCycleSnapshot = Effect.fn('workflowAutomation.cycle.ch
               base,
               '--',
             ]);
-            return EffectArray.filter(
+            const overlap = EffectArray.filter(
               EffectString.split(output, '\0'),
               path => path !== '' && reviewed.has(pathKey(path)),
+            );
+            // A base file that already equals the reviewed file is the phase's own merge, not a conflicting change.
+            const blob = (tree: string, path: string) =>
+              git(repo, ['rev-parse', '--verify', '--quiet', `${tree}:${path}`]).pipe(
+                Effect.map(EffectString.trim),
+                // An unreadable side never counts as equal to the other side.
+                Effect.orElseSucceed(() => `unreadable:${tree}`),
+              );
+            return yield* Effect.filter(overlap, path =>
+              Effect.map(
+                Effect.all([blob(base, path), blob(snapshot.tree, path)]),
+                ([onBase, reviewedBlob]) => onBase !== reviewedBlob,
+              ),
             );
           }).pipe(Effect.orElseSucceed(() => 'unverified' as const));
       if (advance === 'rewritten' || advance === 'unverified')
