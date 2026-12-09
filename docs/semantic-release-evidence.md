@@ -13,7 +13,7 @@ A release cell needs exact-candidate application, provider artifact and runtime,
 receipts from runner-owned operations and assertions. License/headless-use/distribution evidence, complete selected
 capabilities, isolation, authoritative mutation and recovery evidence are mandatory. Missing, failed, unsupported,
 unavailable, experimental, partial or skipped evidence blocks GA.
-The runner accepts explicit pinned inputs for TypeScript, JavaScript, Python, Go, Rust, and Java.
+The runner accepts explicit pinned inputs for TypeScript, JavaScript, Python, Go, Rust, and Java. Java cells stay in the inventory as 6.1 qualification inputs. They are not 6.0 release gates, because Java is deferred to 6.1.
 On Darwin arm64, candidate `e64457c7067b79aecf02041a86f33b669bd0f5b5` passed partial S33 writer fixtures for Go, Rust, Java, and Java with Gradle.
 On the same target, candidate `e7bc64d473eb12d8e1cad97bd7b6ab1844e98d53` passed partial S33 read fixtures for Go and Rust.
 Metadata URLs and hashes alone do not establish provider availability or qualification. Complete dependency and legal inventories remain open.
