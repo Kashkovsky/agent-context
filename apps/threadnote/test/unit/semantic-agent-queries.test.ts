@@ -66,7 +66,7 @@ import {
   semanticCatalogKey,
   type SemanticRequest,
 } from '../../src/semantic/coordinator.js';
-import type {SemanticHostCatalog} from '../../src/semantic/host_catalog.js';
+import {semanticSetupGap, type SemanticHostCatalog} from '../../src/semantic/host_catalog.js';
 import {runSemanticReadinessWith} from '../../src/semantic/readiness.js';
 import {runSemanticAgentChangeWith} from '../../src/semantic/agent_changes.js';
 import {
@@ -823,7 +823,45 @@ describe('private semantic host profiles and the canonical application read', ()
         expect((yield* runSemanticAgentQueryWith(host, f.config, {...input, file})).status).toBe('invalid-request');
       }
       expect((yield* runSemanticAgentQueryWith(host, f.config, input)).status).toBe('unavailable');
+      expect(yield* runSemanticAgentQueryWith(host, f.config, {...input, language: 'kotlin'})).toMatchObject({
+        reason: semanticSetupGap('kotlin'),
+      });
+      // Java has no shipped setup path: with or without a profile, query and readiness name that gap.
+      const java = {...input, language: 'java'};
+      const start = {action: 'start', callerCwd: f.root, file: 'source.ts'};
+      for (const written of [false, true]) {
+        if (written) yield* f.write(f.profile);
+        expect(yield* runSemanticAgentQueryWith(host, f.config, java)).toMatchObject({
+          status: 'unavailable',
+          reason: semanticSetupGap('java'),
+        });
+        for (const language of ['java', 'kotlin'])
+          expect(yield* runSemanticReadinessWith(host, f.config, {...start, language})).toMatchObject({
+            status: 'unavailable',
+            reason: semanticSetupGap(language),
+          });
+      }
       expect(connections).toBe(0);
+      // A host profile that does configure Java passes the gap check and reaches the provider binding.
+      const digest = sha256HexSync('Java profile');
+      yield* f.write({
+        ...f.profile,
+        catalog: {
+          java: {
+            runtimeCandidate: {
+              serverDirectory: '/fixture/jdtls',
+              serverTreeDigest: digest,
+              runtimeJavaHome: '/fixture/jdk25',
+              runtimeSdkDigest: digest,
+              projectJavaHome: '/fixture/jdk21',
+              projectSdkDigest: digest,
+            },
+            environments: [{id: 'prepared', metadataFile: '/fixture/model.json', metadataDigest: digest}],
+          },
+        },
+      });
+      yield* runSemanticReadinessWith(host, f.config, {...start, language: 'java'}).pipe(Effect.exit);
+      expect(connections).toBe(1);
     }).pipe(provideTestLayer(queryIo)),
   );
 

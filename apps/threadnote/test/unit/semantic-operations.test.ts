@@ -23,6 +23,7 @@ import {
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {makeSemanticAdmission, semanticSessionLimits} from '../../src/semantic/coordinator.js';
+import {semanticSetupGap} from '../../src/semantic/host_catalog.js';
 import {native} from '@threadnote/graph/test/helpers/native-typescript-session';
 import {nativeTypeScriptTestCandidate} from '../helpers/native-typescript-asset.js';
 
@@ -74,6 +75,35 @@ describe.skipIf(!privateProfileSupported)('semantic operational inspection', () 
       });
       expect(yield* runSemanticDoctor(f.config, f.request, 'status')).toMatchObject({state: 'disabled'});
       expect(yield* f.fs.exists(f.path.join(f.home, 'semantic', 'admission-v1'))).toBe(false);
+    }).pipe(provideTestLayer(layer)),
+  );
+  effectIt.effect('gives Java and Kotlin requests their setup gap instead of a pointer back to setup', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const java = {...f.request, language: 'java'};
+      const kotlin = {...f.request, language: 'kotlin'};
+      const check = Effect.fn(function* () {
+        for (const action of ['doctor', 'status', 'setup'] as const) {
+          expect(yield* runSemanticDoctor(f.config, java, action)).toMatchObject({
+            state: 'missing',
+            nextAction: semanticSetupGap('java'),
+          });
+          expect(yield* runSemanticDoctor(f.config, kotlin, action)).toMatchObject({
+            state: 'unsupported-language',
+            nextAction: semanticSetupGap('kotlin'),
+          });
+        }
+      });
+      yield* check();
+      yield* writeSemanticHostProfile(f.config, f.worktree, {
+        version: 1,
+        enabled: true,
+        worktree: f.worktree,
+        catalog: {},
+      });
+      yield* check();
+      expect(semanticSetupGap('typescript')).toBeUndefined();
+      expect(yield* runSemanticDoctor(f.config, f.request, 'status')).toMatchObject({state: 'missing'});
     }).pipe(provideTestLayer(layer)),
   );
   native(effectIt.effect)(
