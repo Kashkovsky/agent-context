@@ -21,6 +21,8 @@ test('S19 keyboard navigation, dialog focus containment and cancellation return 
   await page.keyboard.press('Enter');
   await search.fill('');
   const selected = page.getByRole('checkbox', {name: 'Select keyboard-sentinel.md', exact: true});
+  // Selection stays disabled while the opened memory loads; a key press on a disabled box is dropped.
+  await expect(selected).toBeEnabled();
   await selected.focus();
   await page.keyboard.press('Space');
   await expect(selected).toBeChecked();
