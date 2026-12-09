@@ -61,6 +61,7 @@ export const nativeAuthoringRequestSchema = Schema.Struct({
   uri: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^threadnote:\/\/[^\s]+$/u), Schema.isMaxLength(4096))),
   expectedRevision: Schema.optionalKey(Schema.NullOr(digest)),
   paths: Schema.optionalKey(Schema.Array(Schema.String).check(Schema.isMinLength(1), Schema.isMaxLength(128))),
+  newPaths: Schema.optionalKey(Schema.Array(Schema.String).check(Schema.isMaxLength(16))),
   literalOnly: Schema.optionalKey(Schema.Boolean),
   evidenceRefs: Schema.optionalKey(Schema.Array(reference).check(Schema.isMaxLength(16))),
   delivery: Schema.optionalKey(Schema.Literals(['local', 'commit', 'pr'])),

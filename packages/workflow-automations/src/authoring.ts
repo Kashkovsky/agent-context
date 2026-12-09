@@ -239,7 +239,15 @@ const NativeCompactIntentInputSchema = Schema.Struct({
   title: boundedText(256, true, true),
   currentBehavior: prose,
   desiredChange: prose,
-  affectedPaths: Schema.Array(relativePath).check(Schema.isBetweenLength(1, 16)),
+  affectedPaths: Schema.Array(relativePath)
+    .check(Schema.isBetweenLength(1, 16))
+    .annotate({description: 'Existing repository files the change edits.'}),
+  newPaths: Schema.optionalKey(
+    Schema.Array(relativePath).check(Schema.isMaxLength(16)).annotate({
+      description:
+        'Repository files the change creates; each must not exist yet. Never list a new file in affectedPaths.',
+    }),
+  ),
   acceptanceCriterion: prose,
   verification: prose,
   eligibilityRationale: prose,
@@ -609,6 +617,9 @@ export function projectNativeCompactIntent(
     };
   if (Effect.pipe(compact.currentBehavior, EffectString.trim) === Effect.pipe(compact.desiredChange, EffectString.trim))
     throw invalid('Compact intent must describe a desired change from the current behavior.');
+  const newPaths = compact.newPaths ?? [];
+  if (new Set([...compact.affectedPaths, ...newPaths]).size !== compact.affectedPaths.length + newPaths.length)
+    throw invalid('Compact affectedPaths and newPaths must be unique and must not overlap.');
   const sourcePaths = EffectArray.map(sourceSnapshot.files, item => item.path);
   if (
     sourcePaths.length !== compact.affectedPaths.length ||
@@ -635,7 +646,7 @@ export function projectNativeCompactIntent(
         outcome: compact.desiredChange,
         dependsOn: [],
         affectedPaths: compact.affectedPaths,
-        newPaths: [],
+        newPaths,
         contracts: [],
         acceptance: [
           {
