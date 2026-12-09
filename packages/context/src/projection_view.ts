@@ -264,6 +264,7 @@ export function projectContextBriefAgentView(brief: ContextBriefV1, includeAnswe
     targetRef: contract.targetRef,
   }));
   const sources = brief.graph.sources;
+  const lexical = brief.graph.lexical;
   const omissionSnapshot: Readonly<Record<string, number | undefined>> = {...brief.coverage.omissions};
   const nonZeroOmissions = EffectRecord.fromEntries(
     EffectArray.filter(EffectRecord.toEntries(omissionSnapshot), ([, count]) => count !== undefined && count > 0),
@@ -301,13 +302,18 @@ export function projectContextBriefAgentView(brief: ContextBriefV1, includeAnswe
       ? {}
       : {durableDecisions: EffectArray.map(brief.durableDecisions, projectAgentViewMemory)}),
     evidenceState: brief.evidenceState,
-    ...(cards.length === 0 && contracts.length === 0 && sources === undefined && brief.graph.continuation === undefined
+    ...(cards.length === 0 &&
+    contracts.length === 0 &&
+    sources === undefined &&
+    lexical === undefined &&
+    brief.graph.continuation === undefined
       ? {}
       : {
           graph: {
             ...(cards.length === 0 ? {} : {cards}),
             ...(brief.graph.continuation === undefined ? {} : {continuation: brief.graph.continuation}),
             ...(contracts.length === 0 ? {} : {contracts}),
+            ...(lexical === undefined ? {} : {lexical}),
             ...(sources === undefined ? {} : {sources}),
           },
         }),

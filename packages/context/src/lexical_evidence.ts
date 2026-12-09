@@ -1,0 +1,363 @@
+import {Array as EffectArray, Effect, FileSystem, Schema} from 'effect';
+import * as EffectString from 'effect/String';
+import {taskSearchQuery} from '@threadnote/graph/query/task_discovery';
+import {CommandExecutor, CommandOutputLimitExceeded, CommandTimedOut} from '@threadnote/platform/command';
+import {isReadCleanupUnconfirmed, readDeadlineRemaining, type ReadDeadline} from '@threadnote/platform/read_deadline';
+import {SystemInfo} from '@threadnote/platform/system';
+import type {ContextBriefLexicalEvidenceV1, ContextBriefLexicalHitV1} from './types.js';
+
+/**
+ * Live text search for change sites that the code graph does not index: configuration keys in string literals and
+ * registrations in XML, JSON or properties files. The scan runs only `git grep` over tracked files and never runs
+ * repository code. Hits are untrusted text matches, never graph or semantic evidence.
+ */
+export const CONTEXT_BRIEF_LEXICAL_MAXIMUM_PATTERNS = 12;
+export const CONTEXT_BRIEF_LEXICAL_MAXIMUM_HITS = 5;
+export const CONTEXT_BRIEF_LEXICAL_MAXIMUM_TERMS = 4;
+/** The scan of all tracked files stops at this time, so the scan never makes a brief much slower. */
+export const CONTEXT_BRIEF_LEXICAL_CODE_SCAN_MILLISECONDS = 2_500;
+export const CONTEXT_BRIEF_LEXICAL_CONFIG_SCAN_MILLISECONDS = 2_500;
+/**
+ * A Git index larger than this (about 100,000 tracked files) skips the scan of all tracked files. Such a scan takes
+ * many seconds and takes CPU from memory recall; the scan of registration and configuration files still runs.
+ */
+export const CONTEXT_BRIEF_LEXICAL_CODE_SCAN_INDEX_BYTES = 16_777_216;
+export const CONTEXT_BRIEF_LEXICAL_OUTPUT_BYTES = 2_097_152;
+export const CONTEXT_BRIEF_LEXICAL_MAXIMUM_LINES_PER_FILE = 50;
+
+export const CONTEXT_BRIEF_LEXICAL_CODE_SCAN_DEADLINE_GAP = 'lexical-code-scan-deadline';
+export const CONTEXT_BRIEF_LEXICAL_CODE_SCAN_OUTPUT_GAP = 'lexical-code-scan-output-limit';
+export const CONTEXT_BRIEF_LEXICAL_CODE_SCAN_SKIPPED_GAP = 'lexical-code-scan-skipped-large-repository';
+export const CONTEXT_BRIEF_LEXICAL_CODE_SCAN_UNAVAILABLE_GAP = 'lexical-code-scan-unavailable';
+export const CONTEXT_BRIEF_LEXICAL_CONFIG_SCAN_GAP = 'lexical-config-scan-unavailable';
+
+/** Registration and configuration files. A scan of only these files is fast also in very large repositories. */
+export const CONTEXT_BRIEF_LEXICAL_CONFIG_PATHSPECS: readonly string[] = [
+  '*.xml',
+  '*.json',
+  '*.jsonc',
+  '*.properties',
+  '*.yaml',
+  '*.yml',
+  '*.toml',
+  '*.gradle',
+  '*.gradle.kts',
+  ':(exclude)*lock.json',
+];
+
+const CONFIG_FILE = /\.(?:xml|json|jsonc|properties|ya?ml|toml|gradle|gradle\.kts)$/iu;
+
+/**
+ * Words that occur in a large part of any repository. A pattern made only of them is weak, so it ranks last.
+ */
+const GENERIC_WORDS: ReadonlySet<string> = new Set([
+  'current',
+  'data',
+  'default',
+  'file',
+  'get',
+  'item',
+  'line',
+  'list',
+  'name',
+  'path',
+  'project',
+  'root',
+  'set',
+  'text',
+  'type',
+  'user',
+  'value',
+]);
+
+interface PatternCandidate {
+  readonly pattern: string;
+  readonly score: number;
+}
+
+/**
+ * Fixed-string, case-insensitive patterns for the task. Explicit identifiers (dotted, snake, camel case or in
+ * backticks) come first. Other patterns join nearby content words, so `editor popup menu` matches
+ * `EditorPopupMenu` and `editor.popup`. A single common word alone is never a pattern.
+ */
+export function contextBriefLexicalPatterns(task: string): readonly string[] {
+  const explicit: string[] = [];
+  const words: string[] = [];
+  for (const raw of EffectString.split(/\s+/u)(taskSearchQuery(EffectString.slice(0, 4_096)(task)))) {
+    const token = EffectString.replace(/^[`'"([{<]+|[`'")\]}>.,;:!?]+$/gu, '')(raw);
+    if (/^\p{L}+(?:'s|’s)?$/u.test(token) && !/\p{Ll}\p{Lu}/u.test(token)) {
+      const word = singular(EffectString.toLowerCase(EffectString.replace(/(?:'s|’s)$/u, '')(token)));
+      if (word.length >= 3 && !words.includes(word)) words.push(word);
+      continue;
+    }
+    if (
+      token.length >= 4 &&
+      token.length <= 96 &&
+      !EffectString.includes('/')(token) &&
+      /^[\p{L}\p{N}_$.-]+$/u.test(token) &&
+      /\p{L}/u.test(token) &&
+      (/[._]/u.test(token) || /\p{Ll}\p{Lu}/u.test(token))
+    ) {
+      const identifier = EffectString.toLowerCase(token);
+      if (!explicit.includes(identifier)) explicit.push(identifier);
+    }
+  }
+  const weight = (word: string) => (GENERIC_WORDS.has(word) ? 0.5 : 1);
+  const candidates: PatternCandidate[] = [];
+  const add = (pattern: string, score: number) => {
+    if (pattern.length >= 6) candidates.push({pattern, score});
+  };
+  for (let index = 0; index < words.length; index += 1) {
+    const first = words[index];
+    const second = words[index + 1];
+    const third = words[index + 2];
+    if (second !== undefined) {
+      const pair = weight(first) + weight(second);
+      add(first + second, pair);
+      add(`${first}.${second}`, pair * 0.95);
+      add(`${second}.${first}`, pair * 0.95);
+      if (third !== undefined) add(first + second + third, pair + weight(third));
+    }
+    if (third !== undefined) {
+      const skip = weight(first) + weight(third);
+      add(first + third, skip * 0.9);
+      add(`${first}.${third}`, skip * 0.85);
+      add(`${third}.${first}`, skip * 0.85);
+    }
+  }
+  if (candidates.length === 0 && explicit.length === 0) {
+    for (const word of words) if (word.length >= 8 && !GENERIC_WORDS.has(word)) add(word, 0.5);
+  }
+  const ranked = candidates.sort(
+    (left, right) =>
+      right.score - left.score ||
+      right.pattern.length - left.pattern.length ||
+      (left.pattern < right.pattern ? -1 : left.pattern > right.pattern ? 1 : 0),
+  );
+  const patterns = [...explicit];
+  for (const candidate of ranked) {
+    if (patterns.length >= CONTEXT_BRIEF_LEXICAL_MAXIMUM_PATTERNS) break;
+    if (!patterns.includes(candidate.pattern)) patterns.push(candidate.pattern);
+  }
+  return patterns.slice(0, CONTEXT_BRIEF_LEXICAL_MAXIMUM_PATTERNS);
+}
+
+function singular(word: string): string {
+  if (word.length > 4 && /ies$/u.test(word)) return EffectString.replace(/ies$/u, 'y')(word);
+  if (/sses$/u.test(word)) return EffectString.replace(/es$/u, '')(word);
+  if (word.length > 3 && /s$/u.test(word) && !/(?:ss|us|is)$/u.test(word)) return EffectString.replace(/s$/u, '')(word);
+  return word;
+}
+
+export interface ContextBriefLexicalMatch {
+  readonly line: number;
+  readonly path: string;
+  /** The matched text as written in the file. */
+  readonly text: string;
+}
+
+/** Parse `git grep -z -n -o` output: `path NUL line NUL match` per line. Malformed lines are skipped. */
+export function parseContextBriefLexicalGrepOutput(stdout: string): readonly ContextBriefLexicalMatch[] {
+  const matches: ContextBriefLexicalMatch[] = [];
+  for (const record of EffectString.split('\n')(stdout)) {
+    const fields = EffectString.split('\0')(record);
+    const [path, lineText, text] = fields;
+    if (fields.length !== 3 || path === undefined || lineText === undefined || text === undefined) continue;
+    const line = Number(lineText);
+    if (path === '' || text === '' || !Number.isSafeInteger(line) || line < 1) continue;
+    matches.push({line, path, text});
+  }
+  return matches;
+}
+
+/**
+ * Rank files by the number of distinct matched texts, then by their summed rarity: a text that matches few files of
+ * this scan weighs more than one that matches many. Ties prefer registration and configuration files, then the path.
+ * Each hit names the line that matched the rarest set of patterns in that file.
+ */
+export function rankContextBriefLexicalHits(
+  matches: readonly ContextBriefLexicalMatch[],
+  maximumHits: number = CONTEXT_BRIEF_LEXICAL_MAXIMUM_HITS,
+): readonly ContextBriefLexicalHitV1[] {
+  const files = new Map<string, {terms: Map<string, string>; lines: Map<number, Set<string>>}>();
+  for (const match of matches) {
+    const key = EffectString.toLowerCase(match.text);
+    const file = files.get(match.path) ?? {lines: new Map(), terms: new Map()};
+    if (!file.terms.has(key)) file.terms.set(key, match.text);
+    const line = file.lines.get(match.line) ?? new Set<string>();
+    line.add(key);
+    file.lines.set(match.line, line);
+    files.set(match.path, file);
+  }
+  const fileCounts = new Map<string, number>();
+  for (const file of files.values())
+    for (const key of file.terms.keys()) fileCounts.set(key, (fileCounts.get(key) ?? 0) + 1);
+  const rarity = (key: string) => Math.log2(1 + files.size / (fileCounts.get(key) ?? 1));
+  const ranked = EffectArray.map([...files.entries()], ([path, file]) => {
+    let bestLine = 0;
+    let bestScore = 0;
+    for (const [line, keys] of file.lines) {
+      const score = EffectArray.reduce([...keys], 0, (sum, key) => sum + rarity(key));
+      if (score > bestScore || (score === bestScore && line < bestLine)) {
+        bestLine = line;
+        bestScore = score;
+      }
+    }
+    const terms = [...file.terms.entries()].sort(([left], [right]) => rarity(right) - rarity(left));
+    return {
+      config: CONFIG_FILE.test(path),
+      line: bestLine,
+      path,
+      score: EffectArray.reduce(terms, 0, (sum, [key]) => sum + rarity(key)),
+      terms: EffectArray.map(terms, ([, text]) => text),
+    };
+  }).sort(
+    (left, right) =>
+      right.terms.length - left.terms.length ||
+      right.score - left.score ||
+      Number(right.config) - Number(left.config) ||
+      (left.path < right.path ? -1 : left.path > right.path ? 1 : 0),
+  );
+  return EffectArray.map(ranked.slice(0, maximumHits), (hit, rank) => ({
+    id: `lexical:${hit.path}:${hit.line}`,
+    line: hit.line,
+    path: hit.path,
+    rank,
+    terms: hit.terms.slice(0, CONTEXT_BRIEF_LEXICAL_MAXIMUM_TERMS),
+  }));
+}
+
+type ScanOutcome =
+  | {readonly kind: 'matches'; readonly matches: readonly ContextBriefLexicalMatch[]}
+  | {readonly kind: 'deadline' | 'output-limit' | 'skipped' | 'unavailable'};
+
+const isTimedOut = Schema.is(CommandTimedOut);
+const isOutputLimit = Schema.is(CommandOutputLimitExceeded);
+
+/**
+ * Two concurrent scans inside the brief's shared read deadline: registration and configuration files always, and
+ * all tracked files only in a repository that is not very large and only when that scan ends in its shorter time.
+ * A scan that does not run or ends early leaves an explicit gap.
+ */
+export const readContextBriefLexicalEvidence = Effect.fn('contextBrief.lexicalEvidence')(function* (
+  callerCwd: string,
+  task: string,
+  deadline: ReadDeadline,
+) {
+  const patterns = contextBriefLexicalPatterns(task);
+  if (patterns.length === 0) return {gaps: [], hits: []} satisfies ContextBriefLexicalEvidenceV1;
+  const command = yield* CommandExecutor;
+  const system = yield* SystemInfo;
+  const fs = yield* FileSystem.FileSystem;
+  const environment = {
+    ...system.environment(),
+    GIT_TRACE: '0',
+    GIT_TRACE2: '0',
+    GIT_TRACE2_EVENT: '0',
+    GIT_TRACE2_PERF: '0',
+    GIT_TRACE_PERFORMANCE: '0',
+    GIT_TRACE_SETUP: '0',
+  };
+  const remaining = yield* readDeadlineRemaining(deadline, 100);
+  const scan = (pathspecs: readonly string[], timeoutMs: number) =>
+    timeoutMs <= 0
+      ? Effect.succeed<ScanOutcome>({kind: 'deadline'})
+      : command
+          .execute(
+            'git',
+            [
+              '--no-optional-locks',
+              '-c',
+              'core.fsmonitor=false',
+              '-c',
+              'grep.column=false',
+              '-c',
+              'grep.fallbackToNoIndex=false',
+              '-c',
+              'color.grep=never',
+              '-C',
+              callerCwd,
+              'grep',
+              '-F',
+              '-i',
+              '-I',
+              '-n',
+              '-o',
+              '-z',
+              '--full-name',
+              '--no-color',
+              // Enough lines per file that one frequent pattern cannot hide a rarer one later in the same file.
+              `--max-count=${CONTEXT_BRIEF_LEXICAL_MAXIMUM_LINES_PER_FILE}`,
+              ...EffectArray.flatMap(patterns, pattern => ['-e', pattern]),
+              '--',
+              ...pathspecs,
+            ],
+            {allowFailure: true, env: environment, maxOutputBytes: CONTEXT_BRIEF_LEXICAL_OUTPUT_BYTES, timeoutMs},
+          )
+          .pipe(
+            Effect.map((result): ScanOutcome =>
+              result.exitCode === 0 || result.exitCode === 1
+                ? {kind: 'matches', matches: parseContextBriefLexicalGrepOutput(result.stdout)}
+                : {kind: 'unavailable'},
+            ),
+            Effect.catchIf(
+              error => !isReadCleanupUnconfirmed(error),
+              error =>
+                Effect.succeed<ScanOutcome>({
+                  kind: isTimedOut(error) ? 'deadline' : isOutputLimit(error) ? 'output-limit' : 'unavailable',
+                }),
+            ),
+          );
+  const indexBytes = command
+    .execute(
+      'git',
+      ['--no-optional-locks', '-C', callerCwd, 'rev-parse', '--path-format=absolute', '--git-path', 'index'],
+      {allowFailure: true, env: environment, maxOutputBytes: 8_192, timeoutMs: Math.min(remaining, 1_000)},
+    )
+    .pipe(
+      Effect.flatMap(result =>
+        result.exitCode !== 0 || remaining <= 0
+          ? Effect.void
+          : Effect.map(fs.stat(EffectString.trim(result.stdout)), info => Number(info.size)),
+      ),
+      Effect.catchIf(
+        error => !isReadCleanupUnconfirmed(error),
+        () => Effect.void,
+      ),
+    );
+  const [config, code] = yield* Effect.all(
+    [
+      scan(CONTEXT_BRIEF_LEXICAL_CONFIG_PATHSPECS, Math.min(remaining, CONTEXT_BRIEF_LEXICAL_CONFIG_SCAN_MILLISECONDS)),
+      // A scan of every tracked file in a very large repository competes with the other brief lanes for the CPU.
+      indexBytes.pipe(
+        Effect.flatMap(bytes =>
+          bytes === undefined
+            ? Effect.succeed<ScanOutcome>({kind: 'unavailable'})
+            : bytes > CONTEXT_BRIEF_LEXICAL_CODE_SCAN_INDEX_BYTES
+              ? Effect.succeed<ScanOutcome>({kind: 'skipped'})
+              : Effect.flatMap(readDeadlineRemaining(deadline, 100), left =>
+                  scan([], Math.min(left, CONTEXT_BRIEF_LEXICAL_CODE_SCAN_MILLISECONDS)),
+                ),
+        ),
+      ),
+    ],
+    {concurrency: 2},
+  );
+  const gaps = [
+    ...(config.kind === 'matches' ? [] : [CONTEXT_BRIEF_LEXICAL_CONFIG_SCAN_GAP]),
+    ...(code.kind === 'deadline'
+      ? [CONTEXT_BRIEF_LEXICAL_CODE_SCAN_DEADLINE_GAP]
+      : code.kind === 'output-limit'
+        ? [CONTEXT_BRIEF_LEXICAL_CODE_SCAN_OUTPUT_GAP]
+        : code.kind === 'unavailable'
+          ? [CONTEXT_BRIEF_LEXICAL_CODE_SCAN_UNAVAILABLE_GAP]
+          : code.kind === 'skipped'
+            ? [CONTEXT_BRIEF_LEXICAL_CODE_SCAN_SKIPPED_GAP]
+            : []),
+  ];
+  const matches = [
+    ...(config.kind === 'matches' ? config.matches : []),
+    ...(code.kind === 'matches' ? code.matches : []),
+  ];
+  return {gaps, hits: rankContextBriefLexicalHits(matches)} satisfies ContextBriefLexicalEvidenceV1;
+});

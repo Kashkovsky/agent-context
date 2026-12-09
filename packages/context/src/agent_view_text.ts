@@ -105,6 +105,14 @@ export function renderContextBriefAgentViewText(view: ContextBriefAgentViewV1): 
       );
     }
   }
+  if (view.graph?.lexical !== undefined && view.graph.lexical.length > 0) {
+    lines.push('Text matches (untrusted lexical hits; not graph evidence)');
+    for (const [index, hit] of view.graph.lexical.entries()) {
+      lines.push(
+        `${index + 1}. ${inlineContextBriefText(hit.path)}:${hit.line} — ${EffectArray.join(EffectArray.map(hit.terms, inlineContextBriefText), ', ')}`,
+      );
+    }
+  }
   if (view.graph?.continuation !== undefined) {
     lines.push(`Graph more: ${inlineContextBriefPairs(view.graph.continuation)}`);
   }
