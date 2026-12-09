@@ -714,14 +714,15 @@ const graphNeighbors = Command.make(
       'Relationship direction relative to each traversal frontier',
       'both',
     ),
-    nodeId: requiredString('node-id', 'Exact local cgs_ ID or repository-qualified cgr_ handle'),
+    nodeId: optionalString('node-id', 'Exact local cgs_ ID or repository-qualified cgr_ handle'),
+    query: optionalString('query', 'Symbol or path#symbol to start from when --node-id is omitted'),
     relation: optionalString(
       'relation',
       'Comma-separated relation types to traverse, for example implements,extends; default all',
     ),
   },
   options => withRuntimeEffect(config => runCodeGraphInspect(config, {...options, operation: 'neighbors'})),
-).pipe(Command.withDescription('Traverse a bounded neighborhood from one exact stable node ID'));
+).pipe(Command.withDescription('Traverse a bounded neighborhood from one node ID or one unambiguous symbol'));
 
 const graphExplain = Command.make(
   'explain',

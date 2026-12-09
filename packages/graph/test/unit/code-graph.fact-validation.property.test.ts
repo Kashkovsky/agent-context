@@ -2,7 +2,11 @@ import {describe, expect, it} from '@effect/vitest';
 import {Array as EffectArray} from 'effect';
 import * as FC from 'fast-check';
 import {fcProp} from '@threadnote/testing/fast-check-property';
-import {CodeGraphFactValidationError, parseCodeGraphFileFacts} from '../../src/fact/validation.js';
+import {
+  CodeGraphFactValidationError,
+  parseCodeGraphFileFacts,
+  parseCodeGraphRelationList,
+} from '../../src/fact/validation.js';
 
 function hasNativeControlCode(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -76,5 +80,13 @@ describe('parser fact structural control characters', () => {
       expect(parseCodeGraphFileFacts(facts(id)).symbols[0]?.id).toBe(id);
     }
     expect(parseCodeGraphFileFacts(facts('x🙂x')).symbols[0]?.id).toBe('x🙂x');
+  });
+});
+
+describe('relation list parsing', () => {
+  it('returns known relations once in canonical order and rejects unknown or empty lists', () => {
+    expect(parseCodeGraphRelationList(' implements, extends,implements ')).toEqual(['extends', 'implements']);
+    expect(parseCodeGraphRelationList('extends,bogus')).toBeUndefined();
+    expect(parseCodeGraphRelationList(' , ')).toBeUndefined();
   });
 });

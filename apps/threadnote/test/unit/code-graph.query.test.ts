@@ -1315,6 +1315,23 @@ describe('code graph query budgets', () => {
 
       expect(EffectArray.map(result.nodes, node => node.id)).toEqual([dependents[0].id, stableSeed.id]);
       expect(result.edges).toHaveLength(3);
+
+      const single = yield* traversalQuery(
+        store,
+        layout.databasePath,
+        'snapshot',
+        stableSeed.name,
+        'incoming',
+        1,
+        40,
+        1,
+        ['resolved'],
+        {search: () => Effect.succeed(new Map<string, number>())},
+        '/fixture/home',
+        layout,
+        true,
+      );
+      expect(EffectArray.map(single.nodes, node => node.id)).toEqual([stableSeed.id]);
       expect(result.warnings).toContain('Graph traversal reached a configured result limit.');
     }),
   );

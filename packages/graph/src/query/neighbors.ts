@@ -12,6 +12,7 @@ import type {
 import {QUERY_TRAVERSAL_TIME_BUDGET_MILLISECONDS} from './path.js';
 import {
   codeGraphEndpointMatches,
+  exactCodeGraphImpactSelectorMatches,
   isStableCodeGraphNodeId,
   parseCodeGraphEndpointSelector,
   selectCodeGraphEndpoint,
@@ -56,6 +57,13 @@ export type CodeGraphNeighborSeedStore = Pick<
 >;
 
 const NEIGHBOR_SEED_CANDIDATE_LIMIT = 8;
+const unresolvedSeedCoverage: SearchCoverage = {
+  status: 'unresolved',
+  limitsReached: [],
+  visitedNodes: 0,
+  inspectedEdges: 0,
+  directEdgeChecked: false,
+};
 
 /**
  * Resolve a neighbors seed from an exact node ID or, when only a query is given, from one unambiguous
@@ -72,6 +80,16 @@ export const resolveNeighborSeed = Effect.fn('codeGraph.resolveNeighborSeed')(fu
   if (exactId) return {kind: 'resolved', nodeId: exactId} as const;
   const selectorText = query === undefined ? '' : EffectString.trim(query);
   if (!selectorText) return yield* Effect.die(new Error('Code graph node-id or query is required.'));
+  if (EffectString.startsWith('cgr_')(selectorText))
+    return {
+      kind: 'unresolved',
+      unresolved: {
+        edges: [],
+        nodes: [],
+        searchCoverage: unresolvedSeedCoverage,
+        warnings: [`Neighbors query "${selectorText}" is a repository-qualified handle; pass it as nodeId.`],
+      },
+    } as const;
   const selector = parseCodeGraphEndpointSelector(selectorText);
   // Prefer exact name, qualified-name or path matches; fuzzy search only supplies candidates.
   const exactMatches =
@@ -82,23 +100,20 @@ export const resolveNeighborSeed = Effect.fn('codeGraph.resolveNeighborSeed')(fu
     exactMatches.length > 0 ? exactMatches : yield* codeGraphEndpointMatches(store, databasePath, snapshotId, selector);
   const selection = selectCodeGraphEndpoint(matches, selector);
   if (selection.node !== undefined) return {kind: 'resolved', nodeId: selection.node.id} as const;
-  const candidates = matches.slice(0, NEIGHBOR_SEED_CANDIDATE_LIMIT);
+  // List the exact-name candidates when there are several; otherwise the ranked matches.
+  const exactCandidates = exactCodeGraphImpactSelectorMatches(selector, matches);
+  const ambiguous = exactCandidates.length > 0 ? exactCandidates : matches;
+  const candidates = ambiguous.slice(0, NEIGHBOR_SEED_CANDIDATE_LIMIT);
   return {
     kind: 'unresolved',
     unresolved: {
       edges: [],
       nodes: candidates,
-      searchCoverage: {
-        status: 'unresolved',
-        limitsReached: [],
-        visitedNodes: 0,
-        inspectedEdges: 0,
-        directEdgeChecked: false,
-      } satisfies SearchCoverage,
+      searchCoverage: unresolvedSeedCoverage,
       warnings: [
         candidates.length === 0
           ? `Neighbors query "${selectorText}" did not match an indexed symbol; run a graph query first.`
-          : `Neighbors query "${selectorText}" is ambiguous (${matches.length}${matches.length >= 20 ? '+' : ''} matches); retry with one listed nodeId or a path#symbol query.`,
+          : `Neighbors query "${selectorText}" is ambiguous (${ambiguous.length}${ambiguous.length >= 20 ? '+' : ''} matches); retry with one listed nodeId or a path#symbol query.`,
       ],
     },
   } as const;
@@ -188,8 +203,10 @@ export const neighborQuery = Effect.fn('codeGraph.neighborQuery')(function* (
       if (edge.sourceId && edge.targetId && nodes.has(edge.sourceId) && nodes.has(edge.targetId))
         edges.set(edge.id, edge);
     }
-    if (timedOut || limitsReached.size || missingNodes || unresolvedEdges) break;
+    if (limitsReached.size || missingNodes || unresolvedEdges) break;
+    // A kept late layer is complete; only further layers are skipped.
     completedDepth = currentDepth + 1;
+    if (timedOut) break;
     frontier = EffectArray.map(next, symbol => symbol.id);
   }
 

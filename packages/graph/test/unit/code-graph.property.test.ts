@@ -525,7 +525,7 @@ describe('native code graph traversal properties', () => {
       expect(result.searchCoverage).toMatchObject({
         status: 'timed-out',
         limitsReached: ['time-budget'],
-        neighborScope: {completedDepth: 0},
+        neighborScope: {completedDepth: 1},
       });
       expect(EffectArray.map(result.nodes, node => node.id)).toEqual([nodes[0].id, nodes[1].id]);
       expect(result.edges).toHaveLength(1);

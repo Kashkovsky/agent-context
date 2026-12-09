@@ -660,12 +660,20 @@ export function registerCodeGraphTool(
         ) {
           return argumentError('inspect_code_graph cursor requires a named workset query.');
         }
+        // A neighbors query that is a repository-qualified handle selects that node exactly.
+        const seedNodeId =
+          operation === 'neighbors' &&
+          (nodeId === undefined || !Effect2.pipe(nodeId, EffectString.trim, EffectString.isNonEmpty)) &&
+          requestedQuery !== undefined &&
+          Effect2.pipe(requestedQuery, EffectString.startsWith('cgr_'))
+            ? requestedQuery
+            : nodeId;
         // oxlint-disable-next-line effecttsgo/prefer-effect-string -- Keep optional-chain narrowing for the qualified node identifier.
-        const qualifiedTarget = nodeId?.startsWith('cgr_')
+        const qualifiedTarget = seedNodeId?.startsWith('cgr_')
           ? yield* queryTelemetry.stage(
               'graph.query.status',
               'query-repository-identity',
-              resolveCodeGraphQualifiedRefTarget(config, nodeId, checkedCwd.value, project),
+              resolveCodeGraphQualifiedRefTarget(config, seedNodeId, checkedCwd.value, project),
             )
           : undefined;
         const inspectionCwd = qualifiedTarget?.cwd ?? checkedCwd.value;
@@ -679,7 +687,7 @@ export function registerCodeGraphTool(
             : undefined;
         const inspectionProject =
           qualifiedTarget?.project ?? (scopeRoute?.state === 'selected' ? scopeRoute.project.name : project);
-        const inspectionNodeId = qualifiedTarget?.nodeId ?? nodeId;
+        const inspectionNodeId = qualifiedTarget?.nodeId ?? seedNodeId;
         const allowStaleReadySnapshot = codeGraphInspectionAllowsStaleReady(operation);
         const changes =
           operation === 'impact' && !requestedQuery

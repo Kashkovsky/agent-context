@@ -294,6 +294,7 @@ describe('registered analyze_code_graph snapshot resolution', () => {
           {operation: 'query' as const, query: 'value'},
           {edgeLimit: 17, nodeLimit: 9, operation: 'query' as const, query: 'value'},
           {nodeId: `cgs_${Effect2.pipe('a', EffectString.repeat(32))}`, operation: 'neighbors' as const},
+          {operation: 'neighbors' as const, query: 'Widget', relationTypes: ['extends' as const]},
         ]) {
           const result = yield* harness.invokeInspect({
             callerCwd: ready.identity.repoRoot,
@@ -307,6 +308,7 @@ describe('registered analyze_code_graph snapshot resolution', () => {
           expect.objectContaining({edgeLimit: 12, nodeLimit: 8, operation: 'query'}),
           expect.objectContaining({edgeLimit: 17, nodeLimit: 9, operation: 'query'}),
           expect.objectContaining({edgeLimit: 40, nodeLimit: 20, operation: 'neighbors'}),
+          expect.objectContaining({operation: 'neighbors', query: 'Widget', relationTypes: ['extends']}),
         ]);
       }).pipe(provideTestLayer(harness.layer));
     },

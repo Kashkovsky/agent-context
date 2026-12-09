@@ -1183,7 +1183,9 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
   const seedOrder = new Map(EffectArray.map(seeds, (node, index) => [node.id, index]));
   // Impact edges point at the seeds, so reserve result slots for them. Otherwise dependents fill the
   // node limit, the seeds fall off the ordered result, and every returned relationship loses an endpoint.
-  const traversalNodeLimit = impact ? nodeLimit - Math.min(seeds.length, Math.floor(nodeLimit / 2)) : nodeLimit;
+  const traversalNodeLimit = impact
+    ? nodeLimit - Math.min(seeds.length, Math.max(1, Math.floor(nodeLimit / 2)))
+    : nodeLimit;
   const edges = new Map<string, CodeGraphEdge>();
   let frontier = new Map(
     EffectArray.map(seeds, node => [node.id, recovered.remainingDepthById.get(node.id) ?? depth] as const),

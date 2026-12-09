@@ -63,13 +63,17 @@ describe('graph selection coverage', () => {
         targetId: `node-${index + 1}`,
         targetName: `node${index + 1}`,
       }));
-      return sanitizeSelection({nodes, edges, warnings: []});
+      // A relationship whose endpoint is outside the node result is listed first but fitted last.
+      const dangling = {...edges[0], id: 'edge-dangling', targetId: 'node-missing', targetName: 'missing'};
+      return sanitizeSelection({nodes, edges: [dangling, ...edges], warnings: []});
     };
     const small = select(30);
     const large = select(200);
-    expect(small.edges).toHaveLength(29);
+    expect(small.edges).toHaveLength(30);
+    expect(small.edges[0]?.id).toBe('edge-dangling');
+    expect(EffectArray.map(large.edges, edge => edge.id)).not.toContain('edge-dangling');
     expect(large.warnings).toContain('Graph result reached its output byte budget; results are partial.');
-    expect(large.edges.length).toBeGreaterThanOrEqual(small.edges.length);
+    expect(large.edges.length).toBeGreaterThanOrEqual(small.edges.length - 1);
     const nodeIds = new Set(EffectArray.map(large.nodes, item => item.id));
     for (const edge of large.edges) {
       expect(nodeIds.has(edge.sourceId!)).toBe(true);

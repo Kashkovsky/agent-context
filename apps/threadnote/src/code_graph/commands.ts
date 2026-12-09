@@ -1286,6 +1286,10 @@ export const runCodeGraphInspect = Effect.fn('codeGraph.command.inspect')(functi
   ) {
     return yield* CodeGraphCommandError.make({message: 'A graph query requires --query.'});
   }
+  const present = (value: string | undefined) =>
+    value !== undefined && Effect2.pipe(value, EffectString.trim, EffectString.isNonEmpty);
+  if (options.operation === 'neighbors' && !present(options.nodeId) && !present(options.query))
+    return yield* CodeGraphCommandError.make({message: 'graph neighbors requires --node-id or --query.'});
   // oxlint-disable-next-line effecttsgo/prefer-effect-string -- Keep optional-chain narrowing for the qualified node identifier.
   const qualifiedTarget = options.nodeId?.startsWith('cgr_')
     ? yield* resolveCodeGraphQualifiedRefTarget(config, options.nodeId, options.cwd, options.project)
