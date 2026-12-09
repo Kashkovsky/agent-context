@@ -429,6 +429,7 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
           ...(ready.projectCoverage === undefined ? {} : {projectCoverage: ready.projectCoverage}),
           readySnapshot: ready.readySnapshot ?? null,
           stale: ready.stale,
+          ...(ready.staleReason === undefined ? {} : {staleReason: ready.staleReason}),
           ...(ready.semantic === undefined ? {} : {semantic: ready.semantic}),
           storage,
         },
@@ -765,7 +766,7 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
   );
   yield* Console.log(
     `Source: ${Effect2.pipe(status.readySnapshot.commit, EffectString.slice(0, 12))}${status.readySnapshot.dirty ? ' + dirty overlay' : ''} · ${
-      status.stale ? 'stale' : 'current'
+      status.stale ? `stale (${status.staleReason ?? 'unknown'})` : 'current'
     }`,
   );
 });

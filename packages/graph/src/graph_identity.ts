@@ -1,7 +1,11 @@
 import {Array as EffectArray} from 'effect';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {codeGraphInventorySha256Hex} from './inventory/identity.js';
-import {BUILTIN_LANGUAGE_PACK_REGISTRY, type CodeGraphLanguagePackRegistryShape} from './languages/registry.js';
+import {
+  BUILTIN_LANGUAGE_PACK_REGISTRY,
+  codeGraphLanguagePackProvenance,
+  type CodeGraphLanguagePackRegistryShape,
+} from './languages/registry.js';
 import {compareCodeUnits} from './ordering.js';
 import {codeGraphScopeIdentitySuffix, type CodeGraphScopeIdentity} from './scope/identity.js';
 import {CODE_GRAPH_LEXICAL_LOGICAL_VERSION} from './store/lexical_projection.js';
@@ -21,6 +25,13 @@ export interface CodeGraphContentIdentityAccumulator {
   readonly digest: () => string;
   readonly update: (file: CodeGraphContentIdentityFile) => void;
 }
+
+/**
+ * Extractor-set policies outside language-pack identities. Build request keys include the same text, so a policy change
+ * can never reuse a snapshot that an earlier build of the same request published.
+ */
+export const CODE_GRAPH_EXTRACTOR_SET_POLICY =
+  'ignore-policy:3\nresolution-context-policy:semantic-workspace-v1\nfixture-lookup-scope:v1';
 
 export function extractorSetIdentity(
   files: readonly {readonly path: string}[],
@@ -42,6 +53,26 @@ export function codeGraphExtractorSetIdentityFromPackProvenance(
   );
 }
 
+/** Prove that a snapshot's recorded extractor contract still matches the current language packs and policy. */
+export function codeGraphSnapshotMatchesCurrentLanguagePacks(
+  snapshot: {readonly extractorSet: string},
+  provenance: readonly CodeGraphLanguagePackProvenance[] | undefined,
+  languagePacks: CodeGraphLanguagePackRegistryShape,
+): boolean {
+  if (provenance === undefined) return false;
+  const previousIds = new Set(EffectArray.map(provenance, pack => pack.id));
+  if (previousIds.size !== provenance.length) return false;
+  const currentProvenance = EffectArray.map(
+    EffectArray.filter(languagePacks.packs, pack => previousIds.has(pack.id)),
+    codeGraphLanguagePackProvenance,
+  );
+  if (currentProvenance.length !== previousIds.size) return false;
+  return (
+    codeGraphExtractorSetIdentityFromPackProvenance(provenance) === snapshot.extractorSet &&
+    codeGraphExtractorSetIdentityFromPackProvenance(currentProvenance) === snapshot.extractorSet
+  );
+}
+
 function codeGraphExtractorSetIdentityFromIdentities(
   cacheIdentities: readonly string[],
   derivationIdentities: readonly string[],
@@ -49,7 +80,7 @@ function codeGraphExtractorSetIdentityFromIdentities(
   const activeParsers = EffectArray.join([...cacheIdentities].sort(compareCodeUnits), '\n');
   const activeDerivations = EffectArray.join([...derivationIdentities].sort(compareCodeUnits), '\n');
   return sha256HexSync(
-    `${CODE_GRAPH_EXTRACTOR_SET_VERSION}\nactive-parser-packs:\n${activeParsers}\nactive-derivations:\n${activeDerivations}\nignore-policy:3\nresolution-context-policy:semantic-workspace-v1\nfixture-lookup-scope:v1`,
+    `${CODE_GRAPH_EXTRACTOR_SET_VERSION}\nactive-parser-packs:\n${activeParsers}\nactive-derivations:\n${activeDerivations}\n${CODE_GRAPH_EXTRACTOR_SET_POLICY}`,
   );
 }
 

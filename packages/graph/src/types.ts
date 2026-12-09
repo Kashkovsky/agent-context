@@ -824,6 +824,24 @@ export const CodeGraphSemanticStatusSchema = Schema.Struct({
 });
 export type CodeGraphSemanticStatus = typeof CodeGraphSemanticStatusSchema.Type;
 
+/**
+ * Why a status is stale. `readySnapshot.state` is the build state of the stored snapshot; `stale` and this reason say
+ * whether that snapshot is exact current evidence for this checkout and runtime. Ready evidence needs both.
+ */
+export type CodeGraphStaleReason =
+  /** No ready snapshot exists for this checkout and scope. */
+  | 'no-ready-snapshot'
+  /** The ready snapshot was built at another commit. */
+  | 'commit-changed'
+  /** Uncommitted worktree changes differ from the snapshot overlay. */
+  | 'worktree-changed'
+  /** The snapshot's extractor set differs from this runtime's language packs or extractor policy. */
+  | 'extractor-changed'
+  /** The index admission receipt is missing, unreadable or does not match this checkout's environment. */
+  | 'admission-unverified'
+  /** The selected project scope changed since the snapshot was admitted. */
+  | 'scope-changed';
+
 export interface CodeGraphStatus {
   readonly semantic?: CodeGraphSemanticStatus;
   readonly projectCoverage?: CodeGraphProjectCoverage;
@@ -833,6 +851,8 @@ export interface CodeGraphStatus {
   readonly languagePacks: readonly CodeGraphLanguagePackStatus[];
   readonly readySnapshot?: CodeGraphSnapshot;
   readonly stale: boolean;
+  /** Present when `stale` is true. */
+  readonly staleReason?: CodeGraphStaleReason;
 }
 
 /** Public coverage, deliberately excluding internal scope identities and digests. */

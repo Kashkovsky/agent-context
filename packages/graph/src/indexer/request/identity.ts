@@ -6,6 +6,7 @@ import {compareCodeUnits} from '../../ordering.js';
 import {codeGraphScopeIdentitySuffix, type CodeGraphScopeIdentity} from '../../scope/identity.js';
 import {CODE_GRAPH_EXTRACTOR_SET_VERSION, type RepositoryIdentity} from '../../types.js';
 import {CODE_GRAPH_LEXICAL_V2_FORMAT_VERSION} from '../../store/lexical_projection.js';
+import {CODE_GRAPH_EXTRACTOR_SET_POLICY} from '../../graph_identity.js';
 
 export function codeGraphBuildRequestKey(
   identity: Pick<RepositoryIdentity, 'checkoutId' | 'headCommit' | 'repositoryId' | 'worktreeId'>,
@@ -38,7 +39,7 @@ export function codeGraphBuildRequestKey(
           : vectorPolicy === true || vectorPolicy === 'wait'
             ? 'vectors:required'
             : 'vectors:structural-only',
-        'ignore-policy:3',
+        CODE_GRAPH_EXTRACTOR_SET_POLICY,
         environmentFingerprint,
         parserIdentities,
         derivationIdentities,

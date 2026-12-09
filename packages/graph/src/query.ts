@@ -39,7 +39,7 @@ import {
   type CodeGraphStatusOptions,
   type CodeGraphTraversalTimeBudgets,
 } from './query/contract.js';
-import {codeGraphSnapshotRuntimeCurrent} from './query/snapshot_runtime.js';
+import {codeGraphSnapshotRuntimeCurrent, codeGraphSnapshotRuntimeStaleReason} from './query/snapshot_runtime.js';
 import {selectCompatibleReadyCodeGraphSnapshot} from './query/ready_snapshot.js';
 import {
   codeGraphProjectCoverage,
@@ -106,6 +106,7 @@ import {
   type CodeGraphQueryResult,
   type CodeGraphRelation,
   type CodeGraphSnapshot,
+  type CodeGraphStaleReason,
   type CodeGraphStatus,
   type RepositoryIdentity,
   type RepositoryIdentityExpectation,
@@ -272,6 +273,16 @@ export class CodeGraphQueryService extends Context.Service<
             const current =
               readySnapshot !== undefined &&
               (yield* codeGraphQueryScopeCurrent(projectScope, store, layout, readySnapshot, identity, languagePacks));
+            const staleReason: CodeGraphStaleReason | undefined = current
+              ? undefined
+              : readySnapshot === undefined
+                ? 'no-ready-snapshot'
+                : ((yield* codeGraphSnapshotRuntimeStaleReason(
+                    store,
+                    layout.databasePath,
+                    readySnapshot,
+                    languagePacks,
+                  )) ?? 'scope-changed');
             return attachCodeGraphStatusObservation(
               {
                 ...(options?.observeSemantic === false
@@ -290,6 +301,7 @@ export class CodeGraphQueryService extends Context.Service<
                 languagePacks: codeGraphLanguagePackStatuses(languagePacks),
                 readySnapshot: compatible ? readySnapshot || undefined : undefined,
                 stale: !current,
+                ...(staleReason === undefined ? {} : {staleReason}),
                 projectCoverage: codeGraphProjectCoverage(projectScope, identity, readySnapshot || undefined, current),
               },
               {identity, projectScope, projectScopeObserved: true, manifestPath: options?.manifestPath},
@@ -301,14 +313,14 @@ export class CodeGraphQueryService extends Context.Service<
             options?.worktreeObservationFileLimit !== undefined &&
             readySnapshot.fileCount > options.worktreeObservationFileLimit;
           const runtimeRead = readySnapshot
-            ? codeGraphSnapshotRuntimeCurrent(
+            ? codeGraphSnapshotRuntimeStaleReason(
                 store,
                 layout.databasePath,
                 readySnapshot,
                 languagePacks,
                 options?.observeWorktree === false || largeCheckout ? undefined : {layout, identity},
               )
-            : Effect.succeed(false);
+            : Effect.void.pipe(Effect.as<CodeGraphStaleReason | undefined>(undefined));
           const telemetryPhase = options?.telemetryPhase ?? 'graph.query.status';
           const overlayRead =
             options?.observeWorktree === false || largeCheckout
@@ -331,12 +343,16 @@ export class CodeGraphQueryService extends Context.Service<
                   ),
                   options?.telemetryWorktreeDisposition,
                 );
-          const [runtimeCurrent, overlay] = yield* Effect.all([runtimeRead, overlayRead], {concurrency: 2});
-          const stale =
-            !readySnapshot ||
-            !runtimeCurrent ||
-            readySnapshot.commit !== identity.headCommit ||
-            (overlay !== undefined && !snapshotMatches(readySnapshot, identity.headCommit, overlay));
+          const [runtimeStaleReason, overlay] = yield* Effect.all([runtimeRead, overlayRead], {concurrency: 2});
+          const staleReason: CodeGraphStaleReason | undefined = !readySnapshot
+            ? 'no-ready-snapshot'
+            : readySnapshot.commit !== identity.headCommit
+              ? 'commit-changed'
+              : (runtimeStaleReason ??
+                (overlay !== undefined && !snapshotMatches(readySnapshot, identity.headCommit, overlay)
+                  ? 'worktree-changed'
+                  : undefined));
+          const stale = staleReason !== undefined;
           const status = {
             ...(options?.observeSemantic === false
               ? {}
@@ -359,6 +375,7 @@ export class CodeGraphQueryService extends Context.Service<
             languagePacks: codeGraphLanguagePackStatuses(languagePacks),
             readySnapshot: readySnapshot ? {...readySnapshot, worktreeId: identity.worktreeId} : undefined,
             stale,
+            ...(staleReason === undefined ? {} : {staleReason}),
           } satisfies CodeGraphStatus;
           return attachCodeGraphStatusObservation(status, {
             identity,
@@ -636,6 +653,7 @@ export class CodeGraphQueryService extends Context.Service<
               freshness: 'stale',
               readySnapshot: undefined,
               stale: true,
+              staleReason: 'no-ready-snapshot',
             },
             observation,
           );
@@ -647,6 +665,7 @@ export class CodeGraphQueryService extends Context.Service<
             freshness: 'stale',
             readySnapshot: {...candidate, worktreeId: identity.worktreeId},
             stale: true,
+            staleReason: status.staleReason ?? 'commit-changed',
             ...(observation?.projectScope === undefined
               ? {}
               : {projectCoverage: codeGraphProjectCoverage(observation.projectScope, identity, candidate, false)}),

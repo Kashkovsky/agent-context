@@ -73,7 +73,7 @@ export interface CodeGraphStatusActivityProjectionV5 {
 
 export type CodeGraphStatusJsonDetailsV5 = Pick<
   CodeGraphStatus,
-  'databasePath' | 'identity' | 'languagePacks' | 'projectCoverage' | 'semantic' | 'stale'
+  'databasePath' | 'identity' | 'languagePacks' | 'projectCoverage' | 'semantic' | 'stale' | 'staleReason'
 > & {
   readonly locks?: {
     readonly databaseWriter?: CodeGraphStatusObservedLock;

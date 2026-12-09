@@ -50,7 +50,7 @@ import {
   writerSessionOptions,
 } from './build.js';
 import {withSharedCodeGraphRequestGate} from './request/gate.js';
-import {completedConcurrentSnapshot} from './concurrent_snapshot.js';
+import {completedConcurrentSnapshot, extractorSetCurrent} from './concurrent_snapshot.js';
 import {assessIncrementalOverlay, assessIncrementalOverlayCompatibility} from './incremental.js';
 import {attemptSparseReusableOverlay} from './sparse.js';
 import {
@@ -481,6 +481,7 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                   if (
                     ready === undefined ||
                     ready.id !== active.snapshotId ||
+                    !(yield* extractorSetCurrent(store, layout.databasePath, ready, languagePacks)) ||
                     !(yield* codeGraphSnapshotAdmissionCurrent(
                       layout,
                       ready,
@@ -703,7 +704,7 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                             identity,
                             currentOverlay,
                             requestKey,
-                            options.incrementalOverlay === false,
+                            {requireDirectFull: options.incrementalOverlay === false, languagePacks},
                           );
                           if (
                             completedByOwner &&
