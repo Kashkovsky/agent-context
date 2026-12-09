@@ -28,7 +28,8 @@ import {loadRecallIndexData, recallIndexStatus} from '../src/index.js';
 import {RecallDiagnosticsPort, type RecallDiagnostic} from '../src/diagnostics.js';
 import * as PreparationSource from '../src/index/vector-preparation-source.js';
 import {planRecallVectorDelta} from '../src/background/vector-delta.js';
-import {stepRecallVectorPreparation} from '../src/background/vector-step.js';
+import {runRecallVectorPreparationBatch, stepRecallVectorPreparation} from '../src/background/vector-step.js';
+import {RECALL_CHUNK_SCOPE_COLUMNS} from '../src/vector/storage.js';
 import {ensureVectorIndex, recallVectorStorage, vectorIndexDatabaseFilename} from '../src/vector-index.js';
 import {recallVectorPreparationIdentity, recallVectorPreparationJobId} from '../src/vector/preparation-identity.js';
 import {vectorIndexGenerationReadiness} from '../src/vector/semantic-read.js';
@@ -227,10 +228,12 @@ const fixture = Effect.gen(function* () {
         }),
       ),
     );
-  const finish = Effect.gen(function* () {
-    for (let turn = 0; turn < 1000; turn++) if ((yield* step()).state === 'current') return;
-    return yield* Effect.die('builder did not converge');
-  });
+  const finishWithin = (turns: number) =>
+    Effect.gen(function* () {
+      for (let turn = 0; turn < turns; turn++) if ((yield* step()).state === 'current') return;
+      return yield* Effect.die('builder did not converge');
+    });
+  const finish = finishWithin(1000);
   const stepUntil = (phase: string) =>
     Effect.gen(function* () {
       for (let turn = 0; turn < 1000; turn++) if ((yield* step()).phase === phase) return;
@@ -248,6 +251,25 @@ const fixture = Effect.gen(function* () {
   const generationOf = (corpus: string) =>
     query<{generation: string}>('SELECT generation FROM vector_generations WHERE corpus_generation = ?', corpus).pipe(
       Effect.map(rows => rows[0]?.generation),
+    );
+  const targetPhase = (corpus: string) =>
+    Effect.gen(function* () {
+      const generation = yield* generationOf(corpus);
+      const rows = yield* query<{phase: string}>(
+        'SELECT phase FROM idle_recall_targets WHERE generation = ?',
+        generation ?? '',
+      );
+      return rows[0]?.phase;
+    });
+  const batch = () =>
+    runRecallVectorPreparationBatch(config, manifest, Effect.succeed(true)).pipe(
+      Effect.provideService(LocalModelStore, models),
+      Effect.provideService(LocalModelRuntime, runtime),
+      Effect.provideService(RecallDiagnosticsPort, (_home, diagnostic) =>
+        Effect.sync(() => {
+          diagnostics.push(diagnostic);
+        }),
+      ),
     );
   const pointer = query<{generation: string}>('SELECT generation FROM vector_pointer').pipe(
     Effect.map(rows => rows[0]?.generation),
@@ -279,7 +301,10 @@ const fixture = Effect.gen(function* () {
     seed,
     refresh,
     step,
+    batch,
+    targetPhase,
     finish,
+    finishWithin,
     stepUntil,
     query,
     generationOf,
@@ -366,7 +391,14 @@ describe('delta vector generation', () => {
       // P4-A2: a ready target keeps no chunk text, metadata or changed set.
       for (const table of buildTables)
         expect(yield* f.query(`SELECT COUNT(*) AS count FROM ${table}`)).toEqual([{count: 0}]);
-      const build = {event: 'recall.vector-build', scope: 'active', durationMilliseconds: 0} as const;
+      const build = {
+        event: 'recall.vector-build',
+        scope: 'active',
+        durationMilliseconds: 0,
+        copyMilliseconds: 0,
+        activeMilliseconds: 0,
+        admissionWaitMilliseconds: 0,
+      } as const;
       const delta = {...build, kind: 'delta', staleDurationMilliseconds: 0} as const;
       // An initial walk counts the indexed documents. Later records count distinct lexical changes.
       expect(f.diagnostics).toEqual([
@@ -374,6 +406,121 @@ describe('delta vector generation', () => {
         {...delta, changedCount: 1, copiedChunkCount: 133, reusedChunkCount: 0, embeddedChunkCount: 0},
         {...delta, changedCount: 3, copiedChunkCount: 128, reusedChunkCount: 4, embeddedChunkCount: 2},
       ]);
+    }).pipe(provideFixtureLayer(services)),
+  );
+
+  // The base copy is one transaction. The base holds 131 chunk rows, so the old 100-row pages needed two steps
+  // for chunks alone; one step must finish the whole copy.
+  effectIt.effect('copies the whole base in one preparation step and publishes the generation a full walk builds', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.seed;
+      yield* f.refresh;
+      yield* f.finish;
+      yield* f.memory('m2', 'Third standalone body, revised.');
+      const corpus = yield* f.refresh;
+      for (let turn = 0; turn < 20 && (yield* f.targetPhase(corpus)) !== 'hydrate'; turn++) yield* f.step();
+      const generation = (yield* f.generationOf(corpus)) ?? '';
+      const copy = f.query<{copy_stage: string | null; copied_chunks: number}>(
+        'SELECT copy_stage, copied_chunks FROM idle_recall_targets WHERE generation = ?',
+        generation,
+      );
+      expect((yield* copy)[0]).toEqual({copy_stage: 'chunks', copied_chunks: 0});
+      yield* f.step();
+      expect((yield* copy)[0]).toEqual({copy_stage: 'done', copied_chunks: 131});
+      yield* f.finish;
+      expect(yield* vectorSnapshot(f.filename)).toEqual(yield* f.fullWalkSnapshot);
+    }).pipe(provideFixtureLayer(services)),
+  );
+
+  // SC1: a target an older paged copy left half done is completed without duplicates or gaps.
+  for (const stage of ['chunks', 'aliases'] as const)
+    effectIt.effect(`completes a copy that an older paged build left at stage ${stage}`, () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        yield* f.seed;
+        yield* f.refresh;
+        yield* f.finish;
+        yield* f.memory('m2', 'Third standalone body, revised.');
+        const corpus = yield* f.refresh;
+        for (let turn = 0; turn < 20 && (yield* f.targetPhase(corpus)) !== 'hydrate'; turn++) yield* f.step();
+        const generation = (yield* f.generationOf(corpus)) ?? '';
+        yield* Effect.sync(() => {
+          const db = new Database(f.filename);
+          try {
+            const base = db
+              .query<{base_generation: string}, [string]>(
+                'SELECT base_generation FROM idle_recall_targets WHERE generation = ?',
+              )
+              .get(generation)!.base_generation;
+            const unchanged = 'uri NOT IN (SELECT uri FROM idle_recall_delta_uris WHERE generation = ?1)';
+            // The paged copy left 100 chunk rows, or every chunk row and a few alias rows.
+            db.query(
+              `INSERT INTO vector_chunks (generation,${RECALL_CHUNK_SCOPE_COLUMNS},vector_id)
+               SELECT ?1,${RECALL_CHUNK_SCOPE_COLUMNS},vector_id FROM vector_chunks
+               WHERE generation = ?2 AND ${unchanged} ORDER BY chunk_id LIMIT ${stage === 'chunks' ? 100 : -1}`,
+            ).run(generation, base);
+            if (stage === 'aliases') {
+              db.query(
+                `INSERT INTO vector_aliases (generation,uri,representative_uri)
+                 SELECT ?1,uri,representative_uri FROM vector_aliases
+                 WHERE generation = ?2 AND ${unchanged} ORDER BY uri LIMIT 2`,
+              ).run(generation, base);
+            }
+            const copied = db
+              .query<{count: number}, [string]>('SELECT COUNT(*) AS count FROM vector_chunks WHERE generation = ?')
+              .get(generation)!.count;
+            db.query('UPDATE idle_recall_targets SET copy_stage = ?, copied_chunks = ? WHERE generation = ?').run(
+              stage,
+              copied,
+              generation,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        yield* f.step();
+        const [target] = yield* f.query<{copy_stage: string; copied_chunks: number; copy_expected: number}>(
+          'SELECT copy_stage, copied_chunks, copy_expected FROM idle_recall_targets WHERE generation = ?',
+          generation,
+        );
+        expect(target).toEqual({copy_stage: 'done', copied_chunks: target.copy_expected, copy_expected: 131});
+        expect(
+          yield* f.query(
+            `SELECT COUNT(*) AS rows, COUNT(DISTINCT chunk_id) AS distinct_rows FROM vector_chunks WHERE generation = ?`,
+            generation,
+          ),
+        ).toEqual([{rows: 131, distinct_rows: 131}]);
+        yield* f.finish;
+        expect(yield* vectorSnapshot(f.filename)).toEqual(yield* f.fullWalkSnapshot);
+      }).pipe(provideFixtureLayer(services)),
+    );
+
+  // SC6: a vector database from before the timing columns gains them with their defaults.
+  effectIt.effect('adds the timing columns to a target table that lacks them', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.seed;
+      yield* f.refresh;
+      yield* f.step();
+      const columns = ['copy_ms', 'active_ms', 'last_batch_end_ms', 'admission_wait_ms'];
+      yield* Effect.sync(() => {
+        const db = new Database(f.filename);
+        try {
+          for (const column of columns) db.exec(`ALTER TABLE idle_recall_targets DROP COLUMN ${column}`);
+        } finally {
+          db.close();
+        }
+      });
+      yield* f.step();
+      expect(
+        yield* f.query<{
+          copy_ms: number;
+          active_ms: number;
+          last_batch_end_ms: number | null;
+          admission_wait_ms: number;
+        }>('SELECT copy_ms, active_ms, last_batch_end_ms, admission_wait_ms FROM idle_recall_targets'),
+      ).toEqual([{copy_ms: 0, active_ms: 0, last_batch_end_ms: null, admission_wait_ms: 0}]);
     }).pipe(provideFixtureLayer(services)),
   );
 
@@ -396,11 +543,10 @@ describe('delta vector generation', () => {
             target,
           ))[0];
         });
-        // The base breaks after the chunk stage (131 rows copied) or after the first chunk page (100 rows).
+        // The base breaks once the target exists and before its one-transaction copy runs.
         for (let turn = 0; turn < 20; turn++) {
           yield* f.step();
-          const state = yield* copy;
-          if (fault === 'base-not-ready' ? state?.copy_stage === 'aliases' : (state?.copied_chunks ?? 0) >= 100) break;
+          if ((yield* copy)?.copy_stage === 'chunks' && (yield* f.targetPhase(corpus)) === 'hydrate') break;
         }
         yield* Effect.sync(() => {
           const db = new Database(f.filename);
@@ -429,10 +575,12 @@ describe('delta vector generation', () => {
           counts.push(yield* targetChunks);
           if (result.state === 'current') break;
         }
-        // The purge drops the copied rows to zero at most 100 rows per step, then the full walk rebuilds them.
-        const purged = counts.indexOf(0);
-        expect(Math.max(...counts.slice(0, purged))).toBeGreaterThan(100);
-        for (let index = 1; index <= purged; index++)
+        // The copy commits all rows with the reset, then the purge drops them to zero at most 100 rows per step,
+        // and the full walk rebuilds them. A base that is gone copies nothing.
+        const peak = counts.indexOf(Math.max(...counts));
+        const purged = counts.indexOf(0, peak);
+        if (fault !== 'base-not-ready') expect(counts[peak]).toBeGreaterThan(100);
+        for (let index = peak + 1; index <= purged; index++)
           expect(counts[index - 1] - counts[index]).toBeLessThanOrEqual(100);
         // The full walk reads only the changed body and the one above a copy batch while a ready generation
         // still holds the other chunks; with no ready generation it reads every body.
@@ -537,6 +685,9 @@ describe('delta vector generation', () => {
         embeddedChunkCount: 1,
         durationMilliseconds: 0,
         staleDurationMilliseconds: 0,
+        copyMilliseconds: 0,
+        activeMilliseconds: 0,
+        admissionWaitMilliseconds: 0,
       });
       // The replaced target goes in bounded steps, and only after the newer target serves.
       expect(EffectArray.some(observed, row => row.replacedChunks > 0 && row.replacedChunks < 132)).toBe(true);

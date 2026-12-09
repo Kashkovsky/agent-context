@@ -634,6 +634,9 @@ describe('recall production diagnostics', () => {
         embeddedChunkCount: 4,
         durationMilliseconds: 12,
         staleDurationMilliseconds: 69,
+        copyMilliseconds: 7,
+        activeMilliseconds: 31,
+        admissionWaitMilliseconds: 2_000,
       } as const;
       yield* emitRecallDiagnostic(home, {event: 'recall.vector-build', scope: 'active', ...build});
       const content = yield* fs.readFileString(productionLogPath(path, home));
