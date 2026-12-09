@@ -528,14 +528,13 @@ export const verifyNativeMergeTreeOnAdvancedBase = Effect.fn('workflowAutomation
     if (!target) return yield* mismatch;
     const base = mergedObject(yield* read(['merge-base', '--all', target, head]));
     if (!base) return yield* mismatch;
-    // Quoted names are lossless and use the same escaping in every diff.
+    // NUL-separated names are lossless; a name that is not valid UTF-8 fails closed.
     const paths = (from: string, to: string) =>
       read(
         [
-          '-c',
-          'core.quotePath=true',
           'diff',
           '--name-only',
+          '-z',
           '--no-renames',
           '--no-ext-diff',
           '--no-textconv',
@@ -545,22 +544,29 @@ export const verifyNativeMergeTreeOnAdvancedBase = Effect.fn('workflowAutomation
           '--',
         ],
         64_000,
-      ).pipe(Effect.map(value => (value ? EffectString.split(value, '\n') : [])));
+      ).pipe(
+        Effect.flatMap(value =>
+          EffectString.includes('\uFFFD')(value)
+            ? Effect.fail(mismatch)
+            : Effect.succeed(EffectArray.filter(EffectString.split(value, '\0'), Boolean)),
+        ),
+      );
     const prPaths = new Set(yield* paths(base, head));
     const changedFromTarget = yield* paths(target, mergeCommit);
     if (EffectArray.some(changedFromTarget, path => !prPaths.has(path))) return yield* mismatch;
-    const changedFromHead = yield* paths(head, mergeCommit);
-    if (!EffectArray.some(changedFromHead, path => prPaths.has(path))) return;
-    // The target also changed a PR file, so the merged file differs from the PR head. Accept the merge only when
-    // it applies exactly the PR's own changed lines: zero-context patches ignore line offsets and nearby target
-    // edits, and a verbatim patch ID keeps whitespace and binary content significant.
+    const overlap = EffectArray.filter(yield* paths(head, mergeCommit), path => prPaths.has(path));
+    if (!overlap.length) return;
+    // The target also changed these PR files, so they differ from the PR head. Accept the merge only when both sides
+    // of the merge square agree on them: the merge applies exactly the PR's changed lines to the target, and exactly
+    // the target's changed lines to the PR head. Zero-context patches ignore line offsets and nearby edits of the
+    // other side; the second comparison refuses a PR change that the merge moved to another place in the file.
+    // A verbatim patch ID keeps whitespace significant; binary files change only by object ID and fail closed.
     const patchId = (from: string, to: string) =>
       Effect.gen(function* () {
         const patch = yield* readNativeCycleGitProof(
           checkout,
           [
-            '-c',
-            'core.quotePath=true',
+            '--literal-pathspecs',
             'diff',
             '-U0',
             '--binary',
@@ -572,11 +578,19 @@ export const verifyNativeMergeTreeOnAdvancedBase = Effect.fn('workflowAutomation
             from,
             to,
             '--',
+            ...overlap,
           ],
           undefined,
           64 * 1024 * 1024,
         );
-        if (patch.exitCode !== 0 || EffectString.trim(patch.stderr) || !patch.stdout) return yield* mismatch;
+        // Decoding replaces invalid UTF-8 with U+FFFD, which would make different bytes compare equal.
+        if (
+          patch.exitCode !== 0 ||
+          EffectString.trim(patch.stderr) ||
+          !patch.stdout ||
+          EffectString.includes('\uFFFD')(patch.stdout)
+        )
+          return yield* mismatch;
         const id = yield* readNativeCycleGitProof(
           checkout,
           ['patch-id', '--verbatim'],
@@ -586,7 +600,11 @@ export const verifyNativeMergeTreeOnAdvancedBase = Effect.fn('workflowAutomation
         if (id.exitCode !== 0 || EffectString.trim(id.stderr) || !value) return yield* mismatch;
         return value;
       }).pipe(Effect.mapError(() => mismatch));
-    if ((yield* patchId(base, head)) !== (yield* patchId(target, mergeCommit))) return yield* mismatch;
+    if (
+      (yield* patchId(base, head)) !== (yield* patchId(target, mergeCommit)) ||
+      (yield* patchId(base, target)) !== (yield* patchId(head, mergeCommit))
+    )
+      return yield* mismatch;
   },
 );
 
