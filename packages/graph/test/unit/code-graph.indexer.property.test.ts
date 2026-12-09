@@ -618,7 +618,7 @@ describe('code graph indexer properties', () => {
       decisionLayer: 'whole-build-heuristic',
       enforcement: 'advisory',
       estimateBasis: 'cached-fact-bytes',
-      estimatedRequiredBytes: 68_753_031_168,
+      estimatedRequiredBytes: 18_270_388_224,
       modelVersion: CODE_GRAPH_MATERIALIZATION_STORAGE_HEURISTIC_MODEL_VERSION,
     });
 
@@ -651,6 +651,17 @@ describe('code graph indexer properties', () => {
     }
   });
 
+  it('keeps the whole-build estimate near the measured peak of a large real build', () => {
+    // intellij-community: 6.7 GiB basis bytes, 16.5 GiB final graph, 24 GiB measured peak.
+    const gib = 1_024 * 1_024 * 1_024;
+    const plan = materializationStoragePlan(
+      estimatedMaterializationStorageBytes(Math.round(6.7 * gib), 0, 'direct-persistent'),
+      {},
+    );
+    expect(plan.estimatedDurableFilesystemRequiredBytes).toBeGreaterThanOrEqual(24 * gib);
+    expect(plan.estimatedDurableFilesystemRequiredBytes).toBeLessThanOrEqual(32 * gib);
+  });
+
   fcProp(
     it,
     'plans direct snapshots without charging their durable WAL to the TEMP filesystem',
@@ -665,9 +676,9 @@ describe('code graph indexer properties', () => {
       });
 
       expect(direct.estimatedTemporaryDatabaseBytes).toBeLessThanOrEqual(staged.estimatedTemporaryDatabaseBytes);
-      expect(plan.estimatedTemporaryFilesystemRequiredBytes).toBe(direct.estimatedTemporaryDatabaseBytes * 2);
+      expect(plan.estimatedTemporaryFilesystemRequiredBytes).toBe(direct.estimatedTemporaryDatabaseBytes);
       expect(plan.estimatedDurableFilesystemRequiredBytes).toBe(
-        Math.min(Number.MAX_SAFE_INTEGER, (direct.estimatedDurableSnapshotBytes + direct.estimatedJournalBytes) * 2),
+        Math.min(Number.MAX_SAFE_INTEGER, direct.estimatedDurableSnapshotBytes + direct.estimatedJournalBytes),
       );
     },
     {fastCheck: {numRuns: 250}},
