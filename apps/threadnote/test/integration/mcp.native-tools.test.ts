@@ -48,6 +48,7 @@ import {
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 import {skipWithoutNativeTypeScript} from '@threadnote/graph/test/helpers/native-typescript-session';
+import {semanticSetupGap} from '../../src/semantic/host_catalog.js';
 type TextContent = Extract<
   CallToolResult['content'][number],
   {
@@ -736,7 +737,7 @@ describe('Threadnote MCP toolsets', () => {
       expect(JSON.parse(text)).toMatchObject({
         version: 1,
         status: 'unsupported',
-        reason: 'Kotlin remains deferred',
+        reason: semanticSetupGap('kotlin'),
         evidence: null,
       });
       const dual = await client.callTool({name: 'semantic_query', arguments: {request, responseFormat: 'dual'}});
