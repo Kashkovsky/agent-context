@@ -42,7 +42,13 @@ import {
   type CodeGraphTypeScriptSource,
   type NativeTypeScriptExtractionSession,
 } from './typescript_runtime.js';
-import {documentLookupTiers, resolveLegacyDocumentReference, resolveLookupTiers} from './resolution/lookup.js';
+import {
+  documentLookupTiers,
+  groupSymbolLookupKeys,
+  resolveLegacyDocumentReference,
+  resolveLookupTiers,
+} from './resolution/lookup.js';
+import {fixtureScopedReference, fixtureScopedSymbol} from './resolution/fixture.js';
 import type {
   CodeGraphEdge,
   CodeGraphFileFacts,
@@ -260,8 +266,8 @@ export function createResolutionAttributorFromIndex(
           ),
         ],
         edges,
-        references,
-        symbols: EffectArray.map(file.symbols, addNormalizedLookupKeys),
+        references: EffectArray.map(references, reference => fixtureScopedReference(reference, file.path)),
+        symbols: EffectArray.map(file.symbols, symbol => fixtureScopedSymbol(addNormalizedLookupKeys(symbol))),
       };
     });
   };
@@ -971,7 +977,7 @@ export function createRepositoryFactResolver(
         const declaredReferences = new Map(
           Option.getOrElse(
             Option.map(Option.fromNullishOr(fileFacts.references), references =>
-              EffectArray.map(references, reference => [reference.edgeId, reference]),
+              EffectArray.map(references, item => [item.edgeId, fixtureScopedReference(item, fileFacts.path)]),
             ),
             () => [],
           ),
@@ -1039,7 +1045,7 @@ export function createRepositoryFactResolver(
                   : edge.relation === 'depends_on'
                     ? uniqueSymbol(packageSymbols.get(edge.targetName))
                     : edge.relation === 'documents'
-                      ? resolveLegacyDocumentReference(edge.targetName, byLookupKey)
+                      ? resolveLegacyDocumentReference(edge.targetName, byLookupKey, fileFacts.path)
                       : resolveSourceRelationshipTarget(
                           edge,
                           byPathAndName,
@@ -1081,18 +1087,6 @@ export function createRepositoryFactResolver(
     },
     symbols,
   };
-}
-
-function groupSymbolLookupKeys(symbols: readonly CodeGraphSymbol[]): ReadonlyMap<string, readonly CodeGraphSymbol[]> {
-  const output = new Map<string, CodeGraphSymbol[]>();
-  for (const symbol of symbols) {
-    for (const key of symbol.lookupKeys ?? []) {
-      const values = output.get(key);
-      if (values) values.push(symbol);
-      else output.set(key, [symbol]);
-    }
-  }
-  return output;
 }
 
 function resolveTypedReference(

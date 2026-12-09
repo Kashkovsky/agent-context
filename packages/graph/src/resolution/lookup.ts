@@ -1,4 +1,5 @@
 import type {CodeGraphRelation, CodeGraphSymbol} from '../types.js';
+import {fixtureScopedLookupTiers} from './fixture.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 
@@ -11,8 +12,28 @@ export function documentLookupTiers(targetName: string): readonly (readonly stri
 export function resolveLegacyDocumentReference(
   targetName: string,
   byLookupKey: ReadonlyMap<string, readonly CodeGraphSymbol[]>,
+  sourcePath: string,
 ): CodeGraphSymbol | undefined {
-  return resolveLookupTiers(documentLookupTiers(targetName), 'global', byLookupKey, 'documents');
+  return resolveLookupTiers(
+    fixtureScopedLookupTiers(documentLookupTiers(targetName), sourcePath),
+    'global',
+    byLookupKey,
+    'documents',
+  );
+}
+
+export function groupSymbolLookupKeys(
+  symbols: readonly CodeGraphSymbol[],
+): ReadonlyMap<string, readonly CodeGraphSymbol[]> {
+  const output = new Map<string, CodeGraphSymbol[]>();
+  for (const symbol of symbols) {
+    for (const key of symbol.lookupKeys ?? []) {
+      const values = output.get(key);
+      if (values) values.push(symbol);
+      else output.set(key, [symbol]);
+    }
+  }
+  return output;
 }
 
 export function resolveLookupTiers(
