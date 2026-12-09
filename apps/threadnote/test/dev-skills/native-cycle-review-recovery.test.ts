@@ -13,6 +13,58 @@ import * as Effect2 from 'effect';
 import {completeLocalPhase, fixture, object, reviewed, run} from './native-cycle-lifecycle-fixture.js';
 
 describe('native cycle lifecycle', () => {
+  effectIt.effect('keeps a review current when the base advance only carries the reviewed file content', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture(['one'], 'local');
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "feature";\n');
+      yield* f.git(['commit', '-am', 'Feature work']);
+      const head = EffectString.trim((yield* f.git(['rev-parse', 'HEAD'])).stdout);
+      const captured = object(
+        object(
+          (yield* f.mutate('snapshot', {
+            phaseId: 'one',
+            snapshotId: 'captured',
+            acceptedHead: head,
+            reason: 'Capture.',
+          })).snapshot,
+        ).snapshot,
+      );
+      // The squash merge puts the reviewed content on the base as a new commit.
+      yield* f.git(['checkout', 'main']);
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "feature";\n');
+      yield* f.git(['commit', '-am', 'Squash merge of the phase']);
+      yield* f.git(['checkout', 'feature/one']);
+      const result = yield* f
+        .mutate('check-phase', {phaseId: 'one', snapshotId: captured.snapshotId})
+        .pipe(Effect.result);
+      expect(result).not.toMatchObject({failure: {code: 'review-stale'}});
+    }).pipe(run),
+  );
+  effectIt.effect('names the phase branch when the checkout moved to another branch before validation', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture(['one'], 'local');
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "feature";\n');
+      yield* f.git(['commit', '-am', 'Feature work']);
+      const head = EffectString.trim((yield* f.git(['rev-parse', 'HEAD'])).stdout);
+      const captured = object(
+        object(
+          (yield* f.mutate('snapshot', {
+            phaseId: 'one',
+            snapshotId: 'captured',
+            acceptedHead: head,
+            reason: 'Capture.',
+          })).snapshot,
+        ).snapshot,
+      );
+      yield* f.git(['checkout', '-b', 'moved-elsewhere']);
+      const failure = yield* f
+        .mutate('check-phase', {phaseId: 'one', snapshotId: captured.snapshotId})
+        .pipe(Effect.flip);
+      expect(failure).toMatchObject({code: 'branch-drift'});
+      expect(failure.message).toContain('moved-elsewhere');
+      expect(failure.message).toContain('feature/one');
+    }).pipe(run),
+  );
   effectIt.effect(
     'records unchanged-source review with moved or deleted comparison labels while validation remains live',
     () =>

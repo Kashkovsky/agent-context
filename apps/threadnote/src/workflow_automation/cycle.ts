@@ -1608,7 +1608,7 @@ const runNativeCycleRequest = <R>(
           if (state.plan.delivery !== 'local' && EffectArray.some(entry.incoming, item => item.source === 'preserved'))
             return yield* fail(
               'preserved-work-publication',
-              'Preserve unowned existing work outside the phase commit. Use a clean isolated phase checkout.',
+              `Unowned files existed before the baseline: ${EffectArray.map(entry.incoming, i => i.path)}. Declare them in the phase paths, or deliver from a clean checkout of the phase branch.`,
             );
           const changed = nativeCyclePhaseOwnedPaths(entry);
           const outOfPlan = EffectArray.filter(changed, file => !checkNativeCycleScope(selected, [file]));
