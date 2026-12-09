@@ -76,7 +76,7 @@ export const semanticHostSelection = {
  * Kotlin is deferred from the release scope.
  */
 const semanticSetupGaps: Readonly<Record<string, string>> = {
-  java: 'Java semantic analysis is not available in this Threadnote release. Threadnote does not bundle the jdtls provider and cannot prepare a Java project model for it yet, so no setup command or JDK install turns it on. Use the structural code graph (inspect_code_graph, analyze_code_graph) and memory for Java',
+  java: 'Java semantic analysis is not available in this Threadnote release. Threadnote does not bundle the jdtls provider and cannot prepare a Java project model for it yet, so no shipped setup path or JDK install turns it on. Use the structural code graph (inspect_code_graph, analyze_code_graph) and memory for Java',
   kotlin:
     'Kotlin semantic analysis is not supported in this Threadnote release. Use the structural code graph (inspect_code_graph, analyze_code_graph) and memory for Kotlin',
 };

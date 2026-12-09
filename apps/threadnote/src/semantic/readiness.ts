@@ -8,7 +8,7 @@ import {
   SemanticReadinessResult,
   type SemanticEndpointReadiness,
 } from './agent_query_protocol.js';
-import {readSemanticHostProfile, semanticHostProfileName} from './host_profile.js';
+import {readOptionalSemanticHostProfile, readSemanticHostProfile, semanticHostProfileName} from './host_profile.js';
 import {SemanticLanguage} from './provider.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {LspFault} from './lsp_transport.js';
@@ -61,11 +61,12 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
   const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
   // Java and Kotlin have no shipped setup path: say so instead of pointing back to setup.
   const setupGap = request.action === 'start' ? semanticSetupGap(request.language) : undefined;
-  if (request.action === 'start' && setupGap !== undefined) {
-    const current = yield* readSemanticHostProfile(config, worktree).pipe(Effect.option);
-    if (request.language !== 'java' || Option.isNone(current) || !current.value.profile.catalog.java)
-      return {version: 1, status: 'unavailable', reason: setupGap} satisfies SemanticReadinessResult;
-  }
+  if (
+    request.action === 'start' &&
+    setupGap !== undefined &&
+    (request.language !== 'java' || !(yield* readOptionalSemanticHostProfile(config, worktree))?.profile.catalog.java)
+  )
+    return {version: 1, status: 'unavailable', reason: setupGap} satisfies SemanticReadinessResult;
   const selected = yield* readSemanticHostProfile(config, worktree);
   const runtimeIdentity = yield* host.runtimeIdentity;
   const principal = EffectString.slice(0, -5)(semanticHostProfileName(config, worktree));

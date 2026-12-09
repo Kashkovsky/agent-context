@@ -4,7 +4,6 @@ import {
   Clock,
   Effect,
   FileSystem,
-  Option,
   Path,
   Schema,
   Scope,
@@ -30,7 +29,12 @@ import {ensureSemanticEndpoint} from './coordinator.js';
 import {isLspRetirementCode, LspFault} from './lsp_transport.js';
 import {semanticCompiledRuntimeIdentity} from './readiness_jobs.js';
 import {SemanticLanguage, SemanticSessionFault} from './provider.js';
-import {readSemanticHostProfile, semanticHostProfileName, SemanticHostProfileFault} from './host_profile.js';
+import {
+  readOptionalSemanticHostProfile,
+  readSemanticHostProfile,
+  semanticHostProfileName,
+  SemanticHostProfileFault,
+} from './host_profile.js';
 import {
   SemanticAgentQuery,
   SemanticAgentViewRequest,
@@ -190,7 +194,7 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
   const setupGap = semanticSetupGap(language);
   const selected = yield* setupGap === undefined
     ? readSemanticHostProfile(config, worktree)
-    : readSemanticHostProfile(config, worktree).pipe(Effect.option, Effect.map(Option.getOrUndefined));
+    : readOptionalSemanticHostProfile(config, worktree);
   if (!selected?.profile.catalog[semanticHostSelection[language].slot])
     return fail('unavailable', setupGap ?? 'The selected provider is not configured in this worktree host profile');
   const runtimeIdentity = yield* services.runtimeIdentity;

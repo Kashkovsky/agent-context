@@ -841,6 +841,26 @@ describe('private semantic host profiles and the canonical application read', ()
           });
       }
       expect(connections).toBe(0);
+      // A host profile that does configure Java passes the gap check and reaches the provider binding.
+      const digest = sha256HexSync('Java profile');
+      yield* f.write({
+        ...f.profile,
+        catalog: {
+          java: {
+            runtimeCandidate: {
+              serverDirectory: '/fixture/jdtls',
+              serverTreeDigest: digest,
+              runtimeJavaHome: '/fixture/jdk25',
+              runtimeSdkDigest: digest,
+              projectJavaHome: '/fixture/jdk21',
+              projectSdkDigest: digest,
+            },
+            environments: [{id: 'prepared', metadataFile: '/fixture/model.json', metadataDigest: digest}],
+          },
+        },
+      });
+      yield* runSemanticReadinessWith(host, f.config, {...start, language: 'java'}).pipe(Effect.exit);
+      expect(connections).toBe(1);
     }).pipe(provideTestLayer(queryIo)),
   );
 

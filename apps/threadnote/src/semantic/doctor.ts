@@ -137,7 +137,9 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
     if (
       setupGap !== undefined &&
       !request.profile &&
-      !(existing._tag === 'Success' && existing.success.profile.catalog.java)
+      (existing._tag === 'Success'
+        ? !existing.success.profile.catalog.java
+        : Schema.is(SemanticHostProfileFault)(existing.failure) && existing.failure.reason === 'missing')
     )
       return result('missing', setupGap);
     if (
