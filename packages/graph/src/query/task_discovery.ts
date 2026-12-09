@@ -115,11 +115,13 @@ export function taskDiscoveryTerms(task: string): readonly string[] {
     term => Buffer.byteLength(term, 'utf8') <= 128 && !TASK_STOP_WORDS.has(term),
   );
   const singulars = EffectArray.flatMap(terms, term =>
-    !/^[a-z]{4,}s$/u.test(term) || /(ss|us|is)$/u.test(term)
+    !/^[a-z]{4,}s$/u.test(term) || /(ss|us|is|ews|eries)$/u.test(term)
       ? []
       : /ies$/u.test(term)
         ? [EffectString.slice(0, -3)(term) + 'y']
-        : [EffectString.slice(0, -1)(term)],
+        : /(ch|sh|x|ss)es$/u.test(term)
+          ? [EffectString.slice(0, -2)(term)]
+          : [EffectString.slice(0, -1)(term)],
   );
   return [...new Set([...terms, ...EffectArray.filter(singulars, singular => !TASK_STOP_WORDS.has(singular))])].slice(
     0,

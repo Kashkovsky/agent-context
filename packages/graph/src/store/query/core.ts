@@ -376,7 +376,7 @@ export function taskPostingV2Statement(
         CASE WHEN seek.value IN ('~','!') THEN 0 ELSE c.term_rows+1 END,
         CASE WHEN seek.value IN ('~','!') THEN ${quota(`c.raw_count+${examined}`, `CASE WHEN seek.value='~' THEN ${advance} ELSE ${skipContributor} END`)}
           ELSE c.term_quota END,
-        c.quota_cut OR c.term_rows>=c.term_quota,
+        c.quota_cut OR (c.term_rows>=c.term_quota AND ${next}<>'~'),
         ${EffectArray.join(
           EffectArray.map(
             streams,
@@ -415,8 +415,9 @@ export const TASK_COOCCURRENCE_ANCHOR_OWNERS = 1024;
 
 /**
  * Ranked task read for a self-contained v2 snapshot (no base contributor). The one or two rarest task terms, by
- * bounded document frequency, are anchors: up to {@link TASK_COOCCURRENCE_ANCHOR_OWNERS} of their owners are
- * examined, and each owner is scored by how many task terms its own symbol and its file also contain. Only the
+ * bounded document frequency, are anchors: each anchor contributes up to half of
+ * {@link TASK_COOCCURRENCE_ANCHOR_OWNERS} owners (shared path and package terms name every member of their file),
+ * rarest anchor first, and each distinct owner is scored by how many task terms its own symbol and its file also contain. Only the
  * best `limit` owners are returned, with that score (1-5) as weight. Frequent terms therefore rank candidates
  * but never use the bound, and the read does not depend on the alphabetical order of the task words.
  */
@@ -460,20 +461,43 @@ export function taskCooccurrenceV2Statement(
       SELECT input.ordinal,${body ? "'~body:v1:'||input.term" : 'input.term'} AS term,compact.snapshot_key,
         dictionary.term_key,
         (SELECT count(*) FROM (SELECT 1 FROM lexical_v2_owners o WHERE o.snapshot_key=compact.snapshot_key
-          AND o.term_key=dictionary.term_key AND o.origin_mask IN (${masks}) LIMIT ${TASK_TERM_FREQUENCY_CAP})) AS frequency
+          AND o.term_key=dictionary.term_key AND o.origin_mask IN (${masks}) LIMIT ${TASK_TERM_FREQUENCY_CAP}))${
+            body
+              ? ''
+              : `+64*(SELECT count(*) FROM (SELECT 1 FROM lexical_v2_shared g WHERE g.snapshot_key=compact.snapshot_key
+          AND g.term_key=dictionary.term_key LIMIT ${TASK_TERM_FREQUENCY_CAP / 64}))`
+          } AS frequency
       FROM input JOIN lexical_compact_snapshots compact ON compact.snapshot_id=?
       JOIN lexical_v2_formats format ON format.snapshot_id=compact.snapshot_id AND format.format_version=2
       JOIN lexical_compact_terms dictionary ON dictionary.snapshot_key=compact.snapshot_key AND dictionary.term=input.term
     ), anchors AS MATERIALIZED (
-      SELECT found.* FROM found WHERE found.frequency>0 AND (SELECT count(*) FROM found peer WHERE peer.frequency>0
-        AND (peer.frequency<found.frequency OR (peer.frequency=found.frequency AND peer.ordinal<found.ordinal)))<2
+      SELECT * FROM (SELECT found.*,(SELECT count(*) FROM found peer WHERE peer.frequency>0
+        AND (peer.frequency<found.frequency OR (peer.frequency=found.frequency AND peer.ordinal<found.ordinal)))
+        AS anchor_rank FROM found WHERE found.frequency>0) WHERE anchor_rank<2
     ), bounds AS (SELECT ? AS maximum),
-    hits AS MATERIALIZED (
-      SELECT anchors.term,anchors.snapshot_key,o.scope_ordinal,o.member_ordinal FROM anchors
-      JOIN lexical_v2_owners o ON o.snapshot_key=anchors.snapshot_key AND o.term_key=anchors.term_key
-        AND o.origin_mask IN (${masks})
-      WHERE ${typed('o.scope_ordinal')} AND ${typed('o.member_ordinal')}
-      LIMIT ${TASK_COOCCURRENCE_ANCHOR_OWNERS}
+    hits AS MATERIALIZED (${EffectArray.join(
+      EffectArray.map(
+        [0, 1],
+        rank => `SELECT * FROM (SELECT * FROM (
+        SELECT anchors.term,anchors.snapshot_key,o.scope_ordinal,o.member_ordinal FROM anchors
+        JOIN lexical_v2_owners o ON o.snapshot_key=anchors.snapshot_key AND o.term_key=anchors.term_key
+          AND o.origin_mask IN (${masks})
+        WHERE anchors.anchor_rank=${rank} AND ${typed('o.scope_ordinal')} AND ${typed('o.member_ordinal')}${
+          body
+            ? ''
+            : `
+        UNION ALL
+        SELECT anchors.term,anchors.snapshot_key,m.scope_ordinal,m.member_ordinal FROM anchors
+        JOIN lexical_v2_shared g ON g.snapshot_key=anchors.snapshot_key AND g.term_key=anchors.term_key
+        JOIN lexical_v2_members m ON m.snapshot_key=g.snapshot_key AND m.scope_ordinal=g.scope_ordinal
+        WHERE anchors.anchor_rank=${rank} AND ${typed('m.scope_ordinal')} AND ${typed('m.member_ordinal')}`
+        }) LIMIT ${TASK_COOCCURRENCE_ANCHOR_OWNERS / 2})`,
+      ),
+      ' UNION ALL ',
+    )}
+    ), members AS MATERIALIZED (
+      SELECT min(hits.term) AS term,hits.snapshot_key,hits.scope_ordinal,hits.member_ordinal FROM hits
+      GROUP BY hits.snapshot_key,hits.scope_ordinal,hits.member_ordinal
     ), scored AS MATERIALIZED (
       SELECT h.*,
         (SELECT count(*) FROM found t WHERE ${owned('h.scope_ordinal', 'h.member_ordinal')}) AS member_terms,
@@ -483,15 +507,15 @@ export function taskCooccurrenceV2Statement(
             : ` OR EXISTS(SELECT 1 FROM lexical_v2_shared g WHERE g.snapshot_key=h.snapshot_key
               AND g.term_key=t.term_key AND g.scope_ordinal=h.scope_ordinal)`
         }) AS scope_terms
-      FROM hits h
+      FROM members h
     ), ranked AS MATERIALIZED (
       SELECT scored.* FROM scored
       ORDER BY scored.member_terms+scored.scope_terms DESC,scored.scope_ordinal,scored.member_ordinal,scored.term
       LIMIT (SELECT maximum FROM bounds)
     ), accounting AS MATERIALIZED (
       SELECT (SELECT count(*) FROM hits) AS examined_count,
-        ((SELECT count(*) FROM hits)>=${TASK_COOCCURRENCE_ANCHOR_OWNERS}
-          OR (SELECT count(*) FROM hits)>(SELECT maximum FROM bounds)) AS posting_cap_reached
+        ((SELECT count(*) FROM hits)>=${TASK_COOCCURRENCE_ANCHOR_OWNERS / 2}
+          OR (SELECT count(*) FROM members)>(SELECT maximum FROM bounds)) AS posting_cap_reached
     ), mapped AS MATERIALIZED (
       SELECT ? AS snapshot_id,${taskBoundedText('dictionary.symbol_id', 128)} AS symbol_id,ranked.term,
         min(5,max(1,ranked.member_terms+ranked.scope_terms-1)) AS weight
