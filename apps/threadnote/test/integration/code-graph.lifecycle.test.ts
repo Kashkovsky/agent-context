@@ -1831,6 +1831,7 @@ describe('native code graph lifecycle', () => {
         const root = temporaryDirectory('threadnote-membership-ready-');
         const home = join(root, '.threadnote-test-home');
         git(root, ['init', '-q']);
+        ignoreTestHomes(root);
         writeFileSync(join(root, 'package.json'), '{"name":"ready-root","workspaces":["packages/*"]}');
         writeFileSync(join(root, 'index.ts'), 'export const baseline = 1;\n');
         git(root, ['add', '.']);
@@ -7729,13 +7730,13 @@ async function graphHealthAfterIndex(cwd: string, threadnoteHome: string) {
 }
 
 /**
- * Oracle builds index the same worktree with a second home. Background work from the first home keeps writing its
+ * Oracle builds index the same worktree with a second `.threadnote-*` home. Background work from the first home keeps writing its
  * graph database after `index` returns; unignored, those writes change the oracle's dirty-overlay fingerprint and
  * fail it with WorktreeChangedDuringIndex.
  */
 function ignoreTestHomes(root: string): void {
   mkdirSync(join(root, '.git/info'), {recursive: true});
-  appendFileSync(join(root, '.git/info/exclude'), '/.threadnote-test-home/\n/.threadnote-oracle-home/\n');
+  appendFileSync(join(root, '.git/info/exclude'), '/.threadnote-*/\n');
 }
 
 function git(cwd: string, args: readonly string[]): void {
