@@ -487,7 +487,7 @@ export const writeSemanticJavaImportPolicy = Effect.fn('semantic.writeJavaImport
   if (existing?.scope === 'repository') {
     // An inherited repository profile never holds a policy. Establishing one creates this worktree's own profile,
     // which copies the inherited catalog and then wins; the worktree file must still be absent (exclusive create).
-    if (!policy || existing.repository === undefined) return {digest: existing.digest, changed: false};
+    if (!policy) return {digest: existing.digest, changed: false};
     return yield* publishSemanticHostProfile(
       config,
       worktree,
@@ -561,6 +561,21 @@ export const readOptionalSemanticHostProfile = (config: RuntimeConfig, worktree:
     ),
     Effect.map(Option.getOrUndefined),
   );
+
+/**
+ * Every principal that this account can hold for a worktree: its own profile name and, when its common Git directory
+ * resolves, its repository profile name. Retained writer records authenticate against this set, not one selection.
+ */
+export const semanticWorktreePrincipals = Effect.fn('semantic.worktreePrincipals')(function* (
+  config: RuntimeConfig,
+  worktree: string,
+) {
+  const own = EffectString.slice(0, -5)(semanticHostProfileName(config, worktree));
+  const repository = yield* resolveSemanticRepository(worktree);
+  return Option.isSome(repository)
+    ? [own, EffectString.slice(0, -5)(semanticRepositoryProfileName(config, repository.value))]
+    : [own];
+});
 
 /**
  * The principal of the profile that applies to a worktree: its own profile, else its repository profile. Without a

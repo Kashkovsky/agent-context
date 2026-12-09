@@ -429,6 +429,21 @@ describe.skipIf(!privateProfileSupported)('repository-scoped semantic setup', ()
     }).pipe(provideTestLayer(layer)),
   );
 
+  effectIt.effect('fails on an invalid worktree profile instead of falling through to the shared one', () =>
+    Effect.gen(function* () {
+      const f = yield* repositoryFixture;
+      yield* writeSemanticHostProfile(f.config, f.worktree, f.profile(f.worktree), undefined, 'repository');
+      const linked = yield* f.linkedWorktree('linked');
+      const file = f.path.join(f.home, 'semantic', 'profiles', semanticHostProfileName(f.config, linked.worktree));
+      yield* f.fs.writeFileString(file, '{"version":1,"enabled":true}', {mode: 0o600});
+      expect(yield* inspectSemanticHostProfile(f.config, linked.worktree).pipe(Effect.result)).toMatchObject({
+        _tag: 'Failure',
+        failure: {reason: 'invalid'},
+      });
+      expect(yield* f.status(linked.root)).toMatchObject({state: 'invalid'});
+    }).pipe(provideTestLayer(layer)),
+  );
+
   native(effectIt.effect)('guided setup from a linked worktree turns analysis on for the whole repository', () =>
     Effect.gen(function* () {
       const f = yield* repositoryFixture;

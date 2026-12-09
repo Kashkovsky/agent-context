@@ -103,7 +103,9 @@ own Git directory and does not share the profile. A directory outside Git gets i
 - **What stays per worktree.** The coordinator and its key, the session, readiness jobs, owned buffers, writer
   authority and their scope `{worktree, profile digest, principal}`, the `worktree` of every observation, source
   digests and Java import state. The principal names the profile that applies, so worktrees that share the repository
-  profile share its principal, but every runtime binding still includes the worktree.
+  profile share its principal, but every runtime binding still includes the worktree. A retained writer operation
+  authenticates against both principals of its worktree (own and repository), so `status` and `recover` still work
+  after setup moves the worktree between them.
 - **Lookup order.** First the worktree's own profile, then the repository profile. A worktree profile wins, also when
   it is disabled. A worktree profile that is invalid or unreadable fails; the lookup never falls through to the
   repository profile in that case. `status`, `doctor`, `setup` and `disable` report the profile that applies as

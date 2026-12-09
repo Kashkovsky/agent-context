@@ -172,7 +172,9 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
     // policy, or a directory outside a resolvable Git repository, keeps its own profile. An existing worktree profile
     // without a policy is promoted: setup saves it as the repository profile and removes the worktree copy.
     const setupScope: SemanticHostProfileScope =
-      Option.isSome(yield* resolveSemanticRepository(worktree)) && profile?.javaImport === undefined
+      action === 'setup' &&
+      profile?.javaImport === undefined &&
+      Option.isSome(yield* resolveSemanticRepository(worktree))
         ? 'repository'
         : 'worktree';
     profileScope = action === 'setup' ? setupScope : selected?.scope;

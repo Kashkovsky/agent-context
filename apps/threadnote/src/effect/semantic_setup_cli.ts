@@ -74,7 +74,7 @@ export const runSemanticGuidedSetup = Effect.fn('semantic.guidedSetup')(function
       ? 'this repository and all its worktrees'
       : 'this project';
   if (change === 'none') {
-    yield* Console.log(success('TypeScript analysis is already on for this project. Nothing to change.'));
+    yield* Console.log(success(`TypeScript analysis is already on for ${target}. Nothing to change.`));
     return;
   }
   yield* Console.log(
