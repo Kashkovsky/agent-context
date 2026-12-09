@@ -1,7 +1,7 @@
 import {RECALL_INVENTORY_POLICY_CHANGED_REASON, RECALL_LOGICAL_SCOPE_CHANGED_REASON} from '../index/freshness.js';
 import {loadRecallVectorAuthorizationKey} from '../vector/preparation-identity.js';
 import * as EffectString from 'effect/String';
-import {Cause, Effect, Option, Schema} from 'effect';
+import {Cause, Effect, Option, Schedule, Schema} from 'effect';
 import {
   consumeResourceRecallInvalidationReceipt,
   type ResourceRecallInvalidationReceipt,
@@ -15,6 +15,7 @@ import {
   currentRecallCorpusGeneration,
   expireRecallIndexValidation,
   loadRecallIndexData,
+  RecallIndexSourceChanged,
   recallIndexStatus,
   type RecallIndexStatus,
 } from '../index.js';
@@ -202,6 +203,17 @@ export const refreshRecallDerivedIndexesAfterCanonicalMutation = Effect.fn(
   onStage?: (stage: 'lexical' | 'recall-demand') => Effect.Effect<void>,
 ) {
   const outcome = yield* refreshRecallDerivedIndexesFromSelection(config, invalidatedUris, receipt, onStage).pipe(
+    // Concurrent memory changes outlasted the retries. The commit is durable and the next refresh picks it up, so
+    // this is not a repair case.
+    Effect.catchIf(
+      error => Schema.is(RecallIndexSourceChanged)(error),
+      () =>
+        Effect.succeed({
+          state: 'deferred' as const,
+          repair:
+            'Recall indexes are catching up with concurrent memory changes; background synchronization adds this memory.',
+        }),
+    ),
     Effect.catchCauseIf(
       cause => !Cause.hasInterrupts(cause),
       cause =>
@@ -244,8 +256,17 @@ const refreshRecallLexicalIndex = Effect.fn('recall.refreshDerivedLexicalIndex')
     forceRefresh,
     includeInactive: false,
     ...(metadataOnly ? {memoryIds: []} : {}),
-  });
+  }).pipe(
+    // Another writer or the sync worker changed canonical memories during this build. That is a race, not damage:
+    // rebuild from the new cut a few times before reporting the refresh as deferred.
+    Effect.retry({
+      times: LEXICAL_SOURCE_CHANGE_RETRIES,
+      schedule: Schedule.exponential(25),
+      while: error => Schema.is(RecallIndexSourceChanged)(error),
+    }),
+  );
 });
+const LEXICAL_SOURCE_CHANGE_RETRIES = 4;
 
 export function lexicalRefreshDisposition(status: RecallIndexStatus): 'current' | 'refreshable' | 'unsafe' {
   if (status.ready && status.generation) return 'current';
