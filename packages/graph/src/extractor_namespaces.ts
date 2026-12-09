@@ -2,6 +2,7 @@ import type * as ts from 'typescript/ast';
 import {Array as EffectArray} from 'effect';
 import * as Effect from 'effect';
 import * as EffectString from 'effect/String';
+import {typescriptQualifiedKey} from './extractor_syntax.js';
 import type {CodeGraphSymbol} from './types.js';
 
 interface MemberTarget {
@@ -29,6 +30,45 @@ export function qualifyDeclarationName(
   return parent === undefined || parent.kind === 'module'
     ? EffectArray.join([...namespaces, name], '.')
     : `${parent.qualifiedName}.${name}`;
+}
+
+/**
+ * Code inside a namespace refers to members relative to an enclosing namespace (`X` or `b.X` inside `a` for `a.b.X`),
+ * so a namespace member also gets qualified lookup keys relative to each enclosing namespace. The innermost relative
+ * key is the qualified key the member had before namespace qualification.
+ */
+export function withNamespaceRelativeKeys(
+  symbol: CodeGraphSymbol | undefined,
+  namespaces: readonly string[],
+): CodeGraphSymbol | undefined {
+  const lookupKeys = symbol?.lookupKeys;
+  if (symbol === undefined || lookupKeys === undefined || namespaces.length === 0) return symbol;
+  const qualifiedKey = typescriptQualifiedKey(symbol.path, symbol.qualifiedName);
+  const suffixes = EffectArray.flatMap(lookupKeys, key => {
+    const suffix = Effect.pipe(key, EffectString.slice(qualifiedKey.length));
+    return Effect.pipe(key, EffectString.startsWith(qualifiedKey)) &&
+      (suffix === '' || Effect.pipe(suffix, EffectString.startsWith(':')))
+      ? [suffix]
+      : [];
+  });
+  const relativeKeys = EffectArray.flatMap(namespaces, (_, index) => {
+    const prefix = `${EffectArray.join(namespaces.slice(0, index + 1), '.')}.`;
+    if (!Effect.pipe(symbol.qualifiedName, EffectString.startsWith(prefix))) return [];
+    const relative = typescriptQualifiedKey(
+      symbol.path,
+      Effect.pipe(symbol.qualifiedName, EffectString.slice(prefix.length)),
+    );
+    return EffectArray.map(suffixes, suffix => `${relative}${suffix}`);
+  });
+  return {...symbol, lookupKeys: [...new Set([...lookupKeys, ...relativeKeys])]};
+}
+
+/** True when a symbol's qualified name, or a namespace-relative qualified key, is the given local name. */
+export function hasLocalQualifiedName(symbol: CodeGraphSymbol, localName: string): boolean {
+  return (
+    symbol.qualifiedName === localName ||
+    (symbol.lookupKeys?.includes(typescriptQualifiedKey(symbol.path, localName)) ?? false)
+  );
 }
 
 /** A dotted heritage target that is not an import binding can name a namespace member in the same file. */
@@ -68,18 +108,22 @@ export function namespaceMemberLookupTiers(
   return [...lookupTiers(qualified), ...lookupTiers(reexportTargets(finalNameSegment(member)))];
 }
 
-/** The exported symbol whose qualified name is the dotted member, when exactly one exists in the target module. */
+/** The exported symbol whose qualified name is the dotted member, after the reexports of its first namespace. */
 export function qualifiedNamespaceMember(
-  targetPath: string | undefined,
   member: string,
+  reexportTargets: (name: string) => readonly MemberTarget[],
   byPathAndName: ReadonlyMap<string, readonly CodeGraphSymbol[]>,
   select: (candidates: readonly CodeGraphSymbol[]) => CodeGraphSymbol | undefined,
 ): CodeGraphSymbol | undefined {
-  if (targetPath === undefined || !Effect.pipe(member, EffectString.includes('.'))) return undefined;
+  const [head, ...rest] = Effect.pipe(member, EffectString.split('.'));
+  if (rest.length === 0) return undefined;
   return select(
-    EffectArray.filter(
-      byPathAndName.get(`${targetPath}\0${finalNameSegment(member)}`) ?? [],
-      symbol => symbol.exported && symbol.qualifiedName === member,
-    ),
+    EffectArray.flatMap(reexportTargets(head), target => {
+      const qualified = EffectArray.join([target.name, ...rest], '.');
+      return EffectArray.filter(
+        byPathAndName.get(`${target.path}\0${finalNameSegment(member)}`) ?? [],
+        symbol => symbol.exported && symbol.qualifiedName === qualified,
+      );
+    }),
   );
 }

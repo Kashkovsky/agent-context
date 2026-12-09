@@ -2,6 +2,11 @@ import {Array as EffectArray, Option, Order} from 'effect';
 import * as Effect from 'effect';
 import {expect, it} from 'vitest';
 import {
+  enrichPersistedTypeScriptReexports,
+  reusableReexportSeeds,
+} from '../../src/indexer/resolution_candidate_closure.js';
+import {
+  createRepositoryFactResolver,
   createResolutionAttributor,
   extractFileFacts,
   extractNativeFileFacts,
@@ -116,6 +121,35 @@ for (const typed of [false, true]) {
     ]);
   });
 
+  it(`resolves unqualified references between members of one namespace (${mode})`, () => {
+    const local = sourceFile('src/local.ts', [
+      'export namespace a {',
+      '  export class X {}',
+      '  export class Y extends X {}',
+      '  export function helper() {}',
+      '  export function use() { return helper(); }',
+      '  export namespace b { export class Z extends X {} export function inner() { helper(); } }',
+      '  export class W extends b.Z {}',
+      '}',
+    ]);
+    expect(resolved([local], ['calls', 'extends'], typed)).toEqual([
+      'W extends a.b.Z',
+      'Y extends a.X',
+      'Z extends a.X',
+      'inner calls a.helper',
+      'use calls a.helper',
+    ]);
+  });
+
+  it(`follows a reexported namespace for qualified heritage (${mode})`, () => {
+    const barrel = sourceFile('src/barrel.ts', ["export {outer} from './lib';"]);
+    const consumer = sourceFile('src/use.ts', [
+      "import * as b from './barrel';",
+      'export class C extends b.outer.inner.Deep {}',
+    ]);
+    expect(resolved([library, barrel, consumer], undefined, typed)).toEqual(['C extends outer.inner.Deep']);
+  });
+
   it(`follows reexports for a namespace-import call (${mode})`, () => {
     const barrel = sourceFile('src/index.ts', ["export {run} from './lib';"]);
     const consumer = sourceFile('src/use.ts', [
@@ -125,6 +159,32 @@ for (const typed of [false, true]) {
     expect(resolved([library, barrel, consumer], ['calls'], typed)).toEqual(['useApi calls run']);
   });
 }
+
+it('rewrites a qualified namespace-member key through persisted reexports when the barrel is not re-extracted', () => {
+  const barrel = sourceFile('src/barrel.ts', ["export {outer} from './lib';"]);
+  const consumer = sourceFile('src/use.ts', [
+    "import * as b from './barrel';",
+    'export class C extends b.outer.inner.Deep {}',
+  ]);
+  const files = [library, barrel, consumer];
+  const all = EffectArray.map(files, file => extractFileFacts(file));
+  // Incremental attribution sees only the changed consumer, so it cannot follow the barrel itself.
+  const changed = createResolutionAttributor(files)([extractFileFacts(consumer)]);
+  expect(reusableReexportSeeds(changed)).toContainEqual({name: 'outer', path: 'src/barrel.ts'});
+  const enriched = enrichPersistedTypeScriptReexports(changed, [
+    {importedName: 'outer', localName: 'outer', sourcePath: 'src/barrel.ts', targetPath: 'src/lib.ts'},
+  ]);
+  const edges = EffectArray.flatMap(
+    createRepositoryFactResolver(all, files).resolve(enriched ?? []),
+    file => file.edges,
+  );
+  const heritage = EffectArray.findFirst(edges, edge => edge.relation === 'extends');
+  const target = EffectArray.findFirst(
+    EffectArray.flatMap(all, file => file.symbols),
+    symbol => symbol.id === Option.getOrUndefined(heritage)?.targetId,
+  );
+  expect(Option.getOrUndefined(target)?.qualifiedName).toBe('outer.inner.Deep');
+});
 
 const namespaced = sourceFile('src/ns.ts', [
   'export namespace a.b { export class X { m() {} } export function f() {} }',

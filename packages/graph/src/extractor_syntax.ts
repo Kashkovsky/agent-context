@@ -269,6 +269,27 @@ export function parseLocallyBoundTarget(value: string): string | undefined {
   }
 }
 
+export function typescriptNameKey(path: string, name: string): string {
+  return `typescript:path:${encodeURIComponent(path)}:name:${encodeURIComponent(name)}`;
+}
+
+export function typescriptQualifiedKey(path: string, qualifiedName: string): string {
+  return `typescript:path:${encodeURIComponent(path)}:qualified:${encodeURIComponent(qualifiedName)}`;
+}
+
+export function typescriptCallableKey(
+  path: string,
+  value: string,
+  scope: 'name' | 'qualified',
+  discriminator: `arity:${number}` | 'implementation',
+): string {
+  return `${scope === 'name' ? typescriptNameKey(path, value) : typescriptQualifiedKey(path, value)}:${discriminator}`;
+}
+
+export function typescriptMergeCanonicalKey(path: string, value: string, scope: 'name' | 'qualified'): string {
+  return `${scope === 'name' ? typescriptNameKey(path, value) : typescriptQualifiedKey(path, value)}:merge-canonical`;
+}
+
 export function importBindingTarget(specifier: string, imported: string, local: string): string {
   return `import:${encodeURIComponent(specifier)}:${encodeURIComponent(imported)}:${encodeURIComponent(local)}`;
 }
