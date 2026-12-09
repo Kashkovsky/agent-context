@@ -277,14 +277,36 @@ const fromBase64 = (content: string): string => {
   );
 };
 
-export const authoringRelations = (context: readonly AuthoringReference[], children: readonly AuthoringReference[]) =>
-  EffectArray.map(
+export const authoringRelations = (
+  context: readonly AuthoringReference[],
+  children: readonly AuthoringReference[],
+  superseded: readonly AuthoringReference[] = [],
+) => {
+  const supersededUris = new Set(EffectArray.map(superseded, reference => reference.uri));
+  const references = EffectArray.filter(
     [...new Map(EffectArray.map([...context, ...children], reference => [reference.uri, reference])).values()],
-    reference => ({
-      type: 'references' as const,
-      uri: reference.uri,
-    }),
+    reference => !supersededUris.has(reference.uri),
   );
+  return [
+    ...EffectArray.map(references, reference => ({type: 'references' as const, uri: reference.uri})),
+    ...EffectArray.map([...supersededUris], uri => ({type: 'supersedes' as const, uri})),
+  ];
+};
+
+/**
+ * A history artifact links the prior root's artifacts. The ones the new root no longer uses are superseded, so recall
+ * returns the current versions; the ones it still uses stay plain references.
+ */
+export const authoringHistoryRelations = (
+  prior: readonly AuthoringReference[],
+  current: readonly AuthoringReference[],
+) => {
+  const currentUris = new Set(EffectArray.map(current, reference => reference.uri));
+  return {
+    relations: EffectArray.filter(prior, reference => currentUris.has(reference.uri)),
+    supersedes: EffectArray.filter(prior, reference => !currentUris.has(reference.uri)),
+  };
+};
 
 export function makeAuthoringArtifacts<R>(options: {
   readonly call: NativeAuthoringCall<R>;
@@ -333,12 +355,18 @@ export function makeAuthoringArtifacts<R>(options: {
     readonly expectedRevision?: string | null;
     readonly uri?: string;
     readonly relations?: readonly AuthoringReference[];
+    /** Prior artifacts this write replaces as current; they stay readable by URI as history. */
+    readonly supersedes?: readonly AuthoringReference[];
   }) =>
     Effect.gen(function* () {
       const identity = sha256HexSync(
         stableJson({...input, codeRefs: options.codeRefs, evidenceRefs: options.evidenceRefs}),
       );
-      const links = authoringRelations(options.contextRelations ?? options.evidenceRefs, input.relations ?? []);
+      const links = authoringRelations(
+        options.contextRelations ?? options.evidenceRefs,
+        input.relations ?? [],
+        input.supersedes ?? [],
+      );
       if (links.length > 16)
         return yield* failure('Use a context navigation index before linking more than 16 native relations.');
       const result = yield* options.call({

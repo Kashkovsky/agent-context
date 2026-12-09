@@ -48,6 +48,23 @@ export function renderCodeGraphBuildCounters(status: ObservedCodeGraphBuildStatu
   );
 }
 
+/**
+ * Names the build process only while it can still own the build. A finished,
+ * failed, or abandoned build has no live owner, and a stale PID line would
+ * send people looking for a process that already exited.
+ */
+export function renderCodeGraphBuildOwner(status: {
+  readonly observation: {readonly heartbeatAgeMilliseconds: number; readonly liveness: string};
+  readonly owner: {readonly processId: number; readonly runtimeVersion: string};
+}): string | undefined {
+  const liveness = status.observation.liveness;
+  if (liveness !== 'active' && liveness !== 'stalled') return undefined;
+  return (
+    `Owner: PID ${status.owner.processId} · Bun ${status.owner.runtimeVersion} · ` +
+    `heartbeat ${formatCodeGraphStatusDuration(status.observation.heartbeatAgeMilliseconds)} ago`
+  );
+}
+
 export function formatCodeGraphStatusDuration(milliseconds: number): string {
   if (!Number.isFinite(milliseconds)) return 'unknown';
   const seconds = Math.max(0, Math.ceil(milliseconds / 1_000));
