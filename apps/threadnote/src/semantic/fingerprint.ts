@@ -37,8 +37,14 @@ export const boundedFileDigest = Effect.fn('semantic.boundedFileDigest')(functio
     '',
   );
 });
-/** Shared bounded validation; only extends backedges classify configuration resolution. */
-const configurationValidator = Effect.fn('semantic.configurationValidator')(function* (canonical: string) {
+/**
+ * Shared bounded validation; only extends backedges classify configuration resolution.
+ * Plugins are refused only when `refusePlugins` is set, for the selected project's closure.
+ */
+const configurationValidator = Effect.fn('semantic.configurationValidator')(function* (
+  canonical: string,
+  refusePlugins: boolean,
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const configurations = new Set<string>();
@@ -63,13 +69,15 @@ const configurationValidator = Effect.fn('semantic.configurationValidator')(func
         Schema.Struct({
           compilerOptions: Schema.optional(
             Schema.Struct({
-              plugins: Schema.optional(Schema.Array(Schema.Json).check(Schema.isMaxLength(0))),
+              plugins: Schema.optional(Schema.Array(Schema.Json)),
             }),
           ),
           extends: Schema.optional(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
           references: Schema.optional(Schema.Array(Schema.Struct({path: Schema.String}))),
         }),
       )(raw).pipe(Effect.mapError(() => LspFault.make({code: 'prerequisite'})));
+      if (refusePlugins && (configuration.compilerOptions?.plugins?.length ?? 0) > 0)
+        return yield* LspFault.make({code: 'prerequisite'});
       const extensions =
         typeof configuration.extends === 'string' ? [configuration.extends] : (configuration.extends ?? []);
       for (const base of extensions) {
@@ -122,7 +130,7 @@ export const typeScriptConfigurationHasExtendsCycle = Effect.fn('semantic.typeSc
     if (canonical !== path.resolve(root)) return yield* LspFault.make({code: 'prerequisite'});
     if (!EffectString.startsWith(canonical + path.sep)(selected) || !EffectString.endsWith('.json')(selected))
       return false;
-    const validator = yield* configurationValidator(canonical);
+    const validator = yield* configurationValidator(canonical, true);
     yield* validator.validateConfiguration(selected);
     return validator.hasExtendsCycle(selected);
   },
@@ -158,7 +166,7 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
   const entries: [string, string][] = [];
   let files = 0;
   let totalBytes = 0;
-  const {validateConfiguration} = yield* configurationValidator(canonical);
+  const {validateConfiguration} = yield* configurationValidator(canonical, false);
   const largeReads = sdk ? yield* Semaphore.make(1) : undefined;
   // An ignored dependency directory is not hashed. Its package-manager install record changes when installed dependencies change.
   const installRecords = (directory: string, relative: string) =>
