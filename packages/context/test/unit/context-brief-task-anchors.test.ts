@@ -2,7 +2,7 @@ import {cryptoLayer} from '@threadnote/platform/crypto';
 import {Array as EffectArray, Option as EffectOption} from 'effect';
 import {it as effectIt} from '@effect/vitest';
 import {describe, expect, it} from 'vitest';
-import {Effect, Fiber, Layer} from 'effect';
+import {Effect, Fiber, Layer, Schema} from 'effect';
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {citationSystemInfoLayer} from '../helpers/citation-platform.js';
 import {TestClock} from 'effect/testing';
@@ -17,7 +17,11 @@ import {attachCodeGraphStatusObservation} from '@threadnote/graph/query/contract
 import type {CodeGraphEdge, CodeGraphQueryNode, CodeGraphQueryResult, CodeGraphStatus} from '@threadnote/graph/types';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {compileContextBriefWith} from '../../src/compiler.js';
-import {retrieveContextBriefGraphEvidence} from '../../src/graph/evidence.js';
+import {
+  CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT,
+  retrieveContextBriefGraphEvidence,
+} from '../../src/graph/evidence.js';
+import {makeReadDeadline, ReadDeadlineExceeded} from '@threadnote/platform/read_deadline';
 import type {
   ContextBriefCitationValidationFenceV2,
   ContextBriefMemoryCandidateV1,
@@ -453,6 +457,68 @@ describe('task-aligned ordinary Context Brief anchors', () => {
       expect(evidence.cards).toEqual([]);
       expect(evidence.coverage.complete).toBe(false);
       expect(evidence.gaps).toContain('graph-read-budget-exhausted');
+    }),
+  );
+
+  effectIt.effect('labels a skipped worktree check and gives only a large graph query time past the base', () =>
+    Effect.gen(function* () {
+      const read = (symbolCount: number) =>
+        Effect.gen(function* () {
+          const fileLimits: Array<number | undefined> = [];
+          const query = CodeGraphQueryService.of({
+            attachSharedReadySnapshot: () => Effect.die('No attach'),
+            inspect: () =>
+              Effect.sleep(7000).pipe(
+                Effect.as({
+                  ...queryResult({
+                    edges: [],
+                    nodes: [
+                      sourceNode(`cgs_${Effect2.pipe('e', EffectString.repeat(32))}`, 'run', WORKFLOW, 'function'),
+                    ],
+                    operation: 'query',
+                  }),
+                  // Ready graph inspection without a worktree observation is deferred, never current.
+                  freshness: 'deferred',
+                }),
+              ),
+            purge: () => Effect.die('No purge'),
+            status: (_home, _cwd, options) =>
+              Effect.sync(() => {
+                fileLimits.push(options?.worktreeObservationFileLimit);
+                // The graph layer skipped the worktree observation of this large checkout.
+                return {
+                  ...STATUS,
+                  freshness: 'deferred' as const,
+                  readySnapshot: {...STATUS.readySnapshot!, fileCount: 200_000, symbolCount},
+                };
+              }),
+            statusForIdentity: () => Effect.die('No status'),
+            statusForPublishedIdentity: () => Effect.die('No status'),
+          });
+          const plan = planContextBrief({task: TASK, scope: {kind: 'repository', callerCwd: '/workspace/effect'}});
+          const budget = {
+            remaining: 2,
+            primaryRemaining: 17,
+            baseDeadline: yield* makeReadDeadline(5000),
+            deadline: yield* makeReadDeadline(12_900),
+          };
+          const fiber = yield* retrieveContextBriefGraphEvidence(CONFIG, plan.graph, undefined, budget).pipe(
+            Effect.provideService(CodeGraphQueryService, query),
+            provideFixtureServices,
+            Effect.result,
+            Effect.forkScoped,
+          );
+          yield* TestClock.adjust(7000);
+          return {fileLimits, result: yield* Fiber.join(fiber)};
+        });
+      const large = yield* read(2_000_000);
+      expect(large.fileLimits).toEqual([CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT]);
+      const evidence = large.result._tag === 'Success' ? large.result.success : undefined;
+      expect(evidence?.cards.length).toBeGreaterThan(0);
+      expect(evidence?.gaps).toContain('graph-worktree-unverified');
+      expect(evidence?.resolvedSnapshots[0]?.freshness).not.toBe('fresh');
+      const small = yield* read(900_000);
+      expect(small.result._tag === 'Failure' && Schema.is(ReadDeadlineExceeded)(small.result.failure)).toBe(true);
     }),
   );
 

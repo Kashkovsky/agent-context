@@ -87,6 +87,7 @@ export interface ContextBriefRuntimeCompilerSources<
     CitationR
   >['memoryEvidenceAfterGraph'];
   readonly codeLinkedMemoryAfterGraph?: boolean;
+  readonly scaledGraphDeadline?: boolean;
   readonly graphEvidence: ContextBriefCompilerDependencies<GraphR>['graphEvidence'];
   readonly codeLinkedMemoryEvidence?: ContextBriefCompilerDependencies<never, MemoryR>['codeLinkedMemoryEvidence'];
   readonly memoryEvidence: ContextBriefCompilerDependencies<never, MemoryR>['memoryEvidence'];
@@ -140,6 +141,7 @@ export function instrumentContextBriefCompilerDependencies<
 ): ContextBriefCompilerDependencies<GraphR, MemoryR, CitationR, ProjectR> {
   return {
     codeLinkedMemoryAfterGraph: sources.codeLinkedMemoryAfterGraph,
+    ...(sources.scaledGraphDeadline === true ? {scaledGraphDeadline: true} : {}),
     ...(sources.memoryEvidenceAfterGraph === undefined
       ? {}
       : {
@@ -372,6 +374,8 @@ const compileContextBriefRuntime = Effect.fn('contextBrief.compileRuntime')(func
                 options.sourceEvidence ?? retrieveContextBriefSourceEvidence,
                 readBudget,
               ),
+            // The in-process and native graph sources both end status and small graphs at the base deadline.
+            scaledGraphDeadline: true,
             codeLinkedMemoryAfterGraph: options.semanticMemoryTarget !== undefined,
             codeLinkedMemoryEvidence: codePlan => {
               const target = options.semanticMemoryTarget?.();

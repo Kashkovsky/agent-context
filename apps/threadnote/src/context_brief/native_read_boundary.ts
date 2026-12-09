@@ -59,6 +59,7 @@ import {
 import {ReadyRecallReadWorkerAdmission} from '../recall/ready_read_boundary.js';
 
 import {CONTEXT_BRIEF_NATIVE_READ_WORKER_ARGUMENT} from '../worker_protocol.js';
+import {CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS} from '@threadnote/context/compiler';
 export const CONTEXT_BRIEF_NATIVE_READ_INPUT_BYTES = 2 * 1024 * 1024;
 export const CONTEXT_BRIEF_NATIVE_READ_OUTPUT_BYTES = 2 * 1024 * 1024;
 const CLEANUP_AND_DECODE_RESERVE_MILLISECONDS = 1_100;
@@ -271,7 +272,9 @@ const sharedRequest = {
   protocol: Schema.Literal(1),
   config: runtimeConfigSchema,
   // Relative allowance only; the parent's immutable clock and watchdog remain authoritative.
-  remainingMilliseconds: Schema.Int.check(Schema.isBetween({minimum: 1, maximum: 5000})),
+  remainingMilliseconds: Schema.Int.check(
+    Schema.isBetween({minimum: 1, maximum: CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS}),
+  ),
 };
 
 const span = Schema.Struct({column: count, endColumn: count, endLine: count, line: count});
@@ -705,6 +708,10 @@ export const contextBriefNativeReadRequestSchema = Schema.Union([
     operation: Schema.Literal('graph'),
     plan: graphPlan,
     counters,
+    /** Status must finish within this; only a large ready graph may use `remainingMilliseconds` beyond it. */
+    baseRemainingMilliseconds: optional(
+      Schema.Int.check(Schema.isBetween({minimum: 1, maximum: CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS})),
+    ),
     semantic: optional(Schema.Struct({evidence: Evidence, target: Schema.NullOr(semanticTarget)})),
   }),
   Schema.Struct({
@@ -993,7 +1000,7 @@ const requireRemaining = Effect.fn('contextBrief.requireNativeRemaining')(functi
   if (deadline === undefined) return yield* ReadDeadlineExceeded.make({});
   const remainingMilliseconds = yield* readDeadlineRemaining(deadline, CLEANUP_AND_DECODE_RESERVE_MILLISECONDS);
   if (remainingMilliseconds <= 0) return yield* ReadDeadlineExceeded.make({});
-  return {deadline, remainingMilliseconds: Math.min(5000, remainingMilliseconds)};
+  return {deadline, remainingMilliseconds: Math.min(CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS, remainingMilliseconds)};
 });
 
 /** The normal compiler stays in the parent, preserving completed lexical memory on graph failure. */
@@ -1027,6 +1034,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
     graphEvidence: (plan, budget) =>
       Effect.gen(function* () {
         const remaining = yield* requireRemaining(budget?.deadline);
+        const base = budget?.baseDeadline === undefined ? undefined : yield* requireRemaining(budget.baseDeadline);
         const admittedCounters = {remaining: budget?.remaining ?? 2, primaryRemaining: budget?.primaryRemaining ?? 17};
         if (admittedCounters.primaryRemaining <= 0) return yield* ReadDeadlineExceeded.make({});
         const request: ContextBriefNativeReadRequest = {
@@ -1039,6 +1047,9 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
             ? {}
             : {semantic: {evidence: options.semantic.evidence, target: options.semantic.target}}),
           remainingMilliseconds: remaining.remainingMilliseconds,
+          ...(base === undefined
+            ? {}
+            : {baseRemainingMilliseconds: Math.min(base.remainingMilliseconds, remaining.remainingMilliseconds)}),
         };
         // A lost response cannot prove which traversals completed. Reserve the
         // remaining count allowance until a joined worker returns its counters.
