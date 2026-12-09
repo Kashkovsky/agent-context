@@ -193,10 +193,22 @@ describe('code graph analysis', () => {
         expect(ranked.hubs).toEqual([
           expect.objectContaining({degree: 5, incoming: 5, node: expect.objectContaining({id: 'hub'})}),
         ]);
+        // Exact fan-in counts callers the budget did not retain, so the member list is not complete.
         expect(ranked.relationshipGroups).toEqual([
-          expect.objectContaining({direction: 'fan-in', relationshipCount: 5}),
+          expect.objectContaining({direction: 'fan-in', memberSampleComplete: false, relationshipCount: 5}),
         ]);
+        // The path prefix fills the budget the rank leaves.
+        expect(ranked.statistics.analyzedNodeCount).toBe(6);
         expect(EffectArray.map(ranked.hubs, hub => hub.node.id)).not.toContain('filler-0');
+
+        // A filtered provenance makes the all-provenance rank inexact, so fan-in falls back to the sample.
+        const filteredEdges = [...edges, analysisEdge('guess', fillers[0], hub, 'calls', {provenance: 'heuristic'})];
+        const filtered = yield* analyzeCodeGraph(degreeRankedAnalysisStore(symbols, filteredEdges), {
+          ...options,
+          snapshot: analysisSnapshot(symbols, filteredEdges),
+        });
+        expect(filtered.hubs).toEqual([]);
+        expect(filtered.statistics.filteredEdgeCount).toBe(1);
         expect(ranked.coverage).toMatchObject({edgeMetricsComplete: true, edgesComplete: true, nodesComplete: false});
         expect(ranked.warnings).toContainEqual(
           expect.stringContaining('highest fan-in (whole-snapshot rank) induced subgraph'),

@@ -405,15 +405,25 @@ export const analyzeCodeGraph = Effect.fn('codeGraph.analyze')(function* (
   if (rankedSymbols.length > 0) nodePageReads += 1;
   const degreeRankedEdgeLoader = rankedSymbols.length > 0 ? loadEdgeSamplePage : undefined;
   const degreeRanked = degreeRankedEdgeLoader !== undefined;
-  // Ranked nodes carry their exact whole-snapshot fan-in, so hub degrees and
-  // fan-in groups do not shrink to whatever share of callers the sample holds.
+  // The rank counts every provenance. Its fan-in is exact for this analysis
+  // only when complete aggregates show that the provenance filter removes no
+  // relationship; then hub degrees and fan-in groups use it instead of the
+  // share of callers the edge sample holds.
+  const exactFanIn =
+    degreeRanked &&
+    edgeAggregateSupported &&
+    edgeAggregateScan.rows >= options.snapshot.edgeCount &&
+    edgeAggregates.filteredEdges === 0;
   for (let index = 0; index < rankedSymbols.length && nodes.length < budget.maxNodes; index += 1) {
     addNode(rankedSymbols[index].symbol);
-    nodes[nodeIndex.get(rankedSymbols[index].symbol.id)!].incoming = rankedSymbols[index].incoming;
+    if (exactFanIn) nodes[nodeIndex.get(rankedSymbols[index].symbol.id)!].incoming = rankedSymbols[index].incoming;
     if (isCooperativeCheckpoint(index)) yield* Effect.yieldNow;
   }
+  // Nodes at or above this index were not ranked and count sampled fan-in.
+  const exactFanInNodeCount = exactFanIn ? nodes.length : 0;
 
-  while (needsTopology && !degreeRanked && nodes.length < budget.maxNodes) {
+  // Symbols without fan-in are never ranked; the path prefix fills any budget the rank leaves.
+  while (needsTopology && nodes.length < budget.maxNodes) {
     if (yield* deadlineReached(topologyNodeDeadline)) {
       break;
     }
@@ -541,7 +551,7 @@ export const analyzeCodeGraph = Effect.fn('codeGraph.analyze')(function* (
         const source = nodes[sourceIndex];
         const target = nodes[targetIndex];
         source.outgoing += 1;
-        if (!degreeRanked) target.incoming += 1;
+        if (targetIndex >= exactFanInNodeCount) target.incoming += 1;
         componentSets.union(sourceIndex, targetIndex);
         if (source.scope === target.scope || COHESIVE_RELATIONS.has(edge.relation)) {
           communitySets.union(sourceIndex, targetIndex);
@@ -768,9 +778,7 @@ export const analyzeCodeGraph = Effect.fn('codeGraph.analyze')(function* (
           const relationRarity = Math.log1p(counters.analyzedEdges / relationCount);
           const sourceDegree = source.incoming + source.outgoing;
           const targetDegree = target.incoming + target.outgoing;
-          const degreeExpectation = Math.log1p(
-            Math.max(1, counters.analyzedEdges * 2) / Math.max(1, sourceDegree * targetDegree),
-          );
+          const degreeExpectation = Math.log1p(Math.max(1, degreeTotal) / Math.max(1, sourceDegree * targetDegree));
           const scopeBoundary = source.scope !== target.scope;
           const score = stableNumber(
             edge.confidence *
@@ -924,7 +932,13 @@ export const analyzeCodeGraph = Effect.fn('codeGraph.analyze')(function* (
       id: structuralRelationshipGroupId(nodes[group.centerIndex], group.direction),
       kind: 'structural-hyperedge',
       members: group.members,
-      memberSampleComplete: edgeMetricsComplete && group.relationshipCount <= limits.relationshipGroupMembers,
+      memberSampleComplete:
+        edgeMetricsComplete &&
+        group.relationshipCount <= limits.relationshipGroupMembers &&
+        // Exact fan-in counts callers outside the retained node set.
+        (group.direction === 'fan-out' ||
+          group.centerIndex >= exactFanInNodeCount ||
+          group.members.length >= group.relationshipCount),
       relationshipCount: group.relationshipCount,
     }),
   );
@@ -954,6 +968,11 @@ export const analyzeCodeGraph = Effect.fn('codeGraph.analyze')(function* (
           ? `Topology is a bounded ${nodeSample} induced subgraph over ${observedTopologyNodeCount.toLocaleString()} of ${options.snapshot.symbolCount.toLocaleString()} symbols. Connectivity, degree, isolation, hub, component, community, and absence claims apply only to retained nodes.`
           : `Topology is a bounded observation over a ${nodeSample} node set (${observedTopologyNodeCount.toLocaleString()} of ${options.snapshot.symbolCount.toLocaleString()} symbols) and the ${degreeRanked ? 'edge-id-ordered sample of relationship rows' : 'relationship rows'} that fit the edge/time budget. Connectivity, degree, isolation, hub, component, community, and absence claims are not whole-graph conclusions.`
         : `Topology was not derived because none of ${options.snapshot.symbolCount.toLocaleString()} symbols fit the node/time budget.`,
+    );
+  }
+  if (exactFanInNodeCount > 0) {
+    warnings.push(
+      `Incoming degree of the ${exactFanInNodeCount.toLocaleString()} ranked symbols is exact whole-snapshot fan-in; outgoing degree, connectivity, and members come from the sampled relationships.`,
     );
   }
   if (needsTopology && topologyEnabled && !edgesComplete)

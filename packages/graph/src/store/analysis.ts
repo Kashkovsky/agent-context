@@ -428,10 +428,26 @@ export function codeGraphAnalysisDegreeRankStatement(
   }
   return {
     parameters: [...effectiveSnapshotParameters(snapshotId, baseSnapshotId), boundedLimit],
-    text: `${effectiveEdgesCte()}
+    // Project only the endpoint so the overlay never materializes full edge rows.
+    text: `WITH effective_targets AS (
+        SELECT current_edges.target_id
+        FROM edges AS current_edges
+        WHERE current_edges.snapshot_id = ? AND current_edges.target_id IS NOT NULL
+        UNION ALL
+        SELECT base_edges.target_id
+        FROM edges AS base_edges
+        WHERE base_edges.snapshot_id = ? AND base_edges.target_id IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM edges AS overrides
+            WHERE overrides.snapshot_id = ? AND overrides.id = base_edges.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM snapshot_edge_deletions AS deletions
+            WHERE deletions.snapshot_id = ? AND deletions.edge_id = base_edges.id
+          )
+      )
       SELECT target_id AS id, COUNT(*) AS degree
-      FROM effective_edges
-      WHERE target_id IS NOT NULL
+      FROM effective_targets
       GROUP BY target_id
       ORDER BY degree DESC, id
       LIMIT ?`,
