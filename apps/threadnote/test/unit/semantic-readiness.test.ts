@@ -618,4 +618,88 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
       expect(closes).toBe(0);
     }),
   );
+
+  layerIt.effect('keeps a ready saved-disk session when a later job on it is cancelled or fails', () =>
+    Effect.gen(function* () {
+      for (const outcome of ['cancel', 'fail', 'stale'] as const) {
+        // The shared session: every attach binds its termination; an interrupted write invalidates the session.
+        const documents = new Map<string, Observation>();
+        let invalidated = false;
+        let terminations = 0;
+        let closes = 0;
+        const other = {...source, uri: 'file:///readiness/other.go'};
+        const jobs = yield* makeSemanticReadinessJobs({
+          worktree: source.worktree,
+          prepare: (actual, _, control) =>
+            Effect.gen(function* () {
+              control.termination(
+                Effect.sync(() => {
+                  terminations++;
+                }),
+              );
+              yield* Effect.sleep(1000).pipe(
+                Effect.onInterrupt(() =>
+                  Effect.sync(() => {
+                    invalidated = true;
+                  }),
+                ),
+              );
+              const opened = {...observation, uri: actual.uri};
+              documents.set(actual.uri, opened);
+              if (actual.uri === other.uri && outcome === 'fail') return yield* Effect.fail('provider');
+              return opened;
+            }),
+          current: (actual, prepared) =>
+            Effect.succeed(
+              !invalidated &&
+                !(actual.uri === other.uri && outcome === 'stale') &&
+                semanticReadinessObservationCurrent(actual, prepared, documents.get(actual.uri)),
+            ),
+          close: () =>
+            Effect.sync(() => {
+              closes++;
+            }),
+        });
+        const ready = accepted(yield* jobs.start(source, observation.content));
+        yield* TestClock.adjust(1000);
+        expect(progress(yield* jobs.status(ready, ...scope)).state).toBe('ready');
+        const later = accepted(yield* jobs.start(other, observation.content));
+        yield* TestClock.adjust(500);
+        if (outcome === 'cancel') yield* jobs.cancel(later, ...scope);
+        yield* TestClock.adjust(5000);
+        expect(progress(yield* jobs.status(later, ...scope))).toMatchObject({
+          state: outcome === 'cancel' ? 'cancelled' : outcome === 'fail' ? 'failed' : 'stale',
+          cleanup: 'retained',
+        });
+        expect(progress(yield* jobs.status(ready, ...scope))).toMatchObject({state: 'ready', cleanup: 'retained'});
+        expect({terminations, closes, invalidated}).toEqual({terminations: 0, closes: 0, invalidated: false});
+      }
+    }),
+  );
+
+  layerIt.effect('starts a queued saved-disk job while a status recheck observes the shared session', () =>
+    Effect.gen(function* () {
+      let slowRecheck = false;
+      const settle = Effect.forEach(EffectArray.range(1, 10), () => Effect.yieldNow, {discard: true});
+      const jobs = yield* makeSemanticReadinessJobs({
+        worktree: source.worktree,
+        prepare: actual => Effect.succeed({...observation, uri: actual.uri}),
+        // The coordinator allows one recheck observation up to 10 seconds.
+        current: actual =>
+          slowRecheck && actual.uri === source.uri ? Effect.sleep(10000).pipe(Effect.as(false)) : Effect.succeed(true),
+        close: () => Effect.void,
+      });
+      const ready = accepted(yield* jobs.start(source, observation.content));
+      yield* settle;
+      slowRecheck = true;
+      const status = yield* jobs.status(ready, ...scope).pipe(Effect.forkChild);
+      yield* settle;
+      const later = accepted(yield* jobs.start({...source, uri: 'file:///readiness/other.go'}, observation.content));
+      yield* settle;
+      expect(progress(yield* jobs.status(later, ...scope)).state).toBe('ready');
+      yield* TestClock.adjust(10000);
+      // The miss overlapped another job's turn, so the verified ready state stands.
+      expect(progress(yield* Fiber.join(status)).state).toBe('ready');
+    }),
+  );
 });
