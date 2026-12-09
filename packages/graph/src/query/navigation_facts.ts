@@ -12,7 +12,7 @@ export const BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY =
   '49a99a0a307763a5c305c18479703bec9a12c53071440f3d2b3e42e7d9d88a73';
 /** The Python pack identity that carries open-write proofs; any Python pack policy change must update it. */
 export const PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY =
-  '251dbdfeb2be61866dd96d03c0aaf5334b8aece9bb6c0231fc00cc46d4771211';
+  'b09c2567be2edbae8ca06eb83160dc3cbe61622768785e2fc8e9e1b1218a76d8';
 /** The Go, Rust and Java pack identities that carry qualified standard-library write proofs. */
 export const GO_NAVIGATION_PROOF_CACHE_IDENTITY = '1e2e0e2e822c043380052d87a200bad6f19ca25d37246b33f67092cbca642161';
 export const RUST_NAVIGATION_PROOF_CACHE_IDENTITY = '576e47f622cdd2ff39db3627d4ad11f7d209e524576dabaf39ad006889392018';
