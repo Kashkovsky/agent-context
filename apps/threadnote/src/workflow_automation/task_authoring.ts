@@ -895,12 +895,10 @@ export const runNativeTaskAuthoring = (config: RuntimeConfig, input: unknown) =>
       }
       const normalized = normalizeBusinessContent(content, requirements);
       const {paths, origins} = businessSourceOrigins(content);
-      // A reserved save must replay its exact admitted source and metadata. Inspecting
-      // live source here could turn recovery into a different CAS intent.
-      const source =
-        stored?.state.authoringSave && existing
-          ? existing.document.source
-          : yield* inCheckout(inspectNativeSourcePaths(checkout, paths, origins));
+      // The admitted save inspected live source, and `existing` is its predecessor, not the
+      // admitted document. A reserved retry therefore inspects live source as well: an
+      // unchanged checkout reproduces the exact admitted intent digest.
+      const source = yield* inCheckout(inspectNativeSourcePaths(checkout, paths, origins));
       const sameBusinessContent =
         existing !== undefined &&
         stableJson(contentOf(existing.document)) === stableJson(normalized) &&
