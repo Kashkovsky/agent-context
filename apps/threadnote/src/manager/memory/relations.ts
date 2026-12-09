@@ -99,9 +99,7 @@ export const updateManagerMemoryRelations = Effect.fn('manager.updateMemoryRelat
   }
   const sharedTeam = sharedTeamNameForUri(config, canonicalUri);
   const allowedUriScopes = [sharedTeam ? `${memoryRoot}/shared/${uriSegment(sharedTeam)}` : memoryRoot];
-  const [source] = yield* readMemoryRecordsByUri(config, [canonicalUri]).pipe(
-    Effect.mapError(cause => (isTransientBusy(cause) ? relationBusyError() : relationOperationError())),
-  );
+  const [source] = yield* readRelationSource(config, canonicalUri);
   if (!source)
     return yield* relationError('The memory no longer exists. Reload and retry.', 404, 'memory-relations-not-found');
   if (source.content !== input.expectedContent) {
@@ -164,9 +162,7 @@ export const updateManagerMemoryRelations = Effect.fn('manager.updateMemoryRelat
     }),
     Effect.catchIf(Schema.is(ManagerMemoryRelationsBusy), () => relationBusyError()),
   );
-  const [stored] = yield* readMemoryRecordsByUri(config, [canonicalUri]).pipe(
-    Effect.mapError(() => relationOperationError()),
-  );
+  const [stored] = yield* readRelationSource(config, canonicalUri);
   if (!stored || stored.metadata.memoryId !== checkedSourceMemoryId) {
     return yield* relationError(
       'The relation update could not be verified. Reload the memory.',
@@ -232,6 +228,13 @@ function relationOperationError(): ManagerMemoryRelationsError {
     'memory-relations-operation-failed',
   );
 }
+
+/** Reads retry briefly while recall or memory locks are busy, then report a retryable conflict. */
+const readRelationSource = (config: RuntimeConfig, uri: string) =>
+  readMemoryRecordsByUri(config, [uri]).pipe(
+    Effect.retry({schedule: Schedule.spaced(BUSY_RETRY_DELAY), times: BUSY_RETRIES, while: isTransientBusy}),
+    Effect.mapError(cause => (isTransientBusy(cause) ? relationBusyError() : relationOperationError())),
+  );
 
 function relationBusyError(): ManagerMemoryRelationsError {
   return relationError(
