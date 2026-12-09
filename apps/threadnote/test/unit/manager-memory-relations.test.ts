@@ -396,6 +396,26 @@ describe('Manager raw memory relation boundary', () => {
       );
       expect(stuck).toMatchObject({code: 'memory-relations-conflict', status: 409});
       expect(stuck.message).not.toContain('/private/lock/path');
+
+      // The same lock wait during the locked write phase is retried and ends as a conflict, while other I/O stays 500.
+      const writeFailure = (cause: unknown) =>
+        ResourceStore.of({
+          ...fixture.store,
+          writeChecked: (_location, uri) =>
+            Effect.fail(ResourceIoFailed.make({cause, message: '/private/write/detail', operation: 'write', uri})),
+        });
+      const lockedWrite = yield* TestClock.withLive(
+        updateManagerMemoryRelations(fixture.config, {...input, expectedContent: saved.content}).pipe(
+          Effect.provideService(ResourceStore, writeFailure(FileLockTimeout.of('/private/lock/path'))),
+          Effect.flip,
+        ),
+      );
+      expect(lockedWrite).toMatchObject({code: 'memory-relations-conflict', status: 409});
+      const otherWrite = yield* updateManagerMemoryRelations(fixture.config, {
+        ...input,
+        expectedContent: saved.content,
+      }).pipe(Effect.provideService(ResourceStore, writeFailure(new Error('disk'))), Effect.flip);
+      expect(otherWrite).toMatchObject({code: 'memory-relations-operation-failed', status: 500});
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
