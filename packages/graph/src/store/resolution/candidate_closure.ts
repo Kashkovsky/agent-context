@@ -6,6 +6,14 @@ import {compareCodeUnits} from '../../ordering.js';
 import type {CodeGraphFileFacts, CodeGraphInventoryFile, CodeGraphReference} from '../../types.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
+import {
+  createProjectionRecordBuffer,
+  PROJECTION_RECORDS_PER_CHUNK,
+  PROJECTION_SYMBOL_RECORD,
+  type ProjectionEntryKind,
+  type ProjectionSpill,
+  type ProjectionSpillError,
+} from './candidate_projection.js';
 
 export const PROJECT_RESOLUTION_CANDIDATE_SCAN_PAGE_MAX_FILES = 32;
 /** Matches the independent per-file cached-fact ceiling while keeping every decoded page bounded. */
@@ -18,7 +26,12 @@ export const PROJECT_RESOLUTION_CANDIDATE_MAX_PROJECTION_OBSERVED_KEY_BYTES = 25
 export const PROJECT_RESOLUTION_CANDIDATE_MAX_REEXPORTS = 10_000;
 export const PROJECT_RESOLUTION_CANDIDATE_MAX_REEXPORT_LOOKUP_KEYS = 100_000;
 export const PROJECT_RESOLUTION_CANDIDATE_MAX_REEXPORT_KEY_BYTES = 8 * 1_048_576;
-const PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK = 65_536;
+const PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK = PROJECTION_RECORDS_PER_CHUNK;
+/**
+ * Scratch ceiling when the projection spills: 12 bytes per reference and 8 per
+ * symbol entry keep a full spill below 768 MiB of temporary storage.
+ */
+export const PROJECT_RESOLUTION_CANDIDATE_MAX_SPILLED_RECORDS = 64 * 1_048_576;
 const PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORD_BYTES =
   BigUint64Array.BYTES_PER_ELEMENT + Uint32Array.BYTES_PER_ELEMENT;
 /**
@@ -41,6 +54,7 @@ export type ProjectResolutionCandidateScanFallbackDetail =
   | 'candidate-projection-file-associations'
   | 'candidate-projection-observations'
   | 'candidate-projection-observed-key-bytes'
+  | 'candidate-projection-spilled-records'
   | 'candidate-reexport-key-bytes'
   | 'candidate-reexport-lookup-keys'
   | 'candidate-reexports'
@@ -110,13 +124,37 @@ export interface ProjectResolutionCandidateFactPage {
  */
 export interface ProjectResolutionCandidateIndex {
   readonly paths: readonly string[];
-  /** One entry per distinct fingerprint within a file, aligned with `referenceOrdinals`. */
-  readonly referenceFingerprints: BigUint64Array;
-  readonly referenceOrdinals: Uint32Array;
-  /** One entry per observed symbol lookup identity; duplicates are allowed. */
-  readonly symbolFingerprints: BigUint64Array;
+  /**
+   * Paths whose evidence came from the degraded parser generation. A later
+   * parse of the same content can observe more references, so a reader adds
+   * every such path that has since gained active facts to its closure.
+   */
+  readonly degradedPaths: readonly string[];
+  /** Reference entries: one per distinct fingerprint within a file. */
+  readonly referenceEntries: number;
   readonly reexports: readonly ProjectResolutionReexportKeys[];
+  /**
+   * Visits sorted fixed-width little-endian blocks. Reference entries are a
+   * signed 64-bit fingerprint and an unsigned 32-bit path ordinal, ordered by
+   * fingerprint and then ordinal. Symbol entries are distinct signed 64-bit
+   * fingerprints in ascending order. Memory stays bounded by one block per
+   * spilled segment, whatever the repository size.
+   */
+  readonly forEachSortedBlock: <E, R>(
+    kind: ProjectResolutionCandidateEntryKind,
+    visit: (block: Uint8Array) => Effect.Effect<void, E, R>,
+  ) => Effect.Effect<void, E | ProjectResolutionCandidateSpillError, R>;
 }
+
+export type ProjectResolutionCandidateEntryKind = ProjectionEntryKind;
+/** Failure of the caller-provided spill storage. */
+export type ProjectResolutionCandidateSpillError = ProjectionSpillError;
+/**
+ * Append-only scratch storage for sorted projection segments. When the scan
+ * supplies one, the in-memory record buffer stays at its fixed payload ceiling
+ * and full buffers move here, so repository size bounds only scratch bytes.
+ */
+export type ProjectResolutionCandidateSpill = ProjectionSpill;
 
 export interface ProjectResolutionCandidateIndexMatches {
   /** Distinct paths whose references carry a requested fingerprint; more than the maximum only signals overflow. */
@@ -130,7 +168,12 @@ export interface ProjectResolutionCandidateIndexMatches {
  * owner (or a database that predates the tables); nothing can be recorded.
  */
 export type CodeGraphResolutionCandidateIndexState =
-  | {readonly reexports: readonly ProjectResolutionReexportKeys[]; readonly state: 'indexed'}
+  | {
+      /** Evidence paths served degraded when the index was collected. */
+      readonly degradedPaths: readonly string[];
+      readonly reexports: readonly ProjectResolutionReexportKeys[];
+      readonly state: 'indexed';
+    }
   | {readonly state: 'missing'}
   | {readonly state: 'unavailable'};
 
@@ -208,8 +251,18 @@ export const scanProjectResolutionCandidateClosure = Effect.fn('codeGraph.scanPr
     readonly loadPage: (
       files: readonly CodeGraphInventoryFile[],
     ) => Effect.Effect<ProjectResolutionCandidateFactPage, E>;
-    /** Receives the complete single-version evidence once every page has been observed without degraded facts. */
+    /**
+     * Receives the complete single-version evidence once every page has been
+     * observed. Degraded paths are listed so a reader can widen its closure.
+     */
     readonly onIndex?: (index: ProjectResolutionCandidateIndex) => void;
+    /**
+     * Scratch storage for full record buffers. Without it every record stays
+     * in memory under the aggregate projection caps.
+     */
+    readonly spill?: ProjectResolutionCandidateSpill;
+    /** Test seam: total buffered and spilled records admitted with a spill. */
+    readonly maximumSpilledRecords?: number;
   }) {
     const maximumProjectionAssociations =
       input.maximumProjectionAssociations ?? PROJECT_RESOLUTION_CANDIDATE_MAX_PROJECTION_ASSOCIATIONS;
@@ -219,7 +272,11 @@ export const scanProjectResolutionCandidateClosure = Effect.fn('codeGraph.scanPr
       input.maximumProjectionObservations ?? PROJECT_RESOLUTION_CANDIDATE_MAX_PROJECTION_OBSERVATIONS;
     const maximumProjectionObservedKeyBytes =
       input.maximumProjectionObservedKeyBytes ?? PROJECT_RESOLUTION_CANDIDATE_MAX_PROJECTION_OBSERVED_KEY_BYTES;
+    const maximumSpilledRecords = input.maximumSpilledRecords ?? PROJECT_RESOLUTION_CANDIDATE_MAX_SPILLED_RECORDS;
     if (
+      !isNonNegativeSafeInteger(maximumSpilledRecords) ||
+      maximumSpilledRecords > PROJECT_RESOLUTION_CANDIDATE_MAX_SPILLED_RECORDS ||
+      (input.spill !== undefined && maximumProjectionObservations === 0) ||
       EffectArray.some(input.initialLookupKeys, value => !validResolutionLookupKey(value)) ||
       !isNonNegativeSafeInteger(input.maximumSelectedFiles) ||
       !isNonNegativeSafeInteger(maximumProjectionAssociations) ||
@@ -247,10 +304,12 @@ export const scanProjectResolutionCandidateClosure = Effect.fn('codeGraph.scanPr
       maximumAssociationsPerFile: maximumProjectionAssociationsPerFile,
       maximumObservations: maximumProjectionObservations,
       maximumObservedKeyBytes: maximumProjectionObservedKeyBytes,
+      maximumSpilledRecords,
+      ...(input.spill === undefined ? {} : {spill: input.spill}),
     });
     const scannedPaths: string[] = [];
+    const degradedPaths: string[] = [];
     let versioned = false;
-    let degraded = false;
     let reexportKeyBytes = 0;
     let reexportLookupKeys = 0;
     for (const reexport of input.additionalReexports ?? []) {
@@ -263,8 +322,8 @@ export const scanProjectResolutionCandidateClosure = Effect.fn('codeGraph.scanPr
     for (const page of input.plan.pages) {
       const loaded = yield* input.loadPage(page.files);
       if (!completePage(page, loaded)) return {mode: 'fallback', reason: 'cache-incomplete'} as const;
-      if ((loaded.degradedPaths?.size ?? 0) > 0) degraded = true;
       for (const file of page.files) {
+        if (loaded.degradedPaths?.has(file.path) === true) degradedPaths.push(file.path);
         const fileOrdinal = scannedPaths.length;
         scannedPaths.push(file.path);
         const currentFacts = loaded.facts.get(file.path)!;
@@ -274,20 +333,25 @@ export const scanProjectResolutionCandidateClosure = Effect.fn('codeGraph.scanPr
           if (!validFactLookupKeys(facts)) return {mode: 'fallback', reason: 'cache-incomplete'} as const;
           for (const symbol of facts.symbols) {
             for (const key of symbol.lookupKeys ?? []) {
-              const retained = projection.retainSymbol(
-                resolutionLookupKeyIdentity(lookupKeyDomain(key, symbol.resolutionDomain), key),
-              );
-              if (retained !== undefined) return retained;
+              const identity = resolutionLookupKeyIdentity(lookupKeyDomain(key, symbol.resolutionDomain), key);
+              let retained = projection.retainSymbol(identity);
+              if (retained === PROJECTION_BUFFER_FULL) {
+                yield* projection.flush;
+                retained = projection.retainSymbol(identity);
+              }
+              if (retained !== undefined) return spillFallback(retained);
             }
           }
           for (const reference of facts.references ?? []) {
             for (const tier of reference.lookupTiers) {
               for (const key of tier) {
-                const retained = projection.retainReference(
-                  resolutionLookupKeyIdentity(reference.resolutionDomain, key),
-                  fileOrdinal,
-                );
-                if (retained !== undefined) return retained;
+                const identity = resolutionLookupKeyIdentity(reference.resolutionDomain, key);
+                let retained = projection.retainReference(identity, fileOrdinal);
+                if (retained === PROJECTION_BUFFER_FULL) {
+                  yield* projection.flush;
+                  retained = projection.retainReference(identity, fileOrdinal);
+                }
+                if (retained !== undefined) return spillFallback(retained);
               }
             }
             if (!isReexport(reference)) continue;
@@ -309,12 +373,12 @@ export const scanProjectResolutionCandidateClosure = Effect.fn('codeGraph.scanPr
       }
     }
     if (scannedPaths.length !== input.plan.files) return {mode: 'fallback', reason: 'cache-incomplete'} as const;
-    if (!versioned && !degraded) input.onIndex?.(projection.index(scannedPaths, baseReexports));
+    if (!versioned) input.onIndex?.(projection.index(scannedPaths, baseReexports, degradedPaths));
     return yield* resolveObservedResolutionCandidateClosure({
       baseReexports,
       factBytes: input.plan.factBytes,
       fingerprint: projection.fingerprint,
-      lookup: query => Effect.succeed(projection.match(query, scannedPaths)),
+      lookup: query => projection.match(query, scannedPaths),
       lookupKeys: [...initialLookupKeys, ...(input.finalizeLookupKeys?.() ?? [])],
       maximumSelectedFiles: input.maximumSelectedFiles,
       ...(versioned ? {observation: projection.observation()} : {}),
@@ -575,6 +639,16 @@ function retainReexport(
   };
 }
 
+/** A buffer that is still full right after a flush cannot make progress. */
+function spillFallback(
+  retained: Extract<ProjectResolutionCandidateClosure, {readonly mode: 'fallback'}> | typeof PROJECTION_BUFFER_FULL,
+): Extract<ProjectResolutionCandidateClosure, {readonly mode: 'fallback'}> {
+  return retained === PROJECTION_BUFFER_FULL ? {mode: 'fallback', reason: 'cache-incomplete'} : retained;
+}
+
+/** Returned instead of retaining a record when the buffer must spill first; the caller flushes and retries. */
+const PROJECTION_BUFFER_FULL = 'buffer-full' as const;
+
 function createResolutionCandidateProjection(input: {
   readonly files: number;
   readonly fingerprint: (identity: string) => bigint;
@@ -582,10 +656,17 @@ function createResolutionCandidateProjection(input: {
   readonly maximumAssociationsPerFile: number;
   readonly maximumObservations: number;
   readonly maximumObservedKeyBytes: number;
+  readonly maximumSpilledRecords: number;
+  readonly spill?: ProjectionSpill;
 }) {
-  const recordHashes: BigUint64Array[] = [];
-  const recordKinds: Uint32Array[] = [];
-  let records = 0;
+  // Without a spill, every record stays in memory and the aggregate caps bound
+  // that payload. With a spill, the same observation ceiling sizes one sorted
+  // segment instead, and only the per-file set and total scratch stay bounded.
+  const spilling = input.spill !== undefined;
+  const buffer = createProjectionRecordBuffer({
+    capacity: input.maximumObservations,
+    ...(input.spill === undefined ? {} : {spill: input.spill}),
+  });
   let associations = 0;
   let observations = 0;
   let observedKeyBytes = 0;
@@ -597,11 +678,11 @@ function createResolutionCandidateProjection(input: {
   ):
     | {readonly fingerprint: bigint; readonly mode: 'eligible'}
     | Extract<ProjectResolutionCandidateClosure, {readonly mode: 'fallback'}> => {
-    if (observations >= input.maximumObservations) {
+    if (!spilling && observations >= input.maximumObservations) {
       return unbounded('candidate-projection-observations', observations + 1, input.maximumObservations);
     }
     const bytes = Buffer.byteLength(identity, 'utf8');
-    if (observedKeyBytes > input.maximumObservedKeyBytes - bytes) {
+    if (!spilling && observedKeyBytes > input.maximumObservedKeyBytes - bytes) {
       return unbounded(
         'candidate-projection-observed-key-bytes',
         saturatingSafeIntegerAdd(observedKeyBytes, bytes),
@@ -611,29 +692,34 @@ function createResolutionCandidateProjection(input: {
     const fingerprint = validProjectionFingerprint(input.fingerprint(identity));
     if (fingerprint === undefined) return {mode: 'fallback', reason: 'cache-incomplete'};
     observations += 1;
-    observedKeyBytes += bytes;
+    observedKeyBytes = saturatingSafeIntegerAdd(observedKeyBytes, bytes);
     return {fingerprint, mode: 'eligible'};
   };
 
-  const append = (fingerprint: bigint, kind: number): void => {
-    const chunkIndex = Math.floor(records / PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK);
-    const offset = records % PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK;
-    if (recordHashes[chunkIndex] === undefined) {
-      recordHashes.push(new BigUint64Array(PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK));
-      recordKinds.push(new Uint32Array(PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK));
-    }
-    recordHashes[chunkIndex][offset] = fingerprint;
-    recordKinds[chunkIndex][offset] = kind;
-    records += 1;
+  const spillCapacity = ():
+    | typeof PROJECTION_BUFFER_FULL
+    | Extract<ProjectResolutionCandidateClosure, {readonly mode: 'fallback'}>
+    | undefined => {
+    if (!buffer.full()) return undefined;
+    const retained = buffer.spilledRecords() + buffer.records();
+    return retained >= input.maximumSpilledRecords
+      ? unbounded('candidate-projection-spilled-records', retained + 1, input.maximumSpilledRecords)
+      : PROJECTION_BUFFER_FULL;
   };
 
   return {
+    flush: buffer.flush,
     observation: () => ({projectionObservations: observations, projectionObservedKeyBytes: observedKeyBytes}),
     fingerprint: (identity: string): bigint | undefined => validProjectionFingerprint(input.fingerprint(identity)),
     retainReference: (
       identity: string,
       fileOrdinal: number,
-    ): Extract<ProjectResolutionCandidateClosure, {readonly mode: 'fallback'}> | undefined => {
+    ):
+      | Extract<ProjectResolutionCandidateClosure, {readonly mode: 'fallback'}>
+      | typeof PROJECTION_BUFFER_FULL
+      | undefined => {
+      const capacity = spillCapacity();
+      if (capacity !== undefined) return capacity;
       const observation = observe(identity);
       if (observation.mode === 'fallback') return observation;
       if (!Number.isSafeInteger(fileOrdinal) || fileOrdinal < referenceFileOrdinal || fileOrdinal >= input.files) {
@@ -644,7 +730,7 @@ function createResolutionCandidateProjection(input: {
         referenceFingerprintsForFile.clear();
       }
       if (referenceFingerprintsForFile.has(observation.fingerprint)) return undefined;
-      if (associations >= input.maximumAssociations) {
+      if (!spilling && associations >= input.maximumAssociations) {
         return unbounded('candidate-projection-associations', associations + 1, input.maximumAssociations);
       }
       if (referenceFingerprintsForFile.size >= input.maximumAssociationsPerFile) {
@@ -655,16 +741,21 @@ function createResolutionCandidateProjection(input: {
         );
       }
       referenceFingerprintsForFile.add(observation.fingerprint);
-      append(observation.fingerprint, fileOrdinal);
+      buffer.append(observation.fingerprint, fileOrdinal);
       associations += 1;
       return undefined;
     },
     retainSymbol: (
       identity: string,
-    ): Extract<ProjectResolutionCandidateClosure, {readonly mode: 'fallback'}> | undefined => {
+    ):
+      | Extract<ProjectResolutionCandidateClosure, {readonly mode: 'fallback'}>
+      | typeof PROJECTION_BUFFER_FULL
+      | undefined => {
+      const capacity = spillCapacity();
+      if (capacity !== undefined) return capacity;
       const observation = observe(identity);
       if (observation.mode === 'fallback') return observation;
-      append(observation.fingerprint, PROJECTION_SYMBOL_RECORD);
+      buffer.append(observation.fingerprint, PROJECTION_SYMBOL_RECORD);
       return undefined;
     },
     match: (
@@ -673,53 +764,36 @@ function createResolutionCandidateProjection(input: {
         readonly symbolFingerprints: ReadonlySet<bigint>;
       },
       paths: readonly string[],
-    ): ProjectResolutionCandidateIndexMatches | undefined => {
-      const referencePaths = new Set<string>();
-      const symbolFingerprints = new Set<bigint>();
-      for (let record = 0; record < records; record += 1) {
-        const chunkIndex = Math.floor(record / PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK);
-        const offset = record % PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK;
-        const fingerprint = recordHashes[chunkIndex][offset];
-        const kind = recordKinds[chunkIndex][offset];
-        if (kind === PROJECTION_SYMBOL_RECORD) {
-          if (query.symbolFingerprints.has(fingerprint)) symbolFingerprints.add(fingerprint);
-        } else if (query.referenceFingerprints.has(fingerprint)) {
-          const path = paths[kind];
-          if (path === undefined) return undefined;
-          referencePaths.add(path);
-        }
-      }
-      return {referencePaths, symbolFingerprints};
-    },
+    ): Effect.Effect<ProjectResolutionCandidateIndexMatches | undefined, ProjectionSpillError> =>
+      Effect.gen(function* () {
+        const referencePaths = new Set<string>();
+        const symbolFingerprints = new Set<bigint>();
+        let missingPath = false;
+        yield* buffer.forEachRecord((fingerprint, kind) => {
+          if (kind === PROJECTION_SYMBOL_RECORD) {
+            if (query.symbolFingerprints.has(fingerprint)) symbolFingerprints.add(fingerprint);
+          } else if (query.referenceFingerprints.has(fingerprint)) {
+            const path = paths[kind];
+            if (path === undefined) missingPath = true;
+            else referencePaths.add(path);
+          }
+        });
+        return missingPath ? undefined : {referencePaths, symbolFingerprints};
+      }),
     index: (
       paths: readonly string[],
       reexports: readonly ProjectResolutionReexportKeys[],
-    ): ProjectResolutionCandidateIndex => {
-      const referenceFingerprints = new BigUint64Array(associations);
-      const referenceOrdinals = new Uint32Array(associations);
-      const symbolFingerprints = new BigUint64Array(records - associations);
-      let references = 0;
-      let symbols = 0;
-      for (let record = 0; record < records; record += 1) {
-        const chunkIndex = Math.floor(record / PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK);
-        const offset = record % PROJECT_RESOLUTION_CANDIDATE_PROJECTION_RECORDS_PER_CHUNK;
-        const kind = recordKinds[chunkIndex][offset];
-        if (kind === PROJECTION_SYMBOL_RECORD) {
-          symbolFingerprints[symbols] = recordHashes[chunkIndex][offset];
-          symbols += 1;
-        } else {
-          referenceFingerprints[references] = recordHashes[chunkIndex][offset];
-          referenceOrdinals[references] = kind;
-          references += 1;
-        }
-      }
-      return {paths, referenceFingerprints, referenceOrdinals, reexports, symbolFingerprints};
-    },
+      degradedPaths: readonly string[],
+    ): ProjectResolutionCandidateIndex => ({
+      degradedPaths,
+      forEachSortedBlock: buffer.forEachSortedBlock,
+      paths,
+      referenceEntries: associations,
+      reexports,
+    }),
   };
 }
 
-/** File ordinals share the record kind; 32 bits admit every inventory the scan can page through. */
-const PROJECTION_SYMBOL_RECORD = 0xffff_ffff;
 const PROJECTION_FINGERPRINT_MAXIMUM = 0xffff_ffff_ffff_ffffn;
 const PROJECTION_FINGERPRINT_SEED = 0x85eb_ca6b_27d4_eb2fn;
 
@@ -827,4 +901,27 @@ function isNonNegativeSafeInteger(value: number): boolean {
 
 function isPositiveSafeInteger(value: number): boolean {
   return Number.isSafeInteger(value) && value > 0;
+}
+
+/**
+ * Evidence from explicit entries in memory, for callers that already hold
+ * them. Duplicate symbol fingerprints are allowed and recorded once.
+ */
+export function projectResolutionCandidateIndexFromEntries(input: {
+  readonly degradedPaths?: readonly string[];
+  readonly paths: readonly string[];
+  readonly references: readonly {readonly fingerprint: bigint; readonly ordinal: number}[];
+  readonly reexports: readonly ProjectResolutionReexportKeys[];
+  readonly symbols: readonly bigint[];
+}): ProjectResolutionCandidateIndex {
+  const buffer = createProjectionRecordBuffer({capacity: input.references.length + input.symbols.length});
+  for (const reference of input.references) buffer.append(reference.fingerprint, reference.ordinal);
+  for (const symbol of input.symbols) buffer.append(symbol, PROJECTION_SYMBOL_RECORD);
+  return {
+    degradedPaths: input.degradedPaths ?? [],
+    forEachSortedBlock: buffer.forEachSortedBlock,
+    paths: input.paths,
+    referenceEntries: input.references.length,
+    reexports: input.reexports,
+  };
 }

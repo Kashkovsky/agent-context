@@ -1,6 +1,6 @@
 import {pipe as EffectArrayPipe} from 'effect';
 import {Array as EffectArray} from 'effect';
-import {Effect} from 'effect';
+import {Effect, FileSystem, Option, Result} from 'effect';
 import {createRepositoryFactAttributor} from '../extractor.js';
 import {finalCodeGraphFactBatches} from '../fact/budget.js';
 import {
@@ -10,7 +10,7 @@ import {
   PROJECT_INCREMENTAL_CLOSURE_MAX_SOURCE_BYTES,
 } from '../incremental/closure.js';
 import {assessCodeGraphIncrementalFactBytes, codeGraphIncrementalFactBatchesFitBudget} from '../incremental/work.js';
-import {cachedFactsMetadata, loadCachedFacts} from './materialization.js';
+import {activeCachedFactPaths, cachedFactsMetadata, loadCachedFacts} from './materialization.js';
 import {codeGraphInventorySha256Hex} from '../inventory/identity.js';
 import type {IncrementalOverlayPreassessment} from './types.js';
 import type {CodeGraphLanguagePackRegistryShape} from '../languages/registry.js';
@@ -32,6 +32,8 @@ import {
   type ProjectResolutionCandidateClosure,
   type ProjectResolutionCandidateIndex,
   type ProjectResolutionCandidateScanPlan,
+  type ProjectResolutionCandidateSpill,
+  type ProjectResolutionCandidateSpillError,
   type ProjectResolutionReexportKeys,
 } from '../store/resolution/candidate_closure.js';
 import type {
@@ -100,7 +102,7 @@ export const assessResolutionCandidateIncrementalClosure = Effect.fn(
       : yield* input.store.resolutionCandidateIndex(input.layout.databasePath, evidence.snapshotId, evidence.context);
   const scan =
     (indexState?.state === 'indexed'
-      ? yield* indexedResolutionCandidateClosure(input, evidence!, indexState.reexports)
+      ? yield* indexedResolutionCandidateClosure(input, evidence!, indexState.reexports, indexState.degradedPaths)
       : undefined) ??
     (yield* scannedResolutionCandidateClosure(
       input,
@@ -172,11 +174,17 @@ interface ResolutionCandidateDiscoveryInput {
   readonly store: CodeGraphStoreShape;
 }
 
-/** Resolve from persisted evidence; `undefined` when it vanished before the lookup. */
+/**
+ * Resolve from persisted evidence; `undefined` when it vanished before the
+ * lookup. A path that was served degraded when the evidence was collected and
+ * has active facts now can carry references the evidence never saw, so it
+ * joins the closure and is rewritten from its current facts.
+ */
 const indexedResolutionCandidateClosure = Effect.fn('codeGraph.indexedResolutionCandidateClosure')(function* (
   input: ResolutionCandidateDiscoveryInput,
   evidence: ResolutionCandidateEvidenceIdentity,
   reexports: readonly ProjectResolutionReexportKeys[],
+  degradedPaths: readonly string[],
 ) {
   const {matchResolutionCandidateIndex} = input.store;
   if (matchResolutionCandidateIndex === undefined) return undefined;
@@ -190,16 +198,31 @@ const indexedResolutionCandidateClosure = Effect.fn('codeGraph.indexedResolution
   });
   // Evidence that disappeared between the receipt and the lookup is not a closure result.
   if (closure.mode === 'fallback' && closure.reason === 'cache-incomplete') return undefined;
-  return closure.mode === 'fallback'
-    ? resolutionCandidateScanFallback(closure, input.currentChangedFiles.length)
-    : (closure satisfies ResolutionCandidateDiscovery);
+  if (closure.mode === 'fallback') return resolutionCandidateScanFallback(closure, input.currentChangedFiles.length);
+  if (degradedPaths.length === 0) return closure satisfies ResolutionCandidateDiscovery;
+  const degraded = new Set(degradedPaths);
+  const degradedFiles = EffectArray.filter(input.baseFiles, file => degraded.has(file.path));
+  if (degradedFiles.length !== degraded.size) return undefined;
+  const promoted = yield* activeCachedFactPaths(
+    input.store,
+    input.layout.databasePath,
+    degradedFiles,
+    input.languagePacks,
+  );
+  if (promoted.size === 0) return closure satisfies ResolutionCandidateDiscovery;
+  return {
+    ...closure,
+    paths: [...new Set([...closure.paths, ...promoted])].sort(compareCodeUnits),
+  } satisfies ResolutionCandidateDiscovery;
 });
 
 /**
- * Decode every committed file's cached facts, bounded per page and by the
- * projection caps. With a ready owner and no base file served degraded, the
- * collected evidence is recorded, so later edits against the same base read
- * only the affected evidence.
+ * Decode every committed file's cached facts once, bounded per page. Full
+ * projection buffers spill to a scoped temporary file when a file system is
+ * available, so memory stays at the fixed projection ceiling whatever the
+ * repository size; without one, the aggregate in-memory caps apply. With a
+ * ready owner the collected evidence is recorded, so later edits against the
+ * same base read only the affected evidence.
  */
 const scannedResolutionCandidateClosure = Effect.fn('codeGraph.scannedResolutionCandidateClosure')(function* (
   input: ResolutionCandidateDiscoveryInput,
@@ -223,52 +246,105 @@ const scannedResolutionCandidateClosure = Effect.fn('codeGraph.scannedResolution
     input.baseAttributionContext?.files ?? input.baseFiles,
     input.baseAttributionContext?.workspace ?? input.committedWorkspace,
   );
-  let collected: ProjectResolutionCandidateIndex | undefined;
-  const scan = yield* scanProjectResolutionCandidateClosure({
-    additionalReexports: input.candidateReexports,
-    initialLookupKeys: input.initialLookupKeys,
-    maximumSelectedFiles: PROJECT_INCREMENTAL_CLOSURE_MAX_FILES,
-    ...(recordable
-      ? {
-          onIndex: (index: ProjectResolutionCandidateIndex) => {
-            collected = index;
-          },
-        }
-      : {}),
-    plan,
-    loadPage: (files: readonly CodeGraphInventoryFile[]) =>
-      loadCachedFacts(input.store, input.layout.databasePath, files, input.languagePacks).pipe(
-        Effect.map(loaded => {
-          const rawFacts = EffectArray.flatMap(files, file => {
-            const facts = loaded.facts.get(file.path);
-            return facts === undefined ? [] : [input.languagePacks.postprocessFile(file, facts)];
-          });
-          return {
-            bytesByPath: loaded.bytesByPath,
-            degradedPaths: loaded.degradedPaths,
-            facts: new Map(EffectArray.map(attributeBaseFacts(rawFacts), facts => [facts.path, facts])),
-          };
-        }),
-      ),
-  });
-  // The evidence is complete even when this edit's closure falls back. A
-  // failed write only means the next edit scans again, so it never fails the
-  // assessment that already has its answer.
-  const recorded =
-    collected !== undefined && evidence !== undefined
-      ? yield* input.store.recordResolutionCandidateIndex!(
-          input.layout.databasePath,
-          evidence.snapshotId,
-          evidence.context,
-          collected,
-        ).pipe(Effect.orElseSucceed(() => false))
-      : false;
-  if (scan.mode === 'fallback') return resolutionCandidateScanFallback(scan, changedFiles);
-  // Recorded decoding belongs to the base, not to this delta's attribution context.
-  return (
-    recorded ? {...scan, resolutionEvidenceFiles: scan.scannedFiles, scannedFiles: 0} : scan
-  ) satisfies ResolutionCandidateDiscovery;
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      const spill = yield* resolutionCandidateSpill();
+      let collected: ProjectResolutionCandidateIndex | undefined;
+      const scan = yield* scanProjectResolutionCandidateClosure({
+        ...(spill === undefined ? {} : {spill}),
+        additionalReexports: input.candidateReexports,
+        initialLookupKeys: input.initialLookupKeys,
+        maximumSelectedFiles: PROJECT_INCREMENTAL_CLOSURE_MAX_FILES,
+        ...(recordable
+          ? {
+              onIndex: (index: ProjectResolutionCandidateIndex) => {
+                collected = index;
+              },
+            }
+          : {}),
+        plan,
+        loadPage: (files: readonly CodeGraphInventoryFile[]) =>
+          loadCachedFacts(input.store, input.layout.databasePath, files, input.languagePacks).pipe(
+            Effect.map(loaded => {
+              const rawFacts = EffectArray.flatMap(files, file => {
+                const facts = loaded.facts.get(file.path);
+                return facts === undefined ? [] : [input.languagePacks.postprocessFile(file, facts)];
+              });
+              return {
+                bytesByPath: loaded.bytesByPath,
+                degradedPaths: loaded.degradedPaths,
+                facts: new Map(EffectArray.map(attributeBaseFacts(rawFacts), facts => [facts.path, facts])),
+              };
+            }),
+          ),
+      });
+      // The evidence is complete even when this edit's closure falls back. A
+      // failed write only means the next edit scans again, so it never fails the
+      // assessment that already has its answer.
+      const recorded =
+        collected !== undefined && evidence !== undefined
+          ? yield* input.store.recordResolutionCandidateIndex!(
+              input.layout.databasePath,
+              evidence.snapshotId,
+              evidence.context,
+              collected,
+            ).pipe(Effect.orElseSucceed(() => false))
+          : false;
+      if (scan.mode === 'fallback') return resolutionCandidateScanFallback(scan, changedFiles);
+      // Recorded decoding belongs to the base, not to this delta's attribution context.
+      return (
+        recorded ? {...scan, resolutionEvidenceFiles: scan.scannedFiles, scannedFiles: 0} : scan
+      ) satisfies ResolutionCandidateDiscovery;
+    }),
+  ).pipe(
+    // Scratch storage is an optimization: its failure is an unknown closure, never a failed build.
+    Effect.catchIf(isProjectionSpillError, () =>
+      Effect.succeed({mode: 'fallback', reason: 'cache-incomplete'} satisfies IncrementalOverlayPreassessment),
+    ),
+  );
 });
+
+/**
+ * Temporary append-only scratch file for spilled projection segments, removed
+ * when the scan scope closes. Without a file system service the scan keeps
+ * every record in memory under the aggregate caps.
+ */
+const resolutionCandidateSpill = Effect.fn('codeGraph.resolutionCandidateSpill')(function* () {
+  const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+  if (Option.isNone(fileSystem)) return undefined;
+  const fs = fileSystem.value;
+  const spillError = (cause: unknown): ProjectResolutionCandidateSpillError => ({
+    _tag: 'ProjectResolutionCandidateSpillError',
+    cause,
+  });
+  const opened = yield* Effect.result(
+    Effect.gen(function* () {
+      const path = yield* fs.makeTempFileScoped({prefix: 'threadnote-resolution-candidates-'});
+      return yield* fs.open(path, {flag: 'w+'});
+    }),
+  );
+  if (Result.isFailure(opened)) return undefined;
+  const file = opened.success;
+  let size = 0;
+  return {
+    append: (bytes: Uint8Array) =>
+      Effect.suspend(() => {
+        const offset = size;
+        size += bytes.byteLength;
+        return file.writeAll(bytes).pipe(Effect.as(offset), Effect.mapError(spillError));
+      }),
+    read: (buffer: Uint8Array, position: number) =>
+      file.read(buffer, {position: BigInt(position)}).pipe(Effect.mapError(spillError)),
+  } satisfies ProjectResolutionCandidateSpill;
+});
+
+function isProjectionSpillError(error: unknown): error is ProjectResolutionCandidateSpillError {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as {readonly _tag?: unknown})._tag === 'ProjectResolutionCandidateSpillError'
+  );
+}
 
 export interface CodeGraphResolutionEvidenceOwner {
   /** Extractor set of the base paths; callers have already validated it for this inventory. */
@@ -283,7 +359,7 @@ function resolutionCandidateIndexContext(
   extractorSet: string,
 ): string {
   return codeGraphInventorySha256Hex(
-    `resolution-candidate-index-v1\n${extractorSet}\n${workspace.fingerprint}\n`,
+    `resolution-candidate-index-v2\n${extractorSet}\n${workspace.fingerprint}\n`,
     files,
     file => `${file.path}\0${file.language}\0${file.mode}\0${file.contentHash}\0${file.content === undefined ? 0 : 1}`,
   );

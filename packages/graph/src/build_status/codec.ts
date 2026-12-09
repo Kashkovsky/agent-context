@@ -703,6 +703,7 @@ type OverlayFallbackBoundaryPair =
         | 'candidate-projection-file-associations'
         | 'candidate-projection-observations'
         | 'candidate-projection-observed-key-bytes'
+        | 'candidate-projection-spilled-records'
         | 'candidate-reexport-key-bytes'
         | 'candidate-reexport-lookup-keys'
         | 'candidate-reexports'
@@ -729,6 +730,7 @@ function parseOverlayFallbackBoundaryPair(stage: unknown, metric: unknown): Over
       'candidate-projection-file-associations',
       'candidate-projection-observations',
       'candidate-projection-observed-key-bytes',
+      'candidate-projection-spilled-records',
       'candidate-reexport-key-bytes',
       'candidate-reexport-lookup-keys',
       'candidate-reexports',

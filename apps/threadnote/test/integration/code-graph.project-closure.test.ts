@@ -1354,7 +1354,7 @@ describe('project-closure incremental indexing', () => {
   );
 
   native(it.effect)(
-    'records no evidence while a base file is served degraded, so its consumer is selected once it parses',
+    'records a degraded base file with the evidence, so its consumer is selected once it parses',
     () =>
       Effect.acquireUseRelease(
         Effect.sync(createLargeRootProjectRepository),
@@ -1378,9 +1378,9 @@ describe('project-closure incremental indexing', () => {
             );
             const degraded = yield* indexer.index({cwd: root, threadnoteHome: incrementalHome});
             expect(degraded.materialization).toMatchObject({mode: 'incremental-overlay', resolutionClosure: 'project'});
-            expect(degraded.incrementalWork?.resolutionEvidenceFiles).toBeUndefined();
-            expect(degraded.incrementalWork?.attributionContextFiles).toBe(base.materialization?.totalFiles ?? 0);
-            expect(resolutionCandidateIndexOwners(layout.databasePath)).toEqual([]);
+            expect(degraded.incrementalWork?.resolutionEvidenceFiles).toBe(base.materialization?.totalFiles ?? 0);
+            expect(degraded.incrementalWork?.attributionContextFiles).toBe(0);
+            expect(resolutionCandidateIndexOwners(layout.databasePath)).toEqual([base.snapshot.id]);
 
             // A later parse stores active facts for the same content, then the export the consumer awaits appears.
             yield* Effect.sync(() => {
@@ -1403,7 +1403,8 @@ describe('project-closure incremental indexing', () => {
             expect(normalizeGraph(yield* store.loadGraph(layout.databasePath, discovered.snapshot.id))).toEqual(
               normalizeGraph(yield* store.loadGraph(fullLayout.databasePath, full.snapshot.id)),
             );
-            expect(discovered.incrementalWork?.resolutionEvidenceFiles).toBe(base.materialization?.totalFiles ?? 0);
+            // The recorded evidence answers without decoding the base again.
+            expect(discovered.incrementalWork?.resolutionEvidenceFiles).toBeUndefined();
             expect(resolutionCandidateIndexOwners(layout.databasePath)).toEqual([base.snapshot.id]);
           }),
         root => Effect.sync(() => rmSync(root, {force: true, recursive: true})),

@@ -2,6 +2,7 @@ import {Array as EffectArray} from 'effect';
 import {DateTime, Effect, Predicate} from 'effect';
 import * as SqlClient from 'effect/sql/SqlClient';
 import type {ProjectResolutionLookupKey} from '../../incremental/closure.js';
+import {CodeGraphStoreError} from '../../types.js';
 import {tableExists} from '../session.js';
 import type {
   CodeGraphResolutionCandidateIndexState,
@@ -70,8 +71,14 @@ export const recordResolutionCandidateIndex = Effect.fn('codeGraph.recordResolut
 ) {
   const sql = yield* SqlClient.SqlClient;
   if (!(yield* tableExists(sql, CODE_GRAPH_RESOLUTION_CANDIDATE_RUNS_TABLE))) return false;
-  const references = referenceRuns(index);
-  const symbols = symbolRuns(index.symbolFingerprints);
+  const ordinals = new Map(EffectArray.map(index.paths, (path, ordinal) => [path, ordinal] as const));
+  if (
+    ordinals.size !== index.paths.length ||
+    new Set(index.degradedPaths).size !== index.degradedPaths.length ||
+    EffectArray.some(index.degradedPaths, path => !ordinals.has(path))
+  ) {
+    return false;
+  }
   const createdAt = DateTime.formatIso(yield* DateTime.now);
   return yield* sql.withTransaction(
     Effect.gen(function* () {
@@ -86,12 +93,20 @@ export const recordResolutionCandidateIndex = Effect.fn('codeGraph.recordResolut
           reexports_json, created_at
         ) VALUES (
           ${snapshotId}, ${CODE_GRAPH_RESOLUTION_CANDIDATE_INDEX_FORMAT_VERSION}, ${contextFingerprint},
-          ${index.paths.length}, ${index.referenceFingerprints.length}, ${symbols.entries},
+          ${index.paths.length}, ${index.referenceEntries}, 0,
           ${JSON.stringify(index.reexports)}, ${createdAt}
         )
       `;
+      // Degraded paths follow the scanned paths: ordinals at or above
+      // path_count never appear in a reference entry.
       for (const batch of EffectArray.chunksOf(
-        EffectArray.map(index.paths, (path, ordinal) => [snapshotId, ordinal, path] as const),
+        [
+          ...EffectArray.map(index.paths, (path, ordinal) => [snapshotId, ordinal, path] as const),
+          ...EffectArray.map(
+            index.degradedPaths,
+            (path, offset) => [snapshotId, index.paths.length + offset, path] as const,
+          ),
+        ],
         INSERT_ROWS,
       )) {
         yield* sql.unsafe(
@@ -103,16 +118,51 @@ export const recordResolutionCandidateIndex = Effect.fn('codeGraph.recordResolut
           batch.flat(),
         );
       }
-      for (const batch of EffectArray.chunksOf([...references.runs, ...symbols.runs], INSERT_ROWS)) {
-        yield* sql.unsafe(
-          `INSERT INTO snapshot_resolution_candidate_runs (snapshot_id, kind, first_key, entry_count, entries)
-           VALUES ${EffectArray.join(
-             EffectArray.map(batch, () => '(?, ?, ?, ?, ?)'),
-             ', ',
-           )}`,
-          EffectArray.flatMap(batch, run => [snapshotId, run.kind, run.firstKey, run.entryCount, run.entries]),
+      const insertRuns = (runs: readonly EncodedRun[]) =>
+        runs.length === 0
+          ? Effect.void
+          : sql
+              .unsafe(
+                `INSERT INTO snapshot_resolution_candidate_runs (snapshot_id, kind, first_key, entry_count, entries)
+                 VALUES ${EffectArray.join(
+                   EffectArray.map(runs, () => '(?, ?, ?, ?, ?)'),
+                   ', ',
+                 )}`,
+                EffectArray.flatMap(runs, run => [snapshotId, run.kind, run.firstKey, run.entryCount, run.entries]),
+              )
+              .pipe(Effect.asVoid);
+      let referenceEntries = 0;
+      let symbolEntries = 0;
+      for (const kind of [REFERENCE_RUN, SYMBOL_RUN] as const) {
+        const encoder = createRunEncoder(kind);
+        const pending: EncodedRun[] = [];
+        yield* index.forEachSortedBlock(kind === REFERENCE_RUN ? 'reference' : 'symbol', block =>
+          Effect.gen(function* () {
+            const view = new DataView(block.buffer, block.byteOffset, block.byteLength);
+            for (let offset = 0; offset < block.byteLength; offset += ENTRY_BYTES[kind]) {
+              if (kind === REFERENCE_RUN && view.getUint32(offset + 8, true) >= index.paths.length) {
+                return yield* CodeGraphStoreError.of('Resolution-candidate reference ordinal is out of range.');
+              }
+              const run = encoder.push(view, offset);
+              if (run !== undefined) pending.push(run);
+              if (kind === REFERENCE_RUN) referenceEntries += 1;
+              else symbolEntries += 1;
+            }
+            if (pending.length >= INSERT_ROWS) yield* insertRuns(pending.splice(0));
+          }),
         );
+        const last = encoder.finish();
+        if (last !== undefined) pending.push(last);
+        yield* insertRuns(pending.splice(0));
       }
+      if (referenceEntries !== index.referenceEntries) {
+        return yield* CodeGraphStoreError.of('Resolution-candidate reference entries changed while recording.');
+      }
+      yield* sql`
+        UPDATE snapshot_resolution_candidate_indexes
+        SET symbol_count = ${symbolEntries}
+        WHERE snapshot_id = ${snapshotId}
+      `;
       return true;
     }),
   );
@@ -125,21 +175,37 @@ export const selectResolutionCandidateIndex = Effect.fn('codeGraph.selectResolut
   const sql = yield* SqlClient.SqlClient;
   const unavailable: CodeGraphResolutionCandidateIndexState = {state: 'unavailable'};
   if (!(yield* tableExists(sql, CODE_GRAPH_RESOLUTION_CANDIDATE_RUNS_TABLE))) return unavailable;
-  const rows = yield* sql<{readonly reexports_json: string | null}>`
-    SELECT receipt.reexports_json
-    FROM snapshots AS snapshot
-    LEFT JOIN snapshot_resolution_candidate_indexes AS receipt
-      ON receipt.snapshot_id = snapshot.id
-      AND receipt.format_version = ${CODE_GRAPH_RESOLUTION_CANDIDATE_INDEX_FORMAT_VERSION}
-      AND receipt.context_fingerprint = ${contextFingerprint}
-    WHERE snapshot.id = ${snapshotId} AND snapshot.state = 'ready'
-    LIMIT 1
-  `;
-  if (rows.length !== 1) return unavailable;
-  const reexports = rows[0].reexports_json === null ? undefined : decodeReexports(rows[0].reexports_json);
-  return reexports === undefined
-    ? ({state: 'missing'} satisfies CodeGraphResolutionCandidateIndexState)
-    : ({reexports, state: 'indexed'} satisfies CodeGraphResolutionCandidateIndexState);
+  // The receipt and its degraded paths are read together so a concurrent re-record cannot mix them.
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const rows = yield* sql<{readonly path_count: number | null; readonly reexports_json: string | null}>`
+        SELECT receipt.path_count, receipt.reexports_json
+        FROM snapshots AS snapshot
+        LEFT JOIN snapshot_resolution_candidate_indexes AS receipt
+          ON receipt.snapshot_id = snapshot.id
+          AND receipt.format_version = ${CODE_GRAPH_RESOLUTION_CANDIDATE_INDEX_FORMAT_VERSION}
+          AND receipt.context_fingerprint = ${contextFingerprint}
+        WHERE snapshot.id = ${snapshotId} AND snapshot.state = 'ready'
+        LIMIT 1
+      `;
+      if (rows.length !== 1) return unavailable;
+      const reexports = rows[0].reexports_json === null ? undefined : decodeReexports(rows[0].reexports_json);
+      const pathCount = rows[0].path_count;
+      if (reexports === undefined || typeof pathCount !== 'number' || !Number.isSafeInteger(pathCount)) {
+        return {state: 'missing'} satisfies CodeGraphResolutionCandidateIndexState;
+      }
+      const degraded = yield* sql<{readonly path: string}>`
+        SELECT path FROM snapshot_resolution_candidate_paths
+        WHERE snapshot_id = ${snapshotId} AND ordinal >= ${pathCount}
+        ORDER BY ordinal
+      `;
+      return {
+        degradedPaths: EffectArray.map(degraded, row => row.path),
+        reexports,
+        state: 'indexed',
+      } satisfies CodeGraphResolutionCandidateIndexState;
+    }),
+  );
 });
 
 export const selectResolutionCandidateIndexMatches = Effect.fn('codeGraph.selectResolutionCandidateIndexMatches')(
@@ -209,74 +275,40 @@ function runKey(signedFingerprint: bigint): number {
   return Number(signedFingerprint >> RUN_KEY_SHIFT);
 }
 
-function signedCopy(values: BigUint64Array): BigInt64Array {
-  return new BigInt64Array(values.buffer, values.byteOffset, values.length).slice();
-}
-
-function referenceRuns(index: ProjectResolutionCandidateIndex): {readonly runs: readonly EncodedRun[]} {
-  const signed = signedCopy(index.referenceFingerprints);
-  const order = Uint32Array.from({length: signed.length}, (_, position) => position).sort((left, right) =>
-    signed[left] < signed[right]
-      ? -1
-      : signed[left] > signed[right]
-        ? 1
-        : index.referenceOrdinals[left] - index.referenceOrdinals[right],
-  );
-  return {
-    runs: encodeRuns(
-      REFERENCE_RUN,
-      order.length,
-      position => signed[order[position]],
-      (view, offset, position) => {
-        view.setBigInt64(offset, signed[order[position]], true);
-        view.setUint32(offset + 8, index.referenceOrdinals[order[position]], true);
-      },
-    ),
+/**
+ * Cuts runs while entries stream in sorted order. A run closes only between
+ * different run keys once it holds at least `RUN_ENTRIES`, so one key never
+ * spans two runs and a lookup reads a single run per key.
+ */
+function createRunEncoder(kind: RunKind) {
+  const width = ENTRY_BYTES[kind];
+  let bytes = new Uint8Array(RUN_ENTRIES * width);
+  let entries = 0;
+  let firstKey = 0;
+  let lastKey = 0n;
+  const close = (): EncodedRun | undefined => {
+    if (entries === 0) return undefined;
+    const run = {entries: bytes.slice(0, entries * width), entryCount: entries, firstKey, kind};
+    entries = 0;
+    return run;
   };
-}
-
-function symbolRuns(fingerprints: BigUint64Array): {readonly entries: number; readonly runs: readonly EncodedRun[]} {
-  const sorted = signedCopy(fingerprints).sort();
-  let distinct = 0;
-  for (let position = 0; position < sorted.length; position += 1) {
-    if (position > 0 && sorted[position] === sorted[distinct - 1]) continue;
-    sorted[distinct] = sorted[position];
-    distinct += 1;
-  }
   return {
-    entries: distinct,
-    runs: encodeRuns(
-      SYMBOL_RUN,
-      distinct,
-      position => sorted[position],
-      (view, offset, position) => {
-        view.setBigInt64(offset, sorted[position], true);
-      },
-    ),
+    push: (view: DataView, offset: number): EncodedRun | undefined => {
+      const key = view.getBigInt64(offset, true) >> RUN_KEY_SHIFT;
+      const closed = entries >= RUN_ENTRIES && key !== lastKey ? close() : undefined;
+      if (entries === 0) firstKey = Number(key);
+      if ((entries + 1) * width > bytes.length) {
+        const grown = new Uint8Array(bytes.length * 2);
+        grown.set(bytes);
+        bytes = grown;
+      }
+      bytes.set(new Uint8Array(view.buffer, view.byteOffset + offset, width), entries * width);
+      entries += 1;
+      lastKey = key;
+      return closed;
+    },
+    finish: close,
   };
-}
-
-/** Cut runs only between run keys, so one key never spans two runs. */
-function encodeRuns(
-  kind: RunKind,
-  entries: number,
-  fingerprintAt: (position: number) => bigint,
-  writeEntry: (view: DataView, offset: number, position: number) => void,
-): readonly EncodedRun[] {
-  const runs: EncodedRun[] = [];
-  let start = 0;
-  while (start < entries) {
-    let end = Math.min(entries, start + RUN_ENTRIES);
-    while (end < entries && runKey(fingerprintAt(end)) === runKey(fingerprintAt(end - 1))) end += 1;
-    const bytes = new Uint8Array((end - start) * ENTRY_BYTES[kind]);
-    const view = new DataView(bytes.buffer);
-    for (let position = start; position < end; position += 1) {
-      writeEntry(view, (position - start) * ENTRY_BYTES[kind], position);
-    }
-    runs.push({entries: bytes, entryCount: end - start, firstKey: runKey(fingerprintAt(start)), kind});
-    start = end;
-  }
-  return runs;
 }
 
 const lookupRunEntries = Effect.fn('codeGraph.lookupResolutionCandidateRunEntries')(function* (
