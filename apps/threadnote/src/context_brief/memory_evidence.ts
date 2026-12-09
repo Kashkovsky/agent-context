@@ -122,20 +122,22 @@ export const contextBriefMemoryEligibility = Effect.fn('contextBrief.resolveMemo
 });
 
 /**
- * A projectless memory whose code citations all name other repositories belongs to another project; it only
- * crowds this repository's brief. Projectless memories without citations, or citing this repository, stay.
+ * A projectless memory whose code citations all name other remote repositories belongs to another project; it only
+ * crowds this repository's brief. Only remote identities are compared: a local identity changes when a remote is
+ * added or a clone moves, so a local or mixed citation never drops a memory. Uncited memories stay.
  */
 export function memoryCitesOnlyOtherRepositories(
   metadata: {
     readonly kind?: string;
     readonly project?: string;
-    readonly codeCitations?: readonly {readonly repositoryId: string}[];
+    readonly codeCitations?: readonly {readonly repositoryId: string; readonly repositoryIdentityKind?: string}[];
   },
   repositoryId: string | undefined,
 ): boolean {
   const citations = metadata.codeCitations ?? [];
   return (
     repositoryId !== undefined &&
+    EffectArray.every(citations, citation => citation.repositoryIdentityKind === 'remote') &&
     metadata.kind !== 'preference' &&
     normalizeRecallProject(metadata.project) === undefined &&
     citations.length > 0 &&
@@ -185,7 +187,12 @@ export const retrieveContextBriefMemoryEvidence = Effect.fn('contextBrief.retrie
     plan.requireResolvableMemoryIdentity,
     allowedUriScopes,
     scopedEligibility.policy,
-    Option.getOrUndefined(Option.map(callerRepository, identity => identity.repositoryId)),
+    // Only a remote caller identity is comparable; see memoryCitesOnlyOtherRepositories.
+    Option.getOrUndefined(
+      Option.flatMap(callerRepository, identity =>
+        identity.remoteIdentity === undefined ? Option.none() : Option.some(identity.repositoryId),
+      ),
+    ),
   );
   const candidates = read.candidates;
   return {

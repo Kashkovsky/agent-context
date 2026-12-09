@@ -2,7 +2,7 @@ import {describe, expect, it} from 'vitest';
 import {memoryCitesOnlyOtherRepositories} from '../../src/context_brief/memory_evidence.js';
 
 const here = 'repository-here';
-const cite = (repositoryId: string) => ({repositoryId});
+const cite = (repositoryId: string) => ({repositoryId, repositoryIdentityKind: 'remote'});
 
 describe('context brief memory repository scope', () => {
   it('drops a projectless memory only when every citation names another repository', () => {
@@ -18,6 +18,13 @@ describe('context brief memory repository scope', () => {
     expect(memoryCitesOnlyOtherRepositories({kind: 'preference', codeCitations: [cite('elsewhere')]}, here)).toBe(
       false,
     );
+    // A local identity is not stable across remotes and moves, so it never drops a memory.
+    expect(
+      memoryCitesOnlyOtherRepositories(
+        {kind: 'durable', codeCitations: [{repositoryId: 'elsewhere', repositoryIdentityKind: 'local'}]},
+        here,
+      ),
+    ).toBe(false);
     // Without a resolved caller repository nothing is dropped.
     expect(memoryCitesOnlyOtherRepositories({kind: 'durable', codeCitations: [cite('elsewhere')]}, undefined)).toBe(
       false,
