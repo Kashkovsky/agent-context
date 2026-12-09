@@ -287,7 +287,7 @@ describe('vector scope mapping upgrades', () => {
             ).toEqual({count: 1});
           }),
         ).pipe(TestClock.withLive),
-      // Each case builds four SQLite vector indexes in two fresh homes. Windows CI runners take 5-33 s for the
+      // Each case runs four vector index passes (three builds) in two fresh homes. Windows CI runners take 5-33 s for the
       // 12 cases (macOS: 1-6 s), so the 30 s default is too tight there.
       {fastCheck: {numRuns: 12}, timeout: 90_000},
     );
