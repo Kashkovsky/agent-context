@@ -221,7 +221,7 @@ export const refreshRecallDerivedIndexesAfterCanonicalMutation = Effect.fn(
               Effect.succeed({
                 state: 'deferred' as const,
                 repair:
-                  'Recall indexes are catching up with concurrent memory changes; the next recall refreshes them.',
+                  'Recall indexes are catching up with concurrent memory changes; the background refresh or the next memory write adds this memory.',
               }),
           ),
         ),
