@@ -143,15 +143,26 @@ export const reserveWorkflowNameFamily = Effect.fn('workflowAutomation.reserveNa
         `${root}/durable/projects/${project}`,
         `${root}/durable/archived/${project}`,
       ];
+      // Every candidate stem starts with this slug family stem, so only entries in that
+      // family can collide. Unrelated project memories never count toward the bound.
+      const familyPrefixes = EffectArray.map(roots, uri =>
+        Effect2.pipe(
+          `${uri}/${uriSegment(workflowFamilyStem({policyVersion: 1, slug, ordinal: 1}))}`,
+          EffectString.toLowerCase,
+        ),
+      );
       const entries: string[] = [];
-      for (const uri of roots) {
+      for (const [index, uri] of roots.entries()) {
         const found = yield* store
           .list({account: config.account, home: config.agentContextHome, user: config.user}, uri)
           .pipe(Effect.catchTag('ResourceNotFound', () => Effect.succeed([])));
-        for (const entry of found) entries.push(Effect2.pipe(entry.uri, EffectString.toLowerCase));
+        for (const entry of found) {
+          const lowered = Effect2.pipe(entry.uri, EffectString.toLowerCase);
+          if (Effect2.pipe(lowered, EffectString.startsWith(familyPrefixes[index]))) entries.push(lowered);
+        }
         if (entries.length > 8_192)
           return yield* issue(
-            'The project destination inventory exceeds the bounded allocation limit. No names were changed.',
+            'The destinations for this workflow name exceed the bounded allocation limit. No names were changed.',
           );
       }
       let family: WorkflowNameFamily | undefined;
