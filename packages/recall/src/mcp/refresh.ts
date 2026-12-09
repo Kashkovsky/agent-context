@@ -210,7 +210,8 @@ export const refreshRecallDerivedIndexesAfterCanonicalMutation = Effect.fn(
       error => Schema.is(RecallIndexSourceChanged)(error),
       () =>
         requestRecallLexicalRefresh({...config, includeInactive: false}).pipe(
-          Effect.timeout('1 second'),
+          // The demand lock can wait up to 1 s behind other writers and the worker.
+          Effect.timeout('3 seconds'),
           Effect.as({
             state: 'deferred' as const,
             repair: 'Recall indexes are catching up with concurrent memory changes; queued a background refresh.',

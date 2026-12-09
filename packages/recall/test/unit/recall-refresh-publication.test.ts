@@ -42,6 +42,7 @@ import {readRecallIdentityAdmissionCut} from '../../src/index/admission.js';
 import {readRecallLexicalDemand} from '@threadnote/recall/background/lexical-demand';
 import {normalizeRecallHydrationChanges} from '../../src/index/refresh_cut.js';
 import {readRecallStaleMarker} from '../../src/index/stale_marker.js';
+import {RecallDiagnosticsPort} from '../../src/diagnostics.js';
 
 const system = SystemInfo.layer.pipe(
   Layer.provide(
@@ -542,7 +543,8 @@ if (mode==='sqlite') {
     });
    },
   }).pipe(Effect.withTracer(tracer),Effect.result,Effect.provide(layers)));
-  if(outcome._tag!=='Failure' || outcome.failure._tag!=='RecallIndexSourceChanged') throw Error('Expected source drift');
+  // A later canonical write to another document leaves this cut valid but behind: it publishes.
+  if(mode==='refresh-sqlite' ? outcome._tag!=='Success' : outcome._tag!=='Failure' || outcome.failure._tag!=='RecallIndexSourceChanged') throw Error('Unexpected refresh outcome '+outcome._tag);
  } else await Effect.runPromise(withNativeFileLockWaitBudget(Effect.gen(function*(){
   const store=yield* ResourceStore;
   if(mode==='canonical-gated') yield* Effect.promise(async ()=>{
@@ -652,7 +654,63 @@ effectIt.effect('permits a canonical write while publication waits for the SQLit
         expect(yield* f.fs.exists(applied)).toBe(true);
       }),
     );
-    expect((yield* recallIndexStatus(f.config)).ready).toBe(false);
+    // The published cut is behind the later write, and the next pass catches up from it.
+    expect((yield* recallIndexStatus(f.config)).reason).toBe('canonical documents changed; run `threadnote repair`');
+    yield* f.refresh();
+    expect((yield* recallIndexStatus(f.config)).ready).toBe(true);
+    const data = yield* readRecallIndexData(f.config, {includeInactive: false, memoryIds: ['tn_0', 'tn_1']});
+    expect(
+      EffectArray.join(
+        EffectArray.map(data.candidates, candidate => candidate.text),
+        '\n',
+      ),
+    ).toContain('alpha prepared');
+    expect(
+      EffectArray.join(
+        EffectArray.map(data.candidates, candidate => candidate.text),
+        '\n',
+      ),
+    ).toContain('alpha child canonical-gated');
+  }).pipe(provide, TestClock.withLive),
+);
+
+effectIt.effect('publishes an incremental cut that a writer passed, and the next pass stays incremental', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture(3);
+    const decisions: string[] = [];
+    const observe = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.provideService(RecallDiagnosticsPort, (_home, diagnostic) =>
+          Effect.sync(() => {
+            if (diagnostic.event === 'recall.lexical-refresh') decisions.push(diagnostic.decision);
+          }),
+        ),
+      );
+    yield* f.write(0, 'alpha first');
+    let wrote = false;
+    // Another session writes after this pass prepared its cut and before it publishes.
+    yield* observe(
+      f.refresh(progress =>
+        progress.phase === 'writing' && progress.completed === 0 && !wrote
+          ? Effect.suspend(() => {
+              wrote = true;
+              return f.write(1, 'alpha second');
+            })
+          : Effect.void,
+      ),
+    );
+    expect(wrote).toBe(true);
+    expect((yield* recallIndexStatus(f.config)).reason).toBe('canonical documents changed; run `threadnote repair`');
+    yield* observe(f.refresh());
+    expect(decisions).toEqual(['incremental', 'incremental']);
+    expect((yield* recallIndexStatus(f.config)).ready).toBe(true);
+    const data = yield* readRecallIndexData(f.config, {includeInactive: false, memoryIds: ['tn_0', 'tn_1']});
+    const text = EffectArray.join(
+      EffectArray.map(data.candidates, candidate => candidate.text),
+      '\n',
+    );
+    expect(text).toContain('alpha first');
+    expect(text).toContain('alpha second');
   }).pipe(provide, TestClock.withLive),
 );
 

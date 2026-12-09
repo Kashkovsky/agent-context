@@ -170,7 +170,9 @@ const update = <A>(
         createParentDirectory: false,
         retryIntervalMilliseconds: 5,
         staleAfterMilliseconds: 5000,
-        waitTimeoutMilliseconds: 50,
+        // Each holder writes and syncs one small file. Many concurrent writers and the worker
+        // can queue behind it; read paths still bound this wait with their own budgets.
+        waitTimeoutMilliseconds: 1000,
         useCanonicalProcessStartIdentity: true,
       },
       Effect.gen(function* () {
@@ -250,7 +252,9 @@ export const requestRecallLexicalRefresh = Effect.fn('recall.requestLexicalRefre
   if (selected === undefined) return yield* unavailable();
   if (selected === 'current') return selected;
   const wake = yield* RecallEmbeddingWakePort;
-  if (wake) yield* wake(scope.agentContextHome).pipe(Effect.ignore);
+  // Accepted demand always gets its complete wake. A caller timeout that interrupted the wake
+  // after it published launch authority, but before the spawn, would strand the demand.
+  if (wake) yield* wake(scope.agentContextHome).pipe(Effect.ignore, Effect.uninterruptible);
   return selected;
 });
 export const completeRecallLexicalRefresh = Effect.fn('recall.completeLexicalRefresh')(function* (

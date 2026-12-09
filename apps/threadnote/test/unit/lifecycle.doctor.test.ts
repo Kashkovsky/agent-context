@@ -13,9 +13,17 @@ import {SystemInfo} from '@threadnote/platform/system';
 import {LocalModelCatalog} from '@threadnote/inference/models/catalog';
 import {writeModelSelection} from '@threadnote/inference/models/selection';
 import {LocalModelStore} from '@threadnote/inference/models/store';
-import {loadRecallIndexData} from '@threadnote/recall/index';
+import {loadRecallIndexData, recallIndexStatus} from '@threadnote/recall/index';
 import {rebuildVectorIndex} from '@threadnote/recall/vector-index';
-import {memoryProjectConsistencyCheck, runDoctor, telemetryDoctorCheck} from '@threadnote/threadnote/lifecycle';
+import {failRecallLexicalRefresh, requestRecallLexicalRefresh} from '@threadnote/recall/background/lexical-demand';
+import {ResourceStore} from '@threadnote/store/resource-store';
+import {
+  memoryProjectConsistencyCheck,
+  recallIndexCheck,
+  recallLexicalCatchUpState,
+  runDoctor,
+  telemetryDoctorCheck,
+} from '@threadnote/threadnote/lifecycle';
 import {
   imageProjectionConfiguration,
   imageProjectionDoctorCheck,
@@ -326,5 +334,56 @@ describe('doctor report resilience', () => {
         /OK\s+vector recall index: [^\n]+\n {2}read state current; waiting 0; last refresh full, changed 0, copied chunks 0, reused chunks 0, embedded chunks 0, build \d+ ms, stale unknown/u,
       );
     }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect(
+    'reports a lexical index behind concurrent writes as catching up only while demand can converge',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const store = yield* ResourceStore;
+        const home = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-doctor-catch-up-'}));
+        const config: RuntimeConfig = {
+          account: 'local',
+          agentContextHome: home,
+          agentId: 'threadnote',
+          manifestPath: `${home}/manifest.yaml`,
+          user: 'tester',
+        };
+        const write = (id: number) =>
+          store.mutateChecked(
+            {account: 'local', user: 'tester', home},
+            [
+              {
+                type: 'write',
+                uri: `threadnote://user/tester/memories/durable/${id}.md`,
+                content: `MEMORY\nkind: durable\nstatus: active\nmemory_id: tn_${id}\nsource_agent_client: test\ntimestamp: 2026-11-03T00:00:00.000Z\n\nalpha ${id}`,
+                options: {mode: 'upsert'},
+              },
+            ],
+            Effect.void,
+          );
+        yield* write(0);
+        yield* loadRecallIndexData(config, {includeInactive: false, memoryIds: []});
+        // Another session writes; nothing has queued maintenance for it yet.
+        yield* write(1);
+        const stale = yield* recallIndexStatus(config, false);
+        expect(stale.reason).toBe('canonical documents changed; run `threadnote repair`');
+        expect(yield* recallLexicalCatchUpState(config, stale)).toBe('none');
+        expect(recallIndexCheck(stale, 'none').status).toBe('fail');
+
+        const scope = {...config, includeInactive: false};
+        const revision = yield* requestRecallLexicalRefresh(scope);
+        expect(yield* recallLexicalCatchUpState(config, stale)).toBe('queued');
+        expect(recallIndexCheck(stale, 'queued')).toMatchObject({
+          name: 'lexical recall index',
+          status: 'warn',
+          detail: expect.stringContaining('catching up with concurrent memory changes'),
+        });
+
+        // Exhausted retry budget cannot converge on its own.
+        if (revision !== 'current') yield* failRecallLexicalRefresh(scope, revision, true);
+        expect(yield* recallLexicalCatchUpState(config, stale)).toBe('none');
+      }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

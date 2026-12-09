@@ -3,7 +3,8 @@ import * as EffectString from 'effect/String';
 import {fcEffectProp} from '@threadnote/testing/fast-check-property';
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {it as effectIt} from '@effect/vitest';
-import {Cause, Effect, Exit, Fiber, FileSystem, Layer, Path} from 'effect';
+import {Cause, Deferred, Effect, Exit, Fiber, FileSystem, Layer, Path} from 'effect';
+import {withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {TestClock} from 'effect/testing';
 import {expect, vi} from 'vitest';
 import {cryptoLayer} from '@threadnote/platform/crypto';
@@ -538,5 +539,36 @@ effectIt.effect('keeps update previous-state reads strict inside the existing mu
         }),
       spy => Effect.sync(() => spy.mockRestore()),
     );
+  }).pipe(provide),
+);
+
+effectIt.effect('a producer waits out a demand lock holder slower than the former 50 ms bound', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const lock = f.path.join(
+      f.scope.agentContextHome,
+      'recall',
+      'lexical-demand-v1',
+      recallLexicalDemandKey(f.scope) + '.lock',
+    );
+    const held = yield* Deferred.make<void>();
+    // Another writer or the worker holds the demand lock, as with many concurrent agents.
+    const holder = yield* withExclusiveFileLock(
+      f.fs,
+      lock,
+      {
+        createParentDirectory: false,
+        retryIntervalMilliseconds: 5,
+        staleAfterMilliseconds: 5000,
+        waitTimeoutMilliseconds: 0,
+        useCanonicalProcessStartIdentity: true,
+      },
+      Deferred.succeed(held, undefined).pipe(Effect.andThen(Effect.sleep('200 millis'))),
+    ).pipe(Effect.forkScoped);
+    yield* Deferred.await(held);
+    const revision = yield* requestRecallLexicalRefresh(f.scope);
+    yield* Fiber.join(holder);
+    expect(revision).not.toBe(f.revision);
+    expect((yield* readRecallLexicalDemand(f.scope))?.revision).toBe(revision);
   }).pipe(provide),
 );
