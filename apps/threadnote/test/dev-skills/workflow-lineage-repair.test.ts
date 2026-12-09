@@ -292,12 +292,13 @@ describe('workflow lineage repair', () => {
     });
     const data = {format: 'threadnote-native-authoring-data'};
     const old = '2026-01-01T00:00:00.000Z';
-    // The plan root references the spec root; each root replaced a prior save held by its own history child.
+    // Like saved roots, each root references its own history child, and the plan root also references the spec root.
     const plan = record('workflow-x-plan', 'tn_plan', '2026-03-01T00:00:00.000Z', root('plan', 'tn_d2', 'tn_h2'), [
       'tn_spec',
+      'tn_h2',
     ]);
     const others = [
-      record('workflow-x-spec', 'tn_spec', '2026-02-01T00:00:00.000Z', root('spec', 'tn_d1', 'tn_h1')),
+      record('workflow-x-spec', 'tn_spec', '2026-02-01T00:00:00.000Z', root('spec', 'tn_d1', 'tn_h1'), ['tn_h1']),
       record('workflow-x-history', 'tn_h1', old, root('spec', 'tn_d0')),
       record('workflow-x-history-v2', 'tn_h2', old, root('plan', 'tn_d3')),
       record('workflow-x-source', 'tn_d0', old, data),
