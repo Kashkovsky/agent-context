@@ -2711,13 +2711,14 @@ effectIt.layer(verifierProcessLayer)(layerIt => {
         const ready = path.join(root, 'hashed.json');
         const bytes = new Uint8Array(8 * 1024 * 1024).fill(23);
         const expected = sha256HexSync(bytes);
+        // The verifier passes its own PID. process.ppid names a reaper when the verifier exits first.
         yield* fs.writeFileString(
           descendant,
           `import {createHash} from 'node:crypto';
 import {renameSync,writeFileSync} from 'node:fs';
 const bytes=new Uint8Array(8*1024*1024).fill(23);
 const digest=createHash('sha256').update(bytes).digest('hex');
-writeFileSync(${JSON.stringify(ready + '.tmp')},JSON.stringify({pid:process.ppid,descendant:process.pid,digest}));
+writeFileSync(${JSON.stringify(ready + '.tmp')},JSON.stringify({pid:Number(process.argv[2]),descendant:process.pid,digest}));
 renameSync(${JSON.stringify(ready + '.tmp')},${JSON.stringify(ready)});
 const until=Date.now()+5000;
 while(Date.now()<until)createHash('sha256').update(bytes).digest('hex');
@@ -2726,7 +2727,7 @@ while(Date.now()<until)createHash('sha256').update(bytes).digest('hex');
         yield* fs.writeFileString(
           entrypoint,
           `import {spawn} from 'node:child_process';
-spawn(process.execPath,[${JSON.stringify(descendant)}],{detached:false,stdio:'ignore'});
+spawn(process.execPath,[${JSON.stringify(descendant)},String(process.pid)],{detached:false,stdio:'ignore'});
 setTimeout(()=>{},6000);
 `,
         );
@@ -2786,18 +2787,15 @@ setTimeout(()=>{},6000);
             () => Effect.void,
           ),
         );
-        const leaderIdentity =
-          system.platform === 'darwin'
-            ? Effect.try(() => platformSystem.runtimeReadWriterProcessIdentity(child.pid)).pipe(
-                Effect.catchIf(
-                  error =>
-                    Schema.is(platformSystem.RuntimeWriterFault)(error.cause) &&
-                    error.cause.reason === 'identity' &&
-                    !system.isProcessRunning(child.pid),
-                  () => Effect.void,
-                ),
-              )
-            : linuxLeaderIdentity;
+        // Like /proc on Linux, ps reports an exited but unreaped leader. Only the product's wait4 removes it.
+        const darwinLeaderIdentity = Effect.sync(() => {
+          const listed = Bun.spawnSync(['/bin/ps', '-o', 'lstart=', '-p', String(child.pid)], {
+            env: {LANG: 'C', LC_ALL: 'C', TZ: 'UTC'},
+          });
+          const identity = EffectString.trim(new TextDecoder().decode(listed.stdout));
+          return identity === '' ? undefined : identity;
+        });
+        const leaderIdentity = system.platform === 'darwin' ? darwinLeaderIdentity : linuxLeaderIdentity;
         const originalLeader = nativePosix ? yield* leaderIdentity : undefined;
         if (nativePosix) expect(originalLeader).toBeDefined();
         const scope = [source.profile, source.principal, source.worktree] as const;
