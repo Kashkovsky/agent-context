@@ -202,10 +202,9 @@ export const resolveCodeGraphScopeRoute = Effect.fn('codeGraph.resolveScopeRoute
     EffectArray.filter(manifest.projects, project => project.graph === undefined),
     project => expandPath(project.path).pipe(Effect.map(root => ({project, root}))),
   );
-  const fullRepositoryProjects = yield* rootedProjectsInCallerRepository(
-    EffectArray.filter(unscoped, candidate => pathContains(path, candidate.root, caller)),
-    caller,
-  );
+  const unscopedAtCaller = EffectArray.filter(unscoped, candidate => pathContains(path, candidate.root, caller));
+  const fullRepositoryProjects =
+    unscopedAtCaller.length === 0 ? [] : yield* rootedProjectsInCallerRepository(unscopedAtCaller, caller);
   const byName = (left: ProjectManifest, right: ProjectManifest) =>
     Effect2.pipe(left.name, EffectString.localeCompare(right.name));
   const projects = [...[...matches].sort(byName), ...[...fullRepositoryProjects].sort(byName)];
