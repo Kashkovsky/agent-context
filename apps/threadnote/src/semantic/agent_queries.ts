@@ -29,7 +29,12 @@ import {ensureSemanticEndpoint} from './coordinator.js';
 import {isLspRetirementCode, LspFault} from './lsp_transport.js';
 import {semanticCompiledRuntimeIdentity} from './readiness_jobs.js';
 import {SemanticLanguage, SemanticSessionFault} from './provider.js';
-import {readOptionalSemanticHostProfile, readSemanticHostProfile, SemanticHostProfileFault} from './host_profile.js';
+import {
+  readOptionalSemanticHostProfile,
+  readSemanticHostProfile,
+  SemanticHostProfileFault,
+  semanticProfileGuidance,
+} from './host_profile.js';
 import {
   SemanticAgentQuery,
   SemanticAgentViewRequest,
@@ -546,9 +551,7 @@ export const runSemanticAgentQueryWith = <ContextR = never>(
               ? 'conflict'
               : 'unavailable',
           Schema.is(SemanticHostProfileFault)(error)
-            ? 'Semantic host profile is ' +
-                error.reason +
-                '; configure an explicit private host profile and use a standalone runtime. Structural graph and memory remain available.'
+            ? semanticProfileGuidance(error)
             : Schema.is(LspFault)(error)
               ? error.code === 'timeout'
                 ? 'Semantic query deadline expired'

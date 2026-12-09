@@ -197,7 +197,7 @@ function assessOwnTypeScriptPathLookupKey(
   symbol: CodeGraphResolutionSurfaceSymbol,
 ): Pick<CodeGraphResolutionPublicationAssessment, 'gate' | 'lookupKeyForm'> {
   const match =
-    /^typescript:(?:([^:]+):)?path:([^:]+):(?:name|qualified):[^:]+(?::(?:arity:\d+|implementation|merge-canonical))?$/.exec(
+    /^typescript:(?:([^:]+):)?path:([^:]+):(?:name|qualified|namespace-relative):[^:]+(?::(?:arity:\d+|implementation|merge-canonical))?$/.exec(
       key,
     );
   if (!match) return {gate: 'unknown-lookup-form', lookupKeyForm: 'typescript-other'};
