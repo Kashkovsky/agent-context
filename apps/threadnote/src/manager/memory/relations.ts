@@ -1,5 +1,5 @@
 import {Array as EffectArray} from 'effect';
-import {Effect, Predicate, Schema} from 'effect';
+import {Effect, Predicate, Schedule, Schema} from 'effect';
 import {assertMemoryDocumentSchemaWritable, type MemoryRelation} from '@threadnote/memory/document';
 import {isMemoryId} from '@threadnote/memory/identity-alias';
 import {
@@ -10,6 +10,9 @@ import {
 import {readMemoryRecordsByUri} from '../../memory/index.js';
 import {writeDurableMemory} from '../../mcp/server/memory.js';
 import {MemoryIdentityResolutionError} from '@threadnote/recall/memory/identity';
+import {RecallIdentityAdmissionBusy, RecallIndexSourceChanged} from '@threadnote/recall/index';
+import {isFileLockTimeout} from '@threadnote/platform/file/lock';
+import {ResourceIoFailed} from '@threadnote/store/resource-store';
 import {sharedTeamNameForUri} from '../../share/index.js';
 import {parseResourceId, resourceIdIsWithin} from '@threadnote/store/resource-id';
 import {readAnonymousTelemetryDiagnostic} from '../../telemetry/diagnostic.js';
@@ -39,6 +42,30 @@ export class ManagerMemoryRelationsError extends Schema.TaggedError<
   message: Schema.String,
   status: Schema.Literals([400, 403, 404, 409, 500]),
 }) {}
+
+/** Internal retry marker: recall or memory locks were briefly busy; nothing was written. */
+class ManagerMemoryRelationsBusy extends Schema.TaggedError<
+  ManagerMemoryRelationsBusy,
+  {readonly brand: unique symbol}
+>()('ManagerMemoryRelationsBusy', {}) {}
+
+const BUSY_RETRIES = 4;
+const BUSY_RETRY_DELAY = '200 millis';
+const BUSY_TELEMETRY_ERROR_TYPES = new Set([
+  'FileLockTimeout',
+  'RecallIdentityAdmissionBusy',
+  'RecallIndexSourceChanged',
+]);
+
+/** Background index refreshes and writers hold these briefly; they are retryable, never operation failures. */
+function isTransientBusy(cause: unknown): boolean {
+  return (
+    Schema.is(RecallIdentityAdmissionBusy)(cause) ||
+    Schema.is(RecallIndexSourceChanged)(cause) ||
+    isFileLockTimeout(cause) ||
+    (Schema.is(ResourceIoFailed)(cause) && isFileLockTimeout(cause.cause))
+  );
+}
 
 interface ManagerMemoryRelationsInput {
   readonly expectedContent: string;
@@ -73,7 +100,7 @@ export const updateManagerMemoryRelations = Effect.fn('manager.updateMemoryRelat
   const sharedTeam = sharedTeamNameForUri(config, canonicalUri);
   const allowedUriScopes = [sharedTeam ? `${memoryRoot}/shared/${uriSegment(sharedTeam)}` : memoryRoot];
   const [source] = yield* readMemoryRecordsByUri(config, [canonicalUri]).pipe(
-    Effect.mapError(() => relationOperationError()),
+    Effect.mapError(cause => (isTransientBusy(cause) ? relationBusyError() : relationOperationError())),
   );
   if (!source)
     return yield* relationError('The memory no longer exists. Reload and retry.', 404, 'memory-relations-not-found');
@@ -102,25 +129,41 @@ export const updateManagerMemoryRelations = Effect.fn('manager.updateMemoryRelat
     );
   }
   const checkedSourceMemoryId = sourceMemoryId!;
-  const resolved = yield* resolveAuthoredMemoryRelations(config, input.relations, {
-    allowedUriScopes,
-    sourceMemoryId: checkedSourceMemoryId,
-    sourceUri: canonicalUri,
-  }).pipe(Effect.mapError(relationResolutionError));
-  const writeResult = yield* writeDurableMemory(config, {
-    bodyText: source.body,
-    expectedReplaceContent: input.expectedContent,
-    expectedSourceContent: resolved.targets,
-    metadata: {...source.metadata, relations: resolved.relations},
-    operation: 'replace',
-    replaceUri: canonicalUri,
+  const commit = Effect.gen(function* () {
+    const resolved = yield* resolveAuthoredMemoryRelations(config, input.relations, {
+      allowedUriScopes,
+      sourceMemoryId: checkedSourceMemoryId,
+      sourceUri: canonicalUri,
+    }).pipe(
+      Effect.mapError(cause =>
+        isTransientBusy(cause) ? ManagerMemoryRelationsBusy.make({}) : relationResolutionError(cause),
+      ),
+    );
+    const writeResult = yield* writeDurableMemory(config, {
+      bodyText: source.body,
+      expectedReplaceContent: input.expectedContent,
+      expectedSourceContent: resolved.targets,
+      metadata: {...source.metadata, relations: resolved.relations},
+      operation: 'replace',
+      replaceUri: canonicalUri,
+    });
+    if (writeResult.isError) {
+      const errorType = readAnonymousTelemetryDiagnostic(writeResult)?.errorType;
+      if (errorType !== undefined && BUSY_TELEMETRY_ERROR_TYPES.has(errorType))
+        return yield* ManagerMemoryRelationsBusy.make({});
+      return yield* errorType === 'McpArgumentError'
+        ? relationError(toolErrorMessage(writeResult.content), 409, 'memory-relations-conflict')
+        : relationOperationError();
+    }
   });
-  if (writeResult.isError) {
-    const argumentFailure = readAnonymousTelemetryDiagnostic(writeResult)?.errorType === 'McpArgumentError';
-    return yield* argumentFailure
-      ? relationError(toolErrorMessage(writeResult.content), 409, 'memory-relations-conflict')
-      : relationOperationError();
-  }
+  yield* commit.pipe(
+    Effect.retry({
+      schedule: Schedule.spaced(BUSY_RETRY_DELAY),
+      times: BUSY_RETRIES,
+      while: error => Schema.is(ManagerMemoryRelationsBusy)(error),
+    }),
+    Effect.catchIf(Schema.is(ManagerMemoryRelationsBusy), () => relationBusyError()),
+  );
   const [stored] = yield* readMemoryRecordsByUri(config, [canonicalUri]).pipe(
     Effect.mapError(() => relationOperationError()),
   );
@@ -187,6 +230,14 @@ function relationOperationError(): ManagerMemoryRelationsError {
     'Threadnote could not update the memory relations. Reload and retry.',
     500,
     'memory-relations-operation-failed',
+  );
+}
+
+function relationBusyError(): ManagerMemoryRelationsError {
+  return relationError(
+    'Threadnote is updating its memory index. Retry saving the relations in a moment.',
+    409,
+    'memory-relations-conflict',
   );
 }
 
