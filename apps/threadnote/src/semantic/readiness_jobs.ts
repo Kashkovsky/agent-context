@@ -10,6 +10,7 @@ import {
   Option,
   Path,
   Schema,
+  Semaphore,
   String as EffectString,
 } from 'effect';
 import {commandEnvironment, CommandExecutor} from '@threadnote/platform/command';
@@ -24,7 +25,7 @@ import {
   withinReadDeadline,
   type ReadDeadline,
 } from '@threadnote/platform/read_deadline';
-import type {Observation} from '@threadnote/semantic/contracts';
+import {observationKey, type Observation} from '@threadnote/semantic/contracts';
 import {
   LspFault,
   runWindowsOwnedOutput,
@@ -157,6 +158,21 @@ interface Job {
   terminate?: Effect.Effect<void>;
   terminationRequested: boolean;
 }
+/**
+ * A saved-disk job shares its provider session with every other saved file of the same project. Opening another
+ * file advances the project epoch of each open document without a source change, so a saved-disk observation stays
+ * current at a later epoch. An owned buffer keeps the exact observation: its claim publishes that exact view.
+ */
+export const semanticReadinessObservationCurrent = (
+  source: SemanticReadinessSource,
+  prepared: Observation,
+  current: Observation | undefined,
+) =>
+  current !== undefined &&
+  (source.buffer
+    ? observationKey(current) === observationKey(prepared)
+    : current.projectEpoch >= prepared.projectEpoch &&
+      observationKey({...current, projectEpoch: prepared.projectEpoch}) === observationKey(prepared));
 const terminal = (job: Job) => ['ready', 'failed', 'cancelled', 'stale'].includes(job.progress.state);
 const refusal = (): SemanticReadinessResult => ({
   version: 1,
@@ -207,6 +223,9 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
   const scope = yield* Effect.scope;
   const random = yield* SecureRandom.SecureRandom;
   const jobs = new Map<string, Job>();
+  // Saved-disk jobs of one worktree can share a provider session. Its update hides the observation of every open
+  // document, so one saved-disk preparation and its final check run at a time; later starts wait in the queue.
+  const diskReadiness = yield* Semaphore.make(1);
   const terminatePending = (job: Job) =>
     Effect.suspend(() => {
       if (
@@ -359,14 +378,15 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
                 if (job.progress.stage === 'preparing-project') preparationFailureCode ??= code;
               },
             };
+            const work = Effect.gen(function* () {
+              const observation = yield* ports.prepare(job.source, job.content, control, reserved);
+              job.observation = observation;
+              yield* control.stage('finalizing');
+              if (!(yield* ports.current(job.source, observation))) return yield* Effect.fail('source' as const);
+            });
             const program = withinReadDeadline(
               workDeadline,
-              Effect.gen(function* () {
-                const observation = yield* ports.prepare(job.source, job.content, control, reserved);
-                job.observation = observation;
-                yield* control.stage('finalizing');
-                if (!(yield* ports.current(job.source, observation))) return yield* Effect.fail('source' as const);
-              }),
+              job.source.buffer ? work : diskReadiness.withPermit(work),
             ).pipe(
               Effect.onExit(exit =>
                 Effect.gen(function* () {
@@ -483,11 +503,18 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
         if (job.fiber) yield* Fiber.interrupt(job.fiber).pipe(Effect.forkIn(scope));
         if (job.source.buffer && job.observation) yield* closeJob(job).pipe(Effect.forkIn(scope));
       }
+      const current = (observation: Observation) =>
+        ports.current(job.source, observation).pipe(Effect.orElseSucceed(() => false));
       if (
         !cancel &&
         job.progress.state === 'ready' &&
         job.observation &&
-        !(yield* ports.current(job.source, job.observation).pipe(Effect.orElseSucceed(() => false)))
+        // While another saved-disk job prepares the shared session, the last verified ready state stands.
+        !(yield* job.source.buffer
+          ? current(job.observation)
+          : diskReadiness
+              .withPermitsIfAvailable(1)(current(job.observation))
+              .pipe(Effect.map(Option.getOrElse(() => true))))
       ) {
         job.progress = {...job.progress, state: 'stale', sequence: job.progress.sequence + 1, failureOrigin: 'source'};
         if (job.source.buffer && !job.claimed) yield* closeJob(job).pipe(Effect.forkIn(scope));
