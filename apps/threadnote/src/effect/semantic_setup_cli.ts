@@ -1,24 +1,10 @@
-import {Console, Effect, Option, Path, String as EffectString} from 'effect';
+import {Console, Effect, Option} from 'effect';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
-import {runCommandEffect} from '@threadnote/platform/command';
 import {SystemInfo} from '@threadnote/platform/system';
 import {runSemanticDoctor} from '../semantic/doctor.js';
+import {resolveWorktreeRoot} from '../semantic/worktree_root.js';
 import type {NativeTypeScriptHostCandidate} from '../semantic/host_catalog.js';
 import {command, failure, heading, muted, promptForConfirmation, success, warning} from '../cli_ui.js';
-
-/** The Git worktree root that contains the directory, or the directory itself outside Git. */
-const projectRoot = (directory: string) =>
-  runCommandEffect('git', ['-C', directory, 'rev-parse', '--show-toplevel'], {
-    allowFailure: true,
-    maxOutputBytes: 64 * 1024,
-    timeoutMs: 10_000,
-  }).pipe(
-    Effect.map(result => {
-      const root = EffectString.trim(result.stdout);
-      return result.exitCode === 0 && root !== '' ? root : directory;
-    }),
-    Effect.orElseSucceed(() => directory),
-  );
 
 const reasons: Readonly<Record<string, string>> = {
   missing:
@@ -43,8 +29,9 @@ export const runSemanticGuidedSetup = Effect.fn('semantic.guidedSetup')(function
   },
 ) {
   const system = yield* SystemInfo;
-  const path = yield* Path.Path;
-  const root = path.resolve(yield* projectRoot(system.currentDirectory()));
+  const root = yield* resolveWorktreeRoot(system.currentDirectory()).pipe(
+    Effect.orElseSucceed(() => system.currentDirectory()),
+  );
   const request = {version: 1, callerCwd: root, language: 'typescript'};
   const fail = (lines: readonly string[]) =>
     Effect.gen(function* () {
@@ -54,6 +41,11 @@ export const runSemanticGuidedSetup = Effect.fn('semantic.guidedSetup')(function
 
   yield* Console.log(heading('Threadnote semantic setup'));
   yield* Console.log(`Project: ${root}`);
+  yield* Console.log(
+    muted(
+      'This sets up TypeScript and JavaScript. Java and Kotlin semantic analysis are not available in this release.',
+    ),
+  );
   const preview = yield* runSemanticDoctor(config, request, 'setup', options.bundledTypeScript);
   if (preview.state !== 'preview')
     return yield* fail([

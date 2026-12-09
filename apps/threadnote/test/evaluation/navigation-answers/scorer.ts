@@ -316,7 +316,7 @@ export function scoreNavigationAnswerAttempt(
   };
 }
 
-/** For a parity case: the CLI and MCP texts of the same evidence must be byte-equal, step by step. */
+/** For a parity case: the CLI and MCP structured answers of the same evidence must be equal, step by step. */
 export function scoreNavigationAnswerParity(
   cli: NavigationAnswerAttemptV1,
   mcp: NavigationAnswerAttemptV1,
@@ -332,7 +332,8 @@ export function scoreNavigationAnswerParity(
   else if (cli.steps.length !== mcp.steps.length) failures.push('parity-steps-differ');
   else
     for (const [index, step] of cli.steps.entries())
-      if (step.text !== mcp.steps[index].text) failures.push(`parity-text:${index}`);
+      if (JSON.stringify(step.response) !== JSON.stringify(mcp.steps[index].response))
+        failures.push(`parity-response:${index}`);
   return {caseId: cli.caseId, language: cli.language, result: failures.length === 0 ? 'pass' : 'fail', failures};
 }
 

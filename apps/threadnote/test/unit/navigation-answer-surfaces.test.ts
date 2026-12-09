@@ -136,7 +136,9 @@ describe('navigate across surfaces', () => {
       const cli = controls.output;
       const call = mcp();
       const viaMcp = textOf(yield* call({callerCwd: CWD, mode: 'navigate', task: TASK}));
-      expect(JSON.parse(cli)).toMatchObject({type: 'context-brief-navigation', version: 1});
+      // Both surfaces print the same compact agent text; structured data needs --json or dual.
+      expect(EffectString.startsWith('NAVIGATE/1 ')(cli)).toBe(true);
+      expect(() => JSON.parse(cli)).toThrow();
       expect(viaMcp).toBe(cli);
       // Both surfaces normalize to the same lane request.
       expect(parseContextBriefNavigationRequestV1(controls.navigations[0])).toEqual(

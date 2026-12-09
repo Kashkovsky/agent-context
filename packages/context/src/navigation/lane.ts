@@ -273,9 +273,7 @@ function finish(
   };
   return {
     maximumBytes: request.budgetTokens * AGENT_RESPONSE_ESTIMATED_BYTES_PER_TOKEN,
-    ...renderProjectionChannels(value, request.responseFormat, item =>
-      request.responseFormat === 'agent' ? JSON.stringify(item) : renderText(item, navigationText),
-    ),
+    ...renderProjectionChannels(value, request.responseFormat, item => renderText(item, navigationText)),
   };
 }
 
@@ -298,12 +296,18 @@ function renderFollowUp(delta: NavigationEffectsDelta): NonNullable<ContextBrief
   };
 }
 
-/** Dual text: the projection's own text, then the lane lines it does not carry. */
+/** The projection's own text, then the lane lines it does not carry. Agent and dual share this frame. */
 function renderText(value: ContextBriefNavigationV1, navigationText: string | undefined): string {
   const lines = [`NAVIGATE/1 ${value.outcome}`];
   if (value.gaps.length > 0) lines.push(`gaps: ${EffectArray.join(value.gaps, ', ')}`);
   if (navigationText !== undefined) lines.push(navigationText);
-  if (value.followUp !== undefined) lines.push(`follow-up: ${value.followUp.status} (${value.followUp.reason})`);
+  if (value.followUp !== undefined) {
+    lines.push(`follow-up: ${value.followUp.status} (${value.followUp.reason})`);
+    for (const [id, path, start, end, support, effect] of value.followUp.effects)
+      lines.push(
+        `${id} ${path}:${start}-${end} ${support}${effect === undefined ? '' : ` possible ${effect[0]} ${effect[1]}${effect[2] === undefined ? '' : `; ${effect[2]}`}`}`,
+      );
+  }
   if (value.continuation !== undefined) lines.push(`continuation: ${value.continuation}`);
   return EffectArray.join(lines, '\n');
 }

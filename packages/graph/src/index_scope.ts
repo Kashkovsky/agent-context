@@ -304,17 +304,27 @@ export function forwardDependencyClosure(
     const project = queue.shift()!;
     if (visited.has(project.id)) continue;
     visited.add(project.id);
-    const dependencyIds = uniqueStrings([
-      ...project.dependencies,
-      ...EffectArray.map(project.dependencyDetails, dependency => dependency.targetId),
-    ]);
-    for (const id of dependencyIds) {
+    for (const id of sourceDependencyIds(project)) {
       const target = byId.get(id);
       if (target && !visited.has(target.id)) queue.push(target);
     }
     queue.sort(compareProjects);
   }
   return EffectArray.map([...visited], id => byId.get(id)!).sort(compareProjects);
+}
+
+/**
+ * Source dependencies widen a scoped closure. A dependency whose every declaration has a build, runtime, or test
+ * usage does not: following test or tool edges of dependencies pulls in unrelated parts of a monorepo.
+ */
+function sourceDependencyIds(project: CodeGraphWorkspaceProject): readonly string[] {
+  const detailed = new Set(EffectArray.map(project.dependencyDetails, dependency => dependency.targetId));
+  return uniqueStrings([
+    ...EffectArray.filter(project.dependencies, id => !detailed.has(id)),
+    ...EffectArray.flatMap(project.dependencyDetails, dependency =>
+      dependency.usage === undefined ? [dependency.targetId] : [],
+    ),
+  ]);
 }
 
 function resolvedScope(input: {
@@ -351,6 +361,7 @@ function resolvedScope(input: {
             detail.targetId,
             detail.provenance,
             detail.evidence ?? '',
+            ...(detail.usage === undefined ? [] : [detail.usage]),
           ]),
           id: project.id,
           provenance: project.provenance,

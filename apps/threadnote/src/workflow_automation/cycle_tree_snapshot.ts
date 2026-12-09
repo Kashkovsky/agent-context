@@ -42,6 +42,8 @@ const git = (repo: string, args: readonly string[]) =>
 /**
  * Partition every changed path against the declared base. Unowned paths that match preserved work or the upstream
  * base are incoming; any other unowned change refuses, or becomes out-of-plan when `outOfPlan` collects it.
+ * When out-of-plan is advisory, a preserved addition that is gone again and absent upstream is upstream incoming, so a
+ * transient file present when the baseline was pinned does not stay out-of-plan. Exact scope still refuses its removal.
  */
 export const readNativeCycleIncoming = Effect.fn('workflowAutomation.cycle.incoming')(function* (
   repo: string,
@@ -59,20 +61,19 @@ export const readNativeCycleIncoming = Effect.fn('workflowAutomation.cycle.incom
   const files = [...new Set([...EffectRecord.keys(captured.files), ...EffectRecord.keys(scope.files)])].sort();
   const paths = EffectArray.filter(files, file => !checkNativeCycleScope(phase, [file]));
   const preservedPaths = new Set(baseline.preservedFiles);
-  const preservedEntries = yield* readNativeCycleTreeEntries(
-    repo,
-    baseline.tree,
-    EffectArray.filter(paths, file => preservedPaths.has(file)),
-  );
-  const upstreamEntries = yield* readNativeCycleTreeEntries(
-    repo,
-    common,
-    EffectArray.filter(paths, file => !preservedPaths.has(file)),
-  );
+  const preservedList = EffectArray.filter(paths, file => preservedPaths.has(file));
+  const preservedEntries = yield* readNativeCycleTreeEntries(repo, baseline.tree, preservedList);
+  // Only advisory scope uses the pinned HEAD entries; exact scope keeps every preserved path.
+  const pinnedHeadEntries = yield* readNativeCycleTreeEntries(repo, baseline.head, outOfPlan ? preservedList : []);
+  const upstreamEntries = yield* readNativeCycleTreeEntries(repo, common, paths);
+  const absent = (entry: {readonly mode: string} | undefined) => entry?.mode === '000000';
   const incoming = [];
   for (const file of paths) {
     const actual = captured.entries[file] ?? scope.entries[file];
-    const preserved = preservedPaths.has(file);
+    // A reverted tracked edit stays visible; only a removed addition returns to the upstream base.
+    const transient =
+      preservedPaths.has(file) && absent(actual) && absent(pinnedHeadEntries[file]) && absent(upstreamEntries[file]);
+    const preserved = preservedPaths.has(file) && !transient;
     const expected = (preserved ? preservedEntries : upstreamEntries)[file];
     if (!actual || expected.blob !== actual.blob || expected.mode !== actual.mode) {
       if (outOfPlan) {

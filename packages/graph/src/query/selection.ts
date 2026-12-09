@@ -39,28 +39,58 @@ export function sanitizeSelection(selection: {
     targetName: sanitizeText(edge.targetName, 256),
   }));
   const warnings = EffectArray.map(selection.warnings, warning => sanitizeText(warning, 1_024));
-  const acceptedNodes: CodeGraphQueryNode[] = [];
-  const acceptedEdges: CodeGraphEdge[] = [];
+  // Fit relationships together with their endpoint nodes. Filling nodes first can spend the whole
+  // budget on symbols and return almost no relationships, so a larger limit would return less evidence.
+  // Order: the first node, connected relationships, the remaining nodes, then relationships with an
+  // endpoint outside the node result.
+  const nodeSizes = new Map(EffectArray.map(nodes, node => [node.id, encodedSize(node)] as const));
+  const acceptedNodeIds = new Set<string>();
+  const acceptedEdgeIds = new Set<string>();
   let bytes = 0;
   let truncated = false;
-  for (const node of nodes) {
-    const size = encodedSize(node);
-    if (bytes + size > CODE_GRAPH_RESULT_MAX_BYTES) {
-      truncated = true;
-      break;
-    }
+  const acceptNodes = (ids: readonly (string | undefined)[]): boolean => {
+    const added = [...new Set(EffectArray.filter(ids, id => id !== undefined && !acceptedNodeIds.has(id)))];
+    const size = EffectArray.reduce(added, 0, (total, id) => total + (nodeSizes.get(id!) ?? 0));
+    if (bytes + size > CODE_GRAPH_RESULT_MAX_BYTES) return false;
     bytes += size;
-    acceptedNodes.push(node);
-  }
-  for (const edge of edges) {
+    for (const id of added) if (nodeSizes.has(id!)) acceptedNodeIds.add(id!);
+    return true;
+  };
+  const acceptEdge = (edge: CodeGraphEdge): boolean => {
+    const endpointSize = EffectArray.reduce(
+      [...new Set([edge.sourceId, edge.targetId])],
+      0,
+      (total, id) => total + (id === undefined || acceptedNodeIds.has(id) ? 0 : (nodeSizes.get(id) ?? 0)),
+    );
     const size = encodedSize(edge);
-    if (bytes + size > CODE_GRAPH_RESULT_MAX_BYTES) {
+    if (bytes + endpointSize + size > CODE_GRAPH_RESULT_MAX_BYTES) return false;
+    acceptNodes([edge.sourceId, edge.targetId]);
+    bytes += size;
+    acceptedEdgeIds.add(edge.id);
+    return true;
+  };
+  const connected = (edge: CodeGraphEdge) =>
+    edge.sourceId !== undefined &&
+    edge.targetId !== undefined &&
+    nodeSizes.has(edge.sourceId) &&
+    nodeSizes.has(edge.targetId);
+  const steps: readonly (() => boolean)[] = [
+    ...(nodes[0] === undefined ? [] : [() => acceptNodes([nodes[0].id])]),
+    ...EffectArray.map(EffectArray.filter(edges, connected), edge => () => acceptEdge(edge)),
+    ...EffectArray.map(nodes, node => () => acceptNodes([node.id])),
+    ...EffectArray.map(
+      EffectArray.filter(edges, edge => !connected(edge)),
+      edge => () => acceptEdge(edge),
+    ),
+  ];
+  for (const step of steps) {
+    if (!step()) {
       truncated = true;
       break;
     }
-    bytes += size;
-    acceptedEdges.push(edge);
   }
+  const acceptedNodes = EffectArray.filter(nodes, node => acceptedNodeIds.has(node.id));
+  const acceptedEdges = EffectArray.filter(edges, edge => acceptedEdgeIds.has(edge.id));
   return {
     edges: acceptedEdges,
     nodes: acceptedNodes,

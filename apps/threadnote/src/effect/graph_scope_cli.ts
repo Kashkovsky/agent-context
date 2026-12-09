@@ -142,7 +142,7 @@ export function makeCodeGraphScopeCommand(withRuntime: CliRuntimeRunner, json: R
     options => withRuntime(config => runCodeGraphScopeSet(config, options)),
   ).pipe(
     Command.withDescription(
-      'Configure a project graph scope, creating the project at the current repository when needed; does not index',
+      'Configure a project graph scope, creating the project at the current repository when needed (remove it with `threadnote project delete <project> --confirm`); does not index',
     ),
   );
   const clear = Command.make(
@@ -156,7 +156,11 @@ export function makeCodeGraphScopeCommand(withRuntime: CliRuntimeRunner, json: R
       project: argument('project', 'Threadnote project name'),
     },
     options => withRuntime(config => runCodeGraphScopeClear(config, options)),
-  ).pipe(Command.withDescription('Remove a project graph scope (requires --confirm)'));
+  ).pipe(
+    Command.withDescription(
+      'Remove a project graph scope but keep the project (requires --confirm); `threadnote project delete <project> --confirm` removes the project',
+    ),
+  );
   const preview = Command.make('preview', {json, project: argument('project', 'Threadnote project name')}, options =>
     withRuntime(config => runCodeGraphScopePreview(config, options)),
   ).pipe(Command.withDescription('Resolve a project graph scope without indexing, storing, or routing queries'));
@@ -184,6 +188,9 @@ function renderMutation(
             : 'Cleared graph scope for'
       } ${project}${changed ? '' : ' (no changes)'}.`,
     );
+    if (operation === 'created') {
+      yield* Console.log(`Remove this project and its scope with \`threadnote project delete ${project} --confirm\`.`);
+    }
     for (const warning of warnings) yield* Console.log(`WARN ${warning}`);
   });
 }

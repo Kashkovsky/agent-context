@@ -780,6 +780,13 @@ export const runNativeTaskPrWatch = (
     const runtime = stored.state.cycle;
     if (!runtime) return yield* fail('cycle-not-found', 'This task has no admitted native cycle.');
     const referencedPr = embeddedDelivery.pr;
+    const normalizePrUrl = (url: string) =>
+      EffectString.toLowerCase(EffectString.replace(/\/+$/, '')(EffectString.trim(url)));
+    if (request.pr !== undefined && normalizePrUrl(request.pr) !== normalizePrUrl(referencedPr.url))
+      return yield* fail(
+        'watch-pr-mismatch',
+        `The pr value does not match the PR of this delivery (${referencedPr.url}). Pass that URL or omit pr.`,
+      );
     const currentPhase = runtime.state.phases[validation.phaseId];
     const maintenance = request.operation !== 'start' && request.operation !== 'complete';
     const deliveryMatches = (receipt: NonNullable<typeof currentPhase>['delivery']) =>
@@ -1550,8 +1557,18 @@ export const runNativeTaskWatchAction = (
   runtime: NativeTaskCycleRuntime,
 ) =>
   Effect.gen(function* () {
+    // With the canonical validation and delivery references, `pr` only names the delivered PR (the delivery
+    // result lists it as `pr`); it is checked against the delivery and never selects the candidate route.
+    const canonicalPrAssertion =
+      request.pr !== undefined &&
+      request.validationRef !== undefined &&
+      request.deliveryRef !== undefined &&
+      request.snapshotRef === undefined &&
+      request.candidateWatchRef === undefined;
     const candidate =
-      request.snapshotRef !== undefined || request.candidateWatchRef !== undefined || request.pr !== undefined;
+      request.snapshotRef !== undefined ||
+      request.candidateWatchRef !== undefined ||
+      (request.pr !== undefined && !canonicalPrAssertion);
     if (
       (candidate && request.supplementalRef) ||
       ((candidate || request.supplementalRef) && (request.validationRef || request.deliveryRef))

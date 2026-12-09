@@ -1,10 +1,11 @@
 import {it as effectIt} from '@effect/vitest';
-import {Effect, Fiber, Result, Schema} from 'effect';
+import {Cause, Deferred, Effect, Exit, Fiber, Result, Schema} from 'effect';
 import {TestClock} from 'effect/testing';
 import fc from 'fast-check';
 import {describe, expect} from 'vitest';
 import {fcEffectProp} from '@threadnote/testing/fast-check-property';
 import {
+  hasReadCleanupUnconfirmed,
   makeReadDeadline,
   readDeadlineRemaining,
   ReadDeadlineExceeded,
@@ -51,6 +52,32 @@ describe('request read deadlines', () => {
       ).pipe(Effect.result);
       expect(admitted).toBe(false);
       expect(Result.isFailure(result) && Schema.is(ReadDeadlineExceeded)(result.failure)).toBe(true);
+    }),
+  );
+
+  effectIt.effect('keeps an unconfirmed cleanup when the caller interrupts the lane', () =>
+    Effect.gen(function* () {
+      const deadline = yield* makeReadDeadline(2000);
+      const started = yield* Deferred.make<void>();
+      const lane = Effect.uninterruptibleMask(restore =>
+        Effect.gen(function* () {
+          const work = yield* restore(Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))).pipe(
+            Effect.exit,
+          );
+          // The owned-resource finalizer could not confirm cleanup after the interruption.
+          return yield* Effect.failCause(
+            Exit.isFailure(work)
+              ? Cause.combine(work.cause, Cause.fail({reason: 'cleanup-unconfirmed' as const}))
+              : Cause.fail({reason: 'cleanup-unconfirmed' as const}),
+          );
+        }),
+      );
+      const fiber = yield* withinReadDeadline(deadline, lane).pipe(Effect.forkScoped);
+      yield* Deferred.await(started);
+      yield* Fiber.interrupt(fiber);
+      const exit = yield* Fiber.await(fiber);
+      expect(Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)).toBe(true);
+      expect(Exit.isFailure(exit) && hasReadCleanupUnconfirmed(exit.cause)).toBe(true);
     }),
   );
 

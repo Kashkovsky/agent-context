@@ -15,6 +15,7 @@ import {canonicalFileUri, Digest, FileUri} from '@threadnote/semantic/contracts'
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {readBounded} from './fingerprint.js';
+import {resolveWorktreeRoot} from './worktree_root.js';
 import {
   inspectSemanticHostProfile,
   JavaImportPolicy,
@@ -665,14 +666,13 @@ export const runSemanticJavaImport = Effect.fn('semantic.javaImport')(function* 
   acknowledgeUnconfinedBuildImport = false,
 ) {
   const operation = Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const parsed = yield* Schema.decodeUnknownEffect(
       action === 'revoke' ? RevokeRequest : action === 'run' ? RunRequest : PolicyRequest,
       {onExcessProperty: 'error'},
     )(input).pipe(Effect.mapError(() => reject('invalid-request')));
     if (!path.isAbsolute(parsed.callerCwd)) return yield* reject('invalid-request');
-    const root = yield* fs.realPath(parsed.callerCwd);
+    const root = yield* resolveWorktreeRoot(parsed.callerCwd);
     const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
     if ((action === 'apply' || action === 'revoke' || action === 'run') && !localIntent) return yield* reject('denied');
     const selected = yield* inspectSemanticHostProfile(config, worktree).pipe(

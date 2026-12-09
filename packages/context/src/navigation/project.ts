@@ -8,6 +8,7 @@ import type {CodeGraphQueryResult, CodeGraphSpan} from '@threadnote/graph/types'
 import {NAVIGATION_PROJECTION_LANES} from '../projection_lanes.js';
 import {compactProjectedMemory} from '../projector/compaction.js';
 import {projectAgentViewMemory} from '../projection_view.js';
+import {renderAgentViewMemories} from '../agent_view_text.js';
 import {
   type ProjectionItem,
   laneStableOptionalProjectionItems,
@@ -467,8 +468,38 @@ function exactAcquisitions(
     return true;
   }).slice(0, 2);
 }
+/**
+ * Agent text names every retained node by id and source line, so the reader needs no structured dictionary. Dual
+ * text stays the short summary beside its structured content.
+ */
+function renderAgentText(value: NavigationProjection): string {
+  const node = (index: number) => `n${index}`;
+  const lines = [`NAVIGATION/1 ${value.outcome} (${value.coverage})`];
+  for (const [index, [id, source, start, end, support, basis, freshness]] of value.nodes.entries())
+    lines.push(
+      `${node(index)} ${id} ${value.sources[source]?.[0] ?? '?'}:${start}-${end} ${support} ${EffectArray.join(basis, '+')} ${freshness}`,
+    );
+  for (const [role, status, nodes, candidates, proof] of value.roles)
+    lines.push(
+      `${role}: ${status}${nodes.length === 0 ? '' : ` ${EffectArray.join(EffectArray.map(nodes, node), ',')}`}${
+        candidates.length === 0 ? '' : ` candidates ${EffectArray.join(EffectArray.map(candidates, node), ',')}`
+      }${proof === undefined ? '' : ` source ${value.sources[proof[0]]?.[0] ?? '?'}:${proof[1]}-${proof[2]}`}`,
+    );
+  for (const [from, to, relation, basis] of value.links)
+    lines.push(`${node(from)} -> ${node(to)} ${relation} ${basis}`);
+  for (const [owner, target, condition, call] of value.effects)
+    lines.push(`${node(owner)}: possible write ${target} at line ${call[0]}; ${condition}`);
+  for (const [owner, kind, target, condition] of value.possibleEffects)
+    lines.push(`${node(owner)}: possible ${kind} ${target}${condition === undefined ? '' : `; ${condition}`}`);
+  lines.push(...EffectArray.map(value.gaps, gap => `Gap: ${gap}`), ...value.warnings);
+  const omitted = projectionOmissionCount(value.omissions);
+  if (omitted > 0) lines.push(`Omitted: ${omitted}`);
+  lines.push(...EffectArray.map(value.followUps, next => `${next.kind}: ${next.selector}`));
+  renderAgentViewMemories(lines, 'Memory', value.memory);
+  return EffectArray.join(lines, '\n');
+}
 function renderText(value: NavigationProjection, format: 'agent' | 'dual'): string {
-  if (format === 'agent') return JSON.stringify(value);
+  if (format === 'agent') return renderAgentText(value);
   return EffectArray.join(
     [
       `NAVIGATION/1 ${value.outcome} (${value.coverage})`,

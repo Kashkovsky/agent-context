@@ -48,6 +48,19 @@ const RELATIONS = [
   'semantic_association',
   'tests',
 ] as const satisfies readonly CodeGraphRelation[];
+/** Every stored relation type, for request validation at public boundaries. */
+export const CODE_GRAPH_RELATIONS = RELATIONS;
+
+/** Parse a comma-separated relation list in canonical order; undefined when it is empty or names an unknown type. */
+export function parseCodeGraphRelationList(value: string): readonly CodeGraphRelation[] | undefined {
+  const requested = EffectArray.filter(
+    EffectArray.map(EffectString.split(value, ','), item => EffectString.trim(item)),
+    EffectString.isNonEmpty,
+  );
+  if (requested.length === 0 || !EffectArray.every(requested, item => EffectArray.contains(RELATIONS, item)))
+    return undefined;
+  return EffectArray.filter(RELATIONS, relation => EffectArray.contains(requested, relation));
+}
 
 export class CodeGraphFactValidationError extends Schema.TaggedError<
   CodeGraphFactValidationError,

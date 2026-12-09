@@ -351,6 +351,7 @@ export function makeNativeTaskStartCommand<E, R>(
     readonly currentBehavior?: string;
     readonly desiredChange?: string;
     readonly affectedPaths: readonly string[];
+    readonly newPaths: readonly string[];
     readonly acceptanceCriterion?: string;
     readonly verification?: string;
     readonly eligibilityRationale?: string;
@@ -381,7 +382,11 @@ export function makeNativeTaskStartCommand<E, R>(
       title: optionalString('title', 'Task title'),
       currentBehavior: optionalString('current-behavior', 'Current behavior'),
       desiredChange: optionalString('desired-change', 'Desired behavior'),
-      affectedPaths: repeatedString('affected-path', 'Repository-relative source path; repeat for each path'),
+      affectedPaths: repeatedString('affected-path', 'Existing repository-relative source path; repeat for each path'),
+      newPaths: repeatedString(
+        'new-path',
+        'Repository-relative file the change creates; must not exist yet; repeatable',
+      ),
       acceptanceCriterion: optionalString('acceptance', 'Acceptance criterion'),
       verification: optionalString('verification', 'How the acceptance criterion will be verified'),
       eligibilityRationale: optionalString('eligibility-rationale', 'Human-authored bounded-fix eligibility rationale'),
@@ -1528,5 +1533,27 @@ export function makeNativeTaskInvalidTailCommand<E, R>(
         catch: () =>
           WorkflowAutomationError.make({code: 'invalid-request', message: 'Owned-path inventory must be JSON.'}),
       }).pipe(Effect.flatMap(phaseOwnedPaths => handler({...options, phaseOwnedPaths}))),
+  );
+}
+
+export function makeWorkflowLineageRepairCommand<E, R>(
+  handler: (options: {
+    readonly project?: string;
+    readonly apply: boolean;
+    readonly intent?: string;
+  }) => Effect.Effect<void, E | WorkflowAutomationError, R>,
+) {
+  return Command.make(
+    'lineage-repair',
+    {
+      project: optionalString('project', 'Only repair workflow families of this project'),
+      apply: boolean('apply', 'Write the previewed lineage memories; without this, prints a preview only'),
+      intent: optionalString('intent', 'Exact intentHash from the preview; required with --apply'),
+    },
+    handler,
+  ).pipe(
+    Command.withDescription(
+      'Preview or apply lineage memories that hide superseded native workflow versions from recall',
+    ),
   );
 }

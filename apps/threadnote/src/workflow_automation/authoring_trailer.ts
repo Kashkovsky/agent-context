@@ -28,16 +28,22 @@ export const authoringTrailerStart = (body: string) => {
 export const hasAuthoringTrailer = (body: string) =>
   authoringTrailerStart(Effect2.pipe(body, EffectString.trimEnd) + '\n') !== undefined;
 
-export function hasAuthoringSpecificationTrailer(body: string): boolean {
+/**
+ * The parsed JSON payload of an authoring trailer, without schema validation, or undefined when the body has no
+ * trailer or its payload is not JSON. A memory parser trims the stored body, so trailing whitespace is normalized.
+ */
+export function readAuthoringTrailerPayload(body: string): unknown {
   const normalized = EffectString.trimEnd(body) + '\n';
   const start = authoringTrailerStart(normalized);
-  if (start === undefined) return false;
+  if (start === undefined) return undefined;
   try {
-    const payload: unknown = JSON.parse(
-      EffectString.slice(start + 1 + authoringMarker.length, -' -->\n'.length)(normalized),
-    );
-    return typeof payload === 'object' && payload !== null && 'kind' in payload && payload.kind === 'spec';
+    return JSON.parse(EffectString.slice(start + 1 + authoringMarker.length, -' -->\n'.length)(normalized));
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+export function hasAuthoringSpecificationTrailer(body: string): boolean {
+  const payload = readAuthoringTrailerPayload(body);
+  return typeof payload === 'object' && payload !== null && 'kind' in payload && payload.kind === 'spec';
 }
