@@ -271,6 +271,13 @@ export const inspectNativeNewPaths = Effect.fn('workflowAutomation.authoring.ins
       );
     let ancestor = path.dirname(target);
     while (!(yield* fs.exists(ancestor).pipe(Effect.orElseSucceed(() => true)))) {
+      if (
+        yield* fs.readLink(ancestor).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        )
+      )
+        return yield* fail('invalid-scope', `newPaths ${relative}: parent must be a directory inside the checkout.`);
       const next = path.dirname(ancestor);
       if (next === ancestor) break;
       ancestor = next;

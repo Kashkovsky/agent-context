@@ -3808,6 +3808,8 @@ describe('native task actions', () => {
       expect(yield* refusal(['docs/taken.md'])).toBe('new-path-exists');
       expect(yield* refusal(['dangling.md'])).toBe('new-path-exists');
       expect(yield* refusal(['linked/fresh.md'])).toBe('invalid-scope');
+      yield* f.fs.symlink(f.path.join(outside, 'gone'), f.path.join(repo, 'hole'));
+      expect(yield* refusal(['hole/fresh.md'])).toBe('invalid-scope');
       expect(yield* refusal(['../fresh.md'])).toBe('invalid-scope');
       expect(yield* refusal(['docs//fresh.md'])).toBe('invalid-scope');
       const missing = yield* inspectNativeSourcePaths(repo, ['docs/fresh.md']).pipe(Effect.flip);
