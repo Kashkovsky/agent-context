@@ -18,8 +18,8 @@ export const preparationChanged = () =>
 export const RECALL_CHUNK_SCOPE_COLUMNS = 'chunk_id,uri,fingerprint,project,approved_authoritative';
 
 /**
- * Delta state of a target. `copy_stage` walks 'chunks' → 'aliases' → 'done'; the page cursor is the largest key
- * the target holds, since copying precedes preparation. `copy_expected` and `alias_expected` are the base rows
+ * Delta state of a target. `copy_stage` walks 'chunks' → 'done'; the whole copy runs in one
+ * transaction. Only a target left by an older paged copy can hold 'aliases'. `copy_expected` and `alias_expected` are the base rows
  * outside the changed set; `copied_chunks` is the durable count that activation adds to the prepared chunks.
  * `purging` marks a delta reset to a full walk whose rows later steps delete in bounded batches.
  */
@@ -31,6 +31,14 @@ const RECALL_TARGET_ADDITIVE_COLUMNS = [
   ['copied_chunks', 'INTEGER NOT NULL DEFAULT 0 CHECK(copied_chunks >= 0)'],
   ['purging', 'INTEGER NOT NULL DEFAULT 0 CHECK(purging IN (0, 1))'],
   ['embedded_chunks', 'INTEGER CHECK(embedded_chunks >= 0)'],
+  // Build timing, in milliseconds, for the `recall.vector-build` event. `copy_ms` is the delta base copy.
+  // `active_ms` sums the admitted batches. `last_batch_end_ms` is the wall-clock epoch end of the last batch.
+  // `admission_wait_ms` sums the gaps between one batch end and the next batch start; it uses wall-clock time
+  // and so includes any process downtime between admitted batches.
+  ['copy_ms', 'INTEGER NOT NULL DEFAULT 0 CHECK(copy_ms >= 0)'],
+  ['active_ms', 'INTEGER NOT NULL DEFAULT 0 CHECK(active_ms >= 0)'],
+  ['last_batch_end_ms', 'INTEGER CHECK(last_batch_end_ms >= 0)'],
+  ['admission_wait_ms', 'INTEGER NOT NULL DEFAULT 0 CHECK(admission_wait_ms >= 0)'],
 ] as const;
 
 /** The model writer lock of manual builds, background builds and compaction; it never creates the home. */

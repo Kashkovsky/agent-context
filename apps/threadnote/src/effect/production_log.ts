@@ -227,6 +227,9 @@ const ProductionLogDiagnosticEntry = Schema.Union([
     embeddedChunkCount: diagnosticCount,
     durationMilliseconds: diagnosticCount,
     staleDurationMilliseconds: Schema.optionalKey(diagnosticCount),
+    copyMilliseconds: Schema.optionalKey(diagnosticCount),
+    activeMilliseconds: Schema.optionalKey(diagnosticCount),
+    admissionWaitMilliseconds: Schema.optionalKey(diagnosticCount),
   }),
   Schema.Struct({
     ...diagnosticBase,
