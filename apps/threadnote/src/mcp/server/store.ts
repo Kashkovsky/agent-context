@@ -3,7 +3,7 @@ import {launchOwnedHandoffSave, inspectHandoffSaveOperation} from '../../memory/
 import type {McpToolCallContext} from '../../effect/ai/mcp.js';
 import {Array as EffectArray} from 'effect';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
-import {Console, DateTime, Effect, Schema} from 'effect';
+import {Cause, DateTime, Effect, Schema} from 'effect';
 import {EffectMcpServerRegistry, EffectMcpServerAdapter, McpInput} from '../../effect/ai/mcp.js';
 import {enrichMemoryMetadataWithConfiguredLocalAi} from '../../effect/ai/enrichment.js';
 import {isInSharedNamespace, sharedTeamNameForUri} from '../../share/index.js';
@@ -400,10 +400,14 @@ export function registerStoreTool(
           !shouldEnrichForKeywordPlan(keywordPlan)
             ? scopedMetadata
             : yield* enrichMemoryMetadataWithConfiguredLocalAi(config, scopedMetadata, checkedText.value).pipe(
-                Effect.catch(error =>
-                  Console.log(
-                    `Local AI memory enrichment skipped: ${error instanceof Error ? error.message : String(error)}`,
-                  ).pipe(Effect.as(scopedMetadata)),
+                // Keywords are optional: any enrichment failure, including busy local inference admission or a
+                // model defect, keeps the write and its authored metadata.
+                Effect.catchCauseIf(
+                  cause => !Cause.hasInterrupts(cause),
+                  cause =>
+                    Effect.logWarning(
+                      `Local AI memory enrichment skipped: ${EffectString.slice(0, 300)(Cause.pretty(cause))}`,
+                    ).pipe(Effect.as(scopedMetadata)),
                 ),
               );
         const result = yield* writeDurableMemory(config, {

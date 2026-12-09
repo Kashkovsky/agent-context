@@ -1,4 +1,4 @@
-import {BackgroundInferenceAdmission} from '@threadnote/inference/background/admission';
+import {BackgroundInferenceAdmission, withForegroundBestEffort} from '@threadnote/inference/background/admission';
 import {Array as EffectArray} from 'effect';
 import * as BunStdio from '@effect/platform-bun/BunStdio';
 import {Cause, Context, Effect, Layer, Logger, Option, Schema, Sink, Stdio} from 'effect';
@@ -344,7 +344,7 @@ export class EffectMcpServerRegistry {
         const foreground = <A, E, R>(program: Effect.Effect<A, E, R>, nativeFree = false) =>
           productionLogHome === undefined
             ? program
-            : admission.withForeground(productionLogHome, program, {nativeFree});
+            : withForegroundBestEffort(admission, productionLogHome, program, {nativeFree});
         return Layer.effectDiscard(
           Effect.gen(function* () {
             const server = yield* McpServer.McpServer;

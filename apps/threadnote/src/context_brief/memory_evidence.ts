@@ -34,6 +34,7 @@ import {readRecallCodeLinks, readRecallIndexData, readRecallMemoryIdentities} fr
 import {
   deriveRecallEligibilityPolicy,
   recallCandidateIsEligible,
+  normalizeRecallProject,
   normalizeRecallProjectNames,
   type RecallEligibilityPolicy,
 } from '@threadnote/recall/eligibility';
@@ -120,6 +121,28 @@ export const contextBriefMemoryEligibility = Effect.fn('contextBrief.resolveMemo
   return contextBriefMemoryEligibilityPolicy(scope, query, {kind: 'workset', projects});
 });
 
+/**
+ * A projectless memory whose code citations all name other repositories belongs to another project; it only
+ * crowds this repository's brief. Projectless memories without citations, or citing this repository, stay.
+ */
+export function memoryCitesOnlyOtherRepositories(
+  metadata: {
+    readonly kind?: string;
+    readonly project?: string;
+    readonly codeCitations?: readonly {readonly repositoryId: string}[];
+  },
+  repositoryId: string | undefined,
+): boolean {
+  const citations = metadata.codeCitations ?? [];
+  return (
+    repositoryId !== undefined &&
+    metadata.kind !== 'preference' &&
+    normalizeRecallProject(metadata.project) === undefined &&
+    citations.length > 0 &&
+    EffectArray.every(citations, citation => citation.repositoryId !== repositoryId)
+  );
+}
+
 function projectlessOnlyRecallEligibility(policy: RecallEligibilityPolicy): RecallEligibilityPolicy {
   return policy.kind === 'candidate-policy' ? {...policy, projects: {mode: 'projectless-only'}} : policy;
 }
@@ -150,6 +173,10 @@ export const retrieveContextBriefMemoryEvidence = Effect.fn('contextBrief.retrie
     ),
     candidate => candidate.uri,
   );
+  const callerRepository =
+    plan.scope.kind === 'repository'
+      ? yield* resolveRepositoryIdentity(plan.scope.callerCwd).pipe(Effect.option)
+      : Option.none();
   const read = yield* readContextBriefMemoryCandidates(
     config,
     rankedUris,
@@ -158,6 +185,7 @@ export const retrieveContextBriefMemoryEvidence = Effect.fn('contextBrief.retrie
     plan.requireResolvableMemoryIdentity,
     allowedUriScopes,
     scopedEligibility.policy,
+    Option.getOrUndefined(Option.map(callerRepository, identity => identity.repositoryId)),
   );
   const candidates = read.candidates;
   return {
@@ -409,6 +437,7 @@ const readContextBriefMemoryCandidates = Effect.fn('contextBrief.readMemoryCandi
   requireResolvableMemoryIdentity = false,
   allowedUriScopes: readonly string[] = [contextBriefMemoryUriScope(config.user)],
   eligibility?: RecallEligibilityPolicy,
+  callerRepositoryId?: string,
 ) {
   const scopedUris = EffectArray.filter(
     rankedUris,
@@ -424,6 +453,7 @@ const readContextBriefMemoryCandidates = Effect.fn('contextBrief.readMemoryCandi
       contextBriefMemoryRecordIsEligible(record) &&
       !(record.metadata.validFrom !== undefined && Date.parse(record.metadata.validFrom) > now) &&
       !(record.metadata.validTo !== undefined && Date.parse(record.metadata.validTo) < now) &&
+      !memoryCitesOnlyOtherRepositories(record.metadata, callerRepositoryId) &&
       (eligibility === undefined ||
         recallCandidateIsEligible(eligibility, {
           ...record.metadata,

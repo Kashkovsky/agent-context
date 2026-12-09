@@ -1,6 +1,7 @@
 import {
   BackgroundInferenceAdmission,
   type BackgroundInferenceAdmissionUnavailable,
+  withForegroundBestEffort,
 } from '@threadnote/inference/background/admission';
 import {SecureRandom} from 'effect/crypto';
 import {Array as EffectArray} from 'effect';
@@ -279,7 +280,7 @@ export function withThreadnoteProcessRegistration<A, E, R>(
           baseOperation !== 'workflow-watch-collector' &&
           baseOperation !== 'recall-embedding' &&
           Option.isSome(admission)
-            ? admission.value.withForeground(home, effect)
+            ? withForegroundBestEffort(admission.value, home, effect)
             : effect;
         }),
       ),
