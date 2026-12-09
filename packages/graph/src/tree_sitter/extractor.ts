@@ -50,7 +50,7 @@ export interface TreeSitterReferenceInput {
 }
 
 export const TREE_SITTER_EXTRACTOR_POLICY_VERSION =
-  'tree-sitter-extractor-v4-unified-crlf-safe-source-spans-unique-symbol-identities';
+  'tree-sitter-extractor-v5-unified-crlf-safe-source-spans-unique-symbol-identities-sibling-declarators';
 
 type NodeSpan = (node: Node) => CodeGraphSpan;
 
