@@ -410,9 +410,16 @@ describe('workflow lineage repair', () => {
       reason: 'merged',
     });
     expect(classify(run({closed: true, lastProgressAt: daysAgo(1)}))).toEqual({status: 'eligible', reason: 'closed'});
-    // A save in flight keeps even a closed or merged run in progress; unreadable activity counts as in progress.
-    expect(classify(run({pending: true, closed: true}))).toEqual({status: 'skipped', reason: 'active'});
-    expect(classify(run({pending: true, onPrimary: true}))).toEqual({status: 'skipped', reason: 'active'});
+    // A run with a save in flight is never closed or merged; it is active only with recent activity.
+    expect(classify(run({pending: true, closed: true, lastProgressAt: daysAgo(1)}))).toEqual({
+      status: 'skipped',
+      reason: 'active',
+    });
+    expect(classify(run({pending: true, onPrimary: true, lastProgressAt: daysAgo(1)}))).toEqual({
+      status: 'skipped',
+      reason: 'active',
+    });
+    expect(classify(run({pending: true, closed: true}))).toEqual({status: 'eligible', reason: 'stale-30-days'});
     expect(classify(run({unreadable: true}))).toEqual({status: 'skipped', reason: 'active'});
     expect(classify(run({onPrimary: true}), run({lastProgressAt: daysAgo(2)}))).toEqual({
       status: 'skipped',

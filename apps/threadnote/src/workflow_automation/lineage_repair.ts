@@ -319,14 +319,14 @@ export const LINEAGE_STALE_DAYS = 14;
 const DAY = 86_400_000;
 
 /**
- * A run with a save in flight is in progress. Otherwise a run is in progress only with a live lock, unreadable
- * activity or progress within the stale window, and only while its delivery is not closed out or proven on the primary
- * branch. A family with any run in progress is skipped as `active`.
+ * A run is open while its delivery is not closed out or proven on the primary branch, or while a save is in flight
+ * (then it is never closed or merged). An open run is in progress only with a live lock, unreadable activity or
+ * progress within the stale window, so a run that stopped mid-save also becomes stale. A family with any run in
+ * progress is skipped as `active`.
  */
 export function classifyLineageFamily(runs: readonly LineageRunFacts[], now: number): LineageFamilyStatus {
   if (runs.length === 0) return {status: 'eligible', reason: 'no-native-run'};
-  if (EffectArray.some(runs, run => run.pending)) return {status: 'skipped', reason: 'active'};
-  const open = EffectArray.filter(runs, run => !run.closed && !run.onPrimary);
+  const open = EffectArray.filter(runs, run => run.pending || (!run.closed && !run.onPrimary));
   const idleDays = (run: LineageRunFacts) =>
     run.locked || run.unreadable === true
       ? 0
@@ -351,7 +351,7 @@ const readLineageRuns = Effect.fn('workflowLineage.readRuns')(function* (
   if (!ownership.complete)
     return yield* fail(`The native run registry could not be verified (${ownership.reason}). Nothing was planned.`);
   return yield* Effect.forEach(ownership.runs, run =>
-    run.pending || run.closed || run.onPrimary
+    !run.pending && (run.closed || run.onPrimary)
       ? Effect.succeed({...run, locked: false})
       : readNativeRunActivity(config, run, now).pipe(
           Effect.map(activity => ({
