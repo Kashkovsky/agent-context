@@ -141,6 +141,22 @@ for (const typed of [false, true]) {
     ]);
   });
 
+  it(`does not match a nested namespace by its relative name from another file (${mode})`, () => {
+    const nested = sourceFile('src/nested.ts', [
+      'export namespace outer { export class Deep {} }',
+      'export namespace wrap { export namespace outer { export class Deep {} } }',
+    ]);
+    const consumer = sourceFile('src/use.ts', [
+      "import * as l from './nested';",
+      'export class D extends l.outer.Deep {}',
+      'export class E extends l.wrap.outer.Deep {}',
+    ]);
+    expect(resolved([nested, consumer], undefined, typed)).toEqual([
+      'D extends outer.Deep',
+      'E extends wrap.outer.Deep',
+    ]);
+  });
+
   it(`follows a reexported namespace for qualified heritage (${mode})`, () => {
     const barrel = sourceFile('src/barrel.ts', ["export {outer} from './lib';"]);
     const consumer = sourceFile('src/use.ts', [

@@ -434,7 +434,10 @@ function referenceForLegacyEdge(
     referenceForEdge(
       edge,
       'typescript',
-      typescriptReferenceLookupTiers(edge.evidencePath, edge.targetName, 'qualified', edge.relation, arity),
+      Namespaces.withNamespaceRelativeTiers(
+        typescriptReferenceLookupTiers(edge.evidencePath, edge.targetName, 'qualified', edge.relation, arity),
+        factsByPath?.get(edge.evidencePath),
+      ),
       {arity},
     ),
   ];

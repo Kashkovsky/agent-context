@@ -3,7 +3,7 @@ import {Array as EffectArray} from 'effect';
 import * as Effect from 'effect';
 import * as EffectString from 'effect/String';
 import {typescriptQualifiedKey} from './extractor_syntax.js';
-import type {CodeGraphSymbol} from './types.js';
+import type {CodeGraphFileFacts, CodeGraphSymbol} from './types.js';
 
 interface MemberTarget {
   readonly name: string;
@@ -32,10 +32,18 @@ export function qualifyDeclarationName(
     : `${parent.qualifiedName}.${name}`;
 }
 
+const QUALIFIED_SCOPE = ':qualified:';
+const RELATIVE_SCOPE = ':namespace-relative:';
+
+/** The same-file key for a name relative to an enclosing namespace; other files never look it up. */
+function namespaceRelativeKey(qualifiedKey: string): string {
+  return Effect.pipe(qualifiedKey, EffectString.replace(QUALIFIED_SCOPE, RELATIVE_SCOPE));
+}
+
 /**
  * Code inside a namespace refers to members relative to an enclosing namespace (`X` or `b.X` inside `a` for `a.b.X`),
- * so a namespace member also gets qualified lookup keys relative to each enclosing namespace. The innermost relative
- * key is the qualified key the member had before namespace qualification.
+ * so a namespace member also gets lookup keys relative to each enclosing namespace. These keys use their own scope so
+ * that only same-file lookups see them; a namespace-import lookup from another file uses the full qualified name.
  */
 export function withNamespaceRelativeKeys(
   symbol: CodeGraphSymbol | undefined,
@@ -54,20 +62,49 @@ export function withNamespaceRelativeKeys(
   const relativeKeys = EffectArray.flatMap(namespaces, (_, index) => {
     const prefix = `${EffectArray.join(namespaces.slice(0, index + 1), '.')}.`;
     if (!Effect.pipe(symbol.qualifiedName, EffectString.startsWith(prefix))) return [];
-    const relative = typescriptQualifiedKey(
-      symbol.path,
-      Effect.pipe(symbol.qualifiedName, EffectString.slice(prefix.length)),
+    const relative = namespaceRelativeKey(
+      typescriptQualifiedKey(symbol.path, Effect.pipe(symbol.qualifiedName, EffectString.slice(prefix.length))),
     );
     return EffectArray.map(suffixes, suffix => `${relative}${suffix}`);
   });
   return {...symbol, lookupKeys: [...new Set([...lookupKeys, ...relativeKeys])]};
 }
 
-/** True when a symbol's qualified name, or a namespace-relative qualified key, is the given local name. */
+const filesWithRelativeKeys = new WeakMap<CodeGraphFileFacts, boolean>();
+
+function hasNamespaceRelativeKeys(file: CodeGraphFileFacts): boolean {
+  let known = filesWithRelativeKeys.get(file);
+  if (known === undefined) {
+    known = EffectArray.some(file.symbols, symbol =>
+      EffectArray.some(symbol.lookupKeys ?? [], key => Effect.pipe(key, EffectString.includes(RELATIVE_SCOPE))),
+    );
+    filesWithRelativeKeys.set(file, known);
+  }
+  return known;
+}
+
+/**
+ * Adds the namespace-relative keys to each same-file qualified lookup tier, so both match within one tier. Only a file
+ * that declares namespace members needs them; other files keep their tiers unchanged.
+ */
+export function withNamespaceRelativeTiers(
+  tiers: readonly (readonly string[])[],
+  file: CodeGraphFileFacts | undefined,
+): readonly (readonly string[])[] {
+  if (file === undefined || !hasNamespaceRelativeKeys(file)) return tiers;
+  return EffectArray.map(tiers, tier => [
+    ...tier,
+    ...EffectArray.flatMap(tier, key =>
+      Effect.pipe(key, EffectString.includes(QUALIFIED_SCOPE)) ? [namespaceRelativeKey(key)] : [],
+    ),
+  ]);
+}
+
+/** True when a symbol's qualified name, or one of its namespace-relative names, is the given local name. */
 export function hasLocalQualifiedName(symbol: CodeGraphSymbol, localName: string): boolean {
   return (
     symbol.qualifiedName === localName ||
-    (symbol.lookupKeys?.includes(typescriptQualifiedKey(symbol.path, localName)) ?? false)
+    (symbol.lookupKeys?.includes(namespaceRelativeKey(typescriptQualifiedKey(symbol.path, localName))) ?? false)
   );
 }
 
