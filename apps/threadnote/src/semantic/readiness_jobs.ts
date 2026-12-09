@@ -225,10 +225,12 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
   const jobs = new Map<string, Job>();
   // Saved-disk jobs for one project, language and environment share a provider session. Its update hides the
   // observation of every open document, so one preparation and its final check run at a time per session; later
-  // starts wait in the queue. The keys are the few projects of this worktree.
+  // starts wait in the queue. A key is removed with its last retained job.
   const diskSessions = new Map<string, Semaphore.Semaphore>();
+  const diskSessionKey = (source: SemanticReadinessSource) =>
+    JSON.stringify([source.project, source.language, source.environment ?? null]);
   const diskSession = (source: SemanticReadinessSource) => {
-    const key = JSON.stringify([source.project, source.language, source.environment ?? null]);
+    const key = diskSessionKey(source);
     let lock = diskSessions.get(key);
     if (!lock) diskSessions.set(key, (lock = Semaphore.makeUnsafe(1)));
     return lock;
@@ -284,6 +286,14 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
           jobs.delete(id);
         }),
       {discard: true},
+    ).pipe(
+      Effect.andThen(
+        Effect.sync(() => {
+          const retained = new Set<string>();
+          for (const job of jobs.values()) if (!job.source.buffer) retained.add(diskSessionKey(job.source));
+          for (const key of diskSessions.keys()) if (!retained.has(key)) diskSessions.delete(key);
+        }),
+      ),
     );
   const snapshot = (job: Job) =>
     Clock.monotonicTimeNanos.pipe(
