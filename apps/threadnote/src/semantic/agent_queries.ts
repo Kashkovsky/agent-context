@@ -34,6 +34,7 @@ import {
   readSemanticHostProfile,
   semanticHostProfileName,
   SemanticHostProfileFault,
+  semanticProfileGuidance,
 } from './host_profile.js';
 import {
   SemanticAgentQuery,
@@ -551,9 +552,7 @@ export const runSemanticAgentQueryWith = <ContextR = never>(
               ? 'conflict'
               : 'unavailable',
           Schema.is(SemanticHostProfileFault)(error)
-            ? 'Semantic host profile is ' +
-                error.reason +
-                '; configure an explicit private host profile and use a standalone runtime. Structural graph and memory remain available.'
+            ? semanticProfileGuidance(error)
             : Schema.is(LspFault)(error)
               ? error.code === 'timeout'
                 ? 'Semantic query deadline expired'

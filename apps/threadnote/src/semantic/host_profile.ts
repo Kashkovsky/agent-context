@@ -121,6 +121,30 @@ export class SemanticHostProfileFault extends Schema.TaggedError<
   writerReason: Schema.optionalKey(Native.RuntimeWriterFault.fields.reason),
 }) {}
 
+// Short agent forms of the long operator `actions` in doctor.ts.
+export const semanticSetupHint = 'run `threadnote semantic setup --yes` from the root of this worktree';
+export const semanticDoctorHint =
+  'Run `threadnote semantic doctor` with version:1 JSON and this worktree root as callerCwd';
+const profileGuidance = {
+  missing: `No semantic profile for this worktree. Each Git worktree needs its own setup. For TypeScript, ${semanticSetupHint}`,
+  disabled: `Semantic analysis is disabled for this worktree. To turn it on, ${semanticSetupHint}`,
+  // The compiled-runtime check also reports `incompatible` when the caller is not the installed standalone binary.
+  incompatible: `The semantic profile of this worktree or this threadnote binary is incompatible. Use the installed threadnote command. ${semanticDoctorHint}`,
+  invalid: `The semantic profile of this worktree is not valid. ${semanticDoctorHint}`,
+  untrusted: `Threadnote cannot prove that the semantic profile of this worktree is private. ${semanticDoctorHint}`,
+  'unsupported-platform':
+    'Semantic analysis is not available on this platform. Structural graph and memory stay available',
+  indeterminate: `An earlier semantic setup did not finish. ${semanticDoctorHint} before you run setup again`,
+} as const satisfies Record<SemanticHostProfileFault['reason'], string>;
+
+/** Short agent guidance for a profile refusal: it names the next command, never a path or a value. */
+export const semanticProfileGuidance = (error: unknown) =>
+  !Schema.is(SemanticHostProfileFault)(error)
+    ? `Threadnote cannot read the semantic profile of this worktree. ${semanticDoctorHint}`
+    : error.writerReason === 'private-storage'
+      ? 'Another account can access the Threadnote data home. Run `threadnote install` to restrict it to its owner'
+      : profileGuidance[error.reason];
+
 export const semanticHostProfileName = (config: Pick<RuntimeConfig, 'account' | 'user'>, worktree: string) =>
   sha256HexSync(JSON.stringify([config.account, config.user, worktree])) + '.json';
 

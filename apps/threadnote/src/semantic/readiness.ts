@@ -8,18 +8,35 @@ import {
   SemanticReadinessResult,
   type SemanticEndpointReadiness,
 } from './agent_query_protocol.js';
-import {readOptionalSemanticHostProfile, readSemanticHostProfile, semanticHostProfileName} from './host_profile.js';
+import {
+  readOptionalSemanticHostProfile,
+  readSemanticHostProfile,
+  semanticDoctorHint,
+  SemanticHostProfileFault,
+  semanticHostProfileName,
+  semanticProfileGuidance,
+  semanticSetupHint,
+} from './host_profile.js';
 import {SemanticLanguage} from './provider.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {LspFault} from './lsp_transport.js';
 import {semanticHostSelection, semanticSetupGap} from './host_catalog.js';
 import {relativeFileBase, resolveProjectPath, resolveWorktreeRoot} from './worktree_root.js';
 
-const unavailable = (): SemanticReadinessResult => ({
-  version: 1,
-  status: 'unavailable',
-  reason: 'Readiness requires the current protected profile and standalone coordinator; inspect semantic setup',
-});
+const unavailable = (reason: string): SemanticReadinessResult => ({version: 1, status: 'unavailable', reason});
+const hostUnavailable = unavailable(`Semantic readiness failed on this host. ${semanticDoctorHint}`);
+const coordinatorUnavailable = unavailable(
+  `The standalone semantic coordinator is not available or refused readiness. ${semanticDoctorHint}`,
+);
+const runtimeUnavailable = unavailable(
+  'Semantic analysis needs the installed standalone threadnote binary. Use the installed threadnote command',
+);
+const noProvider = (language: SemanticLanguage) =>
+  unavailable(
+    semanticHostSelection[language].provider === 'typescript-native'
+      ? `The semantic profile of this worktree has no TypeScript provider. To add it, ${semanticSetupHint}`
+      : `The semantic profile of this worktree has no ${language} provider. Structural graph and memory stay available`,
+  );
 /** CLI and MCP share host-derived identity; no public request can supply a provider command, witness or job budget. */
 export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(function* (
   host: Pick<SemanticAgentQueryHost, 'runtimeIdentity' | 'connect'>,
@@ -69,17 +86,24 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
     (request.language !== 'java' || !(yield* readOptionalSemanticHostProfile(config, worktree))?.profile.catalog.java)
   )
     return {version: 1, status: 'unavailable', reason: setupGap} satisfies SemanticReadinessResult;
-  const selected = yield* readSemanticHostProfile(config, worktree);
-  const runtimeIdentity = yield* host.runtimeIdentity;
+  const read = yield* readSemanticHostProfile(config, worktree).pipe(Effect.result);
+  if (read._tag === 'Failure') {
+    const guidance = semanticProfileGuidance(read.failure);
+    return unavailable(guidance);
+  }
+  const selected = read.success;
+  const identity = yield* host.runtimeIdentity.pipe(Effect.result);
+  // The compiled-runtime check refuses a source or replaced binary with a profile fault; other faults are host I/O.
+  if (identity._tag === 'Failure')
+    return Schema.is(SemanticHostProfileFault)(identity.failure) ? runtimeUnavailable : hostUnavailable;
+  const runtimeIdentity = identity.success;
   const principal = EffectString.slice(0, -5)(semanticHostProfileName(config, worktree));
   const scope = {worktree, profile: selected.digest, principal};
   let body: SemanticEndpointReadiness;
   if (request.action === 'start') {
-    if (
-      !Schema.is(SemanticLanguage)(request.language) ||
-      !selected.profile.catalog[semanticHostSelection[request.language].slot]
-    )
-      return unavailable();
+    if (!Schema.is(SemanticLanguage)(request.language))
+      return unavailable('Semantic analysis does not support this language');
+    if (!selected.profile.catalog[semanticHostSelection[request.language].slot]) return noProvider(request.language);
     const projectPath = yield* resolveProjectPath(root, cwd, request.project);
     const file = EffectString.startsWith('file:')(request.file)
       ? yield* Effect.try({try: () => new URL(request.file), catch: () => LspFault.make({code: 'protocol'})}).pipe(
@@ -117,16 +141,19 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
       ...(request.environment === undefined ? {} : {environment: request.environment}),
     };
   } else body = {...scope, action: request.action, job: request.job};
-  const endpoint = yield* host.connect({
-    enabled: true,
-    dataHome: selected.home,
-    worktree,
-    runtimeIdentity,
-    ...selected.profile.catalog,
-  });
-  const result = yield* Schema.decodeUnknownEffect(SemanticReadinessResult)(
-    yield* endpoint.request({operation: 'agent-readiness', request: body}),
-  );
+  const connected = yield* host
+    .connect({enabled: true, dataHome: selected.home, worktree, runtimeIdentity, ...selected.profile.catalog})
+    .pipe(
+      Effect.flatMap(endpoint =>
+        endpoint.request({operation: 'agent-readiness', request: body}).pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(SemanticReadinessResult)),
+          Effect.map(result => ({endpoint, result})),
+        ),
+      ),
+      Effect.result,
+    );
+  if (connected._tag === 'Failure') return coordinatorUnavailable;
+  const {endpoint, result} = connected.success;
   const closing = yield* readSemanticHostProfile(config, worktree).pipe(Effect.result);
   if (closing._tag === 'Failure' || closing.success.digest !== selected.digest) {
     if (request.action === 'start' && result.status === 'ok' && result.job)
@@ -142,4 +169,4 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
   return result;
 });
 export const runSemanticReadiness = (config: RuntimeConfig, input: unknown) =>
-  runSemanticReadinessWith(semanticAgentQueryHost, config, input).pipe(Effect.orElseSucceed(unavailable));
+  runSemanticReadinessWith(semanticAgentQueryHost, config, input).pipe(Effect.orElseSucceed(() => hostUnavailable));
