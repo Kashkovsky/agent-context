@@ -117,9 +117,9 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
   if (!path.isAbsolute(request.callerCwd))
     return result('invalid-request', 'callerCwd must be an absolute worktree root');
   const execute = Effect.gen(function* () {
-    const root = yield* resolveWorktreeRoot(request.callerCwd);
-    if ((yield* fs.stat(root)).type !== 'Directory')
+    if ((yield* fs.stat(yield* fs.realPath(request.callerCwd))).type !== 'Directory')
       return result('invalid-request', 'callerCwd must identify a worktree directory');
+    const root = yield* resolveWorktreeRoot(request.callerCwd);
     const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
     // Setup without a profile selects the compiler bundled with this release for TypeScript.
     const bundled =

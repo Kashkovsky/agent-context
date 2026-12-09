@@ -53,7 +53,7 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
   // A missing path is a request error, not a setup fault: report it before the profile or coordinator is read.
   const existing = (target: string) => fs.realPath(target).pipe(Effect.option, Effect.map(Option.getOrUndefined));
   const cwd = yield* existing(request.callerCwd);
-  if (cwd === undefined)
+  if (cwd === undefined || (yield* fs.stat(cwd).pipe(Effect.orElseSucceed(() => undefined)))?.type !== 'Directory')
     return {
       version: 1,
       status: 'invalid-request',
