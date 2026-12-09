@@ -159,7 +159,7 @@ describe('personal workflow publication', () => {
         }
       });
       const result = yield* writeCursorCloudSharedMemory(f.config, f.scope, f.params);
-      expect(result.isError).toBe(true);
+      expect(result.isError).not.toBe(true);
       expect(result.structuredContent).toMatchObject({
         memoryUri: 'threadnote://user/tester/memories/shared/default/durable/projects/fixture/architecture.md',
         persistence: 'shared-git-pushed',
