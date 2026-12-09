@@ -381,6 +381,9 @@ describe('native task actions', () => {
           validationRef,
           String(watchCard.deliveryRef),
           openPr.url,
+          undefined,
+          // The delivery result names the PR as `pr`; passing it back must select the same canonical route.
+          {pr: openPr.url},
         );
         // The workflow-bound watch replaces the standalone one, so the session is woken once per PR event.
         expect(watch.result).toMatchObject({
@@ -777,6 +780,21 @@ describe('native task actions', () => {
         expect(watch.spawnCount()).toBe(2);
         return;
       }
+      const mismatchedPr = yield* attemptSimulatedTaskWatch(
+        f,
+        'native-run',
+        'one',
+        validationRef,
+        String(watchCard.deliveryRef),
+        openPr.url,
+        undefined,
+        Effect.void,
+        {pr: 'https://github.com/other-owner/other-repo/pull/99'},
+      );
+      expect(mismatchedPr.result).toMatchObject({ok: false, failure: {code: 'watch-pr-mismatch'}});
+      expect(mismatchedPr.collectorSpawns).toBe(0);
+      expect(mismatchedPr.startedWatch).toBeUndefined();
+      expect(yield* f.fs.readFileString(f.statePath())).toBe(beforeOpen);
       const forgedStart = yield* attemptSimulatedTaskWatch(
         f,
         'native-run',
