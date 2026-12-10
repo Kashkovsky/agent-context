@@ -437,7 +437,7 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
     );
     return;
   }
-  if (ready.semantic !== undefined) yield* Console.log(`Semantic vectors: ${ready.semantic.state}`);
+  if (ready.semantic !== undefined) yield* Console.log(formatSemanticVectors(ready.semantic));
   if (current !== undefined) {
     yield* Console.log(`Repository: ${identity.displayName}`);
     yield* Console.log(`Database: ${layout.databasePath}`);
@@ -919,6 +919,17 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
   );
   if (summary.semantic !== undefined) yield* Console.log(`Semantic vectors: ${summary.semantic.state}`);
 });
+
+/** One bounded line: progress and the last claim renewal make a stalled embedding build visible. */
+export function formatSemanticVectors(semantic: NonNullable<CodeGraphStatus['semantic']>): string {
+  const progress =
+    semantic.completedSymbols !== undefined && semantic.totalSymbols !== undefined
+      ? ` ${semantic.completedSymbols}/${semantic.totalSymbols} symbols`
+      : '';
+  const at =
+    semantic.lastProgressAt === undefined ? '' : `, last progress ${new Date(semantic.lastProgressAt).toISOString()}`;
+  return `Semantic vectors: ${semantic.state}${progress}${progress ? at : ''}`;
+}
 
 export const runCodeGraphWorksetPrepare = Effect.fn('codeGraph.command.worksetPrepare')(function* (
   config: RuntimeConfig,

@@ -637,7 +637,7 @@ effectIt.effect(
 );
 
 effectIt.effect(
-  'times out a real isolated model child, records a durable failure, and releases its process',
+  'defers a timed out model child for a smaller batch without spending an attempt, and releases its process',
   () =>
     run(
       Effect.gen(function* () {
@@ -647,12 +647,13 @@ effectIt.effect(
         yield* seed(home, 2);
         yield* fs.writeFileString(`${home}/hang-model`, '');
         expect((yield* host(home)).code).toBe(0);
-        yield* until(lanes(home).pipe(Effect.map(rows => rows[0]?.attempt === 1)));
+        yield* until(lanes(home).pipe(Effect.map(rows => rows[0]?.reason === 'embedding-request-overrun')));
         const [lane] = yield* lanes(home);
-        expect(lane).toMatchObject({state: 'deferred', attempt: 1});
+        // A request above one input may still shrink, so the overrun is a retry and not a failure attempt.
+        expect(lane).toMatchObject({state: 'deferred', attempt: 0, reason: 'embedding-request-overrun'});
         expect(lane.notBefore).toBeGreaterThan(0);
         const spawned = EffectArray.filter(yield* events(home), record => record.event === 'model-spawn');
-        expect(spawned).toHaveLength(1);
+        expect(spawned.length).toBeGreaterThanOrEqual(1);
         yield* until(Effect.sync(() => EffectArray.every(spawned, child => !system.isProcessRunning(child.childPid!))));
       }),
     ),

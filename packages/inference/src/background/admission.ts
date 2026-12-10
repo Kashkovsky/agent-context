@@ -572,6 +572,8 @@ export const makeBackgroundInferenceAdmission = Effect.gen(function* () {
       );
       return new Set(EffectArray.filter(observed, (token): token is string => token !== undefined));
     });
+  // One admitted turn is bounded by its batch deadline, so its requests share the first request's capacity sample.
+  let sampledTurnToken: string | undefined;
   const service: BackgroundInferenceAdmissionShape = {
     withExecution: (authority, program) =>
       Effect.acquireUseRelease(
@@ -580,13 +582,14 @@ export const makeBackgroundInferenceAdmission = Effect.gen(function* () {
           const parent = authority.owner;
           if (!parent.startIdentity || !system.isProcessRunning(parent.processId)) return yield* executionDeferred();
           const capacityMode = authority.capacityMode === 'spare-cpu-v2';
-          if (capacityMode) {
+          if (capacityMode && sampledTurnToken !== parent.token) {
             const before = yield* observeCpuSample;
             if (!before) return yield* executionDeferred();
             yield* Effect.sleep(SAMPLE_MINIMUM_MILLISECONDS);
             const capacity = classifyBackgroundCpuCapacity(before, yield* observeCpuSample);
             if (capacity.state !== 'idle' || capacity.spareCpus < BACKGROUND_INFERENCE_THREADS + 1)
               return yield* executionDeferred();
+            sampledTurnToken = parent.token;
           }
           const probe =
             parent.identityKind === 'canonical'

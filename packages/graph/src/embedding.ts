@@ -14,6 +14,7 @@ import {
   readCodeGraphGenerationProgress,
   releaseCodeGraphGenerationClaim,
   selectCodeGraphPredecessorGeneration,
+  CODE_GRAPH_GENERATION_LEASE_MILLISECONDS,
   type CodeGraphGenerationProgress,
 } from './vector/generation.js';
 import {inspectVectorPageStorageSql} from './vector/retirement/inspection.js';
@@ -153,7 +154,12 @@ export type CodeGraphEmbeddingSymbolSource = readonly CodeGraphSymbol[] | CodeGr
 
 export type CodeGraphEmbeddingCheck =
   | {readonly modelId: string; readonly reused: number; readonly state: 'ready'}
-  | {readonly reason: string; readonly state: 'stale' | 'unavailable'};
+  | {
+      readonly reason: string;
+      readonly state: 'stale' | 'unavailable';
+      /** Metadata-only observation of an unfinished generation for the selected snapshot and model. */
+      readonly building?: {readonly completed: number; readonly total?: number; readonly lastProgressAt?: number};
+    };
 
 /** Loads symbols by id from the queried snapshot so stale-generation vectors can be fingerprint-checked. */
 export type CodeGraphVectorSymbolResolver = (
@@ -304,7 +310,41 @@ const checkGraphVectors = Effect.fn('codeGraph.checkVectors')(function* (input: 
         active.template_version !== graphEmbeddingTemplateVersion(selected.manifest) ||
         active.dimensions !== selected.manifest.dimensions
       ) {
-        return {reason: 'Code graph vectors do not match the ready snapshot.', state: 'stale'} as const;
+        const building = yield* sql.unsafe<{
+          readonly embedded: number;
+          readonly reused: number;
+          readonly count: number;
+          readonly expires_at: number;
+        }>(
+          `SELECT progress.embedded, progress.reused, generation.count, progress.expires_at
+               FROM vector_generations AS generation
+               JOIN vector_generation_progress AS progress ON progress.generation = generation.generation
+               WHERE generation.snapshot_id = ? AND generation.model_id = ? AND generation.model_sha256 = ?
+                 AND generation.template_version = ? AND generation.state = 'building'
+               ORDER BY generation.created_at DESC LIMIT 1`,
+          [
+            input.snapshotId,
+            selected.manifest.id,
+            selected.manifest.sha256,
+            graphEmbeddingTemplateVersion(selected.manifest),
+          ],
+        );
+        const row = building[0];
+        return {
+          reason: 'Code graph vectors do not match the ready snapshot.',
+          state: 'stale',
+          ...(row
+            ? {
+                building: {
+                  completed: Number(row.embedded) + Number(row.reused),
+                  ...(Number(row.count) > 0 ? {total: Number(row.count)} : {}),
+                  ...(Number(row.expires_at) > CODE_GRAPH_GENERATION_LEASE_MILLISECONDS
+                    ? {lastProgressAt: Number(row.expires_at) - CODE_GRAPH_GENERATION_LEASE_MILLISECONDS}
+                    : {}),
+                },
+              }
+            : {}),
+        } as const;
       }
       if (input.metadataOnly) {
         const currentSelection = yield* readModelSelection(input.threadnoteHome);
@@ -333,6 +373,8 @@ export const executeCodeGraphVectorGeneration = Effect.fn('codeGraph.executeVect
   readonly maximumInferenceSymbolsPerStep?: number;
   readonly maximumRawSymbolsPerStep?: number;
   readonly inferenceBatchSize?: number;
+  /** Epoch milliseconds. No step starts when the slowest step so far would not finish before it. */
+  readonly turnDeadlineMilliseconds?: number;
   readonly embeddingContextPoolSize?: 1 | 2 | 4 | 8;
   readonly ownerToken?: string;
   readonly abandonedOwnerToken?: string;
@@ -546,6 +588,14 @@ export const executeCodeGraphVectorGeneration = Effect.fn('codeGraph.executeVect
       return yield* Effect.gen(function* () {
         let progress = initialProgress;
         const total = yield* embeddingSymbolCount(input.symbols);
+        // A building generation records its eligible total so status can show progress without a symbol scan.
+        if (initialGeneration.state !== 'ready' && initialGeneration.count !== total)
+          yield* lock(
+            sql.unsafe("UPDATE vector_generations SET count = ? WHERE generation = ? AND state = 'building'", [
+              total,
+              generation,
+            ]),
+          );
         let steps = 0;
         const maximumSteps = Math.max(1, Math.floor(input.maximumSteps ?? Number.POSITIVE_INFINITY));
         const stepInferenceLimit = Math.max(
@@ -560,8 +610,40 @@ export const executeCodeGraphVectorGeneration = Effect.fn('codeGraph.executeVect
           1,
           Math.min(VECTOR_PAGE_SIZE, Math.floor(input.maximumRawSymbolsPerStep ?? VECTOR_PAGE_SIZE)),
         );
+        const checkpointed = (): {
+          readonly embedded: number;
+          readonly reused: number;
+          readonly generation: string;
+          readonly ownerToken: string;
+          readonly modelId: string;
+          readonly ready: false;
+          readonly state: 'checkpointed';
+          readonly reason: string;
+        } => ({
+          embedded: progress.embedded,
+          reused: progress.reused,
+          generation,
+          ownerToken,
+          modelId: selected.manifest.id,
+          ready: false,
+          state: 'checkpointed' as const,
+          reason: 'Code graph vector generation checkpointed.',
+        });
+        let slowestStepMilliseconds = 0;
+        let stepStartedAt = 0;
+        // A reuse probe is one forced single-symbol step; one that no copy follows is not repeated.
+        let probedReuse = false;
+        let reuseProbeFailed = false;
         if (initialGeneration.state !== 'ready') {
           for (;;) {
+            if (input.turnDeadlineMilliseconds !== undefined) {
+              const now = yield* Clock.currentTimeMillis;
+              if (steps > 0) {
+                slowestStepMilliseconds = Math.max(slowestStepMilliseconds, now - stepStartedAt);
+                if (now + slowestStepMilliseconds > input.turnDeadlineMilliseconds) return checkpointed();
+              }
+              stepStartedAt = now;
+            }
             yield* validate;
             progress = yield* lock(requireCodeGraphGenerationClaim(sql, generation, ownerToken));
             const cursor: CodeGraphSymbolCursor | undefined = progress.cursor ? JSON.parse(progress.cursor) : undefined;
@@ -609,6 +691,8 @@ export const executeCodeGraphVectorGeneration = Effect.fn('codeGraph.executeVect
                 ),
               );
               if (copied.consumed > 0) {
+                probedReuse = false;
+                reuseProbeFailed = false;
                 progress = copied.progress;
                 yield* input.onProgress?.({
                   completed: progress.embedded + progress.reused,
@@ -620,22 +704,15 @@ export const executeCodeGraphVectorGeneration = Effect.fn('codeGraph.executeVect
                 }) ?? Effect.void;
                 steps++;
                 if (copied.consumed === rawPage.length && rawPage.length < rawPageSize) break;
-                if (steps >= maximumSteps)
-                  return {
-                    embedded: progress.embedded,
-                    reused: progress.reused,
-                    generation,
-                    ownerToken,
-                    modelId: selected.manifest.id,
-                    ready: false,
-                    state: 'checkpointed' as const,
-                    reason: 'Code graph vector generation checkpointed.',
-                  };
+                if (steps >= maximumSteps) return checkpointed();
                 continue;
               }
               // The first missing input is inferred only after the copy transaction has ended.
               // Only a reusable source can hold the later symbols; without one, infer the whole page.
-              forcedPrefix = copied.candidates > 0 && rawPage.length > 1;
+              // Force one only after real reuse hits: a generation that never reused would crawl one symbol per step.
+              reuseProbeFailed ||= probedReuse;
+              forcedPrefix = copied.candidates > 0 && rawPage.length > 1 && progress.reused > 0 && !reuseProbeFailed;
+              probedReuse = forcedPrefix;
               if (forcedPrefix) rawPage = rawPage.slice(0, 1);
             }
             let projectedPage = EffectArray.map(selectGraphEmbeddingSymbols(rawPage), symbol =>
@@ -758,17 +835,7 @@ export const executeCodeGraphVectorGeneration = Effect.fn('codeGraph.executeVect
             }) ?? Effect.void;
             steps += 1;
             if (!truncated && rawPage.length < rawPageSize) break;
-            if (steps >= maximumSteps)
-              return {
-                embedded: progress.embedded,
-                reused: progress.reused,
-                generation,
-                ownerToken,
-                modelId: selected.manifest.id,
-                ready: false,
-                state: 'checkpointed' as const,
-                reason: 'Code graph vector generation checkpointed.',
-              };
+            if (steps >= maximumSteps) return checkpointed();
           }
           yield* protect(2, 4096, lock(completeCodeGraphGeneration(sql, generation, ownerToken, total)));
         }

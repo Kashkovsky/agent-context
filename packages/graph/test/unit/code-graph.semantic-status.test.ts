@@ -161,6 +161,17 @@ effectIt.layer(citationPlatformLayer)(it => {
       };
       yield* demand('building', {active});
       expect(yield* observe()).toMatchObject({state: 'embedding', attempt: 0});
+      const progress = {
+        reason: 'Code graph vectors do not match the ready snapshot.',
+        state: 'stale',
+        building: {completed: 5, total: 9, lastProgressAt: 777},
+      } as const;
+      expect(yield* observe(progress)).toMatchObject({
+        state: 'embedding',
+        completedSymbols: 5,
+        totalSymbols: 9,
+        lastProgressAt: 777,
+      });
       yield* demand('building', {active: {...active, expiresAt: 0}});
       expect(yield* observe()).toMatchObject({state: 'deferred', reason: 'worker-lease-expired'});
     }),
