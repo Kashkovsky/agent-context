@@ -824,6 +824,44 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
       ),
     30000,
   );
+  effectIt.effect(
+    'follows HEAD through a packed-refs file over 4 MiB and names a refused file',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const repo = yield* gitRepo('semantic-packed-');
+        yield* repo.git('add', '-A');
+        yield* repo.git('commit', '-qm', 'first');
+        const oid = EffectString.trim((yield* repo.git('rev-parse', 'HEAD')).stdout);
+        const head = EffectString.trim((yield* repo.git('symbolic-ref', 'HEAD')).stdout);
+        const tags = EffectArray.join(
+          EffectArray.makeBy(90_000, index => `${oid} refs/tags/t${index}\n`),
+          '',
+        );
+        const pack = (value: string) =>
+          fs.writeFileString(repo.file('.git/packed-refs'), `# pack-refs with: sorted\n${tags}${value} ${head}\n`);
+        const loose = yield* semanticTypeScriptProjectDigest(repo.root);
+        yield* pack(oid);
+        yield* fs.remove(repo.file(`.git/${head}`));
+        expect(yield* semanticTypeScriptProjectDigest(repo.root)).toBe(loose);
+        yield* pack(EffectString.repeat(40)('1'));
+        expect(yield* semanticTypeScriptProjectDigest(repo.root)).not.toBe(loose);
+        yield* fs.writeFileString(repo.file('.git/packed-refs'), EffectString.repeat(1024 * 1024)('0'));
+        expect(yield* semanticTypeScriptProjectDigest(repo.root).pipe(Effect.flip)).toMatchObject({
+          preparationDiagnostic: {reason: 'git-metadata-invalid', relativePath: '.git/packed-refs'},
+        });
+        yield* fs.truncate(repo.file('.git/packed-refs'), 512 * 1024 * 1024 + 1);
+        expect(yield* semanticTypeScriptProjectDigest(repo.root).pipe(Effect.flip)).toMatchObject({
+          code: 'capacity',
+          preparationDiagnostic: {reason: 'file-too-large', relativePath: '.git/packed-refs'},
+        });
+      }).pipe(
+        // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+        Effect.provide(gitIo),
+        TestClock.withLive,
+      ),
+    30000,
+  );
   effectIt.effect('reads project configuration and Git metadata without an unbounded text read', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -835,8 +873,11 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
       const wrapped = {...fs, readFileString: () => Effect.die('Unbounded text read')};
       const digest = yield* semanticTreeDigest(root, true).pipe(Effect.provideService(FileSystem.FileSystem, wrapped));
       expect(digest).toMatch(/^[a-f0-9]{64}$/u);
-      yield* fs.writeFileString(path.join(root, 'tsconfig.json'), EffectString.repeat(1024 * 1024 + 1)(' '));
-      expect(yield* semanticTreeDigest(root, true).pipe(Effect.flip)).toMatchObject({code: 'capacity'});
+      yield* fs.truncate(path.join(root, 'tsconfig.json'), 16 * 1024 * 1024 + 1);
+      expect(yield* semanticTreeDigest(root, true).pipe(Effect.flip)).toMatchObject({
+        code: 'capacity',
+        preparationDiagnostic: {reason: 'file-too-large', relativePath: 'tsconfig.json'},
+      });
     }).pipe(
       // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Narrow filesystem test entrypoint.
       Effect.provide(coordinatorIo),

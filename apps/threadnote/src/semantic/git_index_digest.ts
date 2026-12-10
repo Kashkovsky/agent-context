@@ -1,6 +1,6 @@
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
-import {Effect, FileSystem, Option, Path, Predicate, Semaphore} from 'effect';
+import {Effect, FileSystem, Option, Path, Predicate, Schema, Semaphore} from 'effect';
 import {
   runtimeLstat,
   runtimeReadBoundedStableRegularFile,
@@ -10,7 +10,7 @@ import {
 import {fromPromiseInterruptibleAwaiting} from '@threadnote/platform/errors';
 import {runCommandEffect} from '@threadnote/platform/command';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {LspFault} from './lsp_transport.js';
+import {LspFault, PreparationRelativePath, type ProjectPreparationDiagnostic} from './lsp_transport.js';
 
 const mebibyte = 1024 * 1024;
 /** Fixed digest bounds. Repository requests cannot choose or widen them. */
@@ -27,8 +27,9 @@ export const digestLimits = {
   sharedReadBytes: mebibyte,
   /** Git output buffers: `rev-parse`/`config` text, `ls-files -s --debug`, `ls-files --others`, and `check-attr`. */
   smallGitOutputBytes: 64 * 1024,
-  indexListingBytes: 128 * mebibyte,
+  indexListingBytes: 512 * mebibyte,
   untrackedListingBytes: 16 * mebibyte,
+  ignoredListingBytes: 64 * mebibyte,
   attributeOutputBytes: 128 * mebibyte,
   /** Git child time limit and the number of concurrent stat or read workers. */
   gitTimeoutMs: 10_000,
@@ -38,11 +39,26 @@ export const digestLimits = {
 export interface DigestBudget {
   totalBytes: number;
 }
-/** Adds one file to the budget; capacity when the budget is spent. */
-export const chargeBudget = (budget: DigestBudget, size: number, maximumBytes: number) =>
+/** A project-basis refusal. The path is repository-relative; one that does not fit the schema is left out. */
+export const basisFault = (
+  code: LspFault['code'],
+  reason: ProjectPreparationDiagnostic['reason'],
+  relativePath?: string,
+) =>
+  LspFault.make({
+    code,
+    preparationDiagnostic: {
+      reason,
+      relativePath: Schema.is(PreparationRelativePath)(relativePath) ? relativePath : undefined,
+    },
+  });
+/** Adds one file to the budget; capacity, naming the file that passed it, when the budget is spent. */
+export const chargeBudget = (budget: DigestBudget, size: number, maximumBytes: number, relative: string) =>
   Effect.suspend(() => {
     budget.totalBytes += size;
-    return budget.totalBytes > maximumBytes ? Effect.fail(LspFault.make({code: 'capacity'})) : Effect.void;
+    return budget.totalBytes > maximumBytes
+      ? Effect.fail(basisFault('capacity', 'byte-total-over-limit', relative))
+      : Effect.void;
   });
 
 /**
@@ -59,10 +75,10 @@ export const gitOutput = (root: string, args: readonly string[], maxOutputBytes:
     Effect.map(result => (result.exitCode === 0 ? Option.some(result.stdout) : Option.none<string>())),
     Effect.catchTags({
       CommandSpawnFailed: () => Effect.succeedNone,
-      CommandTimedOut: () => LspFault.make({code: 'timeout'}),
-      CommandOutputLimitExceeded: () => LspFault.make({code: 'capacity'}),
-      CommandFailed: () => LspFault.make({code: 'rejected'}),
-      CommandCleanupUnconfirmed: () => LspFault.make({code: 'rejected'}),
+      CommandTimedOut: () => basisFault('timeout', 'git-timeout'),
+      CommandOutputLimitExceeded: () => basisFault('capacity', 'git-output-over-limit'),
+      CommandFailed: () => basisFault('rejected', 'git-failed'),
+      CommandCleanupUnconfirmed: () => basisFault('rejected', 'git-failed'),
     }),
   );
 
@@ -80,7 +96,7 @@ interface GitIndexEntry {
 }
 /** CE_VALID (assume-unchanged), CE_INTENT_TO_ADD and CE_SKIP_WORKTREE: Git does not keep stat data current for these. */
 const untrustedIndexFlags = 0x8000 | 0x2000_0000 | 0x4000_0000;
-const maximumIndexEntries = 500_000;
+const maximumIndexEntries = 1_500_000;
 /** One tracked file read directly; a larger file has no reviewed TypeScript use. */
 const maximumTrackedFileBytes = digestLimits.sdkFileBytes;
 /** Above this a tracked file streams one at a time and always takes the content form. */
@@ -156,7 +172,7 @@ interface DirectPath {
 }
 const worktreeMode = (info: RuntimeBigIntStats) =>
   info.isSymbolicLink() ? '120000' : info.isFile() ? ((info.mode & 0o100n) === 0n ? '100644' : '100755') : undefined;
-const optionalLstat = (file: string) =>
+const optionalLstat = (file: string, relative?: string) =>
   fromPromiseInterruptibleAwaiting(
     () =>
       runtimeLstat(file).then(Option.some, (cause: unknown) => {
@@ -164,7 +180,7 @@ const optionalLstat = (file: string) =>
           return Option.none<RuntimeBigIntStats>();
         throw cause;
       }),
-    () => LspFault.make({code: 'rejected'}),
+    () => basisFault('rejected', 'unreadable', relative),
   );
 const sameIndexFile = (left: Option.Option<RuntimeBigIntStats>, right: Option.Option<RuntimeBigIntStats>) =>
   Option.isNone(left) || Option.isNone(right)
@@ -243,7 +259,7 @@ export const gitIndexEntries = Effect.fn('semantic.gitIndexEntries')(function* (
   if (Option.isNone(listed) || EffectString.includes(replacementCharacter)(listed.value)) return none;
   const tracked = parseGitIndex(listed.value);
   if (Option.isNone(tracked)) return none;
-  if (tracked.value.size > maximumIndexEntries) return yield* LspFault.make({code: 'capacity'});
+  if (tracked.value.size > maximumIndexEntries) return yield* basisFault('capacity', 'file-count-over-limit');
   const others = yield* gitOutput(
     canonical,
     ['ls-files', '-z', '--others', '--exclude-standard'],
@@ -254,14 +270,14 @@ export const gitIndexEntries = Effect.fn('semantic.gitIndexEntries')(function* (
   // A nested repository is listed as a directory; the walk refuses or hashes it by its own rules.
   if (EffectArray.some(untracked, relative => EffectString.endsWith('/')(relative) || unsafeRelative(relative)))
     return none;
-  if (untracked.length > digestLimits.walkFiles) return yield* LspFault.make({code: 'capacity'});
+  if (untracked.length > digestLimits.walkFiles) return yield* basisFault('capacity', 'file-count-over-limit');
   const indexMtimeNs = Option.isSome(indexBefore) ? indexBefore.value.mtimeNs : 0n;
   const entries: [string, string][] = [];
   const direct: DirectPath[] = [];
   const classify = (relative: string, entry: GitIndexEntry | undefined) =>
     Effect.gen(function* () {
       const file = path.join(canonical, relative);
-      const info = yield* optionalLstat(file);
+      const info = yield* optionalLstat(file, relative);
       // An untracked path that vanished after listing was not part of the tree at digest time.
       if (Option.isNone(info)) {
         if (entry !== undefined) entries.push([relative, 'missing']);
@@ -270,7 +286,7 @@ export const gitIndexEntries = Effect.fn('semantic.gitIndexEntries')(function* (
       const mode = worktreeMode(info.value);
       if (mode === undefined) {
         // A tracked path that is now a directory or special file; its new files are listed as untracked.
-        if (entry === undefined) return yield* LspFault.make({code: 'rejected'});
+        if (entry === undefined) return yield* basisFault('rejected', 'unsupported-file-type', relative);
         entries.push([relative, 'missing']);
         return;
       }
@@ -292,19 +308,21 @@ export const gitIndexEntries = Effect.fn('semantic.gitIndexEntries')(function* (
     if (item.mode === '120000') continue;
     const size = Number(item.info.size);
     if (item.entry === undefined) {
-      if (size > digestLimits.fileBytes) return yield* LspFault.make({code: 'capacity'});
-      yield* chargeBudget(untrackedBudget, size, digestLimits.totalBytes);
-    } else if (size > maximumTrackedFileBytes) return yield* LspFault.make({code: 'capacity'});
+      if (size > digestLimits.fileBytes) return yield* basisFault('capacity', 'file-too-large', item.relative);
+      yield* chargeBudget(untrackedBudget, size, digestLimits.totalBytes, item.relative);
+    } else if (size > maximumTrackedFileBytes) return yield* basisFault('capacity', 'file-too-large', item.relative);
     directBytes += size;
   }
   if (direct.length > maximumDirectFiles || directBytes > maximumDirectBytes)
-    return yield* LspFault.make({code: 'capacity'});
+    return yield* basisFault('capacity', 'direct-read-over-limit');
   /** Directly hashed paths whose raw blob ID may stand for them, once Git conversion is excluded. */
   const candidates = new Map<string, {readonly identity: string; readonly content: string}>();
   const largeReads = yield* Semaphore.make(1);
   const digestSymlink = (item: DirectPath, size: bigint) =>
     Effect.gen(function* () {
-      const text = yield* fs.readLink(item.file).pipe(Effect.mapError(() => LspFault.make({code: 'rejected'})));
+      const text = yield* fs
+        .readLink(item.file)
+        .pipe(Effect.mapError(() => basisFault('rejected', 'unreadable', item.relative)));
       const oid = gitBlobId(new TextEncoder().encode(text));
       // Git never converts symlink text.
       entries.push([
@@ -321,7 +339,7 @@ export const gitIndexEntries = Effect.fn('semantic.gitIndexEntries')(function* (
         const hash = yield* largeReads.withPermit(
           fromPromiseInterruptibleAwaiting(
             signal => runtimeSha256BoundedStableRegularFile(item.file, bytesSize, signal),
-            () => LspFault.make({code: 'rejected'}),
+            () => basisFault('rejected', 'unreadable', item.relative),
           ),
         );
         entries.push([item.relative, `${item.mode} content:${hash} ${size}`]);
@@ -330,7 +348,7 @@ export const gitIndexEntries = Effect.fn('semantic.gitIndexEntries')(function* (
       // The stable read rejects a file whose stat changed since it was classified.
       const read = fromPromiseInterruptibleAwaiting(
         () => runtimeReadBoundedStableRegularFile(item.file, bytesSize, item.info),
-        () => LspFault.make({code: 'rejected'}),
+        () => basisFault('rejected', 'unreadable', item.relative),
       ).pipe(Effect.map(bytes => ({oid: gitBlobId(bytes), sha256: sha256HexSync(bytes)})));
       // Files over 1 MB are read and hashed one at a time, so concurrent reads stay small.
       const {oid, sha256} = yield* bytesSize > digestLimits.sharedReadBytes ? largeReads.withPermit(read) : read;
@@ -349,6 +367,7 @@ export const gitIndexEntries = Effect.fn('semantic.gitIndexEntries')(function* (
   const converted = yield* convertedPaths(canonical, [...candidates.keys()].sort());
   for (const [relative, candidate] of candidates)
     entries.push([relative, converted.has(relative) ? candidate.content : candidate.identity]);
-  if (!sameIndexFile(indexBefore, yield* optionalLstat(indexFile))) return yield* LspFault.make({code: 'rejected'});
+  if (!sameIndexFile(indexBefore, yield* optionalLstat(indexFile)))
+    return yield* basisFault('rejected', 'file-changed', '.git/index');
   return Option.some(entries);
 });
