@@ -42,11 +42,10 @@ import {
 const hash = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
 const scopeId = Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9._-]{0,127}$/u));
 /**
- * Normalized share remote: the team identity that is the same on every machine.
- * Printable ASCII keeps the ref encodable; a normalized remote never keeps `@`,
- * so an `@` means a malformed remote that could carry credentials into the ref.
+ * Hash of the normalized share remote: the team identity that is the same on every machine. A hash keeps the remote
+ * URL, which can be a local path, out of the shared root and the ref.
  */
-const remoteId = Schema.String.check(Schema.isPattern(/^[!-?A-~]{1,256}$/u));
+const remoteId = hash;
 const reference = Schema.Struct({
   uri: Schema.String.check(Schema.isPattern(/^threadnote:\/\/[^\s]+$/u), Schema.isMaxLength(4096)),
   memoryId: Schema.String.check(Schema.isPattern(/^tn_[A-Za-z0-9_-]{1,128}$/u)),
@@ -87,8 +86,8 @@ const rootPages = Schema.Array(Schema.Struct({reference, contentHash: hash})).ch
   Schema.isMaxLength(64),
 );
 /**
- * Root v1 binds the publisher's local team name. Root v2 binds the normalized
- * share remote, because a local team name differs per machine and can be renamed.
+ * Root v1 binds the publisher's local team name. Root v2 binds a hash of the
+ * normalized share remote, because a local team name differs per machine and can be renamed.
  */
 export const PortablePlanRootSchema = Schema.Union([
   Schema.Struct({
@@ -117,9 +116,9 @@ export type PortablePlanRef = typeof PortablePlanRefSchema.Type;
 /** The share scope that a recipient must match: a v1 team label or a v2 remote identity. */
 export type PortablePlanScope = {readonly team: string} | {readonly remote: string};
 
-/** Case-insensitive normalized remote, without credentials or a `.git` suffix. */
+/** Hash of the case-insensitive normalized remote, without credentials or a `.git` suffix. */
 export function portablePlanRemoteIdentity(remote: string): string {
-  return pipe(normalizeGitRemoteUrl(remote), EffectString.toLowerCase);
+  return sha256HexSync(pipe(normalizeGitRemoteUrl(remote), EffectString.toLowerCase));
 }
 
 /** undefined: not an authoring artifact; null: an authoring root or job, which no recipient can read. */
@@ -426,14 +425,14 @@ export const publishPortablePlanPayload = Effect.fn('workflowAutomation.publishP
   const {payload} = decodePortablePlanPayload(input);
   const team = yield* resolveTeam(config, teamName);
   assertShareTeamWritable(team, 'publish portable plans');
-  const remote = portablePlanRemoteIdentity(team.config.remote);
-  if (!Schema.is(remoteId)(remote))
+  if (normalizeGitRemoteUrl(team.config.remote) === '')
     return yield* fail('portable-plan-scope', 'The shared team has no usable remote identity.');
+  const remote = portablePlanRemoteIdentity(team.config.remote);
   const pages = encodePortablePlanPages(payload);
   const payloadHash = sha256HexSync(stableJson(payload));
   const sharedPlanRef = encodePortablePlanRef({version: 2, remote, project: payload.project, payloadHash});
   if (sharedPlanRef.length > MAX_REF_LENGTH)
-    return yield* fail('portable-plan-oversized', 'The shared team remote is too long for a portable plan reference.');
+    return yield* fail('portable-plan-oversized', 'The portable plan reference is too long.');
   const privacy = applyScrubber(stableJson(payload), {redact: false});
   if (privacy.blocker || privacy.redactions.length)
     return yield* fail('portable-plan-private', 'The plan contains material that cannot be shared.');

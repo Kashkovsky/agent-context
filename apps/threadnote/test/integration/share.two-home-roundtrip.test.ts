@@ -24,6 +24,7 @@ import {
   encodePortablePlanRef,
   publishPortablePlanPayload,
   readPortablePlanPayload,
+  portablePlanRemoteIdentity,
 } from '../../src/workflow_automation/portable_plan.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
@@ -276,6 +277,9 @@ describe('share two-home round trip', () => {
     const planDirectory = `durable/projects/threadnote/portable-plans/${pin.payloadHash}`;
     const remoteRoot = await readFile(join(publisher.worktree, planDirectory, 'root-v2.md'), 'utf8');
     if (pin.version !== 2) throw new Error('Expected a v2 reference.');
+    // A path remote stays private: the shared root and the ref carry only its hash.
+    expect(pin.remote).toBe(portablePlanRemoteIdentity(remote));
+    expect(remoteRoot).not.toContain(remote);
     const labelRoot = Effect.pipe(
       remoteRoot,
       EffectString.replace(`"remote":${JSON.stringify(pin.remote)},"version":2`, '"team":"publisher-team","version":1'),
@@ -308,7 +312,7 @@ describe('share two-home round trip', () => {
       runEffect(
         readPortablePlanPayload(
           subscriber.config,
-          encodePortablePlanRef({...pin, remote: 'example.com/other-share'}),
+          encodePortablePlanRef({...pin, remote: portablePlanRemoteIdentity('example.com/other-share')}),
           'threadnote',
         ),
       ),
