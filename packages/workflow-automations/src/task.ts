@@ -25,7 +25,8 @@ export const NativeBranchBindingsSchema = Schema.Record(
 export const NativeTaskStartRequestSchema = Schema.Union([
   Schema.Struct({
     callerCwd: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096)),
-    featureName: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+    /** Omitted: the run named by taskRef, or else the intent, names the task. */
+    featureName: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
     graphProject: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
     installationTarget: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))),
     taskRef: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096))),

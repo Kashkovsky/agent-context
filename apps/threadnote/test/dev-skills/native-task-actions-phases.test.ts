@@ -785,7 +785,7 @@ describe('native task actions', () => {
       }).pipe(Effect.result);
       expect(invalidFinish).toMatchObject({failure: {code: 'invalid-closeout-proposal'}});
       if (invalidFinish._tag === 'Failure') {
-        expect(String(object(invalidFinish.failure).message)).toContain('decisions, scenarios, behaviorVerification');
+        expect(String(object(invalidFinish.failure).message)).toContain('decisions, scenarios');
         expect(String(object(invalidFinish.failure).message)).not.toContain('unknown');
       }
       expect(yield* f.fs.readFileString(f.statePath())).toBe(beforeInvalidFinish);

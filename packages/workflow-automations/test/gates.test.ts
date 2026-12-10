@@ -81,6 +81,19 @@ describe('dev-cycle gate decisions', () => {
     expect(next.cli).toContain("--caller-cwd '/space <snapshotRef> suffix' --snapshot-ref 'reference;value'");
     expect(next.arguments).toMatchObject({...scope, snapshotRef: 'reference;value'});
   });
+  it('renders the compact plan review JSON for the CLI with literal placeholders', () => {
+    const next = nativeNext.compactPlanReview({runId: 'run-1', callerCwd: '/checkout'}, 'intent-1', 'doc-1');
+    expect(next.cli).toBe(
+      'threadnote workflow-automation task-action compact-confirm --run-id run-1 --caller-cwd /checkout --intent-hash intent-1 ' +
+        `--review '{"documentHash":"doc-1","outcome":"<outcome>","blockingIssueCount":<blockingIssueCount>}'`,
+    );
+    expect(next.arguments).toEqual({
+      runId: 'run-1',
+      callerCwd: '/checkout',
+      presentedIntentHash: 'intent-1',
+      review: {documentHash: 'doc-1', outcome: '<outcome>', blockingIssueCount: '<blockingIssueCount>'},
+    });
+  });
 });
 
 describe('audited waiver records', () => {

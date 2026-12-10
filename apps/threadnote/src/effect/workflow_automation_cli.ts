@@ -217,7 +217,7 @@ export function makeWorkflowAutomationCommand(withRuntime: CliRuntimeRunner) {
             };
             return yield* runNativeTaskStart(config, {
               callerCwd: fields.callerCwd,
-              featureName: fields.featureName,
+              ...(fields.featureName === undefined ? {} : {featureName: fields.featureName}),
               ...(fields.installationTarget === undefined ? {} : {installationTarget: fields.installationTarget}),
               ...(fields.taskRef === undefined ? {} : {taskRef: fields.taskRef}),
               ...(fields.graphProject === undefined ? {} : {graphProject: fields.graphProject}),

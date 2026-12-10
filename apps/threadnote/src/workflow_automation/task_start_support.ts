@@ -3,7 +3,7 @@ import * as EffectRecord from 'effect/Record';
 import {NativeCompactIntentSchema, type NativeCompactIntent} from '@threadnote/workflow-automations/authoring';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {stableJson} from '../workflow_memory/protocol.js';
-import {nativeNextCommand} from '@threadnote/workflow-automations/gates';
+import {nativeNext, nativeNextCommand} from '@threadnote/workflow-automations/gates';
 import {NativeBranchBindingsSchema, NativeTaskStartRequestSchema} from '@threadnote/workflow-automations/task';
 
 export const decodeStoredBindings = (value: unknown) =>
@@ -56,6 +56,40 @@ export const withConfirmArguments = <A extends object>(
     next,
   };
 };
+export const nativeCompactPlanReviewInstruction =
+  'Get an independent review of the plan document. Then call workflow_task_compact_confirm again with only review.documentHash, review.outcome and review.blockingIssueCount.';
+
+const blockerCode = (blocker: unknown) => (Predicate.isObject(blocker) && 'code' in blocker ? blocker.code : undefined);
+
+/**
+ * The compact confirm result when the saved plan is not ready. The review instruction and next command appear only
+ * when a readiness blocker is `review-required` and the saved document has a hash to review.
+ */
+export const nativeCompactAwaitingReview = (
+  scope: {readonly runId: string; readonly callerCwd: string},
+  intentHash: string,
+  saved: Readonly<Record<string, unknown>>,
+  confirmation: Record<string, unknown>,
+) => {
+  const blockers = EffectArray.isArray(saved.readinessBlockers) ? saved.readinessBlockers : [];
+  const reviewRequired = EffectArray.some(blockers, blocker => blockerCode(blocker) === 'review-required');
+  const documentHash = typeof saved.documentHash === 'string' ? saved.documentHash : undefined;
+  return {
+    status: 'awaiting-review' as const,
+    intentHash,
+    ...(reviewRequired && documentHash !== undefined
+      ? {
+          instruction: nativeCompactPlanReviewInstruction,
+          next: nativeNext.compactPlanReview(scope, intentHash, documentHash),
+        }
+      : {}),
+    root: saved.root,
+    blockers,
+    confirmation,
+    actorIdentity: 'caller-asserted; not independently verified by this local command boundary',
+  };
+};
+
 const compactIntentFields = NativeCompactIntentSchema.fields;
 const fieldShape = (field: string) =>
   field === 'eligibility'
@@ -123,12 +157,34 @@ export const nativeTaskStartShapeMessage = (input: unknown) => {
   if (!missing.length)
     return 'Provide a feature name, absolute checkout path, bounded compact intent, and an optional installed target or task reference.';
   const resume = !shared && EffectArray.contains(fields, 'taskRef');
-  return `${label} ${resume ? 'resume' : 'start'} requires ${EffectArray.join(missing, ', ')}.${resume ? ' A resume repeats the original featureName and intent with the taskRef.' : ''}`;
+  return `${label} ${resume ? 'resume' : 'start'} requires ${EffectArray.join(missing, ', ')}.${resume ? ' A resume repeats the original intent with the taskRef.' : ''}`;
 };
 
-/** A saved compact plan document repeats exactly this business intent. */
-export const compactIntentMatchesDocument = (intent: NativeCompactIntent, value: unknown): boolean => {
-  if (!Predicate.isObject(value) || value.kind !== 'plan' || !Predicate.isObject(value.compactOrigin)) return false;
+/**
+ * The move rule: a file listed in newPaths that already exists is an edit, so it goes to the end of affectedPaths.
+ */
+export const placeNewPaths = (intent: NativeCompactIntent, isExisting: (path: string) => boolean) => {
+  const moved = EffectArray.dedupe(EffectArray.filter(intent.newPaths ?? [], isExisting));
+  if (moved.length === 0) return {intent, moved};
+  const {newPaths = [], ...rest} = intent;
+  const absent = EffectArray.filter(newPaths, path => !moved.includes(path));
+  const affectedPaths = [
+    ...intent.affectedPaths,
+    ...EffectArray.filter(moved, path => !intent.affectedPaths.includes(path)),
+  ];
+  const placed: NativeCompactIntent = {...rest, affectedPaths, ...(absent.length ? {newPaths: absent} : {})};
+  return {intent: placed, moved};
+};
+
+/** The start result field that reports moved paths. */
+export const movedPathFields = (moved: readonly string[]) => (moved.length === 0 ? {} : {movedToAffectedPaths: moved});
+
+/**
+ * A saved compact plan document repeats exactly this business intent, or returns undefined. Saved newPaths tell which
+ * supplied ones the start moved, so no filesystem read decides a resume: a file that the change created exists too.
+ */
+export const compactIntentDocumentMatch = (intent: NativeCompactIntent, value: unknown) => {
+  if (!Predicate.isObject(value) || value.kind !== 'plan' || !Predicate.isObject(value.compactOrigin)) return;
   const phases = value.phases;
   const current = value.current;
   const target = value.target;
@@ -143,17 +199,19 @@ export const compactIntentMatchesDocument = (intent: NativeCompactIntent, value:
     requirements.length !== 1 ||
     !Predicate.isObject(requirements[0])
   )
-    return false;
+    return;
   const phase = phases[0];
   const acceptance = phase.acceptance;
-  return (
+  const newPaths = phase.newPaths ?? [];
+  if (!EffectArray.isArray(newPaths)) return;
+  const placed = placeNewPaths(intent, path => !newPaths.includes(path));
+  const matches =
     value.title === intent.title &&
     current.summary === intent.currentBehavior &&
     target.summary === intent.desiredChange &&
     requirements[0].behavior === intent.desiredChange &&
-    EffectArray.isArray(phase.affectedPaths) &&
-    stableJson(phase.affectedPaths) === stableJson(intent.affectedPaths) &&
-    stableJson(phase.newPaths ?? []) === stableJson(intent.newPaths ?? []) &&
+    stableJson(phase.affectedPaths) === stableJson(placed.intent.affectedPaths) &&
+    stableJson(newPaths) === stableJson(placed.intent.newPaths ?? []) &&
     EffectArray.isArray(acceptance) &&
     acceptance.length === 1 &&
     Predicate.isObject(acceptance[0]) &&
@@ -163,8 +221,8 @@ export const compactIntentMatchesDocument = (intent: NativeCompactIntent, value:
     value.review.required === intent.review.required &&
     value.review.reason === intent.review.reason &&
     value.compactOrigin.eligibilityRationale === intent.eligibilityRationale &&
-    intent.eligibility.status === 'eligible'
-  );
+    intent.eligibility.status === 'eligible';
+  return matches ? movedPathFields(placed.moved) : undefined;
 };
 
 export const busyStartCodes = ['admission-busy', 'memory-busy'];
@@ -174,6 +232,6 @@ export const withBusyStartGuidance = (error: WorkflowAutomationError) =>
   busyStartCodes.includes(error.code)
     ? WorkflowAutomationError.make({
         ...error,
-        message: `${error.message} Retry workflow_task_start with the same featureName and the same intent; it continues from where this start stopped.`,
+        message: `${error.message} Retry workflow_task_start with the same arguments; it continues from where this start stopped.`,
       })
     : error;

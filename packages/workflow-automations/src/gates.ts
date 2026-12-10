@@ -266,6 +266,28 @@ export const nativeNext = {
         userResponse: nativeNextPlaceholder('userResponse'),
       },
     ),
+  /** The compact plan review is a second compact-confirm that carries only `review`. */
+  compactPlanReview: (scope: NativeNextScope, presentedIntentHash: string, documentHash: string) => {
+    const review = {
+      documentHash,
+      outcome: nativeNextPlaceholder('outcome'),
+      blockingIssueCount: nativeNextPlaceholder('blockingIssueCount'),
+    };
+    return nativeNextCommand(
+      'workflow_task_compact_confirm',
+      'compact-confirm',
+      {
+        command: 'task-action compact-confirm',
+        // A placeholder object has no JSON form, so the CLI JSON carries literal `<outcome>` and `<blockingIssueCount>` text.
+        flags: {
+          ...scope,
+          intentHash: presentedIntentHash,
+          review: `{"documentHash":${JSON.stringify(documentHash)},"outcome":"<outcome>","blockingIssueCount":<blockingIssueCount>}`,
+        },
+      },
+      {...scope, presentedIntentHash, review},
+    );
+  },
   reopen: (scope: NativeNextScope, phaseId: string) =>
     nativeControlNext(scope, 'reopen', {phaseId, reason: nativeNextPlaceholder('reason')}),
   waive: (scope: NativeNextScope, gate: NativeWaivableGateId) =>

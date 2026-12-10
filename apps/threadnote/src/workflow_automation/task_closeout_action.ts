@@ -14,6 +14,7 @@ import {decodeJournal} from './closeout_request_schema.js';
 import {readNativeCloseoutJournal} from './closeout_store.js';
 import {
   CurrentNativeCloseoutMerge,
+  fetchMissingNativeReceiptCommits,
   hasCanonicalNativeMergeProof,
   verifyNativeMergedPhaseHead,
 } from './cycle_delivery.js';
@@ -280,6 +281,7 @@ export const runNativeTaskFinish = (
           }
         }
         if (
+          validationInput.decisions.length > 0 &&
           !sameIds(
             EffectArray.map(proposed.decisions, item => item.id),
             EffectArray.map(validationInput.decisions, item => item.id),
@@ -293,7 +295,7 @@ export const runNativeTaskFinish = (
           )
         )
           mismatches.push('scenarios');
-        if ((state.plan.spec === undefined) !== (proposed.behaviorVerification === undefined))
+        if (state.plan.spec !== undefined && proposed.behaviorVerification === undefined)
           mismatches.push('behaviorVerification');
         if (mismatches.length > 0)
           return yield* fail(
@@ -329,8 +331,10 @@ export const runNativeTaskFinish = (
             return yield* fail('finish-scope', `Phase ${planPhase.id} needs a canonical PR delivery receipt.`);
           if (hasCanonicalNativeMergeProof(receipt)) {
             // Existing guarded terminal receipts already passed delivery verification.
-            if (!receipt.mergedSource && receipt.watch?.state === 'terminal')
+            if (!receipt.mergedSource && receipt.watch?.state === 'terminal') {
+              yield* fetchMissingNativeReceiptCommits(checkout, receipt, [receipt.headSha, receipt.watch.headSha]);
               yield* verifyNativeMergedPhaseHead(checkout, receipt.headSha, receipt.watch.headSha);
+            }
             continue;
           }
           // Preserve the exact cycle hash of a legacy admission. The finish worker rechecks its merged receipt.

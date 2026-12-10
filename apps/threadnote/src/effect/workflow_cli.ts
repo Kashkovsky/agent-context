@@ -367,7 +367,7 @@ export function makeNativeTaskStartCommand<E, R>(
     'task-start',
     {
       callerCwd: requiredString('caller-cwd', 'Absolute checkout path for this task'),
-      featureName: optionalString('feature-name', 'Stable feature name used to resume a compact task'),
+      featureName: optionalString('feature-name', 'Task name; derived from the task reference or intent when omitted'),
       installationTarget: requiredString(
         'installation-target',
         'Installed Threadnote host target verified on start or resume',
@@ -385,7 +385,7 @@ export function makeNativeTaskStartCommand<E, R>(
       affectedPaths: repeatedString('affected-path', 'Existing repository-relative source path; repeat for each path'),
       newPaths: repeatedString(
         'new-path',
-        'Repository-relative file the change creates; must not exist yet; repeatable',
+        'Repository-relative file the change creates; a tracked one counts as affected; repeatable',
       ),
       acceptanceCriterion: optionalString('acceptance', 'Acceptance criterion'),
       verification: optionalString('verification', 'How the acceptance criterion will be verified'),
