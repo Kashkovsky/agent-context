@@ -231,6 +231,24 @@ export const resolveCodeGraphScopeRoute = Effect.fn('codeGraph.resolveScopeRoute
   });
 });
 
+/**
+ * True only when no configured project, with or without a graph block, belongs to the caller's repository.
+ * Such a repository routes by cwd alone, so a memory project name there is only a label. Errors give false.
+ */
+export const callerRepositoryIsUnconfigured = Effect.fn('codeGraph.callerRepositoryIsUnconfigured')(function* (
+  manifestPath: string,
+  cwd: string,
+) {
+  return yield* Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    if (!(yield* fs.exists(manifestPath))) return true;
+    const raw = yield* fs.readFileString(manifestPath);
+    const manifest = yield* Effect.try(() => parseSeedManifest(raw, manifestPath));
+    const path = yield* Path.Path;
+    return (yield* projectsInCallerRepository(manifest.projects, path.resolve(cwd))).length === 0;
+  }).pipe(Effect.orElseSucceed(() => false));
+});
+
 export interface CodeGraphResolvedRefreshRoute {
   readonly manifestPath: string;
   readonly manifestRevision: string;
