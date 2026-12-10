@@ -236,6 +236,34 @@ describe('production log writer', () => {
     ).pipe(provideTestLayer(ApplicationLayer)),
   );
 
+  effectIt.effect('logs a result-derived failure label and falls back for unsafe ones', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const {fs, home, path} = yield* ownedTestHome('mcp-result-label');
+        for (const label of ['remember_context.write-rejected', 'not a label'])
+          yield* withProductionLogging(
+            home,
+            {
+              component: 'mcp',
+              operation: 'remember_context',
+              reportedFailure: result => result.isError,
+              reportedFailureType: 'McpToolError',
+              reportedFailureTypeOf: () => label,
+            },
+            Effect.succeed({isError: true}),
+          );
+        const finished = EffectArray.filter(
+          parseEntries(yield* fs.readFileString(productionLogPath(path, home))),
+          entry => entry.event === 'invocation.finished',
+        );
+        expect(EffectArray.map(finished, entry => entry.errorType)).toEqual([
+          'remember_context.write-rejected',
+          'McpToolError',
+        ]);
+      }),
+    ).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
   effectIt.effect('records a rejected phase as unavailable without charging unrelated elapsed work', () =>
     Effect.gen(function* () {
       const {fs, home, path} = yield* ownedTestHome('unavailable-phase');

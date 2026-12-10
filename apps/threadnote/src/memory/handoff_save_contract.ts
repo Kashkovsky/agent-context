@@ -49,6 +49,19 @@ export const handoffSaveStageSchema = Schema.Literals([
   'failed',
   'not-started',
 ]);
+/** Stable reasons a save can end in `failed`; the message is bounded, content-free tool or worker text. */
+export const HANDOFF_SAVE_FAILURE_CODES = [
+  'write-rejected',
+  'canonical-unverified',
+  'lexical-unverified',
+  'worker-error',
+] as const;
+export const HANDOFF_SAVE_FAILURE_MESSAGE_CHARACTERS = 300;
+export const handoffSaveFailureSchema = Schema.Struct({
+  code: Schema.Literals(HANDOFF_SAVE_FAILURE_CODES),
+  message: Schema.String.check(Schema.isMaxLength(HANDOFF_SAVE_FAILURE_MESSAGE_CHARACTERS)),
+});
+export type HandoffSaveFailure = typeof handoffSaveFailureSchema.Type;
 export const handoffSaveResponseSchema = Schema.Struct({
   content: Schema.Array(
     Schema.Struct({type: Schema.Literal('text'), text: Schema.String.check(Schema.isMaxLength(8192))}),
@@ -88,6 +101,7 @@ export const handoffSaveReceiptSchema = Schema.Struct({
   ),
   lexicalGeneration: Schema.optionalKey(Schema.String),
   response: Schema.optionalKey(handoffSaveResponseSchema),
+  failure: Schema.optionalKey(handoffSaveFailureSchema),
   result: Schema.optionalKey(Schema.Struct({memoryUri: Schema.String, replacementCleanupPending: Schema.Boolean})),
 }).check(
   Schema.makeFilter(value =>
@@ -100,6 +114,10 @@ export const handoffSaveReceiptSchema = Schema.Struct({
   ),
 );
 export type HandoffSaveReceipt = typeof handoffSaveReceiptSchema.Type;
+/** A failed save is definite and safe to resubmit only while no canonical write could have started. */
+export const handoffSaveRetrySafe = (
+  value: Pick<HandoffSaveReceipt, 'stage' | 'possiblyApplied' | 'canonicalObserved'>,
+) => value.stage === 'failed' && !value.possiblyApplied && !value.canonicalObserved;
 /** Child-only observer. No observer changes the normal synchronous write contract. */
 export const CurrentHandoffSaveObserver = Context.Reference<
   | {
