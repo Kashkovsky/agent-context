@@ -103,7 +103,7 @@ export interface SemanticStartupControl {
   readonly cleanup: (disposition: 'drained' | 'unknown') => void;
   readonly cleanupUnknown: () => boolean;
   readonly initializationFailure?: (code: LspFault['code']) => void;
-  readonly preparationFailure?: (code: LspFault['code']) => void;
+  readonly preparationFailure?: (fault: LspFault) => void;
 }
 /** A retained session owns the native callback; each authenticated attach binds its current startup observer. */
 export function makeSemanticStartupBinding(initial?: SemanticStartupControl) {
@@ -134,7 +134,7 @@ export function makeSemanticStartupBinding(initial?: SemanticStartupControl) {
         }
         // The value-free fault code tells the caller which bounded project check refused startup.
         const error = Cause.findErrorOption(cause);
-        if (Option.isSome(error) && Schema.is(LspFault)(error.value)) control?.preparationFailure?.(error.value.code);
+        if (Option.isSome(error) && Schema.is(LspFault)(error.value)) control?.preparationFailure?.(error.value);
       }),
     pythonInitializationFailed: (error: unknown) =>
       Effect.sync(() => {
@@ -173,6 +173,10 @@ export const semanticReadinessObservationCurrent = (
     ? observationKey(current) === observationKey(prepared)
     : current.projectEpoch >= prepared.projectEpoch &&
       observationKey({...current, projectEpoch: prepared.projectEpoch}) === observationKey(prepared));
+const preparationFailureFields = (fault: LspFault) => ({
+  preparationFailureCode: fault.code,
+  ...(fault.preparationDiagnostic === undefined ? {} : {preparationDiagnostic: fault.preparationDiagnostic}),
+});
 const terminal = (job: Job) => ['ready', 'failed', 'cancelled', 'stale'].includes(job.progress.state);
 const refusal = (): SemanticReadinessResult => ({
   version: 1,
@@ -398,7 +402,7 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
             adopted = true;
             let shared = false;
             let initializationFailureCode: LspFault['code'] | undefined;
-            let preparationFailureCode: LspFault['code'] | undefined;
+            let preparationFault: LspFault | undefined;
             const control: SemanticStartupControl = {
               deadline,
               remaining: readDeadlineRemaining(workDeadline),
@@ -422,8 +426,8 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
               initializationFailure: code => {
                 if (job.progress.stage === 'initializing') initializationFailureCode ??= code;
               },
-              preparationFailure: code => {
-                if (job.progress.stage === 'preparing-project') preparationFailureCode ??= code;
+              preparationFailure: fault => {
+                if (job.progress.stage === 'preparing-project') preparationFault ??= fault;
               },
             };
             const work = Effect.gen(function* () {
@@ -499,8 +503,8 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
                             ...(!deadlineExpired &&
                             !sourceChanged &&
                             job.progress.stage === 'preparing-project' &&
-                            preparationFailureCode
-                              ? {preparationFailureCode}
+                            preparationFault
+                              ? preparationFailureFields(preparationFault)
                               : {}),
                           }
                         : {}),
@@ -715,7 +719,7 @@ export const runSemanticVerificationWorker = Effect.fn('semantic.verificationWor
   const runtimeVersion = arguments_.includes('--runtime-version');
   const configurationOnly = arguments_.includes('--configuration-only');
   const candidateDigest = sha256HexSync(JSON.stringify([id, candidate]));
-  let configurationFault: LspFault['code'] | undefined;
+  let configurationFault: LspFault | undefined;
   const configurationDigest = Effect.gen(function* () {
     const path = yield* Path.Path;
     const worktree = yield* path.fromFileUrl(new URL(bootstrap.worktree));
@@ -723,7 +727,7 @@ export const runSemanticVerificationWorker = Effect.fn('semantic.verificationWor
   }).pipe(
     Effect.tapError(error =>
       Effect.sync(() => {
-        if (Schema.is(LspFault)(error)) configurationFault = error.code;
+        if (Schema.is(LspFault)(error)) configurationFault = error;
       }),
     ),
   );
@@ -732,9 +736,14 @@ export const runSemanticVerificationWorker = Effect.fn('semantic.verificationWor
       Effect.catch(error =>
         configurationFault === undefined
           ? Effect.fail(error)
-          : Console.log(JSON.stringify({version: 1, provider: id, fault: configurationFault})).pipe(
-              Effect.as(undefined),
-            ),
+          : Console.log(
+              JSON.stringify({
+                version: 1,
+                provider: id,
+                fault: configurationFault.code,
+                diagnostic: configurationFault.preparationDiagnostic,
+              }),
+            ).pipe(Effect.as(undefined)),
       ),
     );
   let digest = candidateDigest;
@@ -834,7 +843,10 @@ export const runSemanticSelectedVerification = Effect.fn('semantic.selectedVerif
     Schema.fromJsonString(Schema.Union([SemanticVerificationReply, SemanticVerificationFaultReply])),
     {onExcessProperty: 'error'},
   )(stdout);
-  if ('fault' in reply) return yield* LspFault.make({code: reply.provider === id ? reply.fault : 'rejected'});
+  if ('fault' in reply)
+    return yield* reply.provider === id
+      ? LspFault.make({code: reply.fault, preparationDiagnostic: reply.diagnostic})
+      : LspFault.make({code: 'rejected'});
   if (
     reply.provider !== id ||
     reply.candidate !== expected ||

@@ -10,7 +10,7 @@ import {
 import {fromPromiseInterruptibleAwaiting} from '@threadnote/platform/errors';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {parse as parseJsonc, type ParseError} from 'jsonc-parser';
-import {LspFault} from './lsp_transport.js';
+import {LspFault, PreparationRelativePath, type ProjectPreparationDiagnostic} from './lsp_transport.js';
 import {
   chargeBudget,
   digestLimits,
@@ -44,6 +44,17 @@ export const boundedFileDigest = Effect.fn('semantic.boundedFileDigest')(functio
     '',
   );
 });
+/** A `prerequisite` refusal with a bounded reason; the path is the refused entry's, relative to the root. */
+const refusal = (path: Path.Path, canonical: string, file: string, reason: ProjectPreparationDiagnostic['reason']) => {
+  const relativePath = EffectString.replaceAll(path.sep, '/')(path.relative(canonical, file));
+  return LspFault.make({
+    code: 'prerequisite',
+    preparationDiagnostic: {
+      reason,
+      relativePath: Schema.is(PreparationRelativePath)(relativePath) ? relativePath : undefined,
+    },
+  });
+};
 /**
  * Shared bounded validation; only extends backedges classify configuration resolution.
  * Plugins are refused only when `refusePlugins` is set, for the selected project's closure.
@@ -56,6 +67,8 @@ const configurationValidator = Effect.fn('semantic.configurationValidator')(func
   const path = yield* Path.Path;
   const configurations = new Set<string>();
   const extensionsByFile = new Map<string, string[]>();
+  const refuse = (file: string, reason: ProjectPreparationDiagnostic['reason']) =>
+    refusal(path, canonical, file, reason);
   const validateConfiguration = (file: string): Effect.Effect<void, unknown> =>
     Effect.gen(function* () {
       if (configurations.has(file)) return;
@@ -64,14 +77,14 @@ const configurationValidator = Effect.fn('semantic.configurationValidator')(func
         !EffectString.startsWith(canonical + path.sep)(file) ||
         (yield* fs.realPath(file)) !== file
       )
-        return yield* LspFault.make({code: 'prerequisite'});
+        return yield* refuse(file, 'configuration-not-canonical');
       configurations.add(file);
       const resolvedExtensions: string[] = [];
       extensionsByFile.set(file, resolvedExtensions);
       if (Number((yield* fs.stat(file)).size) > 1024 * 1024) return yield* LspFault.make({code: 'capacity'});
       const errors: ParseError[] = [];
       const raw: unknown = parseJsonc(yield* readBoundedText(file, 1024 * 1024), errors, {allowTrailingComma: true});
-      if (errors.length) return yield* LspFault.make({code: 'prerequisite'});
+      if (errors.length) return yield* refuse(file, 'configuration-invalid');
       const configuration = yield* Schema.decodeUnknownEffect(
         Schema.Struct({
           compilerOptions: Schema.optional(
@@ -82,9 +95,9 @@ const configurationValidator = Effect.fn('semantic.configurationValidator')(func
           extends: Schema.optional(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
           references: Schema.optional(Schema.Array(Schema.Struct({path: Schema.String}))),
         }),
-      )(raw).pipe(Effect.mapError(() => LspFault.make({code: 'prerequisite'})));
+      )(raw).pipe(Effect.mapError(() => refuse(file, 'configuration-invalid')));
       if (refusePlugins && (configuration.compilerOptions?.plugins?.length ?? 0) > 0)
-        return yield* LspFault.make({code: 'prerequisite'});
+        return yield* refuse(file, 'configuration-plugins');
       const extensions =
         typeof configuration.extends === 'string' ? [configuration.extends] : (configuration.extends ?? []);
       for (const base of extensions) {
@@ -94,16 +107,16 @@ const configurationValidator = Effect.fn('semantic.configurationValidator')(func
         else
           resolved = yield* Effect.try({
             try: () => Bun.resolveSync(base, path.dirname(file)),
-            catch: () => LspFault.make({code: 'prerequisite'}),
+            catch: () => refuse(file, 'configuration-unresolved-extends'),
           });
-        if (!EffectString.endsWith('.json')(resolved)) return yield* LspFault.make({code: 'prerequisite'});
+        if (!EffectString.endsWith('.json')(resolved)) return yield* refuse(file, 'configuration-unresolved-extends');
         resolvedExtensions.push(resolved);
         yield* validateConfiguration(resolved);
       }
       for (const reference of configuration.references ?? []) {
         const resolved = path.resolve(path.dirname(file), reference.path);
         if (!EffectString.startsWith(canonical + path.sep)(resolved) || (yield* fs.realPath(resolved)) !== resolved)
-          return yield* LspFault.make({code: 'prerequisite'});
+          return yield* refuse(file, 'configuration-reference-outside');
         yield* validateConfiguration(
           (yield* fs.stat(resolved)).type === 'Directory' ? path.join(resolved, 'tsconfig.json') : resolved,
         );
@@ -172,39 +185,59 @@ const ignoredPath = (ignored: ReadonlySet<string> | undefined, relative: string)
 };
 const projectConfigurationName = (name: string) => /^(?:tsconfig|jsconfig)(?:\..+)?\.json$/u.test(name);
 /**
- * A project-basis symlink is hashed on its link text, so its target must be hashed on its own path: the target must
- * resolve inside the root, not onto the root, outside `.git` and outside Git-ignored paths. The TypeScript provider
- * checks containment by path text only, so an outside target would let it read unhashed content. A dangling link
- * has only its text, so that text must stay relative and inside the root lexically: a later target then gets hashed.
+ * Target state of one project-basis symlink; the link itself is hashed on its text. The TypeScript provider checks
+ * containment by path text only, so it can read through any link:
+ * - a target inside the root, outside `.git` and not Git-ignored is hashed on its own path: `covered:<path>`;
+ * - a missing target is `missing`, so a later target changes this entry;
+ * - a regular file outside the root or Git-ignored is hashed here on its content;
+ * - a Git-ignored directory inside the root is recorded by path but not hashed, as every Git-ignored path.
+ * The resolved path is part of the entry, so a change of an unhashed link along the way changes it too.
+ * Other targets are refused with a bounded reason and the link's repository-relative path: a directory outside the
+ * root (the root and its ancestors included), Git metadata anywhere, another file type, or an unreadable target.
  */
-const verifyContainedSymlink = Effect.fn('semantic.verifyContainedSymlink')(function* (
+const symlinkTargetEntry = Effect.fn('semantic.symlinkTargetEntry')(function* (
   canonical: string,
   file: string,
   ignored: ReadonlySet<string> | undefined,
+  budget: DigestBudget,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const refuse = (reason: ProjectPreparationDiagnostic['reason']) => refusal(path, canonical, file, reason);
+  // A NUL cannot occur in a path, so this key never names a file entry.
+  const entry = (state: string): [string, string] => [
+    `\0symlink-target\0${portableRelative(path, canonical, file)}`,
+    state,
+  ];
   const target = yield* fs.realPath(file).pipe(
     Effect.asSome,
     Effect.catchIf(
       error => error.reason._tag === 'NotFound',
       () => Effect.succeedNone,
     ),
-    Effect.mapError(() => LspFault.make({code: 'prerequisite'})),
+    Effect.mapError(() => refuse('symlink-target-unreadable')),
   );
-  if (Option.isNone(target)) {
-    const text = yield* fs.readLink(file).pipe(Effect.mapError(() => LspFault.make({code: 'prerequisite'})));
-    if (path.isAbsolute(text) || !EffectString.startsWith(canonical + path.sep)(path.resolve(path.dirname(file), text)))
-      return yield* LspFault.make({code: 'prerequisite'});
-    return;
+  if (Option.isNone(target)) return entry('missing');
+  // Git metadata outside the root, such as the main worktree's, is refused as well.
+  if (EffectString.split(path.sep)(target.value).includes('.git')) return yield* refuse('symlink-into-git-metadata');
+  const inside = EffectString.startsWith(canonical + path.sep)(target.value);
+  const targetRelative = portableRelative(path, canonical, target.value);
+  if (inside && !ignoredPath(ignored, targetRelative)) return entry(`covered:${targetRelative}`);
+  const info = yield* fs.stat(target.value).pipe(Effect.mapError(() => refuse('symlink-target-unreadable')));
+  if (info.type === 'Directory') {
+    if (inside) return entry(`ignored-directory:${targetRelative}`);
+    return yield* refuse('symlink-to-outside-directory');
   }
-  const relative = portableRelative(path, canonical, target.value);
-  if (
-    !EffectString.startsWith(canonical + path.sep)(target.value) ||
-    EffectString.split('/')(relative).includes('.git') ||
-    ignoredPath(ignored, relative)
-  )
-    return yield* LspFault.make({code: 'prerequisite'});
+  if (info.type !== 'File') return yield* refuse('symlink-to-unsupported-file-type');
+  const size = Number(info.size);
+  if (size > digestLimits.fileBytes) return yield* LspFault.make({code: 'capacity'});
+  yield* chargeBudget(budget, size, digestLimits.totalBytes);
+  // The target may be on a slow mount: the streamed hash stops when the readiness deadline interrupts it.
+  const hash = yield* fromPromiseInterruptibleAwaiting(
+    signal => runtimeSha256BoundedStableRegularFile(target.value, size, signal),
+    () => refuse('symlink-target-unreadable'),
+  );
+  return entry(`file:${hash}`);
 });
 /** An ignored dependency directory is not hashed. Its package-manager install record changes when installed dependencies change. */
 const packageInstallRecordEntries = Effect.fn('semantic.packageInstallRecordEntries')(function* (
@@ -312,7 +345,7 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
           const link = yield* fs.readLink(file).pipe(Effect.option);
           if (Option.isSome(link)) {
             if (options.symlinks === 'refuse') return yield* LspFault.make({code: 'prerequisite'});
-            yield* verifyContainedSymlink(canonical, file, ignored);
+            entries.push(yield* symlinkTargetEntry(canonical, file, ignored, budget));
             // A symlinked project configuration keeps its refusal: validation requires a canonical path.
             if (projectConfiguration && projectConfigurationName(name)) yield* validateConfiguration(file);
             entries.push([relative, `symlink:${link.value}`]);
@@ -387,15 +420,18 @@ const gitIndexDigest = Effect.fn('semantic.gitIndexDigest')(function* (
   if (Option.isNone(indexed)) return Option.none<string>();
   const entries = indexed.value;
   const configurations: string[] = [];
+  const targets: [string, string][] = [];
   for (const [relative, identity] of entries) {
     if (identity === 'missing') continue;
     const file = path.join(canonical, relative);
-    if (EffectString.startsWith('120000 ')(identity)) yield* verifyContainedSymlink(canonical, file, ignored);
+    if (EffectString.startsWith('120000 ')(identity))
+      targets.push(yield* symlinkTargetEntry(canonical, file, ignored, budget));
     if (projectConfigurationName(path.basename(file))) configurations.push(file);
   }
   // Validation shares traversal state, so it runs in one deterministic order.
   const {validateConfiguration} = yield* configurationValidator(canonical, false);
   for (const file of configurations.sort()) yield* validateConfiguration(file);
+  entries.push(...targets);
   for (const relative of [...ignored].sort()) {
     const name = EffectString.endsWith('/')(relative) ? EffectString.slice(0, -1)(relative) : relative;
     if (name === 'node_modules' || EffectString.endsWith('/node_modules')(name))
@@ -408,7 +444,7 @@ const gitIndexDigest = Effect.fn('semantic.gitIndexDigest')(function* (
  * TypeScript project basis. Git-ignored paths such as node_modules and build output are not hashed, so the basis
  * stays bounded; the provider still reads them. Tracked package manifests and lockfiles are hashed as usual.
  * In a Git worktree, tracked identity comes from the Git index; elsewhere the bounded walk hashes every file.
- * Contained symlinks are accepted on their link text.
+ * Symlinks are hashed on their link text plus the target state of symlinkTargetEntry.
  */
 export const semanticTypeScriptProjectDigest = Effect.fn('semantic.typeScriptProjectDigest')(function* (root: string) {
   const fs = yield* FileSystem.FileSystem;

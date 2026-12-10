@@ -20,24 +20,41 @@ import {
   type RuntimeOwnedProviderExpectedDarwinImage,
   type RuntimeOwnedProviderObservation,
 } from '@threadnote/platform/system';
+/** Repository-relative `/` path of a refused entry: bounded, with no absolute, parent or control parts. */
+export const PreparationRelativePath = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(512),
+  Schema.isPattern(/^[^\\:\p{Cc}\p{Cf}\uD800-\uDFFF\uFFFE\uFFFF]+$/u),
+  Schema.makeFilter(value =>
+    EffectArray.every(EffectString.split('/')(value), part => part !== '' && part !== '.' && part !== '..'),
+  ),
+);
 /** Bounded refusal context only; never input admission or native-ownership evidence. */
 export const JavaPreparationDiagnostic = Schema.Struct({
   reason: Schema.Literal('unexpected-copied-project-entry'),
   entryType: Schema.Literals(['File', 'Directory']),
-  relativePath: Schema.optional(
-    Schema.String.check(
-      Schema.isMinLength(1),
-      Schema.isMaxLength(512),
-      Schema.isPattern(/^[^\\:\p{Cc}\p{Cf}\uD800-\uDFFF\uFFFE\uFFFF]+$/u),
-      Schema.makeFilter(value =>
-        EffectArray.every(EffectString.split('/')(value), part => part !== '' && part !== '.' && part !== '..'),
-      ),
-    ),
-  ),
+  relativePath: Schema.optional(PreparationRelativePath),
 });
+/** Why the project basis refused an entry; for a symlink the path names the link, never its target. */
+export const ProjectPreparationDiagnostic = Schema.Struct({
+  reason: Schema.Literals([
+    'symlink-to-outside-directory',
+    'symlink-into-git-metadata',
+    'symlink-to-unsupported-file-type',
+    'symlink-target-unreadable',
+    'configuration-not-canonical',
+    'configuration-invalid',
+    'configuration-plugins',
+    'configuration-unresolved-extends',
+    'configuration-reference-outside',
+  ]),
+  relativePath: Schema.optional(PreparationRelativePath),
+});
+export type ProjectPreparationDiagnostic = typeof ProjectPreparationDiagnostic.Type;
+export const PreparationDiagnostic = Schema.Union([JavaPreparationDiagnostic, ProjectPreparationDiagnostic]);
 export class LspFault extends Schema.TaggedError<LspFault, {readonly brand: unique symbol}>()('LspFault', {
   code: Schema.Literals(['protocol', 'capacity', 'write', 'exit', 'timeout', 'closing', 'rejected', 'prerequisite']),
-  preparationDiagnostic: Schema.optional(JavaPreparationDiagnostic),
+  preparationDiagnostic: Schema.optional(PreparationDiagnostic),
 }) {}
 /**
  * A fault that retires the provider session. An attach-only read runs inside another request's short budget: its

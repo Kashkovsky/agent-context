@@ -169,6 +169,9 @@ export function formatSemanticReadiness(result: SemanticReadinessResult): string
     lines.push(
       `Failure: ${progress.failureOrigin}${code === undefined ? '' : ` (${code}: ${READINESS_FAILURE_HINTS[code] ?? 'provider fault'})`}`,
     );
+  const diagnostic = progress.preparationDiagnostic;
+  if (diagnostic !== undefined)
+    lines.push(`Refused entry: ${diagnostic.relativePath ?? 'unnamed'} (${diagnostic.reason})`);
   if (result.job !== undefined) lines.push(`Job: ${JSON.stringify(result.job)}`);
   if (progress.state === 'accepted' || progress.state === 'running' || progress.state === 'cancelling')
     lines.push('Next: call semantic_readiness {action:"status", callerCwd, job} until the state is final.');

@@ -858,6 +858,13 @@ describe('private semantic host profiles and the canonical application read', ()
             reason: semanticSetupGap(language),
           });
       }
+      // Readiness accepts the optional request version that the sibling semantic JSON requests document.
+      expect(yield* runSemanticReadinessWith(host, f.config, {...start, version: 1, language: 'java'})).toMatchObject({
+        status: 'unavailable',
+      });
+      expect(yield* runSemanticReadinessWith(host, f.config, {...start, version: 2, language: 'java'})).toMatchObject({
+        status: 'invalid-request',
+      });
       // A malformed profile gets its own guidance before the Java gap, in readiness and queries alike.
       yield* f.fs.writeFileString(f.profileFile, '{not json', {mode: 0o600});
       const malformed = semanticProfileGuidance(SemanticHostProfileFault.make({reason: 'invalid'}));
