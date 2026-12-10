@@ -116,7 +116,7 @@ const scopedRequest = Effect.fn('recall.scopedMaintenanceRequest')(function* (
             ? {...observation, outcome: 'unavailable'}
             : undefined;
           entry.missing = attempt;
-          const revision = yield* requestRecallLexicalRefresh(scope, {reconcile: entry.reconcile});
+          const revision = yield* requestRecallLexicalRefresh(scope, {reconcile: entry.reconcile, coalesce: true});
           if (attempt) {
             attempt.outcome = 'queued';
             attempt.revision = revision === 'current' ? undefined : revision;
@@ -140,7 +140,7 @@ export function makeReadyRecallMaintenance(scope: RecallLexicalScope) {
         const shared = yield* CurrentMaintenance;
         return yield* shared
           ? scopedRequest(shared, scope, reconcile, missing)
-          : requestRecallLexicalRefresh(scope, {reconcile}).pipe(
+          : requestRecallLexicalRefresh(scope, {reconcile, coalesce: true}).pipe(
               Effect.timeout('100 millis'),
               Effect.as('queued' as const),
             );
