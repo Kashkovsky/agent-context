@@ -1,6 +1,7 @@
+import {homedir} from 'node:os';
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
-import {Cause, Clock, Effect, FileSystem, Option, Path, Predicate} from 'effect';
+import {Cause, Clock, Config, Effect, FileSystem, Option, Path, Predicate} from 'effect';
 import {runtimeLstat, runtimeStat, type RuntimeBigIntStats} from '@threadnote/platform/system';
 import {fromPromiseInterruptibleAwaiting} from '@threadnote/platform/errors';
 import {CommandExecutor} from '@threadnote/platform/command';
@@ -32,6 +33,7 @@ export interface TypeScriptBasisProof {
 
 /** A write inside this window of the snapshot may share its timestamp with a later write. */
 const racyMilliseconds = 2000;
+const unprovableMilliseconds = 5000;
 const maximumProofEntries = 500_000;
 const concurrentStats = 32;
 const settingsPattern = '^core\\.(autocrlf|eol|safecrlf|excludesfile|attributesfile|ignorecase|symlinks)$';
@@ -59,6 +61,7 @@ const headStamp = Effect.fn('semantic.typeScriptBasisProofHead')(function* (
   canonical: string,
   gitFiles: ReadonlyArray<string>,
 ) {
+  const path = yield* Path.Path;
   const metadata = yield* gitMetadataEntries(canonical);
   const settings = Option.getOrElse(
     yield* gitOutput(canonical, ['config', '-z', '--path', '--get-regexp', settingsPattern], 64 * 1024),
@@ -67,9 +70,17 @@ const headStamp = Effect.fn('semantic.typeScriptBasisProofHead')(function* (
   // A global exclude or attribute file changes what is ignored or converted without touching the worktree.
   const configured = EffectArray.flatMap(EffectString.split('\0')(settings), line => {
     const [key, value] = EffectString.split('\n')(line);
-    return (key === 'core.excludesfile' || key === 'core.attributesfile') && value !== undefined ? [value] : [];
+    return (key === 'core.excludesfile' || key === 'core.attributesfile') && value !== undefined
+      ? [path.resolve(canonical, value)]
+      : [];
   });
-  const stamps = yield* Effect.forEach([...gitFiles, ...configured], file => stampOf(file, true), {
+  // Git reads these defaults when the settings above do not name a file.
+  const configuration = Option.getOrElse(
+    yield* Config.option(Config.String('XDG_CONFIG_HOME')).pipe(Effect.orElseSucceed(() => Option.none<string>())),
+    () => path.join(homedir(), '.config'),
+  );
+  const defaults = [path.join(configuration, 'git', 'ignore'), path.join(configuration, 'git', 'attributes')];
+  const stamps = yield* Effect.forEach([...gitFiles, ...defaults, ...configured], file => stampOf(file, true), {
     concurrency: concurrentStats,
   });
   return JSON.stringify([metadata, settings, gitFiles, configured, stamps]);
@@ -127,6 +138,7 @@ export const captureTypeScriptBasisProof = Effect.fn('semantic.captureTypeScript
         names,
         name =>
           Effect.gen(function* () {
+            if (refused) return;
             const file = path.join(directory, name);
             const relative = EffectString.replaceAll(path.sep, '/')(path.relative(canonical, file));
             if (name === '.git') {
@@ -141,7 +153,7 @@ export const captureTypeScriptBasisProof = Effect.fn('semantic.captureTypeScript
                   installRecord =>
                     Effect.gen(function* () {
                       const recordFile = path.join(file, installRecord);
-                      entries.push([recordFile, yield* stampOf(recordFile, false)]);
+                      record(recordFile, yield* stampOf(recordFile, false));
                     }),
                   {concurrency: concurrentStats, discard: true},
                 );
@@ -205,18 +217,23 @@ export const makeProvenTypeScriptBasis = Effect.fn('semantic.makeProvenTypeScrip
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  let held: {digest: string; proof: TypeScriptBasisProof; note?: UntrackedContentNote} | undefined;
+  let held: {worktree: string; digest: string; proof: TypeScriptBasisProof; note?: UntrackedContentNote} | undefined;
+  /** After a refused snapshot the full basis is computed alone for a while, so a tree that never has a proof pays no walk. */
+  let unprovableUntil = 0;
   return <E, R>(worktree: string, compute: Effect.Effect<string, E, R>) =>
     Effect.gen(function* () {
       const notify = yield* SemanticUntrackedContent;
       const stored = held;
-      if (stored && (yield* typeScriptBasisProofHolds(stored.proof))) {
+      if (stored?.worktree === worktree && (yield* typeScriptBasisProofHolds(stored.proof))) {
         if (stored.note) notify(stored.note);
         return stored.digest;
       }
       held = undefined;
+      const now = Number(yield* Clock.currentTimeMillis);
       // The snapshot comes first: the proof then covers the digest, which reads the tree after it.
-      const proof = yield* captureTypeScriptBasisProof(worktree);
+      const proof =
+        now < unprovableUntil ? Option.none<TypeScriptBasisProof>() : yield* captureTypeScriptBasisProof(worktree);
+      if (Option.isNone(proof) && now >= unprovableUntil) unprovableUntil = now + unprovableMilliseconds;
       let note: UntrackedContentNote | undefined;
       const digest = yield* compute.pipe(
         Effect.provideService(SemanticUntrackedContent, found => {
@@ -225,7 +242,7 @@ export const makeProvenTypeScriptBasis = Effect.fn('semantic.makeProvenTypeScrip
         }),
       );
       if (Option.isSome(proof) && (yield* typeScriptBasisProofHolds(proof.value)))
-        held = {digest, proof: proof.value, note};
+        held = {worktree, digest, proof: proof.value, note};
       return digest;
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),

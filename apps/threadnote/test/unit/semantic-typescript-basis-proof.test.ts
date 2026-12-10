@@ -10,7 +10,11 @@ import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
 import {cryptoLayer} from '@threadnote/platform/crypto';
 import {RuntimeEntrypoint} from '@threadnote/platform/runtime-entrypoint';
 import {SystemInfo} from '@threadnote/platform/system';
-import {captureTypeScriptBasisProof, typeScriptBasisProofHolds} from '../../src/semantic/typescript_basis_proof.js';
+import {
+  captureTypeScriptBasisProof,
+  makeProvenTypeScriptBasis,
+  typeScriptBasisProofHolds,
+} from '../../src/semantic/typescript_basis_proof.js';
 
 const gitIo = CommandExecutor.layer.pipe(
   Layer.provideMerge(
@@ -166,6 +170,30 @@ effectIt.effect(
         yield* age(root);
         expect(Option.isNone(yield* captureTypeScriptBasisProof(root))).toBe(true);
         expect(Option.isNone(yield* captureTypeScriptBasisProof(file('src')))).toBe(true);
+      }),
+    ),
+  60000,
+);
+
+effectIt.effect(
+  'computes the basis once while the proof holds and again after a change or for another worktree',
+  () =>
+    live(
+      Effect.gen(function* () {
+        const {root, file, fs, age} = yield* repository();
+        const other = yield* repository();
+        const proven = yield* makeProvenTypeScriptBasis(yield* CommandExecutor);
+        let computed = 0;
+        const compute = Effect.sync(() => `digest-${++computed}`);
+        expect(yield* proven(root, compute)).toBe('digest-1');
+        expect(yield* proven(root, compute)).toBe('digest-1');
+        // Another worktree never receives the held basis.
+        expect(yield* proven(other.root, compute)).toBe('digest-2');
+        expect(yield* proven(root, compute)).toBe('digest-3');
+        yield* fs.writeFileString(file('src/a.ts'), 'export const a = 2;\n');
+        yield* age(root);
+        expect(yield* proven(root, compute)).toBe('digest-4');
+        expect(yield* proven(root, compute)).toBe('digest-4');
       }),
     ),
   60000,
