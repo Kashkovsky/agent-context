@@ -2696,6 +2696,13 @@ describe('native task actions', () => {
           Effect.result,
         ),
       ).toMatchObject({failure: {code: 'invalid-request', message: expect.stringContaining('bindings')}});
+      // Compact-confirm keys bindings by the single compact phase, so start refuses a project-keyed binding.
+      expect(
+        yield* runNativeTaskStart(config, {
+          ...startInput,
+          bindings: {threadnote: {branch: 'main', baseBranch: 'main'}},
+        }).pipe(Effect.provideService(SystemInfo, testSystem), Effect.result),
+      ).toMatchObject({failure: {code: 'invalid-request', message: expect.stringContaining('"compact"')}});
       // A standard run needs no published graph: it starts in a fresh checkout and stores its artifacts uncited.
       const standardStart = object(
         yield* runNativeTaskStart(config, {
