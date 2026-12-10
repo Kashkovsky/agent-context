@@ -134,17 +134,22 @@ describe('portable plan admission', () => {
       expect(change).toThrow();
   });
 
-  it('verifies the provenance intent only under the recorded policy', () => {
+  it('verifies a recorded provenance policy strictly and accepts either legacy policy when it is absent', () => {
     const provenance = (intentHash: string, intentPolicyVersion?: 3) => ({
       ...payload,
       provenance: {...payload.provenance, intentHash, ...(intentPolicyVersion ? {intentPolicyVersion} : {})},
     });
     expect(nativeSpecIntentDigest(plan, 3)).not.toBe(nativeSpecIntentDigest(plan, 2));
     expect(decodePortablePlanPayload(provenance(nativeSpecIntentDigest(plan, 3), 3)).plan).toEqual(plan);
-    for (const change of [provenance(nativeSpecIntentDigest(plan, 3)), provenance(nativeSpecIntentDigest(plan, 2), 3)])
-      expect(() => decodePortablePlanPayload(change)).toThrowError(
-        expect.objectContaining({code: 'portable-plan-conflict'}),
-      );
+    expect(() => decodePortablePlanPayload(provenance(nativeSpecIntentDigest(plan, 2), 3))).toThrowError(
+      expect.objectContaining({code: 'portable-plan-conflict'}),
+    );
+    // Shared before the policy field existed: standard plans hashed under 3, strict plans under 2.
+    for (const policy of [2, 3] as const)
+      expect(decodePortablePlanPayload(provenance(nativeSpecIntentDigest(plan, policy))).plan).toEqual(plan);
+    expect(() => decodePortablePlanPayload(provenance(h('neither policy')))).toThrowError(
+      expect.objectContaining({code: 'portable-plan-conflict'}),
+    );
   });
 
   it('binds a v2 root to the share remote instead of a local team name', () => {

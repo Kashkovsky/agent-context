@@ -72,7 +72,7 @@ export const PortablePlanPayloadSchema = Schema.Struct({
     root: reference,
     documentHash: hash,
     intentHash: hash,
-    /** Absent means `NativePlanIntentPolicyVersion`, which keeps strict-run payloads unchanged. */
+    /** Absent marks a plan shared before this field existed: policy 2 or 3 is accepted, whichever matches. */
     intentPolicyVersion: Schema.optionalKey(Schema.Literals([1, NativeDerivedOwnershipPlanIntentPolicyVersion])),
     review: Schema.Struct({
       outcome: Schema.Literal('accepted'),
@@ -277,10 +277,14 @@ export function decodePortablePlanPayload(input: unknown): {
   if (plan.kind !== 'plan') throw fail('portable-plan-malformed', 'The shared plan has the wrong kind.');
   if (plan.project !== payload.project || nativeAuthoringDigest(plan) !== payload.plan.documentHash)
     throw fail('portable-plan-conflict', 'The shared plan project or document digest changed.');
-  const intentPolicy = payload.provenance.intentPolicyVersion ?? NativePlanIntentPolicyVersion;
+  // A recorded policy is verified strictly. Plans shared before the field existed hashed under policy 2
+  // (strict runs) or 3 (standard runs), so an absent field accepts either; documentHash still covers the plan.
+  const policies = payload.provenance.intentPolicyVersion
+    ? [payload.provenance.intentPolicyVersion]
+    : [NativePlanIntentPolicyVersion, NativeDerivedOwnershipPlanIntentPolicyVersion];
   if (
     payload.provenance.documentHash !== payload.plan.documentHash ||
-    nativeSpecIntentDigest(plan, intentPolicy) !== payload.provenance.intentHash
+    !EffectArray.some(policies, version => nativeSpecIntentDigest(plan, version) === payload.provenance.intentHash)
   )
     throw fail('portable-plan-conflict', 'The shared plan provenance differs from its document.');
   const spec = payload.spec ? decodeDocument(payload.spec.document, 'spec') : undefined;
