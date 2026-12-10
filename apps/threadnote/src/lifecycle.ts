@@ -309,10 +309,12 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
   // including a blocked one. Completion is fenced by revision, so a write during the build stays queued.
   const settled = Option.getOrUndefined(yield* readRecallEmbeddingDemand(config).pipe(Effect.option))?.desired;
   const covers = settled !== undefined && settled.manifestPath === config.manifestPath;
+  // Every pass forces a full lexical rebuild until one has published; later passes catch up incrementally.
+  let rebuilt = false;
   for (let completedRetries = 0; ; completedRetries += 1) {
     const attempt = yield* Effect.gen(function* () {
       yield* Console.log(
-        completedRetries === 0
+        !rebuilt
           ? 'Preparing lexical recall from canonical documents.'
           : 'Catching up lexical recall with concurrent memory changes.',
       );
@@ -320,14 +322,13 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
         startProgress('Rebuilding lexical recall index from canonical documents.'),
         progress =>
           loadRecallIndexData(config, {
-            // Only the first pass rebuilds everything. A retry after concurrent writes indexes
-            // the changed documents on top of that rebuild instead of rebuilding it again.
-            forceRefresh: completedRetries === 0,
+            forceRefresh: !rebuilt,
             includeInactive: false,
             onProgress: state => progress.update(recallProgressMessage(state)).pipe(Effect.ignore),
           }),
         progress => progress.stop,
       );
+      rebuilt = true;
       yield* verifyInputs;
       yield* Console.log(`Lexical recall prepared: ${index.corpusStatistics.documentCount} canonical document(s).`);
       yield* Console.log(`Embedding ${index.candidates.length} canonical document(s) with ${manifest.id}.`);
@@ -362,7 +363,11 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
       return;
     }
     if (recallIndexMaintenanceShouldRetry(attempt.failure, completedRetries)) continue;
-    if (isConcurrentRecallCorpusChange(attempt.failure) && (yield* queueRecallCatchUpAfterConcurrentWrites(config)))
+    if (
+      rebuilt &&
+      isConcurrentRecallCorpusChange(attempt.failure) &&
+      (yield* queueRecallCatchUpAfterConcurrentWrites(config))
+    )
       return;
     return yield* Effect.fail(attempt.failure);
   }
@@ -1162,7 +1167,9 @@ type RecallLexicalCatchUp = 'none' | 'queued' | 'blocked';
  */
 export const recallLexicalCatchUpState = Effect.fn('lifecycle.recallLexicalCatchUpState')(
   function* (config: RuntimeConfig, status: RecallIndexStatus) {
-    if (status.ready || lexicalRefreshDisposition(status) !== 'refreshable') return 'none' as const;
+    // Only an index that exists and is behind canonical writes is catching up; a missing one is not.
+    if (status.ready || status.reason !== 'canonical documents changed; run `threadnote repair`')
+      return 'none' as const;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const home = yield* fs.realPath(config.agentContextHome);

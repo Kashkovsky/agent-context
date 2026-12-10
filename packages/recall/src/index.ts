@@ -1742,9 +1742,7 @@ const ensureRecallDatabaseFresh = Effect.fn('recall.ensureDatabaseFresh')(functi
     // generations, so the index stays stale and the next pass indexes only the later changes.
     // Rejecting it instead lets a steady stream of writers supersede every pass indefinitely.
     const checkFileCut = Effect.gen(function* () {
-      const current = yield* capture();
-      if (current.seal !== base.seal && current.structuralSeal !== base.structuralSeal)
-        return yield* recallRefreshSuperseded();
+      if ((yield* capture()).structuralSeal !== base.structuralSeal) return yield* recallRefreshSuperseded();
     });
     // Checkpoint I/O must not run as part of the final COMMIT while both file locks are held.
     yield* sql.unsafe('PRAGMA wal_autocheckpoint = 0');
