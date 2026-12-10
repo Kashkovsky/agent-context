@@ -449,7 +449,7 @@ describe('ready lexical readers', () => {
     ['relations', {relations: [{type: 'references', uri: 'threadnote://resources/other.md'}]}],
     ['validTo', {validTo: '2020-01-01T00:00:00.000Z'}],
   ] as const)
-    effectIt.effect(`queues reconciliation before eligibility for changed ${name}`, () =>
+    effectIt.effect(`queues a targeted refresh before eligibility for changed ${name}`, () =>
       Effect.gen(function* () {
         const {fs, config, filename, uri} = yield* fixture;
         const current = parseMemoryDocument(uri, body())!;
@@ -462,10 +462,13 @@ describe('ready lexical readers', () => {
         const result = yield* readRecallIndexData(config, {includeInactive: false, query: 'alpha'});
         expect(result.candidates).toEqual([]);
         expect(result.readState).toEqual({freshness: 'stale', maintenance: 'queued'});
-        expect((yield* readRecallLexicalDemand({...config, includeInactive: false}))?.reconcile).toBe(true);
+        // The read names the stale document, so the refresh is targeted, not a forced whole-corpus reconcile.
+        const demand = yield* readRecallLexicalDemand({...config, includeInactive: false});
+        expect(demand?.staleUris).toEqual([uri]);
+        expect(demand?.reconcile).not.toBe(true);
       }).pipe(provideTestClock),
     );
-  effectIt.effect('enqueues once with the strongest reason when a stale marker and source drift coexist', () =>
+  effectIt.effect('enqueues once, naming the drifted document, when a stale marker and source drift coexist', () =>
     Effect.gen(function* () {
       const {fs, config, filename, uri} = yield* fixture;
       yield* expireRecallIndexValidation(config.agentContextHome, false, [uri]);
@@ -479,7 +482,9 @@ describe('ready lexical readers', () => {
         ),
       );
       expect(wakes).toBe(1);
-      expect((yield* readRecallLexicalDemand({...config, includeInactive: false}))?.reconcile).toBe(true);
+      const demand = yield* readRecallLexicalDemand({...config, includeInactive: false});
+      expect(demand?.staleUris).toEqual([uri]);
+      expect(demand?.reconcile).not.toBe(true);
     }).pipe(provideTestClock),
   );
   effectIt.effect('does not schedule maintenance when selected hydration is interrupted', () =>

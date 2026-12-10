@@ -26,7 +26,7 @@ interface MissingAttempt extends MissingSnapshot {
 interface ScopedMaintenance {
   deadline?: ReadDeadline;
   readonly semaphore: Semaphore.Semaphore;
-  readonly scopes: Map<string, {reconcile: boolean; missing?: MissingAttempt}>;
+  readonly scopes: Map<string, {reconcile: boolean; staleUris: Set<string>; missing?: MissingAttempt}>;
 }
 const CurrentMaintenance = Context.Reference<ScopedMaintenance | undefined>('recall/ReadySectionsMaintenance', {
   defaultValue: () => undefined,
@@ -64,6 +64,7 @@ const scopedRequest = Effect.fn('recall.scopedMaintenanceRequest')(function* (
   scope: RecallLexicalScope,
   reconcile: boolean,
   missing: MissingSnapshot | undefined,
+  staleUris: readonly string[],
 ) {
   return yield* state.semaphore.withPermit(
     Effect.gen(function* () {
@@ -76,9 +77,10 @@ const scopedRequest = Effect.fn('recall.scopedMaintenanceRequest')(function* (
           const home = yield* fs.realPath(scope.agentContextHome);
           scope = {...scope, agentContextHome: home};
           const key = JSON.stringify([home, recallLexicalDemandKey(scope)]);
-          const entry = state.scopes.get(key) ?? {reconcile: false};
+          const entry = state.scopes.get(key) ?? {reconcile: false, staleUris: new Set<string>()};
           state.scopes.set(key, entry);
           entry.reconcile ||= reconcile;
+          for (const uri of staleUris) entry.staleUris.add(uri);
           const observation = missing
             ? {
                 ...missing,
@@ -116,7 +118,11 @@ const scopedRequest = Effect.fn('recall.scopedMaintenanceRequest')(function* (
             ? {...observation, outcome: 'unavailable'}
             : undefined;
           entry.missing = attempt;
-          const revision = yield* requestRecallLexicalRefresh(scope, {reconcile: entry.reconcile, coalesce: true});
+          const revision = yield* requestRecallLexicalRefresh(scope, {
+            reconcile: entry.reconcile,
+            coalesce: true,
+            staleUris: [...entry.staleUris],
+          });
           if (attempt) {
             attempt.outcome = 'queued';
             attempt.revision = revision === 'current' ? undefined : revision;
@@ -132,15 +138,15 @@ const scopedRequest = Effect.fn('recall.scopedMaintenanceRequest')(function* (
 export function makeReadyRecallMaintenance(scope: RecallLexicalScope) {
   let attempted = false;
   let outcome: MaintenanceOutcome = 'unavailable';
-  const request = (reconcile = false, missing?: MissingSnapshot) =>
+  const request = (reconcile = false, missing?: MissingSnapshot, staleUris: readonly string[] = []) =>
     Effect.suspend(() => {
       if (attempted) return Effect.succeed(outcome);
       attempted = true;
       return Effect.gen(function* () {
         const shared = yield* CurrentMaintenance;
         return yield* shared
-          ? scopedRequest(shared, scope, reconcile, missing)
-          : requestRecallLexicalRefresh(scope, {reconcile, coalesce: true}).pipe(
+          ? scopedRequest(shared, scope, reconcile, missing, staleUris)
+          : requestRecallLexicalRefresh(scope, {reconcile, coalesce: true, staleUris}).pipe(
               Effect.timeout('100 millis'),
               Effect.as('queued' as const),
             );
@@ -161,9 +167,13 @@ export function makeReadyRecallMaintenance(scope: RecallLexicalScope) {
       if (attempted || Cause.hasInterrupts(cause)) return Effect.void;
       const error = Option.getOrUndefined(Cause.findErrorOption(cause));
       if (Schema.is(RecallReadyReadIncomplete)(error) && error.maintenance === undefined) return Effect.void;
-      return request(Schema.is(RecallReadyReadIncomplete)(error) && error.maintenance === 'reconcile').pipe(
-        Effect.asVoid,
-      );
+      const incomplete = Schema.is(RecallReadyReadIncomplete)(error) ? error : undefined;
+      // Stale documents are named, so a targeted refresh covers them; a bare reconcile has no change set.
+      return request(
+        incomplete?.maintenance === 'reconcile' && incomplete.staleUris === undefined,
+        undefined,
+        incomplete?.staleUris,
+      ).pipe(Effect.asVoid);
     },
   };
 }
@@ -172,7 +182,7 @@ export function retainReadyRecallMaintenance(error: RecallReadyReadIncomplete, s
   return RecallReadyReadIncomplete.make({
     message: error.message,
     ...(error.maintenance === 'reconcile'
-      ? {maintenance: 'reconcile' as const}
+      ? {maintenance: 'reconcile' as const, ...(error.staleUris === undefined ? {} : {staleUris: error.staleUris})}
       : stale
         ? {maintenance: 'refresh' as const}
         : {}),
