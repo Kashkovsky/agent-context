@@ -386,3 +386,56 @@ export function groupSymbols(
 export function uniqueSymbol(symbols: readonly CodeGraphSymbol[] | undefined): CodeGraphSymbol | undefined {
   return symbols?.length === 1 ? symbols[0] : undefined;
 }
+
+function boundedTypeScriptSignature(text: string, start: number, end: number): string | undefined {
+  return Effect.pipe(
+    Effect.pipe(text, EffectString.slice(start, Math.min(end, start + 300)), EffectString.trimStart)
+      // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The native split limit truncates results; Effect String split has no limit parameter.
+      .split(/[{\n]/, 1)[0],
+    effectOptionalString =>
+      effectOptionalString == null ? undefined : Effect.pipe(effectOptionalString, EffectString.trim),
+  );
+}
+
+/** Start of the declaration header after leading decorators and their comments; undefined without decorators. */
+function typeScriptDeclarationHeaderStart(
+  compiler: typeof ts,
+  sourceFile: ts.SourceFile,
+  node: ts.Node,
+): number | undefined {
+  if (!('modifiers' in node) || !EffectArray.isArray(node.modifiers)) return undefined;
+  let decoratorEnd: number | undefined;
+  for (const modifier of node.modifiers) {
+    if (
+      !Predicate.isObject(modifier) ||
+      modifier.kind !== compiler.SyntaxKind.Decorator ||
+      !('end' in modifier) ||
+      typeof modifier.end !== 'number'
+    )
+      break;
+    decoratorEnd = modifier.end;
+  }
+  if (decoratorEnd === undefined) return undefined;
+  // Trailing ranges hold same-line comments; leading ranges hold comments on later lines.
+  const comments = [
+    ...(compiler.getTrailingCommentRanges(sourceFile.text, decoratorEnd) ?? []),
+    ...(compiler.getLeadingCommentRanges(sourceFile.text, decoratorEnd) ?? []),
+  ];
+  return Math.max(decoratorEnd, ...EffectArray.map(comments, comment => comment.end));
+}
+
+/** The display signature starts after leading decorators; the identity signature keeps the raw declaration text. */
+export function typeScriptSignatures(
+  compiler: typeof ts,
+  sourceFile: ts.SourceFile,
+  node: ts.Node,
+): {readonly display: string | undefined; readonly identity: string | undefined} {
+  const start = node.getStart(sourceFile, false);
+  const identity = boundedTypeScriptSignature(sourceFile.text, start, node.getEnd());
+  const headerStart = typeScriptDeclarationHeaderStart(compiler, sourceFile, node);
+  return {
+    display:
+      headerStart === undefined ? identity : boundedTypeScriptSignature(sourceFile.text, headerStart, node.getEnd()),
+    identity,
+  };
+}
