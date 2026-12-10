@@ -12,7 +12,7 @@ import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {captureConsoleWithoutProgress} from '../effect/console.js';
 import {storeMemory} from '../memory/commands.js';
-import {resourceStoreLocation} from '../memory/migrations.js';
+import {memoryDirectoryUri, resourceStoreLocation} from '../memory/migrations.js';
 import {resolveAuthoredMemoryRelations} from '../memory/relations.js';
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {stableJson} from '../workflow_memory/protocol.js';
@@ -257,7 +257,10 @@ export function planLineageProject(
   for (const family of [...families.keys()].sort(compareText)) {
     const known = families.get(family)!;
     const featureId = known.roots[0].trailer?.featureId ?? family;
-    const status = familyStatus(family);
+    const projectName = known.roots[0].record.metadata.project ?? project;
+    // The project name sets the lineage memory's directory; it must be the directory the family lives in.
+    const status: LineageFamilyStatus =
+      uriSegment(projectName) === project ? familyStatus(family) : {status: 'skipped', reason: 'project-name-mismatch'};
     if (status.status === 'skipped') {
       statuses.push({project, family, ...status, memberCount: 0});
       continue;
@@ -289,7 +292,7 @@ export function planLineageProject(
     planned.push({
       reason: status.reason,
       project,
-      projectName: known.roots[0].record.metadata.project ?? project,
+      projectName,
       family,
       featureId,
       previousHead,
@@ -373,9 +376,10 @@ export const lineageIntentHash = (families: readonly LineageFamilyPlan[]) =>
   sha256HexSync(
     stableJson({
       format: 'threadnote-workflow-lineage-repair',
-      version: 3,
+      version: 4,
       families: EffectArray.map(families, family => ({
         project: family.project,
+        projectName: family.projectName,
         family: family.family,
         featureId: family.featureId,
         reason: family.reason,
@@ -447,7 +451,6 @@ const summarize = (plan: LineageRepairPlan) => ({
   statuses: plan.statuses,
 });
 
-/** Write one lineage memory through the remember path: verified relation targets, create-only, indexed. */
 /** Retry a lineage write this many more times when recall preparation was superseded by a concurrent change. */
 export const LINEAGE_WRITE_RETRIES = 4;
 const LINEAGE_WRITE_BACKOFF = '200 millis';
@@ -468,7 +471,15 @@ const writeLineage = Effect.fn('workflowLineage.write')(function* (
   const store = yield* ResourceStore;
   const memoryId = `tn_${EffectString.replaceAll('-', '')(yield* crypto.uuidV4())}`;
   const timestamp = DateTime.formatIso(yield* DateTime.now);
-  const uri = `threadnote://user/${uriSegment(config.user)}/memories/durable/projects/${uriSegment(family.projectName)}/${uriSegment(name)}.md`;
+  const directory = memoryDirectoryUri(config, {
+    kind: 'durable',
+    status: 'active',
+    project: family.projectName,
+    sourceAgentClient: 'threadnote',
+    timestamp,
+  });
+  // storeMemory names an active topic memory `<topic>.md` in this directory.
+  const uri = `${directory}/${uriSegment(name)}.md`;
   const targets = [...(predecessor === null ? [] : [predecessor]), ...members];
   const attempt = Effect.gen(function* () {
     const landed = yield* store
@@ -478,7 +489,7 @@ const writeLineage = Effect.fn('workflowLineage.write')(function* (
       const record = parseMemoryDocument(uri, landed);
       if (record?.metadata.memoryId !== memoryId)
         return yield* fail(`Lineage memory ${uri} already exists. Run the preview again.`);
-      return {uri, memoryId, name, supersedes: record.metadata.relations?.length ?? 0};
+      return {uri, expectedUri: uri, memoryId, name, supersedes: record.metadata.relations?.length ?? 0};
     }
     const resolved = yield* resolveAuthoredMemoryRelations(
       config,
@@ -523,8 +534,7 @@ const writeLineage = Effect.fn('workflowLineage.write')(function* (
         },
       }),
     );
-    if (captured.value !== uri) return yield* fail(`Lineage memory ${name} was stored at an unexpected URI.`);
-    return {uri, memoryId, name, supersedes: ordered.length};
+    return {uri: captured.value, expectedUri: uri, memoryId, name, supersedes: ordered.length};
   });
   return yield* attempt.pipe(
     Effect.retry({
@@ -556,14 +566,23 @@ export const runWorkflowLineageRepair = Effect.fn('workflowLineage.run')(functio
   if (options.apply !== true) return {status: 'preview' as const, ...summarize(plan)};
   if (plan.intentHash !== options.intent)
     return yield* fail('The lineage plan changed since the preview. Nothing was written; run the preview again.');
-  const written: Effect.Success<ReturnType<typeof writeLineage>>[] = [];
+  const written: Omit<Effect.Success<ReturnType<typeof writeLineage>>, 'expectedUri'>[] = [];
   const total = EffectArray.reduce(plan.families, 0, (sum, family) => sum + family.lineages.length);
   yield* Effect.gen(function* () {
     for (const family of plan.families) {
       let predecessor = family.previousHead;
       for (const lineage of family.lineages) {
-        const result = yield* writeLineage(config, family, lineage.name, predecessor, lineage.members);
+        const {expectedUri, ...result} = yield* writeLineage(
+          config,
+          family,
+          lineage.name,
+          predecessor,
+          lineage.members,
+        );
+        // Count a landed write first, so the report and the recall refresh include it.
         written.push(result);
+        if (result.uri !== expectedUri)
+          return yield* fail(`Lineage memory ${result.name} was stored at an unexpected URI ${result.uri}.`);
         predecessor = {memoryId: result.memoryId, uri: result.uri};
       }
     }

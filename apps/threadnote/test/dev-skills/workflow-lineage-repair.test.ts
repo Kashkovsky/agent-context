@@ -300,6 +300,27 @@ describe('workflow lineage repair', () => {
       expect(refreshed.intentHash).not.toBe(preview.intentHash);
       const apply = (intent: string) =>
         runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture', apply: true, intent});
+      // Another writer creates the destination between attempts: the retry finds a foreign memory there and stops.
+      const v1Uri = `${directory}/workflow-feature-lineage-v1.md`;
+      let raced = false;
+      const foreign = yield* withSupersededRecall(
+        () =>
+          raced
+            ? Effect.succeed(false)
+            : f.store
+                .write(f.location, v1Uri, legacyPage('workflow-feature-lineage-v1', 77, '2020-01-01T00:00:00.000Z'), {
+                  mode: 'create',
+                })
+                .pipe(Effect.andThen(Effect.sync(() => (raced = true))), Effect.orDie),
+        apply(refreshed.intentHash).pipe(Effect.flip),
+      );
+      expect(foreign.value.message).toContain('stopped after 0 of 2 lineage memories were written');
+      expect(foreign.value.message).toContain('already exists');
+      expect((yield* corpus(f)).get('workflow-feature-lineage-v1')?.metadata.memoryId).toBe('tn_legacy77');
+      expect((yield* corpus(f)).has('workflow-feature-lineage-v2')).toBe(false);
+      yield* f.store.remove(f.location, v1Uri);
+      expect(yield* corpus(f)).toEqual(changed);
+
       // Recall preparation superseded on every attempt once lineage-v1 exists: the second write stops after the bound.
       const v1Exists = f.store.read(f.location, `${directory}/workflow-feature-lineage-v1.md`).pipe(
         Effect.as(true),
@@ -444,6 +465,13 @@ describe('workflow lineage repair', () => {
     expect(hash([...all, memberless, skippedMember], name => (name === 'workflow-y' ? 'active' : 'closed'))).toBe(base);
     expect(hash(all, () => 'merged')).not.toBe(base);
     expect(hash(EffectArray.filter(all, item => item.metadata.memoryId !== 'tn_d3'))).not.toBe(base);
+    // A family whose project name maps to another directory is never written.
+    expect(planLineageProject('other', all, () => ({status: 'eligible', reason: 'closed'}))).toEqual({
+      families: [],
+      statuses: [
+        {project: 'other', family: 'workflow-x', status: 'skipped', reason: 'project-name-mismatch', memberCount: 0},
+      ],
+    });
   });
 
   it('classifies every family by the activity and delivery of its native runs', () => {
