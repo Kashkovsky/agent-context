@@ -6,6 +6,7 @@ import {
   SemanticHostProfile,
   type SemanticHostProfileScope,
   SemanticHostProfileFault,
+  semanticSetupHint,
   writeSemanticHostProfile,
 } from './host_profile.js';
 import {
@@ -57,6 +58,12 @@ const actions = {
   indeterminate:
     'Setup publication is indeterminate; inspect the retained profile with a qualified client before retrying. Do not assume no write or remove recovery evidence',
 } as const;
+const staleBundledPinAction = `The saved profile pins a TypeScript compiler that fails verification and is not the one this Threadnote release ships, for example after an update. To pin the shipped compiler, ${semanticSetupHint}`;
+const sameNativeCandidate = (a: NativeTypeScriptHostCandidate, b: NativeTypeScriptHostCandidate) =>
+  a.executable === b.executable &&
+  a.executableDigest === b.executableDigest &&
+  a.sdkDirectory === b.sdkDirectory &&
+  a.sdkTreeDigest === b.sdkTreeDigest;
 const privateStorageAction =
   'Another account can read or write the Threadnote data home or one of its private directories. Run threadnote install to restrict the data home to its owner, or remove the group and other permissions yourself. The data home may also be on a volume that ignores ownership (on macOS, "Ignore ownership on this volume", mount option noowners). Files cannot stay private there. Move the data home to a volume that enforces ownership, or turn that option off. Setup never repairs permissions automatically';
 
@@ -130,14 +137,14 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
       return result('invalid-request', 'callerCwd must identify a worktree directory');
     const root = yield* resolveWorktreeRoot(request.callerCwd);
     const worktree = canonicalFileUri((yield* path.toFileUrl(root)).href);
+    const currentBundled =
+      bundledTypeScript ?? bundledNativeTypeScriptCandidate().pipe(Effect.orElseSucceed(Option.none));
     // Setup without a profile selects the compiler bundled with this release for TypeScript.
     const bundled =
       action === 'setup' &&
       request.profile === undefined &&
       (request.language === undefined || semanticHostSelection[request.language].provider === 'typescript-native')
-        ? Option.getOrUndefined(
-            yield* bundledTypeScript ?? bundledNativeTypeScriptCandidate().pipe(Effect.orElseSucceed(Option.none)),
-          )
+        ? Option.getOrUndefined(yield* currentBundled)
         : undefined;
     const existing = yield* inspectSemanticHostProfile(config, worktree).pipe(Effect.result);
     if (
@@ -232,7 +239,13 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
       });
     const checks = [
       ...(catalog.nativeCandidate
-        ? [{id: 'typescript-native', verify: verifyNativeTypeScriptCandidate(catalog.nativeCandidate)}]
+        ? [
+            {
+              id: 'typescript-native',
+              verify: verifyNativeTypeScriptCandidate(catalog.nativeCandidate),
+              pin: catalog.nativeCandidate,
+            },
+          ]
         : []),
       ...(catalog.python ? [{id: 'basedpyright', verify: verifySemanticNodeCandidate(catalog.python, true)}] : []),
       ...(catalog.go ? [{id: 'gopls', verify: verifyNativeSemanticCandidate(catalog.go, 'gopls')}] : []),
@@ -255,14 +268,23 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
       }
       const verified = yield* check.verify.pipe(Effect.timeoutOption(15000), Effect.result);
       const okay = verified._tag === 'Success' && verified.success._tag === 'Some';
+      // A failing saved pin that differs from the compiler this release ships is stale (or custom): setup replaces
+      // it. A pin equal to the shipped compiler that fails is a damaged artifact.
+      const pin = 'pin' in check ? check.pin : undefined;
+      const current =
+        !okay && verified._tag === 'Failure' && pin !== undefined && request.profile === undefined
+          ? Option.getOrUndefined(yield* currentBundled)
+          : undefined;
+      const stale = current !== undefined && pin !== undefined && !sameNativeCandidate(current, pin);
       providers.push({
         id: check.id,
         state: okay ? 'pinned-candidate' : 'unavailable',
         ...(okay
           ? {}
           : {
-              cause:
-                verified._tag === 'Success'
+              cause: stale
+                ? 'stale-bundled-pin'
+                : verified._tag === 'Success'
                   ? 'deadline'
                   : Schema.is(SemanticSetupFault)(verified.failure)
                     ? verified.failure.reason
@@ -270,11 +292,13 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
             }),
         nextAction: okay
           ? 'Experimental host candidate only; license, distribution and platform release qualification remain gated'
-          : verified._tag === 'Failure' && Schema.is(SemanticSetupFault)(verified.failure)
-            ? verified.failure.nextAction
-            : check.id === 'typescript-native'
-              ? 'Verify the host-prepared native TypeScript asset against its reviewed pins; the asset and every parent directory must be owned by you or root and not group- or other-writable (chmod g-w <dir>); no download is performed'
-              : 'Verify the configured exact provider, SDK and runtime versions and SHA-256 digests, permissions and artifact bounds; no download is performed',
+          : stale
+            ? staleBundledPinAction
+            : verified._tag === 'Failure' && Schema.is(SemanticSetupFault)(verified.failure)
+              ? verified.failure.nextAction
+              : check.id === 'typescript-native'
+                ? 'Verify the host-prepared native TypeScript asset against its reviewed pins; the asset and every parent directory must be owned by you or root and not group- or other-writable (chmod g-w <dir>); no download is performed'
+                : 'Verify the configured exact provider, SDK and runtime versions and SHA-256 digests, permissions and artifact bounds; no download is performed',
         productionQualified: false,
       });
     }
@@ -290,11 +314,15 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
       JSON.stringify(catalog) === '{}';
     if ((checks.length === 0 && !policyOnlyReactivation) || (request.language && providers.length === 0))
       return result('missing', actions.missing, {providers});
-    if (EffectArray.some(providers, provider => provider.state === 'unavailable'))
-      return result('unavailable', 'Correct the pinned host artifacts and retry; prior configuration is retained', {
-        providers,
-        profileDigest: selected?.digest,
-      });
+    const unavailable = EffectArray.filter(providers, provider => provider.state === 'unavailable');
+    if (unavailable.length > 0)
+      return result(
+        'unavailable',
+        EffectArray.every(unavailable, provider => provider.cause === 'stale-bundled-pin')
+          ? staleBundledPinAction
+          : 'Correct the pinned host artifacts and retry; prior configuration is retained',
+        {providers, profileDigest: selected?.digest},
+      );
     if (action === 'setup') {
       if (!request.apply)
         return result(

@@ -601,6 +601,7 @@ const navigationInput = Schema.Struct({
       Schema.Struct({kind: Schema.Literals(['read-source', 'query']), selector: shortText, reason: text}),
     ).check(Schema.isMaxLength(navigationLimits.followUps)),
   ),
+  taskSeedIds: optional(Schema.Array(shortText).check(Schema.isMaxLength(navigationLimits.candidates))),
 });
 /**
  * Proof shapes are checked here only as JSON objects. The parent admits them right after decode through

@@ -2,7 +2,8 @@ import {Array as EffectArray, Effect, Path, Schema} from 'effect';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
-import {statusDevSkills} from '../dev_skills/index.js';
+import {applyDevSkills, statusDevSkills} from '../dev_skills/index.js';
+import {activeInstalledRelease, executingInstalledRelease} from '../installations.js';
 import {DevSkillsError, type DevSkillsTarget} from '../dev_skills/contract.js';
 import {devSkillsCompatibility, devSkillsRuntimeVersion} from '../dev_skills/manifest.js';
 import {verifyGeneration, generationRoot} from '../dev_skills/inspection.js';
@@ -22,7 +23,12 @@ const updateCommand = (target: DevSkillsTarget) =>
   `threadnote dev-skills update --agent ${safeName(target.surfaceId)} --scope ${target.scope} --profile ${target.profile}${target.cwd === undefined ? '' : ' --cwd .'}`;
 
 /** Bounded diagnostics from recorded enrollments; one broken target does not hide the others. */
-const targetChoices = Effect.fn('workflowTask.targetChoices')(function* (config: RuntimeConfig, checkout: string) {
+const targetChoices = Effect.fn('workflowTask.targetChoices')(function* (
+  config: RuntimeConfig,
+  checkout: string,
+  // A superseded process cannot be helped by an update command: the active release already sees these targets.
+  suggestUpdate = true,
+) {
   const context = yield* enrollmentContext(config).pipe(Effect.result);
   if (context._tag === 'Failure') return `Recorded target inspection failed (${codeOf(context.failure)}).`;
   const targets = EffectRecord.toEntries(context.success.homeIndex.targets).sort((left, right) =>
@@ -39,7 +45,7 @@ const targetChoices = Effect.fn('workflowTask.targetChoices')(function* (config:
             ? (result.success.targets[0]?.installationState ?? 'unavailable')
             : `inspection failed (${codeOf(result.failure)})`;
         const recovery =
-          state === 'update-available'
+          state === 'update-available' && suggestUpdate
             ? `; run ${updateCommand(entry.target)}${entry.target.cwd === undefined ? '' : ' from the target checkout'}`
             : '';
         return `${safeName(entry.target.surfaceId)} [${entry.target.profile}/${entry.target.scope}, installationTarget ${id}]: ${state}${recovery}`;
@@ -50,18 +56,36 @@ const targetChoices = Effect.fn('workflowTask.targetChoices')(function* (config:
   return `Recorded targets: ${EffectArray.join(choices, '; ')}${remaining > 0 ? `; and ${remaining} more` : ''}.`;
 });
 
+type ExecutingRelease = 'active' | 'superseded' | 'not-installed';
+
+/**
+ * Only the active installed release may move a shared target to its own bundle. A superseded process that still
+ * serves an agent would move the target back to its older bundle, and a source checkout is not a release.
+ */
+const executingRelease = Effect.gen(function* () {
+  const executing = yield* executingInstalledRelease();
+  if (!executing) return 'not-installed' as const;
+  const active = yield* activeInstalledRelease();
+  return active?.releaseRoot === executing.releaseRoot && active.version === executing.version
+    ? ('active' as const)
+    : ('superseded' as const);
+}).pipe(Effect.orElseSucceed((): ExecutingRelease => 'not-installed'));
+
 const targetRecovery = Effect.fn('workflowTask.targetRecovery')(function* (
   config: RuntimeConfig,
   checkout: string,
   target?: DevSkillsTarget,
   reason?: string,
   updateAvailable = false,
+  release: ExecutingRelease = 'not-installed',
 ) {
-  const choices = yield* targetChoices(config, checkout);
+  const choices = yield* targetChoices(config, checkout, release !== 'superseded');
   const command =
-    updateAvailable && target?.scope && target?.surfaceId && /^[A-Za-z0-9._-]{1,128}$/u.test(target.surfaceId)
-      ? ` Run ${updateCommand(target)}${target.cwd === undefined ? '' : ' from the target checkout'} to update this installation, then retry.`
-      : '';
+    updateAvailable && release === 'superseded'
+      ? ' This Threadnote process is older than the active installed release. Restart the agent host’s Threadnote MCP server, then retry.'
+      : updateAvailable && target?.scope && target?.surfaceId && /^[A-Za-z0-9._-]{1,128}$/u.test(target.surfaceId)
+        ? ` Run ${updateCommand(target)}${target.cwd === undefined ? '' : ' from the target checkout'} to update this installation, then retry.`
+        : '';
   return `Select installationTarget or --installation-target from the recorded targets.${reason ? ` Inspection code: ${reason}.` : ''} ${choices}${command}`;
 });
 
@@ -92,10 +116,30 @@ export const readNativeTaskInstalledTarget = (
         'needs-resources',
         yield* targetRecovery(config, checkout, undefined, 'target-checkout-mismatch'),
       );
-    const installed = yield* inCheckout(
+    const inspect = inCheckout(
       statusDevSkills(config, exactTarget ? selectorFor(exactTarget) : {agent: installationTarget}).pipe(Effect.result),
       checkout,
     );
+    let installed = yield* inspect;
+    // After a runtime install, an unmodified target is only one bundle behind: refresh it here instead of refusing.
+    // Update itself refuses when owned files were edited, so user changes are never overwritten.
+    const behind =
+      installed._tag === 'Success' && installed.success.targets.length === 1 ? installed.success.targets[0] : undefined;
+    const release =
+      behind?.installationState === 'update-available' ? yield* executingRelease : ('not-installed' as const);
+    if (
+      behind &&
+      release === 'active' &&
+      retainedGeneration === undefined &&
+      behind.enrolled &&
+      behind.enabled &&
+      behind.issues.length === 0 &&
+      allowedProfiles.includes(behind.target.profile)
+    ) {
+      // A concurrent start may refresh the same target first; the second inspection decides either way.
+      yield* inCheckout(applyDevSkills(config, 'update', selectorFor(behind.target)), checkout).pipe(Effect.ignore);
+      installed = yield* inspect;
+    }
     if (installed._tag === 'Failure')
       return yield* fail(
         'needs-resources',
@@ -128,6 +172,7 @@ export const readNativeTaskInstalledTarget = (
           target.target,
           target.issues[0]?.code,
           target.installationState === 'update-available',
+          release,
         ),
       );
     if (retainedGeneration !== undefined) {

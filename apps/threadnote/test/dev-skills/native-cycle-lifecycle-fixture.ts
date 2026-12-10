@@ -326,6 +326,28 @@ export const fixture = Effect.fn('test.nativeCycle.fixture')(function* (
     });
   return {...f, call, git, mutate, inspect, exported, document, revise};
 });
+export type AdvanceMainGit = (args: readonly string[]) => ReturnType<typeof runCommandEffect>;
+/** Advances `main` through a temporary linked worktree so the phase checkout is never disturbed. */
+export const advanceMain = (
+  f: Effect.Success<ReturnType<typeof fixture>>,
+  edit: (git: AdvanceMainGit, dir: string) => Effect.Effect<unknown, unknown, CommandExecutor>,
+) =>
+  Effect.gen(function* () {
+    const dir = f.path.join(yield* f.fs.makeTempDirectoryScoped({prefix: 'threadnote-advance-'}), 'wt');
+    yield* f.git(['worktree', 'add', dir, 'main']);
+    const git: AdvanceMainGit = args =>
+      runCommandEffect('git', [
+        '-C',
+        dir,
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@example.invalid',
+        ...args,
+      ]);
+    yield* edit(git, dir);
+    yield* f.git(['worktree', 'remove', '--force', dir]);
+  });
 export const reviewed = Effect.fn('test.nativeCycle.reviewed')(function* () {
   const f = yield* fixture();
   yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "phase one";\n');

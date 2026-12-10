@@ -15,6 +15,8 @@ import {TestClock} from 'effect/testing';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {CommandExecutor} from '@threadnote/platform/command';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
+import {completedConcurrentSnapshot} from '@threadnote/graph/indexer/concurrent_snapshot';
+import {readCodeGraphBuildStatuses} from '@threadnote/graph/build_status';
 import {codeGraphCommittedFileContentHash} from '@threadnote/graph/content_identity';
 import {inventoryRepositoryFromReusableCleanBase, worktreeBuildRequestObservation} from '@threadnote/graph/inventory';
 import {inventoryRepositoryFromReusableCleanBaseSlice} from '@threadnote/graph/inventory/sparse';
@@ -1522,6 +1524,43 @@ describe('cross-session code graph increments', () => {
         mode: 'full',
         stagedFiles: 6,
         totalFiles: 6,
+      });
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => (root === undefined ? undefined : rmSync(root, {force: true, recursive: true}))),
+      ),
+      provideTestLayer(ApplicationLayer),
+    );
+  });
+
+  native(it.effect)('does not reuse a same-request build whose snapshot has an earlier extractor set', () => {
+    let root: string | undefined;
+    return Effect.gen(function* () {
+      root = createRepository(4);
+      const home = join(root, '.threadnote-extractor-policy');
+      const initial = yield* indexAndLoadEffect(root, home);
+      const path = yield* Path.Path;
+      const store = yield* CodeGraphStore;
+      const {identity, snapshot} = initial.summary;
+      const layout = codeGraphLayout(path, home, identity.checkoutId, identity.worktreeId);
+      const completed = EffectArray.findFirst(
+        yield* readCodeGraphBuildStatuses(layout),
+        status => status.state === 'completed' && status.result?.snapshotId === snapshot.id,
+      );
+      const requestKey = Option.getOrThrow(completed).request!.key;
+      const reuse = completedConcurrentSnapshot(store, layout, identity, {dirty: false}, requestKey, {
+        requireDirectFull: false,
+        languagePacks: BUILTIN_LANGUAGE_PACK_REGISTRY,
+      });
+      expect((yield* reuse)?.id).toBe(snapshot.id);
+
+      // An earlier runtime with another extractor policy published this snapshot under the same build request.
+      replaceSnapshotExtractorSet(initial.databasePath, snapshot.id, 'earlier-extractor-policy');
+      expect(yield* reuse).toBeUndefined();
+      const query = yield* CodeGraphQueryService;
+      expect(yield* query.status(home, root, {requestMaintenance: false})).toMatchObject({
+        stale: true,
+        staleReason: 'extractor-changed',
       });
     }).pipe(
       Effect.ensuring(

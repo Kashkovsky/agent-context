@@ -4,6 +4,7 @@ import {Effect} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {SystemInfo} from '@threadnote/platform/system';
+import {ResourceStore} from '@threadnote/store/resource-store';
 import {isJsonObject} from '@threadnote/platform/json';
 import {reserveWorkflowNameFamily} from '../../src/workflow_automation/naming.js';
 import {resolveWorkflowBinding} from '../../src/workflow_memory/profile.js';
@@ -59,6 +60,44 @@ function requireString(value: unknown): string {
 }
 
 describe('native workflow naming corruption boundaries', () => {
+  effectIt.effect('allocates a name when unrelated project destinations exceed the family bound', () =>
+    Effect.gen(function* () {
+      const f = yield* nativeFixture();
+      const system = yield* SystemInfo;
+      const binding = yield* resolveWorkflowBinding(f.config, {
+        protocolVersion: 1,
+        action: 'bind',
+        workflowRunId: 'native-v1-crowded',
+        project: 'fixture',
+        featureId: 'feature',
+        generation: 'skill-generation-v1',
+        profile: 'desktop',
+      }).pipe(Effect.provideService(SystemInfo, {...system, currentDirectory: () => f.repo, environment: () => ({})}));
+      const store = yield* ResourceStore;
+      const active = 'threadnote://user/tester/memories/handoffs/active/fixture';
+      // More unrelated entries than the family bound, plus one entry that occupies ordinal 1.
+      const crowded = [
+        ...EffectArray.makeBy(8_200, index => ({
+          uri: `${active}/unrelated-${index}.md`,
+          type: 'file' as const,
+          size: 1,
+        })),
+        {uri: `${active}/workflow-crowded-title-plan.md`, type: 'file' as const, size: 1},
+      ];
+      const family = yield* reserveWorkflowNameFamily(f.config, binding, 'Crowded Title').pipe(
+        Effect.provideService(
+          ResourceStore,
+          ResourceStore.of({
+            ...store,
+            list: (location, uri, options) =>
+              uri === active ? Effect.succeed(crowded) : store.list(location, uri, options),
+          }),
+        ),
+      );
+      expect(family).toEqual({title: 'Crowded Title', family: {policyVersion: 1, slug: 'crowded-title', ordinal: 2}});
+    }).pipe(run),
+  );
+
   effectIt.effect(
     'rejects a malformed reservation before binding writes and permits retry after restoring its exact registry',
     () =>
@@ -79,7 +118,7 @@ describe('native workflow naming corruption boundaries', () => {
             generation: 'skill-generation-v1',
             profile: 'desktop',
           }).pipe(Effect.provideService(SystemInfo, scopedSystem));
-          const family = yield* reserveWorkflowNameFamily(f.config, baseBinding, title);
+          const {family} = yield* reserveWorkflowNameFamily(f.config, baseBinding, title);
           const registryPath = f.path.join(
             f.home,
             'workflow-automations',

@@ -3,6 +3,7 @@ import {isSafeInteger as checkedIsSafeInteger} from '@threadnote/platform/valida
 import {Array as EffectArray, Option as EffectOption} from 'effect';
 import {Predicate, Schema} from 'effect';
 import {isContextBriefAgentViewV1, isContextBriefV1} from './projector-validation.js';
+import {CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP} from './memory-evidence.js';
 import {
   AGENT_RESPONSE_ESTIMATED_BYTES_PER_TOKEN,
   AgentResponseBudgetTooSmallError,
@@ -254,12 +255,20 @@ function projectContextBriefCore(
     const key = projectionItemKey(item);
     return !requiredKeys.has(key) && !excludedKeys.has(key);
   });
-  const optionalItems =
-    suppressOptional || suppressOptionalAgentLocate
-      ? []
-      : responseFormat === 'agent'
-        ? agentSemanticOptionalProjectionItems(eligibleOptionalItems, requiredItems)
-        : laneStableOptionalProjectionItems(eligibleOptionalItems);
+  // An agent locate keeps only more locations: further graph cards and text matches.
+  const optionalItems = suppressOptional
+    ? []
+    : responseFormat === 'agent'
+      ? agentSemanticOptionalProjectionItems(
+          suppressOptionalAgentLocate
+            ? EffectArray.filter(
+                eligibleOptionalItems,
+                item => item.lane === 'graph-card' || item.lane === 'lexical-hit',
+              )
+            : eligibleOptionalItems,
+          requiredItems,
+        )
+      : laneStableOptionalProjectionItems(eligibleOptionalItems);
   const selectItems = (count: number): readonly ProjectionItem[] => [
     ...requiredItems,
     ...optionalItems.slice(0, count),
@@ -1342,8 +1351,11 @@ function projectionItems(
     responseFormat === 'agent' && logical.coverage.memory.codeAnchors === undefined && logical.mode === 'locate';
   // Reserve one linked memory, then the exact card, before admitting more stale handoffs.
   // A budget gap explains why evidence is missing, so it is the limitation that output trimming keeps first.
+  // A missing project memory is also stated first: it tells the agent that no decisions exist, not that they were cut.
   const budgetGapRank = (gap: string, rank: number) =>
-    EffectString.endsWith('-budget-exhausted')(gap) ? rank - logical.coverage.gaps.length : rank;
+    EffectString.endsWith('-budget-exhausted')(gap) || gap === CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP
+      ? rank - logical.coverage.gaps.length
+      : rank;
   const projected = [
     ...EffectArray.map(logical.coverage.gaps, (gap, rank) => ({
       id: coverageGapProjectionId(gap),
@@ -1852,7 +1864,9 @@ function agentSemanticOptionalProjectionItems(
   });
 }
 function agentSemanticLaneLimit(lane: ProjectionLane): number {
-  if (lane === 'durable-decision' || lane === 'graph-card' || lane === 'lexical-hit') return 2;
+  // Change sites are the main answer of a task brief: up to four graph cards.
+  if (lane === 'graph-card') return 4;
+  if (lane === 'durable-decision' || lane === 'lexical-hit') return 2;
   return ['handoff', 'graph-contract', 'issue', 'follow-up', 'verified-procedure'].includes(lane) ? 1 : 0;
 }
 

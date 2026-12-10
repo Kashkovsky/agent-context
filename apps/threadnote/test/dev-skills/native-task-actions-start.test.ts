@@ -1382,12 +1382,12 @@ describe('native task actions', () => {
         );
         expect(resumed).toMatchObject({status: 'resumed', runId, taskRef: runId});
         const {intent: _intent, ...withoutIntent} = base;
+        // A resume by featureName and taskRef alone returns the saved task; it never needs the intent again.
         const resumeWithoutIntent = yield* runNativeTaskStart(config, {...withoutIntent, taskRef: runId}).pipe(
-          Effect.result,
+          Effect.provideService(SystemInfo, testSystem),
+          Effect.provideService(ResourceStore, interruptedStore),
         );
-        expect(resumeWithoutIntent).toMatchObject({
-          failure: {code: 'invalid-request', message: expect.stringContaining('resume requires intent')},
-        });
+        expect(resumeWithoutIntent).toMatchObject({status: 'resumed', runId, taskRef: runId});
         const viewByFeatureName = yield* readNativeTaskView(config, {runId: 'fixture-refresh', callerCwd: f.repo}).pipe(
           Effect.result,
         );

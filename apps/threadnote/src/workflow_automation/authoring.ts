@@ -85,6 +85,10 @@ import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
+/** Refusals for a repeated save whose intent differs from the admitted one; the start names the original title. */
+export const authoringSaveIntentMismatch = 'Resume the exact authoring save admitted by this run.';
+export const compactSavePrefixMismatch =
+  'The admitted compact save prefix differs from its exact original write sequence.';
 const fail = (code: string, message: string) => WorkflowAutomationError.make({code, message});
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
 const id = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u));
@@ -1201,8 +1205,7 @@ const recoverAuthoringChild = <R>(
       const reservation = state?.authoringSave;
       if (!state || !reservation) return false;
       const {saveDigest} = authoringSaveIntent(state, request, document, validation);
-      if (reservation.intentDigest !== saveDigest)
-        return yield* fail('pending-operation', 'Resume the exact authoring save admitted by this run.');
+      if (reservation.intentDigest !== saveDigest) return yield* fail('pending-operation', authoringSaveIntentMismatch);
       const pending = EffectArray.filter(state.operations, operation => operation.status === 'prepared');
       if (pending.length !== 1) return false;
       const child = pending[0];
@@ -1250,7 +1253,7 @@ const saveAuthoring = <R>(
       if (state.closeoutSave) return yield* fail('pending-operation', 'Finish the admitted closeout before authoring.');
       const {rootUri, readiness, metadata, saveDigest} = authoringSaveIntent(state, request, document, validation);
       if (state.authoringSave && state.authoringSave.intentDigest !== saveDigest)
-        return yield* fail('pending-operation', 'Resume the exact authoring save admitted by this run.');
+        return yield* fail('pending-operation', authoringSaveIntentMismatch);
       const initialCompactResume =
         state.authoringSave?.operationStart === 0 &&
         state.authoringSave.rootUri === null &&
@@ -1302,10 +1305,7 @@ const saveAuthoring = <R>(
                   sha256HexSync,
                 ) !== existing.intentDigest)
             )
-              return yield* fail(
-                'pending-operation',
-                'The admitted compact save prefix differs from its exact original write sequence.',
-              );
+              return yield* fail('pending-operation', compactSavePrefixMismatch);
             prefixPosition++;
             if (existing?.status === 'verified') {
               const retained = existing.artifact;

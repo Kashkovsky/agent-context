@@ -124,6 +124,24 @@ export const resolveRecallScope = Effect.fn('memory.resolveRecallScope')(functio
   };
 });
 
+/**
+ * Manifest projects whose root is the caller checkout. An empty result means the repository has no configured
+ * Threadnote project; a derived repository name alone is not a configuration.
+ */
+export const resolveConfiguredCheckoutProjects = Effect.fn('memory.resolveConfiguredCheckoutProjects')(function* (
+  manifestPath: string,
+  callerCwd: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  if (!(yield* fs.exists(manifestPath))) return [];
+  const manifest = yield* readSeedManifest(manifestPath).pipe(
+    Effect.mapError(cause =>
+      RecallScopeError.make({cause, message: 'Configured recall manifest could not be read or parsed.'}),
+    ),
+  );
+  return (yield* resolveCheckoutProjects(manifest, callerCwd, undefined)) ?? [];
+});
+
 const resolveCheckoutProjects = Effect.fn('memory.resolveCheckoutProjects')(function* (
   manifest: SeedManifest | undefined,
   callerCwd: string,

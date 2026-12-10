@@ -44,7 +44,7 @@ import {CurrentNativeJobAutoLaunch, runNativeJobWorker} from '../../src/workflow
 import {readNativeCloseoutJournal} from '../../src/workflow_automation/closeout_store.js';
 import {decodeJournal} from '../../src/workflow_automation/closeout_request_schema.js';
 import {stableJson} from '../../src/workflow_memory/protocol.js';
-import {object, run} from './native-cycle-lifecycle-fixture.js';
+import {advanceMain, object, run} from './native-cycle-lifecycle-fixture.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {
   windowsRealGitFixtureTimeout,
@@ -1569,10 +1569,16 @@ describe('native task actions', () => {
       yield* f.git(['commit', '--allow-empty', '-m', 'Same tree']);
       expect(yield* card()).toMatchObject({next: {action: 'validate'}});
       const originalBase = EffectString.trim((yield* f.git(['rev-parse', 'main'])).stdout);
-      const advancedBase = EffectString.trim((yield* f.git(['rev-parse', 'HEAD'])).stdout);
-      yield* f.git(['update-ref', 'refs/heads/main', advancedBase]);
+      // A base that carries the reviewed content keeps the review current, so this advance differs from it.
+      yield* advanceMain(f, (git, dir) =>
+        Effect.gen(function* () {
+          yield* f.fs.writeFileString(f.path.join(dir, 'source.ts'), 'export const fixture = "base edit";\n');
+          yield* git(['commit', '-am', 'Base advance over the reviewed file']);
+        }),
+      );
       expect(yield* card()).toMatchObject({status: 'ready', next: {action: 'implement', phaseId: 'one'}});
       yield* f.git(['update-ref', 'refs/heads/main', originalBase]);
+      expect(yield* card()).toMatchObject({next: {action: 'validate'}});
       yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "revised result";\n');
       yield* f.git(['add', 'source.ts']);
       yield* f.git(['commit', '-m', 'Revised result']);

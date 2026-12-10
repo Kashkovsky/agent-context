@@ -113,7 +113,15 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
                 yield* control.stage(stage);
                 control.initializationFailure?.('rejected');
                 // The startup binding reports the project check's fault code; only the preparation stage keeps it.
-                yield* makeSemanticStartupBinding(control).failed(Cause.fail(LspFault.make({code: 'capacity'})));
+                makeSemanticStartupBinding(control).untrackedContent({count: 5, paths: ['tools/shared']});
+                yield* makeSemanticStartupBinding(control).failed(
+                  Cause.fail(
+                    LspFault.make({
+                      code: 'prerequisite',
+                      preparationDiagnostic: {reason: 'symlink-to-worktree-or-ancestor', relativePath: 'tools/link'},
+                    }),
+                  ),
+                );
                 control.termination(
                   Effect.sync(() => {
                     terminations++;
@@ -139,8 +147,11 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
             cleanup: 'pending',
           });
           expect(evidence.initializationFailureCode).toBe(!cancel && stage === 'initializing' ? 'rejected' : undefined);
-          expect(evidence.preparationFailureCode).toBe(
-            !cancel && stage === 'preparing-project' ? 'capacity' : undefined,
+          const prepared = !cancel && stage === 'preparing-project';
+          expect(evidence.preparationFailureCode).toBe(prepared ? 'prerequisite' : undefined);
+          expect(evidence.untrackedContent).toEqual({count: 5, paths: ['tools/shared']});
+          expect(evidence.preparationDiagnostic).toEqual(
+            prepared ? {reason: 'symlink-to-worktree-or-ancestor', relativePath: 'tools/link'} : undefined,
           );
           expect(closes).toBe(0);
           yield* TestClock.adjust(2000);

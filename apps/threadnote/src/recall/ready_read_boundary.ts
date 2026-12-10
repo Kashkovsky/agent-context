@@ -19,6 +19,7 @@ import {
   type ReadDeadline,
 } from '@threadnote/platform/read_deadline';
 import {RecallEmbeddingWakePort} from '@threadnote/recall/background/demand';
+import {forkDetachedRecallWake} from './detached_wakes.js';
 import {readRecallLexicalDemand} from '@threadnote/recall/background/lexical-demand';
 import {requestMissingRecallReadyDirectory} from '@threadnote/recall/index';
 import {SystemInfo} from '@threadnote/platform/system';
@@ -85,27 +86,38 @@ export const makeReadyRecallReadBoundary = Effect.fn('recall.makeReadyReadBounda
         ['status', 'generation', 'vector-readiness', 'vector-state', 'vector-scores'].includes(request.operation))
     )
       return Effect.void;
-    const work = Effect.gen(function* () {
-      // A worker interrupted after durable enqueue may not have returned its wake bit.
-      // Read only this request's bounded demand receipt; never enqueue a new revision here.
-      if (requested === undefined) {
-        const variants =
-          request.operation === 'memory-connections'
-            ? [false, true]
-            : ['includeInactive' in request.options ? request.options.includeInactive : false];
-        const demands = yield* Effect.forEach(variants, includeInactive =>
-          readRecallLexicalDemand({
-            ...request.config,
-            includeInactive,
-          }),
-        );
-        if (!EffectArray.some(demands, demand => demand?.revision !== undefined)) return;
-      }
-      yield* wake(request.config.agentContextHome);
+    // A worker interrupted after durable enqueue may not have returned its wake bit.
+    // Read only this request's bounded demand receipt; never enqueue a new revision here.
+    // The 50 ms bound covers only this check. A check that does not finish wakes anyway.
+    const check = Effect.gen(function* () {
+      const variants =
+        request.operation === 'memory-connections'
+          ? [false, true]
+          : ['includeInactive' in request.options ? request.options.includeInactive : false];
+      const demands = yield* Effect.forEach(variants, includeInactive =>
+        readRecallLexicalDemand({
+          ...request.config,
+          includeInactive,
+        }),
+      );
+      return EffectArray.some(demands, demand => demand?.revision !== undefined);
     });
-    return (deadline === undefined ? work : withinReadDeadline(deadline, work)).pipe(
-      Effect.timeout('50 millis'),
-      Effect.catchCause(cause => (Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.void)),
+    const pending =
+      requested === true
+        ? Effect.succeed(true)
+        : (deadline === undefined ? check : withinReadDeadline(deadline, check)).pipe(
+            Effect.timeout('50 millis'),
+            Effect.catchCause(cause => (Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.succeed(true))),
+          );
+    return pending.pipe(
+      Effect.flatMap(queued =>
+        queued
+          ? // The wake bounds its own lock waits and spawn. Detach it so the read budget or the
+            // caller's cancellation cannot cut it off before launch and strand the accepted demand.
+            // The process exit awaits it, so a command that fails right after the read keeps the wake.
+            forkDetachedRecallWake(wake(request.config.agentContextHome).pipe(Effect.ignore))
+          : Effect.void,
+      ),
       Effect.provide(maintenanceContext),
       Effect.provideService(CallerReadCancellation, false),
     );

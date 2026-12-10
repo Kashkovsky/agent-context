@@ -16,6 +16,8 @@ import {compileContextBriefWith} from '../../src/compiler.js';
 import {unavailableContextBriefGraphEvidence} from '../../src/graph/evidence.js';
 import {
   contextBriefLexicalPatterns,
+  contextBriefLexicalRevParseFailure,
+  contextBriefLexicalTaskWords,
   parseContextBriefLexicalGrepOutput,
   rankContextBriefLexicalHits,
   readContextBriefLexicalEvidence,
@@ -54,36 +56,54 @@ describe('Context Brief lexical patterns', () => {
 });
 
 describe('Context Brief lexical hits', () => {
-  it('parses git grep records and ranks files by distinct, then rarer, matched texts', () => {
+  it('parses git grep records, keeping a path with a line feed and dropping malformed records', () => {
     const output = EffectArray.join(
       [
         'src/a.ts\x0010\x00EditorTab',
-        'src/a.ts\x0011\x00tabGroup',
-        'src/b.ts\x003\x00EditorTab',
-        'src/b.ts\x004\x00editor.limit',
-        'src/c.ts\x001\x00EditorTab',
-        'src/c.ts\x002\x00TabGroup',
-        'resources/actions.xml\x007\x00EditorTab',
-        'src/e.ts\x001\x00EditorTab',
         'odd\nname.ts\x002\x00tabGroup',
         'malformed line',
         'src/d.ts\x00zero\x00EditorTab',
       ],
       '\n',
     );
-    const matches = parseContextBriefLexicalGrepOutput(output);
-    expect(matches).toHaveLength(9);
-    expect(matches[8]).toEqual({line: 2, path: 'odd\nname.ts', text: 'tabGroup'});
-    const hits = rankContextBriefLexicalHits(EffectArray.take(matches, 8));
-    // Two texts rank first; editor.limit matches one file, so b.ts leads. A configuration file wins a tie.
-    expect(EffectArray.map(hits, hit => hit.path)).toEqual([
-      'src/b.ts',
-      'src/a.ts',
-      'src/c.ts',
-      'resources/actions.xml',
-      'src/e.ts',
+    expect(parseContextBriefLexicalGrepOutput(output)).toEqual([
+      {line: 10, path: 'src/a.ts', text: 'EditorTab'},
+      {line: 2, path: 'odd\nname.ts', text: 'tabGroup'},
     ]);
-    expect(hits[0]).toMatchObject({line: 4, rank: 0, terms: ['editor.limit', 'EditorTab']});
+  });
+
+  it('ranks files by the rare task words they cover, then by the most words one match joins', () => {
+    const words = contextBriefLexicalTaskWords(request.task).words;
+    expect(words).toEqual(['limit', 'editor', 'tab', 'group']);
+    const matches = parseContextBriefLexicalGrepOutput(
+      EffectArray.join(
+        [
+          // Many matches of the common words editor, tab and group only.
+          'src/api.ts\x001\x00EditorTabGroup',
+          'src/api.ts\x002\x00tabGroup',
+          'src/api.ts\x003\x00EditorTab',
+          'src/api2.ts\x001\x00EditorTabGroup',
+          'src/api3.ts\x001\x00EditorGroup',
+          // limit is rare: one file joins it with editor, one joins it in a single longer match.
+          'src/observer.ts\x0040\x00EditorGroup',
+          'src/observer.ts\x0036\x00editor.limit',
+          'src/contribution.ts\x0094\x00limitEditorTab',
+          'src/contribution.ts\x0095\x00EditorGroup',
+        ],
+        '\n',
+      ),
+    );
+    const hits = rankContextBriefLexicalHits(matches, words);
+    expect(EffectArray.map(hits, hit => hit.path)).toEqual([
+      'src/contribution.ts',
+      'src/observer.ts',
+      'src/api.ts',
+      'src/api2.ts',
+      'src/api3.ts',
+    ]);
+    // The named line covers the most task words, and terms keep their written case, rarest first.
+    expect(hits[0]).toMatchObject({line: 94, rank: 0});
+    expect(hits[1]).toMatchObject({line: 36, terms: ['editor.limit', 'EditorGroup']});
   });
 });
 
@@ -174,7 +194,7 @@ describe('Context Brief lexical lane', () => {
   );
 });
 
-type FakeOutcome = 'matches' | 'none' | 'timeout' | 'output-limit' | 'cleanup' | 'not-a-checkout';
+type FakeOutcome = 'matches' | 'none' | 'timeout' | 'output-limit' | 'cleanup' | 'not-a-checkout' | 'unsafe';
 
 /** A Git stand-in: `rev-parse` answers first, then each scan answers by its pathspec. */
 const fakeGit = (outcomes: {
@@ -191,7 +211,23 @@ const fakeGit = (outcomes: {
       case 'none':
         return Effect.fail(CommandFailed.make({...fields(args), exitCode: 1, stderr: '', stdout: ''}));
       case 'not-a-checkout':
-        return Effect.fail(CommandFailed.make({...fields(args), exitCode: 128, stderr: '', stdout: ''}));
+        return Effect.fail(
+          CommandFailed.make({
+            ...fields(args),
+            exitCode: 128,
+            stderr: 'fatal: not a git repository (or any of the parent directories): .git\n',
+            stdout: '',
+          }),
+        );
+      case 'unsafe':
+        return Effect.fail(
+          CommandFailed.make({
+            ...fields(args),
+            exitCode: 128,
+            stderr: "fatal: detected dubious ownership in repository at '/workspace/editor'\n",
+            stdout: '',
+          }),
+        );
       case 'timeout':
         return Effect.fail(CommandTimedOut.make({...fields(args), timeoutMs: 1}));
       case 'output-limit':
@@ -243,6 +279,16 @@ describe('Context Brief lexical scan outcomes', () => {
         const outside = fakeGit({index: 'not-a-checkout', config: 'matches', code: 'matches'});
         expect(yield* read(outside)).toEqual({gaps: [], hits: []});
         expect(outside.calls).toEqual(['rev-parse']);
+      }),
+    );
+
+    effectIt.effect('reports a checkout that Git refuses or cannot read as a gap, never as no checkout', () =>
+      Effect.gen(function* () {
+        const unsafe = fakeGit({index: 'unsafe', config: 'matches', code: 'matches'});
+        expect(yield* read(unsafe)).toEqual({gaps: ['lexical-scan-unsafe-repository'], hits: []});
+        expect(unsafe.calls).toEqual(['rev-parse']);
+        expect(contextBriefLexicalRevParseFailure('fatal: unable to read index\n')).toBe('lexical-scan-unavailable');
+        expect(contextBriefLexicalRevParseFailure('')).toBe('lexical-scan-unavailable');
       }),
     );
 

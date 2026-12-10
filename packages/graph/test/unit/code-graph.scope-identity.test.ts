@@ -79,7 +79,7 @@ describe('scope-bound graph identities', () => {
       content: 'cgc_8727caa2516f45cca7a00b6560f89c990882f34b',
       sparseSnapshot: 'cgsn_9f2d7685baa60d382ff6e1c8718b0bcfebd21307',
       sparseContent: 'cgc_c30b1bbfb3e0a77e420d5fcd18afce1f03ac91d4',
-      request: '69fc2f8d4999415368688428837fe760043a4ba87664235aeaeb3138ee9cc787',
+      request: '11d2467d7d11294f334c688ec70ebf0f557542f78b2777b2da0d5aab7e43cf29',
     };
     const native = registryFor('native');
     expect(identities(undefined, native)).toEqual(expected);

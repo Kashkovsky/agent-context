@@ -20,24 +20,45 @@ import {
   type RuntimeOwnedProviderExpectedDarwinImage,
   type RuntimeOwnedProviderObservation,
 } from '@threadnote/platform/system';
+/**
+ * Repository-relative `/` path of a refused entry: bounded, with no absolute, parent or control parts. Its JSON form
+ * (escapes and quotes included) is at most 512 UTF-8 bytes, so a verifier reply with one diagnostic or two note paths
+ * fits its 2048-byte output limit.
+ */
+export const PreparationRelativePath = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.makeFilter(value => new TextEncoder().encode(JSON.stringify(value)).length <= 512),
+  Schema.isPattern(/^[^\\:\p{Cc}\p{Cf}\uD800-\uDFFF\uFFFE\uFFFF]+$/u),
+  Schema.makeFilter(value =>
+    EffectArray.every(EffectString.split('/')(value), part => part !== '' && part !== '.' && part !== '..'),
+  ),
+);
 /** Bounded refusal context only; never input admission or native-ownership evidence. */
 export const JavaPreparationDiagnostic = Schema.Struct({
   reason: Schema.Literal('unexpected-copied-project-entry'),
   entryType: Schema.Literals(['File', 'Directory']),
-  relativePath: Schema.optional(
-    Schema.String.check(
-      Schema.isMinLength(1),
-      Schema.isMaxLength(512),
-      Schema.isPattern(/^[^\\:\p{Cc}\p{Cf}\uD800-\uDFFF\uFFFE\uFFFF]+$/u),
-      Schema.makeFilter(value =>
-        EffectArray.every(EffectString.split('/')(value), part => part !== '' && part !== '.' && part !== '..'),
-      ),
-    ),
-  ),
+  relativePath: Schema.optional(PreparationRelativePath),
 });
+/** Why the project basis refused an entry; for a symlink the path names the link, never its target. */
+export const ProjectPreparationDiagnostic = Schema.Struct({
+  reason: Schema.Literals([
+    'symlink-to-worktree-or-ancestor',
+    'symlink-into-git-metadata',
+    'symlink-to-unsupported-file-type',
+    'symlink-target-unreadable',
+    'configuration-not-canonical',
+    'configuration-invalid',
+    'configuration-plugins',
+    'configuration-unresolved-extends',
+    'configuration-reference-outside',
+  ]),
+  relativePath: Schema.optional(PreparationRelativePath),
+});
+export type ProjectPreparationDiagnostic = typeof ProjectPreparationDiagnostic.Type;
+export const PreparationDiagnostic = Schema.Union([JavaPreparationDiagnostic, ProjectPreparationDiagnostic]);
 export class LspFault extends Schema.TaggedError<LspFault, {readonly brand: unique symbol}>()('LspFault', {
   code: Schema.Literals(['protocol', 'capacity', 'write', 'exit', 'timeout', 'closing', 'rejected', 'prerequisite']),
-  preparationDiagnostic: Schema.optional(JavaPreparationDiagnostic),
+  preparationDiagnostic: Schema.optional(PreparationDiagnostic),
 }) {}
 /**
  * A fault that retires the provider session. An attach-only read runs inside another request's short budget: its
@@ -136,6 +157,20 @@ export interface WireStop {
   readonly stdioClosed: boolean;
   readonly fault: LspFault | undefined;
 }
+/**
+ * Symlinks whose target directory lies outside the worktree: the project basis records each link but not the content
+ * behind it. Bounded: the count and at most two repository-relative link paths, never a target.
+ */
+export const UntrackedContentNote = Schema.Struct({
+  count: Schema.Int.check(Schema.isGreaterThan(0)),
+  paths: Schema.Array(PreparationRelativePath).check(Schema.isMaxLength(2)),
+});
+export type UntrackedContentNote = typeof UntrackedContentNote.Type;
+/** Receives the untracked-content note of a project basis computed for a readiness start. */
+export const SemanticUntrackedContent = Context.Reference<(note: UntrackedContentNote) => void>(
+  'semantic/UntrackedContent',
+  {defaultValue: () => () => {}},
+);
 /** Host-owned startup cancellation follows the original native capability, including Java wires. */
 export const SemanticWireStartup = Context.Reference<
   | {

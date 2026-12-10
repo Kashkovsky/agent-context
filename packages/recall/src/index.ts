@@ -1737,8 +1737,12 @@ const ensureRecallDatabaseFresh = Effect.fn('recall.ensureDatabaseFresh')(functi
         return yield* recallRefreshSuperseded();
       return yield* publishPreparedRecallDatabase(sql, config, options.includeInactive, prepared);
     });
+    // A canonical mutation after the cut does not invalidate this preparation: every input it
+    // read is verified unchanged, and the publication records the cut's own canonical and marker
+    // generations, so the index stays stale and the next pass indexes only the later changes.
+    // Rejecting it instead lets a steady stream of writers supersede every pass indefinitely.
     const checkFileCut = Effect.gen(function* () {
-      if ((yield* capture()).seal !== base.seal) return yield* recallRefreshSuperseded();
+      if ((yield* capture()).structuralSeal !== base.structuralSeal) return yield* recallRefreshSuperseded();
     });
     // Checkpoint I/O must not run as part of the final COMMIT while both file locks are held.
     yield* sql.unsafe('PRAGMA wal_autocheckpoint = 0');
@@ -1765,7 +1769,12 @@ const ensureRecallDatabaseFresh = Effect.fn('recall.ensureDatabaseFresh')(functi
     const observedMarker = base.staleMarker;
     const finish = Effect.gen(function* () {
       if (observedMarker && base.metadata.get('stale_generation') !== observedMarker.generation)
-        yield* clearStaleMarkerInvalidations(fs, staleMarkerBasePath, observedMarker).pipe(
+        yield* clearStaleMarkerInvalidations(
+          fs,
+          staleMarkerBasePath,
+          observedMarker,
+          base.canonicalMutationGeneration,
+        ).pipe(
           Effect.catch(error =>
             emitRecallDiagnostic(config.agentContextHome, {
               event: 'recall.invalidation-failed',
@@ -1795,8 +1804,10 @@ const ensureRecallDatabaseFresh = Effect.fn('recall.ensureDatabaseFresh')(functi
       yield* sql.unsafe('PRAGMA wal_checkpoint(TRUNCATE)');
       yield* sql.unsafe('PRAGMA journal_mode = DELETE');
       yield* removeRecallDatabaseAuxiliaryFiles(fs, databasePath);
+      // Like the normal path, a later canonical write does not supersede recovery: the cut publishes
+      // behind and the next pass catches up incrementally. Otherwise steady writers block repair forever.
       activation.publication = {
-        seal: base.seal,
+        structuralSeal: base.structuralSeal,
         metadataCut: recallMetadataCut(yield* loadRecallMetadata(sql)),
         sourceInputs: prepared.sourceInputs,
         finish,

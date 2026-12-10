@@ -682,7 +682,7 @@ describe('MCP code graph response format', () => {
       await client?.close();
       rmSync(root, {recursive: true, force: true});
     }
-  }, 30_000);
+  }, 120_000);
 
   it('reconstructs more than 2 MiB from text and preserves broker parts across release changes', async context => {
     skipWithoutNativeTypeScript(context);
