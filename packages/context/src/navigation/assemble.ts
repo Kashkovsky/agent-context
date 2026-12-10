@@ -202,7 +202,7 @@ export function assembleNavigationAnswer(input: NavigationInput): NavigationAnsw
       adjacency.set(from, forward);
       adjacency.set(to, backward);
     }
-    // Each seed's route is walked in seed order, so a node belongs to the first route that reaches it.
+    // Routes are walked in seed order. A node belongs to the first walk that reaches it; a walk stops at another seed.
     for (const [routeIndex, seed] of seeds.entries()) {
       const queue = [seed];
       for (let index = 0; index < queue.length; index++) {

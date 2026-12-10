@@ -1860,7 +1860,7 @@ function agentSemanticOptionalProjectionItems(
   });
 }
 function agentSemanticLaneLimit(lane: ProjectionLane): number {
-  // Change sites are the main answer of a task brief: up to four graph cards, each in a different file first.
+  // Change sites are the main answer of a task brief: up to four graph cards.
   if (lane === 'graph-card') return 4;
   if (lane === 'durable-decision' || lane === 'lexical-hit') return 2;
   return ['handoff', 'graph-contract', 'issue', 'follow-up', 'verified-procedure'].includes(lane) ? 1 : 0;

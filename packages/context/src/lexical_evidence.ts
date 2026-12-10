@@ -234,8 +234,15 @@ export function rankContextBriefLexicalHits(
   }
   const rarity = (key: string) => Math.log2(1 + files.size / (fileCounts.get(key) ?? 1));
   const wordWeight = (word: string) => Math.log2(1 + files.size / (wordCounts.get(word) ?? 1));
-  const coverage = (keys: Iterable<string>) =>
-    EffectArray.reduce([...new Set(EffectArray.flatMap([...keys], wordsOf))], 0, (sum, word) => sum + wordWeight(word));
+  // Sum in task word order, so two files that cover the same words get the same score.
+  const coverage = (keys: Iterable<string>) => {
+    const found = new Set(EffectArray.flatMap([...keys], wordsOf));
+    return EffectArray.reduce(
+      EffectArray.filter(words, word => found.has(word)),
+      0,
+      (sum, word) => sum + wordWeight(word),
+    );
+  };
   const ranked = EffectArray.map([...files.entries()], ([path, file]) => {
     let bestLine = 0;
     let bestCoverage = -1;

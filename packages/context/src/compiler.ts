@@ -420,7 +420,7 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
     const taskGraph = graph;
     const anchored =
       anchorPaths.length > 0 && (yield* followUpGraphRead)
-        ? yield* readGraph({...plan.graph, codeRefs: anchorPaths, mode: 'locate'})
+        ? yield* readGraph({...plan.graph, codeRefs: anchorPaths, detail: 'compact', mode: 'locate'})
         : undefined;
     graph = fuseContextBriefLexicalGraphCards(
       taskGraph,
