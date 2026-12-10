@@ -37,6 +37,7 @@ import {
   nativePlanIntentPolicyForSave,
   nativeSpecIntentDigest,
   NativeDerivedOwnershipPlanIntentPolicyVersion,
+  NativePlanIntentPolicyVersion,
   nativeAuthoringSchemaDetail,
 } from '@threadnote/workflow-automations/authoring';
 import {readNativeWorkflowState} from './store.js';
@@ -54,7 +55,14 @@ import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {workflowEvidenceUriInScope} from '../workflow_memory/evidence.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {nativeWorkflowError} from './memory.js';
-import {portableEvidenceBody, publishPortablePlanPayload, type PortablePlanPayload} from './portable_plan.js';
+import {
+  isUnshareableAuthoringBody,
+  portableEvidenceBody,
+  portableEvidenceRefs,
+  publishPortablePlanPayload,
+  unshareableAuthoringMessage,
+  type PortablePlanPayload,
+} from './portable_plan.js';
 
 const fail = (code: string, message: string) => WorkflowAutomationError.make({code, message});
 const text = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096));
@@ -259,6 +267,20 @@ const pinEvidenceRefUris = (config: RuntimeConfig, project: string, raw: unknown
       );
     });
     return {...raw, context: {...raw.context, evidenceRefs}};
+  });
+/** Refuses at save time evidence that would only fail the share after approval. */
+const rejectAuthoringEvidence = (config: RuntimeConfig, project: string, document: NativeAuthoringDocument) =>
+  Effect.gen(function* () {
+    const store = yield* ResourceStore;
+    const location = {account: config.account, home: config.agentContextHome, user: config.user};
+    for (const reference of portableEvidenceRefs(document.context.evidenceRefs, document)) {
+      if (!evidenceUriInScope({user: config.user, project}, reference.uri)) continue;
+      const content = yield* store.read(location, reference.uri).pipe(Effect.option);
+      if (O.isNone(content)) continue;
+      const body = parseMemoryDocument(reference.uri, content.value)?.body;
+      if (body !== undefined && isUnshareableAuthoringBody(body))
+        return yield* fail('invalid-content', unshareableAuthoringMessage(`context.evidenceRefs ${reference.uri}`));
+    }
   });
 /** Decodes caller business JSON; metadata, source evidence and export fields stay runtime-owned. */
 const decodeBusinessContent = (config: RuntimeConfig, project: string, documentKind: 'spec' | 'plan', input: unknown) =>
@@ -685,7 +707,10 @@ export const runNativeTaskAuthoring = (config: RuntimeConfig, input: unknown) =>
       const store = yield* ResourceStore;
       const evidence: PortablePlanPayload['evidence'][number][] = [];
       const references = new Map<string, (typeof document.context.evidenceRefs)[number]>();
-      for (const reference of [...document.context.evidenceRefs, ...(linkedSpecDocument?.context.evidenceRefs ?? [])]) {
+      for (const reference of portableEvidenceRefs(
+        [...document.context.evidenceRefs, ...(linkedSpecDocument?.context.evidenceRefs ?? [])],
+        document,
+      )) {
         const earlier = references.get(reference.uri);
         if (earlier && stableJson(earlier) !== stableJson(reference))
           return yield* fail(
@@ -719,6 +744,9 @@ export const runNativeTaskAuthoring = (config: RuntimeConfig, input: unknown) =>
           },
           documentHash: root.documentHash,
           intentHash: root.intentHash,
+          ...(root.planIntentPolicyVersion === NativePlanIntentPolicyVersion
+            ? {}
+            : {intentPolicyVersion: root.planIntentPolicyVersion ?? 1}),
           review: {outcome: 'accepted', blockingIssueCount: 0},
           approval: 'approved',
         },
@@ -946,6 +974,7 @@ export const runNativeTaskAuthoring = (config: RuntimeConfig, input: unknown) =>
         source,
         ...(spec ? {spec} : {}),
       });
+      yield* rejectAuthoringEvidence(config, project, document);
       const structural = validateNativeAuthoring(document, {planIntentPolicyVersion});
       if (structural.issues.length) return {status: 'needs-planning', issues: structural.issues};
       if (!stored) {
