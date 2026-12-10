@@ -33,6 +33,7 @@ const isRange = (value: Json): value is Range =>
  */
 const POSITION_BASE_NOTE =
   'Locations are one-based line:column; as request.position pass zero-based {line: line-1, character: column-1}.';
+const CITED_LOCATION = /\d+:\d+|\bline \d+/u;
 
 /** One-based line:column, as editors and agents cite source. */
 function location(uri: Json, range: Json, worktree: string): string {
@@ -152,7 +153,7 @@ export function formatSemanticAgentQuery(result: SemanticAgentQueryResult): stri
       ),
     );
   }
-  if (result.items.length > 0) lines.push(POSITION_BASE_NOTE);
+  if (EffectArray.some(lines.slice(1), line => CITED_LOCATION.test(line))) lines.push(POSITION_BASE_NOTE);
   if (result.next !== null) lines.push(`More: pass request.cursor ${JSON.stringify(result.next)}`);
   return EffectArray.join(lines, '\n');
 }

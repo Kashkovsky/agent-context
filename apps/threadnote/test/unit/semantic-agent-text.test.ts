@@ -51,6 +51,10 @@ describe('semantic agent text', () => {
     expect(text).toContain('src/c.ts:3:7');
     // A cited location reused as request.position must be shifted, so the text names both bases.
     expect(text).toMatch(/one-based[\s\S]*zero-based/u);
+    // Items that cite no location do not need the note.
+    expect(
+      formatSemanticAgentQuery({...result, items: [{contents: 'const a: number'}], remaining: 0, next: null}),
+    ).not.toMatch(/zero-based/u);
     expect(text).toContain('of 5');
     // The cursor is printed as exact JSON so the agent can pass it back as request.cursor.
     expect(text).toContain(JSON.stringify(next));
