@@ -949,6 +949,43 @@ native(describe)('native code graph extraction', () => {
   });
 });
 
+describe('bundled TypeScript signatures', () => {
+  it('starts decorated declaration signatures at the header and keeps modifiers', async () => {
+    const [facts] = await nativeRepositoryFileFacts([
+      sourceFile(
+        'src/commands.ts',
+        EffectArray.join(
+          [
+            'declare function command(id: string, options?: object): MethodDecorator;',
+            'declare function injectable(): ClassDecorator;',
+            '@injectable()',
+            'export abstract class CommandCenter {',
+            "  @command('git.commit', {",
+            '    repository: true,',
+            '  })',
+            '  async commit(repository: string, postCommitCommand?: string | null): Promise<void> {}',
+            '',
+            "  @command('git.refresh') /* inline */ private refresh(): void {}",
+            '}',
+          ],
+          '\n',
+        ),
+      ),
+    ]);
+    const signatureOf = (name: string) =>
+      EffectArray.findFirst(facts?.symbols ?? [], symbol => symbol.name === name).pipe(
+        EffectOption.map(symbol => symbol.signature),
+        EffectOption.getOrUndefined,
+      );
+
+    expect(signatureOf('CommandCenter')).toBe('export abstract class CommandCenter');
+    expect(signatureOf('commit')).toBe(
+      'async commit(repository: string, postCommitCommand?: string | null): Promise<void>',
+    );
+    expect(signatureOf('refresh')).toBe('private refresh(): void');
+  });
+});
+
 function fixtureFiles(root: string): readonly CodeGraphInventoryFile[] {
   const paths: string[] = [];
   const visit = (directory: string) => {

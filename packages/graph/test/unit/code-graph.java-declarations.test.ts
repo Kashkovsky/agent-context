@@ -1,10 +1,10 @@
 import * as EffectString from 'effect/String';
-import {Array as EffectArray, Effect, Layer} from 'effect';
+import {Array as EffectArray, Effect, Layer, Option} from 'effect';
 import {expect, it as effectIt} from '@effect/vitest';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {BUILTIN_LANGUAGE_PACK_REGISTRY} from '@threadnote/graph/languages/registry';
 import {TreeSitterRuntime} from '@threadnote/graph/tree_sitter/runtime';
-import type {CodeGraphInventoryFile} from '@threadnote/graph/types';
+import type {CodeGraphInventoryFile, CodeGraphSymbol} from '@threadnote/graph/types';
 import {citationPlatformLayer} from '../helpers/citation-platform.js';
 
 const PROJECT = `package com.acme;
@@ -93,6 +93,65 @@ effectIt.layer(TreeSitterRuntime.layer.pipe(Layer.provideMerge(citationPlatformL
         ['Holder', 'implements', 'Runnable', 'jvm:q:com.acme.Runnable'],
         ['Holder', 'implements', 'java.io.Serializable', 'jvm:q:java.io.Serializable'],
       ]);
+    }),
+  );
+
+  it.effect('starts annotated declaration signatures at the header and keeps raw-text identities', () =>
+    Effect.gen(function* () {
+      const java = yield* BUILTIN_LANGUAGE_PACK_REGISTRY.extractRawFile(
+        file(
+          'src/com/acme/Service.java',
+          EffectArray.join(
+            [
+              'package com.acme;',
+              '',
+              '@Deprecated(since = "1)")',
+              '@SuppressWarnings({"a", "b"})',
+              'public class Service implements Runnable {',
+              '  @Override',
+              '  public void run() {}',
+              '}',
+              '',
+            ],
+            '\n',
+          ),
+        ),
+      );
+      const kotlin = yield* BUILTIN_LANGUAGE_PACK_REGISTRY.extractRawFile({
+        ...file(
+          'src/com/acme/Components.kt',
+          EffectArray.join(
+            [
+              'package com.acme',
+              '',
+              '@Service(Service.Level.PROJECT)',
+              'class ProjectRootPersistentStateComponent : Base() {}',
+              '',
+              '@ApiStatus.Experimental',
+              'abstract class CollectableSerializablePersistentStateComponent<T : Any> {}',
+              '',
+            ],
+            '\n',
+          ),
+        ),
+        language: 'kotlin',
+      });
+      const symbol = (symbols: readonly CodeGraphSymbol[], qualifiedName: string) =>
+        EffectArray.findFirst(symbols, candidate => candidate.qualifiedName === qualifiedName).pipe(Option.getOrThrow);
+
+      expect(symbol(java.symbols, 'com.acme.Service').signature).toBe('public class Service implements Runnable');
+      const run = symbol(java.symbols, 'com.acme.Service.run');
+      expect(run.signature).toBe('public void run()');
+      // The method identity still hashes the raw first line, so IDs from earlier indexes do not change.
+      const discriminator = `0:${EffectString.slice(0, 12)(sha256HexSync('@Override'))}`;
+      const rawIdentity = `symbol-v2\nsrc/com/acme/Service.java\njava\nmethod\ncom.acme.Service.run\n${discriminator}`;
+      expect(run.id).toBe(`cgs_${EffectString.slice(0, 32)(sha256HexSync(rawIdentity))}`);
+      expect(symbol(kotlin.symbols, 'com.acme.ProjectRootPersistentStateComponent').signature).toBe(
+        'class ProjectRootPersistentStateComponent : Base()',
+      );
+      expect(symbol(kotlin.symbols, 'com.acme.CollectableSerializablePersistentStateComponent').signature).toBe(
+        'abstract class CollectableSerializablePersistentStateComponent<T : Any>',
+      );
     }),
   );
 });

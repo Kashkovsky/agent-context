@@ -50,7 +50,7 @@ export interface TreeSitterReferenceInput {
 }
 
 export const TREE_SITTER_EXTRACTOR_POLICY_VERSION =
-  'tree-sitter-extractor-v5-unified-crlf-safe-source-spans-unique-symbol-identities-sibling-declarators';
+  'tree-sitter-extractor-v6-unified-crlf-safe-source-spans-unique-symbol-identities-sibling-declarators-annotation-free-signatures';
 
 type NodeSpan = (node: Node) => CodeGraphSpan;
 
@@ -292,7 +292,9 @@ function materializeDeclarations(
       '.',
     );
     const arity = declarationArity(declaration.node, declaration.kind);
-    const signature = boundedSignature(declaration.node.text);
+    // Identity keeps the raw declaration text so existing symbol IDs do not change.
+    const identitySignature = boundedSignature(declaration.node.text);
+    const signature = boundedSignature(withoutLeadingAnnotations(declaration.node.text));
     const lookupKeys = definition.lookupKeysForSymbol({
       arity,
       kind: declaration.kind,
@@ -306,7 +308,7 @@ function materializeDeclarations(
       declaration.kind === 'constructor' ||
       declaration.kind === 'initializer' ||
       declaration.kind === 'subscript'
-        ? `${Option.getOrElse(arity, () => -1)}:${Effect2.pipe(sha256HexSync(signature), EffectString.slice(0, 12))}`
+        ? `${Option.getOrElse(arity, () => -1)}:${Effect2.pipe(sha256HexSync(identitySignature), EffectString.slice(0, 12))}`
         : '';
     const identityKey = `${declaration.kind}\0${qualifiedName}\0${discriminator}`;
     const occurrence = identityOccurrences.get(identityKey) ?? 0;
@@ -604,6 +606,52 @@ function relationForCapture(value: string): CodeGraphRelation {
 function boundedSignature(value: string): string {
   // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The native split limit truncates results; Effect String split has no limit parameter.
   return Effect2.pipe(value.split(/[{\n]/, 1)[0] ?? '', EffectString.trim, EffectString.slice(0, 300));
+}
+
+const ANNOTATION_SCAN_LIMIT = 2_000;
+const ANNOTATION_HEAD = /^(?:@(?!interface\b)[\w$.:]+|#?\[)/;
+
+/**
+ * Removes leading annotations, decorators and attributes (`@Name(...)`, `[Attr]`, `#[Attr]`) so that the
+ * signature starts at the declaration header. Returns the value unchanged if a bracket does not close in the
+ * bounded prefix.
+ */
+function withoutLeadingAnnotations(value: string): string {
+  let index = 0;
+  for (;;) {
+    while (index < value.length && /\s/.test(value[index] ?? '')) index += 1;
+    const head = ANNOTATION_HEAD.exec(Effect2.pipe(value, EffectString.slice(index, index + ANNOTATION_SCAN_LIMIT)));
+    if (head === null)
+      return index === 0 || index >= value.length ? value : Effect2.pipe(value, EffectString.slice(index));
+    // A bracket head stops before its bracket, which the balanced scan below consumes.
+    index += Effect2.pipe(head[0], EffectString.startsWith('@')) ? head[0].length : head[0].length - 1;
+    while (index < value.length && value[index] === ' ') index += 1;
+    if (value[index] === '(' || value[index] === '[') {
+      const close = balancedBracketEnd(value, index);
+      if (close === undefined) return value;
+      index = close;
+    }
+  }
+}
+
+/** Index after the bracket that closes the one at `open`, skipping quoted strings; undefined past the scan limit. */
+function balancedBracketEnd(value: string, open: number): number | undefined {
+  let depth = 0;
+  let quote: string | undefined;
+  const limit = Math.min(value.length, open + ANNOTATION_SCAN_LIMIT);
+  for (let index = open; index < limit; index += 1) {
+    const character = value[index];
+    if (quote !== undefined) {
+      if (character === '\\') index += 1;
+      else if (character === quote) quote = undefined;
+    } else if (character === '"' || character === "'" || character === '`') quote = character;
+    else if (character === '(' || character === '[') depth += 1;
+    else if (character === ')' || character === ']') {
+      depth -= 1;
+      if (depth === 0) return index + 1;
+    }
+  }
+  return undefined;
 }
 
 function leadingDocumentation(node: Node): string | undefined {

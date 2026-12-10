@@ -1581,6 +1581,39 @@ function compileProjectPattern(pattern: string): RegExp {
   return new RegExp(`^${expression}$`);
 }
 
+function boundedTypeScriptSignature(text: string, start: number, end: number): string | undefined {
+  return Effect.pipe(
+    Effect.pipe(text, EffectString.slice(start, Math.min(end, start + 300)), EffectString.trimStart)
+      // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The native split limit truncates results; Effect String split has no limit parameter.
+      .split(/[{\n]/, 1)[0],
+    effectOptionalString =>
+      effectOptionalString == null ? undefined : Effect.pipe(effectOptionalString, EffectString.trim),
+  );
+}
+
+/** Start of the declaration header after leading decorators and their comments; undefined without decorators. */
+function typeScriptDeclarationHeaderStart(sourceFile: ts.SourceFile, node: ts.Node): number | undefined {
+  if (!('modifiers' in node) || !EffectArray.isArray(node.modifiers)) return undefined;
+  let decoratorEnd: number | undefined;
+  for (const modifier of node.modifiers) {
+    if (
+      !Predicate.isObject(modifier) ||
+      modifier.kind !== compiler.SyntaxKind.Decorator ||
+      !('end' in modifier) ||
+      typeof modifier.end !== 'number'
+    )
+      break;
+    decoratorEnd = modifier.end;
+  }
+  if (decoratorEnd === undefined) return undefined;
+  // Trailing ranges hold same-line comments; leading ranges hold comments on later lines.
+  const comments = [
+    ...(compiler.getTrailingCommentRanges(sourceFile.text, decoratorEnd) ?? []),
+    ...(compiler.getLeadingCommentRanges(sourceFile.text, decoratorEnd) ?? []),
+  ];
+  return Math.max(decoratorEnd, ...EffectArray.map(comments, comment => comment.end));
+}
+
 function makeSymbol(
   context: ExtractionContext,
   sourceFile: ts.SourceFile,
@@ -1594,17 +1627,22 @@ function makeSymbol(
   const start = node.getStart(sourceFile, false);
   const end = node.getEnd();
   const arity = typeScriptDeclarationArity(compiler, node);
-  const signature = Effect.pipe(
-    Effect.pipe(sourceFile.text, EffectString.slice(start, Math.min(end, start + 300)))
-      // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The native split limit truncates results; Effect String split has no limit parameter.
-      .split(/[{\n]/, 1)[0],
-    effectOptionalString =>
-      effectOptionalString == null ? undefined : Effect.pipe(effectOptionalString, EffectString.trim),
-  );
+  // Identity keeps the raw declaration text so existing symbol IDs do not change.
+  const identitySignature = boundedTypeScriptSignature(sourceFile.text, start, end);
+  const headerStart = typeScriptDeclarationHeaderStart(sourceFile, node);
+  const signature =
+    headerStart === undefined ? identitySignature : boundedTypeScriptSignature(sourceFile.text, headerStart, end);
   const identity =
     identities === undefined
       ? {groupOccurrence: 0, id: symbolId(context.path, context.language, kind, qualifiedName)}
-      : allocateSymbolIdentity(context.path, context.language, kind, qualifiedName, signature ?? '', identities);
+      : allocateSymbolIdentity(
+          context.path,
+          context.language,
+          kind,
+          qualifiedName,
+          identitySignature ?? '',
+          identities,
+        );
   const lookupKeys = typeScriptSymbolLookupKeys(
     context.path,
     kind,
