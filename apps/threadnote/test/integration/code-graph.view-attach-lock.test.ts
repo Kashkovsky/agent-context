@@ -265,7 +265,7 @@ describe('shared ready view attachment locking', () => {
     }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
   );
 
-  effectIt.effect('never borrows a repository-ready snapshot with an incompatible runtime contract', () =>
+  effectIt.effect('keeps an incompatible own snapshot as stale evidence and never borrows it as current', () =>
     Effect.gen(function* () {
       const root = yield* temporaryRepository();
       const repositoryRoot = join(root, 'repository');
@@ -309,7 +309,9 @@ describe('shared ready view attachment locking', () => {
       );
 
       expect(before.readySnapshot?.id).toBe(snapshot.id);
-      expect(attached.readySnapshot).toBeUndefined();
+      // Context Brief reads this same stale snapshot, so a stale-tolerant query must not report it as missing.
+      expect(attached.readySnapshot?.id).toBe(snapshot.id);
+      expect(attached).toMatchObject({stale: true, staleReason: 'extractor-changed'});
       expect(observationFromCodeGraphStatus(attached)?.borrowedSnapshotId).toBeUndefined();
     }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
   );

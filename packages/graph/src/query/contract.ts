@@ -242,3 +242,21 @@ export function shouldAttachSharedReadySnapshot(input: {
     input.candidate.id !== input.readySnapshot?.id
   );
 }
+
+/**
+ * Without a runtime-current shared candidate, a stale-tolerant read keeps this checkout's own ready snapshot, labeled
+ * stale with its reason. Context Brief reads that same snapshot, so allow-stale queries select it too. Only a
+ * checkout without its own snapshot reports no ready snapshot.
+ */
+export function codeGraphStatusWithoutSharedCandidate(status: CodeGraphStatus): CodeGraphStatus {
+  return status.readySnapshot?.repositoryId === status.identity.repositoryId
+    ? {...status, freshness: 'stale', stale: true, staleReason: status.staleReason ?? 'commit-changed'}
+    : {
+        ...status,
+        semantic: {state: 'unavailable', reason: 'no-ready-snapshot'},
+        freshness: 'stale',
+        readySnapshot: undefined,
+        stale: true,
+        staleReason: 'no-ready-snapshot',
+      };
+}
