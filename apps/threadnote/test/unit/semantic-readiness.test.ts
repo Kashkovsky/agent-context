@@ -102,6 +102,7 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
           [false, 'initializing'],
           [true, 'initializing'],
           [false, 'preparing-project'],
+          [false, 'verifying-inputs'],
         ] as const) {
           const entered = yield* Deferred.make<void>();
           let terminations = 0;
@@ -149,6 +150,9 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
           expect(evidence.initializationFailureCode).toBe(!cancel && stage === 'initializing' ? 'rejected' : undefined);
           const prepared = !cancel && stage === 'preparing-project';
           expect(evidence.preparationFailureCode).toBe(prepared ? 'prerequisite' : undefined);
+          expect(evidence.failureNextStep).toBe(
+            !cancel && stage === 'verifying-inputs' ? 'semantic-doctor' : undefined,
+          );
           expect(evidence.untrackedContent).toEqual({count: 5, paths: ['tools/shared']});
           expect(evidence.preparationDiagnostic).toEqual(
             prepared ? {reason: 'symlink-to-worktree-or-ancestor', relativePath: 'tools/link'} : undefined,
@@ -258,6 +262,8 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
         prepare: (_, __, control) =>
           Effect.gen(function* () {
             expect(yield* control.remaining).toBe(88000);
+            // A deadline wins over the input verification next step.
+            yield* control.stage('verifying-inputs');
             control.cleanup('unknown');
             yield* Deferred.succeed(entered, undefined);
             return yield* Effect.never;
@@ -273,6 +279,7 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
       const result = progress(yield* jobs.status(job, ...scope));
       expect(result.state).toBe('failed');
       expect(result.failureOrigin).toBe('deadline');
+      expect(result.failureNextStep).toBeUndefined();
       expect(result.cleanup).toBe('unknown');
     }),
   );
