@@ -78,12 +78,14 @@ describe('semantic agent text', () => {
         state: 'failed',
         failureOrigin: 'prerequisite',
         preparationFailureCode: 'prerequisite',
-        preparationDiagnostic: {reason: 'symlink-to-outside-directory', relativePath: 'tools/link'},
+        preparationDiagnostic: {reason: 'symlink-to-worktree-or-ancestor', relativePath: 'tools/link'},
+        untrackedContent: {count: 2, paths: ['tools/shared']},
       },
     });
     expect(failed).toContain('failed');
     expect(failed).toContain('prerequisite');
-    expect(failed).toContain('tools/link (symlink-to-outside-directory)');
+    expect(failed).toContain('"tools/link" (symlink-to-worktree-or-ancestor)');
+    expect(failed).toContain('Untracked content: 2');
     expect(failed).not.toContain('"status"');
   });
 

@@ -23,7 +23,14 @@ import {extractRepositoryFileFacts} from '@threadnote/graph/extractor';
 import {selectSemanticContextSymbol} from '@threadnote/context/compiler';
 import {Observation, Position, observationKey} from '@threadnote/semantic/contracts';
 import {sortGitIndexEntries} from '../../src/semantic/git_index_digest.js';
-import {LspFault, makeLspClient, spawnLspWire, type LspClient} from '../../src/semantic/lsp_transport.js';
+import {
+  LspFault,
+  makeLspClient,
+  SemanticUntrackedContent,
+  spawnLspWire,
+  type LspClient,
+  type UntrackedContentNote,
+} from '../../src/semantic/lsp_transport.js';
 import * as TypeScriptProviderRuntime from '../../src/semantic/providers/typescript_runtime.js';
 import * as NativeTypeScriptRuntime from '@threadnote/graph/typescript_runtime';
 import * as TypeScriptAst from 'typescript/ast';
@@ -847,9 +854,8 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
         yield* fs.writeFileString(path.join(root, 'main.ts'), 'export const a = 1;\n');
         yield* fs.makeDirectory(path.join(root, 'node_modules', 'demo'), {recursive: true});
         yield* fs.writeFileString(path.join(root, 'node_modules', 'demo', 'index.d.ts'), 'export {};\n');
-        // A symlink to an outside directory is refused, so an ignored one proves that ignored paths are not walked.
-        const outside = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-outside-'}));
-        yield* fs.symlink(outside, path.join(root, 'out.ts'));
+        // A symlink to the root is refused, so an ignored one proves that ignored paths are not walked.
+        yield* fs.symlink('.', path.join(root, 'out.ts'));
         const outsideGit = yield* semanticTypeScriptProjectDigest(root).pipe(Effect.flip);
         expect(outsideGit).toMatchObject({code: 'prerequisite'});
 
@@ -893,13 +899,14 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
     ),
   );
   effectIt.effect(
-    'hashes symlink targets the TypeScript project basis does not cover and refuses uncovered directories',
+    'hashes uncovered symlink targets, records outside directories and refuses the worktree and its ancestors',
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const {root, git, file} = yield* gitRepo('semantic-links-', false);
         const digest = semanticTypeScriptProjectDigest(root);
         const outside = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-links-outside-'}));
+        const otherOutside = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-links-other-'}));
         const outsideFile = `${outside}/shared.ts`;
         yield* fs.writeFileString(outsideFile, 'export const shared = 1;\n');
         const refused = (target: string, reason: string) =>
@@ -924,8 +931,23 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
           });
         const shapes = (ignoredFile?: string) =>
           Effect.gen(function* () {
-            yield* refused(outside, 'symlink-to-outside-directory');
-            yield* refused('.', 'symlink-to-outside-directory');
+            yield* refused('.', 'symlink-to-worktree-or-ancestor');
+            yield* refused(`${root}/..`, 'symlink-to-worktree-or-ancestor');
+            // An outside directory is recorded by its resolved path, not its content, and reported once per digest.
+            yield* fs.symlink(outside, file('escape'));
+            const notes: UntrackedContentNote[] = [];
+            const recorded = yield* digest.pipe(
+              Effect.provideService(SemanticUntrackedContent, note => {
+                notes.push(note);
+              }),
+            );
+            expect(notes).toEqual([{count: 1, paths: ['escape']}]);
+            yield* fs.writeFileString(`${outside}/more.ts`, `export const more = ${++writes};\n`);
+            expect(yield* digest).toBe(recorded);
+            yield* fs.remove(file('escape'));
+            yield* fs.symlink(otherOutside, file('escape'));
+            expect(yield* digest).not.toBe(recorded);
+            yield* fs.remove(file('escape'));
             yield* followsTarget(outsideFile, text => fs.writeFileString(outsideFile, text));
             yield* followsTarget('../escaped.ts', text => fs.writeFileString(`${root}/../escaped.ts`, text));
             yield* fs.remove(`${root}/../escaped.ts`);
