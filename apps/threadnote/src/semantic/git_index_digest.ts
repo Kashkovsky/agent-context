@@ -10,7 +10,7 @@ import {
 import {fromPromiseInterruptibleAwaiting} from '@threadnote/platform/errors';
 import {runCommandEffect} from '@threadnote/platform/command';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {LspFault, PreparationRelativePath, type ProjectPreparationDiagnostic} from './lsp_transport.js';
+import {LspFault, PreparationCause, PreparationRelativePath, ProjectPreparationDiagnostic} from './lsp_transport.js';
 
 const mebibyte = 1024 * 1024;
 /** Fixed digest bounds. Repository requests cannot choose or widen them. */
@@ -39,19 +39,72 @@ export const digestLimits = {
 export interface DigestBudget {
   totalBytes: number;
 }
-/** A project-basis refusal. The path is repository-relative; one that does not fit the schema is left out. */
+/** Phase and failing-call code of a project-basis refusal. */
+interface BasisDetail {
+  readonly step?: ProjectPreparationDiagnostic['step'];
+  readonly cause?: string;
+}
+/** A project-basis refusal. The path is repository-relative; one that does not fit the schema is flagged, not sent. */
 export const basisFault = (
   code: LspFault['code'],
   reason: ProjectPreparationDiagnostic['reason'],
   relativePath?: string,
-) =>
-  LspFault.make({
+  detail: BasisDetail = {},
+) => {
+  const fits = Schema.is(PreparationRelativePath)(relativePath);
+  return LspFault.make({
     code,
     preparationDiagnostic: {
       reason,
-      relativePath: Schema.is(PreparationRelativePath)(relativePath) ? relativePath : undefined,
+      relativePath: fits ? relativePath : undefined,
+      pathOmitted: relativePath !== undefined && !fits ? true : undefined,
+      step: detail.step,
+      cause: Schema.is(PreparationCause)(detail.cause) ? detail.cause : undefined,
     },
   });
+};
+const systemCode = (value: unknown) =>
+  Predicate.hasProperty(value, 'code') && typeof value.code === 'string' && /^E[A-Z0-9]{1,15}$/u.test(value.code)
+    ? value.code
+    : undefined;
+const errorTag = (value: unknown) =>
+  Predicate.hasProperty(value, '_tag') && Schema.is(PreparationCause)(value._tag) ? value._tag : undefined;
+const nested = (value: unknown, key: string) => (Predicate.hasProperty(value, key) ? value[key] : undefined);
+/** Error code (`EACCES`) or tag (`NotFound`) of a failed call, read from the error and its nested platform causes. */
+export const errorCause = (error: unknown): string => {
+  const reason = nested(error, 'reason');
+  return (
+    systemCode(error) ??
+    systemCode(nested(error, 'cause')) ??
+    systemCode(nested(reason, 'cause')) ??
+    errorTag(reason) ??
+    errorTag(error) ??
+    'Unknown'
+  );
+};
+/**
+ * A refusal for a failed call, from the error's own code: a permission error is `permission-denied`, a target that
+ * changed during a stable read is `file-changed`, and a missing entry is `file-changed` when the caller had no more
+ * specific reason. The path is the repository-relative entry; the error's message and absolute paths are never kept.
+ */
+export const ioFault = (
+  step: NonNullable<ProjectPreparationDiagnostic['step']>,
+  reason: ProjectPreparationDiagnostic['reason'],
+  relativePath: string | undefined,
+  error: unknown,
+  code: LspFault['code'] = 'rejected',
+) => {
+  const cause = errorCause(error);
+  const classified: ProjectPreparationDiagnostic['reason'] =
+    cause === 'EACCES' || cause === 'EPERM' || cause === 'PermissionDenied'
+      ? 'permission-denied'
+      : cause === 'SystemOperationError'
+        ? 'file-changed'
+        : reason === 'unreadable' && (cause === 'ENOENT' || cause === 'ENOTDIR' || cause === 'NotFound')
+          ? 'file-changed'
+          : reason;
+  return basisFault(code, classified, relativePath, {step, cause});
+};
 /** Adds one file to the budget; capacity, naming the file that passed it, when the budget is spent. */
 export const chargeBudget = (budget: DigestBudget, size: number, maximumBytes: number, relative: string) =>
   Effect.suspend(() => {
@@ -185,15 +238,17 @@ interface DirectPath {
 }
 const worktreeMode = (info: RuntimeBigIntStats) =>
   info.isSymbolicLink() ? '120000' : info.isFile() ? ((info.mode & 0o100n) === 0n ? '100644' : '100755') : undefined;
-const optionalLstat = (file: string, relative?: string) =>
+/** Git treats a path it cannot reach as deleted: a missing entry or parent, a name too long, or a symlink loop. */
+const absentCodes = ['ENOENT', 'ENOTDIR', 'ENAMETOOLONG', 'ELOOP'];
+const optionalLstat = (file: string, relative: string) =>
   fromPromiseInterruptibleAwaiting(
     () =>
       runtimeLstat(file).then(Option.some, (cause: unknown) => {
-        if (Predicate.hasProperty(cause, 'code') && (cause.code === 'ENOENT' || cause.code === 'ENOTDIR'))
+        if (Predicate.hasProperty(cause, 'code') && absentCodes.includes(String(cause.code)))
           return Option.none<RuntimeBigIntStats>();
         throw cause;
       }),
-    () => basisFault('rejected', 'unreadable', relative),
+    cause => ioFault('git-index', 'unreadable', relative, cause),
   );
 const sameIndexFile = (left: Option.Option<RuntimeBigIntStats>, right: Option.Option<RuntimeBigIntStats>) =>
   Option.isNone(left) || Option.isNone(right)
@@ -202,6 +257,16 @@ const sameIndexFile = (left: Option.Option<RuntimeBigIntStats>, right: Option.Op
       left.value.size === right.value.size &&
       left.value.mtimeNs === right.value.mtimeNs &&
       left.value.ctimeNs === right.value.ctimeNs;
+/** A Git failure in a child repository has no entry of its own; it names the repository's directory. */
+export const nameRepository = (prefix: string) => (error: unknown) => {
+  if (prefix === '' || !Schema.is(LspFault)(error)) return error;
+  const diagnostic = error.preparationDiagnostic;
+  if (!Schema.is(ProjectPreparationDiagnostic)(diagnostic) || diagnostic.relativePath !== undefined) return error;
+  return basisFault(error.code, diagnostic.reason, EffectString.slice(0, -1)(prefix), {
+    step: diagnostic.step,
+    cause: diagnostic.cause,
+  });
+};
 /** Git's blob object ID, hashed incrementally so a large file is not copied behind its header. */
 const gitBlobId = (bytes: Uint8Array) =>
   new Bun.CryptoHasher('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
@@ -307,7 +372,7 @@ export const gitIndexEntries = Effect.fn('semantic.gitIndexEntries')(function* (
       if (state.gitDirectories.has(gitDirectory)) return yield* basisFault('rejected', 'repository-repeated', where);
       state.gitDirectories.add(gitDirectory);
       const indexFile = path.resolve(directory, lines[2]);
-      const indexBefore = yield* optionalLstat(indexFile);
+      const indexBefore = yield* optionalLstat(indexFile, `${prefix}.git/index`);
       const listed = yield* gitOutput(directory, ['ls-files', '-s', '--debug', '-z'], digestLimits.indexListingBytes);
       if (Option.isNone(listed) || EffectString.includes(replacementCharacter)(listed.value)) return undefined;
       const tracked = parseGitIndex(listed.value);
@@ -409,11 +474,11 @@ export const gitIndexEntries = Effect.fn('semantic.gitIndexEntries')(function* (
         // An uninitialized submodule is an empty directory: its commit is the whole identity.
         const names = yield* fs
           .readDirectory(child)
-          .pipe(Effect.mapError(() => basisFault('rejected', 'unreadable', key)));
+          .pipe(Effect.mapError(cause => ioFault('git-index', 'unreadable', key, cause)));
         if (!submodule || names.length > 0) return undefined;
       }
       return repositories;
-    });
+    }).pipe(Effect.mapError(nameRepository(prefix)));
   // Level by level, so the depth and the count are checked before a repository is listed.
   let level: GitRepository[] = [{directory: canonical, prefix: ''}];
   let discovered = 1;
@@ -436,7 +501,8 @@ export const gitIndexEntries = Effect.fn('semantic.gitIndexEntries')(function* (
   );
   if (direct.length > maximumDirectFiles || directBytes > maximumDirectBytes)
     return yield* basisFault('capacity', 'direct-read-over-limit');
-  for (const plan of state.plans) yield* digestDirect(plan, state.entries);
+  for (const plan of state.plans)
+    yield* digestDirect(plan, state.entries).pipe(Effect.mapError(nameRepository(plan.repository.prefix)));
   return Option.some<GitIndexSnapshot>({
     entries: state.entries,
     repositories: EffectArray.map(state.plans, plan => plan.repository),
@@ -458,7 +524,7 @@ const digestDirect = Effect.fn('semantic.gitIndexDigest.digestDirect')(function*
     Effect.gen(function* () {
       const text = yield* fs
         .readLink(item.file)
-        .pipe(Effect.mapError(() => basisFault('rejected', 'unreadable', item.key)));
+        .pipe(Effect.mapError(cause => ioFault('git-index', 'unreadable', item.key, cause)));
       const oid = gitBlobId(new TextEncoder().encode(text));
       // Git never converts symlink text.
       entries.push([
@@ -475,7 +541,7 @@ const digestDirect = Effect.fn('semantic.gitIndexDigest.digestDirect')(function*
         const hash = yield* largeReads.withPermit(
           fromPromiseInterruptibleAwaiting(
             signal => runtimeSha256BoundedStableRegularFile(item.file, bytesSize, signal),
-            () => basisFault('rejected', 'unreadable', item.key),
+            cause => ioFault('git-index', 'unreadable', item.key, cause),
           ),
         );
         entries.push([item.key, `${item.mode} content:${hash} ${size}`]);
@@ -484,7 +550,7 @@ const digestDirect = Effect.fn('semantic.gitIndexDigest.digestDirect')(function*
       // The stable read rejects a file whose stat changed since it was classified.
       const read = fromPromiseInterruptibleAwaiting(
         () => runtimeReadBoundedStableRegularFile(item.file, bytesSize, item.info),
-        () => basisFault('rejected', 'unreadable', item.key),
+        cause => ioFault('git-index', 'unreadable', item.key, cause),
       ).pipe(Effect.map(bytes => ({oid: gitBlobId(bytes), sha256: sha256HexSync(bytes)})));
       // Files over 1 MB are read and hashed one at a time, so concurrent reads stay small.
       const {oid, sha256} = yield* bytesSize > digestLimits.sharedReadBytes ? largeReads.withPermit(read) : read;
@@ -503,6 +569,6 @@ const digestDirect = Effect.fn('semantic.gitIndexDigest.digestDirect')(function*
   const converted = yield* convertedPaths(directory, [...candidates.keys()].sort());
   for (const [relative, candidate] of candidates)
     entries.push([prefix + relative, converted.has(relative) ? candidate.content : candidate.identity]);
-  if (!sameIndexFile(indexBefore, yield* optionalLstat(indexFile)))
+  if (!sameIndexFile(indexBefore, yield* optionalLstat(indexFile, `${prefix}.git/index`)))
     return yield* basisFault('rejected', 'file-changed', `${prefix}.git/index`);
 });

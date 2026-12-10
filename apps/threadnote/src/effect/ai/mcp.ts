@@ -454,6 +454,16 @@ export class EffectMcpServerRegistry {
                                     operation: registration.name,
                                     reportedFailure: result => result.isError === true,
                                     reportedFailureType: 'McpToolError',
+                                    reportedFailureTypeOf: result => {
+                                      const structured: unknown = result.structuredContent;
+                                      const code =
+                                        typeof structured === 'object' &&
+                                        structured !== null &&
+                                        'failureCode' in structured
+                                          ? structured.failureCode
+                                          : undefined;
+                                      return typeof code === 'string' ? `${registration.name}.${code}` : undefined;
+                                    },
                                     writeTimeoutMilliseconds: MCP_PRODUCTION_LOG_WRITE_TIMEOUT_MILLISECONDS,
                                   },
                                   handling,

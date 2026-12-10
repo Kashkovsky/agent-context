@@ -146,6 +146,8 @@ export interface ProductionLogInvocationOptions<A = unknown> {
   readonly operation: string;
   readonly reportedFailure?: (value: A) => boolean;
   readonly reportedFailureType?: string;
+  /** Overrides `reportedFailureType` with a stable, content-free label derived from the result. */
+  readonly reportedFailureTypeOf?: (value: A) => string | undefined;
   readonly writeTimeoutMilliseconds?: number;
 }
 
@@ -929,7 +931,10 @@ function completionFromExit<A, E>(
     const reportedFailure = Result.try(() => options.reportedFailure?.(exit.value) === true);
     if (Result.isSuccess(reportedFailure) && reportedFailure.success) {
       return {
-        errorType: safeDiagnosticLabel(options.reportedFailureType, PRODUCTION_LOG_REPORTED_ERROR_TYPE),
+        errorType: safeDiagnosticLabel(
+          Result.getOrUndefined(Result.try(() => options.reportedFailureTypeOf?.(exit.value))),
+          safeDiagnosticLabel(options.reportedFailureType, PRODUCTION_LOG_REPORTED_ERROR_TYPE),
+        ),
         level: 'error',
         outcome: 'failure',
       };

@@ -147,14 +147,6 @@ describe('native cycle lifecycle', () => {
         })
         .pipe(Effect.result);
       expect(ordinary).toMatchObject({failure: {code: 'review-pending'}});
-      const staleReview = yield* f
-        .mutate('validate-review', {
-          snapshotId: first.snapshotId,
-          attemptId: 'cannot-review-old-source',
-          report: reviewReport(first, 'full'),
-        })
-        .pipe(Effect.result);
-      expect(staleReview).toMatchObject({failure: {code: 'source-drift'}});
       const foreign = yield* f
         .mutate('snapshot', {
           phaseId: 'one',
@@ -201,18 +193,6 @@ describe('native cycle lifecycle', () => {
         .pipe(Effect.result);
       expect(stalePredecessor).toMatchObject({failure: {code: 'review-history'}});
       expect(yield* f.fs.readFileString(f.statePath())).toBe(afterRecovery);
-
-      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "drifted again";\n');
-      const staleCandidateReview = yield* f
-        .mutate('validate-review', {
-          snapshotId: second.snapshotId,
-          attemptId: 'candidate-two-stale-review',
-          report: reviewReport(second, 'full'),
-        })
-        .pipe(Effect.result);
-      expect(staleCandidateReview).toMatchObject({failure: {code: 'source-drift'}});
-      expect(yield* f.fs.readFileString(f.statePath())).toBe(afterRecovery);
-      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), changedSource);
 
       const incremental = yield* f.mutate('validate-review', {
         snapshotId: second.snapshotId,

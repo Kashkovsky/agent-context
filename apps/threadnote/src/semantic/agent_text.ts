@@ -1,4 +1,4 @@
-import {Array as EffectArray, String as EffectString} from 'effect';
+import {Array as EffectArray, Option, String as EffectString} from 'effect';
 import {renderContextBriefAgentViewText} from '@threadnote/context/agent_view_text';
 import type {SemanticContextKnowledgeV1} from '@threadnote/context/types';
 import type {
@@ -170,10 +170,20 @@ export function formatSemanticReadiness(result: SemanticReadinessResult): string
       `Failure: ${progress.failureOrigin}${code === undefined ? '' : ` (${code}: ${READINESS_FAILURE_HINTS[code] ?? 'provider fault'})`}`,
     );
   const diagnostic = progress.preparationDiagnostic;
-  if (diagnostic !== undefined)
-    lines.push(
-      `Refused entry: ${diagnostic.relativePath === undefined ? 'unnamed' : JSON.stringify(diagnostic.relativePath)} (${diagnostic.reason})`,
-    );
+  if (diagnostic !== undefined) {
+    const projectDetail = diagnostic.reason === 'unexpected-copied-project-entry' ? undefined : diagnostic;
+    const entry =
+      diagnostic.relativePath !== undefined
+        ? JSON.stringify(diagnostic.relativePath)
+        : projectDetail?.pathOmitted === true
+          ? 'name not representable'
+          : 'unnamed';
+    const where = EffectArray.getSomes([
+      Option.fromUndefinedOr(projectDetail?.step).pipe(Option.map(step => `step ${step}`)),
+      Option.fromUndefinedOr(projectDetail?.cause).pipe(Option.map(cause => `cause ${cause}`)),
+    ]);
+    lines.push(`Refused entry: ${entry} (${EffectArray.join([diagnostic.reason, ...where], ', ')})`);
+  }
   const untracked = progress.untrackedContent;
   if (untracked !== undefined)
     lines.push(
