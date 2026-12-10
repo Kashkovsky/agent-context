@@ -1431,7 +1431,9 @@ describe('Threadnote MCP toolsets', () => {
               },
             },
           });
-          expect(JSON.stringify(codeReferenceTool?.inputSchema)).toContain('Graph-indexed repository-relative path');
+          expect(JSON.stringify(codeReferenceTool?.inputSchema)).toContain(
+            name === 'remember_context' ? 'Graph-indexed repo path' : 'Graph-indexed repository-relative path',
+          );
         }
         const remember = EffectOption.getOrUndefined(
           EffectArray.findFirst(tools.tools, tool => tool.name === 'remember_context'),
@@ -1439,6 +1441,8 @@ describe('Threadnote MCP toolsets', () => {
         expect(remember?.description).toContain('task; decisions/invariants; verification; blockers/risks; next_step');
         expect(remember?.description).toContain('CodeRefs enable compact resume');
         expect(remember?.description).toContain('Skip Knowledge Delta review');
+        expect(remember?.inputSchema.properties?.relations).toMatchObject({maxItems: MAX_MEMORY_RELATIONS});
+        expect(remember?.inputSchema.properties?.expectedContentHash).toMatchObject({type: 'string'});
         expect(remember?.inputSchema).toMatchObject({
           properties: {
             citationPolicy: {enum: ['require-current', 'defer'], type: 'string'},
@@ -1447,7 +1451,7 @@ describe('Threadnote MCP toolsets', () => {
               type: 'boolean',
             },
             keywords: {
-              description: expect.stringContaining('Explicit search keywords; no smoke'),
+              description: expect.stringContaining('Keywords; no smoke'),
             },
             regenerateKeywords: {
               description: expect.stringContaining('no handoff/smoke'),
@@ -2796,6 +2800,41 @@ describe('Threadnote MCP toolsets', () => {
         const replaced = await write('Hash body three.', {replaceUri: uri});
         expect(replaced.isError, JSON.stringify(replaced)).not.toBe(true);
         expect(await readFile(file, 'utf8')).toContain('Hash body three.');
+        const thirdHash = hashOf(replaced);
+
+        // A keyword-only change with a matching hash is applied, not skipped as unchanged.
+        const keyworded = await write('Hash body three.', {
+          expectedContentHash: thirdHash,
+          keywords: ['hashkeyword'],
+          replaceUri: uri,
+        });
+        expect(keyworded.isError, JSON.stringify(keyworded)).not.toBe(true);
+        expect(decodeJsonObject(keyworded.structuredContent)).not.toHaveProperty('unchanged');
+        expect(await readFile(file, 'utf8')).toContain('hashkeyword');
+
+        // A relocation with a matching hash moves the memory; a stale one names the replaceUri.
+        const movedUri = Effect.pipe(uri, EffectString.replace('mcp-content-hash.md', 'mcp-content-hash-moved.md'));
+        const moved = await write('Hash body three.', {
+          expectedContentHash: thirdHash,
+          replaceUri: uri,
+          topic: 'mcp-content-hash-moved',
+        });
+        expect(moved.isError, JSON.stringify(moved)).not.toBe(true);
+        expect(decodeJsonObject(moved.structuredContent)).toMatchObject({
+          memoryUri: movedUri,
+        });
+        expect(decodeJsonObject(moved.structuredContent)).not.toHaveProperty('unchanged');
+        expect(existsSync(file)).toBe(false);
+        const staleMove = await write('Hash body three.', {
+          expectedContentHash: Effect.pipe('e', EffectString.repeat(64)),
+          replaceUri: movedUri,
+          topic: 'mcp-content-hash-again',
+        });
+        expect(staleMove.isError).toBe(true);
+        expect(decodeJsonObject(staleMove.structuredContent)).toMatchObject({
+          failureCode: 'memory-conflict',
+          memoryUri: movedUri,
+        });
       },
       {toolset: 'core'},
     );
@@ -2815,14 +2854,11 @@ describe('Threadnote MCP toolsets', () => {
           'threadnote',
         );
         await mkdir(archivedDirectory, {recursive: true});
-        await writeFile(
-          join(archivedDirectory, 'threadnote-archived-hash.md'),
-          Effect.pipe(
-            canonicalMemoryContent('mcp-archived-hash', 'Archived hash body.'),
-            EffectString.replace('status: active', 'status: archived'),
-          ),
-          'utf8',
+        const archivedContent = Effect.pipe(
+          canonicalMemoryContent('mcp-archived-hash', 'Archived hash body.'),
+          EffectString.replace('status: active', 'status: archived'),
         );
+        await writeFile(join(archivedDirectory, 'threadnote-archived-hash.md'), archivedContent, 'utf8');
         const conflict = await client.callTool(
           {
             arguments: {
@@ -2840,6 +2876,23 @@ describe('Threadnote MCP toolsets', () => {
         );
         expect(conflict.isError).toBe(true);
         expect(decodeJsonObject(conflict.structuredContent)).toMatchObject({failureCode: 'memory-conflict'});
+        expect(await readFile(join(archivedDirectory, 'threadnote-archived-hash.md'), 'utf8')).toBe(archivedContent);
+        expect(
+          existsSync(
+            join(
+              fixture.home,
+              'data',
+              'local',
+              'user',
+              'test-user',
+              'memories',
+              'durable',
+              'projects',
+              'threadnote',
+              'mcp-archived-hash.md',
+            ),
+          ),
+        ).toBe(false);
 
         await writeCanonicalMemory(
           fixture.home,

@@ -1,20 +1,12 @@
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {Effect, FileSystem, Path} from 'effect';
 import * as EffectString from 'effect/String';
-import {callerContentHash} from '@threadnote/memory/content-hash';
+import {memoryRecordCallerContentHash} from '@threadnote/memory/content-hash';
 import {parseMemoryDocument, type MemoryMetadata, type MemoryRecord} from '@threadnote/memory/document';
 import {localMemoryPathForUri} from '@threadnote/memory/local-path';
-import {argumentError, type RuntimeConfig} from './common.js';
+import {argumentError, uriSegment, type RuntimeConfig} from './common.js';
 
-/** Caller content hash of a stored memory record. */
-export function memoryRecordCallerContentHash(record: Pick<MemoryRecord, 'body' | 'metadata'>): string {
-  return callerContentHash({
-    body: record.body,
-    codeCitations: record.metadata.codeCitations,
-    relations: record.metadata.relations,
-    status: record.metadata.status,
-  });
-}
+export {memoryRecordCallerContentHash};
 
 export function documentCallerContentHash(uri: string, content: string): string | undefined {
   const record = parseMemoryDocument(uri, content);
@@ -57,34 +49,62 @@ const inactiveMemoryForTopic = Effect.fn('mcpServer.inactiveMemoryForTopic')(fun
       if (!EffectString.endsWith('.md')(entry)) continue;
       const content = yield* fs.readFileString(path.join(directory, entry)).pipe(Effect.orElseSucceed(() => undefined));
       const record = content === undefined ? undefined : parseMemoryDocument(`${directoryUri}/${entry}`, content);
-      if (record?.metadata.kind === metadata.kind && record.metadata.topic === metadata.topic) return record;
+      if (
+        record?.metadata.kind === metadata.kind &&
+        record.metadata.topic !== undefined &&
+        uriSegment(record.metadata.topic) === uriSegment(metadata.topic)
+      )
+        return record;
     }
   }
   return undefined;
 });
 
 /**
- * Decide an `expectedContentHash` write inside the URI lock: an unchanged-content success or a memory-conflict failure
- * is returned as the final result, and `undefined` lets the write go on.
+ * Decide an `expectedContentHash` write inside the URI lock. A returned result is final: a memory-conflict
+ * failure, or an unchanged-content success when the write would change nothing at all (same URI, same
+ * references, no keyword arguments). `undefined` lets the write go on.
+ * `target` is the memory the hash belongs to (the replaceUri target, else the destination).
  */
 export const expectedContentHashOutcome = Effect.fn('mcpServer.expectedContentHashOutcome')(function* (
   config: RuntimeConfig,
   expected: string | undefined,
-  incoming: {readonly metadata: MemoryMetadata; readonly memory: string; readonly uri: string},
-  existing: MemoryRecord | undefined,
-  inactiveDirectoryUris: () => readonly string[],
+  incoming: {
+    readonly memory: string;
+    readonly metadata: MemoryMetadata;
+    readonly targetUri: string;
+    readonly uri: string;
+  },
+  target: MemoryRecord | undefined,
+  options: {
+    /** An occupied destination that is not the target; it still counts as existing for `absent`. */
+    readonly destination?: MemoryRecord;
+    /** Keyword arguments can change the stored file without changing the hash. */
+    readonly keywordArguments: boolean;
+    /** Directories for archived, expired or superseded copies; empty where the store has no such state. */
+    readonly inactiveDirectoryUris: () => readonly string[];
+  },
 ) {
   if (expected === undefined) return undefined;
-  const incomingHash = documentCallerContentHash(incoming.uri, incoming.memory);
-  const currentHash = existing === undefined ? undefined : memoryRecordCallerContentHash(existing);
-  if (existing !== undefined && incomingHash !== undefined && currentHash === incomingHash)
-    return unchangedMemoryResult(existing.uri, incomingHash);
+  const incomingRecord = parseMemoryDocument(incoming.uri, incoming.memory);
+  const incomingHash = incomingRecord === undefined ? undefined : memoryRecordCallerContentHash(incomingRecord);
+  const currentHash = target === undefined ? undefined : memoryRecordCallerContentHash(target);
+  if (
+    target !== undefined &&
+    incomingRecord !== undefined &&
+    !options.keywordArguments &&
+    target.uri === incoming.uri &&
+    currentHash === incomingHash &&
+    JSON.stringify(target.metadata.references ?? []) === JSON.stringify(incomingRecord.metadata.references ?? [])
+  )
+    return unchangedMemoryResult(target.uri, currentHash!);
   if (expected === 'absent') {
-    if (existing !== undefined) return memoryConflictResult(existing.uri, currentHash);
-    const inactive = yield* inactiveMemoryForTopic(config, incoming.metadata, inactiveDirectoryUris());
+    const existing = target ?? options.destination;
+    if (existing !== undefined) return memoryConflictResult(existing.uri, memoryRecordCallerContentHash(existing));
+    const inactive = yield* inactiveMemoryForTopic(config, incoming.metadata, options.inactiveDirectoryUris());
     return inactive === undefined
       ? undefined
       : memoryConflictResult(inactive.uri, memoryRecordCallerContentHash(inactive));
   }
-  return currentHash === expected ? undefined : memoryConflictResult(incoming.uri, currentHash);
+  return currentHash === expected ? undefined : memoryConflictResult(target?.uri ?? incoming.targetUri, currentHash);
 });

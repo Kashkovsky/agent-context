@@ -96,8 +96,6 @@ import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {
   canonicalReadMetadata,
   canonicalReadMissing,
-  memoryReadContentHashFields,
-  memoryReadContentHashNotices,
   memoryReadContentHashes,
   memoryReadResourcesFromNativeResult,
 } from './recall/read_projection.js';
@@ -1554,9 +1552,7 @@ const referencedContextSection = Effect.fn('mcpServer.referencedContext')(functi
         __effectArrayIndex2 in __effectArrayValues && withinAllowedScope(__effectArrayValue),
     ),
   );
-  if (referenced.length === 0) {
-    return undefined;
-  }
+  if (referenced.length === 0) return undefined;
   const candidates = referenced.slice(0, MAX_REFERENCED_CONTEXT);
   const existingRecords = yield* readMemoryRecordsByUri(config, candidates);
   return formatReferencedContextPointers(existingReferencedUris(candidates, existingRecords), MAX_REFERENCED_CONTEXT);
@@ -1708,7 +1704,7 @@ export function registerReadTool(
               return argumentError(errorMessage(failure));
             }
             const read = projected.success;
-            const contentHashes = memoryReadContentHashes(resources);
+            const hashes = memoryReadContentHashes(resources, responseFormat === 'dual');
             return {
               _meta: {
                 ...(memoryScope ? {'threadnote.io/memory-scope': cursorCloudMemoryScopeReceipt(memoryScope)} : {}),
@@ -1732,11 +1728,9 @@ export function registerReadTool(
                 ...(read.receipt === undefined ? [] : [{type: 'text' as const, text: read.receipt}]),
                 ...EffectArray.map(memoryReadMcpNotices(read, responseFormat), text => ({type: 'text' as const, text})),
                 ...EffectArray.map(missingRecoveries, text => ({type: 'text' as const, text})),
-                ...(responseFormat === 'dual' ? [] : memoryReadContentHashNotices(contentHashes)),
+                ...hashes.notices,
               ],
-              ...(responseFormat === 'dual'
-                ? {structuredContent: {...read.structuredContent, ...memoryReadContentHashFields(contentHashes)}}
-                : {}),
+              ...(responseFormat === 'dual' ? {structuredContent: {...read.structuredContent, ...hashes.fields}} : {}),
             };
           }),
           {boundProgram: true},

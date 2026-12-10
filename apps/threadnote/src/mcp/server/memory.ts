@@ -520,6 +520,8 @@ export interface WriteDurableMemoryParams {
   readonly deferRecallIndexRefresh?: boolean;
   /** A caller content hash, or `absent`; checked inside the memory URI lock. */
   readonly expectedContentHash?: string;
+  /** Keywords, clearKeywords or regenerateKeywords were passed; the unchanged-content shortcut must not apply. */
+  readonly keywordArguments?: boolean;
   readonly expectedReplaceContent?: string;
   readonly expectedReplaceContentHash?: string;
   readonly expectedReplaceMemoryId?: string;
@@ -777,9 +779,13 @@ function writeDurableMemoryResolved(config: RuntimeConfig, params: WriteDurableM
       const hashEarlyResult = yield* expectedContentHashOutcome(
         config,
         params.expectedContentHash,
-        {memory, metadata: finalMetadata, uri: memoryUri},
-        destinationRecord ?? currentReplaceTarget,
-        () => inactiveMemoryDirectoryUris(config, finalMetadata, uri => uri),
+        {memory, metadata: finalMetadata, targetUri: params.replaceUri ?? memoryUri, uri: memoryUri},
+        params.replaceUri ? currentReplaceTarget : destinationRecord,
+        {
+          destination: destinationRecord,
+          inactiveDirectoryUris: () => inactiveMemoryDirectoryUris(config, finalMetadata),
+          keywordArguments: params.keywordArguments === true,
+        },
       );
       if (hashEarlyResult !== undefined) return hashEarlyResult;
       if (destinationExists && !params.replaceUri) {
@@ -946,12 +952,16 @@ export function writeCursorCloudSharedMemory(
             const hashEarlyResult = yield* expectedContentHashOutcome(
               config,
               params.expectedContentHash,
-              {memory: prepared.memory, metadata: prepared.finalMetadata, uri: targetUri},
+              {
+                memory: prepared.memory,
+                metadata: prepared.finalMetadata,
+                targetUri,
+                uri: targetUri,
+              },
               existingTarget,
-              () =>
-                inactiveMemoryDirectoryUris(config, prepared.finalMetadata, uri =>
-                  sharedUriFor(config, uri, scope.team),
-                ),
+              // Shared teams only hold active durable/projects memories (`sharedUriFor` refuses any other
+              // path), so no archived copy can exist there and the inactive scan is skipped.
+              {inactiveDirectoryUris: () => [], keywordArguments: params.keywordArguments === true},
             );
             if (hashEarlyResult !== undefined) return hashEarlyResult;
           }
@@ -1055,6 +1065,7 @@ export function writeCursorCloudSharedMemory(
                 expectedContent: prepared.expectedReplaceContent,
               })
             : undefined;
+          const sharedCallerHash = documentCallerContentHash(targetUri, scrub.cleaned);
           const gitMessages = verified
             ? [`Verified shared Git publication: ${verified.commit}`]
             : yield* publishShareGitChange(resolved.config.worktree, relativePath, commitMessage);
@@ -1074,9 +1085,7 @@ export function writeCursorCloudSharedMemory(
             structuredContent: {
               memoryUri: targetUri,
               persistence: 'shared-git-pushed',
-              ...(documentCallerContentHash(targetUri, scrub.cleaned) === undefined
-                ? {}
-                : {contentHash: documentCallerContentHash(targetUri, scrub.cleaned)}),
+              ...(sharedCallerHash === undefined ? {} : {contentHash: sharedCallerHash}),
               ...(verified
                 ? {publication: verified, memoryId: projected.metadata.memoryId, content: prepared.memory}
                 : {}),
@@ -1298,9 +1307,9 @@ const writeSharedMemoryReplacement = Effect.fn('mcp_server.writeSharedMemoryRepl
   const hashEarlyResult = yield* expectedContentHashOutcome(
     config,
     params.expectedContentHash,
-    {memory: scrub.cleaned, metadata, uri: targetUri},
+    {memory: scrub.cleaned, metadata, targetUri, uri: targetUri},
     existingTarget,
-    () => inactiveMemoryDirectoryUris(config, metadata, uri => uri),
+    {inactiveDirectoryUris: () => [], keywordArguments: params.keywordArguments === true},
   );
   if (hashEarlyResult !== undefined) return hashEarlyResult;
   const projected = parseMemoryDocument(targetUri, scrub.cleaned);
@@ -1405,13 +1414,9 @@ const memoryUriFor = Effect.fn('mcpServer.memoryUriFor')(function* (
   return `${memoryDirectoryUri(config, metadata)}/${filename}`;
 });
 
-function inactiveMemoryDirectoryUris(
-  config: RuntimeConfig,
-  metadata: MemoryMetadata,
-  mapDirectoryUri: (uri: string) => string,
-): readonly string[] {
+function inactiveMemoryDirectoryUris(config: RuntimeConfig, metadata: MemoryMetadata): readonly string[] {
   return EffectArray.map(['archived', 'expired', 'superseded'] as const, status =>
-    mapDirectoryUri(memoryDirectoryUri(config, {...metadata, status})),
+    memoryDirectoryUri(config, {...metadata, status}),
   );
 }
 

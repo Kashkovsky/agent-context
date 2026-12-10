@@ -91,18 +91,17 @@ export function registerStoreTool(
       description: `${description}${handoffDescription} Never store secrets, credentials, customer data, or raw logs.`,
       inputSchema: {
         callerCwd: McpInput.string('Absolute cwd'),
-        codeRefs: McpInput.stringOrStrings(
-          `Graph-indexed repository-relative path/cgs_/cgr_; max ${MAX_MEMORY_CODE_CITATIONS}`,
-          {maximumItems: MAX_MEMORY_CODE_CITATIONS},
-        ),
+        codeRefs: McpInput.stringOrStrings(`Graph-indexed repo path/cgs_/cgr_; max ${MAX_MEMORY_CODE_CITATIONS}`, {
+          maximumItems: MAX_MEMORY_CODE_CITATIONS,
+        }),
         citationPolicy: McpInput.literals(
           ['require-current', 'defer'],
           'defer: nonempty codeRefs; status=active (default)',
         ),
         clearKeywords: McpInput.boolean('handoff/smoke allowed'),
-        expectedContentHash: McpInput.string(),
+        expectedContentHash: McpInput.string('hash from read/recall, or absent'),
         kind: McpInput.literals(['durable', 'handoff', 'incident', 'preference', 'smoke']),
-        keywords: McpInput.stringOrStrings('Explicit search keywords; no smoke', {
+        keywords: McpInput.stringOrStrings('Keywords; no smoke', {
           maximumItems: 32,
         }),
         project: McpInput.string('Namespace; handoff default: repo name from callerCwd'),
@@ -115,7 +114,7 @@ export function registerStoreTool(
             }),
           ).check(Schema.isMaxLength(MAX_MEMORY_RELATIONS)),
         ),
-        replaceUri: McpInput.string('Replaced memory URI'),
+        replaceUri: McpInput.string('Replaced URI'),
         regenerateKeywords: McpInput.boolean('no handoff/smoke'),
         text: McpInput.string(),
         sourceAgentClient: McpInput.string(),
@@ -343,6 +342,7 @@ export function registerStoreTool(
           sourceUri: replaceUri,
         });
         const requestedKeywords = stringList(keywords);
+        const keywordArguments = requestedKeywords.length > 0 || clearKeywords === true || regenerateKeywords === true;
         const keywordPlanOutcome = tryResolveMemoryKeywordPlan({
           keywords: requestedKeywords.length > 0 ? requestedKeywords : undefined,
           clearKeywords,
@@ -380,6 +380,7 @@ export function registerStoreTool(
             bodyText: checkedText.value,
             expectedContentHash,
             expectedSourceContent: authoredRelations.targets,
+            keywordArguments,
             metadata: scopedMetadata,
             replaceUri,
           });
@@ -417,6 +418,7 @@ export function registerStoreTool(
           bodyText: checkedText.value,
           deferredCodeAnchor,
           expectedContentHash,
+          keywordArguments,
           expectedReplaceContent: replacement?.record?.content,
           expectedReplaceMemoryId: replacement?.memoryId,
           expectedSourceContent: authoredRelations.targets,

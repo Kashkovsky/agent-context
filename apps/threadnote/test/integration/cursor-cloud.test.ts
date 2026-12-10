@@ -1505,6 +1505,32 @@ describe('Cursor Cloud integration', () => {
         });
         expect(relationRead).toContain(`relation: depends_on threadnote://memory/${targetMemoryId}`);
 
+        // absent creates on a new shared topic and conflicts on an existing one.
+        const absentCreate = await client.callTool({
+          arguments: {
+            expectedContentHash: 'absent',
+            kind: 'durable',
+            project: 'threadnote',
+            text: 'Absent shared create.',
+            topic: 'cursor-cloud-absent',
+          },
+          name: 'remember_context',
+        });
+        expect(absentCreate.isError, JSON.stringify(absentCreate)).not.toBe(true);
+        expect(absentCreate.structuredContent).toMatchObject({persistence: 'shared-git-pushed'});
+        const absentConflict = await client.callTool({
+          arguments: {
+            expectedContentHash: 'absent',
+            kind: 'durable',
+            project: 'threadnote',
+            text: 'Absent shared create, second try.',
+            topic: 'cursor-cloud-absent',
+          },
+          name: 'remember_context',
+        });
+        expect(absentConflict.isError).toBe(true);
+        expect(absentConflict.structuredContent).toMatchObject({failureCode: 'memory-conflict'});
+
         const canonicalOutside = await callError(client, 'remember_context', {
           kind: 'durable',
           relations: [{type: 'references', uri: privateUri}],

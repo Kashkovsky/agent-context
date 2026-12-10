@@ -3,7 +3,7 @@ import {pipe as EffectArrayPipe} from 'effect';
 import {Array as EffectArray} from 'effect';
 import {UtilityOperationError} from '@threadnote/platform/errors';
 import {Effect, Option} from 'effect';
-import {callerContentHash} from '@threadnote/memory/content-hash';
+import {memoryRecordCallerContentHash} from '@threadnote/memory/content-hash';
 import {isSharedMemoryUri, type MemoryRecord, type MemoryRelation} from '@threadnote/memory/document';
 import {
   deduplicateLogicalRecallCandidates,
@@ -1023,12 +1023,7 @@ function hybridRankRecallHits(
               ...(liveRecord === undefined
                 ? {}
                 : {
-                    callerContentHash: callerContentHash({
-                      body: liveRecord.body,
-                      codeCitations: liveRecord.metadata.codeCitations,
-                      relations: liveRecord.metadata.relations,
-                      status: liveRecord.metadata.status,
-                    }),
+                    callerContentHash: memoryRecordCallerContentHash(liveRecord),
                   }),
               ...(ranked.blendScore === undefined ? {} : {blendScore: ranked.blendScore}),
               equivalentUris: ranked.candidate.equivalentUris,

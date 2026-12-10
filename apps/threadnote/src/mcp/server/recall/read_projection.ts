@@ -3,35 +3,31 @@ import {Array as EffectArray, pipe as EffectArrayPipe, Predicate} from 'effect';
 import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {parseMemoryDocument} from '@threadnote/memory/document';
 import type {MemoryReadResource} from '@threadnote/memory/read/projection';
-import {memoryRecordCallerContentHash} from '../memory_content_hash.js';
+import {memoryRecordCallerContentHash} from '@threadnote/memory/content-hash';
 
 export interface MemoryReadContentHash {
   readonly contentHash: string;
   readonly uri: string;
 }
 
-export function memoryReadContentHashes(resources: readonly MemoryReadResource[]): readonly MemoryReadContentHash[] {
-  return EffectArray.flatMap(resources, resource => {
+/** Text clients get one trailing `contentHash:` line; dual clients get `contentHash(es)` in the structured content. */
+export function memoryReadContentHashes(resources: readonly MemoryReadResource[], dual: boolean) {
+  const hashes: readonly MemoryReadContentHash[] = EffectArray.flatMap(resources, resource => {
     const record = parseMemoryDocument(resource.uri, resource.text);
     return record === undefined ? [] : [{contentHash: memoryRecordCallerContentHash(record), uri: resource.uri}];
   });
-}
-
-/** Text clients see the caller hash as one trailing line; structured clients get `contentHash(es)`. */
-export function memoryReadContentHashNotices(
-  hashes: readonly MemoryReadContentHash[],
-): readonly {readonly type: 'text'; readonly text: string}[] {
-  if (hashes.length === 0) return [];
   const values = EffectArray.map(hashes, item =>
     hashes.length === 1 ? item.contentHash : `${item.uri} ${item.contentHash}`,
   );
-  return [{type: 'text', text: `contentHash: ${EffectArray.join(values, '; ')}`}];
-}
-
-export function memoryReadContentHashFields(hashes: readonly MemoryReadContentHash[]) {
   return {
-    ...(hashes.length === 1 ? {contentHash: hashes[0].contentHash} : {}),
-    ...(hashes.length > 0 ? {contentHashes: hashes} : {}),
+    fields: {
+      ...(hashes.length === 1 ? {contentHash: hashes[0].contentHash} : {}),
+      ...(hashes.length > 0 ? {contentHashes: hashes} : {}),
+    },
+    notices:
+      dual || hashes.length === 0
+        ? []
+        : [{type: 'text' as const, text: `contentHash: ${EffectArray.join(values, '; ')}`}],
   };
 }
 
