@@ -414,7 +414,12 @@ function projectAgentAnswer(
   }
   return contextBriefAnswerWithSourceReadSignal(
     brief,
-    projectMissingAgentAnswer(brief, 'No direct source evidence retained'),
+    projectMissingAgentAnswer(
+      brief,
+      brief.coverage.gaps.includes('graph-git-timeout')
+        ? 'Git timed out before the graph read; retry'
+        : 'No direct source evidence retained',
+    ),
   );
 }
 

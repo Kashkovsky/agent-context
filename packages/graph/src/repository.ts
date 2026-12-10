@@ -1,7 +1,12 @@
 import {Array as EffectArray} from 'effect';
-import {Effect, Fiber, FileSystem, Option, Path} from 'effect';
+import {Effect, Fiber, FileSystem, Option, Path, Schema} from 'effect';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {type CommandExecutor, runBinaryCommandEffect, runCommandEffect} from '@threadnote/platform/command';
+import {
+  type CommandExecutor,
+  CommandTimedOut,
+  runBinaryCommandEffect,
+  runCommandEffect,
+} from '@threadnote/platform/command';
 import {succeedUndefined} from '@threadnote/platform/optional';
 import {platformPathFor, SystemInfo} from '@threadnote/platform/system';
 import {
@@ -88,7 +93,7 @@ export const resolveRepositoryIdentityDetail = Effect.fn('codeGraph.resolveRepos
     },
   ).pipe(
     Effect.catchTag('CommandFailed', () => succeedUndefined),
-    Effect.mapError(cause => CodeGraphRepositoryError.make({message: `Not a Git repository: ${cause.message}`})),
+    Effect.mapError(repositoryIdentityCommandError),
   );
   // An unborn HEAD or an ambiguous frame must repeat complete discovery at the
   // original caller. Never combine a partial batch with later fallback fields.
@@ -150,9 +155,7 @@ const resolveRepositoryIdentityDetailFromObservation = Effect.fn(
   const system = yield* SystemInfo;
   const rootResult =
     metadata === undefined
-      ? yield* runGit(cwd, ['rev-parse', '--show-toplevel']).pipe(
-          Effect.mapError(cause => CodeGraphRepositoryError.make({message: `Not a Git repository: ${cause.message}`})),
-        )
+      ? yield* runGit(cwd, ['rev-parse', '--show-toplevel']).pipe(Effect.mapError(repositoryIdentityCommandError))
       : {stdout: metadata.repoRoot};
   const repoRoot = yield* fs.realPath(Effect2.pipe(rootResult.stdout, EffectString.trim));
   const [directories, formatResult, commitResult, ignoreCaseResult, remoteResult, branch] = yield* Effect.all(
@@ -1067,6 +1070,16 @@ export function repositoryIdentityMatchesExpectation(
     identity.repositoryId === expected.repositoryId &&
     identity.worktreeId === expected.worktreeId
   );
+}
+
+/** A Git timeout is not proof that the checkout is not a repository: report it as a retryable timeout. */
+function repositoryIdentityCommandError(cause: {readonly message: string}) {
+  return Schema.is(CommandTimedOut)(cause)
+    ? CodeGraphRepositoryError.make({
+        message: `Git timed out while it read the repository identity: ${cause.message}. Retry when the file system responds.`,
+        reason: 'git-timeout',
+      })
+    : CodeGraphRepositoryError.make({message: `Not a Git repository: ${cause.message}`});
 }
 
 function runGit(cwd: string, args: readonly string[], allowFailure = false) {

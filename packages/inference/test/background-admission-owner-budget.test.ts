@@ -10,6 +10,7 @@ import {
   Fiber,
   FileSystem,
   Layer,
+  Logger,
   Path,
   PlatformError,
   String as EffectString,
@@ -226,14 +227,20 @@ describe('best-effort foreground admission', () => {
         // The strict lease still refuses, so background yield stays provable where it is required.
         expect(Exit.isFailure(yield* Effect.exit(admission.withForeground(f.homes[0], Effect.void)))).toBe(true);
         let runs = 0;
+        const logs: Array<{readonly level: string; readonly message: string}> = [];
+        const logger = Logger.make<unknown, void>(options => {
+          logs.push({level: options.logLevel, message: String(options.message)});
+        });
         expect(
           yield* withForegroundBestEffort(
             admission,
             f.homes[0],
             Effect.sync(() => ++runs),
-          ),
+          ).pipe(Effect.provideService(Logger.CurrentLoggers, new Set([logger]))),
         ).toBe(1);
         expect(runs).toBe(1);
+        // The fallback does not change the result, so agent-facing output at the default level stays clean.
+        expect(EffectArray.filter(logs, entry => entry.level !== 'Debug')).toEqual([]);
         // A failure from the work itself is never retried without a lease.
         const own = BackgroundInferenceAdmissionUnavailable.make({message: 'work failed'});
         const failing = Effect.sync(() => ++runs).pipe(Effect.andThen(Effect.fail(own)));

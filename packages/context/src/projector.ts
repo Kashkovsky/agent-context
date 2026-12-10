@@ -13,6 +13,7 @@ import {
   CONTEXT_BRIEF_AGENT_VIEW_VERSION,
   CONTEXT_BRIEF_FOLLOW_UP_BUDGET_TOKENS,
   CONTEXT_BRIEF_FOLLOW_UP_EDGE_LIMIT,
+  CONTEXT_BRIEF_GRAPH_STATUS_QUERY_MAXIMUM_BYTES,
   CONTEXT_BRIEF_FOLLOW_UP_NODE_LIMIT,
   CONTEXT_BRIEF_LEGACY_VERSION,
   CONTEXT_BRIEF_MAXIMUM_ESTIMATED_TOKENS,
@@ -683,7 +684,9 @@ function validateContextBriefFollowUp(value: unknown, label: string): void {
         value.tool !== 'inspect_code_graph' ||
         (value.scope !== 'repository' && value.scope !== 'workset') ||
         arguments_.operation !== 'query' ||
-        arguments_.query !== 'code graph readiness' ||
+        typeof arguments_.query !== 'string' ||
+        arguments_.query.length === 0 ||
+        new TextEncoder().encode(arguments_.query).byteLength > CONTEXT_BRIEF_GRAPH_STATUS_QUERY_MAXIMUM_BYTES ||
         arguments_.budgetTokens !== CONTEXT_BRIEF_FOLLOW_UP_BUDGET_TOKENS ||
         arguments_.nodeLimit !== CONTEXT_BRIEF_FOLLOW_UP_NODE_LIMIT ||
         arguments_.edgeLimit !== CONTEXT_BRIEF_FOLLOW_UP_EDGE_LIMIT
@@ -1352,8 +1355,11 @@ function projectionItems(
   // Reserve one linked memory, then the exact card, before admitting more stale handoffs.
   // A budget gap explains why evidence is missing, so it is the limitation that output trimming keeps first.
   // A missing project memory is also stated first: it tells the agent that no decisions exist, not that they were cut.
+  // A Git timeout is stated first too: it tells the agent that the repository was not read, so a retry can help.
   const budgetGapRank = (gap: string, rank: number) =>
-    EffectString.endsWith('-budget-exhausted')(gap) || gap === CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP
+    EffectString.endsWith('-budget-exhausted')(gap) ||
+    gap === CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP ||
+    gap === 'graph-git-timeout'
       ? rank - logical.coverage.gaps.length
       : rank;
   const projected = [

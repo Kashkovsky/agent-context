@@ -9,6 +9,7 @@ import {
 } from '@threadnote/platform/read_deadline';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
 import {
+  CodeGraphRepositoryError,
   isCodeGraphStoreError,
   type CodeGraphEdge,
   type CodeGraphQueryResult,
@@ -47,6 +48,8 @@ const CONTEXT_BRIEF_GRAPH_READ_FAILED_WARNING =
   'One or more exact anchored graph reads failed after bounded retry; results are partial.';
 const CONTEXT_BRIEF_GRAPH_QUERY_READ_FAILED_WARNING =
   'The ready graph query failed after bounded retry; results are partial.';
+const CONTEXT_BRIEF_GIT_TIMEOUT_WARNING =
+  'Git timed out while it read the repository identity; retry the graph status when the file system responds.';
 
 /** A brief skips the untracked-file scan of a checkout with more indexed files than this and says so. */
 export const CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT = 100_000;
@@ -151,7 +154,7 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
   const baseDeadline = readBudget?.deadline === undefined ? undefined : readBudget.baseDeadline;
   const withinBase = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     baseDeadline === undefined ? effect : withinReadDeadline(baseDeadline, effect);
-  let status = yield* withinBase(
+  const observed = yield* withinBase(
     query.status(config.agentContextHome, callerCwd, {
       ...scopeOptions,
       requestMaintenance: false,
@@ -166,7 +169,20 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
               }).pipe(Effect.ignore),
           }),
     }),
+  ).pipe(
+    Effect.catchIf(
+      error => Schema.is(CodeGraphRepositoryError)(error) && error.reason === 'git-timeout',
+      () => Effect.void,
+    ),
   );
+  // A Git timeout leaves the repository unknown, not absent: report a retryable gap instead of a missing match.
+  if (observed === undefined) {
+    return {
+      ...unavailableContextBriefGraphEvidence('graph-git-timeout', 1, {failed: 1}),
+      warnings: [CONTEXT_BRIEF_GIT_TIMEOUT_WARNING],
+    };
+  }
+  let status = observed;
   if (status.readySnapshot === undefined) {
     status = yield* withinBase(
       query.attachSharedReadySnapshot(config.agentContextHome, status.identity, status, {

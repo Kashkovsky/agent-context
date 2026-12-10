@@ -907,6 +907,8 @@ export class CodeGraphRepositoryError extends Schema.TaggedError<
 >()('CodeGraphRepositoryError', {
   cause: Schema.optionalKey(Schema.Defect()),
   message: Schema.String,
+  /** git-timeout: Git did not answer in time; the checkout can still be a repository, so a retry can succeed. */
+  reason: Schema.optionalKey(Schema.Literals(['git-timeout'])),
 }) {}
 
 export class CodeGraphSnapshotUnavailable extends Schema.TaggedError<

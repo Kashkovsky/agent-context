@@ -7,6 +7,7 @@ import {
   CONTEXT_BRIEF_DEFAULT_ESTIMATED_TOKENS,
   CONTEXT_BRIEF_FOLLOW_UP_BUDGET_TOKENS,
   CONTEXT_BRIEF_FOLLOW_UP_EDGE_LIMIT,
+  CONTEXT_BRIEF_GRAPH_STATUS_QUERY_MAXIMUM_BYTES,
   CONTEXT_BRIEF_FOLLOW_UP_NODE_LIMIT,
   CONTEXT_BRIEF_LEGACY_VERSION,
   CONTEXT_BRIEF_MAXIMUM_CODE_REFS,
@@ -36,6 +37,7 @@ import {
   contextBriefResumeTaskAlignmentScore,
   reconcileContextBriefMemoryFreshness,
 } from '@threadnote/context/memory-evidence';
+import {taskSearchQuery} from '@threadnote/graph/query/task_discovery';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 import {Option as EffectOption} from 'effect';
@@ -463,6 +465,21 @@ function contextIssues(memories: readonly ContextBriefMemoryEvidenceV1[]): reado
   );
 }
 
+/**
+ * A graph-status follow-up repeats the task search: on a graph that is not ready the query reports readiness, and on a
+ * ready graph it returns task evidence. A fixed status phrase would match unrelated symbols in the target repository.
+ */
+function graphStatusFollowUpQuery(task: string): string {
+  let query = '';
+  for (const word of EffectString.split(/\s+/u)(taskSearchQuery(EffectString.slice(0, 4_096)(task)))) {
+    if (word.length === 0) continue;
+    const next = query.length === 0 ? word : `${query} ${word}`;
+    if (new TextEncoder().encode(next).byteLength > CONTEXT_BRIEF_GRAPH_STATUS_QUERY_MAXIMUM_BYTES) break;
+    query = next;
+  }
+  return query.length === 0 ? EffectString.slice(0, 64)(EffectString.trim(task)) : query;
+}
+
 function exactFollowUps(
   graph: ContextBriefGraphEvidenceV1,
   memories: readonly ContextBriefMemoryEvidenceV1[],
@@ -488,14 +505,14 @@ function exactFollowUps(
               edgeLimit: CONTEXT_BRIEF_FOLLOW_UP_EDGE_LIMIT,
               nodeLimit: CONTEXT_BRIEF_FOLLOW_UP_NODE_LIMIT,
               operation: 'query',
-              query: 'code graph readiness',
+              query: graphStatusFollowUpQuery(plan.graph.query),
             }
           : {
               budgetTokens: CONTEXT_BRIEF_FOLLOW_UP_BUDGET_TOKENS,
               edgeLimit: CONTEXT_BRIEF_FOLLOW_UP_EDGE_LIMIT,
               nodeLimit: CONTEXT_BRIEF_FOLLOW_UP_NODE_LIMIT,
               operation: 'query',
-              query: 'code graph readiness',
+              query: graphStatusFollowUpQuery(plan.graph.query),
               workset: plan.scope.name,
             },
       id: followUpId('graph-status', plan.scope.kind),

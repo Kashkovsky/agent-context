@@ -56,7 +56,8 @@ export function deriveContextBriefEvidenceState(input: {
 }): ContextBriefEvidenceState {
   const retainedMemories = [...input.activeHandoffs, ...input.durableDecisions];
   const hasEvidence = input.cards.length > 0 || retainedMemories.length > 0;
-  if (!hasEvidence) return 'no-match';
+  // A Git timeout did not search the repository, so the absence of evidence is not a missing match.
+  if (!hasEvidence) return input.logical.coverage.gaps.includes('graph-git-timeout') ? 'degraded' : 'no-match';
   if (
     input.resumeFocusUri !== undefined &&
     input.gaps.length === 0 &&
