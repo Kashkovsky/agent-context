@@ -1,6 +1,10 @@
-import {Array as EffectArray, Effect, FileSystem, Schema} from 'effect';
+import {Array as EffectArray, Effect, FileSystem, Option, Schema} from 'effect';
 import * as EffectString from 'effect/String';
-import {resolveCodeGraphScopeRoute, CodeGraphScopeRoutingError} from '@threadnote/graph/scope/routing';
+import {
+  callerRepositoryHasConfiguredProject,
+  CodeGraphScopeRoutingError,
+  resolveCodeGraphScopeRoute,
+} from '@threadnote/graph/scope/routing';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {workflowError, type WorkflowBinding} from './protocol.js';
 
@@ -116,12 +120,17 @@ export const requireWorkflowGraphProjectHint = Effect.fn('workflowGraph.requireP
   recovery: 'same-task' | 'new-task' = 'same-task',
 ) {
   if (binding.graphProject !== undefined || config.manifestSource === 'bundled-example') return;
-  yield* resolveCodeGraphScopeRoute(config.manifestPath, binding.repo, binding.project).pipe(
-    Effect.catch(() =>
-      workflowError(
-        'graph-scope-required',
-        `Workflow project "${binding.project}" is not a configured graph project in this checkout. ${recovery === 'same-task' ? 'Retry this task start with the same feature name' : 'Start a new task with a new feature name'} and graphProject or --graph-project set to a configured project in this checkout, or configure a graph project named "${binding.project}" for it.`,
-      ),
-    ),
+  const route = yield* resolveCodeGraphScopeRoute(config.manifestPath, binding.repo, binding.project).pipe(
+    Effect.option,
+  );
+  if (Option.isSome(route)) return;
+  // Citation capture routes a repository with no configured project by callerCwd.
+  const configured = yield* callerRepositoryHasConfiguredProject(config.manifestPath, binding.repo).pipe(
+    Effect.orElseSucceed(() => true),
+  );
+  if (!configured) return;
+  return yield* workflowError(
+    'graph-scope-required',
+    `Workflow project "${binding.project}" is not a configured graph project in this checkout. ${recovery === 'same-task' ? 'Retry this task start with the same feature name' : 'Start a new task with a new feature name'} and graphProject or --graph-project set to a configured project in this checkout, or configure a graph project named "${binding.project}" for it.`,
   );
 });

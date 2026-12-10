@@ -433,7 +433,8 @@ describe('native task actions', () => {
           },
         }).pipe(Effect.provideService(SystemInfo, testSystem), Effect.result);
       const runId = nativeTaskStartRunId(undefined, 'repo', 'checkout-task');
-      return {start, state: readNativeWorkflowState(config, runId), runId};
+      const unconfigure = f.fs.writeFileString(config.manifestPath, JSON.stringify({version: 1, projects: []}));
+      return {start, state: readNativeWorkflowState(config, runId), runId, unconfigure};
     });
 
   effectIt.effect('files a linked-worktree task start under the repository project', () =>
@@ -451,6 +452,15 @@ describe('native task actions', () => {
       expect(yield* checkout.state).toBeUndefined();
       expect(rejected).toMatchObject({failure: {code: 'graph-scope-required'}});
       expect(yield* checkout.start('other')).toMatchObject({success: {taskRef: checkout.runId}});
+    }).pipe(run),
+  );
+
+  effectIt.effect('starts in a repository with no configured project by routing on callerCwd', () =>
+    Effect.gen(function* () {
+      const checkout = yield* startFromCheckout('other', undefined);
+      yield* checkout.unconfigure;
+      expect(yield* checkout.start()).toMatchObject({success: {taskRef: checkout.runId}});
+      expect((yield* checkout.state)?.state.project).toBe('repo');
     }).pipe(run),
   );
 

@@ -231,6 +231,24 @@ export const resolveCodeGraphScopeRoute = Effect.fn('codeGraph.resolveScopeRoute
   });
 });
 
+/**
+ * Whether any configured project, with or without a graph block, belongs to the caller's repository.
+ * A repository without one routes by cwd alone, so a memory project name there is only a label.
+ */
+export const callerRepositoryHasConfiguredProject = Effect.fn('codeGraph.callerRepositoryHasConfiguredProject')(
+  function* (manifestPath: string, cwd: string) {
+    const fs = yield* FileSystem.FileSystem;
+    if (!(yield* fs.exists(manifestPath))) return false;
+    const raw = yield* fs.readFileString(manifestPath);
+    const manifest = yield* Effect.try({
+      try: () => parseSeedManifest(raw, manifestPath),
+      catch: () => CodeGraphScopeRoutingError.make({message: 'Configured graph manifest could not be read.'}),
+    });
+    const path = yield* Path.Path;
+    return (yield* projectsInCallerRepository(manifest.projects, path.resolve(cwd))).length > 0;
+  },
+);
+
 export interface CodeGraphResolvedRefreshRoute {
   readonly manifestPath: string;
   readonly manifestRevision: string;

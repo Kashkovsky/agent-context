@@ -270,6 +270,25 @@ describe('ready citation capture without writer leases', () => {
       }).pipe(TestClock.withLive),
     );
 
+    test.effect('routes a memory project name by callerCwd in a repository with no configured project', () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        const config = {...f.config, manifestSource: 'user' as const};
+        const capture = (project: string) =>
+          captureMemoryCodeCitations(config, {callerCwd: f.repo, project, refs: ['source.ts']}).pipe(
+            Effect.provideService(CodeGraphQueryService, f.query),
+            Effect.result,
+          );
+        yield* f.fs.writeFileString(f.config.manifestPath, JSON.stringify({version: 1, projects: []}));
+        expect(yield* capture('sample')).toMatchObject({_tag: 'Success', success: [{path: 'source.ts'}]});
+        yield* f.fs.writeFileString(
+          f.config.manifestPath,
+          JSON.stringify({version: 1, projects: [{name: 'other', path: f.repo, seed: [], uri: 'threadnote://x'}]}),
+        );
+        expect((yield* capture('sample'))._tag).toBe('Failure');
+      }).pipe(TestClock.withLive),
+    );
+
     test.effect('distinguishes unsupported and unindexed file citations without retaining evidence', () =>
       Effect.gen(function* () {
         const f = yield* fixture;
