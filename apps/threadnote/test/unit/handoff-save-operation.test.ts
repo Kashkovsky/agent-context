@@ -742,6 +742,99 @@ effectIt.effect('real children exit normally and a later save retains the first 
   ),
 );
 
+effectIt.effect('a save onto an existing topic without replaceUri fails with a named reason and a safe resubmit', () =>
+  withSource(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const system = yield* SystemInfo;
+      const home = yield* fs.makeTempDirectoryScoped({prefix: 'handoff-history-'});
+      const config = {
+        agentContextHome: home,
+        account: 'local',
+        user: 'tester',
+        agentId: 'test',
+        manifestPath: home + '/manifest.json',
+      };
+      yield* fs.writeFileString(config.manifestPath, 'version: 1\nprojects: []\n');
+      const children: Bun.Subprocess<'pipe', 'pipe', 'ignore'>[] = [];
+      const spawn = (options: {readonly environment: NodeJS.ProcessEnv}) => {
+        const child = Bun.spawn({
+          cmd: [
+            system.executablePath,
+            Bun.fileURLToPath(new URL('../fixtures/handoff-save-worker.ts', import.meta.url)),
+          ],
+          env: options.environment,
+          stdin: 'pipe',
+          stdout: 'pipe',
+          stderr: 'ignore',
+        });
+        children.push(child);
+        return child;
+      };
+      yield* Effect.acquireUseRelease(
+        Effect.void,
+        () =>
+          Effect.gen(function* () {
+            const args = {kind: 'handoff', project: 'threadnote', topic: 'same-topic', text: 'Exact first body.'};
+            const saves: string[] = [];
+            for (const text of [args.text, 'Exact second body.']) {
+              const result = yield* launchOwnedHandoffSave(config, {...args, text}).pipe(
+                Effect.provideService(CurrentHandoffSaveSpawn, spawn),
+              );
+              const {operationId} = yield* Schema.decodeUnknownEffect(Schema.Struct({operationId: Schema.String}))(
+                result.structuredContent,
+              );
+              saves.push(operationId);
+              expect(
+                yield* Effect.promise(() => children[children.length - 1].exited).pipe(Effect.timeout('5 seconds')),
+              ).toBe(0);
+              if (saves.length === 1) continue;
+              const status = yield* inspectHandoffSaveOperation(config, operationId);
+              for (const reported of [result, status])
+                expect(reported).toMatchObject({
+                  isError: true,
+                  structuredContent: {
+                    state: 'failed',
+                    stage: 'failed',
+                    failureCode: 'write-rejected',
+                    retrySafe: true,
+                    possiblyApplied: false,
+                    canonicalObserved: false,
+                  },
+                });
+              expect(JSON.stringify(status)).not.toContain('Exact second body.');
+            }
+            // The rejected save wrote nothing: the first body is intact.
+            expect(
+              yield* fs.readFileString(
+                path.join(
+                  home,
+                  'data',
+                  'local',
+                  'user',
+                  'tester',
+                  'memories',
+                  'handoffs',
+                  'active',
+                  'threadnote',
+                  'same-topic.md',
+                ),
+              ),
+            ).toContain('Exact first body.');
+          }),
+        () =>
+          Effect.promise(async () => {
+            for (const child of children) {
+              if (child.exitCode === null) child.kill('SIGKILL');
+              await child.exited;
+            }
+          }),
+      );
+    }),
+  ),
+);
+
 effectIt.effect(
   'one live worker excludes another user in the same account while other accounts remain independent',
   () =>
