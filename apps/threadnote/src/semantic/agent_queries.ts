@@ -91,7 +91,7 @@ const endpointFailure = (cause: string, nextAction?: string) =>
             ? 'conflict'
             : 'unavailable',
     cause === 'invalid'
-      ? 'Position or target is invalid for the selected source view'
+      ? 'Position or target is invalid for the selected source view; a given position is zero-based {line,character}'
       : cause === 'timeout'
         ? 'Semantic query deadline expired'
         : cause === 'rejected' || cause === 'stale'
