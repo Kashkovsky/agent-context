@@ -590,6 +590,9 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           return yield* LspFault.make({code: 'rejected'});
         const id = sessionIdentity(fixed);
         let session = sessions.get(id);
+        // Retire a session that a changed source or an interrupted write or check made unusable; attach starts anew.
+        if (session && (session.sources?.poisoned() || !(yield* session.api.available)))
+          session = yield* retire(id, session).pipe(Effect.as(undefined));
         session?.startup.bind(control);
         const readyRustObservation =
           reuseReadyDiskQuery &&
@@ -909,10 +912,6 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
         } else if (readyRustObservation) {
           fixed = readyRustObservation;
         } else {
-          if (session.sources?.poisoned()) {
-            yield* retire(id, session);
-            return yield* SemanticSessionFault.make({reason: 'stale'});
-          }
           fixed = {...fixed, provider: session.basis.provider, projectEpoch: session.basis.projectEpoch};
           const active = session;
           const upsert = reuseReadyDiskQuery

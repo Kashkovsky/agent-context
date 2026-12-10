@@ -606,10 +606,11 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
         text.length > 4 * 1024 * 1024 ||
         sha256HexSync(text) !== fixed.content ||
         !sameBasis(fixed, basis) ||
-        invalidated ||
         (fixed.view.kind === 'disk' ? fixed.documentVersion !== null : fixed.documentVersion === null && !internalDisk)
       )
         return yield* invalid();
+      // An invalidated session waits for retirement; valid input reports stale, not invalid.
+      if (invalidated) return yield* SemanticSessionFault.make({reason: 'stale'});
       const previous = documents.get(fixed.uri);
       const unchanged = () =>
         previous?.ready &&

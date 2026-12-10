@@ -479,6 +479,11 @@ describe('TypeScript observation fences', () => {
       });
       yield* session.invalidate;
       expect((yield* session.query('definition', next, {line: 0, character: 4}, 1000)).status).toBe('stale');
+      // An invalidated session reports valid input as stale, not as an invalid request.
+      const later = observation('let x = 3;', {documentVersion: 3});
+      expect(yield* session.upsert(later, 'let x = 3;', 'typescript', 1000).pipe(Effect.flip)).toMatchObject({
+        reason: 'stale',
+      });
     }),
   );
   effectIt.effect('binds new/resolved/remaining diagnostics to their own observation', () =>

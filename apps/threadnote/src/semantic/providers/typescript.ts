@@ -388,10 +388,11 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
           : fixed.view.kind === 'disk'
             ? fixed.documentVersion !== null
             : fixed.documentVersion === null) ||
-        invalidated ||
         !['typescript', 'typescriptreact', 'javascript', 'javascriptreact'].includes(language)
       )
         return yield* invalid();
+      // An invalidated session waits for retirement; valid input reports stale, not invalid.
+      if (invalidated) return yield* SemanticSessionFault.make({reason: 'stale'});
       const previous = documents.get(fixed.uri);
       const diskCapture =
         sourceEvidence && fixed.documentVersion === null
