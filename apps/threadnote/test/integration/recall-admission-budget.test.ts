@@ -363,6 +363,9 @@ function invoke(
     );
 }
 
+// Observing wrappers override `execute`; dropping `openSession` keeps every ready read on that observed path.
+const withoutSession = ({openSession: _openSession, ...executor}: CommandExecutor['Service']) => executor;
+
 // Selector continuation and deterministic mutation/currentness composition cases use this source-authority seam.
 // The caller still creates its real boundary and validates the protocol.
 // Separate examples retain native child and admission-property coverage.
@@ -393,7 +396,7 @@ const selectorCompositionCommands = (system: SystemInfo['Service'], workerFileSy
       ? Context.add(workerContext, FileSystem.FileSystem, workerFileSystem)
       : workerContext;
     return CommandExecutor.of({
-      ...parent,
+      ...withoutSession(parent),
       execute: (executable, args, options) => {
         if (!args.includes(RECALL_READY_READ_WORKER_ARGUMENT)) return parent.execute(executable, args, options);
         return Effect.gen(function* () {
@@ -465,7 +468,7 @@ const controlledCompositionReads = (
       Effect.andThen(Deferred.await(releaseClosing)),
     );
     const observed = CommandExecutor.of({
-      ...command,
+      ...withoutSession(command),
       execute: (executable, args, options) =>
         Effect.gen(function* () {
           const request =
@@ -567,7 +570,7 @@ describe('production recall caller admission', () => {
           const operations: string[] = [];
           const deadlines = new Set<bigint>();
           const observed = CommandExecutor.of({
-            ...commands,
+            ...withoutSession(commands),
             execute: (executable, args, options) =>
               Effect.gen(function* () {
                 if (options?.sensitiveOutput && options.input) {
@@ -630,7 +633,7 @@ describe('production recall caller admission', () => {
       let completed = 0;
       let calls = 0;
       const observed = CommandExecutor.of({
-        ...command,
+        ...withoutSession(command),
         execute: (executable, args, options) =>
           Effect.gen(function* () {
             const deadline = yield* Effect.serviceOption(ReadyRecallReadDeadline);
@@ -746,7 +749,7 @@ describe('production recall caller admission', () => {
               }),
           });
           const observed = CommandExecutor.of({
-            ...commands,
+            ...withoutSession(commands),
             execute: (executable, args, options) =>
               Effect.gen(function* () {
                 if (options?.sensitiveOutput && options.input) {
@@ -868,7 +871,7 @@ describe('production recall caller admission', () => {
           const command = controlled.command;
           const operations: string[] = [];
           const observed = CommandExecutor.of({
-            ...command,
+            ...withoutSession(command),
             execute: (executable, args, options) =>
               Effect.gen(function* () {
                 if (options?.sensitiveOutput && options.input)
@@ -997,7 +1000,7 @@ describe('production recall caller admission', () => {
           let refinementReads = 0;
           // The worker's bound oversize reply; the parent's real decoding and reason mapping still run.
           const observed = CommandExecutor.of({
-            ...command,
+            ...withoutSession(command),
             execute: (executable, args, options) =>
               Effect.gen(function* () {
                 const request =
@@ -1104,7 +1107,7 @@ describe('production recall caller admission', () => {
             let inFlightReadyReads = 0;
             const deadlines = new Set<bigint>();
             const observed = CommandExecutor.of({
-              ...command,
+              ...withoutSession(command),
               execute: (executable, args, options) =>
                 Effect.gen(function* () {
                   const request =
@@ -1250,7 +1253,7 @@ describe('production recall caller admission', () => {
             // Real native child startup/cancellation remains covered by the neighboring boundary tests.
             const command = controlled.command;
             const observed = CommandExecutor.of({
-              ...command,
+              ...withoutSession(command),
               execute: (executable, args, options) =>
                 Effect.gen(function* () {
                   const deadline = yield* Effect.serviceOption(ReadyRecallReadDeadline);
@@ -1354,7 +1357,7 @@ describe('production recall caller admission', () => {
           let deleted = false;
           let closingReads = 0;
           const observed = CommandExecutor.of({
-            ...command,
+            ...withoutSession(command),
             execute: (executable, args, options) =>
               Effect.gen(function* () {
                 const input =
@@ -1407,7 +1410,7 @@ describe('production recall caller admission', () => {
           let completedBaseline = 0;
           let vocabularyRequests = 0;
           const observed = CommandExecutor.of({
-            ...command,
+            ...withoutSession(command),
             execute: (executable, args, options) =>
               Effect.gen(function* () {
                 const input =
@@ -1518,7 +1521,7 @@ describe('production recall caller admission', () => {
                 ? yield* selectorCompositionCommands(f.system, observedWorkerFileSystem)
                 : yield* CommandExecutor);
             const observedCommand = CommandExecutor.of({
-              ...command,
+              ...withoutSession(command),
               execute: (executable, args, options) =>
                 Effect.gen(function* () {
                   const request =
@@ -1702,7 +1705,7 @@ describe('production recall caller admission', () => {
           const controlled = yield* controlledCompositionReads(f.system, FileSystem.FileSystem.of(fs));
           const command = controlled.command;
           const observed = CommandExecutor.of({
-            ...command,
+            ...withoutSession(command),
             execute: (executable, args, options) =>
               command.execute(executable, args, options).pipe(
                 Effect.tap(result =>
@@ -1760,7 +1763,7 @@ describe('production recall caller admission', () => {
           const heldMarker = (yield* Path.Path).join(f.config.agentContextHome, 'hydration-held');
           const command = yield* CommandExecutor;
           const observed = CommandExecutor.of({
-            ...command,
+            ...withoutSession(command),
             execute: (executable, args, options) =>
               Effect.gen(function* () {
                 const deadline = yield* Effect.serviceOption(ReadyRecallReadDeadline);
@@ -1863,7 +1866,7 @@ describe('production recall caller admission', () => {
         let baselineComposites = 0;
         let activeChildren = 0;
         const observed = CommandExecutor.of({
-          ...command,
+          ...withoutSession(command),
           execute: (executable, args, options) =>
             Effect.gen(function* () {
               const deadline = yield* Effect.serviceOption(ReadyRecallReadDeadline);
