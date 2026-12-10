@@ -16,8 +16,8 @@ Same active session/native context can continue without repeating brief/recall u
 compaction/handoff/new agent, or the user explicitly asks. After handoff/new session use `mode=resume`; carry task, decisions,
 verification, blockers, and next step, not history.
 
-For memory retrieval/closeout use `threadnote-memory`, which owns `recall_context`, `read_context`, and handoff. Pointers
-are not evidence until read. For graph work use `threadnote-code-graph`; routine exact-path/literal checks may skip it.
+For memory retrieval/closeout use `threadnote-memory`, which owns `recall_context`, `read_context`, and handoff. For graph
+work use `threadnote-code-graph`.
 
 Reads: omit `responseFormat` for schema-aware text-only `agent` output; `read_context` adds non-duplicated metadata. Budgets
 apply after formatting/truncation. Request `dual` for canonical structured content and inspect older schemas. Use
