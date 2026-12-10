@@ -21,13 +21,13 @@ import {
   type RuntimeOwnedProviderObservation,
 } from '@threadnote/platform/system';
 /**
- * Repository-relative `/` path of a refused entry: bounded, with no absolute, parent or control parts. At most 512
- * UTF-8 bytes, so a verifier reply with one diagnostic or two note paths fits its 2048-byte output limit.
+ * Repository-relative `/` path of a refused entry: bounded, with no absolute, parent or control parts. Its JSON form
+ * (escapes and quotes included) is at most 512 UTF-8 bytes, so a verifier reply with one diagnostic or two note paths
+ * fits its 2048-byte output limit.
  */
 export const PreparationRelativePath = Schema.String.check(
   Schema.isMinLength(1),
-  Schema.isMaxLength(512),
-  Schema.makeFilter(value => new TextEncoder().encode(value).length <= 512),
+  Schema.makeFilter(value => new TextEncoder().encode(JSON.stringify(value)).length <= 512),
   Schema.isPattern(/^[^\\:\p{Cc}\p{Cf}\uD800-\uDFFF\uFFFE\uFFFF]+$/u),
   Schema.makeFilter(value =>
     EffectArray.every(EffectString.split('/')(value), part => part !== '' && part !== '.' && part !== '..'),
@@ -167,9 +167,9 @@ export const UntrackedContentNote = Schema.Struct({
 });
 export type UntrackedContentNote = typeof UntrackedContentNote.Type;
 /** Receives the untracked-content note of a project basis computed for a readiness start. */
-export const SemanticUntrackedContent = Context.Reference<((note: UntrackedContentNote) => void) | undefined>(
+export const SemanticUntrackedContent = Context.Reference<(note: UntrackedContentNote) => void>(
   'semantic/UntrackedContent',
-  {defaultValue: () => undefined},
+  {defaultValue: () => () => {}},
 );
 /** Host-owned startup cancellation follows the original native capability, including Java wires. */
 export const SemanticWireStartup = Context.Reference<

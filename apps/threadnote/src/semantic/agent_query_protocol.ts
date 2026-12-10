@@ -304,7 +304,7 @@ export const SemanticVerificationReply = Schema.Struct({
   mode: Schema.Union([Schema.Literals(['candidate', 'configuration']), SemanticVerificationPairMode]),
   digest: Digest,
   runtimeVersion: Schema.Boolean,
-  untracked: Schema.optionalKey(UntrackedContentNote),
+  untrackedContent: Schema.optionalKey(UntrackedContentNote),
 });
 /** A bounded project check refused the worktree; the value-free fault code replaces a bare process failure. */
 export const SemanticVerificationFaultReply = Schema.Struct({

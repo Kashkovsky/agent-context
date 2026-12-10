@@ -84,7 +84,7 @@ describe('semantic agent text', () => {
     });
     expect(failed).toContain('failed');
     expect(failed).toContain('prerequisite');
-    expect(failed).toContain('tools/link (symlink-to-worktree-or-ancestor)');
+    expect(failed).toContain('"tools/link" (symlink-to-worktree-or-ancestor)');
     expect(failed).toContain('Untracked content: 2');
     expect(failed).not.toContain('"status"');
   });

@@ -87,7 +87,6 @@ import {
   isLspRetirementCode,
   LspFault,
   makeLspClient,
-  SemanticUntrackedContent,
   SemanticWireStartup,
   spawnLspWire,
   type LspWire,
@@ -492,12 +491,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
         : id === 'typescript-native'
           ? semanticTypeScriptProjectDigest(worktree).pipe(Effect.provideService(CommandExecutor, command))
           : semanticTreeDigest(worktree);
-    return binding
-      ? result.pipe(
-          Effect.onError(binding.failed),
-          Effect.provideService(SemanticUntrackedContent, binding.untrackedContent),
-        )
-      : result;
+    return binding ? binding.observeBasis(result) : result;
   };
   const retire = (id: string, session: AnalysisSession) =>
     Effect.uninterruptible(

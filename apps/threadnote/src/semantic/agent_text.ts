@@ -171,11 +171,18 @@ export function formatSemanticReadiness(result: SemanticReadinessResult): string
     );
   const diagnostic = progress.preparationDiagnostic;
   if (diagnostic !== undefined)
-    lines.push(`Refused entry: ${diagnostic.relativePath ?? 'unnamed'} (${diagnostic.reason})`);
+    lines.push(
+      `Refused entry: ${diagnostic.relativePath === undefined ? 'unnamed' : JSON.stringify(diagnostic.relativePath)} (${diagnostic.reason})`,
+    );
   const untracked = progress.untrackedContent;
   if (untracked !== undefined)
     lines.push(
-      `Untracked content: ${untracked.count} symlink(s) to directories outside the worktree (${untracked.paths.join(', ') || 'unnamed'}); changes inside them do not invalidate semantic results`,
+      `Untracked content: ${untracked.count} symlink(s) to directories outside the worktree (${
+        EffectArray.join(
+          EffectArray.map(untracked.paths, link => JSON.stringify(link)),
+          ', ',
+        ) || 'unnamed'
+      }); changes inside them do not invalidate semantic results`,
     );
   if (result.job !== undefined) lines.push(`Job: ${JSON.stringify(result.job)}`);
   if (progress.state === 'accepted' || progress.state === 'running' || progress.state === 'cancelling')

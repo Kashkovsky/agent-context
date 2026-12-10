@@ -80,6 +80,7 @@ import {
   runWindowsProjectProbe,
   spawnLspWire,
   spawnSemanticProcess,
+  PreparationRelativePath,
   SemanticUntrackedContent,
   SemanticWireStartup,
   type LspWire,
@@ -3337,10 +3338,24 @@ effectIt.layer(verifierProcessLayer)(layerIt => {
         mode: 'configuration',
         digest,
         runtimeVersion: false,
-        untracked: note,
+        untrackedContent: note,
       });
       expect(Result.getOrUndefined(ready.result)).toBe(digest);
       expect(ready.notes).toEqual([note]);
+      // Escaped quotes count toward the path bound, so the largest note still fits the 2048-byte verifier output.
+      const widest = EffectString.repeat(255)('"');
+      expect(Schema.is(PreparationRelativePath)(widest)).toBe(true);
+      expect(Schema.is(PreparationRelativePath)(widest + '"')).toBe(false);
+      const largest = JSON.stringify({
+        version: 1,
+        provider: 'typescript-native',
+        candidate: sha256HexSync('fixture'),
+        mode: 'candidate-then-configuration',
+        digest,
+        runtimeVersion: false,
+        untrackedContent: {count: Number.MAX_SAFE_INTEGER, paths: [widest, widest]},
+      });
+      expect(new TextEncoder().encode(largest).length).toBeLessThanOrEqual(2048);
     }),
   );
 });

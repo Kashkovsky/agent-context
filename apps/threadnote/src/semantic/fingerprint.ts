@@ -323,10 +323,8 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
   sdk: boolean,
   rustSdkDriver?: RustSdkDriver,
   ignored?: ReadonlySet<string>,
-  /** Only the TypeScript project basis accepts symlinks; every other digest refuses all symlinks. */
-  options: {readonly symlinks: 'refuse'} | {readonly symlinks: 'contained'; readonly untracked: string[]} = {
-    symlinks: 'refuse',
-  },
+  /** Only the TypeScript project basis passes it: it collects links to outside directories. Without it every symlink is refused. */
+  untracked?: string[],
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -357,8 +355,8 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
           // Symlinked or external project roots need explicit provider qualification; never silently omit them.
           const link = yield* fs.readLink(file).pipe(Effect.option);
           if (Option.isSome(link)) {
-            if (options.symlinks === 'refuse') return yield* LspFault.make({code: 'prerequisite'});
-            entries.push(yield* symlinkTargetEntry(canonical, file, ignored, budget, options.untracked));
+            if (untracked === undefined) return yield* LspFault.make({code: 'prerequisite'});
+            entries.push(yield* symlinkTargetEntry(canonical, file, ignored, budget, untracked));
             // A symlinked project configuration keeps its refusal: validation requires a canonical path.
             if (projectConfiguration && projectConfigurationName(name)) yield* validateConfiguration(file);
             entries.push([relative, `symlink:${link.value}`]);
@@ -471,17 +469,14 @@ export const semanticTypeScriptProjectDigest = Effect.fn('semantic.typeScriptPro
   const indexed = yield* gitIndexDigest(canonical, ignored, untracked);
   const digest = Option.isSome(indexed)
     ? indexed.value
-    : yield* treeDigest(root, true, false, undefined, ignored, {symlinks: 'contained', untracked});
-  if (untracked.length > 0) (yield* SemanticUntrackedContent)?.(untrackedContentNote(untracked));
+    : yield* treeDigest(root, true, false, undefined, ignored, untracked);
+  if (untracked.length > 0) (yield* SemanticUntrackedContent)(untrackedContentNote(untracked));
   return digest;
 });
 /** At most two link paths that fit the note schema, in path order, and the full count. */
-export const untrackedContentNote = (links: ReadonlyArray<string>): UntrackedContentNote => ({
+const untrackedContentNote = (links: ReadonlyArray<string>): UntrackedContentNote => ({
   count: links.length,
-  paths: [...links]
-    .sort()
-    .filter(link => Schema.is(PreparationRelativePath)(link))
-    .slice(0, 2),
+  paths: EffectArray.filter([...links].sort(), link => Schema.is(PreparationRelativePath)(link)).slice(0, 2),
 });
 /** Fixed host SDK bound; repository requests cannot choose or widen source limits. */
 export const semanticSdkDigest = (root: string, provider?: 'gopls' | 'rust-analyzer') =>
