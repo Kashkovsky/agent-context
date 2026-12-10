@@ -1,6 +1,10 @@
 import fc from 'fast-check';
 import {describe, expect, it} from 'vitest';
-import {optionalResourceUri, optionalResourceUriList, requiredResourceUri} from '@threadnote/threadnote/mcp/server/common';
+import {
+  optionalResourceUri,
+  optionalResourceUriList,
+  requiredResourceUri,
+} from '@threadnote/threadnote/mcp/server/common';
 
 describe('MCP optional resource URI validation', () => {
   it('names replaceUri when rejecting a compact write reference', () => {
