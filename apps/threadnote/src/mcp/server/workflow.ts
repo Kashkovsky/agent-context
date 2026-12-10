@@ -77,7 +77,7 @@ export function registerWorkflowTaskTool(server: EffectMcpServerAdapter, config:
         'Start/resume bounded business intent after verifying installed workflow resources; runtime owns native run metadata.',
       inputSchema: {
         callerCwd: McpInput.requiredString('Absolute checkout path for this task'),
-        featureName: McpInput.string('Stable compact-task name'),
+        featureName: McpInput.string('Omit to derive; reuse the returned name'),
         installationTarget: McpInput.requiredString('Installed host target; verifies current bundle on start/resume'),
         taskRef: McpInput.string('Prior start task ref'),
         sharedPlanRef: McpInput.string('Verified portable plan ref'),
