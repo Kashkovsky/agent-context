@@ -44,6 +44,7 @@ export class RecallReadyReadIncomplete extends Schema.TaggedError<
 >()('RecallReadyReadIncomplete', {
   message: Schema.String,
   maintenance: Schema.optionalKey(Schema.Literals(['refresh', 'reconcile'])),
+  staleUris: Schema.optionalKey(Schema.Array(Schema.String)),
 }) {}
 
 export function readyRecallSelectionPolicy(policy: RecallEligibilityPolicy | undefined) {

@@ -289,6 +289,18 @@ const readCorpusOwners = Effect.fn('corpus.readWorkflowOwners')(function* (
   return {...ownership, primaryProofLimited};
 });
 
+/**
+ * Native workflow ownership with delivery proof against the configured and caller primary branches, for readers
+ * that only need to know which runs are closed or merged. Without a source the run is not proven merged.
+ */
+export const readPrimaryCorpusWorkflowOwners = Effect.fn('corpus.readPrimaryWorkflowOwners')(function* (
+  config: RuntimeConfig,
+  callerCwd: string,
+) {
+  const pinned = yield* repositorySources(config, callerCwd);
+  return yield* readCorpusOwners(config, undefined, pinned.sources, true);
+});
+
 const gitBytes = Effect.fn('corpus.readLocalGit')(function* (
   root: string,
   args: readonly string[],

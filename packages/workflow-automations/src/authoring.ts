@@ -92,7 +92,7 @@ const context = Schema.Struct({
   // Caller-asserted provenance, never an approval or execution capability.
   // Adoption verifies the canonical portable reference before binding this field.
   sharedPlanRef: Schema.optionalKey(
-    boundedText(512, true, true).check(Schema.isPattern(/^portableplan-v1\.[A-Za-z0-9_-]+$/u)),
+    boundedText(512, true, true).check(Schema.isPattern(/^portableplan-v[12]\.[A-Za-z0-9_-]+$/u)),
   ),
 });
 const requirement = Schema.Struct({id: portableId, behavior: prose});

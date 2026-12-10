@@ -6,7 +6,7 @@ import * as BunServices from '@effect/platform-bun/BunServices';
 import {Database, type SQLQueryBindings} from 'bun:sqlite';
 import {renameSync, rmSync} from '@threadnote/testing/node-fs';
 import {it as effectIt} from '@effect/vitest';
-import {Deferred, Effect, Fiber, FileSystem, Layer, Path} from 'effect';
+import {Clock, Deferred, Effect, Fiber, FileSystem, Layer, Path} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect, it} from 'vitest';
 import {
@@ -377,6 +377,101 @@ describe('native code graph vector generations', () => {
         provideTestLayer(BunServices.layer),
       ),
   );
+  effectIt.effect('reports building progress and starts no step that the turn deadline cannot fit', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-vector-turn-guard-'});
+      const catalog = yield* LocalModelCatalog;
+      yield* selectLocalModel(home, catalog, 'embedding', manifest.id);
+      const vectors = yield* CodeGraphEmbeddingIndex;
+      const runtime = yield* LocalModelRuntime;
+      const modelStore = yield* LocalModelStore;
+      const layout = codeGraphLayout(
+        path,
+        home,
+        Effect2.pipe('a', EffectString.repeat(64)),
+        Effect2.pipe('b', EffectString.repeat(64)),
+      );
+      const symbols = Array.from({length: 9}, (_, n) => symbol(`guard-${n}`, `Guard${n}`, `guard ${n}`));
+      const target = snapshot('guarded');
+      yield* TestClock.adjust(1_000_000);
+      const startedAt = yield* Clock.currentTimeMillis;
+      // Each inference request spends 6 s of turn time, so a second step cannot finish inside 10 s.
+      const slow: LocalModelRuntimeShape = {
+        ...runtime,
+        embedMany: request => TestClock.adjust(6_000).pipe(Effect.andThen(runtime.embedMany(request))),
+      };
+      const progress = yield* executeCodeGraphVectorGeneration({
+        catalog,
+        force: false,
+        fs,
+        layout,
+        modelStore,
+        path,
+        runtime: slow,
+        snapshot: target,
+        symbols,
+        threadnoteHome: home,
+        maximumSteps: 4,
+        maximumInferenceSymbolsPerStep: 2,
+        turnDeadlineMilliseconds: startedAt + 10_000,
+      });
+      expect(progress).toMatchObject({embedded: 2, ready: false, state: 'checkpointed'});
+      expect(yield* vectors.check(home, layout, target.id)).toMatchObject({
+        state: 'stale',
+        building: {completed: 2, total: 9, lastProgressAt: startedAt + 6_000},
+      });
+    }).pipe(
+      provideTestLayer(
+        Layer.mergeAll(testEmbeddingLayer([]), LocalModelCatalog.layer(BUILTIN_MODEL_MANIFESTS), TestSystemInfoLayer),
+      ),
+      provideTestLayer(BunServices.layer),
+    ),
+  );
+  effectIt.effect('infers a whole page when a candidate generation exists but never supplies a vector', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-vector-reuse-miss-'});
+      const catalog = yield* LocalModelCatalog;
+      yield* selectLocalModel(home, catalog, 'embedding', manifest.id);
+      const vectors = yield* CodeGraphEmbeddingIndex;
+      const runtime = yield* LocalModelRuntime;
+      const modelStore = yield* LocalModelStore;
+      const checkout = Effect2.pipe('a', EffectString.repeat(64));
+      const other = codeGraphLayout(path, home, checkout, Effect2.pipe('b', EffectString.repeat(64)));
+      const layout = codeGraphLayout(path, home, checkout, Effect2.pipe('c', EffectString.repeat(64)));
+      yield* vectors.ensure(
+        home,
+        other,
+        snapshot('candidate'),
+        Array.from({length: 3}, (_, n) => symbol(`old-${n}`, `Old${n}`, `old ${n}`)),
+      );
+      const fresh = Array.from({length: 5}, (_, n) => symbol(`new-${n}`, `New${n}`, `new ${n}`));
+      const progress = yield* executeCodeGraphVectorGeneration({
+        catalog,
+        force: false,
+        fs,
+        layout,
+        modelStore,
+        path,
+        runtime,
+        snapshot: {...snapshot('fresh'), worktreeId: layout.worktreeId},
+        symbols: fresh,
+        threadnoteHome: home,
+        maximumSteps: 1,
+        maximumInferenceSymbolsPerStep: 32,
+      });
+      // A forced one-symbol step would leave this build at one embedded symbol after its only step.
+      expect(progress).toMatchObject({embedded: 5, ready: true, reused: 0});
+    }).pipe(
+      provideTestLayer(
+        Layer.mergeAll(testEmbeddingLayer([]), LocalModelCatalog.layer(BUILTIN_MODEL_MANIFESTS), TestSystemInfoLayer),
+      ),
+      provideTestLayer(BunServices.layer),
+    ),
+  );
   effectIt.effect('attaches vectors through the real graph store without confusing graph and vector SQL sessions', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -460,6 +555,22 @@ describe('native code graph vector generations', () => {
       (_, index) => symbol(`symbol-${index}`, `Symbol${index}`, `Documents symbol ${index}.`),
     );
     expect(selectGraphEmbeddingSymbols(symbols)).toHaveLength(20_001);
+  });
+  it('keeps data-file keys out of the vector lane while keeping code symbols and data modules', () => {
+    const data = (id: string, language: string, kind: CodeGraphSymbol['kind']): CodeGraphSymbol => ({
+      ...symbol(id, id, ''),
+      exported: true,
+      language,
+      kind,
+    });
+    const selected = selectGraphEmbeddingSymbols([
+      data('theme-key', 'json', 'property'),
+      data('workflow-step', 'yaml', 'item'),
+      data('config-key', 'toml', 'property'),
+      data('theme-file', 'json', 'module'),
+      data('exported-constant', 'typescript', 'variable'),
+    ]);
+    expect(EffectArray.map(selected, item => item.id).sort()).toEqual(['exported-constant', 'theme-file']);
   });
   effectIt.effect('reuses unchanged vectors, preserves sibling pointers, and serves semantic scores', () =>
     Effect.gen(function* () {

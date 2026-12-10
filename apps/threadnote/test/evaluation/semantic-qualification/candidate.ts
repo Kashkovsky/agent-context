@@ -266,7 +266,7 @@ export function candidateFailureEvidence(error: unknown, sourceHashes: Readonly<
     const relativePath = context?.relativePath;
     const diagnostic = {
       reason: context?.reason,
-      entryType: context?.entryType,
+      entryType: context !== undefined && 'entryType' in context ? context.entryType : undefined,
       ...(relativePath === undefined ? {} : {relativePath}),
     };
     return {

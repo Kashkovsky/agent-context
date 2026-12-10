@@ -1118,7 +1118,9 @@ describe('Threadnote MCP toolsets', () => {
         // content) adds 100 to the baseline (71,750 -> 71,850); the whole-catalog bound is unchanged.
         // Later merged PRs (a compact-intent file declaration, semantic readiness and context brief wording) grew the
         // catalog by about 1,500 bytes: 71,850 -> 73,400 baseline and 76,242 -> 77,800 whole catalog.
-        expect(baselineCatalogBytes).toBeLessThanOrEqual(73_400);
+        // The compact intent affectedPaths description now says it may be empty when newPaths lists every created
+        // file (create-only tasks): +29 bytes, so both caps rise by 100 (73,400 -> 73,500 and 77,800 -> 77,900).
+        expect(baselineCatalogBytes).toBeLessThanOrEqual(73_500);
         const snapshotBytes = Buffer.byteLength(JSON.stringify(workflowTaskSnapshot));
         const sameLabelBranchBytes = snapshotBytes - Buffer.byteLength(JSON.stringify(baselineSnapshot));
         expect(sameLabelBranchBytes).toBeGreaterThan(0);
@@ -1126,14 +1128,14 @@ describe('Threadnote MCP toolsets', () => {
         // The unchanged 2,500-byte full snapshot guard above bounds this exact delta, including its comma.
         // Each added semantic descriptor contributes one comma to the nonempty compact JSON array.
         const composedCatalogLimit =
-          73_400 +
+          73_500 +
           sameLabelBranchBytes +
           EffectArray.reduce(semanticDescriptorBudgets, 0, (total, [, maximum]) => total + maximum) +
           semanticDescriptorBudgets.length;
         const fullCatalogBytes = Buffer.byteLength(JSON.stringify(tools.tools));
         expect(fullCatalogBytes).toBeLessThanOrEqual(composedCatalogLimit);
         // Published D57 already includes this branch and retains the stronger whole-catalog bound.
-        expect(fullCatalogBytes).toBeLessThanOrEqual(77_800);
+        expect(fullCatalogBytes).toBeLessThanOrEqual(77_900);
         process.stdout.write(
           `MCP_CATALOG_COMPOSITION ${JSON.stringify({baselineCatalogBytes, sameLabelBranchBytes, snapshotBytes, composedCatalogLimit, fullCatalogBytes})}\n`,
         );

@@ -338,12 +338,35 @@ jobs:
             echo 'Fly registry did not return an immutable image digest.' >&2
             exit 1
           fi
+          # The build exports an OCI index (image plus attestations). Fly Machines report the
+          # linux/amd64 platform manifest digest, so resolve it from the pushed index.
+          platform_digest="$(
+            docker buildx imagetools inspect --raw "$immutable_ref" |
+              jq -er --arg index "${immutable_ref##*@}" '
+                if has("manifests") then
+                  [.manifests[]
+                    | select(.platform.os == "linux" and .platform.architecture == "amd64")
+                    | select(((.annotations // {}) | has("vnd.docker.reference.type")) | not)
+                    | .digest] as $digests
+                  | if ($digests | length) == 1 then $digests[0]
+                    else error("expected exactly one linux/amd64 platform manifest")
+                    end
+                else $index
+                end
+              '
+          )"
+          if [[ ! "$platform_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'Could not resolve the linux/amd64 platform manifest digest.' >&2
+            exit 1
+          fi
           echo "immutable-ref=$immutable_ref" >> "$GITHUB_OUTPUT"
+          echo "platform-digest=$platform_digest" >> "$GITHUB_OUTPUT"
           {
             echo '### Reviewed production image'
             echo
             echo "- Source revision: \`$GITHUB_SHA\`"
             echo "- Immutable image: \`$immutable_ref\`"
+            echo "- Machine platform digest: \`$platform_digest\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Deploy the tested digest with the canary strategy
@@ -390,13 +413,17 @@ jobs:
         working-directory: infra/telemetry-gateway
         env:
           FLY_API_TOKEN: ${{ secrets.THREADNOTE_TELEMETRY_FLY_DEPLOY_TOKEN }}
-          THREADNOTE_TELEMETRY_IMAGE: ${{ steps.image.outputs.immutable-ref }}
+          THREADNOTE_TELEMETRY_PLATFORM_DIGEST: ${{ steps.image.outputs.platform-digest }}
         run: |
           set -euo pipefail
           machines_file="$RUNNER_TEMP/threadnote-machines-after.json"
           checks_file="$RUNNER_TEMP/threadnote-checks-after.json"
           images_file="$RUNNER_TEMP/threadnote-images-after.json"
-          expected_digest="${THREADNOTE_TELEMETRY_IMAGE##*@}"
+          expected_digest="$THREADNOTE_TELEMETRY_PLATFORM_DIGEST"
+          if [[ ! "$expected_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'The reviewed platform digest is missing or malformed.' >&2
+            exit 1
+          fi
           deployed_observations_ready=false
           for _ in $(seq 1 20); do
             if flyctl machine list --app threadnote-telemetry --json > "$machines_file" &&

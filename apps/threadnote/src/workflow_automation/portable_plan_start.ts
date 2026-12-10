@@ -15,7 +15,7 @@ import {stableJson} from '../workflow_memory/protocol.js';
 import {inspectNativeSourcePaths, nativeAuthoringSourceOrigins, nativeSourceDrift} from './authoring.js';
 import {runNativeTaskAuthoring, encodeNativeAuthoringTaskRef} from './task_authoring.js';
 import {readNativeTaskView} from './task.js';
-import {readPortablePlanPayload} from './portable_plan.js';
+import {portableEvidenceRefs, readPortablePlanPayload} from './portable_plan.js';
 import {readNativeWorkflowState} from './store.js';
 import {readNativeTaskInstalledTarget} from './task_admission.js';
 import {AuthoringRootSchema, decodeAuthoringArtifact} from './authoring_artifacts.js';
@@ -265,7 +265,7 @@ export const runNativeSharedPlanStart = Effect.fn('workflowAutomation.runNativeS
     localEvidence.set(item.sourceUri, {uri: item.uri, memoryId: item.memoryId, revision: item.revision});
   }
   const recipientContext = (document: NativeAuthoringDocument) => {
-    const evidenceRefs = EffectArray.map(document.context.evidenceRefs, reference => {
+    const evidenceRefs = EffectArray.map(portableEvidenceRefs(document.context.evidenceRefs, plan), reference => {
       const local = localEvidence.get(reference.uri);
       if (!local) throw fail('portable-plan-missing', 'The recipient evidence mapping is incomplete.');
       return local;

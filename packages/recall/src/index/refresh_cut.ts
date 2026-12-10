@@ -113,22 +113,23 @@ export const captureRecallRefreshCut = Effect.fn('recall.captureRefreshCut')(fun
     config.account,
   );
   const policyInputProof = yield* recallResourcePolicyInputProof(config);
+  const structure = [
+    physicalHome,
+    recallLogicalScope(config, includeInactive),
+    location.databasePath,
+    databaseIdentity,
+    location.activeDatabasePath,
+    activeIdentity,
+    activeRevision,
+    pointer,
+    policyInputProof ?? null,
+  ];
   return {
     staleMarker,
     canonicalMutationGeneration,
     policyInputProof,
-    seal: JSON.stringify([
-      physicalHome,
-      recallLogicalScope(config, includeInactive),
-      location.databasePath,
-      databaseIdentity,
-      location.activeDatabasePath,
-      activeIdentity,
-      activeRevision,
-      pointer,
-      staleMarker,
-      canonicalMutationGeneration,
-      policyInputProof ?? null,
-    ]),
+    seal: JSON.stringify([...structure, staleMarker, canonicalMutationGeneration]),
+    /** Excludes later canonical mutations: a publication of this cut stays valid, only behind. */
+    structuralSeal: JSON.stringify(structure),
   };
 });

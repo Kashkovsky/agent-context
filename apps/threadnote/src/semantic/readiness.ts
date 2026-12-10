@@ -49,7 +49,8 @@ export const runSemanticReadinessWith = Effect.fn('semantic.readinessWith')(func
     return {
       version: 1,
       status: 'invalid-request',
-      reason: 'Provide explicit readiness start, status or cancel JSON',
+      reason:
+        'Provide readiness JSON: {action:"start",callerCwd,file,language} or {action:"status"|"cancel",callerCwd,job}; version 1 is optional',
     } satisfies SemanticReadinessResult;
   const request = parsed.success;
   if (new TextEncoder().encode(JSON.stringify(input)).length > semanticAgentBufferLimits.maxRequestBytes)

@@ -37,7 +37,11 @@ const RegistrySchema = Schema.Struct({
 const issue = (message: string) => WorkflowAutomationError.make({code: 'name-allocation-conflict', message});
 const MAX_BYTES = 2 * 1024 * 1024;
 
-/** Reservations survive interruption before bind/state save. Never recycle a name. */
+/**
+ * Reservations survive interruption before bind/state save. Never recycle a name. A repeated reservation for the same
+ * native run returns its first title and family, even when the caller re-authored the title after a refused start:
+ * the run's journal may already be bound to that family.
+ */
 export const reserveWorkflowNameFamily = Effect.fn('workflowAutomation.reserveNameFamily')(function* (
   config: RuntimeConfig,
   binding: WorkflowBinding,
@@ -128,10 +132,7 @@ export const reserveWorkflowNameFamily = Effect.fn('workflowAutomation.reserveNa
       const existing = Option.getOrUndefined(
         EffectArray.findFirst(registry.reservations, item => item.owner === binding.bindingId),
       );
-      if (existing) {
-        if (existing.title !== title) return yield* issue('This native run already reserved another title.');
-        return existing.family;
-      }
+      if (existing) return {title: existing.title, family: existing.family};
       if (registry.reservations.length >= 4_096)
         return yield* issue('The project name registry is full. Existing names and receipts remain unchanged.');
       const store = yield* ResourceStore;
@@ -143,15 +144,26 @@ export const reserveWorkflowNameFamily = Effect.fn('workflowAutomation.reserveNa
         `${root}/durable/projects/${project}`,
         `${root}/durable/archived/${project}`,
       ];
+      // Every candidate stem starts with this slug family stem, so only entries in that
+      // family can collide. Unrelated project memories never count toward the bound.
+      const familyPrefixes = EffectArray.map(roots, uri =>
+        Effect2.pipe(
+          `${uri}/${uriSegment(workflowFamilyStem({policyVersion: 1, slug, ordinal: 1}))}`,
+          EffectString.toLowerCase,
+        ),
+      );
       const entries: string[] = [];
-      for (const uri of roots) {
+      for (const [index, uri] of roots.entries()) {
         const found = yield* store
           .list({account: config.account, home: config.agentContextHome, user: config.user}, uri)
           .pipe(Effect.catchTag('ResourceNotFound', () => Effect.succeed([])));
-        for (const entry of found) entries.push(Effect2.pipe(entry.uri, EffectString.toLowerCase));
+        for (const entry of found) {
+          const lowered = Effect2.pipe(entry.uri, EffectString.toLowerCase);
+          if (Effect2.pipe(lowered, EffectString.startsWith(familyPrefixes[index]))) entries.push(lowered);
+        }
         if (entries.length > 8_192)
           return yield* issue(
-            'The project destination inventory exceeds the bounded allocation limit. No names were changed.',
+            'The destinations for this workflow name exceed the bounded allocation limit. No names were changed.',
           );
       }
       let family: WorkflowNameFamily | undefined;
@@ -184,7 +196,7 @@ export const reserveWorkflowNameFamily = Effect.fn('workflowAutomation.reserveNa
           return yield* issue('Name allocation state changed before commit. Retry the same native run.');
         yield* fs.rename(temporary, file);
       }).pipe(Effect.ensuring(fs.remove(temporary, {force: true}).pipe(Effect.ignore)));
-      return family;
+      return {title, family};
     }),
   );
 });

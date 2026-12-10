@@ -2,6 +2,7 @@ import {Array as EffectArray} from 'effect';
 import {
   NAVIGATION_INPUT_LIMITS,
   NAVIGATION_ROLES,
+  NAVIGATION_TASK_SEED_FILES,
   navigationScopeKey,
   type NavigationAnswerV1,
   type NavigationCandidate,
@@ -135,8 +136,9 @@ export function assembleNavigationAnswer(input: NavigationInput): NavigationAnsw
       if (!taskSeed || compareTaskNodes(candidate, taskSeed) < 0) taskSeed = candidate;
     }
   }
-  const seeds = input.target.kind === 'task' ? (taskSeed ? [taskSeed.id] : []) : anchors;
+  const seeds = input.target.kind === 'task' ? taskSeeds(taskSeed, input.taskSeedIds, aliases, nodes) : anchors;
   const selected = new Set(seeds);
+  const routes = new Map(EffectArray.map(seeds, (id, index) => [id, index] as const));
   const links = new Map<string, NavigationLink>();
   const adjacency = new Map<string, string[]>();
   const blocked = new Set<string>();
@@ -200,19 +202,26 @@ export function assembleNavigationAnswer(input: NavigationInput): NavigationAnsw
       adjacency.set(from, forward);
       adjacency.set(to, backward);
     }
-    const queue = [...seeds];
-    for (let index = 0; index < queue.length; index++) {
-      for (const neighbor of adjacency.get(queue[index]) ?? []) {
-        if (selected.has(neighbor)) continue;
-        selected.add(neighbor);
-        queue.push(neighbor);
+    // Routes are walked in seed order. A node belongs to the first walk that reaches it; a walk stops at another seed.
+    for (const [routeIndex, seed] of seeds.entries()) {
+      const queue = [seed];
+      for (let index = 0; index < queue.length; index++) {
+        for (const neighbor of adjacency.get(queue[index]) ?? []) {
+          if (selected.has(neighbor)) continue;
+          selected.add(neighbor);
+          routes.set(neighbor, routeIndex);
+          queue.push(neighbor);
+        }
       }
     }
   }
   if (EffectArray.some([...selected], id => blocked.has(id))) gaps.add('relationship-view-unverified');
   if (input.target.kind !== 'task' && EffectArray.some(input.target.candidateIds, id => !aliases.has(id)))
     gaps.add('target-unresolved');
-  const retainedNodes = EffectArray.filter(ordered, node => selected.has(node.id));
+  // A task answer lists the best route first, then each further file's route; an anchored answer keeps node order.
+  const retainedNodes = EffectArray.filter(ordered, node => selected.has(node.id)).sort((left, right) =>
+    input.target.kind === 'task' ? (routes.get(left.id) ?? 0) - (routes.get(right.id) ?? 0) : 0,
+  );
   const retainedSources = new Set(EffectArray.map(retainedNodes, node => node.sourceId));
   for (const link of links.values())
     if (selected.has(link.from) && selected.has(link.to))
@@ -358,9 +367,42 @@ function roleResult(
   };
 }
 
+/**
+ * The best task node starts the first route. The best evidenced production candidate that task discovery matched in
+ * each further file starts another route, best first, up to `NAVIGATION_TASK_SEED_FILES` files. Tests join a route
+ * through their links, never start one.
+ */
+function taskSeeds(
+  best: NavigationNode | undefined,
+  taskSeedIds: readonly string[] | undefined,
+  aliases: ReadonlyMap<string, string>,
+  nodes: ReadonlyMap<string, NavigationNode>,
+): readonly string[] {
+  if (best === undefined) return [];
+  const files = new Set([best.sourceId]);
+  const seeds = [best.id];
+  const matched = new Map<string, NavigationNode>();
+  for (const id of taskSeedIds ?? []) {
+    const node = nodes.get(aliases.get(id) ?? '');
+    if (node !== undefined && node.id !== best.id && node.support === 'evidenced' && !node.roles.includes('tests'))
+      matched.set(node.id, node);
+  }
+  const ranked = [...matched.values()].sort(
+    (left, right) => right.relevance - left.relevance || compareText(left.id, right.id),
+  );
+  for (const node of ranked) {
+    if (files.size >= NAVIGATION_TASK_SEED_FILES) break;
+    if (files.has(node.sourceId)) continue;
+    files.add(node.sourceId);
+    seeds.push(node.id);
+  }
+  return seeds;
+}
+
 function admit(input: NavigationInput): void {
   const limits = NAVIGATION_INPUT_LIMITS;
   if (
+    (input.taskSeedIds?.length ?? 0) > limits.candidates ||
     input.candidates.length > limits.candidates ||
     input.links.length > limits.links ||
     input.sources.length > limits.sources ||
@@ -388,6 +430,7 @@ function admit(input: NavigationInput): void {
   };
   scope(input.scope);
   text(input.coverage.description);
+  for (const id of input.taskSeedIds ?? []) text(id);
   const semanticSources = new Set<string>();
   for (const source of input.sources) {
     scope(source);

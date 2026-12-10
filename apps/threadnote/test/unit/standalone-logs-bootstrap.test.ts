@@ -115,10 +115,10 @@ describe('standalone logs support bootstrap', () => {
     Effect.gen(function* () {
       const f = yield* fixture('{invalid-state\n');
       yield* f.assertLogs;
-      // A different command still takes ordinary foreground admission and refuses this control state.
+      // A different command takes best-effort foreground admission: it runs without a lease and leaves the state alone.
       const control = yield* f.run(['version']);
-      expect(control.code).toBe(1);
-      expect(control.stdout).toBe('');
+      expect(control.code, control.stderr).toBe(0);
+      expect(control.stdout).not.toBe('');
       expect(yield* f.fs.readFileString(f.state)).toBe('{invalid-state\n');
     }).pipe(provideTestLayer(platform), TestClock.withLive),
   );

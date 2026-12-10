@@ -44,7 +44,7 @@ import {CurrentNativeJobAutoLaunch, runNativeJobWorker} from '../../src/workflow
 import {readNativeCloseoutJournal} from '../../src/workflow_automation/closeout_store.js';
 import {decodeJournal} from '../../src/workflow_automation/closeout_request_schema.js';
 import {stableJson} from '../../src/workflow_memory/protocol.js';
-import {object, run} from './native-cycle-lifecycle-fixture.js';
+import {advanceMain, object, run} from './native-cycle-lifecycle-fixture.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {
   windowsRealGitFixtureTimeout,
@@ -1569,10 +1569,16 @@ describe('native task actions', () => {
       yield* f.git(['commit', '--allow-empty', '-m', 'Same tree']);
       expect(yield* card()).toMatchObject({next: {action: 'validate'}});
       const originalBase = EffectString.trim((yield* f.git(['rev-parse', 'main'])).stdout);
-      const advancedBase = EffectString.trim((yield* f.git(['rev-parse', 'HEAD'])).stdout);
-      yield* f.git(['update-ref', 'refs/heads/main', advancedBase]);
+      // A base that carries the reviewed content keeps the review current, so this advance differs from it.
+      yield* advanceMain(f, (git, dir) =>
+        Effect.gen(function* () {
+          yield* f.fs.writeFileString(f.path.join(dir, 'source.ts'), 'export const fixture = "base edit";\n');
+          yield* git(['commit', '-am', 'Base advance over the reviewed file']);
+        }),
+      );
       expect(yield* card()).toMatchObject({status: 'ready', next: {action: 'implement', phaseId: 'one'}});
       yield* f.git(['update-ref', 'refs/heads/main', originalBase]);
+      expect(yield* card()).toMatchObject({next: {action: 'validate'}});
       yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "revised result";\n');
       yield* f.git(['add', 'source.ts']);
       yield* f.git(['commit', '-m', 'Revised result']);
@@ -3942,6 +3948,53 @@ describe('native task actions', () => {
       yield* f.fs.writeFileString(f.statePath(), runBytesBeforeStart);
       const provisionalState = yield* readNativeWorkflowState(taskConfig, 'native-run');
       expect(provisionalState?.state.cycle?.state.phases.one?.delivery).toBeUndefined();
+      // The next host session repeats start: it adopts the live collector and records the delivery.
+      const watchBytesBeforeRetry = yield* f.fs.readFileString(watchFile);
+      const nextWakeup = {...wakeup, threadId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'};
+      // The collector already tried to wake the ended host; that attempt must not pin the unrecorded watch to it.
+      const orphaned = yield* readNativeWatch(f.config, watchId);
+      if (!orphaned?.envelope.notification) throw new Error('Expected the orphaned subscription.');
+      const notified = recordNativeWatchLifecycle(orphaned.envelope.state, 'watcher_error', 'fixture-event', now);
+      yield* writeNativeWatch(
+        f.config,
+        {
+          ...orphaned.envelope,
+          state: notified,
+          notification: {
+            ...orphaned.envelope.notification,
+            outbox: {
+              key: `${watchId}:1:1`,
+              first: 1,
+              last: 1,
+              createdAt: now,
+              attempts: 1,
+              nextAttemptAt: now,
+              status: 'failed',
+              error: 'host-delivery-ambiguous',
+            },
+          },
+        },
+        orphaned.revision,
+      );
+      const retried = object(
+        yield* runNativeTaskAction(f.config, {
+          command: 'watch-pr',
+          operation: 'start',
+          runId: 'native-run',
+          callerCwd: f.repo,
+          validationRef,
+          deliveryRef,
+          takeover: true,
+          wakeup: nextWakeup,
+        }).pipe(Effect.provideService(CommandExecutor, fakeCommands), Effect.provideService(SystemInfo, fakeSystem)),
+      );
+      expect(retried).toMatchObject({status: 'watching', watchId, receipt: {watch: {state: 'active'}}});
+      expect(spawnCalls).toBe(1);
+      const adopted = yield* readNativeWatch(f.config, watchId);
+      expect(adopted?.envelope.notification).toMatchObject({target: nextWakeup, outbox: null});
+      expect(adopted?.envelope.collector).toMatchObject({status: 'running', pid: 77777});
+      yield* f.fs.writeFileString(f.statePath(), runBytesBeforeStart);
+      yield* f.fs.writeFileString(watchFile, watchBytesBeforeRetry);
       const recoveryInput = {runId: 'native-run', callerCwd: repo, phaseId: 'one'};
       const watchBytesBeforeRecovery = yield* f.fs.readFileString(watchFile);
       const foreignRecovery = new EffectMcpServerAdapter('test', '1', 'fixture');

@@ -514,15 +514,18 @@ describe('foreground index rebuild', () => {
     ),
   );
 
-  effectIt.effect('rejects lexical invalidation during embedding', () =>
+  effectIt.effect('never claims readiness while lexical invalidation repeats during every embedding', () =>
     test(
       Effect.gen(function* () {
         const f = yield* fixture;
         f.beforeEmbedding(
           expireRecallIndexValidation(f.home, false, ['threadnote://resources/repos/demo/document.md']),
         );
-        expect(Result.isFailure(yield* f.run().pipe(Effect.result))).toBe(true);
+        // Bounded catch-up passes end with queued background catch-up, not a readiness claim.
+        expect(Result.isSuccess(yield* f.run().pipe(Effect.result))).toBe(true);
         expect(EffectArray.some(f.output, EffectString.includes('indexes are ready'))).toBe(false);
+        expect(EffectArray.some(f.output, EffectString.includes('background maintenance indexes'))).toBe(true);
+        expect((yield* recallIndexStatus(f.config)).ready).toBe(false);
       }),
     ),
   );

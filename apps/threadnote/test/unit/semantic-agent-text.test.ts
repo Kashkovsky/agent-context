@@ -77,11 +77,15 @@ describe('semantic agent text', () => {
         ...running.progress,
         state: 'failed',
         failureOrigin: 'prerequisite',
-        preparationFailureCode: 'capacity',
+        preparationFailureCode: 'prerequisite',
+        preparationDiagnostic: {reason: 'symlink-to-worktree-or-ancestor', relativePath: 'tools/link'},
+        untrackedContent: {count: 2, paths: ['tools/shared']},
       },
     });
     expect(failed).toContain('failed');
-    expect(failed).toContain('capacity');
+    expect(failed).toContain('prerequisite');
+    expect(failed).toContain('"tools/link" (symlink-to-worktree-or-ancestor)');
+    expect(failed).toContain('Untracked content: 2');
     expect(failed).not.toContain('"status"');
   });
 

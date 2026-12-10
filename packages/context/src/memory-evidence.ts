@@ -2,6 +2,8 @@ import {Array as EffectArray} from 'effect';
 import {recallProjectIsEligible, type RecallProjectEligibility} from '@threadnote/recall/eligibility';
 import {uriSegment} from '@threadnote/workspace/manifest';
 export const MEMORY_RECALL_EMPTY_GAP = 'memory-recall-no-active-durable-or-handoff';
+/** A brief for a repository without a configured project says so instead of showing unrelated memories. */
+export const CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP = 'no-project-memory-for-repository';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import type {MemoryRecord} from '@threadnote/memory/document';
 import {isMemoryId} from '@threadnote/memory/identity-alias';

@@ -136,6 +136,13 @@ const coldFixture = Effect.gen(function* () {
   return {fs, path, home, request, observed, starts};
 });
 
+/** The boundary detaches its wake, so a test lets the detached fibers run before it counts them. */
+const settledWakes = (count: () => number) =>
+  Effect.gen(function* () {
+    for (let turn = 0; turn < 64; turn++) yield* Effect.yieldNow;
+    return count();
+  });
+
 describe('owned native ready-read boundary', () => {
   effectIt.effect('eight genuinely cold calls retain typed unavailability without native starts', () =>
     Effect.gen(function* () {
@@ -163,7 +170,9 @@ describe('owned native ready-read boundary', () => {
         expect(response.binding).toBe(readyRecallReadRequestBinding(f.request));
         expect(response.value).toBeUndefined();
       }
-      expect(wakes).toBe(EffectArray.filter(responses, response => response.maintenanceRequested === true).length);
+      expect(yield* settledWakes(() => wakes)).toBe(
+        EffectArray.filter(responses, response => response.maintenanceRequested === true).length,
+      );
       if (EffectArray.some(responses, response => response.maintenanceRequested === true))
         expect((yield* readRecallLexicalDemand({...f.request.config, includeInactive: false}))?.revision).toBeDefined();
       expect(yield* f.fs.exists(f.path.join(f.home, 'indexes', 'lexical'))).toBe(false);
@@ -187,6 +196,7 @@ describe('owned native ready-read boundary', () => {
       expect(response.binding).toBe(readyRecallReadRequestBinding(f.request));
       expect(response.value).toBeUndefined();
       expect(response.maintenanceRequested).toBe(true);
+      expect(yield* settledWakes(() => homes.length)).toBe(1);
       expect(homes).toEqual([f.home]);
       expect((yield* readRecallLexicalDemand({...f.request.config, includeInactive: false}))?.revision).toBeDefined();
       expect(f.starts).toEqual([]);
@@ -236,7 +246,7 @@ describe('owned native ready-read boundary', () => {
         expect(response.value).toBeUndefined();
         expect(response.maintenanceRequested).toBe(false);
       }
-      expect(wakes).toBe(0);
+      expect(yield* settledWakes(() => wakes)).toBe(0);
       expect(yield* readRecallLexicalDemand({...f.request.config, includeInactive: false})).toBeUndefined();
       expect(f.starts).toEqual([]);
       expect(yield* f.fs.exists(f.path.join(f.home, 'indexes', 'lexical'))).toBe(false);
@@ -1114,9 +1124,55 @@ describe('owned native ready-read boundary', () => {
           }),
         );
         yield* boundary.read(request);
-        expect(wakes).toBe(1);
+        expect(yield* settledWakes(() => wakes)).toBe(1);
       }
     }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
+  );
+
+  effectIt.effect('a wake slower than the read budget still reaches the worker for accepted demand', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const command = yield* CommandExecutor;
+      const request: RecallReadyReadRequest = {
+        operation: 'data',
+        config: f.config,
+        options: {includeInactive: false, query: 'alpha'},
+      };
+      let wakes = 0;
+      const boundary = yield* makeReadyRecallReadBoundary(yield* makeReadDeadline(2000)).pipe(
+        // A wake that needs its full lock-wait and spawn bound, as under heavy host load.
+        Effect.provideService(RecallEmbeddingWakePort, () =>
+          Effect.sleep('300 millis').pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                wakes += 1;
+              }),
+            ),
+          ),
+        ),
+        Effect.provideService(CommandExecutor, {
+          ...command,
+          execute: () =>
+            Effect.succeed({
+              exitCode: 0,
+              stderr: '',
+              stdout: JSON.stringify({
+                protocol: 1,
+                operation: request.operation,
+                binding: readyRecallReadRequestBinding(request),
+                outcome: 'unavailable',
+                observations: [],
+                maintenanceRequested: true,
+              }),
+            }),
+        }),
+      );
+      const read = yield* boundary.read(request).pipe(Effect.forkScoped);
+      expect(yield* settledWakes(() => wakes)).toBe(0);
+      yield* TestClock.adjust('300 millis');
+      expect((yield* Fiber.join(read)).maintenanceRequested).toBe(true);
+      expect(yield* settledWakes(() => wakes)).toBe(1);
+    }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
   effectIt.effect('a lost worker response wakes existing durable demand without creating a new revision', () =>
@@ -1143,7 +1199,7 @@ describe('owned native ready-read boundary', () => {
       yield* boundary
         .read({operation: 'data', config: f.config, options: {includeInactive: false}})
         .pipe(Effect.result);
-      expect(wakes).toBe(1);
+      expect(yield* settledWakes(() => wakes)).toBe(1);
       expect((yield* readRecallLexicalDemand(scope))?.revision).toBe(revision);
     }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
   );
@@ -1180,7 +1236,7 @@ describe('owned native ready-read boundary', () => {
           },
         })
         .pipe(Effect.result);
-      expect(wakes).toBe(1);
+      expect(yield* settledWakes(() => wakes)).toBe(1);
       expect((yield* readRecallLexicalDemand(scope))?.revision).toBe(revision);
     }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
   );
@@ -1208,7 +1264,7 @@ describe('owned native ready-read boundary', () => {
         .pipe(Effect.forkScoped);
       yield* Deferred.await(entered);
       yield* Fiber.interrupt(fiber);
-      expect(wakes).toBe(0);
+      expect(yield* settledWakes(() => wakes)).toBe(0);
       const unknown = yield* makeReadyRecallReadBoundary(yield* makeReadDeadline(2000)).pipe(
         Effect.provideService(RecallEmbeddingWakePort, () =>
           Effect.sync(() => {
@@ -1231,7 +1287,7 @@ describe('owned native ready-read boundary', () => {
         .read({operation: 'data', config: f.config, options: {includeInactive: false}})
         .pipe(Effect.result);
       expect(Result.isFailure(result) && result.failure.reason).toBe('cleanup-unconfirmed');
-      expect(wakes).toBe(0);
+      expect(yield* settledWakes(() => wakes)).toBe(0);
     }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
   );
 });

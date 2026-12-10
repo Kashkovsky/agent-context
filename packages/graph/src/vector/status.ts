@@ -2,7 +2,7 @@ import * as SqliteClient from '@effect/sql-sqlite-bun/SqliteClient';
 import {Cause, Clock, Effect, FileSystem, Layer, Option} from 'effect';
 import {SystemInfo} from '@threadnote/platform/system';
 import * as SqlClient from 'effect/sql/SqlClient';
-import type {CodeGraphEmbeddingIndexShape} from '../embedding.js';
+import type {CodeGraphEmbeddingCheck, CodeGraphEmbeddingIndexShape} from '../embedding.js';
 import {CODE_GRAPH_FULL_REPOSITORY_SCOPE_KEY} from '../index_scope.js';
 import type {CodeGraphLayout} from '../layout.js';
 import type {CodeGraphSemanticStatus, CodeGraphSnapshot} from '../types.js';
@@ -25,6 +25,17 @@ function readMetadataDatabase<A, E, R>(databasePath: string, read: Effect.Effect
       }),
     ).pipe(Effect.flatMap(context => read.pipe(Effect.provide(context)))),
   );
+}
+
+function buildingProgress(check: CodeGraphEmbeddingCheck | undefined) {
+  const building = check !== undefined && 'building' in check ? check.building : undefined;
+  return building === undefined
+    ? {}
+    : {
+        completedSymbols: building.completed,
+        ...(building.total === undefined ? {} : {totalSymbols: building.total}),
+        ...(building.lastProgressAt === undefined ? {} : {lastProgressAt: building.lastProgressAt}),
+      };
 }
 
 /** Metadata-only observation: no migration, demand creation, worker wake, or inference. */
@@ -130,12 +141,14 @@ export const observeCodeGraphSemanticStatus = Effect.fn('codeGraph.observeSemant
         state: lane.active && lane.active.expiresAt > now ? 'embedding' : 'deferred',
         snapshotId: snapshot.id,
         attempt: lane.attempt,
+        ...buildingProgress(check),
         ...(lane.active && lane.active.expiresAt <= now ? {reason: 'worker-lease-expired'} : {}),
       } satisfies CodeGraphSemanticStatus;
     return {
       state: lane.state,
       snapshotId: snapshot.id,
       ...timing,
+      ...buildingProgress(check),
       ...(reason ? {reason} : {}),
     } satisfies CodeGraphSemanticStatus;
   });

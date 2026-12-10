@@ -429,6 +429,7 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
           ...(ready.projectCoverage === undefined ? {} : {projectCoverage: ready.projectCoverage}),
           readySnapshot: ready.readySnapshot ?? null,
           stale: ready.stale,
+          ...(ready.staleReason === undefined ? {} : {staleReason: ready.staleReason}),
           ...(ready.semantic === undefined ? {} : {semantic: ready.semantic}),
           storage,
         },
@@ -436,7 +437,7 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
     );
     return;
   }
-  if (ready.semantic !== undefined) yield* Console.log(`Semantic vectors: ${ready.semantic.state}`);
+  if (ready.semantic !== undefined) yield* Console.log(formatSemanticVectors(ready.semantic));
   if (current !== undefined) {
     yield* Console.log(`Repository: ${identity.displayName}`);
     yield* Console.log(`Database: ${layout.databasePath}`);
@@ -765,7 +766,7 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
   );
   yield* Console.log(
     `Source: ${Effect2.pipe(status.readySnapshot.commit, EffectString.slice(0, 12))}${status.readySnapshot.dirty ? ' + dirty overlay' : ''} · ${
-      status.stale ? 'stale' : 'current'
+      status.stale ? `stale (${status.staleReason ?? 'unknown'})` : 'current'
     }`,
   );
 });
@@ -918,6 +919,17 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
   );
   if (summary.semantic !== undefined) yield* Console.log(`Semantic vectors: ${summary.semantic.state}`);
 });
+
+/** One bounded line: progress and the last claim renewal make a stalled embedding build visible. */
+export function formatSemanticVectors(semantic: NonNullable<CodeGraphStatus['semantic']>): string {
+  const progress =
+    semantic.completedSymbols !== undefined && semantic.totalSymbols !== undefined
+      ? ` ${semantic.completedSymbols}/${semantic.totalSymbols} symbols`
+      : '';
+  const at =
+    semantic.lastProgressAt === undefined ? '' : `, last progress ${new Date(semantic.lastProgressAt).toISOString()}`;
+  return `Semantic vectors: ${semantic.state}${progress}${progress ? at : ''}`;
+}
 
 export const runCodeGraphWorksetPrepare = Effect.fn('codeGraph.command.worksetPrepare')(function* (
   config: RuntimeConfig,

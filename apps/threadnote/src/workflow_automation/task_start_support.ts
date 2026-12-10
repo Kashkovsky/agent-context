@@ -1,5 +1,8 @@
 import {Array as EffectArray, Option as EffectOption, Predicate, Schema} from 'effect';
 import * as EffectRecord from 'effect/Record';
+import {NativeCompactIntentSchema, type NativeCompactIntent} from '@threadnote/workflow-automations/authoring';
+import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
+import {stableJson} from '../workflow_memory/protocol.js';
 import {nativeNextCommand} from '@threadnote/workflow-automations/gates';
 import {NativeBranchBindingsSchema, NativeTaskStartRequestSchema} from '@threadnote/workflow-automations/task';
 
@@ -53,6 +56,45 @@ export const withConfirmArguments = <A extends object>(
     next,
   };
 };
+const compactIntentFields = NativeCompactIntentSchema.fields;
+const fieldShape = (field: string) =>
+  field === 'eligibility'
+    ? 'eligibility {status: "eligible"}'
+    : field === 'review'
+      ? 'review {required, reason}'
+      : field;
+const requiredIntentFields = EffectArray.filter(
+  EffectRecord.keys(compactIntentFields),
+  field => !compactIntentFields[field].ast.context?.isOptional,
+);
+
+/** Names every compact intent field, so a caller that never saw the schema can build one. */
+export const nativeCompactIntentRequirement = `intent with ${EffectArray.join(
+  EffectArray.map(requiredIntentFields, fieldShape),
+  ', ',
+)}; newPaths is optional`;
+
+/** A start without intent can only resume; a new task needs the complete compact intent. */
+export const nativeTaskStartMissingIntentMessage = (featureName: string) =>
+  `No task named "${featureName}" exists in this checkout, so the start needs a new compact ${nativeCompactIntentRequirement}. To resume an existing task, repeat its exact featureName.`;
+
+const intentShapeMessage = (intent: unknown) => {
+  if (!Predicate.isObject(intent)) return `intent must be an object: ${nativeCompactIntentRequirement}.`;
+  const supplied = EffectRecord.keys(intent);
+  const foreign = EffectArray.filter(supplied, field => !(field in compactIntentFields));
+  const missing = EffectArray.filter(requiredIntentFields, field => !EffectArray.contains(supplied, field));
+  const invalid = EffectArray.filter(
+    EffectRecord.keys(compactIntentFields),
+    field => EffectArray.contains(supplied, field) && !Schema.is(compactIntentFields[field])(intent[field]),
+  );
+  const parts = [
+    ...(missing.length ? [`missing ${EffectArray.join(EffectArray.map(missing, fieldShape), ', ')}`] : []),
+    ...(invalid.length ? [`invalid ${EffectArray.join(invalid, ', ')}`] : []),
+    ...(foreign.length ? [`unknown ${EffectArray.join(foreign, ', ')}`] : []),
+  ];
+  return `The compact intent is incomplete (${parts.length ? EffectArray.join(parts, '; ') : 'invalid field values'}). Send ${nativeCompactIntentRequirement}.`;
+};
+
 /** Names the fields that do not belong to, or are missing from, the chosen start shape. */
 export const nativeTaskStartShapeMessage = (input: unknown) => {
   const fields = Predicate.isObject(input) ? EffectRecord.keys(input) : [];
@@ -71,6 +113,8 @@ export const nativeTaskStartShapeMessage = (input: unknown) => {
   );
   if (!missing.length) {
     const record = Predicate.isObject(input) ? input : {};
+    if (!shared && 'intent' in record && !Schema.is(NativeCompactIntentSchema)(record.intent))
+      return intentShapeMessage(record.intent);
     if ('delivery' in record && !Schema.is(Schema.Literals(['local', 'commit', 'pr']))(record.delivery))
       return 'delivery must be local, commit or pr.';
     if ('bindings' in record && !Schema.is(NativeBranchBindingsSchema)(record.bindings))
@@ -81,3 +125,55 @@ export const nativeTaskStartShapeMessage = (input: unknown) => {
   const resume = !shared && EffectArray.contains(fields, 'taskRef');
   return `${label} ${resume ? 'resume' : 'start'} requires ${EffectArray.join(missing, ', ')}.${resume ? ' A resume repeats the original featureName and intent with the taskRef.' : ''}`;
 };
+
+/** A saved compact plan document repeats exactly this business intent. */
+export const compactIntentMatchesDocument = (intent: NativeCompactIntent, value: unknown): boolean => {
+  if (!Predicate.isObject(value) || value.kind !== 'plan' || !Predicate.isObject(value.compactOrigin)) return false;
+  const phases = value.phases;
+  const current = value.current;
+  const target = value.target;
+  const requirements = value.requirements;
+  if (
+    !EffectArray.isArray(phases) ||
+    phases.length !== 1 ||
+    !Predicate.isObject(phases[0]) ||
+    !Predicate.isObject(current) ||
+    !Predicate.isObject(target) ||
+    !EffectArray.isArray(requirements) ||
+    requirements.length !== 1 ||
+    !Predicate.isObject(requirements[0])
+  )
+    return false;
+  const phase = phases[0];
+  const acceptance = phase.acceptance;
+  return (
+    value.title === intent.title &&
+    current.summary === intent.currentBehavior &&
+    target.summary === intent.desiredChange &&
+    requirements[0].behavior === intent.desiredChange &&
+    EffectArray.isArray(phase.affectedPaths) &&
+    stableJson(phase.affectedPaths) === stableJson(intent.affectedPaths) &&
+    stableJson(phase.newPaths ?? []) === stableJson(intent.newPaths ?? []) &&
+    EffectArray.isArray(acceptance) &&
+    acceptance.length === 1 &&
+    Predicate.isObject(acceptance[0]) &&
+    acceptance[0].criterion === intent.acceptanceCriterion &&
+    acceptance[0].verification === intent.verification &&
+    Predicate.isObject(value.review) &&
+    value.review.required === intent.review.required &&
+    value.review.reason === intent.review.reason &&
+    value.compactOrigin.eligibilityRationale === intent.eligibilityRationale &&
+    intent.eligibility.status === 'eligible'
+  );
+};
+
+export const busyStartCodes = ['admission-busy', 'memory-busy'];
+
+/** A busy refusal can stop after part of the start was saved. Only the same start resumes that part. */
+export const withBusyStartGuidance = (error: WorkflowAutomationError) =>
+  busyStartCodes.includes(error.code)
+    ? WorkflowAutomationError.make({
+        ...error,
+        message: `${error.message} Retry workflow_task_start with the same featureName and the same intent; it continues from where this start stopped.`,
+      })
+    : error;
