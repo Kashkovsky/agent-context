@@ -40,6 +40,7 @@ import {
 } from '@threadnote/recall/eligibility';
 import {classifyMemoryIdentityCandidates} from '@threadnote/recall/memory/identity';
 import {resolveWorkspaceRepoName} from '../utils.js';
+import {resolveConfiguredCheckoutProjects} from '../memory/recall_scope.js';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import type {
   ContextBriefMemoryCandidateV1,
@@ -50,14 +51,19 @@ import type {
 const MEMORY_RETRIEVAL_MULTIPLIER = 4;
 const CONTEXT_BRIEF_CODE_ANCHOR_READ_RETRIES = 2;
 const CONTEXT_BRIEF_CODE_ANCHOR_RETRY_MILLISECONDS = 25;
-import {MEMORY_RECALL_EMPTY_GAP} from '@threadnote/context/memory-evidence';
+import {CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP, MEMORY_RECALL_EMPTY_GAP} from '@threadnote/context/memory-evidence';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
 const THREADNOTE_MEMORY_URI = /^threadnote:\/\/user\/[^/]+\/memories\//u;
 
 type ContextBriefMemoryScopeResolution =
-  | {readonly kind: 'repository'; readonly project?: string}
+  | {
+      readonly kind: 'repository';
+      readonly project?: string;
+      /** False when the manifest configures no project for this checkout; undefined when unknown. */
+      readonly configured?: boolean;
+    }
   | {readonly kind: 'workset'; readonly projects?: readonly string[]};
 
 /** Derive a fail-closed project boundary for Context Brief memory retrieval. */
@@ -65,7 +71,12 @@ export function contextBriefMemoryEligibilityPolicy(
   scope: ContextBriefScopeV1,
   query: string,
   resolution: ContextBriefMemoryScopeResolution,
-): {readonly gap?: string; readonly policy: RecallEligibilityPolicy} {
+): {
+  readonly gap?: string;
+  readonly policy: RecallEligibilityPolicy;
+  /** Projectless memories must cite this repository: no configured project vouches for them. */
+  readonly repositoryCitationRequired?: true;
+} {
   if (scope.kind === 'repository') {
     const project = scope.project ?? (resolution.kind === 'repository' ? resolution.project : undefined);
     const policy = deriveRecallEligibilityPolicy({
@@ -81,7 +92,9 @@ export function contextBriefMemoryEligibilityPolicy(
           gap: 'memory-project-scope-unavailable',
           policy: projectlessOnlyRecallEligibility(policy),
         }
-      : {policy};
+      : scope.project === undefined && resolution.kind === 'repository' && resolution.configured === false
+        ? {policy, repositoryCitationRequired: true}
+        : {policy};
   }
 
   if (resolution.kind !== 'workset' || resolution.projects === undefined) {
@@ -111,7 +124,20 @@ export const contextBriefMemoryEligibility = Effect.fn('contextBrief.resolveMemo
         Effect.option,
         Effect.map(Option.getOrUndefined),
       ));
-    return contextBriefMemoryEligibilityPolicy(scope, query, {kind: 'repository', project});
+    const configured =
+      scope.project === undefined
+        ? Option.getOrUndefined(
+            yield* resolveConfiguredCheckoutProjects(config.manifestPath, scope.callerCwd).pipe(
+              Effect.map(projects => projects.length > 0),
+              Effect.option,
+            ),
+          )
+        : true;
+    return contextBriefMemoryEligibilityPolicy(scope, query, {
+      kind: 'repository',
+      project,
+      ...(configured === undefined ? {} : {configured}),
+    });
   }
   const resolved = yield* resolveWorkset(config.manifestPath, scope.name).pipe(Effect.option);
   const projects =
@@ -142,6 +168,25 @@ export function memoryCitesOnlyOtherRepositories(
     normalizeRecallProject(metadata.project) === undefined &&
     citations.length > 0 &&
     EffectArray.every(citations, citation => citation.repositoryId !== repositoryId)
+  );
+}
+
+/**
+ * In a repository without a configured project, a projectless memory is relevant only when it cites this repository.
+ * Project memories keep their normal eligibility, and preferences stay global guidance.
+ */
+export function memoryLacksRepositoryCitation(
+  metadata: {
+    readonly kind?: string;
+    readonly project?: string;
+    readonly codeCitations?: readonly {readonly repositoryId: string; readonly repositoryIdentityKind?: string}[];
+  },
+  repositoryId: string | undefined,
+): boolean {
+  if (metadata.kind === 'preference' || normalizeRecallProject(metadata.project) !== undefined) return false;
+  return (
+    repositoryId === undefined ||
+    !EffectArray.some(metadata.codeCitations ?? [], citation => citation.repositoryId === repositoryId)
   );
 }
 
@@ -193,6 +238,9 @@ export const retrieveContextBriefMemoryEvidence = Effect.fn('contextBrief.retrie
         identity.remoteIdentity === undefined ? Option.none() : Option.some(identity.repositoryId),
       ),
     ),
+    scopedEligibility.repositoryCitationRequired === true
+      ? {repositoryId: Option.getOrUndefined(Option.map(callerRepository, identity => identity.repositoryId))}
+      : undefined,
   );
   const candidates = read.candidates;
   return {
@@ -201,6 +249,9 @@ export const retrieveContextBriefMemoryEvidence = Effect.fn('contextBrief.retrie
     gaps: [
       ...(candidates.length === 0 ? [MEMORY_RECALL_EMPTY_GAP] : []),
       ...(scopedEligibility.gap === undefined ? [] : [scopedEligibility.gap]),
+      ...(candidates.length === 0 && scopedEligibility.repositoryCitationRequired === true
+        ? [CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP]
+        : []),
       ...(index.readState?.freshness === 'stale' ? ['memory-recall-index-stale'] : []),
       ...(read.stableIdentityUnavailable ? ['stable-memory-identity-unavailable'] : []),
     ],
@@ -445,6 +496,7 @@ const readContextBriefMemoryCandidates = Effect.fn('contextBrief.readMemoryCandi
   allowedUriScopes: readonly string[] = [contextBriefMemoryUriScope(config.user)],
   eligibility?: RecallEligibilityPolicy,
   callerRepositoryId?: string,
+  repositoryCitationRequired?: {readonly repositoryId: string | undefined},
 ) {
   const scopedUris = EffectArray.filter(
     rankedUris,
@@ -461,6 +513,10 @@ const readContextBriefMemoryCandidates = Effect.fn('contextBrief.readMemoryCandi
       !(record.metadata.validFrom !== undefined && Date.parse(record.metadata.validFrom) > now) &&
       !(record.metadata.validTo !== undefined && Date.parse(record.metadata.validTo) < now) &&
       !memoryCitesOnlyOtherRepositories(record.metadata, callerRepositoryId) &&
+      !(
+        repositoryCitationRequired !== undefined &&
+        memoryLacksRepositoryCitation(record.metadata, repositoryCitationRequired.repositoryId)
+      ) &&
       (eligibility === undefined ||
         recallCandidateIsEligible(eligibility, {
           ...record.metadata,
