@@ -340,7 +340,7 @@ export const verifyNativePrRepository = Effect.fn('workflowAutomation.verifyPrRe
   const remotes = EffectString.split(yield* readGit(repo, ['remote']), '\n');
   if (remotes.length > 16 || !EffectArray.every(remotes, name => remoteName.test(name)))
     return yield* invalid('this checkout has more than 16 remotes or a remote name that cannot be verified');
-  let matchedRepository = false;
+  let matchedRemote: string | undefined;
   for (const remote of remotes) {
     const urls = EffectString.split(yield* readGit(repo, ['remote', 'get-url', '--all', remote]), '\n');
     const matchingUrls: string[] = [];
@@ -348,16 +348,16 @@ export const verifyNativePrRepository = Effect.fn('workflowAutomation.verifyPrRe
     if (matchingUrls.length > 0) {
       if (urls.length !== 1 || matchingUrls.length !== 1)
         return yield* invalid(`Remote ${remote} must have exactly one fetch URL`);
-      matchedRepository = true;
+      matchedRemote = remote;
     }
     const mapping = yield* readGitConfig(repo, ['--get-all', `remote.${remote}.fetch`]);
     if (!fetchMappingIsStandard(remote, mapping)) return yield* invalid(fetchMappingFix(remote));
   }
-  if (!matchedRepository)
+  if (!matchedRemote)
     return yield* invalid(
       `no remote fetches from github.com/${target.owner}/${target.repo}, directly or through an SSH alias whose HostName is github.com`,
     );
-  return {repository};
+  return {repository, remote: matchedRemote};
 });
 
 /** Read commit objects directly, without grafts, replacements, a commit-graph cache or lazy fetching. */
@@ -393,7 +393,62 @@ export const readNativeCycleGitProof = (
     );
   });
 
-/** Whether `ancestor` is `descendant` or one of its ancestors. Threadnote never fetches a missing commit. */
+/**
+ * Fetch exactly the named commits that this checkout lacks, so closeout does not need a manual `git fetch`.
+ * It writes objects only: no ref, tag or FETCH_HEAD changes. A failure is left to the proof that needs the commit.
+ */
+export const fetchMissingNativeMergeCommits = Effect.fn('workflowAutomation.cycle.fetchMergeCommits')(function* (
+  checkout: string,
+  remote: string,
+  commits: readonly string[],
+) {
+  const missing: string[] = [];
+  for (const commit of new Set(commits))
+    if ((yield* readNativeCycleGitProof(checkout, ['cat-file', '-e', `${commit}^{commit}`])).exitCode !== 0)
+      missing.push(commit);
+  if (missing.length === 0) return;
+  const system = yield* SystemInfo;
+  yield* runCommandEffect(
+    'git',
+    [
+      '-C',
+      checkout,
+      'fetch',
+      '--quiet',
+      '--no-tags',
+      '--no-write-fetch-head',
+      '--no-recurse-submodules',
+      remote,
+      ...missing,
+    ],
+    {
+      timeoutMs: 60_000,
+      maxOutputBytes: 4096,
+      allowFailure: true,
+      env: {...system.environment(), GIT_TERMINAL_PROMPT: '0'},
+    },
+  ).pipe(Effect.ignore);
+});
+
+/**
+ * Fetch missing commits of a stored PR receipt from its verified remote. If the remote cannot be verified, it does
+ * nothing, so the proof that needs the commits reports what is missing.
+ */
+export const fetchMissingNativeReceiptCommits = Effect.fn('workflowAutomation.cycle.fetchReceiptCommits')(function* (
+  checkout: string,
+  receipt: unknown,
+  commits: readonly string[],
+) {
+  const verified = yield* Effect.option(verifyNativeCycleDeliveryRepository(checkout, receipt));
+  if (Option.isNone(verified)) return;
+  yield* fetchMissingNativeMergeCommits(
+    checkout,
+    verified.value.remote,
+    EffectArray.filter(commits, id => gitObjectId.test(id)),
+  );
+});
+
+/** Whether `ancestor` is `descendant` or one of its ancestors. This check never fetches a missing commit. */
 export const nativeCommitDescends = Effect.fn('workflowAutomation.cycle.commitDescends')(function* (
   checkout: string,
   ancestor: string,
@@ -404,13 +459,13 @@ export const nativeCommitDescends = Effect.fn('workflowAutomation.cycle.commitDe
   if (shallow.exitCode !== 0 || EffectString.trim(shallow.stdout) !== 'false')
     return yield* fail(
       'merged-head-unavailable',
-      'This checkout is shallow, so its commit ancestry is incomplete. Run git fetch --unshallow, then retry; Threadnote does not fetch.',
+      'This checkout is shallow, so its commit ancestry is incomplete. Run git fetch --unshallow from the PR remote, then retry.',
     );
   for (const commit of [ancestor, descendant])
     if ((yield* readNativeCycleGitProof(checkout, ['cat-file', '-e', `${commit}^{commit}`])).exitCode !== 0)
       return yield* fail(
         'merged-head-unavailable',
-        `Commit ${commit} of the merged PR is not in this checkout. Run git fetch, then retry; Threadnote does not fetch.`,
+        `Commit ${commit} of the merged PR is not in this checkout. Fetch commit ${commit} from the PR remote, then retry.`,
       );
   const {exitCode} = yield* readNativeCycleGitProof(checkout, ['merge-base', '--is-ancestor', ancestor, descendant]);
   if (exitCode > 1)
@@ -457,9 +512,16 @@ const observeDeliveryIdentity = (
         'user-authority-required',
         'A first canonical PR delivery requires actual userAuthority and provider evidence, followed by fresh runtime verification.',
       );
-    yield* verifyNativeCycleDeliveryRepository(checkout, receipt);
+    const {remote} = yield* verifyNativeCycleDeliveryRepository(checkout, receipt);
     const observation = yield* observeNativeWatchPullIdentity(receipt.pr.url);
     const {identity} = observation;
+    // Only closeout sets an expected merged head. It reads these commits from this checkout.
+    if (options.expectedMergedHead !== undefined && identity.state === 'merged')
+      yield* fetchMissingNativeMergeCommits(
+        checkout,
+        remote,
+        EffectArray.filter([identity.headSha, observation.mergeCommit ?? ''], id => gitObjectId.test(id)),
+      );
     const retargeted = identity.baseBranch !== receipt.pr.baseBranch;
     const target = nativeWatchPullRequest(receipt.pr.url);
     const mayRetarget = options.allowRetarget && identity.state === 'merged' && receipt.pr.state === 'merged';
@@ -706,7 +768,7 @@ const verifyNativeCyclePrDelivery = (
       if (tree.exitCode !== 0 || EffectString.trim(tree.stderr))
         return yield* fail(
           'merged-head-unavailable',
-          `Git could not read merge commit ${commit}; run git fetch, then retry.`,
+          `Git could not read merge commit ${commit}. Fetch commit ${commit} from the PR remote, then retry.`,
         );
       const advancedTree = expectedTree !== options.expectedMerge.tree ? expectedTree : undefined;
       if (EffectString.trim(tree.stdout) !== expectedTree) {

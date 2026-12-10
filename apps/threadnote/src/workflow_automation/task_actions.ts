@@ -88,6 +88,7 @@ import {
   nativeTaskStartMissingIntentMessage,
   nativeTaskStartShapeMessage,
   withConfirmArguments,
+  nativeCompactAwaitingReview,
 } from './task_start_support.js';
 import {resumeReopenedNativeTaskPhase} from './task_reopen.js';
 import {nativeRunNotFoundMessage, readNativeTaskView, verifyNativeTaskReopen} from './task.js';
@@ -1082,14 +1083,12 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
         ...(request.review ? {review: request.review} : {}),
       });
       if (saved.readiness !== 'ready')
-        return {
-          status: 'awaiting-review',
+        return nativeCompactAwaitingReview(
+          {runId: request.runId, callerCwd: checkout},
           intentHash,
-          root: saved.root,
-          blockers: saved.readinessBlockers ?? [],
+          saved,
           confirmation,
-          actorIdentity: 'caller-asserted; not independently verified by this local command boundary',
-        };
+        );
       const exportPacket = yield* authoring('export-dev-cycle', {
         uri: current.uri,
         delivery,

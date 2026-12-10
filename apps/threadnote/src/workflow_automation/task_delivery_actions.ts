@@ -379,7 +379,7 @@ export const runNativeTaskPrDelivery = (
           phaseId: phase.id,
           validationRef: request.validationRef,
           deliveryRef,
-          expectedConsumer: `A watch is needed only while the PR is open. If the PR is already merged on the provider, call workflow_task_deliver again with pr.state merged; that records the delivery without a watch. Otherwise start a task-bound watch with these fields and the host wakeup; the PR and head are in pr. A successful start records the delivery. ${nativeWatchHostRegistrationHint}`,
+          expectedConsumer: `This delivery is not recorded yet. If the user policy is to merge now (for example admin-merge without CI), merge the PR, then call workflow_task_deliver again with the same delivery fields and pr.state "merged"; no watch is needed. To watch the open PR instead, call workflow_task_watch_pr with operation "start", callerCwd, these runId, phaseId, validationRef and deliveryRef fields, and the host wakeup. A successful start records the delivery. ${nativeWatchHostRegistrationHint}`,
         },
       };
     }

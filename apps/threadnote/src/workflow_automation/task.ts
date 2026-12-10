@@ -25,7 +25,8 @@ import {
   nativeCycleInvalidTailBasis,
 } from '@threadnote/workflow-automations/cycle-runtime';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
-import {nativeWorkflowPolicyOf} from '@threadnote/workflow-automations/gates';
+import {nativeNext, nativeWorkflowPolicyOf} from '@threadnote/workflow-automations/gates';
+import {nativeCompactPlanReviewInstruction} from './task_start_support.js';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {readNativeWorkflowState} from './store.js';
 import {nativeTaskWatchIdentityForConsumer, readNativeTaskPhaseWatch} from './task_pr_watch.js';
@@ -809,7 +810,20 @@ export const readNativeTaskView = (config: RuntimeConfig, input: unknown) =>
         ...view,
         status: 'blocked' as const,
         ...(taskRef ? {taskRef} : {}),
-        next: {action: reconcileReady ? 'reconcile-plan' : authoringAction},
+        next: {
+          action: reconcileReady ? 'reconcile-plan' : authoringAction,
+          ...(!reconcileReady &&
+          authoringAction === 'compact-confirm' &&
+          authoring.status === 'awaiting-review' &&
+          typeof authoring.intentHash === 'string' &&
+          typeof authoring.documentHash === 'string'
+            ? nativeNext.compactPlanReview(
+                {runId: request.runId, callerCwd: request.callerCwd},
+                authoring.intentHash,
+                authoring.documentHash,
+              )
+            : {}),
+        },
         missingInputs: [
           ...view.missingInputs,
           ...(reconcileReady && view.next.action === 'reconcile-plan'
@@ -818,7 +832,7 @@ export const readNativeTaskView = (config: RuntimeConfig, input: unknown) =>
                 authoring.status === 'awaiting-user-confirmation'
                   ? 'An actual user response and explicit approve/reject/defer decision for the current intent hash'
                   : authoring.status === 'awaiting-review'
-                    ? 'An accepted review of the exact current document'
+                    ? nativeCompactPlanReviewInstruction
                     : authoring.status === 'awaiting-readiness'
                       ? 'A ready current plan with its authoring blockers resolved'
                       : 'Admission of the ready current plan',

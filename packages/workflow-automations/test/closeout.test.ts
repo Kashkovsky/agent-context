@@ -242,6 +242,20 @@ describe('pure native closeout admission', () => {
     expect(renderNativeDocument(result.documents.handoff)).toContain(mergedHead);
   });
 
+  it('ignores behavior verification without a spec', () => {
+    const f = fixture();
+    const result = prepareNativeCloseout(f.state, f.plan, {...f.proposal, behaviorVerification: 'No spec is pinned.'});
+    expect(result).toEqual(prepareNativeCloseout(f.state, f.plan, f.proposal));
+  });
+  it('ignores supplied decisions only when the pinned plan has none', () => {
+    const extra = [{id: 'extra', implemented: 'Design.', rationale: 'Reason.'}];
+    const bare = fixture(false, plan => ({...plan, decisions: []}));
+    expect(prepareNativeCloseout(bare.state, bare.plan, {...bare.proposal, decisions: extra}).decisions).toEqual([]);
+    const f = fixture();
+    expect(() =>
+      prepareNativeCloseout(f.state, f.plan, {...f.proposal, decisions: [...f.proposal.decisions, ...extra]}),
+    ).toThrow();
+  });
   it('bounds composed display titles and retains complete maximum-length feature titles and rationale', () => {
     for (const title of [
       Effect.pipe('x', EffectString.repeat(256)),

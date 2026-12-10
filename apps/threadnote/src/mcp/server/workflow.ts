@@ -164,7 +164,7 @@ export function registerWorkflowTaskTool(server: EffectMcpServerAdapter, config:
     'workflow_task_compact_confirm',
     {
       annotations: {readOnlyHint: false, destructiveHint: false},
-      description: 'Record actual exact-intent user response; admit/reconcile same run.',
+      description: 'Admit with user response; if awaiting-review, resend only review.',
       inputSchema: {
         runId: McpInput.requiredString('Native run ID'),
         callerCwd: McpInput.requiredString('Absolute bound checkout'),
@@ -238,7 +238,7 @@ export function registerWorkflowTaskTool(server: EffectMcpServerAdapter, config:
         validationRef: result.phase?.validationRef,
       });
       const response =
-        next.tool === 'workflow_task_view'
+        next.tool === 'workflow_task_view' || 'tool' in result.next
           ? result
           : {...result, next: {...result.next, tool: next.tool, arguments: next.arguments}};
       const text = JSON.stringify(response);
@@ -635,7 +635,7 @@ export function registerWorkflowTaskTool(server: EffectMcpServerAdapter, config:
     'workflow_task_finish',
     {
       annotations: {readOnlyHint: false, destructiveHint: false},
-      description: 'Close out verified delivery. PRs need a verified merge.',
+      description: 'Close out; PRs need merge. Ignores decision/spec inputs the plan lacks.',
       inputSchema: {
         runId: McpInput.requiredString(),
         callerCwd: McpInput.requiredString(),

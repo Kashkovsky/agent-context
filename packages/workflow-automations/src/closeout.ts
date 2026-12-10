@@ -280,11 +280,13 @@ export function prepareNativeCloseout(
         : {}),
     };
   });
-  exactMembership(
-    EffectArray.map(proposal.decisions, item => item.id),
-    EffectArray.map(plan.decisions, item => item.id),
-    'decisions',
-  );
+  // A plan without decisions has nothing to compare, so supplied decisions are ignored.
+  if (plan.decisions.length > 0)
+    exactMembership(
+      EffectArray.map(proposal.decisions, item => item.id),
+      EffectArray.map(plan.decisions, item => item.id),
+      'decisions',
+    );
   const decisions = EffectArray.map(plan.decisions, planned => {
     const actual = EffectOption.getOrUndefined(
       EffectArray.findFirst(proposal.decisions, item => item.id === planned.id),
@@ -310,8 +312,6 @@ export function prepareNativeCloseout(
     spec?.kind === 'spec' ? EffectArray.map(spec.scenarios, item => item.id) : [],
     'spec scenarios',
   );
-  if (!spec && proposal.behaviorVerification !== undefined)
-    return fail('Behavior verification needs its spec document.');
   const scenarios =
     spec?.kind === 'spec'
       ? EffectArray.map(spec.scenarios, scenario => {
@@ -479,7 +479,10 @@ export function prepareNativeCloseout(
       phaseEvidence,
       decisions,
       scenarios,
-      ...(proposal.behaviorVerification === undefined ? {} : {behaviorVerification: proposal.behaviorVerification}),
+      // A plan without a spec ignores a supplied behavior verification.
+      ...(!spec || proposal.behaviorVerification === undefined
+        ? {}
+        : {behaviorVerification: proposal.behaviorVerification}),
       watchWork: proposal.watchWork ?? [],
       ...(changeRows ? {actualChanges: changeRows} : {}),
       documents: {architecture, decisions: decisionDocuments, handoff, ...(behavior ? {behavior} : {})},
