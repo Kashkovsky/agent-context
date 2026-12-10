@@ -39,6 +39,20 @@ export const JavaPreparationDiagnostic = Schema.Struct({
   entryType: Schema.Literals(['File', 'Directory']),
   relativePath: Schema.optional(PreparationRelativePath),
 });
+export const PreparationStep = Schema.Literals([
+  'resolve-root',
+  'git-ignored',
+  'git-index',
+  'symlink-target',
+  'configuration',
+  'package-install-records',
+  'git-metadata',
+  'git-reftable',
+  'tree-walk',
+  'digest',
+]);
+/** At most 32 identifier characters, so a diagnostic stays inside the verifier reply bound with a 512-byte path. */
+export const PreparationCause = Schema.String.check(Schema.isPattern(/^[A-Za-z][A-Za-z0-9]{0,31}$/u));
 /** Why the project basis refused; for a symlink the path names the link, never its target. */
 export const ProjectPreparationDiagnostic = Schema.Struct({
   reason: Schema.Literals([
@@ -50,6 +64,7 @@ export const ProjectPreparationDiagnostic = Schema.Struct({
     'configuration-invalid',
     'configuration-plugins',
     'configuration-unresolved-extends',
+    'configuration-unresolved-reference',
     'configuration-reference-outside',
     'configuration-count-over-limit',
     'file-too-large',
@@ -69,8 +84,19 @@ export const ProjectPreparationDiagnostic = Schema.Struct({
     'file-changed',
     'unreadable',
     'verifier-failed',
+    'git-index-unreadable',
+    'git-ignored-failed',
+    'config-unreadable',
+    'permission-denied',
+    'path-not-utf8',
   ]),
   relativePath: Schema.optional(PreparationRelativePath),
+  /** The refused entry exists, but its name does not fit `PreparationRelativePath`: too long, `:`, `\\`, or control characters. */
+  pathOmitted: Schema.optional(Schema.Literal(true)),
+  /** The phase of the project digest that refused. */
+  step: Schema.optional(PreparationStep),
+  /** System error code (`EACCES`) or error tag (`NotFound`) of the failing call; never a path or a message. */
+  cause: Schema.optional(PreparationCause),
 });
 export type ProjectPreparationDiagnostic = typeof ProjectPreparationDiagnostic.Type;
 export const PreparationDiagnostic = Schema.Union([JavaPreparationDiagnostic, ProjectPreparationDiagnostic]);
