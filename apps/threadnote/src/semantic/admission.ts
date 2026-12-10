@@ -529,22 +529,28 @@ export const publishSemanticEndpointBootstrap = Effect.fn('semantic.publishEndpo
   retained: Native.RuntimePrivateWriterDirectory | undefined,
   serialized: string,
   assertCurrentSync: () => void,
+  mode: 'exclusive' | 'replace' = 'exclusive',
 ) {
   const fs = yield* FileSystem.FileSystem,
     path = yield* Path.Path;
-  if (!retained)
-    return yield* fs.writeFileString(path.join(directory, 'host.json'), serialized, {flag: 'wx', mode: 0o600});
+  const nonce = sha256HexSync(serialized);
+  if (!retained) {
+    if (mode === 'exclusive')
+      return yield* fs.writeFileString(path.join(directory, 'host.json'), serialized, {flag: 'wx', mode: 0o600});
+    // A private temporary file and one rename replace the bootstrap atomically; a reader sees the old or the new file.
+    const pending = path.join(directory, `.pending-${nonce}`);
+    yield* fs.writeFileString(pending, serialized, {flag: 'wx', mode: 0o600});
+    return yield* fs
+      .rename(pending, path.join(directory, 'host.json'))
+      .pipe(Effect.tapError(() => fs.remove(pending).pipe(Effect.ignore)));
+  }
   yield* Effect.try({
     try: () => {
       const outcome = Native.runtimePublishPrivateWriterFile(
         retained,
         'host.json',
         new TextEncoder().encode(serialized),
-        {
-          mode: 'exclusive',
-          nonce: sha256HexSync(serialized),
-          assertCurrentSync,
-        },
+        {mode, nonce, assertCurrentSync},
       );
       if (outcome.status !== 'published') throw LspFault.make({code: 'prerequisite'});
     },

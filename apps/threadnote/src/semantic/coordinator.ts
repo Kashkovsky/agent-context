@@ -92,6 +92,7 @@ import {
   type LspWire,
 } from './lsp_transport.js';
 import {sessionIdentity} from './session_identity.js';
+import {requestSemanticEndpoint, semanticEndpointReplies} from './endpoint_request.js';
 import {SemanticProviderNotRunning} from './source_evidence.js';
 import {makeTypeScriptSession, semanticTypeScriptCoordinatorSession} from './providers/typescript.js';
 import {verifyNativeTypeScriptCandidate} from './providers/typescript_runtime.js';
@@ -1233,6 +1234,7 @@ const Request = Schema.Union([
   Schema.Struct({operation: Schema.Literal('close'), observation: Observation}),
 ]);
 export type SemanticRequest = typeof Request.Type;
+export {requestSemanticEndpoint};
 type Coordinator = Effect.Success<ReturnType<typeof makeSemanticCoordinator>>;
 type EndpointCoordinator = Omit<Coordinator, 'observe' | 'catalogKey' | 'usePrepared'> &
   Partial<Pick<Coordinator, 'observe' | 'catalogKey' | 'usePrepared'>>;
@@ -1641,56 +1643,6 @@ export const serveSemanticEndpoint = Effect.fn('semantic.serveEndpoint')(functio
     ),
   };
 });
-/** Promise conversion is limited to this local OS IPC boundary; cancellation aborts the HTTP request. */
-export function requestSemanticEndpoint(socket: string, token: string, body: SemanticRequest, capability?: string) {
-  return fromPromiseInterruptible(
-    async signal => {
-      const response = await fetch('http://threadnote.semantic/', {
-        unix: socket,
-        method: 'POST',
-        signal,
-        headers: {
-          authorization: `Bearer ${token}`,
-          'content-type': 'application/json',
-          ...(capability ? {'x-threadnote-view': capability} : {}),
-        },
-        body: JSON.stringify(body),
-      });
-      const reader = response.body?.getReader();
-      if (!reader) throw LspFault.make({code: 'protocol'});
-      const decoder = new TextDecoder('utf-8', {fatal: true});
-      let text = '';
-      let bytes = 0;
-      try {
-        for (;;) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          bytes += chunk.value.length;
-          if (bytes > 32 * 1024 * 1024) {
-            await reader.cancel();
-            throw LspFault.make({code: 'capacity'});
-          }
-          text += decoder.decode(chunk.value, {stream: true});
-        }
-        text += decoder.decode();
-      } finally {
-        reader.releaseLock();
-      }
-      const json: unknown = JSON.parse(text);
-      return json;
-    },
-    error => (Schema.is(LspFault)(error) ? error : LspFault.make({code: 'protocol'})),
-  ).pipe(
-    Effect.timeoutOption(45000),
-    Effect.flatMap(result =>
-      Option.isSome(result)
-        ? Schema.decodeUnknownEffect(Schema.Json)(result.value).pipe(
-            Effect.mapError(() => LspFault.make({code: 'protocol'})),
-          )
-        : Effect.fail(LspFault.make({code: 'timeout'})),
-    ),
-  );
-}
 const Bootstrap = Schema.Struct({
   version: Schema.Literal(1),
   runtimeIdentity: Digest,
@@ -1789,19 +1741,7 @@ export const attachSemanticEndpoint = Effect.fn('semantic.attachEndpoint')(funct
   )
     return undefined;
   const socket = path.join(directory, 'rpc.sock');
-  const running = yield* requestSemanticEndpoint(socket, bootstrap.token, {operation: 'status'}).pipe(
-    Effect.timeoutOption(Math.max(1, milliseconds)),
-    Effect.map(
-      result =>
-        Option.isSome(result) &&
-        typeof result.value === 'object' &&
-        result.value !== null &&
-        'experimental' in result.value &&
-        result.value.experimental === true,
-    ),
-    Effect.orElseSucceed(() => false),
-  );
-  if (!running) return undefined;
+  if (!(yield* semanticEndpointReplies(socket, bootstrap.token, 'status', Math.max(1, milliseconds)))) return undefined;
   return {
     request: (body: SemanticRequest, capability?: string) =>
       requestSemanticEndpoint(socket, bootstrap.token, body, capability),
@@ -1842,20 +1782,9 @@ export const ensureSemanticEndpoint = Effect.fn('semantic.ensureEndpoint')(funct
   const socket = path.join(directory, 'rpc.sock');
   return yield* withSemanticEndpointLock(directory, privateDirectory, 'startup.lock', 15000, assertCurrentSync =>
     Effect.gen(function* () {
-      let bootstrap: typeof Bootstrap.Type;
-      const existing = yield* fs.exists(bootstrapFile);
-      if (existing) {
-        bootstrap = yield* readSemanticBootstrap(bootstrapFile);
-        if (
-          bootstrap.worktree !== launch.worktree ||
-          bootstrap.runtimeIdentity !== launch.runtimeIdentity ||
-          bootstrap.dataHome !== home ||
-          semanticCatalogKey(bootstrap) !== semanticCatalogKey(launch)
-        )
-          return yield* LspFault.make({code: 'prerequisite'});
-      } else {
-        bootstrap = {
-          version: 1,
+      const fresh = Effect.gen(function* () {
+        return {
+          version: 1 as const,
           runtimeIdentity: launch.runtimeIdentity,
           worktree: launch.worktree,
           token: sha256HexSync(yield* crypto.randomBytes(32)),
@@ -1867,24 +1796,52 @@ export const ensureSemanticEndpoint = Effect.fn('semantic.ensureEndpoint')(funct
           ...(launch.rust ? {rust: launch.rust} : {}),
           ...(launch.java ? {java: launch.java} : {}),
         };
+      });
+      let bootstrap: typeof Bootstrap.Type;
+      let publish: 'exclusive' | 'replace' | undefined;
+      if (yield* fs.exists(bootstrapFile)) {
+        bootstrap = yield* readSemanticBootstrap(bootstrapFile);
+        if (
+          bootstrap.worktree !== launch.worktree ||
+          bootstrap.runtimeIdentity !== launch.runtimeIdentity ||
+          bootstrap.dataHome !== home
+        )
+          return yield* LspFault.make({code: 'prerequisite'});
+        // A changed host catalog (for example after semantic setup) replaces the bootstrap. A running coordinator of
+        // the old catalog stops only when it has no sessions, grants or jobs; otherwise the caller retries later.
+        if (semanticCatalogKey(bootstrap) !== semanticCatalogKey(launch)) {
+          if (
+            (yield* semanticEndpointReplies(socket, bootstrap.token, 'status', 250)) &&
+            !(yield* semanticEndpointReplies(socket, bootstrap.token, 'shutdown', 2000))
+          )
+            return yield* LspFault.make({code: 'closing'});
+          bootstrap = yield* fresh;
+          publish = 'replace';
+        }
+      } else {
+        bootstrap = yield* fresh;
+        publish = 'exclusive';
       }
       const serialized = JSON.stringify(bootstrap);
       if (new TextEncoder().encode(serialized).length > 16 * 1024) return yield* LspFault.make({code: 'capacity'});
-      const probe = requestSemanticEndpoint(socket, bootstrap.token, {operation: 'status'}).pipe(
-        Effect.timeoutOption(250),
-        Effect.map(
-          result =>
-            Option.isSome(result) &&
-            typeof result.value === 'object' &&
-            result.value !== null &&
-            'experimental' in result.value &&
-            result.value.experimental === true,
-        ),
-        Effect.orElseSucceed(() => false),
-      );
+      // The worker lease proves that no worker of the old bootstrap still runs while the file changes.
+      if (publish === 'replace')
+        yield* withSemanticEndpointLock(directory, privateDirectory, 'worker.lock', 10000, assertWorkerSync =>
+          publishSemanticEndpointBootstrap(
+            directory,
+            privateDirectory,
+            serialized,
+            () => {
+              assertCurrentSync();
+              assertWorkerSync();
+            },
+            'replace',
+          ),
+        );
+      const probe = semanticEndpointReplies(socket, bootstrap.token, 'status', 250);
       if (!(yield* probe)) {
         // Only cheap canonical/private-root fences precede control-plane publication. Selected jobs own byte trust.
-        if (!existing)
+        if (publish === 'exclusive')
           yield* publishSemanticEndpointBootstrap(directory, privateDirectory, serialized, assertCurrentSync);
         const name = (effectOptionalValue =>
           effectOptionalValue == null ? undefined : EffectString.toLowerCase(effectOptionalValue))(

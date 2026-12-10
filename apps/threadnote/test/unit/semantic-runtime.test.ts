@@ -22,6 +22,7 @@ import {
   Semaphore,
   Stream,
   Result,
+  Scope,
 } from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect, it, vi} from 'vitest';
@@ -63,6 +64,7 @@ import {
   requestSemanticEndpoint,
   semanticCatalogKey,
   semanticBootstrapCatalog,
+  runSemanticCoordinatorWorker,
   verifyJavaSemanticCandidate,
   type JavaHostCandidate,
 } from '../../src/semantic/coordinator.js';
@@ -3266,6 +3268,110 @@ it('starts the coordinator with every provider slot of its bootstrap, the native
   expect(catalog).toEqual({nativeCandidate});
   expect(semanticCatalogKey(catalog)).toBe(semanticCatalogKey({nativeCandidate}));
 });
+
+effectIt.effect(
+  'replaces a bootstrap whose host catalog changed and restarts its idle coordinator',
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      // The socket path limit needs a short root.
+      const root = yield* fs
+        .makeTempDirectoryScoped({directory: '/tmp', prefix: 'tn-catalog-'})
+        .pipe(Effect.flatMap(fs.realPath));
+      const dataHome = path.join(root, 'home');
+      const source = path.join(root, 'source');
+      yield* fs.makeDirectory(dataHome, {mode: 0o700});
+      yield* fs.makeDirectory(source, {mode: 0o700});
+      const worktree = (yield* path.toFileUrl(source)).href;
+      const runtimeIdentity = sha256HexSync('private fixture runtime');
+      const nativeCandidate = (pin: string) => ({
+        executable: path.join(root, 'runtime', pin, 'tsc'),
+        executableDigest: sha256HexSync(pin),
+        version: nativeTypeScriptAssetPins.version,
+        sdkDirectory: path.join(root, 'runtime', pin, 'sdk'),
+        sdkTreeDigest: sha256HexSync('sdk'),
+        sourceCommit: nativeTypeScriptAssetPins.provenance.sourceCommit,
+        sourceTree: nativeTypeScriptAssetPins.provenance.sourceTree,
+        overlaySha256: nativeTypeScriptAssetPins.provenance.overlaySha256,
+      });
+      const scope = yield* Scope.Scope;
+      const workerContext =
+        yield* Effect.context<
+          Exclude<Effect.Services<ReturnType<typeof runSemanticCoordinatorWorker>>, CommandExecutor>
+        >();
+      const configs: string[] = [];
+      const workers: Fiber.Fiber<unknown, unknown>[] = [];
+      const command = CommandExecutor.of({
+        execute: () => Effect.die('The endpoint must not execute tools'),
+        executeStreaming: () => Effect.die('The endpoint must not execute tools'),
+        // The detached coordinator process runs in this test as a fiber with the same worker entrypoint.
+        spawnDetached: (_executable, args) =>
+          Effect.gen(function* () {
+            const config = args.at(-1)!;
+            configs.push(config);
+            workers.push(
+              yield* runSemanticCoordinatorWorker(['--config', config]).pipe(
+                Effect.provideService(CommandExecutor, command),
+                Effect.provideContext(workerContext),
+                Effect.forkIn(scope),
+              ),
+            );
+            return true;
+          }),
+      });
+      const ensure = (pin: string, overrides: {worktree?: string; runtimeIdentity?: string} = {}) =>
+        ensureSemanticEndpoint({
+          enabled: true,
+          dataHome,
+          worktree,
+          runtimeIdentity,
+          nativeCandidate: nativeCandidate(pin),
+          ...overrides,
+        }).pipe(Effect.provideService(CommandExecutor, command));
+      const readBootstrap = (file: string) =>
+        fs
+          .readFileString(file)
+          .pipe(
+            Effect.flatMap(text =>
+              Schema.decodeUnknownEffect(Schema.Record(Schema.String, Schema.Unknown))(JSON.parse(text)),
+            ),
+          );
+      const old = yield* ensure('old');
+      expect(yield* old.request({operation: 'status'})).toMatchObject({experimental: true, sessions: 0});
+      expect(configs).toHaveLength(1);
+      const before = yield* readBootstrap(configs[0]);
+      const current = yield* ensure('current');
+      expect(configs).toEqual([configs[0], configs[0]]);
+      // The coordinator of the old catalog accepted shutdown and its worker ended before the replacement.
+      expect(workers[0].pollUnsafe()).toBeDefined();
+      const after = yield* readBootstrap(configs[0]);
+      expect(after.token).not.toBe(before.token);
+      expect(after).toMatchObject({worktree, runtimeIdentity, dataHome, nativeCandidate: nativeCandidate('current')});
+      expect(EffectRecord.keys(after).sort()).toEqual([
+        'dataHome',
+        'nativeCandidate',
+        'runtimeIdentity',
+        'token',
+        'version',
+        'worktree',
+      ]);
+      expect(((yield* fs.stat(configs[0])).mode & 0o777).toString(8)).toBe('600');
+      expect(yield* current.request({operation: 'status'})).toMatchObject({experimental: true, sessions: 0});
+      // The old token no longer authorizes requests.
+      expect(yield* old.request({operation: 'status'})).toEqual({status: 'unavailable'});
+      // The identity fences still refuse a different worktree or runtime bootstrap in the same directory.
+      yield* fs.writeFileString(configs[0], JSON.stringify({...after, worktree: 'file:///elsewhere'}));
+      expect(yield* Effect.flip(ensure('next'))).toMatchObject({code: 'prerequisite'});
+      expect(configs).toHaveLength(2);
+    }).pipe(
+      // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Narrow endpoint process-boundary test entrypoint.
+      Effect.provide(verifierProcessIo),
+      Effect.provideService(ChildEnvironmentPolicy, {sanitizeExternal: env => env, preserveIntendedChild: env => env}),
+      TestClock.withLive,
+    ),
+  30000,
+);
 
 effectIt.layer(verifierProcessLayer)(layerIt => {
   layerIt.effect('keeps the project check fault code that the selected verifier reports', () =>
