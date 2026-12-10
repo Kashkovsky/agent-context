@@ -15,6 +15,7 @@ import {
   currentRecallCorpusGeneration,
   expireRecallIndexValidation,
   loadRecallIndexData,
+  RECALL_NOT_INITIALIZED_REASON,
   RecallIndexSourceChanged,
   recallIndexStatus,
   type RecallIndexStatus,
@@ -262,10 +263,7 @@ const refreshRecallLexicalIndex = Effect.fn('recall.refreshDerivedLexicalIndex')
   const lexicalStatus = yield* recallIndexStatus(config, false);
   // A first build in another process creates the schema before it marks it initialized; this build completes it.
   // Only this caller refreshes that state: the shared disposition keeps the embedding worker from retrying it.
-  if (
-    lexicalStatus.reason !== 'not initialized; run `threadnote repair`' &&
-    lexicalRefreshDisposition(lexicalStatus) === 'unsafe'
-  ) {
+  if (lexicalStatus.reason !== RECALL_NOT_INITIALIZED_REASON && lexicalRefreshDisposition(lexicalStatus) === 'unsafe') {
     return yield* McpRecallBackgroundRefreshBlocked.make({
       message: `Lexical recall is unavailable: ${lexicalStatus.reason ?? 'unknown storage state'}; run threadnote repair.`,
     });

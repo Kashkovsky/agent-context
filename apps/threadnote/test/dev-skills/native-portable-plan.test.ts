@@ -117,7 +117,7 @@ const root = {
   pages: [{reference: ref('page', body), contentHash: h(body)}],
 } as const;
 
-const teamRemote = portablePlanRemoteIdentity('example.com/team');
+const teamRemote = portablePlanRemoteIdentity('example.com/team')!;
 
 describe('portable plan admission', () => {
   it('admits a complete hash-pinned page and rejects scope, missing, changed and malformed content', () => {
@@ -159,7 +159,7 @@ describe('portable plan admission', () => {
     const remoteRoot = {...rest, version: 2, remote: teamRemote} as const;
     const pages = [{reference: root.pages[0].reference, content: body}];
     expect(decodePortablePlanPages(remoteRoot, pages, {remote: teamRemote, project: 'project'}).plan).toEqual(plan);
-    for (const scope of [{remote: portablePlanRemoteIdentity('example.com/other')}, {team: 'team'}])
+    for (const scope of [{remote: portablePlanRemoteIdentity('example.com/other')!}, {team: 'team'}])
       expect(() => decodePortablePlanPages(remoteRoot, pages, {...scope, project: 'project'})).toThrowError(
         expect.objectContaining({code: 'portable-plan-scope'}),
       );
@@ -171,6 +171,9 @@ describe('portable plan admission', () => {
     expect(identity).toBe(h('github.com/owner/share'));
     for (const spelling of ['https://github.com/Owner/Share', 'https://user:secret@github.com/Owner/Share.git/'])
       expect(portablePlanRemoteIdentity(spelling)).toBe(identity);
+    // An empty remote or one that keeps `@` (a possible credential) has no identity.
+    for (const unusable of ['', '  ', '/srv/share@token.git'])
+      expect(portablePlanRemoteIdentity(unusable)).toBeUndefined();
   });
 
   it('rejects oversized pages without inspecting their content', () => {

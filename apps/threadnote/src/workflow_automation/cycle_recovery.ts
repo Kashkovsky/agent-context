@@ -18,8 +18,8 @@ const readGit = (repo: string, args: readonly string[]) =>
 
 /**
  * Historical objects are verified without resolving the mutable comparison label. A reviewable snapshot must also stay in
- * the history of HEAD: HEAD may move forward or detach at the snapshot, but a rewrite under it (a rebase) needs rebase
- * recovery or a requalified snapshot first, and a review recorded then would leave neither path open.
+ * the history of HEAD: HEAD may move forward or detach at the snapshot, but after an amend, reset, rebase or branch
+ * switch the review waits for a return to its branch, rebase recovery or a requalified snapshot.
  */
 export const verifyNativeCycleSnapshotEvidence = Effect.fn('workflowAutomation.verifySnapshotEvidence')(function* (
   repo: string,
@@ -60,7 +60,8 @@ export const verifyNativeCycleSnapshotEvidence = Effect.fn('workflowAutomation.v
   )
     return yield* WorkflowAutomationError.make({
       code: 'source-drift',
-      message: 'The branch history changed under this snapshot. Recover the rebase or requalify the snapshot first.',
+      message:
+        'The reviewed commit is no longer in the current branch history. Return to its branch, or recover or requalify the snapshot.',
     });
 });
 

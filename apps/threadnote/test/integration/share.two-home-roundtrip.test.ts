@@ -312,7 +312,7 @@ describe('share two-home round trip', () => {
       runEffect(
         readPortablePlanPayload(
           subscriber.config,
-          encodePortablePlanRef({...pin, remote: portablePlanRemoteIdentity('example.com/other-share')}),
+          encodePortablePlanRef({...pin, remote: portablePlanRemoteIdentity('example.com/other-share')!}),
           'threadnote',
         ),
       ),

@@ -116,9 +116,13 @@ export type PortablePlanRef = typeof PortablePlanRefSchema.Type;
 /** The share scope that a recipient must match: a v1 team label or a v2 remote identity. */
 export type PortablePlanScope = {readonly team: string} | {readonly remote: string};
 
-/** Hash of the case-insensitive normalized remote, without credentials or a `.git` suffix. */
-export function portablePlanRemoteIdentity(remote: string): string {
-  return sha256HexSync(pipe(normalizeGitRemoteUrl(remote), EffectString.toLowerCase));
+/**
+ * Hash of the case-insensitive normalized remote, without credentials or a `.git` suffix. Undefined for an empty remote
+ * or one that still holds `@`, which a normalized remote never keeps and which could be a credential.
+ */
+export function portablePlanRemoteIdentity(remote: string): string | undefined {
+  const normalized = pipe(normalizeGitRemoteUrl(remote), EffectString.toLowerCase);
+  return normalized === '' || EffectString.includes('@')(normalized) ? undefined : sha256HexSync(normalized);
 }
 
 /** undefined: not an authoring artifact; null: an authoring root or job, which no recipient can read. */
@@ -425,14 +429,11 @@ export const publishPortablePlanPayload = Effect.fn('workflowAutomation.publishP
   const {payload} = decodePortablePlanPayload(input);
   const team = yield* resolveTeam(config, teamName);
   assertShareTeamWritable(team, 'publish portable plans');
-  if (normalizeGitRemoteUrl(team.config.remote) === '')
-    return yield* fail('portable-plan-scope', 'The shared team has no usable remote identity.');
   const remote = portablePlanRemoteIdentity(team.config.remote);
+  if (remote === undefined) return yield* fail('portable-plan-scope', 'The shared team has no usable remote identity.');
   const pages = encodePortablePlanPages(payload);
   const payloadHash = sha256HexSync(stableJson(payload));
   const sharedPlanRef = encodePortablePlanRef({version: 2, remote, project: payload.project, payloadHash});
-  if (sharedPlanRef.length > MAX_REF_LENGTH)
-    return yield* fail('portable-plan-oversized', 'The portable plan reference is too long.');
   const privacy = applyScrubber(stableJson(payload), {redact: false});
   if (privacy.blocker || privacy.redactions.length)
     return yield* fail('portable-plan-private', 'The plan contains material that cannot be shared.');

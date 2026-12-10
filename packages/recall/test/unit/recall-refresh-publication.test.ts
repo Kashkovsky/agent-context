@@ -36,6 +36,7 @@ import {
   readRecallIndexData,
   recallIndexDatabaseFilename,
   recallIndexStatus,
+  RECALL_NOT_INITIALIZED_REASON,
   expireRecallIndexValidation,
   withRecallIdentityAdmission,
   type RecallIndexProgress,
@@ -988,7 +989,7 @@ effectIt.effect(
       // A first lexical build creates the schema before it writes initialized=true; a second process sees that state.
       const {databasePath} = yield* recallIndexStatus(f.config);
       yield* useDatabase(databasePath, db => db.query("DELETE FROM metadata WHERE key = 'initialized'").run());
-      expect((yield* recallIndexStatus(f.config)).reason).toBe('not initialized; run `threadnote repair`');
+      expect((yield* recallIndexStatus(f.config)).reason).toBe(RECALL_NOT_INITIALIZED_REASON);
       yield* f.write(1, 'alpha written before initialization');
       const outcome = yield* refreshRecallDerivedIndexesAfterCanonicalMutation(f.config, [
         'threadnote://user/me/memories/durable/1.md',
