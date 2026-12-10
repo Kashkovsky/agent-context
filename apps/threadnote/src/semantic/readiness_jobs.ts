@@ -532,7 +532,7 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
                                   ? {initializationFailureCode}
                                   : {}),
                                 ...(preparationFault ? preparationFailureFields(preparationFault) : {}),
-                                // Pinned provider inputs fail verification without a code; doctor names the cause and fix.
+                                // Doctor verifies the pinned provider inputs and names the cause and fix.
                                 ...(job.progress.stage === 'verifying-inputs' && preparationFault?.code !== 'capacity'
                                   ? {failureNextStep: 'semantic-doctor' as const}
                                   : {}),

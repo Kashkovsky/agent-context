@@ -100,7 +100,7 @@ export const SemanticReadinessProgress = Schema.Struct({
   initializationFailureCode: Schema.optionalKey(LspFault.fields.code),
   preparationFailureCode: Schema.optionalKey(LspFault.fields.code),
   preparationDiagnostic: Schema.optionalKey(PreparationDiagnostic),
-  /** A failure at input verification names the check an agent runs next, with or without a fault code. */
+  /** A non-capacity failure at input verification names the check an agent runs next. */
   failureNextStep: Schema.optionalKey(Schema.Literal('semantic-doctor')),
   untrackedContent: Schema.optionalKey(UntrackedContentNote),
 });
