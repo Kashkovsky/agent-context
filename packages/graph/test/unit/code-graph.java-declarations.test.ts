@@ -110,6 +110,9 @@ effectIt.layer(TreeSitterRuntime.layer.pipe(Layer.provideMerge(citationPlatformL
               'public class Service implements Runnable {',
               '  @Override',
               '  public void run() {}',
+              '  @Deprecated',
+              '  // Kept for old callers.',
+              '  public void stop() {}',
               '}',
               '',
             ],
@@ -142,10 +145,9 @@ effectIt.layer(TreeSitterRuntime.layer.pipe(Layer.provideMerge(citationPlatformL
       expect(symbol(java.symbols, 'com.acme.Service').signature).toBe('public class Service implements Runnable');
       const run = symbol(java.symbols, 'com.acme.Service.run');
       expect(run.signature).toBe('public void run()');
-      // The method identity still hashes the raw first line, so IDs from earlier indexes do not change.
-      const discriminator = `0:${EffectString.slice(0, 12)(sha256HexSync('@Override'))}`;
-      const rawIdentity = `symbol-v2\nsrc/com/acme/Service.java\njava\nmethod\ncom.acme.Service.run\n${discriminator}`;
-      expect(run.id).toBe(`cgs_${EffectString.slice(0, 32)(sha256HexSync(rawIdentity))}`);
+      // The ID that the extractor gave before this change: identity still hashes the raw first line.
+      expect(run.id).toBe('cgs_618352c7078af7c044475469bdf8a020');
+      expect(symbol(java.symbols, 'com.acme.Service.stop').signature).toBe('public void stop()');
       expect(symbol(kotlin.symbols, 'com.acme.ProjectRootPersistentStateComponent').signature).toBe(
         'class ProjectRootPersistentStateComponent : Base()',
       );

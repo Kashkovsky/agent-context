@@ -294,7 +294,7 @@ function materializeDeclarations(
     const arity = declarationArity(declaration.node, declaration.kind);
     // Identity keeps the raw declaration text so existing symbol IDs do not change.
     const identitySignature = boundedSignature(declaration.node.text);
-    const signature = boundedSignature(withoutLeadingAnnotations(declaration.node.text));
+    const signature = boundedSignature(declarationHeaderText(declaration.node));
     const lookupKeys = definition.lookupKeysForSymbol({
       arity,
       kind: declaration.kind,
@@ -608,48 +608,30 @@ function boundedSignature(value: string): string {
   return Effect2.pipe(value.split(/[{\n]/, 1)[0] ?? '', EffectString.trim, EffectString.slice(0, 300));
 }
 
-const ANNOTATION_SCAN_LIMIT = 2_000;
-const ANNOTATION_HEAD = /^(?:@(?!interface\b)[\w$.:]+|#?\[)/;
+const ANNOTATION_NODE_TYPE = /annotation|decorator|attribute/;
 
 /**
- * Removes leading annotations, decorators and attributes (`@Name(...)`, `[Attr]`, `#[Attr]`) so that the
- * signature starts at the declaration header. Returns the value unchanged if a bracket does not close in the
- * bounded prefix.
+ * Declaration text from the header on: leading annotation, decorator and attribute nodes, and comments after them, are
+ * skipped, also inside a leading modifier list. Declarations without such a prefix keep their full text.
  */
-function withoutLeadingAnnotations(value: string): string {
-  let index = 0;
-  for (;;) {
-    while (index < value.length && /\s/.test(value[index] ?? '')) index += 1;
-    const head = ANNOTATION_HEAD.exec(Effect2.pipe(value, EffectString.slice(index, index + ANNOTATION_SCAN_LIMIT)));
-    if (head === null)
-      return index === 0 || index >= value.length ? value : Effect2.pipe(value, EffectString.slice(index));
-    // A bracket head stops before its bracket, which the balanced scan below consumes.
-    index += Effect2.pipe(head[0], EffectString.startsWith('@')) ? head[0].length : head[0].length - 1;
-    while (index < value.length && value[index] === ' ') index += 1;
-    if (value[index] === '(' || value[index] === '[') {
-      const close = balancedBracketEnd(value, index);
-      if (close === undefined) return value;
-      index = close;
-    }
-  }
+function declarationHeaderText(node: Node): string {
+  const start = headerStart(node.children, false);
+  return start === undefined ? node.text : Effect2.pipe(node.text, EffectString.slice(start - node.startIndex));
 }
 
-/** Index after the bracket that closes the one at `open`, skipping quoted strings; undefined past the scan limit. */
-function balancedBracketEnd(value: string, open: number): number | undefined {
-  let depth = 0;
-  let quote: string | undefined;
-  const limit = Math.min(value.length, open + ANNOTATION_SCAN_LIMIT);
-  for (let index = open; index < limit; index += 1) {
-    const character = value[index];
-    if (quote !== undefined) {
-      if (character === '\\') index += 1;
-      else if (character === quote) quote = undefined;
-    } else if (character === '"' || character === "'" || character === '`') quote = character;
-    else if (character === '(' || character === '[') depth += 1;
-    else if (character === ')' || character === ']') {
-      depth -= 1;
-      if (depth === 0) return index + 1;
-    }
+/** Start index of the first header node, or undefined when no annotation precedes it or no header node remains. */
+function headerStart(nodes: readonly (Node | null)[], annotated: boolean): number | undefined {
+  let skipped = annotated;
+  for (const child of nodes) {
+    if (child === null) continue;
+    if (ANNOTATION_NODE_TYPE.test(child.type)) skipped = true;
+    else if (skipped && Effect2.pipe(child.type, EffectString.includes('comment'))) continue;
+    else if (child.type === 'modifiers' && child.childCount > 0) {
+      const nested = headerStart(child.children, skipped);
+      if (nested !== undefined) return nested;
+      skipped ||= EffectArray.some(child.children, item => item !== null && ANNOTATION_NODE_TYPE.test(item.type));
+      if (!skipped) return undefined;
+    } else return skipped ? child.startIndex : undefined;
   }
   return undefined;
 }
