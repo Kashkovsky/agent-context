@@ -280,6 +280,35 @@ describe('recall MCP response projection', () => {
     expect(projected.text).toContain('Untrusted external evidence');
   });
 
+  it('cuts an over-cap referenced-context notice only between complete memory URIs', () => {
+    const uris = Array.from(
+      {length: 3},
+      (_, index) => `memories/handoffs/active/threadnote/dev-cycle-experience-phase${index}-1bdd0a9e7c.md`,
+    );
+    const notice = EffectArray.join(
+      [
+        'Referenced read-only context (one-way pointers from surfaced memories):',
+        ...EffectArray.map(uris, uri => `- ${uri}`),
+      ],
+      '\n',
+    );
+    const result = projectRecallMcpResponse(logical([hit(1)], [notice]));
+    const line = EffectArray.findFirst(Effect.pipe(result.text, EffectString.split('\n')), text =>
+      Effect.pipe(text, EffectString.startsWith('Notice: Referenced read-only context')),
+    );
+    const rendered = EffectOption.getOrThrow(line);
+    expect(
+      new TextEncoder().encode(Effect.pipe(rendered, EffectString.slice('Notice: '.length))).byteLength,
+    ).toBeLessThanOrEqual(180);
+    expect(rendered).toMatch(/[^\s-] …$/u);
+    const pointers = EffectArray.map(
+      [...Effect.pipe(rendered, EffectString.matchAll(/memories\/\S+/gu))],
+      match => match[0],
+    );
+    expect(pointers.length).toBeGreaterThan(0);
+    for (const pointer of pointers) expect(uris).toContain(pointer);
+  });
+
   it('rejects budgets that cannot fit the required dual-channel envelope', () => {
     expect(() =>
       projectRecallMcpResponse(logical([]), {

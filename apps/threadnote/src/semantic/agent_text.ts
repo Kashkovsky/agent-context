@@ -164,7 +164,7 @@ export function formatSemanticReadiness(result: SemanticReadinessResult): string
   const lines = [
     `READINESS/1 ${progress.state} | stage ${progress.stage} | ${progress.elapsedMilliseconds} ms | cleanup ${progress.cleanup}`,
   ];
-  const code = progress.preparationFailureCode ?? progress.initializationFailureCode;
+  const code = progress.initializationFailureCode ?? progress.preparationFailureCode;
   if (progress.failureOrigin !== undefined)
     lines.push(
       `Failure: ${progress.failureOrigin}${code === undefined ? '' : ` (${code}: ${READINESS_FAILURE_HINTS[code] ?? 'provider fault'})`}`,
@@ -198,6 +198,10 @@ export function formatSemanticReadiness(result: SemanticReadinessResult): string
   if (progress.state === 'accepted' || progress.state === 'running' || progress.state === 'cancelling')
     lines.push('Next: call semantic_readiness {action:"status", callerCwd, job} until the state is final.');
   else if (progress.state === 'ready') lines.push('Next: call semantic_query for this file.');
+  else if (progress.failureNextStep === 'semantic-doctor')
+    lines.push(
+      'Next: the pinned provider inputs failed verification; run `threadnote semantic doctor` in the worktree root. It verifies the pins without a provider start and names the fix, for example `threadnote semantic setup --yes` after an update.',
+    );
   return EffectArray.join(lines, '\n');
 }
 

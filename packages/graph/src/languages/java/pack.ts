@@ -9,7 +9,7 @@ import {
 import {JAVA_GRAMMAR} from '../tree_sitter_assets.js';
 import {collectJavaNavigationFacts} from './navigation_facts.js';
 import type {CodeGraphLanguagePack} from '../types.js';
-import {jvmReferenceLookupTiers, jvmSymbolLookupKeys, parseJvmImport, parseJvmNamespace} from '../jvm/lookup.js';
+import {jvmReferenceLookupTiers, jvmSymbolLookupKeys, parseJvmImport, jvmNamespaceFromNode} from '../jvm/lookup.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 
@@ -53,7 +53,7 @@ const definition: TreeSitterLanguageDefinition = {
   lookupKeysForSymbol: jvmSymbolLookupKeys,
   lookupTiersForReference: jvmReferenceLookupTiers,
   metadataQuery: METADATA,
-  namespaceFromNode: node => parseJvmNamespace(node.text),
+  namespaceFromNode: jvmNamespaceFromNode,
   referenceQuery: REFERENCES,
   referenceTarget: (capture, node) => {
     if (capture === 'reference.import') return importTarget(node.text);
@@ -70,7 +70,7 @@ const definition: TreeSitterLanguageDefinition = {
 };
 
 const extractorVersion = sha256HexSync(
-  `tree-sitter-java-v3-interface-members-and-supertypes\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${JAVA_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
+  `tree-sitter-java-v4-package-name-leaves\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${JAVA_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
 );
 
 export const codeGraphLanguagePack: CodeGraphLanguagePack = {

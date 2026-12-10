@@ -766,16 +766,37 @@ function compactNotices(notices: readonly string[]): readonly string[] {
   }
   return EffectArray.map(
     candidates.sort((left, right) => left.priority - right.priority || left.index - right.index).slice(0, NOTICE_LIMIT),
-    candidate => truncateUtf8(candidate.notice, NOTICE_MAXIMUM_BYTES),
+    candidate => truncateNotice(candidate.notice),
   );
 }
 
 function noticePriority(notice: string): number {
   if (/\b(?:failed|unavailable|warning)\b/iu.test(notice)) return 0;
   if (Effect.pipe(notice, EffectString.startsWith('Memory hygiene hints:'))) return 1;
-  if (Effect.pipe(notice, EffectString.startsWith('Referenced context:'))) return 2;
+  if (Effect.pipe(notice, EffectString.startsWith('Referenced read-only context'))) return 2;
   if (Effect.pipe(notice, EffectString.startsWith('Auto-synced '))) return 3;
   return 4;
+}
+
+/**
+ * Cuts an over-cap notice at a whitespace boundary, so a pointer such as a memory URI is either complete or absent.
+ * A notice with no whitespace before the cap falls back to the character cut.
+ */
+function truncateNotice(notice: string): string {
+  if (new TextEncoder().encode(notice).byteLength <= NOTICE_MAXIMUM_BYTES) return notice;
+  // One byte of headroom keeps the space before the ellipsis inside the cap.
+  const cut = truncateUtf8(notice, NOTICE_MAXIMUM_BYTES - 1);
+  const prefix = Effect.pipe(cut, EffectString.slice(0, -1));
+  const next = Effect.pipe(notice, EffectString.slice(prefix.length, prefix.length + 1));
+  const boundary = /\s/u.test(next)
+    ? prefix.length
+    : Effect.pipe(
+        prefix,
+        EffectString.lastIndexOf(' '),
+        EffectOption.getOrElse(() => -1),
+      );
+  if (boundary <= 0) return cut;
+  return `${Effect.pipe(prefix, EffectString.slice(0, boundary), EffectString.replace(/[\s-]+$/u, ''))} …`;
 }
 
 function roundedConfidence(value: number): number {
