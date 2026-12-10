@@ -94,7 +94,7 @@ describe('native workflow naming corruption boundaries', () => {
           }),
         ),
       );
-      expect(family).toEqual({policyVersion: 1, slug: 'crowded-title', ordinal: 2});
+      expect(family).toEqual({title: 'Crowded Title', family: {policyVersion: 1, slug: 'crowded-title', ordinal: 2}});
     }).pipe(run),
   );
 
