@@ -321,8 +321,16 @@ export const recallReadyReadResponseSchema = Schema.Struct({
   workerMilliseconds: optional(Schema.Finite),
   /** Worker-measured time from process start to the start of its work. A number only. */
   workerBootMilliseconds: optional(Schema.Finite),
+  /** A session response repeats its request's sequence; a one-shot response omits it. */
+  sequence: optional(Schema.Int),
 });
 export type RecallReadyReadResponse = typeof recallReadyReadResponseSchema.Type;
+
+/** One request line of a worker session. Lines without a sequence are one-shot requests. */
+export const recallReadyReadSessionRequestSchema = Schema.Struct({
+  sequence: Schema.Int,
+  request: recallReadyReadRequestSchema,
+});
 
 /** Parent-side durations of one owned worker read. Numbers only; never part of the wire protocol. */
 export interface RecallReadyReadTiming {

@@ -33,6 +33,7 @@ import {
   recallIndexDatabaseFilename,
   readRecallMemoryIdentities,
   readRecallMemoryLinks,
+  makeRecallReadyWorkerScope,
   RecallReadyWorkerScope,
 } from '@threadnote/recall/index';
 import {
@@ -722,7 +723,7 @@ describe('ready lexical readers', () => {
       const outside = yield* read.pipe(Effect.provideService(CurrentTransformer, countMaps));
       expect(mapped).toBe(0);
       const inside = yield* read.pipe(
-        Effect.provideService(RecallReadyWorkerScope, {validatedSources: new Map()}),
+        Effect.provideService(RecallReadyWorkerScope, makeRecallReadyWorkerScope()),
         Effect.provideService(CurrentTransformer, countMaps),
       );
       // Both reads (batch and exact) mapped the snapshot; the result must not depend on it.
@@ -736,7 +737,7 @@ describe('ready lexical readers', () => {
       const {fs, config, filename, uri} = yield* fixture;
       const memo = new Map();
       const read = readRecallIndexData(config, {includeInactive: false, query: 'alpha', eligibility}).pipe(
-        Effect.provideService(RecallReadyWorkerScope, {validatedSources: memo}),
+        Effect.provideService(RecallReadyWorkerScope, {...makeRecallReadyWorkerScope(), validatedSources: memo}),
       );
       expect(EffectArray.map((yield* read).candidates, candidate => candidate.uri)).toEqual([uri]);
       expect(memo.size).toBe(1);

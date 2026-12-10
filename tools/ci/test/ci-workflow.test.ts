@@ -853,6 +853,7 @@ it('partitions the complete serialized Windows inventory with four balanced shar
     'packages/integrations/test/dev-skills-catalog.test.ts',
     'apps/threadnote/test/integration/ready-read-native-boundary.test.ts',
     'packages/recall/test/unit/recall-read-policy.test.ts',
+    'packages/platform/test/unit/command-session.test.ts',
   ]);
 });
 

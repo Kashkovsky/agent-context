@@ -95,6 +95,7 @@ export const PRODUCTION_LOG_PHASES = [
   'recall.lexical-ranking.worker-io',
   'recall.lexical-ranking.worker-work',
   'recall.lexical-ranking.parent-decode',
+  'recall.ready-read.session-hold',
 ] as const;
 
 export type ProductionLogPhase = (typeof PRODUCTION_LOG_PHASES)[number];
@@ -420,6 +421,14 @@ export const recordReadyReadSubPhases = (
         yield* service.record('recall.lexical-ranking.parent-decode', timing.decodeMilliseconds);
       });
     }),
+  );
+
+/** Records how long one call held ready-read worker sessions, and so their standalone process leases. */
+export const recordReadyReadSessionHold = (milliseconds: number) =>
+  Effect.serviceOption(ProductionLogPhaseRecorder).pipe(
+    Effect.flatMap(recorder =>
+      Option.isSome(recorder) ? recorder.value.record('recall.ready-read.session-hold', milliseconds) : Effect.void,
+    ),
   );
 
 export const runProductionLogs = Effect.fn('productionLog.runProductionLogs')(function* (config: RuntimeConfig) {

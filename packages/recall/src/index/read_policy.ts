@@ -16,6 +16,7 @@ import * as SqlClient from 'effect/sql/SqlClient';
 import type {SqlError} from 'effect/sql/SqlError';
 import type {RecallEligibilityPolicy} from '../eligibility.js';
 import type {RecallCandidate} from '../rank.js';
+import {makeRecallLexicalTermCache, type RecallLexicalTermCache} from '../tokenize.js';
 
 // This private marker permits candidate selection, never returning an authorized result.
 const pendingExternalAuthorization = Symbol('recall.pendingExternalAuthorization');
@@ -59,13 +60,41 @@ export function recallSelectionDefersExternalAuthorization(policy: RecallEligibi
 /** Upper bound of the memory map that a ready lexical read may request. */
 export const RECALL_READY_READ_MMAP_LIMIT_BYTES = 1024 * 1024 * 1024;
 
-/** State that one ready-read worker request shares across its reads. */
+/** State that one ready-read worker shares across the reads of its requests. */
 export interface RecallReadyWorkerScopeShape {
   /**
-   * Live projections that this request already read and indexed, keyed by the lexical content generation, the URI
+   * Live projections that this worker already read and indexed, keyed by the lexical content generation, the URI
    * and the source file identity. Never a read result: each read still applies its own selection and fences.
    */
   readonly validatedSources: Map<string, RecallCandidate | undefined>;
+  /** Ranking terms this worker already tokenized; active only while the worker serves requests. */
+  readonly lexicalTerms: RecallLexicalTermCache;
+  /** The content generation each snapshot path last resolved to. */
+  readonly generations: Map<string, string>;
+}
+
+export function makeRecallReadyWorkerScope(): RecallReadyWorkerScopeShape {
+  return {validatedSources: new Map(), lexicalTerms: makeRecallLexicalTermCache(), generations: new Map()};
+}
+
+/**
+ * Record the content generation a ready read resolved for its snapshot. When a published pointer moved since an
+ * earlier read, drop every validated source, which belongs to an older generation. The ranking terms are dropped
+ * too, only to bound memory: tokenization is pure, so they stay correct across generations.
+ */
+export function observeRecallReadyGeneration(
+  scope: RecallReadyWorkerScopeShape,
+  databasePath: string,
+  generation: string,
+) {
+  const previous = scope.generations.get(databasePath);
+  if (previous !== undefined && previous !== generation) {
+    scope.validatedSources.clear();
+    scope.lexicalTerms.terms.clear();
+    scope.lexicalTerms.characters = 0;
+    scope.generations.clear();
+  }
+  scope.generations.set(databasePath, generation);
 }
 
 /**

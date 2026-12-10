@@ -1,5 +1,6 @@
 import {readLocalMemoryRecordsByUri} from '@threadnote/memory/local-path';
 import {serveRecallSections} from '@threadnote/recall/sections_read';
+import {activateRecallLexicalTermCache} from '@threadnote/recall/tokenize';
 import {retrieveRecallMemoryConnections} from '@threadnote/recall/memory/connections';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {recallResourceInvalidationLayer} from '@threadnote/recall/resource-invalidation';
@@ -16,6 +17,7 @@ import {
   Stdio,
   Stream,
 } from 'effect';
+import * as EffectString from 'effect/String';
 import {isJsonObject} from '@threadnote/platform/json';
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {cryptoLayer} from '@threadnote/platform/crypto';
@@ -32,12 +34,14 @@ import {
   readRecallMemoryLinks,
   recallIndexStatus,
   currentRecallCorpusGeneration,
+  makeRecallReadyWorkerScope,
   RecallReadyReadUnavailable,
   RecallReadyWorkerScope,
 } from '@threadnote/recall/index';
 import {
   recallReadyReadRequestSchema,
   recallReadyReadResponseSchema,
+  recallReadyReadSessionRequestSchema,
   RecallReadyReadBoundaryError,
   type RecallReadyReadObservation,
   type RecallReadyReadRequest,
@@ -274,63 +278,112 @@ export const serveRecallReadyRead = Effect.fn('recall.serveReadyRead')(function*
   } satisfies RecallReadyReadResponse;
 });
 
-const readRequest = Effect.gen(function* () {
+const decodeRequestLine = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Union([recallReadyReadSessionRequestSchema, recallReadyReadRequestSchema])),
+  {onExcessProperty: 'error'},
+);
+
+/** Bounded newline framing; a final unterminated line is the request of a one-shot parent. */
+const requestLines = Effect.gen(function* () {
   const stdio = yield* Stdio.Stdio;
   const encoder = new TextEncoder();
-  const state = yield* stdio.stdin.pipe(
+  let pending = '';
+  let pendingBytes = 0;
+  const line = (text: string) => {
+    pendingBytes += encoder.encode(text).byteLength;
+    if (pendingBytes > RECALL_READY_READ_INPUT_BYTES)
+      return Effect.fail(RecallReadyReadBoundaryError.make({reason: 'invalid-protocol'}));
+    pending += text;
+    return Effect.void;
+  };
+  return stdio.stdin.pipe(
     Stream.decodeText,
-    Stream.runFoldEffect(
-      () => ({chunks: [] as string[], bytes: 0}),
-      (state, chunk) => {
-        const bytes = state.bytes + encoder.encode(chunk).byteLength;
-        if (bytes > RECALL_READY_READ_INPUT_BYTES)
-          return Effect.fail(RecallReadyReadBoundaryError.make({reason: 'invalid-protocol'}));
-        state.chunks.push(chunk);
-        return Effect.succeed({chunks: state.chunks, bytes});
-      },
+    Stream.mapEffect(chunk =>
+      Effect.gen(function* () {
+        const parts = EffectString.split('\n')(chunk);
+        const last = parts.pop() ?? '';
+        const complete: string[] = [];
+        for (const part of parts) {
+          yield* line(part);
+          complete.push(pending);
+          pending = '';
+          pendingBytes = 0;
+        }
+        yield* line(last);
+        return complete;
+      }),
     ),
-  );
-  return yield* Schema.decodeEffect(Schema.fromJsonString(recallReadyReadRequestSchema), {onExcessProperty: 'error'})(
-    EffectArray.join(state.chunks, ''),
+    Stream.flatMap(lines => Stream.fromIterable(lines)),
+    Stream.concat(Stream.suspend(() => (pending.length === 0 ? Stream.empty : Stream.make(pending)))),
   );
 });
 
-/** Signal-transparent one-shot worker; the parent owns its process and every pipe. */
+const writeResponse = (response: RecallReadyReadResponse) =>
+  Effect.gen(function* () {
+    const encode = (value: RecallReadyReadResponse) => new TextEncoder().encode(`${JSON.stringify(value)}\n`);
+    const complete = encode(response);
+    // An oversize result stays bound to its request and names its reason instead of failing opaquely.
+    const bounded: RecallReadyReadResponse =
+      complete.byteLength <= RECALL_READY_READ_OUTPUT_BYTES
+        ? response
+        : {
+            protocol: response.protocol,
+            binding: response.binding,
+            operation: response.operation,
+            observations: [],
+            maintenanceRequested: response.maintenanceRequested,
+            ...(response.workerMilliseconds === undefined ? {} : {workerMilliseconds: response.workerMilliseconds}),
+            ...(response.workerBootMilliseconds === undefined
+              ? {}
+              : {workerBootMilliseconds: response.workerBootMilliseconds}),
+            ...(response.sequence === undefined ? {} : {sequence: response.sequence}),
+            outcome: 'failed',
+            failure: 'output-limit',
+          };
+    const bytes = bounded === response ? complete : encode(bounded);
+    yield* Schema.decodeEffect(recallReadyReadResponseSchema)(bounded);
+    const stdio = yield* Stdio.Stdio;
+    yield* Stream.run(Stream.make(bytes), stdio.stdout({endOnDone: false}));
+  });
+
+/**
+ * Signal-transparent worker; the parent owns its process and every pipe. A one-shot parent writes one request and
+ * closes stdin. A session parent writes one sequenced request line at a time and closes stdin when its call ends;
+ * the worker then exits. Session requests share mapped pages, validated sources and ranking terms, keyed by the
+ * content generation each read resolves, never a read result.
+ */
 export const recallReadyReadWorkerProgram = Effect.gen(function* () {
-  const request = yield* readRequest;
-  const workStartedAt = performance.now();
-  // One request is one pass: its reads share mapped pages and validated sources, never a read result.
-  const completed = yield* serveRecallReadyRead(request).pipe(
-    Effect.provideService(RecallReadyWorkerScope, {validatedSources: new Map()}),
+  const scope = makeRecallReadyWorkerScope();
+  let served = 0;
+  let oneShot = false;
+  const lines = yield* requestLines;
+  yield* Effect.acquireUseRelease(
+    Effect.sync(() => activateRecallLexicalTermCache(scope.lexicalTerms)),
+    () =>
+      Stream.runForEach(lines, line =>
+        Effect.gen(function* () {
+          // A one-shot request is the only request of its process.
+          if (oneShot) return yield* RecallReadyReadBoundaryError.make({reason: 'invalid-protocol'});
+          const decoded = yield* decodeRequestLine(line);
+          const sequence = 'sequence' in decoded ? decoded.sequence : undefined;
+          const request = 'sequence' in decoded ? decoded.request : decoded;
+          oneShot = sequence === undefined;
+          const workStartedAt = performance.now();
+          const completed = yield* serveRecallReadyRead(request).pipe(
+            Effect.provideService(RecallReadyWorkerScope, scope),
+          );
+          // Numbers only. performance.now() counts from process start, so at the first work start it is the boot
+          // time up to and including reading the request. A reused session worker boots nothing.
+          yield* writeResponse({
+            ...completed,
+            workerBootMilliseconds: served === 0 ? Math.round(workStartedAt * 1000) / 1000 : 0,
+            workerMilliseconds: Math.round((performance.now() - workStartedAt) * 1000) / 1000,
+            ...(sequence === undefined ? {} : {sequence}),
+          });
+          served += 1;
+        }),
+      ),
+    deactivate => Effect.sync(deactivate),
   );
-  // Numbers only. performance.now() counts from process start, so the value at work start is the worker's boot time
-  // up to and including reading the request. The parent derives the remaining overhead from the command duration.
-  const served: RecallReadyReadResponse = {
-    ...completed,
-    workerBootMilliseconds: Math.round(workStartedAt * 1000) / 1000,
-    workerMilliseconds: Math.round((performance.now() - workStartedAt) * 1000) / 1000,
-  };
-  const encode = (value: RecallReadyReadResponse) => new TextEncoder().encode(`${JSON.stringify(value)}\n`);
-  const complete = encode(served);
-  // An oversize result stays bound to its request and names its reason instead of failing opaquely.
-  const response: RecallReadyReadResponse =
-    complete.byteLength <= RECALL_READY_READ_OUTPUT_BYTES
-      ? served
-      : {
-          protocol: served.protocol,
-          binding: served.binding,
-          operation: served.operation,
-          observations: [],
-          maintenanceRequested: served.maintenanceRequested,
-          ...(served.workerMilliseconds === undefined ? {} : {workerMilliseconds: served.workerMilliseconds}),
-          ...(served.workerBootMilliseconds === undefined
-            ? {}
-            : {workerBootMilliseconds: served.workerBootMilliseconds}),
-          outcome: 'failed',
-          failure: 'output-limit',
-        };
-  const bytes = response === served ? complete : encode(response);
-  yield* Schema.decodeEffect(recallReadyReadResponseSchema)(response);
-  const stdio = yield* Stdio.Stdio;
-  yield* Stream.run(Stream.make(bytes), stdio.stdout({endOnDone: false}));
+  if (served === 0) return yield* RecallReadyReadBoundaryError.make({reason: 'invalid-protocol'});
 }).pipe(Effect.catchCause(() => Effect.fail(RecallReadyReadBoundaryError.make({reason: 'worker-failed'}))));

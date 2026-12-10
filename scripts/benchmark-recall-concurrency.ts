@@ -44,8 +44,13 @@ Options (each takes one value):
                              without the rebuild its ready reads find no compatible snapshot and measure no work.
                              Default: a temporary synthetic home that the script deletes itself.
   --documents <n>            Synthetic home only: lexical memory documents to create. Default ${DEFAULTS.documents}.
-  --binary <path>            Run the server from this compiled standalone binary (build it with 'bun run build',
-                             which writes dist/threadnote). Default: source mode, which is slower to start.
+  --binary <path>            Run the server from this compiled standalone binary. Build it with
+                             'bun run build:release': plain 'bun run build' omits dist/runtime/vector-reader, so
+                             semantic retrieval fails and refine passes do not run. Run the binary from its dist
+                             folder. Default: source mode, which is slower to start.
+  --sub-phases <check|ignore>
+                             'ignore' accepts a binary from an older checkout that logs no lexical sub-phases,
+                             for example a baseline. Its sub-phase columns are then zero. Default check.
   --singles <n>              Single-call samples, at least ${MINIMUM_SINGLES}. Default ${DEFAULTS.singles}.
   --rounds <n>               Rounds of concurrent calls, at least ${MINIMUM_ROUNDS}. Default ${DEFAULTS.rounds}.
   --concurrency <n>          Concurrent calls per round. Default ${DEFAULTS.concurrency}.
@@ -81,6 +86,7 @@ interface Options {
   readonly query: string;
   readonly rounds: number;
   readonly singles: number;
+  readonly subPhases: 'check' | 'ignore';
 }
 
 /** Reports unknown flags, missing values and invalid numbers as separate errors. */
@@ -93,6 +99,7 @@ function parseOptions(args: readonly string[]): Options {
   let documents: number = DEFAULTS.documents;
   let rounds: number = DEFAULTS.rounds;
   let singles: number = DEFAULTS.singles;
+  let subPhases: 'check' | 'ignore' = 'check';
   for (let index = 0; index < args.length; index += 2) {
     const flag = args[index];
     const value = args[index + 1];
@@ -105,6 +112,7 @@ function parseOptions(args: readonly string[]): Options {
       '--query',
       '--rounds',
       '--singles',
+      '--sub-phases',
     ];
     if (!known.includes(flag))
       throw ScriptError.make({message: `Unknown flag ${flag}. Use --help to list the options.`});
@@ -141,11 +149,16 @@ function parseOptions(args: readonly string[]): Options {
       case '--singles':
         singles = integer();
         break;
+      case '--sub-phases':
+        if (value !== 'check' && value !== 'ignore')
+          throw ScriptError.make({message: '--sub-phases must be check or ignore.'});
+        subPhases = value;
+        break;
     }
   }
   if (singles < MINIMUM_SINGLES) throw ScriptError.make({message: `--singles must be at least ${MINIMUM_SINGLES}.`});
   if (rounds < MINIMUM_ROUNDS) throw ScriptError.make({message: `--rounds must be at least ${MINIMUM_ROUNDS}.`});
-  return {binary, callTimeoutMilliseconds, concurrency, documents, home, query, rounds, singles};
+  return {binary, callTimeoutMilliseconds, concurrency, documents, home, query, rounds, singles, subPhases};
 }
 
 /** Small deterministic generator; the corpus must be the same on every run. */
@@ -371,6 +384,7 @@ interface CallMetrics {
   readonly passes: number;
   readonly residual: number;
   readonly semanticRetrieval: number;
+  readonly sessionHold: number;
   readonly total: number;
   readonly work: number;
 }
@@ -390,6 +404,8 @@ function callMetrics(entry: FinishedEntry): CallMetrics {
     // The four sub-phases do not overlap; the residual is lexical-ranking time that no sub-phase explains.
     residual: lexicalRanking - boot - work - io - decode,
     semanticRetrieval: sumPhase(entry, 'recall.semantic-retrieval'),
+    // Time the call held ready-read worker sessions, and so their standalone process leases. Zero without sessions.
+    sessionHold: sumPhase(entry, 'recall.ready-read.session-hold'),
     total: entry.durationMilliseconds,
     work,
   };
@@ -422,6 +438,7 @@ function summarizeGroup(calls: readonly CallMetrics[]) {
     parentDecodeMs: pick(call => call.decode),
     unlabeledResidualMs: pick(call => call.residual),
     semanticRetrievalMs: pick(call => call.semanticRetrieval),
+    sessionHoldMs: pick(call => call.sessionHold),
   };
 }
 
@@ -570,10 +587,10 @@ const benchmarkRecallConcurrency = Effect.scoped(
       yield* markFailure();
       return;
     }
-    if (binary !== undefined && subPhasesMismatch(entries)) {
+    if (binary !== undefined && options.subPhases === 'check' && subPhasesMismatch(entries)) {
       yield* printJson({...header, complete: false, reason: 'sub-phase-mismatch'});
       yield* Console.error(
-        'The binary does not match this checkout: its lexical sub-phases differ from the expected set. Rebuild with bun run build.',
+        'The binary does not match this checkout: its lexical sub-phases differ from the expected set. Rebuild with bun run build:release.',
       );
       yield* markFailure();
       return;

@@ -8,9 +8,14 @@ import {fcEffectProp} from '@threadnote/testing/fast-check-property';
 import {formatMemoryDocument} from '@threadnote/memory/document';
 import {CommandExecutor, CommandSpawnFailed} from '@threadnote/platform/command';
 import {makeReadDeadline, ReadDeadlineContext, CallerReadCancellation} from '@threadnote/platform/read_deadline';
+import {SystemInfo} from '@threadnote/platform/system';
 import {RecallEmbeddingWakePort} from '@threadnote/recall/background/demand';
 import {loadRecallIndexData} from '@threadnote/recall/index';
-import {RecallReadyReadBoundary, recallReadyReadRequestSchema} from '@threadnote/recall/read_boundary';
+import {
+  RecallReadyReadBoundary,
+  recallReadyReadRequestSchema,
+  type RecallReadyReadRequest,
+} from '@threadnote/recall/read_boundary';
 import {ApplicationLayer} from '../../src/effect/runtime.js';
 import {EffectMcpServerRegistry} from '../../src/effect/ai/mcp.js';
 import {captureConsole} from '../../src/effect/console.js';
@@ -25,59 +30,52 @@ import {
 import {provideTestLayer} from '../helpers/effect-layer.js';
 
 const query = 'qz-caller-cancellation';
-const fixture = Effect.gen(function* () {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const home = yield* fs.makeTempDirectoryScoped({prefix: 'recall-caller-'});
-  const config = {
-    account: 'local',
-    user: 'tester',
-    agentId: 'test',
-    agentContextHome: home,
-    manifestPath: path.join(home, 'seed-manifest.yaml'),
-  };
-  yield* fs.writeFileString(config.manifestPath, 'version: 1\nprojects: []\n');
-  const filename = path.join(home, 'data/local/user/tester/memories/durable/alpha.md');
-  yield* fs.makeDirectory(path.dirname(filename), {recursive: true});
-  yield* fs.writeFileString(
-    filename,
-    formatMemoryDocument(
-      'MEMORY',
-      {
-        kind: 'durable',
-        status: 'active',
-        memoryId: 'tn_caller_alpha',
-        topic: query,
-        keywords: [query],
-        sourceAgentClient: 'test',
-        timestamp: '2026-11-05T00:00:00.000Z',
-      },
-      `${query} current canonical evidence.`,
-    ),
-  );
-  yield* loadRecallIndexData(config, {includeInactive: false});
-  const started = yield* Deferred.make<void>();
-  const release = yield* Deferred.make<void>();
-  const closingStarted = yield* Deferred.make<void>();
-  const closingRelease = yield* Deferred.make<void>();
-  let holdClosing = false;
-  const workerContext = (yield* Effect.context<Effect.Services<ReturnType<typeof serveRecallReadyRead>>>()).pipe(
-    Context.omit(RecallReadyReadBoundary, ReadDeadlineContext, ReadyRecallReadWorkerAdmission),
-  );
-  const parent = yield* CommandExecutor;
-  let finalized = 0;
-  const windows: number[] = [];
-  const commands = CommandExecutor.of({
-    ...parent,
-    execute: (executable, args, options) => {
-      if (!args.includes(RECALL_READY_READ_WORKER_ARGUMENT)) return parent.execute(executable, args, options);
-      return Effect.gen(function* () {
-        expect(args.at(-1)).toBe(RECALL_READY_READ_CALLER_CANCELLATION_ARGUMENT);
-        expect(options?.timeoutMs).toBe(0);
-        windows.push(options?.timeoutMs ?? -1);
-        const request = yield* Schema.decodeEffect(Schema.fromJsonString(recallReadyReadRequestSchema))(
-          new TextDecoder().decode(options?.input),
-        );
+/** One-shot reads are served in process; session reads go to real session workers behind the same gates. */
+const makeFixture = (sessions: boolean) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped({prefix: 'recall-caller-'});
+    const config = {
+      account: 'local',
+      user: 'tester',
+      agentId: 'test',
+      agentContextHome: home,
+      manifestPath: path.join(home, 'seed-manifest.yaml'),
+    };
+    yield* fs.writeFileString(config.manifestPath, 'version: 1\nprojects: []\n');
+    const filename = path.join(home, 'data/local/user/tester/memories/durable/alpha.md');
+    yield* fs.makeDirectory(path.dirname(filename), {recursive: true});
+    yield* fs.writeFileString(
+      filename,
+      formatMemoryDocument(
+        'MEMORY',
+        {
+          kind: 'durable',
+          status: 'active',
+          memoryId: 'tn_caller_alpha',
+          topic: query,
+          keywords: [query],
+          sourceAgentClient: 'test',
+          timestamp: '2026-11-05T00:00:00.000Z',
+        },
+        `${query} current canonical evidence.`,
+      ),
+    );
+    yield* loadRecallIndexData(config, {includeInactive: false});
+    const started = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const closingStarted = yield* Deferred.make<void>();
+    const closingRelease = yield* Deferred.make<void>();
+    let holdClosing = false;
+    const workerContext = (yield* Effect.context<Effect.Services<ReturnType<typeof serveRecallReadyRead>>>()).pipe(
+      Context.omit(RecallReadyReadBoundary, ReadDeadlineContext, ReadyRecallReadWorkerAdmission),
+    );
+    const parent = yield* CommandExecutor;
+    let finalized = 0;
+    const windows: number[] = [];
+    const gate = (request: RecallReadyReadRequest) =>
+      Effect.gen(function* () {
         if (request.operation === 'sections' && request.options.mode === 'baseline') {
           yield* Deferred.succeed(started, undefined);
           yield* Deferred.await(release).pipe(Effect.ensuring(Effect.sync(() => finalized++)));
@@ -86,51 +84,90 @@ const fixture = Effect.gen(function* () {
           yield* Deferred.succeed(closingStarted, undefined);
           yield* Deferred.await(closingRelease).pipe(Effect.ensuring(Effect.sync(() => finalized++)));
         }
-        const response = yield* serveRecallReadyRead(request).pipe(
-          Effect.setContext(workerContext),
-          Effect.provideService(CallerReadCancellation, true),
+      });
+    const workers: number[] = [];
+    const parentOpen = parent.openSession;
+    const commands = CommandExecutor.of({
+      ...parent,
+      openSession:
+        sessions && parentOpen !== undefined
+          ? (executable, args, options) =>
+              parentOpen(executable, args, options).pipe(
+                Effect.map(session => {
+                  workers.push(session.processId);
+                  return {
+                    ...session,
+                    request: (line: Uint8Array, bounds: {maxOutputBytes: number; timeoutMs: number}) =>
+                      Schema.decodeEffect(
+                        Schema.fromJsonString(
+                          Schema.Struct({sequence: Schema.Int, request: recallReadyReadRequestSchema}),
+                        ),
+                      )(new TextDecoder().decode(line)).pipe(
+                        Effect.orDie,
+                        Effect.flatMap(envelope => gate(envelope.request)),
+                        Effect.andThen(session.request(line, bounds)),
+                      ),
+                  };
+                }),
+              )
+          : undefined,
+      execute: (executable, args, options) => {
+        if (!args.includes(RECALL_READY_READ_WORKER_ARGUMENT)) return parent.execute(executable, args, options);
+        return Effect.gen(function* () {
+          expect(args.at(-1)).toBe(RECALL_READY_READ_CALLER_CANCELLATION_ARGUMENT);
+          expect(options?.timeoutMs).toBe(0);
+          windows.push(options?.timeoutMs ?? -1);
+          const request = yield* Schema.decodeEffect(Schema.fromJsonString(recallReadyReadRequestSchema))(
+            new TextDecoder().decode(options?.input),
+          );
+          yield* gate(request);
+          const response = yield* serveRecallReadyRead(request).pipe(
+            Effect.setContext(workerContext),
+            Effect.provideService(CallerReadCancellation, true),
+          );
+          return {exitCode: 0, stdout: JSON.stringify(response), stderr: ''};
+        }).pipe(
+          Effect.mapError(() =>
+            CommandSpawnFailed.make({
+              args: [],
+              executable: '<fixture>',
+              message: 'Fixture native read failed.',
+              cause: undefined,
+            }),
+          ),
         );
-        return {exitCode: 0, stdout: JSON.stringify(response), stderr: ''};
-      }).pipe(
-        Effect.mapError(() =>
-          CommandSpawnFailed.make({
-            args: [],
-            executable: '<fixture>',
-            message: 'Fixture native read failed.',
-            cause: undefined,
-          }),
-        ),
+      },
+    });
+    const invoke = (surface: 'cli' | 'mcp') => {
+      if (surface === 'cli')
+        return captureConsole(runRecall(config, {query, inferScope: false})).pipe(Effect.map(result => result.output));
+      const server = new EffectMcpServerRegistry();
+      registerSearchTool(server, config, 'recall_context', 'Recall.', {heartbeatMilliseconds: 100});
+      return server
+        .invokeTool('recall_context', {query, inferScope: false})
+        .pipe(Effect.map(result => JSON.stringify(result)));
+    };
+    const run = (surface: 'cli' | 'mcp') =>
+      invoke(surface).pipe(
+        Effect.provideService(CommandExecutor, commands),
+        Effect.provideService(ReadyRecallReadWorkerAdmission, {enabled: true}),
+        Effect.provideService(RecallEmbeddingWakePort, () => Effect.void),
       );
-    },
+    return {
+      started,
+      release,
+      closingStarted,
+      closingRelease,
+      holdClosing: () => {
+        holdClosing = true;
+      },
+      run,
+      windows,
+      workers,
+      finalized: () => finalized,
+    };
   });
-  const invoke = (surface: 'cli' | 'mcp') => {
-    if (surface === 'cli')
-      return captureConsole(runRecall(config, {query, inferScope: false})).pipe(Effect.map(result => result.output));
-    const server = new EffectMcpServerRegistry();
-    registerSearchTool(server, config, 'recall_context', 'Recall.', {heartbeatMilliseconds: 100});
-    return server
-      .invokeTool('recall_context', {query, inferScope: false})
-      .pipe(Effect.map(result => JSON.stringify(result)));
-  };
-  const run = (surface: 'cli' | 'mcp') =>
-    invoke(surface).pipe(
-      Effect.provideService(CommandExecutor, commands),
-      Effect.provideService(ReadyRecallReadWorkerAdmission, {enabled: true}),
-      Effect.provideService(RecallEmbeddingWakePort, () => Effect.void),
-    );
-  return {
-    started,
-    release,
-    closingStarted,
-    closingRelease,
-    holdClosing: () => {
-      holdClosing = true;
-    },
-    run,
-    windows,
-    finalized: () => finalized,
-  };
-});
+const fixture = makeFixture(false);
 
 for (const surface of ['cli', 'mcp'] as const) {
   effectIt.effect(`${surface} awaits baseline and closing proof beyond every former query cutoff`, () =>
@@ -193,6 +230,35 @@ for (const surface of ['cli', 'mcp'] as const) {
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 }
+
+for (const surface of ['cli', 'mcp'] as const)
+  effectIt.effect(
+    `${surface} caller cancellation ends the session worker during a read and between passes; a later call starts a fresh one`,
+    () =>
+      Effect.gen(function* () {
+        const f = yield* makeFixture(true);
+        const system = yield* SystemInfo;
+        const ended = () => EffectArray.every(f.workers, pid => !system.isProcessRunning(pid));
+        const duringRead = yield* f.run(surface).pipe(Effect.forkScoped);
+        yield* Deferred.await(f.started);
+        yield* Fiber.interrupt(duringRead);
+        expect(f.workers.length).toBeGreaterThan(0);
+        expect(ended()).toBe(true);
+        f.holdClosing();
+        yield* Deferred.succeed(f.release, undefined);
+        const betweenPasses = yield* f.run(surface).pipe(Effect.forkScoped);
+        yield* Deferred.await(f.closingStarted);
+        const opened = f.workers.length;
+        yield* Fiber.interrupt(betweenPasses);
+        expect(ended()).toBe(true);
+        yield* Deferred.succeed(f.closingRelease, undefined);
+        expect(yield* f.run(surface)).toContain('alpha.md');
+        expect(f.workers.length).toBeGreaterThan(opened);
+        expect(new Set(f.workers).size).toBe(f.workers.length);
+        expect(ended()).toBe(true);
+      }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
+    {timeout: 30000},
+  );
 
 fcEffectProp(
   effectIt,

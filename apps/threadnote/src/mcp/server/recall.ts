@@ -123,7 +123,11 @@ import {
   recallReadPhaseOutcome,
   mergeRecallOperationalWarnings,
 } from '@threadnote/recall/warning';
-import {recordReadyReadSubPhases, withProductionPhaseTiming} from '../../effect/production_log.js';
+import {
+  recordReadyReadSessionHold,
+  recordReadyReadSubPhases,
+  withProductionPhaseTiming,
+} from '../../effect/production_log.js';
 import {withAnonymousTelemetryPhase} from '../../effect/telemetry.js';
 import {recordRecallVectorRefreshAnonymousTelemetry} from '../../telemetry/recall_vector_refresh.js';
 import type {ApplyMemoryCandidateInput} from '../../memory/candidate_apply_contract.js';
@@ -1498,7 +1502,7 @@ function runRecallTool(
             : {}),
         };
       }),
-      {boundProgram: true, callerCancellation: true},
+      {boundProgram: true, callerCancellation: true, session: {onSessionHold: recordReadyReadSessionHold}},
     );
   });
 }

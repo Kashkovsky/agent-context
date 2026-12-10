@@ -34,7 +34,11 @@ import {withSharedRepositoryLock} from '../effect/share/lock.js';
 import {SystemInfo} from '@threadnote/platform/system';
 import {ResourceStore, type ResourceStoreMutation} from '@threadnote/store/resource-store';
 import {withAnonymousTelemetryPhase} from '../effect/telemetry.js';
-import {recordReadyReadSubPhases, withProductionPhaseTiming} from '../effect/production_log.js';
+import {
+  recordReadyReadSessionHold,
+  recordReadyReadSubPhases,
+  withProductionPhaseTiming,
+} from '../effect/production_log.js';
 import {withCodeAnchorFinalizationAnonymousTelemetry} from '../telemetry/code_anchor_finalization.js';
 import {recordRecallVectorRefreshAnonymousTelemetry} from '../telemetry/recall_vector_refresh.js';
 import {parseResourceId, resourceIdIsManagedMemoryNamespace} from '@threadnote/store/resource-id';
@@ -822,6 +826,7 @@ export const runRecall = (config: RuntimeConfig, options: RecallOptions) =>
     return yield* withReadyRecallReadBoundary(runRecallProgram(config, options), {
       boundProgram: true,
       callerCancellation: true,
+      session: {onSessionHold: recordReadyReadSessionHold},
     });
   });
 

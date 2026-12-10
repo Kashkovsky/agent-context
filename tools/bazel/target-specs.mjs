@@ -154,6 +154,7 @@ const createTargetSpecsWithSession = async (root, session) => {
     'apps/threadnote/test/unit/code-graph.maintenance-bounded.test.ts',
     'apps/threadnote/test/integration/ready-read-native-boundary.test.ts',
     'packages/recall/test/unit/recall-read-policy.test.ts',
+    'packages/platform/test/unit/command-session.test.ts',
   ];
   const rootManifest = JSON.parse(readSource('package.json'));
   const allNpm = EffectArray.filter(
