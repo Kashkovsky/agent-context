@@ -17,6 +17,9 @@ import {
   readRecallPublishedMetadataHint,
   readyRecallSelectionPolicy,
   useRecallDatabaseReadOnly,
+  observeRecallReadyGeneration,
+  RecallReadyWorkerScope,
+  RECALL_READY_READ_MMAP_LIMIT_BYTES,
   recallSelectionDefersExternalAuthorization,
   DEFAULT_RECALL_QUERY_RESULT_LIMIT as DEFAULT_QUERY_RESULT_LIMIT,
   MAX_READY_RECALL_SOURCE_CHECKS,
@@ -26,6 +29,7 @@ import {
   loadRecallMetadata,
   numericMetadata,
   chunkRecallValues,
+  coveringScopedRecallSelection,
 } from './index/read_policy.js';
 import {useRecallDatabase} from './index/database.js';
 export {withRecallDatabaseSession} from './index/database.js';
@@ -155,6 +159,8 @@ class RecallIndexOperationError extends Schema.TaggedError<
   cause: Schema.optionalKey(Schema.Defect()),
   message: Schema.String,
 }) {}
+
+export {makeRecallReadyWorkerScope, observeRecallReadyGeneration, RecallReadyWorkerScope} from './index/read_policy.js';
 
 /** Expected readiness gaps, distinct from unexpected storage or query failures. */
 export class RecallReadyReadUnavailable extends Schema.TaggedError<
@@ -397,10 +403,15 @@ const executeRecallIndexQuery = Effect.fn('recall.executeIndexQuery')(function* 
     const fs = yield* FileSystem.FileSystem;
     const pathService = yield* Path.Path;
     let readState: RecallReadyReadState | undefined;
+    let readyContentGeneration: string | undefined;
     const exactWindows: RecallReadyExactWindow[] = [];
     if (options.readyOnly) {
       yield* sql.unsafe('PRAGMA busy_timeout = 50');
       const metadata = yield* loadRecallMetadata(sql);
+      readyContentGeneration = metadata.get('content_generation');
+      const worker = yield* RecallReadyWorkerScope;
+      if (worker !== undefined && readyContentGeneration)
+        observeRecallReadyGeneration(worker, staleMarkerBasePath, readyContentGeneration);
       if (
         metadata.get('schema_version') !== String(RECALL_INDEX_DATABASE_VERSION) ||
         metadata.get('initialized') !== 'true' ||
@@ -509,16 +520,34 @@ const executeRecallIndexQuery = Effect.fn('recall.executeIndexQuery')(function* 
                   loadIdentityConflicts,
                   metadata.has('document_count') ? Number(metadata.get('document_count')) : undefined,
                 );
-              return 'selections' in effectiveOptions
-                ? yield* Effect.forEach(
-                    effectiveOptions.selections,
-                    selection =>
-                      selectData({...selection, includeInactive: effectiveOptions.includeInactive}).pipe(
-                        Effect.flatMap(filterData),
-                      ),
-                    {concurrency: 1},
-                  )
-                : yield* selectData(effectiveOptions).pipe(Effect.flatMap(filterData));
+              if (!('selections' in effectiveOptions))
+                return yield* selectData(effectiveOptions).pipe(Effect.flatMap(filterData));
+              const selections = effectiveOptions.selections;
+              const reads: {readonly data: RecallIndexData; readonly diagnostics?: RecallIndexQueryDiagnostics}[] = [];
+              for (const [index, selection] of selections.entries()) {
+                const covering = options.readyOnly
+                  ? yield* coveringScopedRecallSelection(sql, selections, index)
+                  : undefined;
+                if (covering !== undefined) {
+                  // Every indexed document is inside the scoped selection, so the global selection is the same read.
+                  const twin = reads[covering];
+                  if (twin.diagnostics !== undefined)
+                    yield* selection.onQueryDiagnostics?.({...twin.diagnostics, postingStatements: 0}) ?? Effect.void;
+                  reads.push(twin);
+                  continue;
+                }
+                let diagnostics: RecallIndexQueryDiagnostics | undefined;
+                const data = yield* selectData({
+                  ...selection,
+                  includeInactive: effectiveOptions.includeInactive,
+                  onQueryDiagnostics: value => {
+                    diagnostics = value;
+                    return selection.onQueryDiagnostics?.(value) ?? Effect.void;
+                  },
+                }).pipe(Effect.flatMap(filterData));
+                reads.push({data, diagnostics});
+              }
+              return EffectArray.map(reads, read => read.data);
             });
     if (options.readyOnly) {
       const validated = yield* validateRecallReadyResult(
@@ -528,6 +557,7 @@ const executeRecallIndexQuery = Effect.fn('recall.executeIndexQuery')(function* 
         result,
         decodeCandidateRow,
         exactWindows,
+        readyContentGeneration,
       );
       result = validated.result;
       if (validated.staleUris.length > 0 || selectorCanonicalMismatch || metadataStale) {
@@ -548,7 +578,14 @@ const executeRecallIndexQuery = Effect.fn('recall.executeIndexQuery')(function* 
   });
   const runQuery = (
     options.readyOnly
-      ? useRecallDatabaseReadOnly(databasePath, query)
+      ? Effect.gen(function* () {
+          const worker = yield* RecallReadyWorkerScope;
+          return yield* useRecallDatabaseReadOnly(
+            databasePath,
+            query,
+            worker === undefined ? {} : {mmapBytes: RECALL_READY_READ_MMAP_LIMIT_BYTES},
+          );
+        })
       : useRecallDatabase(databasePath, query, activation === undefined)
   ).pipe(
     Effect.onError(cause =>

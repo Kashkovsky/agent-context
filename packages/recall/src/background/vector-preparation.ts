@@ -59,6 +59,12 @@ export interface RecallVectorTarget {
   readonly alias_expected: number;
   readonly copied_chunks: number;
   readonly purging: 0 | 1;
+  /** Milliseconds the base copy took; 0 for a full walk or before the copy. */
+  readonly copy_ms: number;
+  /** Milliseconds of admitted batches completed before this step. */
+  readonly active_ms: number;
+  /** Wall-clock gaps between admitted batches, process downtime included. */
+  readonly admission_wait_ms: number;
 }
 /** A delta from a ready base over the changed URIs (extended to groups and identities), or a full walk. */
 export type RecallVectorBuildPlan =

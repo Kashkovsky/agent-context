@@ -57,6 +57,7 @@ export const stepRecallVectorPreparation = Effect.fn('recall.stepVectorPreparati
   config: RecallEmbeddingScope,
   manifest: LocalModelManifest,
   stillDesired: Effect.Effect<boolean, unknown, R>,
+  observeTarget?: (generation: string) => void,
 ) {
   if (manifest.role !== 'embedding' || !manifest.dimensions) return yield* preparationChanged();
   const verify = Effect.gen(function* () {
@@ -70,6 +71,7 @@ export const stepRecallVectorPreparation = Effect.fn('recall.stepVectorPreparati
   yield* verify;
   const source = yield* openRecallVectorPreparationSource(config);
   const target = yield* recallVectorTarget(config, manifest, source, planRecallVectorDelta(config, manifest, source));
+  observeTarget?.(target.generation);
   const job = recallVectorPreparationJobId(
     recallVectorPreparationIdentity(
       source.generation,
@@ -346,6 +348,9 @@ export const stepRecallVectorPreparation = Effect.fn('recall.stepVectorPreparati
       event: 'recall.vector-build',
       scope: 'active',
       ...activated.refresh,
+      copyMilliseconds: target.copy_ms,
+      activeMilliseconds: target.active_ms,
+      admissionWaitMilliseconds: target.admission_wait_ms,
     });
     return {state: 'pending' as const, phase: 'retire' as const, inferred: false, generation: target.generation};
   } else if (target.phase === 'retire') {
@@ -441,14 +446,51 @@ export const runRecallVectorPreparationBatch = Effect.fn('recall.prepareVectorBa
   stillDesired: Effect.Effect<boolean, unknown, R>,
 ) {
   const started = yield* Clock.monotonicTimeNanos;
-  let result = yield* stepRecallVectorPreparation(config, manifest, stillDesired);
+  const startedAtMillis = yield* Clock.currentTimeMillis;
+  let generation: string | undefined;
+  const observe = (observed: string) => {
+    generation = observed;
+  };
+  // Runs on success, failure and interruption, so a failed batch still counts its time. The time goes to the
+  // last target the batch observed; a target replaced within the batch gets the whole batch's time. A copy
+  // step is not bounded by the batch budget, so one batch can run longer than 250 ms.
+  const recordTiming = Effect.gen(function* () {
+    if (generation === undefined) return;
+    const target = generation;
+    const active = Math.max(0, Number(((yield* Clock.monotonicTimeNanos) - started) / 1_000_000n));
+    const endedAtMillis = yield* Clock.currentTimeMillis;
+    yield* withRecallVectorWrite(
+      config,
+      manifest,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE idle_recall_targets SET active_ms = active_ms + ${active},
+          admission_wait_ms = admission_wait_ms + CASE WHEN last_batch_end_ms IS NULL THEN 0
+            ELSE MAX(0, ${startedAtMillis} - last_batch_end_ms) END,
+          last_batch_end_ms = ${endedAtMillis} WHERE generation = ${target}`;
+      }),
+    );
+  }).pipe(Effect.ignore);
+  return yield* runRecallVectorPreparationSteps(config, manifest, stillDesired, started, observe).pipe(
+    Effect.ensuring(recordTiming),
+  );
+});
+
+const runRecallVectorPreparationSteps = Effect.fn('recall.prepareVectorSteps')(function* <R>(
+  config: RecallEmbeddingScope,
+  manifest: LocalModelManifest,
+  stillDesired: Effect.Effect<boolean, unknown, R>,
+  started: bigint,
+  observe: (generation: string) => void,
+) {
+  let result = yield* stepRecallVectorPreparation(config, manifest, stillDesired, observe);
   for (
     let step = 1;
     step < 32 && result.state !== 'current' && ['metadata', 'resolve', 'hydrate', 'retire'].includes(result.phase);
     step++
   ) {
     if ((yield* Clock.monotonicTimeNanos) - started >= 250_000_000n) break;
-    result = yield* stepRecallVectorPreparation(config, manifest, stillDesired);
+    result = yield* stepRecallVectorPreparation(config, manifest, stillDesired, observe);
   }
   const path = yield* Path.Path;
   const progress = yield* recallVectorStorage.read(

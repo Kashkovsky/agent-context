@@ -12,6 +12,10 @@ const RecallPhaseDiagnosticSchema = withRest(
       'recall.workspace-context',
       'recall.semantic-retrieval',
       'recall.lexical-ranking',
+      'recall.lexical-ranking.worker-boot',
+      'recall.lexical-ranking.worker-io',
+      'recall.lexical-ranking.worker-work',
+      'recall.lexical-ranking.parent-decode',
     ]),
     outcome: Schema.Literals(['success', 'unavailable', 'timed-out', 'interrupted', 'failure']),
     durationMilliseconds: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -47,7 +51,11 @@ export interface InstalledRecallDiagnostic {
       | 'recall.obsidian-sync'
       | 'recall.workspace-context'
       | 'recall.semantic-retrieval'
-      | 'recall.lexical-ranking';
+      | 'recall.lexical-ranking'
+      | 'recall.lexical-ranking.worker-boot'
+      | 'recall.lexical-ranking.worker-io'
+      | 'recall.lexical-ranking.worker-work'
+      | 'recall.lexical-ranking.parent-decode';
   }[];
 }
 

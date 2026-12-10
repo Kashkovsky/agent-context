@@ -1,4 +1,4 @@
-import {Array as EffectArray, Effect, FileSystem, Option, Path} from 'effect';
+import {Array as EffectArray, Clock, Effect, FileSystem, Option, Path} from 'effect';
 import * as SqlClient from 'effect/sql/SqlClient';
 import type {LocalModelManifest} from '@threadnote/inference/models/catalog';
 import {recallVectorStorage, vectorReadExpectation} from '../vector-index.js';
@@ -24,7 +24,6 @@ import {
 
 /** Largest changed set, after group and identity extension, that a delta build accepts. */
 export const RECALL_DELTA_BUILD_MAX_CHANGED = 1024;
-const COPY_PAGE_SIZE = 100;
 
 /**
  * Plans the next target: a delta from the served (else newest) ready generation that the masked read would
@@ -103,10 +102,13 @@ export const readRecallVectorDeltaUris = Effect.fn('recall.readVectorDeltaUris')
 });
 
 /**
- * One bounded page of base rows for unchanged memories: chunk rows first, then alias rows. Rows keep the
- * base `vector_id`; no vector blob or chunk text is copied. Copying precedes preparation, so the largest key
- * the target holds is the page cursor. A base that is gone, or a copy that ends off `copy_expected` or
- * `alias_expected`, resets the target to a full walk.
+ * The whole base copy in one write transaction: chunk rows, then alias rows, each by one `INSERT ... SELECT`
+ * for the memories outside the changed set. Rows keep the base `vector_id`; no vector blob or chunk text is
+ * copied, so the statement moves only small scope columns. Copying precedes preparation, so any row the target
+ * holds belongs to an earlier, paged copy of an older binary; it is replaced rather than extended. A base that
+ * is gone, or a copy that ends off `copy_expected` or `alias_expected`, resets the target to a full walk.
+ * Readers see none of this before promotion. The step is not bounded by the 250 ms batch budget, which is
+ * checked only between steps, so one copy step can exceed it.
  */
 export const copyRecallVectorDeltaRows = Effect.fn('recall.copyVectorDeltaRows')(function* (
   config: RecallEmbeddingScope,
@@ -124,32 +126,38 @@ export const copyRecallVectorDeltaRows = Effect.fn('recall.copyVectorDeltaRows')
       const sql = yield* SqlClient.SqlClient;
       yield* assertRecallVectorTarget(target);
       yield* source.fence;
+      // Started inside the transaction, so `copy_ms` excludes the writer lock wait.
+      const started = yield* Clock.monotonicTimeNanos;
       const ready = yield* sql`SELECT 1 FROM vector_generations WHERE generation = ${base} AND state = 'ready'`;
       if (ready.length !== 1) return yield* resetRecallVectorDeltaToFull(target.generation);
-      const [table, key, columns] =
-        stage === 'chunks'
-          ? (['vector_chunks', 'chunk_id', `${RECALL_CHUNK_SCOPE_COLUMNS},vector_id`] as const)
-          : (['vector_aliases', 'uri', 'uri,representative_uri'] as const);
-      const copied = yield* sql.unsafe(
-        `INSERT INTO ${table} (generation,${columns}) SELECT ?,${columns} FROM ${table}
-         WHERE generation = ? AND ${key} > COALESCE((SELECT MAX(${key}) FROM ${table} WHERE generation = ?), '')
-           AND uri NOT IN (SELECT uri FROM idle_recall_delta_uris WHERE generation = ?)
-         ORDER BY ${key} LIMIT ${COPY_PAGE_SIZE} RETURNING ${key}`,
-        [target.generation, base, target.generation, target.generation],
-      );
-      const finished = copied.length < COPY_PAGE_SIZE;
-      const copiedChunks = target.copied_chunks + (stage === 'chunks' ? copied.length : 0);
-      if (finished && stage === 'chunks' && copiedChunks !== target.copy_expected)
-        return yield* resetRecallVectorDeltaToFull(target.generation);
-      if (finished && stage === 'aliases') {
-        // Preparation has not written aliases yet, so every alias row of the target was copied.
-        const aliases = yield* sql<{readonly count: number}>`
-          SELECT COUNT(*) AS count FROM vector_aliases WHERE generation = ${target.generation}`;
-        if (aliases[0]?.count !== target.alias_expected) return yield* resetRecallVectorDeltaToFull(target.generation);
+      let copiedChunks = target.copied_chunks;
+      if (stage === 'chunks') {
+        yield* sql`DELETE FROM vector_chunks WHERE generation = ${target.generation}`;
+        yield* sql.unsafe(
+          `INSERT INTO vector_chunks (generation,${RECALL_CHUNK_SCOPE_COLUMNS},vector_id)
+           SELECT ?,${RECALL_CHUNK_SCOPE_COLUMNS},vector_id FROM vector_chunks
+           WHERE generation = ? AND uri NOT IN (SELECT uri FROM idle_recall_delta_uris WHERE generation = ?)`,
+          [target.generation, base, target.generation],
+        );
+        const chunks = yield* sql<{
+          readonly count: number;
+        }>`SELECT COUNT(*) AS count FROM vector_chunks WHERE generation = ${target.generation}`;
+        const counted = chunks[0]?.count;
+        if (counted !== target.copy_expected) return yield* resetRecallVectorDeltaToFull(target.generation);
+        copiedChunks = counted;
       }
-      const nextStage = !finished ? stage : stage === 'chunks' ? 'aliases' : 'done';
-      yield* sql`UPDATE idle_recall_targets SET copy_stage = ${nextStage}, copied_chunks = ${copiedChunks}
-        WHERE generation = ${target.generation}`;
+      yield* sql`DELETE FROM vector_aliases WHERE generation = ${target.generation}`;
+      yield* sql`INSERT INTO vector_aliases (generation,uri,representative_uri)
+        SELECT ${target.generation},uri,representative_uri FROM vector_aliases
+        WHERE generation = ${base} AND uri NOT IN (SELECT uri FROM idle_recall_delta_uris WHERE generation = ${target.generation})`;
+      // Preparation has not written aliases yet, so every alias row of the target was copied.
+      const aliases = yield* sql<{
+        readonly count: number;
+      }>`SELECT COUNT(*) AS count FROM vector_aliases WHERE generation = ${target.generation}`;
+      if (aliases[0]?.count !== target.alias_expected) return yield* resetRecallVectorDeltaToFull(target.generation);
+      const copyMilliseconds = Math.max(0, Number(((yield* Clock.monotonicTimeNanos) - started) / 1_000_000n));
+      yield* sql`UPDATE idle_recall_targets SET copy_stage = 'done', copied_chunks = ${copiedChunks},
+        copy_ms = ${copyMilliseconds} WHERE generation = ${target.generation}`;
     }),
   );
 });
