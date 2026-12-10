@@ -1,11 +1,15 @@
 import {it as effectIt} from '@effect/vitest';
-import {Effect, FileSystem, Path, Schema} from 'effect';
+import {Effect, FileSystem, Path, Schema, String as EffectString} from 'effect';
+import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
+import {sha256HexSync} from '@threadnote/platform/sha256';
+import {TEAM_MEMORY_FILE_CHECK_INTERVAL_MILLISECONDS} from '@threadnote/threadnote/team_memory_server/config';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {bearerTokenMatches} from '@threadnote/threadnote/team_memory_server/http';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {
   makeTeamMemoryFixture,
+  TEAM_MEMORY_FIXTURE_TOKEN,
   TEAM_MEMORY_IDENTITY_TOOL,
   teamMemoryJsonRpc,
   writeTeamMemoryFixtureConfig,
@@ -35,16 +39,24 @@ describe('team memory server HTTP surface', () => {
         expect((yield* fixture.request({path: '/metrics', token})).status).toBe(401);
       }
       expect((yield* fixture.request({path: '/unknown'})).status).toBe(404);
-      expect(bearerTokenMatches('bearer fixture', 'fixture')).toBe(true);
-      expect(bearerTokenMatches('Bearer fixturE', 'fixture')).toBe(false);
-      expect(bearerTokenMatches('Basic fixture', 'fixture')).toBe(false);
+      const digest = sha256HexSync('fixture');
+      expect(bearerTokenMatches('bearer fixture', digest)).toBe(true);
+      expect(bearerTokenMatches('Bearer fixturE', digest)).toBe(false);
+      expect(bearerTokenMatches('Basic fixture', digest)).toBe(false);
+      expect(bearerTokenMatches('Bearer fixture', undefined)).toBe(false);
+
+      const padded = yield* fixture.stateless('tools/list', {padding: EffectString.repeat(2048)('x')});
+      expect(padded.status).toBe(200);
+      const small = yield* makeTeamMemoryFixture({limits: {maxRequestBodyBytes: 1024}});
+      const refused = yield* small.stateless('tools/list', {padding: EffectString.repeat(2048)('x')});
+      expect(refused.status).toBe(413);
+      expect(JSON.parse(refused.body)).toMatchObject({failureCode: 'payload-too-large'});
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
-  effectIt.effect('resolves the gateway identity and reloads shares and the token when their files change', () =>
+  effectIt.effect('resolves the gateway identity and reloads shares when the config file changes', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
       const fixture = yield* makeTeamMemoryFixture();
       const callIdentity = (token?: string) =>
         Effect.gen(function* () {
@@ -83,19 +95,70 @@ describe('team memory server HTTP surface', () => {
       });
 
       yield* writeTeamMemoryFixtureConfig(fixture.configPath, ['docs', 'mobile', 'web-platform']);
+      yield* TestClock.adjust(TEAM_MEMORY_FILE_CHECK_INTERVAL_MILLISECONDS);
       expect(identityOf((yield* callIdentity()).body)).toMatchObject({
         allowedShares: ['docs', 'mobile', 'web-platform'],
       });
 
       // An invalid change keeps the last valid config instead of dropping shares.
       yield* fs.writeFileString(fixture.configPath, '{"version": 1, "shares": []');
+      yield* TestClock.adjust(TEAM_MEMORY_FILE_CHECK_INTERVAL_MILLISECONDS);
       expect(identityOf((yield* callIdentity()).body)).toMatchObject({
         allowedShares: ['docs', 'mobile', 'web-platform'],
       });
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
 
+  effectIt.effect('rotates to a new token without a restart', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const fixture = yield* makeTeamMemoryFixture();
+      expect((yield* fixture.request({path: '/metrics'})).status).toBe(200);
       yield* fs.writeFileString(path.join(fixture.directory, 'token'), 'rotated-gateway-token-value\n');
-      expect((yield* callIdentity()).status).toBe(401);
-      expect((yield* callIdentity('rotated-gateway-token-value')).status).toBe(200);
+      yield* TestClock.adjust(TEAM_MEMORY_FILE_CHECK_INTERVAL_MILLISECONDS);
+      expect((yield* fixture.request({path: '/metrics'})).status).toBe(401);
+      expect((yield* fixture.request({path: '/metrics', token: 'rotated-gateway-token-value'})).status).toBe(200);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('fails closed when the token file is revoked, until a valid token appears', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const fixture = yield* makeTeamMemoryFixture();
+      const tokenFile = path.join(fixture.directory, 'token');
+      const toolsList = fixture.stateless('tools/list');
+      expect((yield* toolsList).status).toBe(200);
+
+      for (const revoke of [fs.remove(tokenFile), fs.writeFileString(tokenFile, '  \n')]) {
+        yield* revoke;
+        yield* TestClock.adjust(TEAM_MEMORY_FILE_CHECK_INTERVAL_MILLISECONDS);
+        expect((yield* toolsList).status).toBe(401);
+        expect((yield* fixture.request({path: '/metrics'})).status).toBe(401);
+        const readiness = yield* fixture.request({path: '/readyz', token: null});
+        expect(readiness.status).toBe(503);
+        expect(JSON.parse(readiness.body)).toEqual({reason: 'token-unavailable', status: 'not-ready'});
+      }
+
+      yield* fs.writeFileString(tokenFile, `${TEAM_MEMORY_FIXTURE_TOKEN}\n`);
+      yield* TestClock.adjust(TEAM_MEMORY_FILE_CHECK_INTERVAL_MILLISECONDS);
+      expect((yield* toolsList).status).toBe(200);
+      expect((yield* fixture.request({path: '/readyz', token: null})).status).toBe(200);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('reports a bounded not-ready reason without paths or share names', () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeTeamMemoryFixture({
+        readiness: Effect.succeed({
+          detail: 'share mobile local root /srv/threadnote/shared/mobile is missing',
+          reason: 'share-root-missing',
+        }),
+      });
+      const readiness = yield* fixture.request({path: '/readyz', token: null});
+      expect(readiness.status).toBe(503);
+      expect(JSON.parse(readiness.body)).toEqual({reason: 'share-root-missing', status: 'not-ready'});
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

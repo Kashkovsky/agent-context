@@ -7,7 +7,7 @@ import {
   makeTeamMemoryConfigSource,
   type TeamMemoryLimits,
 } from '@threadnote/threadnote/team_memory_server/config';
-import {makeTeamMemoryHttpApp} from '@threadnote/threadnote/team_memory_server/http';
+import {makeTeamMemoryHttpApp, type TeamMemoryHttpAppOptions} from '@threadnote/threadnote/team_memory_server/http';
 
 export const TEAM_MEMORY_FIXTURE_TOKEN = 'fixture-gateway-token';
 export const TEAM_MEMORY_IDENTITY_TOOL = 'identity_fixture';
@@ -56,7 +56,7 @@ export const writeTeamMemoryFixtureConfig = Effect.fnUntraced(function* (
     JSON.stringify({
       bearerTokenFile: 'token',
       limits,
-      shares: EffectArray.map(shares, id => ({id, remote: `git@example.test:team/${id}.git`})),
+      shares: EffectArray.map(shares, id => ({id})),
       version: 1,
     }),
   );
@@ -66,6 +66,7 @@ export const writeTeamMemoryFixtureConfig = Effect.fnUntraced(function* (
 export const makeTeamMemoryFixture = Effect.fnUntraced(function* (
   options: {
     readonly limits?: Partial<TeamMemoryLimits>;
+    readonly readiness?: TeamMemoryHttpAppOptions['readiness'];
     readonly registerTools?: (server: EffectMcpServerAdapter) => void;
     readonly shares?: readonly string[];
   } = {},
@@ -82,6 +83,7 @@ export const makeTeamMemoryFixture = Effect.fnUntraced(function* (
     instructions: 'Team memory fixture.',
     limits: {...DEFAULT_TEAM_MEMORY_LIMITS, ...options.limits},
     name: 'threadnote',
+    ...(options.readiness === undefined ? {} : {readiness: options.readiness}),
     registerTools: options.registerTools ?? registerIdentityFixtureTool,
     version: '1.0.0',
   });

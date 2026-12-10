@@ -104,28 +104,40 @@ export interface TeamMemoryToolWrapperOptions {
 }
 
 /**
- * Bounds every team memory tool call: a deadline below the gateway limit, the recall queue for `recall_context`, the
- * server mode of the semantic gate, and the request metrics.
+ * Tools that write, or report a write, are never interrupted by the deadline. An interrupted write leaves its outcome
+ * unknown, and the `memory_write_status` contract tells a caller never to resubmit a pending or unknown write, so a
+ * retry hint would be unsafe. These calls run to completion; if the gateway gives up first, the caller checks
+ * `memory_write_status` or reads the memory.
+ */
+export const TEAM_MEMORY_UNBOUNDED_TOOLS: readonly string[] = ['remember_context', 'memory_write_status'];
+
+/**
+ * Bounds every team memory tool call: a deadline below the gateway limit for the read tools, the recall queue for
+ * `recall_context`, the server mode of the semantic gate, and the request metrics.
  */
 export function teamMemoryToolHandlerWrapper(options: TeamMemoryToolWrapperOptions): McpToolHandlerWrapper {
   return (name, handle) =>
     Effect.gen(function* () {
       const started = yield* Clock.currentTimeMillis;
       const serverHandle = Effect.provideService(handle, McpRecallSemanticGateMode, 'server');
-      // The deadline covers the queue wait too, so a queued recall still answers before the gateway limit.
-      const result = yield* (name === 'recall_context' ? options.recallGate.admit(serverHandle) : serverHandle).pipe(
-        Effect.timeoutOrElse({
-          duration: options.deadlineSeconds * 1000,
-          orElse: () =>
-            Effect.succeed(
-              teamMemoryRetryResult(
-                'deadline-exceeded',
-                `Threadnote team memory stopped ${name} at its ${options.deadlineSeconds}-second deadline.`,
-                TEAM_MEMORY_BUSY_RETRY_AFTER_SECONDS,
-              ),
-            ),
-        }),
-      );
+      const admitted = name === 'recall_context' ? options.recallGate.admit(serverHandle) : serverHandle;
+      // The deadline covers the queue wait too, so a queued recall still answers before the gateway limit. The
+      // interruption waits for uninterruptible cleanup in the handler, so a call can still end a little after it.
+      const result = yield* EffectArray.contains(TEAM_MEMORY_UNBOUNDED_TOOLS, name)
+        ? admitted
+        : admitted.pipe(
+            Effect.timeoutOrElse({
+              duration: options.deadlineSeconds * 1000,
+              orElse: () =>
+                Effect.succeed(
+                  teamMemoryRetryResult(
+                    'deadline-exceeded',
+                    `Threadnote team memory stopped ${name} at its ${options.deadlineSeconds}-second deadline.`,
+                    TEAM_MEMORY_BUSY_RETRY_AFTER_SECONDS,
+                  ),
+                ),
+            }),
+          );
       const seconds = ((yield* Clock.currentTimeMillis) - started) / 1000;
       yield* options.metrics.toolCall(name, resultClass(result), seconds);
       if (name === 'recall_context' && hasSemanticFallbackNotice(result)) yield* options.metrics.recallFallback;

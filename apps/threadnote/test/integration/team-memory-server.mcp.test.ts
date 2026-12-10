@@ -17,6 +17,7 @@ class RecallNotReady extends Schema.TaggedError<RecallNotReady, {readonly brand:
   content: Schema.String,
 }) {}
 
+const RECALL_ATTEMPTS = 10;
 const LISTENING = /listening on (http:\/\/127\.0\.0\.1:\d+\/mcp)/u;
 
 const memoryDocument = (share: string) =>
@@ -75,11 +76,22 @@ const makeTwoShareHome = Effect.fnUntraced(function* () {
   return {configPath: path.join(root, 'config.json'), home, manifestPath};
 });
 
-/** Starts `threadnote serve --http` on a free loopback port and returns its MCP URL. */
+const SHUTDOWN_GRACE_MILLISECONDS = 5_000;
+
+/** Reads a pipe to its end for the whole run, so a full pipe never blocks the server. */
+const drain = (stream: ReadableStream<Uint8Array>, output: {text: string}) =>
+  (async () => {
+    const decoder = new TextDecoder();
+    for await (const chunk of stream) output.text += decoder.decode(chunk, {stream: true});
+  })().catch(() => {});
+
+/** Starts `threadnote serve --http` on a free loopback port and returns its MCP URL and its captured stderr. */
 const startServer = Effect.fnUntraced(function* (fixture: {configPath: string; home: string; manifestPath: string}) {
-  const child = yield* Effect.acquireRelease(
-    Effect.sync(() =>
-      Bun.spawn(
+  const stderr = {text: ''};
+  const stdout = {text: ''};
+  yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      const child = Bun.spawn(
         [
           process.execPath,
           'apps/threadnote/src/standalone.ts',
@@ -105,29 +117,39 @@ const startServer = Effect.fnUntraced(function* (fixture: {configPath: string; h
           stderr: 'pipe',
           stdout: 'pipe',
         },
-      ),
-    ),
-    process =>
-      Effect.promise(() => {
-        process.kill();
-        return process.exited;
+      );
+      void drain(child.stderr, stderr);
+      void drain(child.stdout, stdout);
+      return child;
+    }),
+    // SIGTERM first; SIGKILL when the server has not exited within the grace period; then a bounded wait.
+    child =>
+      Effect.promise(async () => {
+        const exitedWithin = (milliseconds: number) =>
+          Promise.race([
+            child.exited.then(() => true),
+            new Promise<boolean>(resolve => setTimeout(() => resolve(false), milliseconds)),
+          ]);
+        child.kill('SIGTERM');
+        if (await exitedWithin(SHUTDOWN_GRACE_MILLISECONDS)) return;
+        child.kill('SIGKILL');
+        await exitedWithin(SHUTDOWN_GRACE_MILLISECONDS);
       }),
   );
-  return yield* Effect.promise(async () => {
-    const reader = child.stderr.getReader();
-    const decoder = new TextDecoder();
-    let output = '';
+  const url = yield* Effect.promise(async () => {
     for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) throw new Error(`threadnote serve exited before listening:\n${output}`);
-      output += decoder.decode(chunk.value);
-      const match = LISTENING.exec(output);
-      if (match?.[1]) {
-        reader.releaseLock();
-        return match[1];
-      }
+      const match = LISTENING.exec(stderr.text);
+      if (match?.[1]) return match[1];
+      await new Promise(resolve => setTimeout(resolve, 50));
     }
-  }).pipe(Effect.timeout(Duration.seconds(60)));
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: Duration.seconds(60),
+      orElse: () =>
+        Effect.die(new Error(`threadnote serve did not listen within 60 seconds:\n${stderr.text}\n${stdout.text}`)),
+    }),
+  );
+  return {stderr, url};
 });
 
 const resultUris = (result: McpSchema.CallToolResult): readonly string[] => {
@@ -147,7 +169,8 @@ describe('team memory server over MCP Streamable HTTP', () => {
     () =>
       Effect.gen(function* () {
         const fixture = yield* makeTwoShareHome();
-        const url = yield* startServer(fixture);
+        const server = yield* startServer(fixture);
+        const url = server.url;
 
         const unauthorized = yield* HttpClient.execute(
           HttpClientRequest.post(url).pipe(
@@ -163,7 +186,9 @@ describe('team memory server over MCP Streamable HTTP', () => {
           const tools = yield* client.listTools();
           expect(EffectArray.map(tools, tool => tool.name).sort()).toEqual([...TEAM_MEMORY_TOOL_NAMES].sort());
           const recall = Option.getOrThrow(EffectArray.findFirst(tools, tool => tool.name === 'recall_context'));
-          // Background synchronization may still settle; retry until both shares rank or the bound passes.
+          // Background synchronization may still settle; retry until both shares rank. The fixture selects no model,
+          // so the semantic step is skipped and each call answers quickly; there is no option to turn it off. A small
+          // bound keeps a broken recall from using the whole test timeout, and the failure names the last answer.
           const result = yield* client
             .callTool({
               arguments: {project: 'demo', query: 'cache eviction contract', responseFormat: 'dual'},
@@ -174,7 +199,14 @@ describe('team memory server over MCP Streamable HTTP', () => {
                 called => resultUris(called).length === SHARES.length,
                 called => RecallNotReady.make({content: JSON.stringify(called.content)}),
               ),
-              Effect.retry({schedule: Schedule.spaced(Duration.seconds(1)), times: 30}),
+              Effect.retry({schedule: Schedule.spaced(Duration.seconds(1)), times: RECALL_ATTEMPTS - 1}),
+              Effect.catchTag('RecallNotReady', error =>
+                Effect.die(
+                  new Error(
+                    `recall_context did not rank both shares after ${RECALL_ATTEMPTS} attempts. Last result: ${error.content}\nServer stderr:\n${server.stderr.text}`,
+                  ),
+                ),
+              ),
             );
           expect(result.isError).not.toBe(true);
           for (const share of SHARES)

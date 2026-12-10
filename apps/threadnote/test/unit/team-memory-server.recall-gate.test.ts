@@ -1,5 +1,5 @@
 import {it as effectIt} from '@effect/vitest';
-import {Clock, Deferred, Effect, Fiber} from 'effect';
+import {Deferred, Effect, Exit, Fiber} from 'effect';
 import {TestClock} from 'effect/testing';
 import {expect} from 'vitest';
 import {
@@ -9,6 +9,7 @@ import {
   RECALL_SEMANTIC_LEXICAL_FALLBACK_NOTICE,
 } from '@threadnote/recall/semantic_scores';
 import type {McpToolResult} from '@threadnote/threadnote/effect/ai/mcp';
+import {DEFAULT_TEAM_MEMORY_LIMITS} from '@threadnote/threadnote/team_memory_server/config';
 import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
 import {
   makeTeamMemoryRecallGate,
@@ -22,27 +23,64 @@ effectIt.layer(TestSystemInfoLayer)('team memory recall gate', it => {
   it.effect('with 16 recalls running and the queue full, one more recall is busy at once', () =>
     Effect.gen(function* () {
       const metrics = makeTeamMemoryMetrics();
-      const gate = yield* makeTeamMemoryRecallGate({concurrency: 16, queue: 4}, metrics.recallRejected);
+      const gate = yield* makeTeamMemoryRecallGate(
+        {concurrency: DEFAULT_TEAM_MEMORY_LIMITS.recallConcurrency, queue: DEFAULT_TEAM_MEMORY_LIMITS.recallQueue},
+        metrics.recallRejected,
+      );
       const wrap = teamMemoryToolHandlerWrapper({deadlineSeconds: 50, metrics, recallGate: gate});
       const release = yield* Deferred.make<void>();
-      const blocked = wrap('recall_context', Deferred.await(release).pipe(Effect.as(ok('ranked'))));
-      const running = yield* Effect.forEach(Array.from({length: 20}), () => Effect.forkChild(blocked));
-      yield* Effect.yieldNow;
-      expect(yield* gate.snapshot).toEqual({queued: 4, running: 16});
+      const allRunning = yield* Deferred.make<void>();
+      let started = 0;
+      const blocked = wrap(
+        'recall_context',
+        Effect.gen(function* () {
+          started += 1;
+          if (started === DEFAULT_TEAM_MEMORY_LIMITS.recallConcurrency) yield* Deferred.succeed(allRunning, undefined);
+          yield* Deferred.await(release);
+          return ok('ranked');
+        }),
+      );
+      // Each fiber starts at once and runs until it holds a permit or waits in the queue.
+      const fibers = yield* Effect.forEach(
+        Array.from({length: DEFAULT_TEAM_MEMORY_LIMITS.recallConcurrency + DEFAULT_TEAM_MEMORY_LIMITS.recallQueue}),
+        () => Effect.forkChild(blocked, {startImmediately: true}),
+      );
+      yield* Deferred.await(allRunning);
+      expect(yield* gate.snapshot).toEqual({queued: 16, running: 16});
 
-      const started = yield* Clock.currentTimeMillis;
-      const refused = yield* wrap('recall_context', Effect.succeed(ok('never runs')));
-      expect((yield* Clock.currentTimeMillis) - started).toBeLessThan(5_000);
+      // The refusal needs no time: it completes without any test clock advance.
+      const refusal = yield* Effect.forkChild(wrap('recall_context', Effect.succeed(ok('never runs'))));
+      yield* Effect.yieldNow;
+      const exit = refusal.pollUnsafe();
+      expect(exit !== undefined && Exit.isSuccess(exit)).toBe(true);
+      const refused = yield* Fiber.join(refusal);
       expect(refused).toMatchObject({isError: true, structuredContent: {failureCode: 'busy', retryAfterSeconds: 2}});
       expect(JSON.stringify(refused.content)).toContain('Retry after 2 seconds');
       // Other tools are not queued behind recall.
       expect(yield* wrap('read_context', Effect.succeed(ok('read')))).toEqual(ok('read'));
 
       yield* Deferred.succeed(release, undefined);
-      for (const fiber of running) expect(yield* Fiber.join(fiber)).toEqual(ok('ranked'));
+      for (const fiber of fibers) expect(yield* Fiber.join(fiber)).toEqual(ok('ranked'));
       expect(yield* gate.snapshot).toEqual({queued: 0, running: 0});
       const text = yield* metrics.scrape({recallQueued: 0, recallRunning: 0, sessions: 0});
       expect(text).toContain('threadnote_recall_rejected_total{reason="queue-full"} 1');
+    }),
+  );
+
+  it.effect('the deadline never interrupts a write with a retry hint', () =>
+    Effect.gen(function* () {
+      const wrap = teamMemoryToolHandlerWrapper({
+        deadlineSeconds: 50,
+        metrics: makeTeamMemoryMetrics(),
+        recallGate: yield* makeTeamMemoryRecallGate({concurrency: 1, queue: 1}),
+      });
+      const write = yield* Effect.forkChild(
+        wrap('remember_context', Effect.sleep(55_000).pipe(Effect.as(ok('stored')))),
+      );
+      const read = yield* Effect.forkChild(wrap('read_context', Effect.sleep(55_000).pipe(Effect.as(ok('read')))));
+      yield* TestClock.adjust(55_000);
+      expect(yield* Fiber.join(write)).toEqual(ok('stored'));
+      expect(yield* Fiber.join(read)).toMatchObject({structuredContent: {failureCode: 'deadline-exceeded'}});
     }),
   );
 

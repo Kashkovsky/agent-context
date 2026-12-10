@@ -1,4 +1,5 @@
-import {Clock, Effect, Option, type Scope, String as EffectString} from 'effect';
+import {ByteSize, Cause, Clock, Console, Effect, Option, Predicate, type Scope, String as EffectString} from 'effect';
+import * as HttpIncomingMessage from 'effect/http/HttpIncomingMessage';
 import * as HttpRouter from 'effect/http/HttpRouter';
 import * as HttpServerRequest from 'effect/http/HttpServerRequest';
 import * as HttpServerResponse from 'effect/http/HttpServerResponse';
@@ -6,7 +7,12 @@ import {constantTimeHexEqual} from '@threadnote/platform/hmac';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {SystemInfo} from '@threadnote/platform/system';
 import {EffectMcpServerAdapter} from '../effect/ai/mcp.js';
-import {teamMemoryRequestIdentity, type TeamMemoryConfigSource, type TeamMemoryLimits} from './config.js';
+import {
+  teamMemoryRequestIdentity,
+  type TeamMemoryConfigSource,
+  type TeamMemoryLimits,
+  type TeamMemoryNotReady,
+} from './config.js';
 import {makeTeamMemoryMetrics, type TeamMemoryMetrics, type TeamMemoryRoute} from './metrics.js';
 import {makeTeamMemoryRecallGate, teamMemoryToolHandlerWrapper, type TeamMemoryRecallGate} from './recall_gate.js';
 import {makeTeamMemorySessions, type TeamMemorySessions} from './sessions.js';
@@ -14,15 +20,20 @@ import {makeTeamMemorySessions, type TeamMemorySessions} from './sessions.js';
 export const TEAM_MEMORY_MCP_PATH = '/mcp';
 const INTERNAL_ORIGIN = 'http://team-memory.internal';
 const BEARER_PREFIX = 'bearer ';
+const MCP_SESSION_ID_HEADER = 'mcp-session-id';
+const MCP_PROTOCOL_VERSION_HEADER = 'mcp-protocol-version';
+/** The stateless revision: no session, so no initialize admission and no need to parse the body here. */
+const MCP_STATELESS_PROTOCOL_VERSION = '2026-07-28';
 
 export interface TeamMemoryHttpAppOptions {
   readonly configSource: TeamMemoryConfigSource;
   readonly instructions: string;
+  /** Read once at start; see the config source for why a later change needs a restart. */
   readonly limits: TeamMemoryLimits;
   readonly name: string;
   readonly productionLogHome?: string;
   /** Extra readiness checks for `/readyz`, for example that every configured share is registered. */
-  readonly readiness?: Effect.Effect<void, unknown>;
+  readonly readiness?: Effect.Effect<TeamMemoryNotReady | undefined, unknown>;
   readonly registerTools: (server: EffectMcpServerAdapter) => void;
   readonly version: string;
 }
@@ -41,13 +52,16 @@ export interface TeamMemoryHttpApp {
 const json = (body: unknown, status: number, headers?: Readonly<Record<string, string>>) =>
   HttpServerResponse.jsonUnsafe(body, {headers, status});
 
-/** Compares digests of equal length, so the time does not depend on where the tokens differ. */
-export function bearerTokenMatches(authorization: string | undefined, expected: string | undefined): boolean {
-  if (expected === undefined || authorization === undefined) return false;
+/**
+ * Compares the digest of the presented token with the expected digest. The digests have equal length, so the time
+ * does not depend on where the tokens differ. No expected digest refuses every request.
+ */
+export function bearerTokenMatches(authorization: string | undefined, expectedDigest: string | undefined): boolean {
+  if (expectedDigest === undefined || authorization === undefined) return false;
   if (EffectString.toLowerCase(EffectString.slice(0, BEARER_PREFIX.length)(authorization)) !== BEARER_PREFIX)
     return false;
   const presented = EffectString.trim(EffectString.slice(BEARER_PREFIX.length)(authorization));
-  return constantTimeHexEqual(sha256HexSync(presented), sha256HexSync(expected));
+  return constantTimeHexEqual(sha256HexSync(presented), expectedDigest);
 }
 
 /**
@@ -94,7 +108,10 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
       Effect.provideService(HttpServerRequest.HttpServerRequest, request),
       Effect.scoped,
       Effect.catchCause(cause =>
-        Effect.as(Effect.logError('Team memory MCP dispatch failed.', cause), json({error: 'internal-error'}, 500)),
+        Effect.as(
+          Effect.logError('Team memory MCP dispatch failed.', cause),
+          json({error: 'internal-error', failureCode: 'internal-error'}, 500),
+        ),
       ),
     );
   const terminate = (sessionId: string, protocolVersion: string | undefined) =>
@@ -118,16 +135,65 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
   );
 
   const authorized = (request: HttpServerRequest.HttpServerRequest) =>
-    Effect.map(options.configSource.bearerToken, expected =>
+    Effect.map(options.configSource.bearerTokenDigest, expected =>
       bearerTokenMatches(request.headers.authorization, expected),
     );
   const unauthorized = json({error: 'unauthorized'}, 401, {'www-authenticate': 'Bearer realm="threadnote"'});
 
+  // `/readyz` has no token, so its body carries only a bounded reason code; the detail, with paths and share names,
+  // goes to stderr once per change.
+  let loggedNotReady: string | undefined;
+  const notReady = (failure: TeamMemoryNotReady) =>
+    Effect.gen(function* () {
+      const line = `${failure.reason}: ${failure.detail}`;
+      if (line !== loggedNotReady) {
+        loggedNotReady = line;
+        yield* Console.error(`Threadnote team memory is not ready (${line}).`);
+      }
+      return json({reason: failure.reason, status: 'not-ready'}, 503);
+    });
   const ready = Effect.gen(function* () {
+    if ((yield* options.configSource.bearerTokenDigest) === undefined)
+      return yield* notReady({
+        detail: 'the bearer token file is missing, empty or unreadable',
+        reason: 'token-unavailable',
+      });
+    const failure = options.readiness ? yield* options.readiness : undefined;
+    if (failure !== undefined) return yield* notReady(failure);
+    loggedNotReady = undefined;
     const config = yield* options.configSource.current;
-    if (options.readiness) yield* options.readiness;
     return json({shares: config.shares.length, status: 'ready'}, 200);
-  }).pipe(Effect.catchCause(() => Effect.succeed(json({status: 'not-ready'}, 503))));
+  }).pipe(Effect.catchCause(cause => notReady({detail: Cause.pretty(cause), reason: 'readiness-check-failed'})));
+
+  const maxBodySize = ByteSize.bytes(options.limits.maxRequestBodyBytes);
+  const tooLarge = json({error: 'payload-too-large', failureCode: 'payload-too-large'}, 413);
+  const isBodyTooLarge = (error: unknown) =>
+    Predicate.isObject(error) &&
+    'reason' in error &&
+    Predicate.isObject(error.reason) &&
+    'reason' in error.reason &&
+    error.reason.reason === 'BodyTooLarge';
+
+  /**
+   * Reads the POST body under the size limit. The request caches the body, so the MCP layer reuses this read. The body
+   * is parsed only for a possible 2025 initialize: a request with a session or on the stateless revision is not one.
+   */
+  const admissionBody = (request: HttpServerRequest.HttpServerRequest) =>
+    Effect.gen(function* () {
+      if (request.method !== 'POST') return {body: undefined, tooLarge: false};
+      const read = yield* Effect.result(
+        Effect.provideService(request.text, HttpIncomingMessage.MaxBodySize, maxBodySize),
+      );
+      if (read._tag === 'Failure') return {body: undefined, tooLarge: isBodyTooLarge(read.failure)};
+      const mayInitialize =
+        request.headers[MCP_SESSION_ID_HEADER] === undefined &&
+        request.headers[MCP_PROTOCOL_VERSION_HEADER] !== MCP_STATELESS_PROTOCOL_VERSION;
+      if (!mayInitialize) return {body: undefined, tooLarge: false};
+      const parsed = yield* Effect.option(
+        Effect.try({catch: () => undefined, try: (): unknown => JSON.parse(read.success)}),
+      );
+      return {body: Option.getOrUndefined(parsed), tooLarge: false};
+    });
 
   const routeOf = (pathname: string): TeamMemoryRoute =>
     pathname === '/healthz' || pathname === '/readyz'
@@ -151,8 +217,12 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
           .pipe(Effect.provideContext(services));
         return HttpServerResponse.text(text, {contentType: 'text/plain; version=0.0.4; charset=utf-8'});
       }
-      const body = request.method === 'POST' ? Option.getOrUndefined(yield* Effect.option(request.json)) : undefined;
-      return yield* sessions.handle({body, headers: request.headers, method: request.method}, dispatch(request));
+      const admission = yield* admissionBody(request);
+      if (admission.tooLarge) return tooLarge;
+      return yield* sessions.handle(
+        {body: admission.body, headers: request.headers, method: request.method},
+        dispatch(request),
+      );
     });
 
   const handler = Effect.gen(function* () {

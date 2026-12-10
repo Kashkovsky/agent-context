@@ -1,5 +1,5 @@
 import {it as effectIt} from '@effect/vitest';
-import {Effect} from 'effect';
+import {Array as EffectArray, Effect, Order} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
@@ -72,6 +72,22 @@ describe('team memory server sessions', () => {
         headers: {'mcp-protocol-version': '2025-11-25', 'mcp-session-id': second.headers.get('mcp-session-id') ?? ''},
       });
       expect(secondCall.status).toBe(200);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('concurrent initializes never pass the cap', () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeTeamMemoryFixture({limits: {sessionCap: 2}});
+      const responses = yield* Effect.all(
+        Array.from({length: 5}, () => fixture.initialize()),
+        {concurrency: 'unbounded'},
+      );
+      const statuses = EffectArray.sort(
+        EffectArray.map(responses, response => response.status),
+        Order.Number,
+      );
+      expect(statuses).toEqual([200, 200, 503, 503, 503]);
+      expect(yield* fixture.app.sessions.count).toBe(2);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

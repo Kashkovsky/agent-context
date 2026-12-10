@@ -1,4 +1,4 @@
-import {Array as EffectArray, Console, Effect, FileSystem, Path, Schema} from 'effect';
+import {Console, Effect, FileSystem, Path, Schema} from 'effect';
 import {Command, Flag} from 'effect/cli';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import type {CliRuntimeRunner} from '../effect/cli_runtime_contract.js';
@@ -38,39 +38,50 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   if (!options.http)
     return yield* TeamMemoryServeError.make({message: 'threadnote serve supports only --http in this release.'});
   // Load the server stack only for this command, so other CLI commands do not pay for it.
-  const [{makeTeamMemoryConfigSource, teamMemoryScope}, {makeTeamMemoryHttpApp}, mcpServer, cloud, BunHttpServer] =
-    yield* Effect.promise(() =>
-      Promise.all([
-        import('./config.js'),
-        import('./http.js'),
-        import('../mcp/server/index.js'),
-        import('../cursor/cloud.js'),
-        import('@effect/platform-bun/BunHttpServer'),
-      ]),
-    );
+  const [
+    {makeTeamMemoryConfigSource, teamMemoryScope, teamMemoryShareReadiness},
+    {makeTeamMemoryHttpApp},
+    mcpServer,
+    {currentPackageVersion},
+    BunHttpServer,
+  ] = yield* Effect.promise(() =>
+    Promise.all([
+      import('./config.js'),
+      import('./http.js'),
+      import('../mcp/server/index.js'),
+      import('../utils.js'),
+      import('@effect/platform-bun/BunHttpServer'),
+    ]),
+  );
   const configSource = yield* makeTeamMemoryConfigSource(options.config);
   const platform = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
+  // Limits are read once here; a later change logs a warning and applies after a restart.
   const initial = yield* configSource.current;
-  if ((yield* configSource.bearerToken) === undefined)
-    yield* Console.error('Team memory bearer token file is missing or empty; every MCP request gets 401.');
+  if ((yield* configSource.bearerTokenDigest) === undefined)
+    yield* Console.error(
+      'Team memory bearer token file is missing, empty or unreadable; every MCP and metrics request gets 401 until a valid token appears.',
+    );
+  const readiness = Effect.flatMap(configSource.current, config => teamMemoryShareReadiness(runtime, config)).pipe(
+    Effect.provideContext(platform),
+  );
+  const startReadiness = yield* Effect.option(readiness);
+  if (startReadiness._tag === 'Some' && startReadiness.value !== undefined)
+    yield* Console.error(
+      `Team memory server is not ready (${startReadiness.value.reason}: ${startReadiness.value.detail}).`,
+    );
   const app = yield* makeTeamMemoryHttpApp({
     configSource,
     instructions: TEAM_MEMORY_SERVER_INSTRUCTIONS,
     limits: initial.limits,
     name: 'threadnote',
     productionLogHome: runtime.agentContextHome,
-    readiness: Effect.flatMap(configSource.current, config =>
-      cloud.assertCursorCloudMemoryTeamsReady(
-        runtime,
-        EffectArray.map(config.shares, share => share.id),
-      ),
-    ).pipe(Effect.provideContext(platform)),
+    readiness,
     registerTools: server =>
       mcpServer.registerTeamMemoryTools(server, runtime, {
         label: 'Team memory',
         resolve: () => Effect.map(configSource.current, config => teamMemoryScope(config, runtime.user)),
       }),
-    version: '1.0.0',
+    version: yield* currentPackageVersion().pipe(Effect.orElseSucceed(() => '0.0.0')),
   });
   yield* app.sessions.runSweeper;
   const server = yield* BunHttpServer.make({hostname: options.host, port: options.port, idleTimeout: 120});
