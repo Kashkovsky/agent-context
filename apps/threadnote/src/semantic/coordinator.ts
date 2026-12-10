@@ -1780,7 +1780,7 @@ export const ensureSemanticEndpoint = Effect.fn('semantic.ensureEndpoint')(funct
   const privateDirectory = yield* prepareSemanticEndpointDirectory(directory);
   const bootstrapFile = path.join(directory, 'host.json');
   const socket = path.join(directory, 'rpc.sock');
-  return yield* withSemanticEndpointLock(directory, privateDirectory, 'startup.lock', 15000, assertCurrentSync =>
+  return yield* withSemanticEndpointLock(directory, privateDirectory, 'startup.lock', 20000, assertCurrentSync =>
     Effect.gen(function* () {
       const fresh = Effect.gen(function* () {
         return {
@@ -1825,8 +1825,9 @@ export const ensureSemanticEndpoint = Effect.fn('semantic.ensureEndpoint')(funct
       const serialized = JSON.stringify(bootstrap);
       if (new TextEncoder().encode(serialized).length > 16 * 1024) return yield* LspFault.make({code: 'capacity'});
       // Holding the worker lease proves that no worker runs while the file changes; a worker reads it under that lease.
+      // The wait covers an accepted shutdown (1 s idle poll, 2 s graceful close, teardown); startup waiters outlast it.
       if (publish === 'replace')
-        yield* withSemanticEndpointLock(directory, privateDirectory, 'worker.lock', 2500, assertWorkerSync =>
+        yield* withSemanticEndpointLock(directory, privateDirectory, 'worker.lock', 6000, assertWorkerSync =>
           publishSemanticEndpointBootstrap(
             directory,
             privateDirectory,
