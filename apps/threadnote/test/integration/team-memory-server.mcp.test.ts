@@ -89,7 +89,7 @@ const drain = (stream: ReadableStream<Uint8Array>, output: {text: string}) =>
 const startServer = Effect.fnUntraced(function* (fixture: {configPath: string; home: string; manifestPath: string}) {
   const stderr = {text: ''};
   const stdout = {text: ''};
-  yield* Effect.acquireRelease(
+  const child = yield* Effect.acquireRelease(
     Effect.sync(() => {
       const child = Bun.spawn(
         [
@@ -136,11 +136,18 @@ const startServer = Effect.fnUntraced(function* (fixture: {configPath: string; h
         await exitedWithin(SHUTDOWN_GRACE_MILLISECONDS);
       }),
   );
-  const url = yield* Effect.promise(async () => {
+  // Polls with Effect, so the timeout interrupts the loop; a server that exits before it listens fails at once.
+  const url = yield* Effect.gen(function* () {
     for (;;) {
       const match = LISTENING.exec(stderr.text);
       if (match?.[1]) return match[1];
-      await new Promise(resolve => setTimeout(resolve, 50));
+      if (child.exitCode !== null)
+        return yield* Effect.die(
+          new Error(
+            `threadnote serve exited with code ${child.exitCode} before it listened:\n${stderr.text}\n${stdout.text}`,
+          ),
+        );
+      yield* Effect.sleep(Duration.millis(50));
     }
   }).pipe(
     Effect.timeoutOrElse({

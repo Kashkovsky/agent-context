@@ -172,7 +172,6 @@ interface TokenState {
   readonly checkedAt: number;
   readonly digest: string | undefined;
   readonly file: string;
-  readonly version: FileVersion | undefined;
 }
 
 /** Reads the server config at start, and again whenever the file changes, without a restart. */
@@ -196,21 +195,13 @@ export const makeTeamMemoryConfigSource = Effect.fnUntraced(function* (configPat
   // Fail closed: a missing, empty or unreadable token file means no request is authorized, and the server reads
   // the file again (rate limited) until a valid token appears. Only the digest of the token is kept.
   let token: TokenState | undefined;
+  // The file is tiny, so every rate limited check reads its content: a stat can miss a same-size rewrite that keeps
+  // the mtime.
   const readToken = (file: string, now: number) =>
     Effect.gen(function* () {
-      const info = yield* Effect.option(fs.stat(file));
-      if (Option.isNone(info)) return {checkedAt: now, digest: undefined, file, version: undefined};
-      const version = fileVersion(info.value);
-      if (
-        token !== undefined &&
-        token.file === file &&
-        token.digest !== undefined &&
-        sameVersion(token.version, version)
-      )
-        return {...token, checkedAt: now};
       const text = yield* Effect.option(fs.readFileString(file));
       const trimmed = Option.isSome(text) ? EffectString.trim(text.value) : '';
-      return {checkedAt: now, digest: trimmed.length === 0 ? undefined : sha256HexSync(trimmed), file, version};
+      return {checkedAt: now, digest: trimmed.length === 0 ? undefined : sha256HexSync(trimmed), file};
     });
   const bearerTokenDigest = Effect.gen(function* () {
     const file = (yield* current).bearerTokenFile;

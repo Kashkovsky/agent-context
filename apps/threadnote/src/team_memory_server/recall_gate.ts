@@ -104,12 +104,13 @@ export interface TeamMemoryToolWrapperOptions {
 }
 
 /**
- * Tools that write, or report a write, are never interrupted by the deadline. An interrupted write leaves its outcome
- * unknown, and the `memory_write_status` contract tells a caller never to resubmit a pending or unknown write, so a
- * retry hint would be unsafe. These calls run to completion; if the gateway gives up first, the caller checks
- * `memory_write_status` or reads the memory.
+ * `remember_context` is never stopped by the deadline. An interrupted write leaves its outcome unknown, and the
+ * `memory_write_status` contract tells a caller never to resubmit a pending or unknown write, so a retry hint would be
+ * unsafe. This only removes the deadline: a client abort or a gateway timeout can still interrupt the request fiber.
+ * Phase P3 (writer pipeline with fast receipts) makes writes durable. `memory_write_status` only reads, so it keeps
+ * the normal deadline.
  */
-export const TEAM_MEMORY_UNBOUNDED_TOOLS: readonly string[] = ['remember_context', 'memory_write_status'];
+const TEAM_MEMORY_UNBOUNDED_TOOLS: readonly string[] = ['remember_context'];
 
 /**
  * Bounds every team memory tool call: a deadline below the gateway limit for the read tools, the recall queue for

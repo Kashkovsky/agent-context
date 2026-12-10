@@ -67,7 +67,7 @@ effectIt.layer(TestSystemInfoLayer)('team memory recall gate', it => {
     }),
   );
 
-  it.effect('the deadline never interrupts a write with a retry hint', () =>
+  it.effect('the deadline never stops a write with a retry hint, but still bounds the write status read', () =>
     Effect.gen(function* () {
       const wrap = teamMemoryToolHandlerWrapper({
         deadlineSeconds: 50,
@@ -78,9 +78,13 @@ effectIt.layer(TestSystemInfoLayer)('team memory recall gate', it => {
         wrap('remember_context', Effect.sleep(55_000).pipe(Effect.as(ok('stored')))),
       );
       const read = yield* Effect.forkChild(wrap('read_context', Effect.sleep(55_000).pipe(Effect.as(ok('read')))));
+      const status = yield* Effect.forkChild(
+        wrap('memory_write_status', Effect.sleep(55_000).pipe(Effect.as(ok('status')))),
+      );
       yield* TestClock.adjust(55_000);
       expect(yield* Fiber.join(write)).toEqual(ok('stored'));
       expect(yield* Fiber.join(read)).toMatchObject({structuredContent: {failureCode: 'deadline-exceeded'}});
+      expect(yield* Fiber.join(status)).toMatchObject({structuredContent: {failureCode: 'deadline-exceeded'}});
     }),
   );
 

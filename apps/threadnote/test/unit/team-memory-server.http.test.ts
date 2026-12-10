@@ -1,5 +1,6 @@
 import {it as effectIt} from '@effect/vitest';
-import {Effect, FileSystem, Path, Schema, String as EffectString} from 'effect';
+import * as nodeFs from 'node:fs/promises';
+import {Effect, FileSystem, Option, Path, Schema, String as EffectString} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {sha256HexSync} from '@threadnote/platform/sha256';
@@ -119,6 +120,24 @@ describe('team memory server HTTP surface', () => {
       yield* TestClock.adjust(TEAM_MEMORY_FILE_CHECK_INTERVAL_MILLISECONDS);
       expect((yield* fixture.request({path: '/metrics'})).status).toBe(401);
       expect((yield* fixture.request({path: '/metrics', token: 'rotated-gateway-token-value'})).status).toBe(200);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('rotates to a same-size token written in place with the mtime held', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const fixture = yield* makeTeamMemoryFixture();
+      const tokenFile = path.join(fixture.directory, 'token');
+      expect((yield* fixture.request({path: '/metrics'})).status).toBe(200);
+      const before = yield* fs.stat(tokenFile);
+      const rotated = EffectString.repeat(TEAM_MEMORY_FIXTURE_TOKEN.length)('x');
+      yield* fs.writeFileString(tokenFile, `${rotated}\n`);
+      const mtime = Option.getOrThrow(before.mtime);
+      yield* Effect.promise(() => nodeFs.utimes(tokenFile, mtime, mtime));
+      yield* TestClock.adjust(TEAM_MEMORY_FILE_CHECK_INTERVAL_MILLISECONDS);
+      expect((yield* fixture.request({path: '/metrics'})).status).toBe(401);
+      expect((yield* fixture.request({path: '/metrics', token: rotated})).status).toBe(200);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 

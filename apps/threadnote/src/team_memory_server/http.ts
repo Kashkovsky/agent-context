@@ -1,6 +1,7 @@
-import {ByteSize, Cause, Clock, Console, Effect, Option, Predicate, type Scope, String as EffectString} from 'effect';
+import {ByteSize, Cause, Clock, Console, Effect, Option, type Scope, String as EffectString} from 'effect';
 import * as HttpIncomingMessage from 'effect/http/HttpIncomingMessage';
 import * as HttpRouter from 'effect/http/HttpRouter';
+import * as HttpServerError from 'effect/http/HttpServerError';
 import * as HttpServerRequest from 'effect/http/HttpServerRequest';
 import * as HttpServerResponse from 'effect/http/HttpServerResponse';
 import {constantTimeHexEqual} from '@threadnote/platform/hmac';
@@ -167,12 +168,8 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
 
   const maxBodySize = ByteSize.bytes(options.limits.maxRequestBodyBytes);
   const tooLarge = json({error: 'payload-too-large', failureCode: 'payload-too-large'}, 413);
-  const isBodyTooLarge = (error: unknown) =>
-    Predicate.isObject(error) &&
-    'reason' in error &&
-    Predicate.isObject(error.reason) &&
-    'reason' in error.reason &&
-    error.reason.reason === 'BodyTooLarge';
+  const isBodyTooLarge = (error: HttpServerError.HttpServerError) =>
+    error.reason._tag === 'RequestParseError' && error.reason.reason === 'BodyTooLarge';
 
   /**
    * Reads the POST body under the size limit. The request caches the body, so the MCP layer reuses this read. The body
