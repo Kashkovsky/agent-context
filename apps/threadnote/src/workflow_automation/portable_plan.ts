@@ -1,4 +1,4 @@
-import {Array as EffectArray, Option as EffectOption, Schema, pipe} from 'effect';
+import {Array as EffectArray, Option as EffectOption, Record as EffectRecord, Schema, pipe} from 'effect';
 import * as EffectString from 'effect/String';
 import {applyScrubber} from '@threadnote/platform/scrubber';
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
@@ -11,11 +11,13 @@ import {decodeAuthoringArtifact} from './authoring_artifacts.js';
 import {hasAuthoringTrailer} from './authoring_trailer.js';
 import type {ShareRuntime} from '../types.js';
 import {uriSegment} from '@threadnote/workspace/manifest';
+import {normalizeGitRemoteUrl} from '@threadnote/remote-memory/git/canonical_store';
 import {
   NATIVE_RESOURCE_BACKEND,
   assertShareTeamWritable,
   ensureSharedDirectoryChain,
   readMemoryContent,
+  readTeamsFile,
   resolveTeam,
   resourceExists,
   writeMemoryFile,
@@ -39,6 +41,8 @@ import {
 /** A shared plan is data. Its donor identifiers are never an execution capability. */
 const hash = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
 const scopeId = Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9._-]{0,127}$/u));
+/** Normalized share remote: the team identity that is the same on every machine. */
+const remoteId = Schema.String.check(Schema.isPattern(/^[^\s]{1,256}$/u));
 const reference = Schema.Struct({
   uri: Schema.String.check(Schema.isPattern(/^threadnote:\/\/[^\s]+$/u), Schema.isMaxLength(4096)),
   memoryId: Schema.String.check(Schema.isPattern(/^tn_[A-Za-z0-9_-]{1,128}$/u)),
@@ -74,25 +78,45 @@ export const PortablePlanPayloadSchema = Schema.Struct({
   }),
 });
 export type PortablePlanPayload = typeof PortablePlanPayloadSchema.Type;
-export const PortablePlanRootSchema = Schema.Struct({
-  format: Schema.Literal('threadnote-portable-plan-root'),
-  version: Schema.Literal(1),
-  project: scopeId,
-  team: scopeId,
-  payloadHash: hash,
-  pages: Schema.Array(Schema.Struct({reference, contentHash: hash})).check(
-    Schema.isMinLength(1),
-    Schema.isMaxLength(64),
-  ),
-});
+const rootPages = Schema.Array(Schema.Struct({reference, contentHash: hash})).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(64),
+);
+/**
+ * Root v1 binds the publisher's local team name. Root v2 binds the normalized
+ * share remote, because a local team name differs per machine and can be renamed.
+ */
+export const PortablePlanRootSchema = Schema.Union([
+  Schema.Struct({
+    format: Schema.Literal('threadnote-portable-plan-root'),
+    version: Schema.Literal(1),
+    project: scopeId,
+    team: scopeId,
+    payloadHash: hash,
+    pages: rootPages,
+  }),
+  Schema.Struct({
+    format: Schema.Literal('threadnote-portable-plan-root'),
+    version: Schema.Literal(2),
+    project: scopeId,
+    remote: remoteId,
+    payloadHash: hash,
+    pages: rootPages,
+  }),
+]);
 export type PortablePlanRoot = typeof PortablePlanRootSchema.Type;
-const PortablePlanRefSchema = Schema.Struct({
-  version: Schema.Literal(1),
-  team: scopeId,
-  project: scopeId,
-  payloadHash: hash,
-});
+const PortablePlanRefSchema = Schema.Union([
+  Schema.Struct({version: Schema.Literal(1), team: scopeId, project: scopeId, payloadHash: hash}),
+  Schema.Struct({version: Schema.Literal(2), remote: remoteId, project: scopeId, payloadHash: hash}),
+]);
 export type PortablePlanRef = typeof PortablePlanRefSchema.Type;
+/** The share scope that a recipient must match: a v1 team label or a v2 remote identity. */
+export type PortablePlanScope = {readonly team: string} | {readonly remote: string};
+
+/** Case-insensitive normalized remote, without credentials or a `.git` suffix. */
+export function portablePlanRemoteIdentity(remote: string): string {
+  return pipe(normalizeGitRemoteUrl(remote), EffectString.toLowerCase);
+}
 
 /** undefined: not an authoring artifact; null: an authoring root or job, which no recipient can read. */
 export function authoringDocumentKind(body: string) {
@@ -158,11 +182,14 @@ export const unshareableAuthoringMessage = (subject: string) =>
 const fail = (code: string, message: string) => WorkflowAutomationError.make({code, message});
 const MAX_PAYLOAD_BYTES = 1_250_000;
 const MAX_PAGE_BYTES = 24_000;
+/** The workflow start boundary bounds `sharedPlanRef` to 512 characters. */
+const MAX_REF_LENGTH = 512;
+const refPrefix = (version: PortablePlanRef['version']) => `portableplan-v${version}.`;
 const encoder = new TextEncoder();
 
 export function encodePortablePlanRef(value: PortablePlanRef): string {
   return (
-    'portableplan-v1.' +
+    refPrefix(value.version) +
     pipe(
       btoa(stableJson(value)),
       EffectString.replaceAll('+', '-'),
@@ -173,12 +200,15 @@ export function encodePortablePlanRef(value: PortablePlanRef): string {
 }
 
 export function decodePortablePlanRef(value: string): PortablePlanRef {
-  if (!pipe(value, EffectString.startsWith('portableplan-v1.')) || value.length > 512)
+  const prefix = EffectArray.findFirst([refPrefix(2), refPrefix(1)], candidate =>
+    pipe(value, EffectString.startsWith(candidate)),
+  );
+  if (EffectOption.isNone(prefix) || value.length > MAX_REF_LENGTH)
     throw fail('portable-plan-malformed', 'Provide a current portable plan reference.');
   try {
     const encoded = pipe(
       value,
-      EffectString.slice('portableplan-v1.'.length),
+      EffectString.slice(prefix.value.length),
       EffectString.replaceAll('-', '+'),
       EffectString.replaceAll('_', '/'),
     );
@@ -304,7 +334,7 @@ export function decodePortablePlanPayload(input: unknown): {
 export function decodePortablePlanPages(
   rootInput: unknown,
   pages: readonly {readonly reference: PortablePlanRoot['pages'][number]['reference']; readonly content: string}[],
-  expected: {readonly team: string; readonly project: string},
+  expected: PortablePlanScope & {readonly project: string},
 ) {
   let root: PortablePlanRoot;
   try {
@@ -312,7 +342,7 @@ export function decodePortablePlanPages(
   } catch {
     throw fail('portable-plan-malformed', 'The shared plan root is malformed.');
   }
-  if (root.team !== expected.team || root.project !== expected.project)
+  if (!rootMatchesScope(root, expected) || root.project !== expected.project)
     throw fail('portable-plan-scope', 'The shared plan belongs to another team or project.');
   if (pages.length !== root.pages.length) throw fail('portable-plan-missing', 'A shared plan page is missing.');
   let body = '';
@@ -339,6 +369,14 @@ export function decodePortablePlanPages(
   return decodePortablePlanPayload(parsed);
 }
 
+function rootMatchesScope(root: PortablePlanRoot, scope: PortablePlanScope): boolean {
+  return 'remote' in scope
+    ? root.version === 2 && root.remote === scope.remote
+    : root.version === 1 && root.team === scope.team;
+}
+
+/** A v2 root has its own leaf, so republishing a payload already published with a v1 root does not conflict. */
+const rootLeaf = (version: PortablePlanRef['version']) => (version === 2 ? 'root-v2' : 'root');
 const sharedRelative = (project: string, payloadHash: string, leaf: string) =>
   `durable/projects/${project}/portable-plans/${payloadHash}/${leaf}.md`;
 const sharedUri = (config: ShareRuntime, team: string, relative: string) =>
@@ -380,8 +418,14 @@ export const publishPortablePlanPayload = Effect.fn('workflowAutomation.publishP
   const {payload} = decodePortablePlanPayload(input);
   const team = yield* resolveTeam(config, teamName);
   assertShareTeamWritable(team, 'publish portable plans');
+  const remote = portablePlanRemoteIdentity(team.config.remote);
+  if (!Schema.is(remoteId)(remote))
+    return yield* fail('portable-plan-scope', 'The shared team has no usable remote identity.');
   const pages = encodePortablePlanPages(payload);
   const payloadHash = sha256HexSync(stableJson(payload));
+  const sharedPlanRef = encodePortablePlanRef({version: 2, remote, project: payload.project, payloadHash});
+  if (sharedPlanRef.length > MAX_REF_LENGTH)
+    return yield* fail('portable-plan-oversized', 'The shared team remote is too long for a portable plan reference.');
   const privacy = applyScrubber(stableJson(payload), {redact: false});
   if (privacy.blocker || privacy.redactions.length)
     return yield* fail('portable-plan-private', 'The plan contains material that cannot be shared.');
@@ -404,13 +448,13 @@ export const publishPortablePlanPayload = Effect.fn('workflowAutomation.publishP
   });
   const root: PortablePlanRoot = {
     format: 'threadnote-portable-plan-root',
-    version: 1,
+    version: 2,
     project: payload.project,
-    team: team.name,
+    remote,
     payloadHash,
     pages: EffectArray.map(prepared, page => ({reference: page.reference, contentHash: page.contentHash})),
   };
-  const rootRelative = sharedRelative(payload.project, payloadHash, 'root');
+  const rootRelative = sharedRelative(payload.project, payloadHash, rootLeaf(2));
   const rootUri = sharedUri(config, team.name, rootRelative);
   const rootBytes = memoryBody(
     payload.project,
@@ -452,7 +496,44 @@ export const publishPortablePlanPayload = Effect.fn('workflowAutomation.publishP
       return yield* fail('portable-plan-conflict', 'A published plan dependency changed before root publication.');
   }
   yield* writeExact(rootRelative, rootUri, rootBytes);
-  return {sharedPlanRef: encodePortablePlanRef({version: 1, team: team.name, project: payload.project, payloadHash})};
+  return {sharedPlanRef};
+});
+
+/**
+ * Select this user's team for a ref. A v2 ref names the share remote, so any local
+ * team name for that remote resolves. A v1 ref names the publisher's team label:
+ * use that local team when it exists, else the single configured team whose
+ * committed HEAD holds the pinned root path. The root then must carry the same label.
+ */
+const selectPortablePlanTeam = Effect.fn('workflowAutomation.selectPortablePlanTeam')(function* (
+  config: ShareRuntime,
+  decoded: PortablePlanRef,
+  rootRelative: string,
+) {
+  const teams = yield* readTeamsFile(config).pipe(
+    Effect.mapError(() => fail('portable-plan-scope', 'Configure and sync the selected shared team first.')),
+  );
+  const configured = EffectArray.map(EffectRecord.toEntries(teams.teams), ([name, team]) => ({name, config: team}));
+  const named =
+    decoded.version === 1
+      ? EffectArray.findFirst(configured, team => team.name === decoded.team)
+      : EffectOption.none<(typeof configured)[number]>();
+  if (EffectOption.isSome(named)) return named.value;
+  const scoped =
+    decoded.version === 2
+      ? EffectArray.filter(configured, team => portablePlanRemoteIdentity(team.config.remote) === decoded.remote)
+      : configured;
+  if (scoped.length === 0)
+    return yield* fail('portable-plan-scope', 'Configure and sync a shared team for this plan first.');
+  const holding = [];
+  for (const team of scoped)
+    if ((yield* gitFileContent(team.config.worktree, 'HEAD', rootRelative)) !== undefined) holding.push(team);
+  // A v1 label does not name a remote. Two different remotes that hold the same
+  // root path are ambiguous, so fail closed instead of choosing one of them.
+  const remotes = new Set(EffectArray.map(holding, team => portablePlanRemoteIdentity(team.config.remote)));
+  if (decoded.version === 1 && remotes.size > 1)
+    return yield* fail('portable-plan-scope', 'More than one shared team holds this plan. Use a current reference.');
+  return holding[0] ?? scoped[0];
 });
 
 /** Resolve a user-independent ref through this user's synchronized team namespace. */
@@ -464,9 +545,9 @@ export const readPortablePlanPayload = Effect.fn('workflowAutomation.readPortabl
   const decoded = decodePortablePlanRef(reference);
   if (decoded.project !== project)
     return yield* fail('portable-plan-scope', 'The shared plan belongs to another project.');
-  const team = yield* resolveTeam(config, decoded.team).pipe(
-    Effect.mapError(() => fail('portable-plan-scope', 'Configure and sync the selected shared team first.')),
-  );
+  const rootRelative = sharedRelative(project, decoded.payloadHash, rootLeaf(decoded.version));
+  const team = yield* selectPortablePlanTeam(config, decoded, rootRelative);
+  const scope: PortablePlanScope = decoded.version === 2 ? {remote: decoded.remote} : {team: decoded.team};
   const readCommittedPage = (relative: string, uri: string, missing: string, changed: string) =>
     Effect.gen(function* () {
       const cached = yield* readMemoryContent(config, NATIVE_RESOURCE_BACKEND, uri, false).pipe(
@@ -480,8 +561,7 @@ export const readPortablePlanPayload = Effect.fn('workflowAutomation.readPortabl
         return yield* fail('portable-plan-conflict', changed);
       return committed;
     });
-  const rootRelative = sharedRelative(project, decoded.payloadHash, 'root');
-  const rootUri = sharedUri(config, decoded.team, rootRelative);
+  const rootUri = sharedUri(config, team.name, rootRelative);
   const rootBytes = yield* readCommittedPage(
     rootRelative,
     rootUri,
@@ -504,16 +584,16 @@ export const readPortablePlanPayload = Effect.fn('workflowAutomation.readPortabl
   const checked = yield* Schema.decodeUnknownEffect(PortablePlanRootSchema, {onExcessProperty: 'error'})(root).pipe(
     Effect.mapError(() => fail('portable-plan-malformed', 'The shared plan root is malformed.')),
   );
-  if (checked.payloadHash !== decoded.payloadHash || checked.team !== decoded.team || checked.project !== project)
+  if (checked.payloadHash !== decoded.payloadHash || !rootMatchesScope(checked, scope) || checked.project !== project)
     return yield* fail('portable-plan-conflict', 'The shared plan root differs from its reference.');
   const pages = [];
   for (const pinned of checked.pages) {
     const relative = sharedRelative(project, decoded.payloadHash, `page-${pages.length}`);
-    const localUri = sharedUri(config, decoded.team, relative);
-    if (
-      pipe(pinned.reference.uri, EffectString.replace(/^threadnote:\/\/user\/[^/]+\//u, '')) !==
-      pipe(localUri, EffectString.replace(/^threadnote:\/\/user\/[^/]+\//u, ''))
-    )
+    const localUri = sharedUri(config, team.name, relative);
+    // Pinned page URIs carry the publisher's user and local team segments. Only the
+    // path under the team is portable; a v1 root also pins its own team label.
+    const pinnedPath = /^threadnote:\/\/user\/[^/]+\/memories\/shared\/([^/]+)\/(.+)$/u.exec(pinned.reference.uri);
+    if (!pinnedPath || pinnedPath[2] !== relative || (checked.version === 1 && pinnedPath[1] !== checked.team))
       return yield* fail('portable-plan-scope', 'A shared plan page belongs to another closure.');
     const bytes = yield* readCommittedPage(
       relative,
@@ -535,5 +615,5 @@ export const readPortablePlanPayload = Effect.fn('workflowAutomation.readPortabl
       return yield* fail('portable-plan-private', 'A shared plan page has invalid identity or visibility.');
     pages.push({reference: pinned.reference, content: bodyToPage(page.body)});
   }
-  return decodePortablePlanPages(checked, pages, {team: decoded.team, project});
+  return decodePortablePlanPages(checked, pages, {...scope, project});
 });

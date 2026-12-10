@@ -122,6 +122,7 @@ describe('portable plan admission', () => {
     expect(decodePortablePlanPages(root, pages, {team: 'team', project: 'project'}).plan).toEqual(plan);
     for (const change of [
       () => decodePortablePlanPages(root, pages, {team: 'other', project: 'project'}),
+      () => decodePortablePlanPages(root, pages, {remote: 'example.com/team', project: 'project'}),
       () => decodePortablePlanPages(root, pages, {team: 'team', project: 'other'}),
       () => decodePortablePlanPages(root, [], {team: 'team', project: 'project'}),
       () => decodePortablePlanPages(root, [{...pages[0], content: body + ' '}], {team: 'team', project: 'project'}),
@@ -142,6 +143,19 @@ describe('portable plan admission', () => {
     for (const change of [provenance(nativeSpecIntentDigest(plan, 3)), provenance(nativeSpecIntentDigest(plan, 2), 3)])
       expect(() => decodePortablePlanPayload(change)).toThrowError(
         expect.objectContaining({code: 'portable-plan-conflict'}),
+      );
+  });
+
+  it('binds a v2 root to the share remote instead of a local team name', () => {
+    const {team: _team, ...rest} = root;
+    const remoteRoot = {...rest, version: 2, remote: 'example.com/team'} as const;
+    const pages = [{reference: root.pages[0].reference, content: body}];
+    expect(decodePortablePlanPages(remoteRoot, pages, {remote: 'example.com/team', project: 'project'}).plan).toEqual(
+      plan,
+    );
+    for (const scope of [{remote: 'example.com/other'}, {team: 'team'}])
+      expect(() => decodePortablePlanPages(remoteRoot, pages, {...scope, project: 'project'})).toThrowError(
+        expect.objectContaining({code: 'portable-plan-scope'}),
       );
   });
 
@@ -193,6 +207,22 @@ describe('portable plan admission', () => {
     const reference = encodePortablePlanRef({version: 1, team: 'team', project: 'project', payloadHash: h(body)});
     expect(decodePortablePlanRef(reference).payloadHash).toBe(h(body));
     expect(() => decodePortablePlanRef(reference + 'A')).toThrow();
+    const remoteReference = encodePortablePlanRef({
+      version: 2,
+      remote: 'example.com/team',
+      project: 'project',
+      payloadHash: h(body),
+    });
+    expect(pipe(remoteReference, EffectString.startsWith('portableplan-v2.'))).toBe(true);
+    expect(decodePortablePlanRef(remoteReference)).toEqual({
+      version: 2,
+      remote: 'example.com/team',
+      project: 'project',
+      payloadHash: h(body),
+    });
+    expect(() =>
+      decodePortablePlanRef(pipe(remoteReference, EffectString.replace('portableplan-v2.', 'portableplan-v1.'))),
+    ).toThrow();
   });
 
   it('retains a complete multibyte document across bounded pages', () => {
