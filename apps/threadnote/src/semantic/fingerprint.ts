@@ -318,27 +318,29 @@ const packedRef = Effect.fn('semantic.packedRef')(function* (file: string, ref: 
   return Option.map(line, value => `${EffectString.slice(0, -ref.length - 1)(value)}\n`);
 });
 /** Worktree and common branch metadata, read without traversing Git object storage. */
-const gitMetadataEntries = Effect.fn('semantic.gitMetadataEntries')(function* (canonical: string) {
+const gitMetadataEntries = Effect.fn('semantic.gitMetadataEntries')(function* (canonical: string, prefix = '') {
+  /** The root keeps its plain keys; a repository below it is keyed under its path, with a NUL no file path holds. */
+  const label = (name: string) => (prefix === '' ? name : `\0${prefix}${name}`);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const entries: [string, string][] = [];
-  const invalid = (name: string) => basisFault('prerequisite', 'git-metadata-invalid', name);
+  const invalid = (name: string) => basisFault('prerequisite', 'git-metadata-invalid', prefix + name);
   const git = path.join(canonical, '.git');
   if (yield* fs.exists(git)) {
     const info = yield* fs.stat(git);
     let directory = git;
     if (info.type === 'File') {
-      const text = EffectString.trim(yield* gitMetadataText(git, '.git'));
+      const text = EffectString.trim(yield* gitMetadataText(git, `${prefix}.git`));
       if (!EffectString.startsWith('gitdir: ')(text)) return yield* invalid('.git');
       directory = yield* fs
         .realPath(path.resolve(canonical, EffectString.slice(8)(text)))
         .pipe(Effect.mapError(() => invalid('.git')));
     }
-    const head = yield* gitMetadataText(path.join(directory, 'HEAD'), '.git/HEAD');
-    entries.push(['git:HEAD', head]);
+    const head = yield* gitMetadataText(path.join(directory, 'HEAD'), `${prefix}.git/HEAD`);
+    entries.push([label('git:HEAD'), head]);
     const commonFile = path.join(directory, 'commondir');
     const common = (yield* fs.exists(commonFile))
-      ? path.resolve(directory, EffectString.trim(yield* gitMetadataText(commonFile, '.git/commondir')))
+      ? path.resolve(directory, EffectString.trim(yield* gitMetadataText(commonFile, `${prefix}.git/commondir`)))
       : directory;
     if (EffectString.startsWith('ref: ')(head)) {
       const ref = EffectString.trim(EffectString.slice(5)(head));
@@ -350,10 +352,11 @@ const gitMetadataEntries = Effect.fn('semantic.gitMetadataEntries')(function* (c
         return yield* invalid('.git/HEAD');
       const file = path.join(common, ref);
       const packed = path.join(common, 'packed-refs');
-      if (yield* fs.exists(file)) entries.push(['git:ref', yield* gitMetadataText(file, `.git/${ref}`)]);
+      if (yield* fs.exists(file))
+        entries.push([label('git:ref'), yield* gitMetadataText(file, `${prefix}.git/${ref}`)]);
       else if (yield* fs.exists(packed)) {
         const value = yield* packedRef(packed, ref).pipe(Effect.mapError(diagnosed('.git/packed-refs')));
-        if (Option.isSome(value)) entries.push(['git:ref', value.value]);
+        if (Option.isSome(value)) entries.push([label('git:ref'), value.value]);
       }
     }
   }
@@ -490,26 +493,44 @@ const gitIndexDigest = Effect.fn('semantic.gitIndexDigest')(function* (
   const budget: DigestBudget = {totalBytes: 0};
   const indexed = yield* gitIndexEntries(canonical, budget);
   if (Option.isNone(indexed)) return Option.none<string>();
-  const entries = indexed.value;
+  const {entries, repositories} = indexed.value;
+  // Paths below a submodule or nested repository are ignored by its own rules; they are root-relative here.
+  const below = repositories.slice(1);
+  const belowIgnored = yield* Effect.forEach(below, ({directory}) => gitIgnoredPaths(directory), {concurrency: 4});
+  const allIgnored: ReadonlySet<string> =
+    below.length === 0
+      ? ignored
+      : new Set([
+          ...ignored,
+          ...EffectArray.flatMap(belowIgnored, (paths, index) =>
+            EffectArray.map([...paths], p => below[index].prefix + p),
+          ),
+        ]);
   const configurations: string[] = [];
   const targets: [string, string][] = [];
   for (const [relative, identity] of entries) {
     if (identity === 'missing') continue;
     const file = path.join(canonical, relative);
     if (EffectString.startsWith('120000 ')(identity))
-      targets.push(yield* symlinkTargetEntry(canonical, file, ignored, budget, untracked));
+      targets.push(yield* symlinkTargetEntry(canonical, file, allIgnored, budget, untracked));
     if (projectConfigurationName(path.basename(file))) configurations.push(file);
   }
   // Validation shares traversal state, so it runs in one deterministic order.
   const {validateConfiguration} = yield* configurationValidator(canonical, false);
   for (const file of configurations.sort()) yield* validateConfiguration(file);
   entries.push(...targets);
-  for (const relative of [...ignored].sort()) {
+  for (const relative of [...allIgnored].sort()) {
     const name = EffectString.endsWith('/')(relative) ? EffectString.slice(0, -1)(relative) : relative;
     if (name === 'node_modules' || EffectString.endsWith('/node_modules')(name))
       entries.push(...(yield* packageInstallRecordEntries(path.join(canonical, name), name, budget)));
   }
   entries.push(...(yield* gitMetadataEntries(canonical)));
+  // The commit a submodule has checked out, from its own metadata, is part of the basis.
+  for (const {directory, prefix} of below) {
+    entries.push(...(yield* gitMetadataEntries(directory, prefix)));
+    const head = yield* reftableHead(directory);
+    if (Option.isSome(head)) entries.push([`\0${prefix}git:reftable`, head.value]);
+  }
   return Option.some(sha256HexSync(`typescript-git-v1\0${JSON.stringify(sortGitIndexEntries(entries))}`));
 });
 /**
