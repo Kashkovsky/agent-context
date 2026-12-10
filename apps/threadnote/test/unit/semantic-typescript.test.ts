@@ -1,3 +1,4 @@
+import {spawnSync} from 'node:child_process';
 import {SemanticPrivateSourceEvidence, SemanticSessionFault} from '../../src/semantic/provider.js';
 import * as HostProfile from '../../src/semantic/host_profile.js';
 import {makeSemanticAgentChanges, runSemanticAgentChangeWith} from '../../src/semantic/agent_changes.js';
@@ -855,6 +856,42 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
           code: 'capacity',
           preparationDiagnostic: {reason: 'file-too-large', relativePath: '.git/packed-refs'},
         });
+      }).pipe(
+        // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+        Effect.provide(gitIo),
+        TestClock.withLive,
+      ),
+    30000,
+  );
+  // Git before 2.45 cannot create a reftable repository; the test then states why it did not run.
+  const gitVersion = /(\d+)\.(\d+)/u.exec(spawnSync('git', ['--version'], {encoding: 'utf8'}).stdout ?? '');
+  const reftableUnsupported =
+    !gitVersion || Number(gitVersion[1]) < 2 || (Number(gitVersion[1]) === 2 && Number(gitVersion[2]) < 45);
+  effectIt.effect.skipIf(reftableUnsupported)(
+    'changes the project basis with the branch and commit of a reftable repository',
+    () =>
+      Effect.gen(function* () {
+        const repo = yield* gitRepo('semantic-reftable-', false);
+        yield* repo.git('init', '-q', '--ref-format=reftable');
+        yield* repo.git('config', 'core.autocrlf', 'false');
+        yield* repo.git('add', '-A');
+        yield* repo.git('-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-qm', 'first');
+        const first = yield* semanticTypeScriptProjectDigest(repo.root);
+        yield* repo.git(
+          '-c',
+          'user.name=t',
+          '-c',
+          'user.email=t@example.test',
+          'commit',
+          '-q',
+          '--allow-empty',
+          '-m',
+          'second',
+        );
+        const second = yield* semanticTypeScriptProjectDigest(repo.root);
+        expect(second).not.toBe(first);
+        yield* repo.git('switch', '-q', '-c', 'other');
+        expect(yield* semanticTypeScriptProjectDigest(repo.root)).not.toBe(second);
       }).pipe(
         // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
         Effect.provide(gitIo),

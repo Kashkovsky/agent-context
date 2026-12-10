@@ -67,7 +67,7 @@ const UNAVAILABLE_CAUSES: Readonly<Record<string, string>> = {
   capacity:
     'Semantic analysis is over capacity for this worktree (tracked file count, bytes to hash, request size or open sessions); if Git index stat data is stale after a mass touch or copy, run git status in the worktree; otherwise narrow the project with request.project or close unused buffers',
   setup:
-    'The semantic provider setup is missing or out of date for this worktree; run threadnote semantic setup in the worktree root',
+    'The semantic provider setup is missing or out of date for this worktree; run `threadnote semantic setup --yes` in the worktree root',
   exit: 'The semantic provider process exited; run semantic_readiness start for this file to restart it',
   write: 'The semantic provider stopped accepting requests; run semantic_readiness start for this file to restart it',
   protocol: 'The semantic provider returned an invalid reply; run semantic_readiness start for this file to restart it',

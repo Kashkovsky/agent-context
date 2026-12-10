@@ -318,7 +318,7 @@ export const pruneStandaloneReleases = Effect.fn('installations.pruneReleases')(
       if (!EffectArray.some(pinned.value, EffectString.startsWith(release.releaseRoot + path.sep))) continue;
       keep.add(release.version);
       yield* Console.log(
-        `Kept standalone release ${release.version} because a semantic profile uses its bundled provider. Run semantic setup again to use the current release.`,
+        `Kept standalone release ${release.version} because a semantic profile uses its bundled provider. Run \`threadnote semantic setup --yes\` in each project to use the current release.`,
       );
     }
   }
