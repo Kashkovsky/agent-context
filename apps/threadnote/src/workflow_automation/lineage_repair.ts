@@ -1,9 +1,10 @@
-import {Array as EffectArray, Clock, DateTime, Effect, Option} from 'effect';
+import {Array as EffectArray, Clock, DateTime, Effect, Option, Schedule, Schema} from 'effect';
 import {SecureRandom} from 'effect/crypto';
 import * as EffectString from 'effect/String';
 import {parseMemoryDocument, type MemoryRecord, type MemoryRelation} from '@threadnote/memory/document';
 import {memoryIdFromIdentityAlias, memoryIdentityAlias} from '@threadnote/memory/identity-alias';
 import {MEMORY_SCHEMA_VERSION} from '@threadnote/memory/code/citation';
+import {RecallIndexSourceChanged} from '@threadnote/recall/index';
 import {refreshRecallDerivedIndexesAfterCanonicalMutation} from '@threadnote/recall/mcp/refresh';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {uriSegment} from '@threadnote/store/resource-segment';
@@ -364,6 +365,26 @@ const readLineageRuns = Effect.fn('workflowLineage.readRuns')(function* (
   );
 });
 
+/**
+ * The intent covers only the write plan: eligible families with members, their reasons, ordered members, lineage names
+ * and previous heads. Skipped or memberless families stay in the preview statuses and can change without changing it.
+ */
+export const lineageIntentHash = (families: readonly LineageFamilyPlan[]) =>
+  sha256HexSync(
+    stableJson({
+      format: 'threadnote-workflow-lineage-repair',
+      version: 3,
+      families: EffectArray.map(families, family => ({
+        project: family.project,
+        family: family.family,
+        featureId: family.featureId,
+        reason: family.reason,
+        previousHead: family.previousHead,
+        lineages: family.lineages,
+      })),
+    }),
+  );
+
 /** Compute the exact repair plan. Fails when the native run registry cannot prove which runs exist. */
 export const planWorkflowLineageRepair = Effect.fn('workflowLineage.plan')(function* (
   config: RuntimeConfig,
@@ -401,21 +422,7 @@ export const planWorkflowLineageRepair = Effect.fn('workflowLineage.plan')(funct
     families.push(...planned.families);
     statuses.push(...planned.statuses);
   }
-  const intentHash = sha256HexSync(
-    stableJson({
-      format: 'threadnote-workflow-lineage-repair',
-      version: 2,
-      statuses,
-      families: EffectArray.map(families, family => ({
-        project: family.project,
-        family: family.family,
-        featureId: family.featureId,
-        reason: family.reason,
-        previousHead: family.previousHead,
-        lineages: family.lineages,
-      })),
-    }),
-  );
+  const intentHash = lineageIntentHash(families);
   return {families, statuses, intentHash} satisfies LineageRepairPlan;
 });
 
@@ -441,6 +448,15 @@ const summarize = (plan: LineageRepairPlan) => ({
 });
 
 /** Write one lineage memory through the remember path: verified relation targets, create-only, indexed. */
+/** Retry a lineage write this many more times when recall preparation was superseded by a concurrent change. */
+export const LINEAGE_WRITE_RETRIES = 4;
+const LINEAGE_WRITE_BACKOFF = '200 millis';
+
+/**
+ * Write one lineage memory through the remember path: verified relation targets, create-only, indexed by the caller.
+ * A superseded recall preparation is transient and is retried with backoff. Every attempt first reads the destination,
+ * so a create that landed before a failure is reused, never written twice.
+ */
 const writeLineage = Effect.fn('workflowLineage.write')(function* (
   config: RuntimeConfig,
   family: LineageFamilyPlan,
@@ -449,53 +465,74 @@ const writeLineage = Effect.fn('workflowLineage.write')(function* (
   members: readonly Target[],
 ) {
   const crypto = yield* SecureRandom.SecureRandom;
+  const store = yield* ResourceStore;
   const memoryId = `tn_${EffectString.replaceAll('-', '')(yield* crypto.uuidV4())}`;
-  const targets = [...(predecessor === null ? [] : [predecessor]), ...members];
-  const resolved = yield* resolveAuthoredMemoryRelations(
-    config,
-    EffectArray.map(targets, target => ({type: 'supersedes', uri: target.uri})),
-    {allowedUriScopes: [`threadnote://user/${uriSegment(config.user)}/memories`], sourceMemoryId: memoryId},
-  );
-  const expected = new Set(EffectArray.map(targets, target => memoryIdentityAlias(target.memoryId)));
-  const relations: readonly MemoryRelation[] = resolved.relations ?? [];
-  if (relations.length !== targets.length || EffectArray.some(relations, relation => !expected.has(relation.uri)))
-    return yield* fail('A lineage target changed identity after the preview. Run the preview again.');
-  // The predecessor link comes first, so a reader sees the chain before the hidden versions.
-  const head = predecessor === null ? undefined : memoryIdentityAlias(predecessor.memoryId);
-  const ordered = [
-    ...EffectArray.filter(relations, relation => relation.uri === head),
-    ...EffectArray.filter(relations, relation => relation.uri !== head),
-  ];
   const timestamp = DateTime.formatIso(yield* DateTime.now);
-  const captured = yield* captureConsoleWithoutProgress(
-    storeMemory(config, {
-      title: 'MEMORY',
-      dryRun: false,
-      createOnly: true,
-      // The caller refreshes recall once for every lineage write; relation preparation loads identities itself.
-      deferRecallIndexRefresh: true,
-      bodyText:
-        `Superseded workflow versions of ${family.featureId}.\n\n` +
-        `This lineage record hides ${members.length} earlier native authoring saves of the ${family.family} ` +
-        'workflow family from recall. They stay readable by URI.',
-      expectedSourceContent: resolved.targets,
-      metadata: {
-        kind: 'durable',
-        status: 'active',
-        project: family.projectName,
-        topic: name,
-        memoryId,
-        relations: ordered,
-        schemaVersion: MEMORY_SCHEMA_VERSION,
-        sourceAgentClient: 'threadnote',
-        timestamp,
-        createdAt: timestamp,
-        updatedAt: timestamp,
-        visibility: 'personal',
-      },
+  const uri = `threadnote://user/${uriSegment(config.user)}/memories/durable/projects/${uriSegment(family.projectName)}/${uriSegment(name)}.md`;
+  const targets = [...(predecessor === null ? [] : [predecessor]), ...members];
+  const attempt = Effect.gen(function* () {
+    const landed = yield* store
+      .read(resourceStoreLocation(config), uri)
+      .pipe(Effect.catchTag('ResourceNotFound', () => Effect.void));
+    if (landed !== undefined) {
+      const record = parseMemoryDocument(uri, landed);
+      if (record?.metadata.memoryId !== memoryId)
+        return yield* fail(`Lineage memory ${uri} already exists. Run the preview again.`);
+      return {uri, memoryId, name, supersedes: record.metadata.relations?.length ?? 0};
+    }
+    const resolved = yield* resolveAuthoredMemoryRelations(
+      config,
+      EffectArray.map(targets, target => ({type: 'supersedes', uri: target.uri})),
+      {allowedUriScopes: [`threadnote://user/${uriSegment(config.user)}/memories`], sourceMemoryId: memoryId},
+    );
+    const expected = new Set(EffectArray.map(targets, target => memoryIdentityAlias(target.memoryId)));
+    const relations: readonly MemoryRelation[] = resolved.relations ?? [];
+    if (relations.length !== targets.length || EffectArray.some(relations, relation => !expected.has(relation.uri)))
+      return yield* fail('A lineage target changed identity after the preview. Run the preview again.');
+    // The predecessor link comes first, so a reader sees the chain before the hidden versions.
+    const head = predecessor === null ? undefined : memoryIdentityAlias(predecessor.memoryId);
+    const ordered = [
+      ...EffectArray.filter(relations, relation => relation.uri === head),
+      ...EffectArray.filter(relations, relation => relation.uri !== head),
+    ];
+    const captured = yield* captureConsoleWithoutProgress(
+      storeMemory(config, {
+        title: 'MEMORY',
+        dryRun: false,
+        createOnly: true,
+        // The caller refreshes recall once for every lineage write; relation preparation loads identities itself.
+        deferRecallIndexRefresh: true,
+        bodyText:
+          `Superseded workflow versions of ${family.featureId}.\n\n` +
+          `This lineage record hides ${members.length} earlier native authoring saves of the ${family.family} ` +
+          'workflow family from recall. They stay readable by URI.',
+        expectedSourceContent: resolved.targets,
+        metadata: {
+          kind: 'durable',
+          status: 'active',
+          project: family.projectName,
+          topic: name,
+          memoryId,
+          relations: ordered,
+          schemaVersion: MEMORY_SCHEMA_VERSION,
+          sourceAgentClient: 'threadnote',
+          timestamp,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          visibility: 'personal',
+        },
+      }),
+    );
+    if (captured.value !== uri) return yield* fail(`Lineage memory ${name} was stored at an unexpected URI.`);
+    return {uri, memoryId, name, supersedes: ordered.length};
+  });
+  return yield* attempt.pipe(
+    Effect.retry({
+      schedule: Schedule.exponential(LINEAGE_WRITE_BACKOFF),
+      times: LINEAGE_WRITE_RETRIES,
+      while: error => Schema.is(RecallIndexSourceChanged)(error),
     }),
   );
-  return {uri: captured.value, memoryId, name, supersedes: ordered.length};
 });
 
 /**
@@ -520,6 +557,7 @@ export const runWorkflowLineageRepair = Effect.fn('workflowLineage.run')(functio
   if (plan.intentHash !== options.intent)
     return yield* fail('The lineage plan changed since the preview. Nothing was written; run the preview again.');
   const written: Effect.Success<ReturnType<typeof writeLineage>>[] = [];
+  const total = EffectArray.reduce(plan.families, 0, (sum, family) => sum + family.lineages.length);
   yield* Effect.gen(function* () {
     for (const family of plan.families) {
       let predecessor = family.previousHead;
@@ -530,6 +568,13 @@ export const runWorkflowLineageRepair = Effect.fn('workflowLineage.run')(functio
       }
     }
   }).pipe(
+    Effect.mapError(error =>
+      fail(
+        `Lineage repair stopped after ${written.length} of ${total} lineage memories were written ` +
+          `(${error instanceof Error ? error.message : String(error)}). The written memories stay; ` +
+          'a fresh preview continues from them.',
+      ),
+    ),
     Effect.ensuring(
       Effect.suspend(() =>
         written.length === 0
