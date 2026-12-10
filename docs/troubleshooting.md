@@ -314,6 +314,19 @@ threadnote index verify
 threadnote index rebuild
 ```
 
+## The code graph database grew after a rebuild
+
+An edit to a few files normally publishes a small overlay on the current clean snapshot. The first export change after
+a full index reads every cached fact file once to record reverse resolver evidence for that clean snapshot; later edits
+against the same snapshot read only the affected evidence. That first read uses a temporary scratch file, not memory,
+so it works for repositories of any size.
+
+When an edit still needs a full rebuild, Threadnote keeps the previous clean snapshot ready as a warm cache, so a revert
+to that commit reactivates it immediately. This is deliberate and bounded: each repository keeps at most two detached
+ready snapshots, and only one when their estimated size is more than 4 GiB. A newer clean snapshot replaces the oldest
+one. SQLite reuses the freed pages for later graph data, so the database file does not shrink after a snapshot is
+retired; run `threadnote graph compact` to return them to the file system.
+
 ## Code graph indexing or a language pack fails
 
 The native graph supports compiler-backed TypeScript/JavaScript and structural Java, Kotlin, Swift, Bash, C, C++, C#,

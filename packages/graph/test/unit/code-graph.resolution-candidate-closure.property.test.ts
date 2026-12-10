@@ -22,6 +22,7 @@ import {
   resolutionCandidateLookupKeyClosure,
   scanProjectResolutionCandidateClosure,
   type ProjectResolutionCandidateClosure,
+  type ProjectResolutionCandidateSpillError,
   type ProjectResolutionCandidateFactPage,
   type ProjectResolutionCandidateScanPlan,
   type ProjectResolutionReexportKeys,
@@ -1252,7 +1253,7 @@ function scan(
   factsByPath: ReadonlyMap<string, CodeGraphFileFacts>,
   initialLookupKeys: readonly ProjectResolutionLookupKey[],
   maximumSelectedFiles: number,
-): Effect.Effect<ProjectResolutionCandidateClosure> {
+): Effect.Effect<ProjectResolutionCandidateClosure, ProjectResolutionCandidateSpillError> {
   return scanProjectResolutionCandidateClosure({
     initialLookupKeys,
     loadPage: files => Effect.succeed(loadedPage(files, factsByPath)),

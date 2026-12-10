@@ -2,7 +2,7 @@ import {sqliteTemporaryDirectoryUsable} from '@threadnote/platform/sqlite_tempor
 import {lexicalPhysicalSnapshotIdentity} from '../store/lexical_projection.js';
 import {SecureRandom} from 'effect/crypto';
 import {degradedParserCacheIdentity, groupFilesByCacheIdentity} from './materialization_batch.js';
-export {cachedFactsMetadata} from './materialization_batch.js';
+export {activeCachedFactPaths, cachedFactsMetadata} from './materialization_batch.js';
 import {Array as EffectArray} from 'effect';
 import {Clock, Effect, FileSystem, Option, Path} from 'effect';
 import {succeedUndefined} from '@threadnote/platform/optional';
