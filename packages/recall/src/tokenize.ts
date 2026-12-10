@@ -53,6 +53,56 @@ export function recallLexicalTerms(value: string): readonly string[] {
   return EffectArray.flatMap(recallTokens(value), recallLexicalTokenTerms);
 }
 
+/**
+ * Estimated characters that one ranking term cache may hold: keys and stored terms, plus a fixed overhead for each
+ * key and term. Past it, inputs are tokenized without caching.
+ */
+export const RECALL_LEXICAL_TERM_CACHE_CHARACTERS = 32 * 1024 * 1024;
+const RECALL_LEXICAL_TERM_CACHE_ENTRY_OVERHEAD = 32;
+
+/** Terms of ranking inputs that one ready-read worker scope already tokenized. `recallLexicalTerms` is pure. */
+export interface RecallLexicalTermCache {
+  readonly terms: Map<string, readonly string[]>;
+  characters: number;
+}
+
+export function makeRecallLexicalTermCache(): RecallLexicalTermCache {
+  return {terms: new Map(), characters: 0};
+}
+
+let activeLexicalTermCache: RecallLexicalTermCache | undefined;
+
+/**
+ * Activate a term cache for ranking and return the function that deactivates it. Only a ready-read worker activates
+ * one, around one request at a time; every other process tokenizes as before.
+ */
+export function activateRecallLexicalTermCache(cache: RecallLexicalTermCache): () => void {
+  const previous = activeLexicalTermCache;
+  activeLexicalTermCache = cache;
+  return () => {
+    activeLexicalTermCache = previous;
+  };
+}
+
+/** `recallLexicalTerms` through the active ranking term cache, when one is active. */
+export function cachedRecallLexicalTerms(value: string): readonly string[] {
+  const cache = activeLexicalTermCache;
+  if (cache === undefined) return recallLexicalTerms(value);
+  const cached = cache.terms.get(value);
+  if (cached !== undefined) return cached;
+  const terms = recallLexicalTerms(value);
+  const characters = EffectArray.reduce(
+    terms,
+    value.length + RECALL_LEXICAL_TERM_CACHE_ENTRY_OVERHEAD,
+    (total, term) => total + term.length + RECALL_LEXICAL_TERM_CACHE_ENTRY_OVERHEAD,
+  );
+  if (cache.characters + characters <= RECALL_LEXICAL_TERM_CACHE_CHARACTERS) {
+    cache.terms.set(value, terms);
+    cache.characters += characters;
+  }
+  return terms;
+}
+
 /** Stream the same normalized terms without retaining a body-sized token array. */
 export function* iterateRecallLexicalTerms(value: string): IterableIterator<string> {
   for (const [token] of Effect.pipe(normalizeRecallSearchText(value), EffectString.matchAll(RECALL_TOKEN_PATTERN))) {

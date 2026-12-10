@@ -17,6 +17,7 @@ import {
   readRecallPublishedMetadataHint,
   readyRecallSelectionPolicy,
   useRecallDatabaseReadOnly,
+  observeRecallReadyGeneration,
   RecallReadyWorkerScope,
   RECALL_READY_READ_MMAP_LIMIT_BYTES,
   recallSelectionDefersExternalAuthorization,
@@ -155,7 +156,7 @@ class RecallIndexOperationError extends Schema.TaggedError<
   message: Schema.String,
 }) {}
 
-export {RecallReadyWorkerScope} from './index/read_policy.js';
+export {makeRecallReadyWorkerScope, observeRecallReadyGeneration, RecallReadyWorkerScope} from './index/read_policy.js';
 
 /** Expected readiness gaps, distinct from unexpected storage or query failures. */
 export class RecallReadyReadUnavailable extends Schema.TaggedError<
@@ -414,6 +415,8 @@ const executeRecallIndexQuery = Effect.fn('recall.executeIndexQuery')(function* 
         yield* sql.unsafe('PRAGMA busy_timeout = 50');
         const metadata = yield* loadRecallMetadata(sql);
         readyContentGeneration = metadata.get('content_generation');
+        if (worker !== undefined && readyContentGeneration)
+          observeRecallReadyGeneration(worker, staleMarkerBasePath, readyContentGeneration);
         if (
           metadata.get('schema_version') !== String(RECALL_INDEX_DATABASE_VERSION) ||
           metadata.get('initialized') !== 'true' ||

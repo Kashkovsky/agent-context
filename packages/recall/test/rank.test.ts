@@ -11,6 +11,7 @@ import {
   type RecallCandidate,
 } from '@threadnote/recall/rank';
 import * as EffectString from 'effect/String';
+import {activateRecallLexicalTermCache, makeRecallLexicalTermCache} from '@threadnote/recall/tokenize';
 import * as Effect from 'effect';
 
 describe('closing recall order', () => {
@@ -199,6 +200,25 @@ describe('closing recall order', () => {
 });
 
 describe('hybrid recall ranker', () => {
+  it('ranks the same with a worker term cache, also when the cache already holds the terms', () => {
+    const query = 'artifact cache evicting bundles';
+    const candidates = [
+      {uri: 'memory-a', text: 'The artifact cache evicts bundles.', fields: {title: 'Artifact cache', topic: 'cache'}},
+      {uri: 'memory-b', text: 'Bundles are evicted by least-recently-used order.', fields: {identifiers: ['LRU']}},
+      {uri: 'memory-c', text: 'Unrelated note about release jobs.'},
+    ];
+    const direct = rankRecallCandidates(query, candidates);
+    const cache = makeRecallLexicalTermCache();
+    const deactivate = activateRecallLexicalTermCache(cache);
+    try {
+      expect(rankRecallCandidates(query, candidates)).toEqual(direct);
+      expect(cache.terms.size).toBeGreaterThan(0);
+      expect(rankRecallCandidates(query, candidates)).toEqual(direct);
+    } finally {
+      deactivate();
+    }
+  });
+
   it('collapses authorized share aliases only when logical identity and body both agree', () => {
     const contentHash = recallMemoryContentHash('Use the package-local recall scope.');
     const personal = {

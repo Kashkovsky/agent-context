@@ -6,7 +6,7 @@ import {TestClock} from 'effect/testing';
 import * as SqlClient from 'effect/sql/SqlClient';
 import type {SqlError} from 'effect/sql/SqlError';
 import {CurrentTransformer} from 'effect/sql/Statement';
-import {describe, expect} from 'vitest';
+import {describe, expect, it} from 'vitest';
 import {cryptoLayer} from '@threadnote/platform/crypto';
 import {SystemInfo} from '@threadnote/platform/system';
 import {RuntimeEntrypoint} from '@threadnote/platform/runtime-entrypoint';
@@ -17,6 +17,8 @@ import {removeLegacyRecallIndexArtifacts} from '../../src/index/cleanup.js';
 import {useRecallDatabase} from '../../src/index/locks.js';
 import {
   boundedRecallReadMmapBytes,
+  makeRecallReadyWorkerScope,
+  observeRecallReadyGeneration,
   RECALL_READY_READ_MMAP_LIMIT_BYTES,
   useRecallDatabaseReadOnly,
 } from '../../src/index/read_policy.js';
@@ -105,7 +107,7 @@ describe('ready lexical read memory map', () => {
 
       const direct = yield* read;
       expect(pragmas).toEqual([]);
-      const mapped = yield* read.pipe(Effect.provideService(RecallReadyWorkerScope, {validatedSources: new Map()}));
+      const mapped = yield* read.pipe(Effect.provideService(RecallReadyWorkerScope, makeRecallReadyWorkerScope()));
       expect(pragmas).toEqual([`PRAGMA mmap_size = ${RECALL_READY_READ_MMAP_LIMIT_BYTES}`]);
       // The map changes how pages are read, never what the read returns.
       expect(mapped.candidates).toEqual(direct.candidates);
@@ -153,4 +155,25 @@ describe('ready lexical read memory map', () => {
       // oxlint-disable-next-line effecttsgo/strict-effect-provide -- This test is the scoped entry point for its platform layer.
     }).pipe(Effect.provide(BunServices.layer)),
   );
+});
+
+describe('ready worker scope generations', () => {
+  it('keeps shared state while each snapshot keeps its generation and drops it when a pointer moves', () => {
+    const scope = makeRecallReadyWorkerScope();
+    const fill = () => {
+      scope.validatedSources.set('entry', undefined);
+      scope.lexicalTerms.terms.set('text', ['text']);
+      scope.lexicalTerms.characters = 4;
+    };
+    fill();
+    observeRecallReadyGeneration(scope, 'active.sqlite', 'g1');
+    observeRecallReadyGeneration(scope, 'inactive.sqlite', 'h1');
+    observeRecallReadyGeneration(scope, 'active.sqlite', 'g1');
+    expect([scope.validatedSources.size, scope.lexicalTerms.terms.size]).toEqual([1, 1]);
+    observeRecallReadyGeneration(scope, 'active.sqlite', 'g2');
+    expect([scope.validatedSources.size, scope.lexicalTerms.terms.size, scope.lexicalTerms.characters]).toEqual([
+      0, 0, 0,
+    ]);
+    expect([...scope.generations]).toEqual([['active.sqlite', 'g2']]);
+  });
 });

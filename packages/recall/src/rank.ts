@@ -6,7 +6,7 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import type {MemoryKind, MemoryStatus} from '@threadnote/memory/types';
 import {hasExactCasedCodeIdentifierMatch} from './identifier.js';
 import {recallRankCandidateIsEligible, type RecallEligibilityPolicy} from './eligibility.js';
-import {iterateRecallLexicalTerms, recallLexicalTerms} from './tokenize.js';
+import {cachedRecallLexicalTerms, iterateRecallLexicalTerms} from './tokenize.js';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
@@ -1674,7 +1674,7 @@ function recallCorpusStatistics(corpus: readonly (readonly string[])[]): RecallC
 
 function tokenize(value: string | readonly string[]): readonly string[] {
   const text = typeof value === 'string' ? value : EffectArray.join(value, ' ');
-  return recallLexicalTerms(text);
+  return cachedRecallLexicalTerms(text);
 }
 
 function clamp(value: number): number {
