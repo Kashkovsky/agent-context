@@ -1,7 +1,7 @@
 import {Array as EffectArray, Effect, FileSystem, Option, Schema} from 'effect';
 import * as EffectString from 'effect/String';
 import {
-  callerRepositoryHasConfiguredProject,
+  callerRepositoryIsUnconfigured,
   CodeGraphScopeRoutingError,
   resolveCodeGraphScopeRoute,
 } from '@threadnote/graph/scope/routing';
@@ -123,14 +123,10 @@ export const requireWorkflowGraphProjectHint = Effect.fn('workflowGraph.requireP
   const route = yield* resolveCodeGraphScopeRoute(config.manifestPath, binding.repo, binding.project).pipe(
     Effect.option,
   );
-  if (Option.isSome(route)) return;
   // Citation capture routes a repository with no configured project by callerCwd.
-  const configured = yield* callerRepositoryHasConfiguredProject(config.manifestPath, binding.repo).pipe(
-    Effect.orElseSucceed(() => true),
-  );
-  if (!configured) return;
+  if (Option.isSome(route) || (yield* callerRepositoryIsUnconfigured(config.manifestPath, binding.repo))) return;
   return yield* workflowError(
     'graph-scope-required',
-    `Workflow project "${binding.project}" is not a configured graph project in this checkout. ${recovery === 'same-task' ? 'Retry this task start with the same feature name' : 'Start a new task with a new feature name'} and graphProject or --graph-project set to a configured project in this checkout, or configure a graph project named "${binding.project}" for it.`,
+    `Workflow project "${binding.project}" is not a configured graph project in this checkout. ${recovery === 'same-task' ? 'Retry this task start with the same feature name' : 'Start a new task with a new feature name'} and graphProject or --graph-project set to a configured project in this checkout, or run \`threadnote project create ${binding.project} --path ${binding.repo}\` to configure it.`,
   );
 });

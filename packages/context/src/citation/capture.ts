@@ -12,7 +12,7 @@ import {decodeUtf8} from '@threadnote/graph/inventory/content';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
 import {codeGraphScopeAdmitsPath} from '@threadnote/graph/scope/applicability';
 import {BUILTIN_LANGUAGE_PACK_REGISTRY} from '@threadnote/graph/languages/registry';
-import {callerRepositoryHasConfiguredProject, resolveCodeGraphScopeRoute} from '@threadnote/graph/scope/routing';
+import {callerRepositoryIsUnconfigured, resolveCodeGraphScopeRoute} from '@threadnote/graph/scope/routing';
 import {CodeGraphStore} from '@threadnote/graph/store';
 import {
   CodeGraphStoreBusyError,
@@ -143,8 +143,7 @@ const resolveCodeGraphProjectForCaller = Effect.fn('memoryCodeCitation.resolveGr
   const route = yield* resolveCodeGraphScopeRoute(config.manifestPath, callerCwd, requestedProject).pipe(Effect.option);
   if (Option.isSome(route) && route.value.state === 'selected') return route.value.project.name;
   // In a repository with no configured project, the memory project name is only a label: route by callerCwd.
-  const configured = yield* callerRepositoryHasConfiguredProject(config.manifestPath, callerCwd).pipe(Effect.option);
-  return Option.isSome(configured) && !configured.value ? undefined : requestedProject;
+  return (yield* callerRepositoryIsUnconfigured(config.manifestPath, callerCwd)) ? undefined : requestedProject;
 });
 export class MemoryCodeCitationCaptureError extends Schema.TaggedError<
   MemoryCodeCitationCaptureError,
