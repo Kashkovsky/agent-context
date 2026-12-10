@@ -19,7 +19,7 @@ import {runWorkflowAutomation} from './index.js';
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {gitValue} from '../utils.js';
-import {resolveNativeCycleBase, verifyNativeCycleBaseRequalification} from './cycle_git.js';
+import {captureNativeCycleSource, resolveNativeCycleBase, verifyNativeCycleBaseRequalification} from './cycle_git.js';
 import {readNativeWorkflowState} from './store.js';
 import {nativeNext, nativeRefusal, nativeWorkflowPolicyOf} from '@threadnote/workflow-automations/gates';
 
@@ -605,3 +605,29 @@ export const runNativeTaskSameLabelIntegration = (
       });
     }),
   );
+
+/**
+ * A review is recorded for its immutable snapshot even when the checkout moved on. Validation and delivery need the
+ * current snapshot, so name that step. A capture failure also counts as moved: the hint must not vanish.
+ */
+export const reviewSourceMovedHint = (
+  attempt: {readonly status: string},
+  runId: string,
+  checkout: string,
+  snapshot: {readonly tree: string; readonly baseTree: string},
+) =>
+  attempt.status !== 'accepted'
+    ? Effect.succeed({})
+    : captureNativeCycleSource(checkout, snapshot.baseTree).pipe(
+        Effect.map(current => current.tree !== snapshot.tree),
+        Effect.orElseSucceed(() => true),
+        Effect.map(moved =>
+          moved
+            ? {
+                sourceMoved:
+                  'The checkout changed after this snapshot. Record a new snapshot of it, then review it in incremental mode (no findings to carry after a clean review).',
+                next: nativeNext.snapshot({runId, callerCwd: checkout}),
+              }
+            : {},
+        ),
+      );
