@@ -53,27 +53,7 @@ const business = (document: NativeAuthoringDocument) =>
 interface SourceDrift {
   readonly path: string;
   readonly label: string;
-  readonly deleted: boolean;
 }
-
-/** A deleted file a phase changed is one the phase now creates; context no longer cites it. */
-const withoutDeletedPaths = <D extends NativeAuthoringDocument>(document: D, deleted: ReadonlySet<string>): D => {
-  if (deleted.size === 0) return document;
-  const context = {
-    ...document.context,
-    codeRefs: EffectArray.filter(document.context.codeRefs, file => !deleted.has(file)),
-  };
-  if (document.kind !== 'plan') return {...document, context};
-  return {
-    ...document,
-    context,
-    phases: EffectArray.map(document.phases, phase => ({
-      ...phase,
-      affectedPaths: EffectArray.filter(phase.affectedPaths, file => !deleted.has(file)),
-      newPaths: [...phase.newPaths, ...EffectArray.filter(phase.affectedPaths, file => deleted.has(file))],
-    })),
-  };
-};
 
 const noteBytes = 4096;
 const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength;
@@ -92,9 +72,7 @@ const truncateUtf8 = (text: string, maximum: number) => {
 
 /** context.note is outside the plan intent digest, so the record does not change the reviewed intent. */
 const driftNote = (note: string, drifted: readonly SourceDrift[], head: string | undefined) => {
-  const names = EffectArray.map(drifted, item =>
-    item.deleted ? `${item.path} (deleted; moved to newPaths)` : item.path,
-  );
+  const names = EffectArray.map(drifted, item => item.path);
   let listed = '';
   for (const [index, name] of names.entries()) {
     const next = listed ? `${listed}, ${name}` : name;
@@ -106,7 +84,11 @@ const driftNote = (note: string, drifted: readonly SourceDrift[], head: string |
   }
   const line = `Recipient start found source drift from the shared snapshot${head ? ` at ${head}` : ''} in ${listed}. Source was re-pinned from the recipient checkout; review before phase 1.`;
   const record = truncateUtf8(line, noteBytes);
-  return note ? `${record}\n${truncateUtf8(note, noteBytes - utf8Bytes(record) - 1)}` : record;
+  if (!note) return record;
+  const room = noteBytes - utf8Bytes(record) - 1;
+  if (utf8Bytes(note) <= room) return `${record}\n${note}`;
+  const marker = ' [shared note truncated]';
+  return `${record}\n${truncateUtf8(note, room - utf8Bytes(marker))}${marker}`;
 };
 
 /** The source fence precedes all local evidence, authoring and cycle writes. */
@@ -152,33 +134,9 @@ export const runNativeSharedPlanStart = Effect.fn('workflowAutomation.runNativeS
       const source = document.source;
       const origins = nativeAuthoringSourceOrigins(document);
       const paths = EffectArray.map(source.files, file => file.path);
-      const inspect = (files: readonly string[], fileOrigins: readonly string[]) =>
-        inCheckout(inspectNativeSourcePaths(checkout, files, fileOrigins));
-      // One whole-snapshot inspection is the common path. When it fails, a per-file
-      // pass separates a deleted file from an unreadable one; only deletion is drift.
-      const observed: {readonly head: string; readonly files: readonly {path: string; sha256?: string}[]} =
-        yield* inspect(paths, origins).pipe(
-          Effect.catch(() =>
-            Effect.gen(function* () {
-              const head = yield* gitValue(['rev-parse', 'HEAD'], checkout);
-              if (!head || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(head)) return yield* unverifiable();
-              const files: {path: string; sha256?: string}[] = [];
-              for (const [index, filePath] of paths.entries()) {
-                const one = yield* inspect([filePath], origins.slice(index, index + 1)).pipe(Effect.option);
-                if (one._tag === 'Some' && one.value.files[0]) {
-                  files.push(one.value.files[0]);
-                  continue;
-                }
-                const target = path.join(checkout, filePath);
-                const exists = yield* fs.exists(target).pipe(Effect.mapError(unverifiable));
-                const link = yield* fs.readLink(target).pipe(Effect.option);
-                if (exists || link._tag === 'Some') return yield* unverifiable();
-                files.push({path: filePath});
-              }
-              return {head, files};
-            }),
-          ),
-        );
+      const observed = yield* inCheckout(inspectNativeSourcePaths(checkout, paths, origins)).pipe(
+        Effect.mapError(unverifiable),
+      );
       if (observed.files.length !== source.files.length) return yield* unverifiable();
       const drifted: SourceDrift[] = [];
       for (const [index, pinned] of source.files.entries()) {
@@ -186,12 +144,8 @@ export const runNativeSharedPlanStart = Effect.fn('workflowAutomation.runNativeS
         if (current?.path !== pinned.path) return yield* unverifiable();
         if (current.sha256 === pinned.sha256) continue;
         const label = nativeSourceDrift({files: [pinned]}, {files: []}, origins.slice(index, index + 1)) ?? pinned.path;
-        if (current.sha256 === undefined) {
-          drifted.push({path: pinned.path, label, deleted: true});
-          continue;
-        }
         const sameText = yield* sameCommittedText(pinned, current.sha256, observed.head);
-        if (!sameText) drifted.push({path: pinned.path, label, deleted: false});
+        if (!sameText) drifted.push({path: pinned.path, label});
       }
       const intolerable = EffectArray.findFirst(drifted, item => !tolerable.has(item.path));
       if (intolerable._tag === 'Some')
@@ -367,93 +321,90 @@ export const runNativeSharedPlanStart = Effect.fn('workflowAutomation.runNativeS
     });
     return {...document.context, evidenceRefs, sharedPlanRef: request.sharedPlanRef};
   };
-  const deleted = new Set(
-    EffectArray.map(
-      EffectArray.filter(drifted, item => item.deleted),
-      item => item.path,
-    ),
-  );
-  const recipientSpec = spec ? withoutDeletedPaths({...spec, context: recipientContext(spec)}, deleted) : undefined;
-  const plainPlan = withoutDeletedPaths({...plan, context: recipientContext(plan)}, deleted);
-  const recipientPlan = drifted.length
-    ? {
-        ...plainPlan,
-        context: {...plainPlan.context, note: driftNote(plainPlan.context.note, drifted, plan.source?.head)},
-      }
-    : plainPlan;
+  const withDriftNote = <D extends NativeAuthoringDocument>(
+    document: D,
+    items: readonly SourceDrift[],
+    head: string | undefined,
+  ): D =>
+    items.length
+      ? {...document, context: {...document.context, note: driftNote(document.context.note, items, head)}}
+      : document;
+  const recipientSpec = spec
+    ? withDriftNote({...spec, context: recipientContext(spec)}, specDrift, spec.source?.head)
+    : undefined;
+  const recipientPlan = withDriftNote({...plan, context: recipientContext(plan)}, drifted, plan.source?.head);
+  const driftedPaths = EffectArray.map(drifted, item => item.path);
   return yield* Effect.acquireUseRelease(
     fs.makeTempDirectory({directory: config.agentContextHome, prefix: 'portable-start-'}),
     stage =>
       Effect.gen(function* () {
-        const writeBusiness = (name: string, document: NativeAuthoringDocument) =>
-          Effect.gen(function* () {
-            const file = path.join(stage, name);
-            yield* fs.writeFileString(file, stableJson(business(document)));
-            return file;
-          });
         const common = {
           callerCwd: checkout,
           featureName: plan.id,
           installationTarget: request.installationTarget,
           ...(request.graphProject === undefined ? {} : {graphProject: request.graphProject}),
         };
+        // A drifted start authors a re-pinned draft. If the run already holds a different
+        // draft (the drift changed, or an approved draft drifted later), start cannot replace it.
+        const startDraft = (kind: 'spec' | 'plan', document: NativeAuthoringDocument, specRef?: string) =>
+          Effect.gen(function* () {
+            const contentFile = path.join(stage, `${kind}.json`);
+            yield* fs.writeFileString(contentFile, stableJson(business(document)));
+            const raw = yield* runNativeTaskAuthoring(config, {
+              ...common,
+              command: 'start',
+              kind,
+              contentFile,
+              ...(specRef === undefined ? {} : {specRef}),
+            }).pipe(
+              Effect.mapError(error =>
+                drifted.length && error.code === 'task-intent-conflict'
+                  ? fail(
+                      'source-drift',
+                      `${EffectArray.join(driftedPaths, ', ')} differ from the shared snapshot and from the existing recipient ${kind} draft. Read that draft with workflow_task_author read, review and save an update against this checkout, then decide and admit it.`,
+                    )
+                  : error,
+              ),
+            );
+            return yield* Schema.decodeUnknownEffect(resultSchema)(raw);
+          });
+        const approve = (authoringRef: string) =>
+          Effect.gen(function* () {
+            const raw = yield* runNativeTaskAuthoring(config, {
+              callerCwd: checkout,
+              command: 'decide',
+              authoringRef,
+              userDecision: 'approve',
+              userResponse: request.userResponse,
+              review: request.review,
+            });
+            return yield* Schema.decodeUnknownEffect(resultSchema)(raw);
+          });
+        // Drift needs a fresh review of each re-pinned draft: start never approves one with the
+        // caller's shared-plan review. A repeated start after that explicit approval continues.
+        const reviewRequired = (kind: 'spec' | 'plan', authoringRef: string, items: readonly SourceDrift[]) => ({
+          status: 'review-required' as const,
+          reason: 'source-drift' as const,
+          kind,
+          runId,
+          authoringRef,
+          sharedPlanRef: request.sharedPlanRef,
+          driftedPaths: EffectArray.map(items, item => item.path),
+          message: `Files the plan changes differ from the shared snapshot. The local ${kind} draft pins current source and records the drift in context.note. Review it, approve it with workflow_task_author decide (fresh review and the actual userResponse), then ${kind === 'spec' ? 'repeat this start for the plan' : 'admit it with delivery and bindings'}.`,
+        });
         let specRef: string | undefined;
         if (recipientSpec) {
-          const file = yield* writeBusiness('spec.json', recipientSpec);
-          const draftRaw = yield* runNativeTaskAuthoring(config, {
-            ...common,
-            command: 'start',
-            kind: 'spec',
-            contentFile: file,
-          });
-          const draft = yield* Schema.decodeUnknownEffect(resultSchema)(draftRaw);
-          const readyRaw = yield* runNativeTaskAuthoring(config, {
-            callerCwd: checkout,
-            command: 'decide',
-            authoringRef: draft.authoringRef,
-            userDecision: 'approve',
-            userResponse: request.userResponse,
-            review: request.review,
-          });
-          const ready = yield* Schema.decodeUnknownEffect(resultSchema)(readyRaw);
+          const draft = yield* startDraft('spec', recipientSpec);
+          if (specDrift.length && draft.status !== 'ready')
+            return reviewRequired('spec', draft.authoringRef, specDrift);
+          const ready = specDrift.length ? draft : yield* approve(draft.authoringRef);
           if (ready.status !== 'ready')
             return yield* fail('approval-required', 'The recipient specification did not become ready.');
           specRef = ready.authoringRef;
         }
-        const planFile = yield* writeBusiness('plan.json', recipientPlan);
-        const draftRaw = yield* runNativeTaskAuthoring(config, {
-          ...common,
-          command: 'start',
-          kind: 'plan',
-          contentFile: planFile,
-          ...(specRef === undefined ? {} : {specRef}),
-        });
-        const draft = yield* Schema.decodeUnknownEffect(resultSchema)(draftRaw);
-        // Drift needs a fresh review of the re-pinned draft: start never approves it. A
-        // repeated start after that explicit approval resumes at admission.
-        if (drifted.length && draft.status !== 'ready')
-          return {
-            status: 'review-required' as const,
-            reason: 'source-drift' as const,
-            runId,
-            authoringRef: draft.authoringRef,
-            sharedPlanRef: request.sharedPlanRef,
-            driftedPaths: EffectArray.map(drifted, item => item.path),
-            message:
-              'Files the plan changes differ from the shared snapshot. The local plan draft pins current source and records the drift in context.note. Review it, approve it with workflow_task_author decide (fresh review and the actual userResponse), then admit it with delivery and bindings.',
-          };
-        const ready = drifted.length
-          ? draft
-          : yield* Schema.decodeUnknownEffect(resultSchema)(
-              yield* runNativeTaskAuthoring(config, {
-                callerCwd: checkout,
-                command: 'decide',
-                authoringRef: draft.authoringRef,
-                userDecision: 'approve',
-                userResponse: request.userResponse,
-                review: request.review,
-              }),
-            );
+        const draft = yield* startDraft('plan', recipientPlan, specRef);
+        if (drifted.length && draft.status !== 'ready') return reviewRequired('plan', draft.authoringRef, drifted);
+        const ready = drifted.length ? draft : yield* approve(draft.authoringRef);
         if (ready.status !== 'ready')
           return yield* fail('approval-required', 'The recipient plan did not become ready.');
         const admitted = yield* Schema.decodeUnknownEffect(admittedSchema)(

@@ -1070,52 +1070,81 @@ effectIt.effect.each([
         expect(
           (yield* (yield* CodeGraphIndexer).index({cwd: driftRepo, threadnoteHome: driftHome})).snapshot.state,
         ).toBe('ready');
-        const firstReview = yield* startDrift;
-        const review = yield* Schema.decodeUnknownEffect(
+        const reviewResult = Schema.decodeUnknownEffect(
           Schema.Struct({
             status: Schema.Literal('review-required'),
             reason: Schema.Literal('source-drift'),
+            kind: Schema.Literals(['spec', 'plan']),
             authoringRef: Schema.String,
             sharedPlanRef: Schema.String,
             driftedPaths: Schema.Array(Schema.String),
           }),
-        )(firstReview);
-        expect(review).toMatchObject({sharedPlanRef: published.sharedPlanRef, driftedPaths: ['source.ts']});
+        );
+        const driftAuthor = (input: object) =>
+          runNativeTaskAuthoring(driftConfig, {callerCwd: driftRepo, ...input}).pipe(
+            Effect.provideService(SystemInfo, driftSystem),
+          );
+        const readDraft = (authoringRef: string) =>
+          Effect.gen(function* () {
+            const read = yield* Schema.decodeUnknownEffect(
+              Schema.Struct({status: Schema.String, document: Schema.Unknown}),
+            )(yield* driftAuthor({command: 'read', authoringRef, detail: 'document'}));
+            return {status: read.status, document: decodeNativeAuthoringDocument(read.document)};
+          });
+        const sharedHead = (read: unknown) =>
+          Schema.decodeUnknownEffect(
+            Schema.Struct({document: Schema.Struct({source: Schema.Struct({head: Schema.String})})}),
+          )(read).pipe(Effect.map(value => value.document.source.head));
+        const driftRecord = (head: string) =>
+          new RegExp(`^Recipient start found source drift .*${head} in source\\.ts\\.`, 'u');
+        const recipientHead = EffectString.trim((yield* git(driftRepo, ['rev-parse', 'HEAD'])).stdout);
+        // The linked spec pins source.ts too, so its draft stops for a fresh review first.
+        const firstReview = yield* startDrift;
+        const specReview = yield* reviewResult(firstReview);
+        expect(specReview).toMatchObject({
+          kind: 'spec',
+          sharedPlanRef: published.sharedPlanRef,
+          driftedPaths: ['source.ts'],
+        });
+        const specDraft = yield* readDraft(specReview.authoringRef);
+        expect(specDraft.status).toBe('draft');
+        expect(specDraft.document.context.note).toMatch(driftRecord(yield* sharedHead(donorSpecRead)));
+        expect(specDraft.document.source?.head).toBe(recipientHead);
         const driftState = yield* readNativeWorkflowState(driftConfig, started.taskRef);
         expect(driftState?.state.cycle).toBeUndefined();
         // A repeated start replays the same draft and changes nothing.
         expect(yield* startDrift).toEqual(firstReview);
         expect((yield* readNativeWorkflowState(driftConfig, started.taskRef))?.revision).toBe(driftState?.revision);
-        const driftAuthor = (input: object) =>
-          runNativeTaskAuthoring(driftConfig, {callerCwd: driftRepo, ...input}).pipe(
-            Effect.provideService(SystemInfo, driftSystem),
-          );
-        const sharedSource = yield* Schema.decodeUnknownEffect(
-          Schema.Struct({document: Schema.Struct({source: Schema.Struct({head: Schema.String})})}),
-        )(donorPlanRead);
-        const draftDocument = decodeNativeAuthoringDocument(
-          (yield* Schema.decodeUnknownEffect(Schema.Struct({document: Schema.Unknown}))(
-            yield* driftAuthor({command: 'read', authoringRef: review.authoringRef, detail: 'document'}),
-          )).document,
+        const freshReview = {
+          userDecision: 'approve',
+          userResponse: 'I reviewed the refreshed draft against this checkout and approve it.',
+          review: {outcome: 'accepted', blockingIssueCount: 0},
+        } as const;
+        const specApproved = yield* decodeAuthor(
+          'drift spec approval',
+          yield* driftAuthor({command: 'decide', authoringRef: specReview.authoringRef, ...freshReview}),
         );
-        expect(draftDocument.context.note).toMatch(
-          new RegExp(
-            `^Recipient start found source drift .*${sharedSource.document.source.head} in source\\.ts\\.`,
-            'u',
-          ),
-        );
-        expect(draftDocument.source?.head).toBe(
-          EffectString.trim((yield* git(driftRepo, ['rev-parse', 'HEAD'])).stdout),
-        );
+        expect(specApproved.status).toBe('ready');
+        const planReview = yield* reviewResult(yield* startDrift);
+        expect(planReview).toMatchObject({kind: 'plan', driftedPaths: ['source.ts']});
+        const planDraft = yield* readDraft(planReview.authoringRef);
+        expect(planDraft.status).toBe('draft');
+        expect(planDraft.document.context.note).toMatch(driftRecord(yield* sharedHead(donorPlanRead)));
+        expect(EffectString.endsWith('[shared note truncated]')(planDraft.document.context.note)).toBe(true);
+        expect(new TextEncoder().encode(planDraft.document.context.note).byteLength).toBeLessThanOrEqual(4096);
+        expect(planDraft.document.source?.head).toBe(recipientHead);
+        expect((yield* readNativeWorkflowState(driftConfig, started.taskRef))?.state.cycle).toBeUndefined();
+        // Drift that changes after the draft exists fails closed and changes nothing.
+        const beforeChange = (yield* readNativeWorkflowState(driftConfig, started.taskRef))?.revision;
+        yield* fs.writeFileString(path.join(driftRepo, 'source.ts'), 'export const fixture = 0;\n');
+        expect(yield* startDrift.pipe(Effect.result)).toMatchObject({
+          failure: {code: 'source-drift', message: expect.stringContaining('source.ts differ')},
+        });
+        expect((yield* readNativeWorkflowState(driftConfig, started.taskRef))?.revision).toBe(beforeChange);
+        yield* git(driftRepo, ['checkout', '--', 'source.ts']);
         const approved = yield* decodeAuthor(
           'drift plan approval',
-          yield* driftAuthor({
-            command: 'decide',
-            authoringRef: review.authoringRef,
-            userDecision: 'approve',
-            userResponse: 'I reviewed the refreshed plan against this checkout and approve it.',
-            review: {outcome: 'accepted', blockingIssueCount: 0},
-          }),
+          yield* driftAuthor({command: 'decide', authoringRef: planReview.authoringRef, ...freshReview}),
         );
         expect(approved.status).toBe('ready');
         expect(
