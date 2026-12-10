@@ -7,7 +7,7 @@ import {
   type NativeCycleRuntime,
 } from '@threadnote/workflow-automations/cycle-runtime';
 import type {NativeCycleSnapshot} from '@threadnote/workflow-automations/cycle-review';
-import {resolveNativeCycleBase, verifyNativeCycleBaseRequalification} from './cycle_git.js';
+import {nativeCycleIsAncestor, resolveNativeCycleBase, verifyNativeCycleBaseRequalification} from './cycle_git.js';
 
 const fail = (message: string) => WorkflowAutomationError.make({code: 'invalid-rebase-recovery', message});
 const readGit = (repo: string, args: readonly string[]) =>
@@ -16,10 +16,15 @@ const readGit = (repo: string, args: readonly string[]) =>
     maxOutputBytes: 16_384,
   }).pipe(Effect.map(result => S.trim(result.stdout)));
 
-/** Historical objects are verified without resolving the mutable comparison label. */
+/**
+ * Historical objects are verified without resolving the mutable comparison label. A reviewable snapshot must also stay in
+ * the history of HEAD: HEAD may move forward or detach at the snapshot, but a rewrite under it (a rebase) needs rebase
+ * recovery or a requalified snapshot first, and a review recorded then would leave neither path open.
+ */
 export const verifyNativeCycleSnapshotEvidence = Effect.fn('workflowAutomation.verifySnapshotEvidence')(function* (
   repo: string,
   snapshot: NativeCycleSnapshot,
+  options: {readonly reviewable?: boolean} = {},
 ) {
   const resolve = (ref: string, kind: 'commit' | 'tree') =>
     readGit(repo, ['rev-parse', '--verify', '--end-of-options', `${ref}^{${kind}}`]).pipe(
@@ -49,6 +54,14 @@ export const verifyNativeCycleSnapshotEvidence = Effect.fn('workflowAutomation.v
         code: 'snapshot-evidence-unavailable',
         message: 'Historical source or comparison evidence no longer resolves exactly.',
       });
+  if (
+    options.reviewable &&
+    !(yield* nativeCycleIsAncestor(repo, snapshot.head, yield* readGit(repo, ['rev-parse', 'HEAD'])))
+  )
+    return yield* WorkflowAutomationError.make({
+      code: 'source-drift',
+      message: 'The branch history changed under this snapshot. Recover the rebase or requalify the snapshot first.',
+    });
 });
 
 /** An explicit unreviewed recovery proves a rewrite, not equivalence or an accepted prior review. */
