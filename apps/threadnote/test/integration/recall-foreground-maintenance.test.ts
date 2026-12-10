@@ -62,7 +62,7 @@ const fixture = Effect.gen(function* () {
   return {fs, path, config, directory};
 });
 describe('foreground reads and lexical maintenance', () => {
-  effectIt.effect('reconciles raw canonical drift once even when freshness epochs were not changed', () =>
+  effectIt.effect('refreshes raw canonical drift once even when freshness epochs were not changed', () =>
     Effect.gen(function* () {
       const {fs, path, config, directory} = yield* fixture;
       const scope = {...config, includeInactive: false};
@@ -70,8 +70,23 @@ describe('foreground reads and lexical maintenance', () => {
       const before = yield* recallIndexStatus(config, false);
       yield* fs.writeFileString(filename, '# Alpha\nreplacement sentinel');
       expect((yield* recallIndexStatus(config, false)).ready).toBe(true);
-      expect((yield* readRecallIndexData(config, {includeInactive: false, query: 'alpha'})).candidates).toEqual([]);
-      expect((yield* readRecallLexicalDemand(scope))?.reconcile).toBe(true);
+      // The read bounds its maintenance request by 100 ms of Clock time. A paused TestClock keeps a loaded host from
+      // cutting that request off, so the read always leaves its demand.
+      const stale = yield* Effect.scoped(
+        TestClock.make().pipe(
+          Effect.flatMap(clock =>
+            readRecallIndexData(config, {includeInactive: false, query: 'alpha'}).pipe(
+              Effect.provideService(Clock.Clock, clock),
+            ),
+          ),
+        ),
+      );
+      expect(stale.candidates).toEqual([]);
+      // A read names the stale document, so it requests a targeted refresh, not a whole-corpus reconcile.
+      expect(yield* readRecallLexicalDemand(scope)).toMatchObject({
+        reconcile: false,
+        staleUris: ['threadnote://resources/alpha.md'],
+      });
       expect((yield* runRecallLexicalWorkerUnit(scope)).state).toBe('complete');
       const ready = yield* readRecallIndexData(config, {includeInactive: false, query: 'replacement'});
       expect(EffectArray.map(ready.candidates, candidate => candidate.uri)).toEqual([
