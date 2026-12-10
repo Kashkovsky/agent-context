@@ -359,6 +359,20 @@ const gitMetadataEntries = Effect.fn('semantic.gitMetadataEntries')(function* (c
   }
   return entries;
 });
+/**
+ * Current branch and commit of a reftable repository, which keeps `HEAD` as a fixed `.invalid` stub and its refs in binary
+ * tables, so the metadata files say nothing about either. Git reads them. None for any other repository, including a
+ * Git too old to know reftable (it cannot have created one).
+ */
+const reftableHead = Effect.fn('semantic.reftableHead')(function* (canonical: string) {
+  const format = yield* gitOutput(canonical, ['rev-parse', '--show-ref-format'], 64);
+  if (Option.isNone(format) || EffectString.trim(format.value) !== 'reftable') return Option.none<string>();
+  const branch = yield* gitOutput(canonical, ['symbolic-ref', '-q', 'HEAD'], 4096);
+  const commit = yield* gitOutput(canonical, ['rev-parse', '-q', '--verify', 'HEAD'], 4096);
+  // A detached HEAD has no branch and an unborn branch has no commit; neither at once means Git could not answer.
+  if (Option.isNone(branch) && Option.isNone(commit)) return yield* basisFault('rejected', 'git-failed', '.git/HEAD');
+  return Option.some(`${Option.getOrElse(branch, () => '')}\n${Option.getOrElse(commit, () => '')}`);
+});
 // localeCompare ordering is part of every existing digest and the native asset pins; code-unit order would change them.
 const sortEntries = (entries: [string, string][]) => entries.sort(([a], [b]) => EffectString.localeCompare(b)(a));
 
@@ -517,7 +531,8 @@ const typeScriptProjectDigest = Effect.fn('semantic.typeScriptProjectDigest')(fu
     ? indexed.value
     : yield* treeDigest(root, true, false, undefined, ignored, untracked);
   if (untracked.length > 0) (yield* SemanticUntrackedContent)(untrackedContentNote(untracked));
-  return digest;
+  const head = yield* reftableHead(canonical);
+  return Option.isSome(head) ? sha256HexSync(`${digest}\0reftable\0${head.value}`) : digest;
 });
 export const semanticTypeScriptProjectDigest = (root: string) =>
   typeScriptProjectDigest(root).pipe(Effect.mapError(diagnosed()));
