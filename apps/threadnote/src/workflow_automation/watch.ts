@@ -46,7 +46,9 @@ import {
   makeNativeWatchNotifier,
   maintainNativeWatchSubscription,
   preflightNativeWatchCodexQueue,
+  hostClaim,
 } from './watch_notification.js';
+import {releaseNativeWatchHostSession} from './watch_host_session.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 
 const id = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u));
@@ -248,7 +250,13 @@ function attachNotification(
     previous.outbox &&
     previous.outbox.attempts > 0 &&
     !(previous.outbox.status === 'failed' && previous.outbox.error === 'host-session-owned');
-  if (rebind && !dropSettledAttempt && previous?.target.host === 'codex' && previous.outbox && previous.outbox.attempts > 0)
+  if (
+    rebind &&
+    !dropSettledAttempt &&
+    previous?.target.host === 'codex' &&
+    previous.outbox &&
+    previous.outbox.attempts > 0
+  )
     throw fail(
       'wakeup-recovery-required',
       'Consume and acknowledge the original Codex notice, or explicitly recover its ambiguous attempt before rebinding.',
@@ -260,6 +268,7 @@ function attachNotification(
     );
   if (
     previous?.outbox?.status === 'sending' &&
+    !dropSettledAttempt &&
     (!sameOwner || (wakeup && stableJson(wakeup) !== stableJson(previous.target)))
   )
     throw fail(
@@ -827,6 +836,20 @@ const runNativeWatchCommand = Effect.fn('workflowWatch.run')(function* (
     if (request.wakeup?.host === 'codex' && !probedCodex && !sameBinding(envelope))
       throw fail('watch-state-conflict', 'The host binding changed during admission; retry the explicit attachment.');
   };
+  // A dropped session attempt keeps its host claim, which no watch could then recover; release it.
+  const releaseDroppedClaim = (previous: NativeWatchEnvelope | undefined, next: NativeWatchEnvelope) =>
+    Effect.gen(function* () {
+      const dropped = previous?.notification;
+      if (
+        options.deliveryUnrecorded !== true ||
+        !dropped?.outbox?.attemptId ||
+        !dropped.outbox.collectorToken ||
+        !isNativeWatchSessionWakeup(dropped.target) ||
+        next.notification?.outbox
+      )
+        return;
+      yield* releaseNativeWatchHostSession((yield* SystemInfo).homeDirectory, hostClaim(config, dropped), true);
+    });
   const now = yield* Clock.currentTimeMillis;
   const plainRenew = request.command === 'renew' && !request.recoverWakeup;
   // A live collector or another terminal recovery still owns a sending attempt; recovery would wake the host twice.
@@ -910,16 +933,24 @@ const runNativeWatchCommand = Effect.fn('workflowWatch.run')(function* (
         );
         const unrecorded = request.command === 'start' && options.deliveryUnrecorded === true;
         if (unrecorded && existing) yield* assertNoOwnedAttempt(existing.envelope);
+        // A `sending` attempt is settled only when no process still runs it.
+        const dropSettledAttempt =
+          unrecorded &&
+          (existing?.envelope.notification?.outbox?.status !== 'sending' ||
+            (!(yield* nativeWatchCollectorAlive(existing.envelope.collector)) &&
+              !(yield* nativeWatchCollectorLockHeld(config, request.watchId))));
         envelope = plainRenew
           ? envelope
           : yield* from(() =>
-              attachNotification(envelope, state, request.wakeup, now, request.recoverWakeup, unrecorded),
+              attachNotification(envelope, state, request.wakeup, now, request.recoverWakeup, dropSettledAttempt),
             );
         const collector = envelope.collector;
         if (collector && (yield* nativeWatchCollectorAlive(collector))) {
           if (request.command !== 'renew' && !(unrecorded && !envelope.stopRequested))
             return yield* fail('collector-busy', 'This watch already has a live collector; use its existing relay.');
-          return {stored: yield* writeNativeWatch(config, {...envelope, state}, existing!.revision), token: null};
+          const stored = yield* writeNativeWatch(config, {...envelope, state}, existing!.revision);
+          yield* releaseDroppedClaim(existing?.envelope, stored.envelope);
+          return {stored, token: null};
         }
         if (collector?.status === 'starting' && now - collector.startedAt < 10_000)
           return yield* fail('collector-starting', 'This collector startup is still owned.');
@@ -951,6 +982,7 @@ const runNativeWatchCommand = Effect.fn('workflowWatch.run')(function* (
           },
           existing?.revision ?? null,
         );
+        yield* releaseDroppedClaim(existing?.envelope, saved.envelope);
         return {stored: saved, token};
       }),
     );

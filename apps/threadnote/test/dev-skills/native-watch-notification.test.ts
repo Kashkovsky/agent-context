@@ -2571,3 +2571,63 @@ it('serializes an owned semantic continuation with the exact retained notice non
     ),
   ).toThrow();
 });
+
+effectIt.effect('releases the host claim of a session attempt that an unrecorded watch drops', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture(1);
+    yield* useTarget(f, claudeTarget);
+    const claim: NativeWatchHostClaim = {
+      format: 'threadnote-native-watch-host-session',
+      version: 1,
+      sessionId: claudeTarget.sessionId,
+      home: f.config.agentContextHome,
+      watchId: 'watch-1',
+      consumerId: 'consumer',
+      wakeupId: 'wakeup',
+      attemptId: receipt,
+      collectorToken: token,
+    };
+    yield* claimNativeWatchHostSession(f.userHome, claim);
+    const stored = yield* f.read();
+    const system = yield* SystemInfo;
+    // The ended session left an ambiguous attempt and its claim; the collector still runs.
+    const outbox = {key: 'watch-1:1:1', first: 1, last: 1, createdAt: 0, attempts: 1, nextAttemptAt: 0} as const;
+    yield* writeNativeWatch(
+      f.config,
+      {
+        ...stored.envelope,
+        collector: {...stored.envelope.collector!, pid: system.processId},
+        notification: {
+          ...stored.envelope.notification!,
+          outbox: {
+            ...outbox,
+            status: 'failed',
+            error: 'host-delivery-ambiguous',
+            attemptId: receipt,
+            collectorToken: token,
+          },
+        },
+      },
+      stored.revision,
+    );
+    const wakeup = {...claudeTarget, sessionId: receipt};
+    yield* runNativeWatch(
+      f.config,
+      {
+        protocolVersion: 1,
+        executorVersion: 1,
+        action: 'watch',
+        command: 'start',
+        watchId: 'watch-1',
+        pr: stored.envelope.state.pr,
+        consumerId: 'consumer',
+        wakeupId: 'wakeup',
+        wakeup,
+      },
+      undefined,
+      {deliveryUnrecorded: true},
+    ).pipe(Effect.provideService(SystemInfo, {...system, homeDirectory: f.userHome}));
+    // A free claim can be taken again.
+    yield* claimNativeWatchHostSession(f.userHome, claim);
+  }).pipe(provide),
+);
