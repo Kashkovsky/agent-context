@@ -17,6 +17,8 @@ import {
   readRecallPublishedMetadataHint,
   readyRecallSelectionPolicy,
   useRecallDatabaseReadOnly,
+  RecallReadyWorkerScope,
+  RECALL_READY_READ_MMAP_LIMIT_BYTES,
   recallSelectionDefersExternalAuthorization,
   DEFAULT_RECALL_QUERY_RESULT_LIMIT as DEFAULT_QUERY_RESULT_LIMIT,
   MAX_READY_RECALL_SOURCE_CHECKS,
@@ -155,6 +157,8 @@ class RecallIndexOperationError extends Schema.TaggedError<
   cause: Schema.optionalKey(Schema.Defect()),
   message: Schema.String,
 }) {}
+
+export {RecallReadyWorkerScope} from './index/read_policy.js';
 
 /** Expected readiness gaps, distinct from unexpected storage or query failures. */
 export class RecallReadyReadUnavailable extends Schema.TaggedError<
@@ -397,10 +401,12 @@ const executeRecallIndexQuery = Effect.fn('recall.executeIndexQuery')(function* 
     const fs = yield* FileSystem.FileSystem;
     const pathService = yield* Path.Path;
     let readState: RecallReadyReadState | undefined;
+    let readyContentGeneration: string | undefined;
     const exactWindows: RecallReadyExactWindow[] = [];
     if (options.readyOnly) {
       yield* sql.unsafe('PRAGMA busy_timeout = 50');
       const metadata = yield* loadRecallMetadata(sql);
+      readyContentGeneration = metadata.get('content_generation');
       if (
         metadata.get('schema_version') !== String(RECALL_INDEX_DATABASE_VERSION) ||
         metadata.get('initialized') !== 'true' ||
@@ -509,16 +515,34 @@ const executeRecallIndexQuery = Effect.fn('recall.executeIndexQuery')(function* 
                   loadIdentityConflicts,
                   metadata.has('document_count') ? Number(metadata.get('document_count')) : undefined,
                 );
-              return 'selections' in effectiveOptions
-                ? yield* Effect.forEach(
-                    effectiveOptions.selections,
-                    selection =>
-                      selectData({...selection, includeInactive: effectiveOptions.includeInactive}).pipe(
-                        Effect.flatMap(filterData),
-                      ),
-                    {concurrency: 1},
-                  )
-                : yield* selectData(effectiveOptions).pipe(Effect.flatMap(filterData));
+              if (!('selections' in effectiveOptions))
+                return yield* selectData(effectiveOptions).pipe(Effect.flatMap(filterData));
+              const selections = effectiveOptions.selections;
+              const reads: {readonly data: RecallIndexData; readonly diagnostics?: RecallIndexQueryDiagnostics}[] = [];
+              for (const [index, selection] of selections.entries()) {
+                const covering = options.readyOnly
+                  ? yield* coveringScopedRecallSelection(sql, selections, index)
+                  : undefined;
+                if (covering !== undefined) {
+                  // Every indexed document is inside the scoped selection, so the global selection is the same read.
+                  const twin = reads[covering];
+                  if (twin.diagnostics !== undefined)
+                    yield* selection.onQueryDiagnostics?.({...twin.diagnostics, postingStatements: 0}) ?? Effect.void;
+                  reads.push(twin);
+                  continue;
+                }
+                let diagnostics: RecallIndexQueryDiagnostics | undefined;
+                const data = yield* selectData({
+                  ...selection,
+                  includeInactive: effectiveOptions.includeInactive,
+                  onQueryDiagnostics: value => {
+                    diagnostics = value;
+                    return selection.onQueryDiagnostics?.(value) ?? Effect.void;
+                  },
+                }).pipe(Effect.flatMap(filterData));
+                reads.push({data, diagnostics});
+              }
+              return EffectArray.map(reads, read => read.data);
             });
     if (options.readyOnly) {
       const validated = yield* validateRecallReadyResult(
@@ -528,6 +552,7 @@ const executeRecallIndexQuery = Effect.fn('recall.executeIndexQuery')(function* 
         result,
         decodeCandidateRow,
         exactWindows,
+        readyContentGeneration,
       );
       result = validated.result;
       if (validated.reconcileNeeded || selectorCanonicalMismatch || metadataStale) {
@@ -547,7 +572,14 @@ const executeRecallIndexQuery = Effect.fn('recall.executeIndexQuery')(function* 
   });
   const runQuery = (
     options.readyOnly
-      ? useRecallDatabaseReadOnly(databasePath, query)
+      ? Effect.gen(function* () {
+          const worker = yield* RecallReadyWorkerScope;
+          return yield* useRecallDatabaseReadOnly(
+            databasePath,
+            query,
+            worker === undefined ? {} : {mmapBytes: RECALL_READY_READ_MMAP_LIMIT_BYTES},
+          );
+        })
       : useRecallDatabase(databasePath, query, activation === undefined)
   ).pipe(
     Effect.onError(cause =>
@@ -1472,6 +1504,34 @@ const selectRecallIndexData = Effect.fn('recall.selectIndexData')(function* (
     queryExhaustive,
     recentCandidates: RecallIndexIdentity.markRecallIdentityConflicts(recentCandidates, identityConflicts),
   } satisfies RecallIndexData;
+});
+
+/**
+ * Find an earlier selection that differs from this one only by URI scopes, when this one is global. The two reads
+ * are equal when no indexed document lies outside the earlier scopes: they select from the same documents with the
+ * same statistics. The SQL scope test is not wider than the in-memory one, so an unclear case runs the query.
+ */
+const coveringScopedRecallSelection = Effect.fn('recall.coveringScopedSelection')(function* (
+  sql: SqlClient.SqlClient,
+  selections: readonly {readonly allowedUriScopes?: readonly string[]}[],
+  index: number,
+) {
+  const selection = selections[index];
+  if (selection === undefined || (selection.allowedUriScopes?.length ?? 0) > 0) return undefined;
+  const comparable = (value: (typeof selections)[number]) =>
+    JSON.stringify({...value, allowedUriScopes: undefined, onQueryDiagnostics: undefined});
+  const target = comparable(selection);
+  for (let earlier = 0; earlier < index; earlier += 1) {
+    const candidate = selections[earlier];
+    if (!candidate.allowedUriScopes?.length || comparable(candidate) !== target) continue;
+    const scope = recallUriScopePredicate('d', candidate.allowedUriScopes);
+    const rows = yield* sql.unsafe<{readonly outside: number}>(
+      `SELECT EXISTS(SELECT 1 FROM documents AS d WHERE (${scope.sql}) IS NOT 1) AS outside`,
+      [...scope.params],
+    );
+    if (rows[0]?.outside === 0) return earlier;
+  }
+  return undefined;
 });
 
 const selectRecallExactMatches = Effect.fn('recall.selectExactMatches')(function* (

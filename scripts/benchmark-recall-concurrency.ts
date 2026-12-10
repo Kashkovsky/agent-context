@@ -1,6 +1,6 @@
 import {loadavg} from 'node:os';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
-import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
+import {getDefaultEnvironment, StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import * as BunRuntime from '@effect/platform-bun/BunRuntime';
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {Array as EffectArray, Console, Effect, FileSystem, Layer, Option, Path, Schema} from 'effect';
@@ -27,6 +27,7 @@ const WARM_CALLS = 2;
 const PROJECT = 'threadnote';
 const SYNTHETIC_USER = 'benchmark';
 const LOG_SETTLE_MILLISECONDS = 10_000;
+const INDEX_REBUILD_TIMEOUT_MILLISECONDS = 30 * 60_000;
 const STDERR_TAIL_CHARACTERS = 2_000;
 
 const HELP = `Measure how recall_context calls queue inside one Threadnote MCP server process.
@@ -38,6 +39,9 @@ Options (each takes one value):
                              WARNING: the run writes logs and index files into this folder. It must be a copy.
                              The script refuses ~/.threadnote, the THREADNOTE_HOME value, and any folder that
                              contains or sits inside either. The operator deletes the copy after the run.
+                             Before it measures, the run rebuilds the copy's lexical and vector indexes with the
+                             measured server ('index rebuild'). A copy keeps the scope of its source home, so
+                             without the rebuild its ready reads find no compatible snapshot and measure no work.
                              Default: a temporary synthetic home that the script deletes itself.
   --documents <n>            Synthetic home only: lexical memory documents to create. Default ${DEFAULTS.documents}.
   --binary <path>            Run the server from this compiled standalone binary (build it with 'bun run build',
@@ -225,6 +229,50 @@ function detectUser(home: string) {
     if (users.length !== 1) return yield* ScriptError.make({message: 'Expected exactly one local user in --home.'});
     return users[0];
   });
+}
+
+/**
+ * Rebuild a home copy's indexes with the measured server. Its output can name private memory, so it is discarded and
+ * a failure reports only the exit code.
+ */
+function rebuildCopyIndexes(
+  serverCommand: (subcommand: readonly string[]) => readonly string[],
+  home: string,
+  cwd: string,
+  env: Record<string, string>,
+) {
+  const [command, ...args] = serverCommand([
+    '--home',
+    home,
+    '--manifest',
+    env.THREADNOTE_MANIFEST ?? '',
+    'index',
+    'rebuild',
+  ]);
+  return Effect.tryPromise({
+    try: () =>
+      // The same inherited variables (HOME, USER, ...) that the MCP transport gives the measured server.
+      Bun.spawn([command, ...args], {
+        cwd,
+        env: {...getDefaultEnvironment(), ...env},
+        killSignal: 'SIGKILL',
+        stderr: 'ignore',
+        stdin: 'ignore',
+        stdout: 'ignore',
+        timeout: INDEX_REBUILD_TIMEOUT_MILLISECONDS,
+      }).exited,
+    catch: cause => ScriptError.make({message: 'The index rebuild of the --home copy could not start.', cause}),
+  }).pipe(
+    Effect.flatMap(exitCode =>
+      exitCode === 0
+        ? Console.error('Rebuilt the --home copy indexes with the measured server.')
+        : ScriptError.make({
+            message:
+              `The index rebuild of the --home copy failed with exit code ${exitCode}. Its output is discarded; ` +
+              'to see it, run the measured server by hand: threadnote --home <copy> index rebuild.',
+          }),
+    ),
+  );
 }
 
 /** Refuse any home that is, contains, or sits inside the real Threadnote home or the THREADNOTE_HOME value. */
@@ -425,29 +473,33 @@ const benchmarkRecallConcurrency = Effect.scoped(
     const user =
       providedHome === undefined ? yield* writeSyntheticHome(home, options.documents) : yield* detectUser(home);
     const config = {account: 'local', agentContextHome: home, user};
-    const indexed = yield* loadRecallIndexData(config, {
-      forceRefresh: providedHome === undefined,
-      includeInactive: false,
-    });
-
     const repository = path.resolve(import.meta.dirname, '..');
     const binary = options.binary === undefined ? undefined : path.resolve(options.binary);
+    const serverEnvironment = {
+      PATH: system.environment().PATH ?? '',
+      THREADNOTE_ACCOUNT: 'local',
+      THREADNOTE_AGENT_ID: 'threadnote',
+      THREADNOTE_HOME: home,
+      THREADNOTE_MANIFEST: path.join(home, 'seed-manifest.yaml'),
+      THREADNOTE_USER: user,
+    };
+    const serverCommand = (subcommand: readonly string[]) =>
+      binary === undefined
+        ? [process.execPath, path.join(repository, 'apps', 'threadnote', 'src', 'standalone.ts'), ...subcommand]
+        : [binary, ...subcommand];
+    if (providedHome !== undefined) yield* rebuildCopyIndexes(serverCommand, home, repository, serverEnvironment);
+    const indexed =
+      providedHome === undefined
+        ? yield* loadRecallIndexData(config, {forceRefresh: true, includeInactive: false})
+        : undefined;
+
     const client = new Client({name: 'threadnote-recall-concurrency', version: '0.0.0'});
+    const [command, ...commandArguments] = serverCommand(['mcp-server']);
     const transport = new StdioClientTransport({
-      args:
-        binary === undefined
-          ? [path.join(repository, 'apps', 'threadnote', 'src', 'standalone.ts'), 'mcp-server']
-          : ['mcp-server'],
-      command: binary ?? process.execPath,
+      args: commandArguments,
+      command,
       cwd: repository,
-      env: {
-        PATH: system.environment().PATH ?? '',
-        THREADNOTE_ACCOUNT: 'local',
-        THREADNOTE_AGENT_ID: 'threadnote',
-        THREADNOTE_HOME: home,
-        THREADNOTE_MANIFEST: path.join(home, 'seed-manifest.yaml'),
-        THREADNOTE_USER: user,
-      },
+      env: serverEnvironment,
       stderr: 'pipe',
     });
     const stderrChunks: string[] = [];
@@ -509,7 +561,7 @@ const benchmarkRecallConcurrency = Effect.scoped(
       schemaVersion: 1,
       server: binary === undefined ? 'source-mode (bun standalone.ts)' : 'compiled binary',
       home: providedHome === undefined ? 'synthetic-temporary' : 'provided-copy',
-      indexedDocuments: indexed.candidates.length,
+      indexedDocuments: indexed === undefined ? 'rebuilt-by-server' : indexed.candidates.length,
       expectedCalls: expected,
       loggedCalls: entries.length,
     };

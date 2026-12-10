@@ -15,6 +15,7 @@ import * as SqliteClient from '@effect/sql-sqlite-bun/SqliteClient';
 import * as SqlClient from 'effect/sql/SqlClient';
 import type {SqlError} from 'effect/sql/SqlError';
 import type {RecallEligibilityPolicy} from '../eligibility.js';
+import type {RecallCandidate} from '../rank.js';
 
 // This private marker permits candidate selection, never returning an authorized result.
 const pendingExternalAuthorization = Symbol('recall.pendingExternalAuthorization');
@@ -55,10 +56,45 @@ export function recallSelectionDefersExternalAuthorization(policy: RecallEligibi
   );
 }
 
+/** Upper bound of the memory map that a ready lexical read may request. */
+export const RECALL_READY_READ_MMAP_LIMIT_BYTES = 1024 * 1024 * 1024;
+
+/** State that one ready-read worker request shares across its reads. */
+export interface RecallReadyWorkerScopeShape {
+  /**
+   * Live projections that this request already read and indexed, keyed by the lexical content generation, the URI
+   * and the source file identity. Never a read result: each read still applies its own selection and fences.
+   */
+  readonly validatedSources: Map<string, RecallCandidate | undefined>;
+}
+
+/**
+ * Present only inside a ready-read worker request. Its lexical reads then map the snapshot into memory instead of
+ * reading each page with a system call, so concurrent workers share the operating-system page cache without kernel
+ * contention, and its reads share validated sources.
+ */
+export const RecallReadyWorkerScope = Context.Reference<RecallReadyWorkerScopeShape | undefined>(
+  '@threadnote/recall/index/RecallReadyWorkerScope',
+  {defaultValue: () => undefined},
+);
+
+export interface RecallReadOnlyDatabaseOptions {
+  /** Requested `PRAGMA mmap_size`; clamped to `RECALL_READY_READ_MMAP_LIMIT_BYTES`. Absent means no memory map. */
+  readonly mmapBytes?: number;
+}
+
+/** @internal Exported for the read-policy test. */
+export function boundedRecallReadMmapBytes(requested: number | undefined): number | undefined {
+  if (requested === undefined || !Number.isFinite(requested) || requested <= 0) return undefined;
+  return Math.min(Math.floor(requested), RECALL_READY_READ_MMAP_LIMIT_BYTES);
+}
+
 export function useRecallDatabaseReadOnly<A, E, R>(
   databasePath: string,
   effect: Effect.Effect<A, E, R | SqlClient.SqlClient>,
+  options: RecallReadOnlyDatabaseOptions = {},
 ): Effect.Effect<A, E | SqlError, Exclude<R, SqlClient.SqlClient>> {
+  const mmapBytes = boundedRecallReadMmapBytes(options.mmapBytes);
   return Effect.scoped(
     Layer.build(
       SqliteClient.layer({
@@ -73,6 +109,11 @@ export function useRecallDatabaseReadOnly<A, E, R>(
       Effect.flatMap(context =>
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
+          // A memory map is safe because a published lexical file never shrinks: no lexical path runs VACUUM or
+          // enables auto_vacuum, and a refresh without activation writes in place under SQLite locks. SQLite takes
+          // its shared lock before it reads mapped pages. On Windows a mapped file cannot be deleted while it is
+          // open, so legacy cleanup after publication is best-effort (see removeLegacyRecallIndexArtifacts).
+          if (mmapBytes !== undefined) yield* sql.unsafe(`PRAGMA mmap_size = ${mmapBytes}`);
           return yield* sql.withTransaction(effect);
         }).pipe(Effect.provideService(SqlClient.SqlClient, Context.get(context, SqlClient.SqlClient))),
       ),

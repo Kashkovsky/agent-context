@@ -519,6 +519,8 @@ jobs:
           apps/threadnote/test/dev-skills/
           apps/threadnote/test/integration/cli.dev-skills.test.ts
           packages/integrations/test/dev-skills-catalog.test.ts
+          apps/threadnote/test/integration/ready-read-native-boundary.test.ts
+          packages/recall/test/unit/recall-read-policy.test.ts
       - name: Graph repair quarantine smoke
         if: matrix.shard == '1/4'
         run: >-
