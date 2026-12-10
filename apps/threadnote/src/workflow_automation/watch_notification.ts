@@ -248,7 +248,7 @@ const persistenceFailure = () =>
     code: 'host-notification-persistence-failed',
     message: 'The owned host worker failed to persist its outcome. No dependent mutation or host replay was applied.',
   });
-const hostClaim = (config: RuntimeConfig, notification: NativeWatchNotification): NativeWatchHostClaim => {
+export const hostClaim = (config: RuntimeConfig, notification: NativeWatchNotification): NativeWatchHostClaim => {
   const target = notification.target;
   if (!isNativeWatchSessionWakeup(target) || !notification.outbox?.attemptId || !notification.outbox.collectorToken)
     throw new Error('A session host claim requires a retained attempt.');

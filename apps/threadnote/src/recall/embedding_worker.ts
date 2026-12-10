@@ -3,12 +3,13 @@ import {SecureRandom} from 'effect/crypto';
 import {vectorIndexStatus, VectorIndexCorrupt} from '@threadnote/recall/vector-index';
 import {lexicalRefreshDisposition} from '@threadnote/recall/mcp/refresh';
 import {
+  expireRecallIndexValidation,
   loadRecallIndexData,
   recallIndexStatus,
   RecallIndexCorrupt,
   RecallIndexSourceChanged,
 } from '@threadnote/recall/index';
-import {Array as EffectArray, Clock, Context, Effect, FileSystem, Option, Path, Schema} from 'effect';
+import {Array as EffectArray, Clock, Context, Effect, FileSystem, Option, Path, Schedule, Schema} from 'effect';
 import {SystemInfo} from '@threadnote/platform/system';
 import {
   BackgroundInferenceAdmission,
@@ -72,8 +73,11 @@ export const runRecallLexicalWorkerUnit = Effect.fn('recall.lexicalWorkerUnit')(
       yield* deferRecallLexicalRefresh(scope, revision, 5000);
       return {state: 'deferred' as const, reason: 'read-maintenance-pending', delay: 5000};
     }
-    if (demand.reconcile || !(yield* recallIndexStatus(scope, scope.includeInactive)).ready)
-      yield* requestRecallLexicalRefresh({...scope, work: undefined}, {reconcile: demand.reconcile});
+    if (demand.reconcile || demand.staleUris?.length || !(yield* recallIndexStatus(scope, scope.includeInactive)).ready)
+      yield* requestRecallLexicalRefresh(
+        {...scope, work: undefined},
+        {reconcile: demand.reconcile, staleUris: demand.staleUris},
+      );
     return (yield* completeRecallLexicalRefresh(scope, revision))
       ? {state: 'complete' as const, delay: 0}
       : {state: 'checkpointed' as const, reason: 'newer-demand', delay: 50};
@@ -81,10 +85,22 @@ export const runRecallLexicalWorkerUnit = Effect.fn('recall.lexicalWorkerUnit')(
   // The snapshot is derived from canonical sources, so an untrusted one is rebuilt here.
   // `threadnote repair` covers only the active scope and would strand the inactive one.
   const repair = lexicalRefreshDisposition(yield* recallIndexStatus(scope, scope.includeInactive)) === 'unsafe';
+  // Named stale documents become marker invalidations, so the pass reindexes only them. An unknown change set
+  // (reconcile), a repair, or a marker that cannot be written forces the whole corpus.
+  const staleUris = demand.staleUris ?? [];
+  const targeted =
+    demand.reconcile !== true && !repair && staleUris.length > 0
+      ? yield* expireRecallIndexValidation(scope.agentContextHome, scope.includeInactive, staleUris).pipe(
+          // The marker lock never waits, so a writer holding it fails this write once; retry before forcing.
+          Effect.retry({schedule: Schedule.spaced('50 millis'), times: 2}),
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        )
+      : false;
   const result = yield* loadRecallIndexData(scope, {
     includeInactive: scope.includeInactive,
     memoryIds: [],
-    forceRefresh: demand.reconcile === true || repair,
+    forceRefresh: demand.reconcile === true || repair || (staleUris.length > 0 && !targeted),
   }).pipe(Effect.result);
   if (result._tag === 'Failure') {
     if (Schema.is(RecallIndexSourceChanged)(result.failure))

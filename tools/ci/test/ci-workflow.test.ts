@@ -851,6 +851,9 @@ it('partitions the complete serialized Windows inventory with four balanced shar
     'apps/threadnote/test/dev-skills/',
     'apps/threadnote/test/integration/cli.dev-skills.test.ts',
     'packages/integrations/test/dev-skills-catalog.test.ts',
+    'apps/threadnote/test/integration/ready-read-native-boundary.test.ts',
+    'packages/recall/test/unit/recall-read-policy.test.ts',
+    'packages/platform/test/unit/command-session.test.ts',
   ]);
 });
 

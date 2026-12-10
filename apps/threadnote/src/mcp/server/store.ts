@@ -68,7 +68,8 @@ export function registerStoreTool(
       {
         nativeFree: true,
         annotations: {readOnlyHint: false},
-        description: 'Owned handoff status. Never resubmit pending/unknown saves.',
+        description:
+          'Owned handoff status. Resubmit only when state=failed and retrySafe=true; never for pending/unknown.',
         inputSchema: {
           operationId: Schema.String,
           cancel: McpInput.boolean('Cancel before authorization'),

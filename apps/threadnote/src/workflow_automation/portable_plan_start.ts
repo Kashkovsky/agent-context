@@ -15,7 +15,7 @@ import {stableJson} from '../workflow_memory/protocol.js';
 import {inspectNativeSourcePaths, nativeAuthoringSourceOrigins, nativeSourceDrift} from './authoring.js';
 import {runNativeTaskAuthoring, encodeNativeAuthoringTaskRef} from './task_authoring.js';
 import {readNativeTaskView} from './task.js';
-import {readPortablePlanPayload} from './portable_plan.js';
+import {portableEvidenceRefs, readPortablePlanPayload} from './portable_plan.js';
 import {readNativeWorkflowState} from './store.js';
 import {readNativeTaskInstalledTarget} from './task_admission.js';
 import {AuthoringRootSchema, decodeAuthoringArtifact} from './authoring_artifacts.js';
@@ -50,6 +50,47 @@ const business = (document: NativeAuthoringDocument) =>
         'compactOrigin',
       ]);
 
+interface SourceDrift {
+  readonly path: string;
+  readonly label: string;
+}
+
+const noteBytes = 4096;
+const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength;
+const truncateUtf8 = (text: string, maximum: number) => {
+  if (utf8Bytes(text) <= maximum) return text;
+  let kept = '';
+  let size = 0;
+  for (const character of text) {
+    const width = utf8Bytes(character);
+    if (size + width > maximum) break;
+    kept += character;
+    size += width;
+  }
+  return kept;
+};
+
+/** context.note is outside the plan intent digest, so the record does not change the reviewed intent. */
+const driftNote = (note: string, drifted: readonly SourceDrift[], head: string | undefined) => {
+  const names = EffectArray.map(drifted, item => item.path);
+  let listed = '';
+  for (const [index, name] of names.entries()) {
+    const next = listed ? `${listed}, ${name}` : name;
+    if (utf8Bytes(next) > 2048) {
+      listed = `${listed} and ${names.length - index} more`;
+      break;
+    }
+    listed = next;
+  }
+  const line = `Recipient start found source drift from the shared snapshot${head ? ` at ${head}` : ''} in ${listed}. Source was re-pinned from the recipient checkout; review before phase 1.`;
+  const record = truncateUtf8(line, noteBytes);
+  if (!note) return record;
+  const room = noteBytes - utf8Bytes(record) - 1;
+  if (utf8Bytes(note) <= room) return `${record}\n${note}`;
+  const marker = ' [shared note truncated]';
+  return `${record}\n${truncateUtf8(note, room - utf8Bytes(marker))}${marker}`;
+};
+
 /** The source fence precedes all local evidence, authoring and cycle writes. */
 export const runNativeSharedPlanStart = Effect.fn('workflowAutomation.runNativeSharedPlanStart')(function* (
   config: RuntimeConfig,
@@ -76,6 +117,13 @@ export const runNativeSharedPlanStart = Effect.fn('workflowAutomation.runNativeS
   const system = yield* SystemInfo;
   const inCheckout = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(Effect.provideService(SystemInfo, {...system, currentDirectory: () => checkout}));
+  // Drift is tolerable only in files some phase changes; the recipient re-pins them and reviews again.
+  const tolerable = new Set(EffectArray.flatMap(plan.phases, phase => phase.affectedPaths));
+  const unverifiable = () =>
+    fail(
+      'source-drift',
+      'The recipient source cannot be verified against the shared snapshot. Commit and review a matching local revision.',
+    );
   const checkSource = (document: NativeAuthoringDocument) =>
     Effect.gen(function* () {
       if (!document.source)
@@ -83,97 +131,98 @@ export const runNativeSharedPlanStart = Effect.fn('workflowAutomation.runNativeS
           'source-drift',
           'The shared document has no pinned source; review a current local revision.',
         );
+      const source = document.source;
       const origins = nativeAuthoringSourceOrigins(document);
-      const observed = yield* inCheckout(
-        inspectNativeSourcePaths(
-          checkout,
-          EffectArray.map(document.source.files, file => file.path),
-          origins,
-        ),
-      ).pipe(
-        Effect.mapError(() =>
-          fail(
-            'source-drift',
-            'The recipient source cannot be verified against the shared snapshot. Commit and review a matching local revision.',
-          ),
-        ),
+      const paths = EffectArray.map(source.files, file => file.path);
+      const observed = yield* inCheckout(inspectNativeSourcePaths(checkout, paths, origins)).pipe(
+        Effect.mapError(unverifiable),
       );
-      // The recipient HEAD is its own commit; only cited file content fences the shared snapshot.
-      const firstDrift = nativeSourceDrift(document.source, observed, origins);
-      if (firstDrift === undefined) return;
-      const driftAt = (label: string) => () =>
-        fail('source-drift', `${label} differs from the shared snapshot. Update and review the plan locally.`);
-      if (observed.files.length !== document.source.files.length) return yield* driftAt(firstDrift)();
-      for (const [index, pinned] of document.source.files.entries()) {
+      if (observed.files.length !== source.files.length) return yield* unverifiable();
+      const drifted: SourceDrift[] = [];
+      for (const [index, pinned] of source.files.entries()) {
         const current = observed.files[index];
-        if (current?.path !== pinned.path) return yield* driftAt(firstDrift)();
+        if (current?.path !== pinned.path) return yield* unverifiable();
         if (current.sha256 === pinned.sha256) continue;
-        const drift = driftAt(
-          nativeSourceDrift({files: [pinned]}, {files: [current]}, origins.slice(index, index + 1)) ?? firstDrift,
-        );
-        // Git may render the same committed text with LF or CRLF on either
-        // checkout. Admit only those two exact renderings of the pinned blob.
-        const actual = yield* fs.realPath(path.join(checkout, pinned.path)).pipe(Effect.mapError(drift));
-        if (!pipe(actual, EffectString.startsWith(checkout + path.sep))) return yield* drift();
-        const stat = yield* fs.stat(actual).pipe(Effect.mapError(drift));
-        if (stat.type !== 'File' || Number(stat.size) > 1_000_000) return yield* drift();
-        const bytes = yield* fs.readFile(actual).pipe(Effect.mapError(drift));
-        if (bytes.byteLength > 1_000_000 || sha256HexSync(bytes) !== current.sha256) return yield* drift();
-        const blob = yield* runBinaryCommandEffect(
-          'git',
-          [
-            '--no-optional-locks',
-            '--no-replace-objects',
-            '-C',
-            checkout,
-            'show',
-            `${observed.head}:${pinned.path}`,
-            '--',
-          ],
-          {allowFailure: true, timeoutMs: 10_000, maxOutputBytes: 1_000_001, sensitiveOutput: true},
-        ).pipe(Effect.mapError(drift));
-        if (blob.exitCode !== 0 || blob.stdout.byteLength > 1_000_000) return yield* drift();
-        let lineFeeds = 0;
-        for (const byte of blob.stdout) {
-          if (byte === 0 || byte === 13) return yield* drift();
-          if (byte === 10) lineFeeds++;
-        }
-        if (lineFeeds === 0 || blob.stdout.byteLength + lineFeeds > 1_000_000) return yield* drift();
-        yield* Effect.try({
-          try: () => new TextDecoder('utf-8', {fatal: true}).decode(blob.stdout),
-          catch: drift,
-        });
-        const crlf = new Uint8Array(blob.stdout.byteLength + lineFeeds);
-        let position = 0;
-        for (const byte of blob.stdout) {
-          if (byte === 10) crlf[position++] = 13;
-          crlf[position++] = byte;
-        }
-        const allowed = new Set([sha256HexSync(blob.stdout), sha256HexSync(crlf)]);
-        if (!allowed.has(pinned.sha256) || !allowed.has(current.sha256)) return yield* drift();
-        const clean = yield* runCommandEffect(
-          'git',
-          [
-            '--no-optional-locks',
-            '-C',
-            checkout,
-            'diff',
-            '--no-ext-diff',
-            '--quiet',
-            observed.head,
-            '--',
-            `:(literal)${pinned.path}`,
-          ],
-          {allowFailure: true, timeoutMs: 10_000, maxOutputBytes: 4096, sensitiveOutput: true},
-        ).pipe(Effect.mapError(drift));
-        if (clean.exitCode !== 0) return yield* drift();
+        const label = nativeSourceDrift({files: [pinned]}, {files: []}, origins.slice(index, index + 1)) ?? pinned.path;
+        const sameText = yield* sameCommittedText(pinned, current.sha256, observed.head);
+        if (!sameText) drifted.push({path: pinned.path, label});
       }
+      const intolerable = EffectArray.findFirst(drifted, item => !tolerable.has(item.path));
+      if (intolerable._tag === 'Some')
+        return yield* fail(
+          'source-drift',
+          `${intolerable.value.label} differs from the shared snapshot. Update and review the plan locally.`,
+        );
+      return drifted;
     });
-  yield* checkSource(plan);
-  if (spec) yield* checkSource(spec);
+  // Git may render the same committed text with LF or CRLF on either
+  // checkout. Admit only those two exact renderings of the pinned blob.
+  const sameCommittedText = (pinned: {readonly path: string; readonly sha256: string}, current: string, head: string) =>
+    Effect.gen(function* () {
+      const differs = () => fail('source-drift', 'differs');
+      const actual = yield* fs.realPath(path.join(checkout, pinned.path)).pipe(Effect.mapError(differs));
+      if (!pipe(actual, EffectString.startsWith(checkout + path.sep))) return yield* differs();
+      const stat = yield* fs.stat(actual).pipe(Effect.mapError(differs));
+      if (stat.type !== 'File' || Number(stat.size) > 1_000_000) return yield* differs();
+      const bytes = yield* fs.readFile(actual).pipe(Effect.mapError(differs));
+      if (bytes.byteLength > 1_000_000 || sha256HexSync(bytes) !== current) return yield* differs();
+      const blob = yield* runBinaryCommandEffect(
+        'git',
+        ['--no-optional-locks', '--no-replace-objects', '-C', checkout, 'show', `${head}:${pinned.path}`, '--'],
+        {allowFailure: true, timeoutMs: 10_000, maxOutputBytes: 1_000_001, sensitiveOutput: true},
+      ).pipe(Effect.mapError(differs));
+      if (blob.exitCode !== 0 || blob.stdout.byteLength > 1_000_000) return yield* differs();
+      let lineFeeds = 0;
+      for (const byte of blob.stdout) {
+        if (byte === 0 || byte === 13) return yield* differs();
+        if (byte === 10) lineFeeds++;
+      }
+      if (lineFeeds === 0 || blob.stdout.byteLength + lineFeeds > 1_000_000) return yield* differs();
+      yield* Effect.try({
+        try: () => new TextDecoder('utf-8', {fatal: true}).decode(blob.stdout),
+        catch: differs,
+      });
+      const crlf = new Uint8Array(blob.stdout.byteLength + lineFeeds);
+      let position = 0;
+      for (const byte of blob.stdout) {
+        if (byte === 10) crlf[position++] = 13;
+        crlf[position++] = byte;
+      }
+      const allowed = new Set([sha256HexSync(blob.stdout), sha256HexSync(crlf)]);
+      if (!allowed.has(pinned.sha256) || !allowed.has(current)) return yield* differs();
+      const clean = yield* runCommandEffect(
+        'git',
+        [
+          '--no-optional-locks',
+          '-C',
+          checkout,
+          'diff',
+          '--no-ext-diff',
+          '--quiet',
+          head,
+          '--',
+          `:(literal)${pinned.path}`,
+        ],
+        {allowFailure: true, timeoutMs: 10_000, maxOutputBytes: 4096, sensitiveOutput: true},
+      ).pipe(Effect.mapError(differs));
+      if (clean.exitCode !== 0) return yield* differs();
+    }).pipe(Effect.match({onFailure: () => false, onSuccess: () => true}));
+  const planDrift = yield* checkSource(plan);
+  const specDrift = spec ? yield* checkSource(spec) : [];
+  const driftByPath = new Map<string, SourceDrift>();
+  for (const item of [...planDrift, ...specDrift]) driftByPath.set(item.path, driftByPath.get(item.path) ?? item);
+  const drifted = [...driftByPath.values()].sort((left, right) =>
+    left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
+  );
   yield* readNativeTaskInstalledTarget(config, request.installationTarget, checkout);
   const runId = 'task-' + pipe(sha256HexSync(`${project}\n${plan.id}`), EffectString.slice(0, 48));
   const existingRun = yield* readNativeWorkflowState(config, runId);
+  if (existingRun?.state.cycle && drifted[0])
+    // An admitted run owns its source from admission; its local edits are not a new shared-plan start.
+    return yield* fail(
+      'source-drift',
+      `${drifted[0].label} differs from the shared snapshot and this recipient run is already admitted. Continue it by runId ${runId} instead of restarting from the shared plan.`,
+    );
   if (existingRun) {
     const currentRoot = EffectArray.findFirst(
       [...existingRun.state.operations].reverse(),
@@ -265,72 +314,97 @@ export const runNativeSharedPlanStart = Effect.fn('workflowAutomation.runNativeS
     localEvidence.set(item.sourceUri, {uri: item.uri, memoryId: item.memoryId, revision: item.revision});
   }
   const recipientContext = (document: NativeAuthoringDocument) => {
-    const evidenceRefs = EffectArray.map(document.context.evidenceRefs, reference => {
+    const evidenceRefs = EffectArray.map(portableEvidenceRefs(document.context.evidenceRefs, plan), reference => {
       const local = localEvidence.get(reference.uri);
       if (!local) throw fail('portable-plan-missing', 'The recipient evidence mapping is incomplete.');
       return local;
     });
     return {...document.context, evidenceRefs, sharedPlanRef: request.sharedPlanRef};
   };
-  const recipientSpec = spec ? {...spec, context: recipientContext(spec)} : undefined;
-  const recipientPlan = {...plan, context: recipientContext(plan)};
+  const withDriftNote = <D extends NativeAuthoringDocument>(
+    document: D,
+    items: readonly SourceDrift[],
+    head: string | undefined,
+  ): D =>
+    items.length
+      ? {...document, context: {...document.context, note: driftNote(document.context.note, items, head)}}
+      : document;
+  const recipientSpec = spec
+    ? withDriftNote({...spec, context: recipientContext(spec)}, specDrift, spec.source?.head)
+    : undefined;
+  const recipientPlan = withDriftNote({...plan, context: recipientContext(plan)}, drifted, plan.source?.head);
+  const driftedPaths = EffectArray.map(drifted, item => item.path);
   return yield* Effect.acquireUseRelease(
     fs.makeTempDirectory({directory: config.agentContextHome, prefix: 'portable-start-'}),
     stage =>
       Effect.gen(function* () {
-        const writeBusiness = (name: string, document: NativeAuthoringDocument) =>
-          Effect.gen(function* () {
-            const file = path.join(stage, name);
-            yield* fs.writeFileString(file, stableJson(business(document)));
-            return file;
-          });
         const common = {
           callerCwd: checkout,
           featureName: plan.id,
           installationTarget: request.installationTarget,
           ...(request.graphProject === undefined ? {} : {graphProject: request.graphProject}),
         };
+        // A drifted start authors a re-pinned draft. If the run already holds a different
+        // draft (the drift changed, or an approved draft drifted later), start cannot replace it.
+        const startDraft = (kind: 'spec' | 'plan', document: NativeAuthoringDocument, specRef?: string) =>
+          Effect.gen(function* () {
+            const contentFile = path.join(stage, `${kind}.json`);
+            yield* fs.writeFileString(contentFile, stableJson(business(document)));
+            const raw = yield* runNativeTaskAuthoring(config, {
+              ...common,
+              command: 'start',
+              kind,
+              contentFile,
+              ...(specRef === undefined ? {} : {specRef}),
+            }).pipe(
+              Effect.mapError(error =>
+                drifted.length && error.code === 'task-intent-conflict'
+                  ? fail(
+                      'source-drift',
+                      `${EffectArray.join(driftedPaths, ', ')} differ from the shared snapshot and from the existing recipient ${kind} draft. Read that draft with workflow_task_author read, review and save an update against this checkout, then decide and admit it.`,
+                    )
+                  : error,
+              ),
+            );
+            return yield* Schema.decodeUnknownEffect(resultSchema)(raw);
+          });
+        const approve = (authoringRef: string) =>
+          Effect.gen(function* () {
+            const raw = yield* runNativeTaskAuthoring(config, {
+              callerCwd: checkout,
+              command: 'decide',
+              authoringRef,
+              userDecision: 'approve',
+              userResponse: request.userResponse,
+              review: request.review,
+            });
+            return yield* Schema.decodeUnknownEffect(resultSchema)(raw);
+          });
+        // Drift needs a fresh review of each re-pinned draft: start never approves one with the
+        // caller's shared-plan review. A repeated start after that explicit approval continues.
+        const reviewRequired = (kind: 'spec' | 'plan', authoringRef: string, items: readonly SourceDrift[]) => ({
+          status: 'review-required' as const,
+          reason: 'source-drift' as const,
+          kind,
+          runId,
+          authoringRef,
+          sharedPlanRef: request.sharedPlanRef,
+          driftedPaths: EffectArray.map(items, item => item.path),
+          message: `Files the plan changes differ from the shared snapshot. The local ${kind} draft pins current source and records the drift in context.note. Review it, approve it with workflow_task_author decide (fresh review and the actual userResponse), then ${kind === 'spec' ? 'repeat this start for the plan' : 'admit it with delivery and bindings'}.`,
+        });
         let specRef: string | undefined;
         if (recipientSpec) {
-          const file = yield* writeBusiness('spec.json', recipientSpec);
-          const draftRaw = yield* runNativeTaskAuthoring(config, {
-            ...common,
-            command: 'start',
-            kind: 'spec',
-            contentFile: file,
-          });
-          const draft = yield* Schema.decodeUnknownEffect(resultSchema)(draftRaw);
-          const readyRaw = yield* runNativeTaskAuthoring(config, {
-            callerCwd: checkout,
-            command: 'decide',
-            authoringRef: draft.authoringRef,
-            userDecision: 'approve',
-            userResponse: request.userResponse,
-            review: request.review,
-          });
-          const ready = yield* Schema.decodeUnknownEffect(resultSchema)(readyRaw);
+          const draft = yield* startDraft('spec', recipientSpec);
+          if (specDrift.length && draft.status !== 'ready')
+            return reviewRequired('spec', draft.authoringRef, specDrift);
+          const ready = specDrift.length ? draft : yield* approve(draft.authoringRef);
           if (ready.status !== 'ready')
             return yield* fail('approval-required', 'The recipient specification did not become ready.');
           specRef = ready.authoringRef;
         }
-        const planFile = yield* writeBusiness('plan.json', recipientPlan);
-        const draftRaw = yield* runNativeTaskAuthoring(config, {
-          ...common,
-          command: 'start',
-          kind: 'plan',
-          contentFile: planFile,
-          ...(specRef === undefined ? {} : {specRef}),
-        });
-        const draft = yield* Schema.decodeUnknownEffect(resultSchema)(draftRaw);
-        const readyRaw = yield* runNativeTaskAuthoring(config, {
-          callerCwd: checkout,
-          command: 'decide',
-          authoringRef: draft.authoringRef,
-          userDecision: 'approve',
-          userResponse: request.userResponse,
-          review: request.review,
-        });
-        const ready = yield* Schema.decodeUnknownEffect(resultSchema)(readyRaw);
+        const draft = yield* startDraft('plan', recipientPlan, specRef);
+        if (drifted.length && draft.status !== 'ready') return reviewRequired('plan', draft.authoringRef, drifted);
+        const ready = drifted.length ? draft : yield* approve(draft.authoringRef);
         if (ready.status !== 'ready')
           return yield* fail('approval-required', 'The recipient plan did not become ready.');
         const admitted = yield* Schema.decodeUnknownEffect(admittedSchema)(

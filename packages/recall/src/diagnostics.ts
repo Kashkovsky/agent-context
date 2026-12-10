@@ -56,6 +56,16 @@ export interface RecallVectorRefreshRecord extends RecallVectorBuildOutcome {
   readonly staleDurationMilliseconds?: number;
 }
 
+/** Where the time of a published build went. These fields are logged only; the refresh table does not hold them. */
+export interface RecallVectorBuildTiming {
+  /** The delta base copy; 0 for a full walk. */
+  readonly copyMilliseconds: number;
+  /** Admitted batches completed before the activating one. */
+  readonly activeMilliseconds: number;
+  /** Time between admitted batches. It uses wall-clock time, so it includes any process downtime between them. */
+  readonly admissionWaitMilliseconds: number;
+}
+
 /** Counts, closed reasons and error values only; the log writer reduces `error` to a safe type label. */
 export type RecallDiagnostic =
   | (RecallLexicalRefreshOutcome & {
@@ -63,10 +73,11 @@ export type RecallDiagnostic =
       readonly scope: RecallDiagnosticScope;
       readonly durationMilliseconds: number;
     })
-  | (RecallVectorRefreshRecord & {
-      readonly event: 'recall.vector-build';
-      readonly scope: RecallDiagnosticScope;
-    })
+  | (RecallVectorRefreshRecord &
+      RecallVectorBuildTiming & {
+        readonly event: 'recall.vector-build';
+        readonly scope: RecallDiagnosticScope;
+      })
   | {
       readonly event: 'recall.lexical-refresh-failed';
       readonly scope: RecallDiagnosticScope;

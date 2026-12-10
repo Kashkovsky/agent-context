@@ -2,6 +2,8 @@ import {VECTOR_SCOPE_MAPPING_VERSION} from './generation-compatibility.js';
 import {Array as EffectArray} from 'effect';
 import {Cause, Effect, FileSystem, Option, Path, Result, Schema} from 'effect';
 import {hasReadCleanupUnconfirmed} from '@threadnote/platform/read_deadline';
+import {readExclusiveFileLockOwner} from '@threadnote/platform/file/lock';
+import {SystemInfo} from '@threadnote/platform/system';
 import {LocalModelRuntime} from '@threadnote/inference/engine/local-model-runtime';
 import {LocalModelCatalog, type LocalModelManifest} from '@threadnote/inference/models/catalog';
 import {LocalModelStore} from '@threadnote/inference/models/store';
@@ -74,6 +76,7 @@ import {
   type VectorReadModel,
 } from '../vector-index.js';
 import {recallVectorCompactionRunning, requestRecallVectorCompactionWhenDue} from './compaction.js';
+import {recallVectorLockPath} from './storage.js';
 
 /** The read side of the vector index: readiness, the opening of a semantic read, and its scores. */
 const wireVectorModel = (manifest: VectorReadModel): RecallVectorReadModel => ({
@@ -159,6 +162,20 @@ export const vectorIndexMatchesGeneration = Effect.fn('vectorIndex.matchesGenera
 });
 
 /**
+ * A live process other than a compaction holds the model writer lock: a build or delta publish may still be
+ * writing the file. The compaction keeps its own notice, so it does not count here.
+ */
+const vectorPublishInProgress = Effect.fn('vectorIndex.publishInProgress')(function* (home: string, modelId: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const owner = yield* readExclusiveFileLockOwner(fs, recallVectorLockPath(path, home, modelId));
+  if (Option.isNone(owner)) return false;
+  const system = yield* Effect.serviceOption(SystemInfo);
+  if (Option.isSome(system) && !system.value.isProcessRunning(owner.value.processId)) return false;
+  return !(yield* recallVectorCompactionRunning(home, modelId).pipe(Effect.orElseSucceed(() => false)));
+});
+
+/**
  * Read only the active generation metadata and retain the distinction between
  * an absent/stale derived index and structural storage failure. Callers may
  * safely schedule ordinary generation work for missing/stale state, but must
@@ -190,8 +207,14 @@ export const vectorIndexGenerationReadiness = Effect.fn('vectorIndex.generationR
       value => Schema.decodeUnknownSync(recallVectorReadinessSchema)(value),
     );
   }
-  const active = yield* readActiveVectorGeneration(home, manifest).pipe(Effect.result);
-  if (Result.isFailure(active)) return 'corrupt' as const;
+  let active = yield* readActiveVectorGeneration(home, manifest).pipe(Effect.result);
+  if (Result.isFailure(active)) {
+    // A read that raced a build or delta publish is stale, never corrupt. A publish commits before it releases
+    // the writer lock, so one that finished since the failure is visible to the re-read after the lock check.
+    if (yield* vectorPublishInProgress(home, manifest.id)) return 'stale' as const;
+    active = yield* readActiveVectorGeneration(home, manifest).pipe(Effect.result);
+    if (Result.isFailure(active)) return 'corrupt' as const;
+  }
   if (!active.success) return 'missing' as const;
   if (vectorGenerationIsCurrent(active.success, manifest, corpusGeneration, authorizationKey))
     return 'current' as const;

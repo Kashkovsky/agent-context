@@ -33,6 +33,8 @@ import {
   recallIndexDatabaseFilename,
   readRecallMemoryIdentities,
   readRecallMemoryLinks,
+  makeRecallReadyWorkerScope,
+  RecallReadyWorkerScope,
 } from '@threadnote/recall/index';
 import {
   requestRecallLexicalRefresh,
@@ -449,7 +451,7 @@ describe('ready lexical readers', () => {
     ['relations', {relations: [{type: 'references', uri: 'threadnote://resources/other.md'}]}],
     ['validTo', {validTo: '2020-01-01T00:00:00.000Z'}],
   ] as const)
-    effectIt.effect(`queues reconciliation before eligibility for changed ${name}`, () =>
+    effectIt.effect(`queues a targeted refresh before eligibility for changed ${name}`, () =>
       Effect.gen(function* () {
         const {fs, config, filename, uri} = yield* fixture;
         const current = parseMemoryDocument(uri, body())!;
@@ -462,10 +464,13 @@ describe('ready lexical readers', () => {
         const result = yield* readRecallIndexData(config, {includeInactive: false, query: 'alpha'});
         expect(result.candidates).toEqual([]);
         expect(result.readState).toEqual({freshness: 'stale', maintenance: 'queued'});
-        expect((yield* readRecallLexicalDemand({...config, includeInactive: false}))?.reconcile).toBe(true);
+        // The read names the stale document, so the refresh is targeted, not a forced whole-corpus reconcile.
+        const demand = yield* readRecallLexicalDemand({...config, includeInactive: false});
+        expect(demand?.staleUris).toEqual([uri]);
+        expect(demand?.reconcile).not.toBe(true);
       }).pipe(provideTestClock),
     );
-  effectIt.effect('enqueues once with the strongest reason when a stale marker and source drift coexist', () =>
+  effectIt.effect('enqueues once, naming the drifted document, when a stale marker and source drift coexist', () =>
     Effect.gen(function* () {
       const {fs, config, filename, uri} = yield* fixture;
       yield* expireRecallIndexValidation(config.agentContextHome, false, [uri]);
@@ -479,7 +484,9 @@ describe('ready lexical readers', () => {
         ),
       );
       expect(wakes).toBe(1);
-      expect((yield* readRecallLexicalDemand({...config, includeInactive: false}))?.reconcile).toBe(true);
+      const demand = yield* readRecallLexicalDemand({...config, includeInactive: false});
+      expect(demand?.staleUris).toEqual([uri]);
+      expect(demand?.reconcile).not.toBe(true);
     }).pipe(provideTestClock),
   );
   effectIt.effect('does not schedule maintenance when selected hydration is interrupted', () =>
@@ -644,6 +651,109 @@ describe('ready lexical readers', () => {
       expect(maximum).toBe(8);
       expect(reads.size).toBe(24);
       expect([...reads.values()]).toEqual(Array.from({length: 24}, () => 1));
+    }).pipe(provide),
+  );
+  effectIt.effect('reads a global selection once only while its scoped twin covers every indexed document', () =>
+    Effect.gen(function* () {
+      const {fs, path, config, filename, uri} = yield* fixture;
+      const postingQueries = (selections: Parameters<typeof readRecallIndexDataBatch>[1]['selections']) =>
+        Effect.gen(function* () {
+          let count = 0;
+          const observe = CurrentTransformer.of(statement =>
+            Effect.sync(() => {
+              if (/postings AS p/u.test(statement.compile()[0])) count += 1;
+              return statement;
+            }),
+          );
+          const result = yield* readRecallIndexDataBatch(config, {includeInactive: false, selections}).pipe(
+            Effect.provideService(CurrentTransformer, observe),
+          );
+          return {count, uris: EffectArray.map(result, data => EffectArray.map(data.candidates, c => c.uri))};
+        });
+      const scoped = {query: 'alpha', allowedUriScopes: [uri], eligibility};
+      const global = {query: 'alpha', eligibility};
+      const single = yield* postingQueries([scoped]);
+      const covered = yield* postingQueries([scoped, global]);
+      expect(covered.count).toBe(single.count);
+      expect(covered.uris).toEqual([[uri], [uri]]);
+
+      const outsideUri = 'threadnote://user/me/memories/durable/beta.md';
+      yield* fs.writeFileString(
+        path.join(path.dirname(filename), 'beta.md'),
+        EffectString.replace('Useful alpha sentinel evidence.', 'Another alpha sentinel note.')(body()),
+      );
+      yield* loadRecallIndexData(config, {includeInactive: false, forceRefresh: true});
+      const uncovered = yield* postingQueries([scoped, global]);
+      expect(uncovered.count).toBeGreaterThan(single.count);
+      expect(uncovered.uris[0]).toEqual([uri]);
+      expect([...uncovered.uris[1]].sort()).toEqual([uri, outsideUri]);
+    }).pipe(provide),
+  );
+  effectIt.effect('returns the same ranked ready reads inside a worker request as outside one', () =>
+    Effect.gen(function* () {
+      const {fs, path, config, filename} = yield* fixture;
+      const texts = [
+        'Alpha sentinel ranking evidence about recall workers.',
+        'Recall workers share alpha pages under concurrent load.',
+        'A sentinel note on lexical ranking and alpha recall.',
+        'Unrelated beta material with one alpha mention.',
+      ];
+      for (const [index, text] of texts.entries())
+        yield* fs.writeFileString(
+          path.join(path.dirname(filename), `parity-${index}.md`),
+          EffectString.replace('Useful alpha sentinel evidence.', text)(body()),
+        );
+      yield* loadRecallIndexData(config, {includeInactive: false, forceRefresh: true});
+      const selections = [
+        {query: 'alpha recall ranking', allowedUriScopes: ['threadnote://user/me/memories'], eligibility, limit: 8},
+        {query: 'alpha recall ranking', eligibility, limit: 8},
+        {query: 'sentinel workers', eligibility, limit: 3},
+      ];
+      const read = Effect.all([
+        readRecallIndexDataBatch(config, {includeInactive: false, selections}),
+        readRecallExactMatches(config, {
+          includeInactive: false,
+          terms: ['alpha', 'sentinel'],
+          uriScopes: ['threadnote://user/me/memories'],
+          eligibility,
+        }),
+      ]);
+      let mapped = 0;
+      const countMaps = CurrentTransformer.of(statement =>
+        Effect.sync(() => {
+          if (/PRAGMA mmap_size = [1-9]/u.test(statement.compile()[0])) mapped += 1;
+          return statement;
+        }),
+      );
+      const outside = yield* read.pipe(Effect.provideService(CurrentTransformer, countMaps));
+      expect(mapped).toBe(0);
+      const inside = yield* read.pipe(
+        Effect.provideService(RecallReadyWorkerScope, makeRecallReadyWorkerScope()),
+        Effect.provideService(CurrentTransformer, countMaps),
+      );
+      // Both reads (batch and exact) mapped the snapshot; the result must not depend on it.
+      expect(mapped).toBe(2);
+      expect(EffectArray.flatMap(outside[0], data => data.candidates).length).toBeGreaterThan(4);
+      expect(inside).toEqual(outside);
+    }).pipe(provide),
+  );
+  effectIt.effect('re-reads a shared validated source after it changes within one worker request', () =>
+    Effect.gen(function* () {
+      const {fs, config, filename, uri} = yield* fixture;
+      const memo = new Map();
+      const read = readRecallIndexData(config, {includeInactive: false, query: 'alpha', eligibility}).pipe(
+        Effect.provideService(RecallReadyWorkerScope, {...makeRecallReadyWorkerScope(), validatedSources: memo}),
+      );
+      expect(EffectArray.map((yield* read).candidates, candidate => candidate.uri)).toEqual([uri]);
+      expect(memo.size).toBe(1);
+      expect(EffectArray.map((yield* read).candidates, candidate => candidate.uri)).toEqual([uri]);
+      expect(memo.size).toBe(1);
+      // The indexed projection no longer matches the edited source, so the shared entry must not hide the change.
+      yield* fs.writeFileString(filename, body('other-project'));
+      const changed = yield* read;
+      expect(changed.candidates).toEqual([]);
+      expect(changed.readState?.freshness).toBe('stale');
+      expect(memo.size).toBe(2);
     }).pipe(provide),
   );
   effectIt.effect('rejects an unsupported ready schema without modifying the database', () =>

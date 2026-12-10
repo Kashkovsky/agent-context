@@ -6,7 +6,9 @@ import {
   CommandExecutor,
   CommandOutputLimitExceeded,
   CommandTimedOut,
+  type CommandExecutionError,
   type CommandOptions,
+  type CommandSession,
 } from '@threadnote/platform/command';
 import {
   CallerReadCancellation,
@@ -29,6 +31,7 @@ import {
   recallReadyReadRequestSchema,
   recallReadyReadResponseSchema,
   type RecallReadyReadRequest,
+  type RecallReadyReadTiming,
 } from '@threadnote/recall/read_boundary';
 import {
   RECALL_READY_READ_INPUT_BYTES,
@@ -68,8 +71,66 @@ export function readyReadWorkerInvocation(executable: string, entrypoint: string
   };
 }
 
+/**
+ * The worker sessions of one call. Sequential reads share one live worker; a read that overlaps another uses a
+ * one-shot worker. A failed read kills its session, and the next read starts a fresh one.
+ */
+export interface ReadyRecallReadSessions {
+  session: CommandSession | undefined;
+  openedAt: number;
+  sequence: number;
+  busy: boolean;
+  heldMilliseconds: number;
+  opened: boolean;
+}
+
+export const makeReadyRecallReadSessions = (): ReadyRecallReadSessions => ({
+  session: undefined,
+  openedAt: 0,
+  sequence: 0,
+  busy: false,
+  heldMilliseconds: 0,
+  opened: false,
+});
+
+const settleSession = (sessions: ReadyRecallReadSessions, session: CommandSession) => {
+  if (sessions.session !== session) return;
+  sessions.heldMilliseconds += performance.now() - sessions.openedAt;
+  sessions.session = undefined;
+};
+
+/** Ends a session at once with verified owned exit; a session that already ended returns its first outcome. */
+const killSession = (sessions: ReadyRecallReadSessions, session: CommandSession) =>
+  session.kill.pipe(
+    Effect.ensuring(Effect.sync(() => settleSession(sessions, session))),
+    Effect.mapError(() => RecallReadyReadBoundaryError.make({reason: 'cleanup-unconfirmed'})),
+  );
+
+/** Closes the live session of a call; its owned exit must be verified like a one-shot worker's. */
+export const closeReadyRecallReadSessions = (sessions: ReadyRecallReadSessions) =>
+  Effect.suspend(() => {
+    const session = sessions.session;
+    if (session === undefined) return Effect.void;
+    return session.close.pipe(
+      Effect.ensuring(Effect.sync(() => settleSession(sessions, session))),
+      Effect.mapError(() => RecallReadyReadBoundaryError.make({reason: 'cleanup-unconfirmed'})),
+    );
+  });
+
+const commandBoundaryError = (error: CommandExecutionError) =>
+  RecallReadyReadBoundaryError.make({
+    reason: Schema.is(CommandCleanupUnconfirmed)(error)
+      ? 'cleanup-unconfirmed'
+      : Schema.is(CommandTimedOut)(error)
+        ? 'budget-exhausted'
+        : Schema.is(CommandOutputLimitExceeded)(error)
+          ? 'output-limit'
+          : 'worker-failed',
+  });
+
 export const makeReadyRecallReadBoundary = Effect.fn('recall.makeReadyReadBoundary')(function* (
   deadline: ReadDeadline | undefined,
+  sessions?: ReadyRecallReadSessions,
 ) {
   const command = yield* CommandExecutor;
   const system = yield* SystemInfo;
@@ -193,47 +254,113 @@ export const makeReadyRecallReadBoundary = Effect.fn('recall.makeReadyReadBounda
           deadline === undefined ? 0 : yield* readDeadlineRemaining(deadline, CLEANUP_AND_DECODE_RESERVE_MILLISECONDS);
         if (deadline !== undefined && timeoutMs <= 0)
           return yield* RecallReadyReadBoundaryError.make({reason: 'budget-exhausted'});
-        const result = yield* command
-          .execute(
-            invocation.executable,
-            deadline === undefined
-              ? [...invocation.arguments, RECALL_READY_READ_CALLER_CANCELLATION_ARGUMENT]
-              : invocation.arguments,
-            {
-              env: {...system.environment(), THREADNOTE_HOME: request.config.agentContextHome},
+        const workerArguments =
+          deadline === undefined
+            ? [...invocation.arguments, RECALL_READY_READ_CALLER_CANCELLATION_ARGUMENT]
+            : invocation.arguments;
+        const env = {...system.environment(), THREADNOTE_HOME: request.config.agentContextHome};
+        const verifyOwnedProcessExit = system.platform === 'win32' ? ('leader' as const) : ('group' as const);
+        const openSession = command.openSession;
+        const sequence = sessions === undefined ? undefined : sessions.sequence + 1;
+        // One call reads one home. An overlapping read, or a line over the worker's input bound, uses a one-shot worker.
+        const line =
+          sequence === undefined || openSession === undefined || sessions?.busy !== false
+            ? undefined
+            : yield* Effect.try({
+                try: () => new TextEncoder().encode(JSON.stringify({sequence, request})),
+                catch: () => RecallReadyReadBoundaryError.make({reason: 'invalid-protocol'}),
+              });
+        const sessionRead =
+          sessions !== undefined &&
+          openSession !== undefined &&
+          line !== undefined &&
+          line.byteLength <= RECALL_READY_READ_INPUT_BYTES &&
+          !sessions.busy;
+        const commandStartedAt = performance.now();
+        let used: CommandSession | undefined;
+        let stdout: string;
+        if (sessionRead) {
+          sessions.busy = true;
+          stdout = yield* Effect.gen(function* () {
+            // A failed or exited worker is replaced; its exit is verified first.
+            if (sessions.session !== undefined && !sessions.session.usable())
+              yield* killSession(sessions, sessions.session);
+            // The spawned worker is recorded before any interruption can land, so the call always closes it.
+            const session =
+              sessions.session ??
+              (yield* openSession(invocation.executable, workerArguments, {
+                env,
+                forceKillAfterMilliseconds: 0,
+                verifyOwnedProcessExit,
+              }).pipe(
+                Effect.tap(opened =>
+                  Effect.sync(() => {
+                    sessions.session = opened;
+                    sessions.openedAt = performance.now();
+                    sessions.opened = true;
+                  }),
+                ),
+                Effect.uninterruptible,
+              ));
+            used = session;
+            sessions.sequence += 1;
+            return yield* session.request(line, {maxOutputBytes: RECALL_READY_READ_OUTPUT_BYTES, timeoutMs});
+          }).pipe(
+            Effect.mapError(error =>
+              Schema.is(RecallReadyReadBoundaryError)(error) ? error : commandBoundaryError(error),
+            ),
+            Effect.ensuring(
+              Effect.sync(() => {
+                sessions.busy = false;
+              }),
+            ),
+          );
+        } else {
+          const result = yield* command
+            .execute(invocation.executable, workerArguments, {
+              env,
               input,
               maxOutputBytes: RECALL_READY_READ_OUTPUT_BYTES,
               timeoutMs,
               forceKillAfterMilliseconds: 0,
               sensitiveOutput: true,
-              verifyOwnedProcessExit: system.platform === 'win32' ? 'leader' : 'group',
-            },
-          )
-          .pipe(
-            Effect.mapError(error =>
-              RecallReadyReadBoundaryError.make({
-                reason: Schema.is(CommandCleanupUnconfirmed)(error)
-                  ? 'cleanup-unconfirmed'
-                  : Schema.is(CommandTimedOut)(error)
-                    ? 'budget-exhausted'
-                    : Schema.is(CommandOutputLimitExceeded)(error)
-                      ? 'output-limit'
-                      : 'worker-failed',
-              }),
-            ),
-          );
-        // Only scoped command completion is usable; no detached ownership or late output.
+              verifyOwnedProcessExit,
+            })
+            .pipe(Effect.mapError(commandBoundaryError));
+          stdout = result.stdout;
+        }
+        const decodeStartedAt = performance.now();
+        // A rejected session response ends its worker with the same owned cleanup proof as any other failure.
+        const rejectSession = (error: RecallReadyReadBoundaryError) =>
+          used === undefined || sessions === undefined
+            ? Effect.fail(error)
+            : killSession(sessions, used).pipe(Effect.andThen(Effect.fail(error)));
+        // Only scoped command completion or a live session response is usable; no detached ownership or late output.
         const response = yield* Schema.decodeEffect(Schema.fromJsonString(recallReadyReadResponseSchema), {
           onExcessProperty: 'error',
-        })(result.stdout).pipe(Effect.mapError(() => RecallReadyReadBoundaryError.make({reason: 'invalid-protocol'})));
-        if (response.binding !== recallReadyReadBinding(request) || response.operation !== request.operation)
-          return yield* RecallReadyReadBoundaryError.make({reason: 'invalid-protocol'});
+        })(stdout).pipe(
+          Effect.catch(() => rejectSession(RecallReadyReadBoundaryError.make({reason: 'invalid-protocol'}))),
+        );
+        if (
+          response.binding !== recallReadyReadBinding(request) ||
+          response.operation !== request.operation ||
+          response.sequence !== (used === undefined ? undefined : sequence)
+        )
+          return yield* rejectSession(RecallReadyReadBoundaryError.make({reason: 'invalid-protocol'}));
         if (response.outcome === 'failed' && response.failure !== undefined)
           return yield* RecallReadyReadBoundaryError.make({reason: response.failure});
+        const timing: RecallReadyReadTiming = {
+          commandMilliseconds: decodeStartedAt - commandStartedAt,
+          decodeMilliseconds: performance.now() - decodeStartedAt,
+          ...(response.workerMilliseconds === undefined ? {} : {workerMilliseconds: response.workerMilliseconds}),
+          ...(response.workerBootMilliseconds === undefined
+            ? {}
+            : {workerBootMilliseconds: response.workerBootMilliseconds}),
+        };
         yield* wakeQueuedMaintenance(request, response.maintenanceRequested);
         if (deadline !== undefined && (yield* readDeadlineRemaining(deadline)) <= 0)
           return yield* RecallReadyReadBoundaryError.make({reason: 'budget-exhausted'});
-        return response;
+        return {...response, timing};
       }).pipe(
         Effect.onError(cause => {
           if (Cause.hasInterrupts(cause)) return Effect.void;
@@ -253,6 +380,12 @@ export function withReadyRecallReadBoundary<A, E, R>(
     readonly boundProgram?: boolean;
     readonly callerCancellation?: boolean;
     readonly readMilliseconds?: number;
+    /**
+     * Serve the call's sequential reads from one worker session. The session closes when the call ends; the call
+     * then fails with cleanup-unconfirmed if its owned exit cannot be verified. `onSessionHold` receives the time
+     * the call held worker sessions, and so their standalone process leases.
+     */
+    readonly session?: {readonly onSessionHold?: (milliseconds: number) => Effect.Effect<void>};
   } = {},
 ) {
   const program = Effect.gen(function* () {
@@ -261,11 +394,25 @@ export function withReadyRecallReadBoundary<A, E, R>(
     const deadline = (yield* CallerReadCancellation)
       ? undefined
       : yield* makeReadDeadline(options.readMilliseconds ?? RECALL_READY_READ_MILLISECONDS);
-    const boundary = yield* makeReadyRecallReadBoundary(deadline);
-    return yield* (options.boundProgram && deadline !== undefined ? withinReadDeadline(deadline, effect) : effect).pipe(
+    const sessions = options.session === undefined ? undefined : makeReadyRecallReadSessions();
+    const boundary = yield* makeReadyRecallReadBoundary(deadline, sessions);
+    const run = (options.boundProgram && deadline !== undefined ? withinReadDeadline(deadline, effect) : effect).pipe(
       Effect.provideService(RecallReadyReadBoundary, boundary),
       effect =>
         deadline === undefined ? effect : effect.pipe(Effect.provideService(ReadyRecallReadDeadline, deadline)),
+    );
+    if (sessions === undefined) return yield* run;
+    const onSessionHold = options.session?.onSessionHold;
+    return yield* Effect.uninterruptibleMask(restore =>
+      Effect.gen(function* () {
+        const exit = yield* Effect.exit(restore(run));
+        const closed = yield* Effect.exit(closeReadyRecallReadSessions(sessions));
+        if (sessions.opened && onSessionHold !== undefined)
+          yield* onSessionHold(Math.round(sessions.heldMilliseconds * 1000) / 1000);
+        if (Exit.isFailure(closed))
+          return yield* Effect.failCause(Exit.isFailure(exit) ? Cause.combine(exit.cause, closed.cause) : closed.cause);
+        return yield* exit;
+      }),
     );
   });
   if (!options.callerCancellation) return program;

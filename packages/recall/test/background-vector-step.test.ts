@@ -22,7 +22,8 @@ import {it as effectIt} from '@effect/vitest';
 import * as SqliteClient from '@effect/sql-sqlite-bun/SqliteClient';
 import * as SqlClient from 'effect/sql/SqlClient';
 import {Database} from 'bun:sqlite';
-import {Array as EffectArray, Clock, Effect, FileSystem, Layer, Option, Path} from 'effect';
+import {Array as EffectArray, Clock, Effect, Exit, FileSystem, Layer, Option, Path} from 'effect';
+import {RecallDiagnosticsPort, type RecallDiagnostic} from '../src/diagnostics.js';
 import type {SecureRandom} from 'effect/crypto';
 import {TestClock} from 'effect/testing';
 import {describe, expect, vi} from 'vitest';
@@ -184,6 +185,71 @@ const fixture = recallVectorStepFixture(
 );
 
 describe('resumable recall vector preparation', () => {
+  effectIt.effect('adds batch time and admission wait to the target and the vector-build event', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const clock = yield* Clock.Clock;
+      let samples = 0;
+      const diagnostics: RecallDiagnostic[] = [];
+      const batch = (stillDesired: Effect.Effect<boolean, unknown> = Effect.succeed(true)) =>
+        runRecallVectorPreparationBatch(f.config, manifest, stillDesired).pipe(
+          Effect.provideService(LocalModelStore, f.store),
+          Effect.provideService(LocalModelRuntime, f.runtime),
+          Effect.provideService(RecallDiagnosticsPort, (_home, diagnostic) =>
+            Effect.sync(() => {
+              diagnostics.push(diagnostic);
+            }),
+          ),
+          Effect.provideService(Clock.Clock, {
+            ...clock,
+            monotonicTimeNanos: Effect.sync(() => BigInt(samples++) * 10_000_000n),
+          }),
+        );
+      const timing = Effect.sync(() => {
+        const db = new Database(f.filename, {readonly: true});
+        try {
+          return db
+            .query<{active_ms: number; admission_wait_ms: number; last_batch_end_ms: number | null}, []>(
+              'SELECT active_ms,admission_wait_ms,last_batch_end_ms FROM idle_recall_targets',
+            )
+            .get()!;
+        } finally {
+          db.close();
+        }
+      });
+      yield* TestClock.setTime(1_000);
+      yield* batch();
+      const afterFirst = yield* timing;
+      expect(afterFirst.active_ms).toBeGreaterThan(0);
+      expect(afterFirst).toMatchObject({admission_wait_ms: 0, last_batch_end_ms: 1_000});
+      // A failing batch still adds its active time, and the gap between its start and the previous end counts
+      // as wait, whatever process ran in between.
+      yield* TestClock.setTime(6_000);
+      f.before(Effect.fail('inference failed'));
+      const failing = yield* Effect.exit(batch());
+      f.before(Effect.void);
+      expect(Exit.isFailure(failing)).toBe(true);
+      const afterFailure = yield* timing;
+      expect(afterFailure.active_ms).toBeGreaterThan(afterFirst.active_ms);
+      expect(afterFailure).toMatchObject({admission_wait_ms: 5_000, last_batch_end_ms: 6_000});
+      for (let turn = 0; turn < 200 && !diagnostics.length; turn++) yield* batch();
+      expect(diagnostics).toEqual([
+        expect.objectContaining({
+          event: 'recall.vector-build',
+          kind: 'full',
+          changedCount: 1,
+          copiedChunkCount: 0,
+          reusedChunkCount: expect.any(Number),
+          embeddedChunkCount: expect.any(Number),
+          durationMilliseconds: expect.any(Number),
+          copyMilliseconds: 0,
+          activeMilliseconds: expect.any(Number),
+          admissionWaitMilliseconds: 5_000,
+        }),
+      ]);
+    }).pipe(provideFixtureLayer(platform)),
+  );
+
   effectIt.effect('retains full and delta refresh counts and durations across retirement', () =>
     Effect.gen(function* () {
       const f = yield* fixture;

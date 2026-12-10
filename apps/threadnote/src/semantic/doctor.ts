@@ -335,7 +335,17 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
             ...(bundledProfile ? {providerSource: 'bundled'} : {}),
           },
         );
-      const written = yield* writeSemanticHostProfile(config, worktree, profile, request.expectedDigest, setupScope);
+      // A setup that only refreshes the bundled compiler (no caller profile) applies to the profile read in this call:
+      // the write below still compares against it under the lock. A caller-supplied profile replaces a different saved
+      // one only against the digest the caller observed.
+      const expectedDigest = request.expectedDigest ?? (bundledProfile ? selected?.digest : undefined);
+      if (selected && profileChange === 'update' && expectedDigest !== selected.digest)
+        return result(
+          'incompatible',
+          `The saved profile differs from this request. To replace it, rerun with apply:true and expectedDigest:"${selected.digest}", or run setup without a profile to refresh the bundled compiler`,
+          {providers, profileDigest: selected.digest, profileChange},
+        );
+      const written = yield* writeSemanticHostProfile(config, worktree, profile, expectedDigest, setupScope);
       javaImportPolicy = profile.javaImport ? (profile.enabled ? 'configured' : 'disabled') : 'absent';
       javaImportMode = profile.javaImport?.mode;
       return result(

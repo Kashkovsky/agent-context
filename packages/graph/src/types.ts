@@ -821,6 +821,10 @@ export const CodeGraphSemanticStatusSchema = Schema.Struct({
   modelId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(256))),
   attempt: Schema.optionalKey(Schema.Int.check(Schema.isBetween({minimum: 0, maximum: 3}))),
   completedSymbols: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  /** Eligible symbols of an unfinished build; present with `completedSymbols` while a generation is building. */
+  totalSymbols: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  /** Epoch milliseconds of the last claim renewal. A value that stops moving shows a stalled build. */
+  lastProgressAt: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
   reason: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(512))),
   retryAt: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
 });

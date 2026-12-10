@@ -18,7 +18,10 @@ Close out in order:
    Use stable project/topic + `replaceUri`. Handoffs accept explicit `keywords` and preserve them on replacement;
    `clearKeywords` removes them. Omit `regenerateKeywords`: handoffs never generate keywords.
    Compiled MCP `pending`/`unknown` or dead/missing receipts never prove no write; never resubmit. Follow the same
-   `operationId` with `memory_write_status`; require `complete` + canonical/lexical proof. Source/direct saves stay synchronous.
+   `operationId` with `memory_write_status`; require `complete` + canonical/lexical proof. `state: failed` with
+   `retrySafe: true` wrote nothing: fix `failureCode`, then resubmit (`write-rejected` on an existing topic: recall that
+   handoff and resubmit with its URI as `replaceUri`). `stage: failed` with `retrySafe: false` is `unknown`: read the target
+   with `read_context`, run `threadnote repair` if needed, never resubmit blind. Source/direct saves stay synchronous.
 2. Only when the session produced reusable durable knowledge, preview a five-field Knowledge Delta (`decisions` +
    `rationale`, `constraints`, `verificationPerformed`, `knowledgeInvalidated`, `unresolvedRisks`) with a complete
    `review_session_context` call with task, outcome, project, `callerCwd`, `sourceCommit`, and those fields. Candidates need

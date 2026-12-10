@@ -34,7 +34,7 @@ reads ignored dependency types. In a Git worktree the check takes unchanged trac
 25,000 changed or untracked files and 512 MB. It also returns `capacity` for more than 20,000 untracked files, more than
 256 MB of untracked files, or one untracked file over 32 MB. A mass touch or copy can make Git's index stat data stale for more files and
 return `capacity`; run `git status` or `git update-index --refresh` in the worktree, then start readiness again. Release pruning keeps
-an earlier standalone release while a saved profile names a provider bundled in it; run setup again to use the current
+an earlier standalone release while a saved profile names a provider bundled in it; run `threadnote semantic setup --yes` again to use the current
 release's provider. Status exposes no
 source text, host artifact paths, provider stderr, environment values, bootstrap tokens or writer capabilities. Detailed
 source-bearing query responses remain confined to their authorized caller. Repository request fields cannot grant build,
@@ -47,10 +47,10 @@ all its worktrees (see [One setup for all worktrees of a repository](#one-setup-
 Guided setup finds the Git worktree root,
 checks the TypeScript compiler bundled with this release against its reviewed pins, shows what it will change and asks
 before it saves the profile. `--yes` confirms without a prompt; without a terminal, setup saves nothing unless `--yes` is
-given. Run it again after an update to use the compiler of the new release. Nothing is downloaded and no provider starts.
+given. Run `threadnote semantic setup --yes` in each project again after an update to use the compiler of the new release. Nothing is downloaded and no provider starts.
 
 Agents and scripts use `threadnote semantic setup --json` with a request on stdin. If the request has no `profile`, setup
-selects the bundled TypeScript compiler, keeps the other saved providers and reports `providerSource: "bundled"`. A setup
+selects the bundled TypeScript compiler, keeps the other saved providers and, with `apply: true`, replaces an older saved compiler without `expectedDigest`. It reports `providerSource: "bundled"`. A setup
 preview reports `profileChange` (`create`, `update` or `none`). A JSON command whose stdin is a terminal answers at once
 with `invalid-request` instead of waiting for input.
 

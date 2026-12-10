@@ -21,6 +21,7 @@ import {
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {
   decodePortablePlanRef,
+  encodePortablePlanRef,
   publishPortablePlanPayload,
   readPortablePlanPayload,
 } from '../../src/workflow_automation/portable_plan.js';
@@ -60,14 +61,15 @@ async function cloneShareHome(
   root: string,
   remote: string,
   user: string,
+  team = 'default',
 ): Promise<{
   readonly config: ShareRuntime;
   readonly home: string;
   readonly worktree: string;
 }> {
   const home = join(root, `home-${user}`);
-  const worktree = join(home, 'share', 'worktrees', 'default');
-  const gitdir = join(home, 'share', 'teams', 'default.gitdir');
+  const worktree = join(home, 'share', 'worktrees', team);
+  const gitdir = join(home, 'share', 'teams', `${team}.gitdir`);
   await mkdir(dirname(worktree), {recursive: true});
   await mkdir(dirname(gitdir), {recursive: true});
   await git(['clone', `--separate-git-dir=${gitdir}`, '--branch', 'main', '--', remote, worktree]);
@@ -75,12 +77,12 @@ async function cloneShareHome(
   await git(['config', 'user.name', 'Threadnote Test'], worktree);
   const config: ShareRuntime = {account: 'local', agentContextHome: home, agentId: 'threadnote', user};
   const teams: ShareTeamsFile = {
-    defaultTeam: 'default',
+    defaultTeam: team,
     teams: {
-      default: {
+      [team]: {
         addedAt: new Date(0).toISOString(),
         gitdir,
-        name: 'default',
+        name: team,
         remote,
         worktree,
       },
@@ -92,6 +94,86 @@ async function cloneShareHome(
   return {config, home, worktree};
 }
 
+async function createShareRemote(root: string): Promise<string> {
+  const remote = join(root, 'remote.git');
+  const seed = join(root, 'seed');
+  await mkdir(seed, {recursive: true});
+  await git(['init', '--bare', remote]);
+  await git(['init'], seed);
+  await git(['checkout', '-b', 'main'], seed);
+  await git(['config', 'user.email', 'threadnote-test@example.com'], seed);
+  await git(['config', 'user.name', 'Threadnote Test'], seed);
+  await writeFile(join(seed, 'README.md'), '# Shared memories\n', 'utf8');
+  await git(['add', 'README.md'], seed);
+  await git(['commit', '-m', 'initial'], seed);
+  await git(['remote', 'add', 'origin', remote], seed);
+  await git(['push', '-u', 'origin', 'main'], seed);
+  await git(['--git-dir', remote, 'symbolic-ref', 'HEAD', 'refs/heads/main']);
+  return remote;
+}
+
+function portablePlanFixture(sourceUri: string) {
+  const plan = decodeNativeAuthoringDocument({
+    format: 'threadnote-native-authoring',
+    schemaVersion: 1,
+    id: 'fixture',
+    project: 'threadnote',
+    title: 'Shared fixture',
+    objective: 'Transfer one exact plan.',
+    requirements: [{id: 'r', behavior: 'Preserve the fixture.'}],
+    context: {codeRefs: [], evidenceRefs: [], note: 'Synthetic test fixture.'},
+    source: null,
+    sourceFreeReason: 'This share boundary fixture has no repository source.',
+    kind: 'plan',
+    current: {summary: 'The fixture is local.', components: [], contracts: [], diagram: ''},
+    target: {summary: 'The fixture is shared.', components: [], contracts: [], diagram: ''},
+    phases: [
+      {
+        id: 'phase',
+        title: 'Share fixture',
+        outcome: 'A recipient reads it.',
+        dependsOn: [],
+        affectedPaths: [],
+        newPaths: [],
+        contracts: [],
+        safeBoundary: 'Only synthetic data is published.',
+        acceptance: [
+          {
+            id: 'a',
+            criterion: 'Recipient reads the plan.',
+            verification: 'Compare the decoded plan.',
+            requirementIds: ['r'],
+          },
+        ],
+      },
+    ],
+    decisions: [],
+    openQuestions: [],
+    review: {required: true, reason: 'Fixture review.'},
+  });
+  if (plan.kind !== 'plan') throw new Error('Invalid fixture');
+  const documentHash = nativeAuthoringDigest(plan);
+  const payload = {
+    format: 'threadnote-portable-plan' as const,
+    version: 1 as const,
+    project: 'threadnote',
+    plan: {document: canonicalAuthoringJson(plan), documentHash},
+    evidence: [],
+    provenance: {
+      root: {
+        uri: sourceUri,
+        memoryId: 'tn_two_home_roundtrip_fixture',
+        revision: sha256HexSync('synthetic-donor-root'),
+      },
+      documentHash,
+      intentHash: nativeSpecIntentDigest(plan, 2),
+      review: {outcome: 'accepted' as const, blockingIssueCount: 0 as const},
+      approval: 'approved' as const,
+    },
+  };
+  return {plan, payload};
+}
+
 describe('share two-home round trip', () => {
   afterEach(async () => {
     await Promise.all(EffectArray.map(homes.splice(0), path => rm(path, {force: true, recursive: true})));
@@ -100,20 +182,7 @@ describe('share two-home round trip', () => {
   it('publishes from one home and recalls the same canonical identity after sync on another', async () => {
     const root = await mkdtemp(join(tmpdir(), 'threadnote-share-two-home-'));
     homes.push(root);
-    const remote = join(root, 'remote.git');
-    const seed = join(root, 'seed');
-    await mkdir(seed, {recursive: true});
-    await git(['init', '--bare', remote]);
-    await git(['init'], seed);
-    await git(['checkout', '-b', 'main'], seed);
-    await git(['config', 'user.email', 'threadnote-test@example.com'], seed);
-    await git(['config', 'user.name', 'Threadnote Test'], seed);
-    await writeFile(join(seed, 'README.md'), '# Shared memories\n', 'utf8');
-    await git(['add', 'README.md'], seed);
-    await git(['commit', '-m', 'initial'], seed);
-    await git(['remote', 'add', 'origin', remote], seed);
-    await git(['push', '-u', 'origin', 'main'], seed);
-    await git(['--git-dir', remote, 'symbolic-ref', 'HEAD', 'refs/heads/main']);
+    const remote = await createShareRemote(root);
 
     const publisher = await cloneShareHome(root, remote, 'denys');
     const subscriber = await cloneShareHome(root, remote, 'teammate');
@@ -142,64 +211,7 @@ describe('share two-home round trip', () => {
     expect(ingestedDoc?.body).toBe(publishedDoc?.body);
     expect(ingestedDoc?.metadata.topic).toBe(publishedDoc?.metadata.topic);
 
-    const plan = decodeNativeAuthoringDocument({
-      format: 'threadnote-native-authoring',
-      schemaVersion: 1,
-      id: 'fixture',
-      project: 'threadnote',
-      title: 'Shared fixture',
-      objective: 'Transfer one exact plan.',
-      requirements: [{id: 'r', behavior: 'Preserve the fixture.'}],
-      context: {codeRefs: [], evidenceRefs: [], note: 'Synthetic test fixture.'},
-      source: null,
-      sourceFreeReason: 'This share boundary fixture has no repository source.',
-      kind: 'plan',
-      current: {summary: 'The fixture is local.', components: [], contracts: [], diagram: ''},
-      target: {summary: 'The fixture is shared.', components: [], contracts: [], diagram: ''},
-      phases: [
-        {
-          id: 'phase',
-          title: 'Share fixture',
-          outcome: 'A recipient reads it.',
-          dependsOn: [],
-          affectedPaths: [],
-          newPaths: [],
-          contracts: [],
-          safeBoundary: 'Only synthetic data is published.',
-          acceptance: [
-            {
-              id: 'a',
-              criterion: 'Recipient reads the plan.',
-              verification: 'Compare the decoded plan.',
-              requirementIds: ['r'],
-            },
-          ],
-        },
-      ],
-      decisions: [],
-      openQuestions: [],
-      review: {required: true, reason: 'Fixture review.'},
-    });
-    if (plan.kind !== 'plan') throw new Error('Invalid fixture');
-    const documentHash = nativeAuthoringDigest(plan);
-    const payload = {
-      format: 'threadnote-portable-plan' as const,
-      version: 1 as const,
-      project: 'threadnote',
-      plan: {document: canonicalAuthoringJson(plan), documentHash},
-      evidence: [],
-      provenance: {
-        root: {
-          uri: sourceUri,
-          memoryId: 'tn_two_home_roundtrip_fixture',
-          revision: sha256HexSync('synthetic-donor-root'),
-        },
-        documentHash,
-        intentHash: nativeSpecIntentDigest(plan, 2),
-        review: {outcome: 'accepted' as const, blockingIssueCount: 0 as const},
-        approval: 'approved' as const,
-      },
-    };
+    const {plan, payload} = portablePlanFixture(sourceUri);
     const first = await runEffect(publishPortablePlanPayload(publisher.config, payload, 'default'));
     const second = await runEffect(publishPortablePlanPayload(publisher.config, payload, 'default'));
     expect(second.sharedPlanRef).toBe(first.sharedPlanRef);
@@ -207,7 +219,7 @@ describe('share two-home round trip', () => {
     const recipient = await runEffect(readPortablePlanPayload(subscriber.config, first.sharedPlanRef, 'threadnote'));
     expect(recipient.plan).toEqual(plan);
     const pin = decodePortablePlanRef(first.sharedPlanRef);
-    const rootUri = `threadnote://user/teammate/memories/shared/default/durable/projects/threadnote/portable-plans/${pin.payloadHash}/root.md`;
+    const rootUri = `threadnote://user/teammate/memories/shared/default/durable/projects/threadnote/portable-plans/${pin.payloadHash}/root-v2.md`;
     const rootRelative = Effect.pipe(
       rootUri,
       EffectString.replace('threadnote://user/teammate/memories/shared/default/', ''),
@@ -241,5 +253,65 @@ describe('share two-home round trip', () => {
     await expect(
       runEffect(readPortablePlanPayload(subscriber.config, first.sharedPlanRef, 'threadnote')),
     ).rejects.toMatchObject({code: 'portable-plan-missing'});
+  });
+  it('resolves a portable plan under another local team name for the same remote', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'threadnote-share-team-name-'));
+    homes.push(root);
+    const remote = await createShareRemote(root);
+    const publisher = await cloneShareHome(root, remote, 'denys', 'publisher-team');
+    const subscriber = await cloneShareHome(root, remote, 'teammate', 'default');
+    const {plan, payload} = portablePlanFixture(
+      'threadnote://user/denys/memories/durable/projects/threadnote/two-home-roundtrip.md',
+    );
+    const published = await runEffect(publishPortablePlanPayload(publisher.config, payload, 'publisher-team'));
+    const pin = decodePortablePlanRef(published.sharedPlanRef);
+    expect(pin).toMatchObject({version: 2, project: 'threadnote'});
+    await runShareSync(subscriber.config, {push: false});
+    expect(
+      (await runEffect(readPortablePlanPayload(subscriber.config, published.sharedPlanRef, 'threadnote'))).plan,
+    ).toEqual(plan);
+
+    // A ref already issued by an older publisher names its local team label. Commit
+    // that v1 root beside the v2 root and resolve it under the other local name.
+    const planDirectory = `durable/projects/threadnote/portable-plans/${pin.payloadHash}`;
+    const remoteRoot = await readFile(join(publisher.worktree, planDirectory, 'root-v2.md'), 'utf8');
+    if (pin.version !== 2) throw new Error('Expected a v2 reference.');
+    const labelRoot = Effect.pipe(
+      remoteRoot,
+      EffectString.replace(`"remote":${JSON.stringify(pin.remote)},"version":2`, '"team":"publisher-team","version":1'),
+    );
+    expect(labelRoot).not.toBe(remoteRoot);
+    await writeFile(join(publisher.worktree, planDirectory, 'root.md'), labelRoot, 'utf8');
+    await git(['add', '--', `${planDirectory}/root.md`], publisher.worktree);
+    await git(['commit', '-m', 'fixture v1 portable plan root'], publisher.worktree);
+    await git(['push', 'origin', 'HEAD:main'], publisher.worktree);
+    await runShareSync(subscriber.config, {push: false});
+    const labelRef = encodePortablePlanRef({
+      version: 1,
+      team: 'publisher-team',
+      project: 'threadnote',
+      payloadHash: pin.payloadHash,
+    });
+    expect((await runEffect(readPortablePlanPayload(subscriber.config, labelRef, 'threadnote'))).plan).toEqual(plan);
+
+    // The root still binds the scope: another team label or another remote is rejected.
+    await expect(
+      runEffect(
+        readPortablePlanPayload(
+          subscriber.config,
+          encodePortablePlanRef({version: 1, team: 'other-team', project: 'threadnote', payloadHash: pin.payloadHash}),
+          'threadnote',
+        ),
+      ),
+    ).rejects.toMatchObject({code: 'portable-plan-conflict'});
+    await expect(
+      runEffect(
+        readPortablePlanPayload(
+          subscriber.config,
+          encodePortablePlanRef({...pin, remote: 'example.com/other-share'}),
+          'threadnote',
+        ),
+      ),
+    ).rejects.toMatchObject({code: 'portable-plan-scope'});
   });
 });

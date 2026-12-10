@@ -50,7 +50,7 @@ import {
   RecallVectorCompactionThresholds,
   sqliteCompactionRecommendation,
 } from '../../src/vector/sqlite-pages.js';
-import {withRecallVectorWrite} from '../../src/vector/storage.js';
+import {withRecallVectorLock, withRecallVectorWrite} from '../../src/vector/storage.js';
 import {selectedSemanticScores, vectorIndexGenerationReadiness} from '../../src/vector/semantic-read.js';
 
 const manifest = {
@@ -525,6 +525,59 @@ describe('vector database compaction', () => {
         yield* withModels(selectedSemanticScores(f.config, 'compaction fixture')).pipe(Effect.ignore);
         expect(yield* f.fs.exists(demand)).toBe(true);
       }),
+    );
+  });
+
+  effectIt.layer(services)(it => {
+    const userVersion = (database: string) =>
+      sqlite(database, db => db.query<{user_version: number}, []>('PRAGMA user_version').get()?.user_version ?? 0);
+    const setUserVersion = (database: string, version: number) =>
+      sqlite(database, db => db.exec(`PRAGMA user_version = ${version}`));
+
+    it.effect('reports stale, not corrupt, while a live builder holds the writer lock', () =>
+      Effect.gen(function* () {
+        const f = yield* fixture();
+        const version = yield* userVersion(f.database);
+        yield* setUserVersion(f.database, 99);
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const publisher = yield* withRecallVectorLock(
+          f.home,
+          manifest.id,
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(entered).pipe(Effect.timeout('5 seconds'));
+        expect(yield* vectorIndexGenerationReadiness(f.home, manifest, f.corpus)).toBe('stale');
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(publisher);
+        // Still invalid once the publish has settled and no writer remains: the storage is corrupt.
+        expect(yield* vectorIndexGenerationReadiness(f.home, manifest, f.corpus)).toBe('corrupt');
+        yield* setUserVersion(f.database, version);
+        expect(yield* vectorIndexGenerationReadiness(f.home, manifest, f.corpus)).toBe('current');
+      }).pipe(TestClock.withLive),
+    );
+
+    it.effect('re-reads a failed readiness after the publish settles instead of reporting corrupt', () =>
+      Effect.gen(function* () {
+        const f = yield* fixture();
+        const version = yield* userVersion(f.database);
+        yield* setUserVersion(f.database, 99);
+        // The second read of the database finds the publish finished: the file is valid again.
+        let reads = 0;
+        const settling = FileSystem.FileSystem.of({
+          ...f.fs,
+          exists: file =>
+            Effect.gen(function* () {
+              if (file === f.database && ++reads === 2) yield* setUserVersion(f.database, version);
+              return yield* f.fs.exists(file);
+            }),
+        });
+        const readiness = yield* vectorIndexGenerationReadiness(f.home, manifest, f.corpus).pipe(
+          Effect.provideService(FileSystem.FileSystem, settling),
+        );
+        expect(readiness).toBe('current');
+        expect(reads).toBe(2);
+      }).pipe(TestClock.withLive),
     );
   });
 });

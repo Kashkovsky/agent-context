@@ -8,7 +8,7 @@ import {command, failure, heading, muted, promptForConfirmation, success, warnin
 
 const reasons: Readonly<Record<string, string>> = {
   missing:
-    'This Threadnote build has no bundled TypeScript compiler. Install a Threadnote release build and run setup again.',
+    'This Threadnote build has no bundled TypeScript compiler. Install a Threadnote release build and run `threadnote semantic setup --yes` again.',
   unavailable: 'The bundled TypeScript compiler did not pass its checks.',
   untrusted: 'Threadnote cannot keep the semantic profile private in this data home.',
   incompatible: 'The saved semantic profile was written by an incompatible Threadnote version.',
@@ -99,6 +99,8 @@ export const runSemanticGuidedSetup = Effect.fn('semantic.guidedSetup')(function
   yield* Console.log(success(`TypeScript analysis is on for ${target}.`));
   yield* Console.log('Agents can now ask for TypeScript definitions, references and types.');
   yield* Console.log(
-    muted(`After a Threadnote update, run ${command('threadnote semantic setup')} again to use the new compiler.`),
+    muted(
+      `After a Threadnote update, run ${command('threadnote semantic setup --yes')} in each project to use the new compiler.`,
+    ),
   );
 });

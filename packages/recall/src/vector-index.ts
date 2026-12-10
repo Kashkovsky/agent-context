@@ -436,6 +436,9 @@ const rebuildVectorIndexUnlocked = Effect.fn('vectorIndex.rebuildUnlocked')(func
               event: 'recall.vector-build',
               scope: 'active',
               ...refresh,
+              copyMilliseconds: 0,
+              activeMilliseconds: refresh.durationMilliseconds,
+              admissionWaitMilliseconds: 0,
             }),
           ),
         );

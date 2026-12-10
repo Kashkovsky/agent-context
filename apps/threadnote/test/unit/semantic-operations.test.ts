@@ -212,6 +212,39 @@ describe.skipIf(!privateProfileSupported)('semantic operational inspection', () 
       }).pipe(provideTestLayer(layer), TestClock.withLive),
   );
 
+  native(effectIt.effect)(
+    'a plain setup rerun refreshes an older bundled pin; a caller profile needs the observed digest',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        const shipped = yield* nativeTypeScriptTestCandidate();
+        const bundled = Effect.succeedSome(shipped);
+        const typescript = {...f.request, language: 'typescript'};
+        const previous = {...shipped, executableDigest: sha256HexSync('previous-release')};
+        const saved = yield* writeSemanticHostProfile(f.config, f.worktree, {
+          version: 1,
+          enabled: true,
+          worktree: f.worktree,
+          catalog: {nativeCandidate: previous},
+        });
+        const profile = {version: 1, enabled: true, worktree: f.worktree, catalog: {nativeCandidate: shipped}};
+        const refused = yield* runSemanticDoctor(f.config, {...typescript, profile, apply: true}, 'setup');
+        expect(refused).toMatchObject({state: 'incompatible', profileDigest: saved.digest});
+        expect(refused.nextAction).toContain(saved.digest);
+        expect(
+          yield* runSemanticDoctor(f.config, {...typescript, apply: true, expectedDigest: 'stale'}, 'setup', bundled),
+        ).toMatchObject({state: 'incompatible'});
+        expect(yield* runSemanticDoctor(f.config, {...typescript, apply: true}, 'setup', bundled)).toMatchObject({
+          state: 'configured',
+          changed: true,
+        });
+        expect(yield* runSemanticDoctor(f.config, {...typescript, apply: true}, 'setup', bundled)).toMatchObject({
+          state: 'configured',
+          changed: false,
+        });
+      }).pipe(provideTestLayer(layer), TestClock.withLive),
+  );
+
   effectIt.effect('names semantic setup when the saved TypeScript pin is older than the shipped compiler', () =>
     Effect.gen(function* () {
       const f = yield* fixture;

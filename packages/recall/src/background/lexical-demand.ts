@@ -34,11 +34,13 @@ export interface RecallLexicalScope {
 }
 const demandSchema = Schema.Struct({
   // Older workers must reject new reconciliation intent rather than drop it.
-  version: Schema.Literals([1, 2]),
+  version: Schema.Literals([1, 2, 3]),
   account: Schema.String.check(Schema.isMaxLength(256)),
   user: Schema.String.check(Schema.isMaxLength(256)),
   includeInactive: Schema.Boolean,
   reconcile: Schema.optionalKey(Schema.Boolean),
+  // Documents a read found stale. Only they need a targeted refresh; `reconcile` stays for an unknown change set.
+  staleUris: Schema.optionalKey(Schema.Array(Schema.String.check(Schema.isMaxLength(512)))),
   work: Schema.optionalKey(maintenanceWorkSchema),
   manifestPath: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4096))),
   revision: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[a-f0-9-]{36}$/u))),
@@ -48,6 +50,10 @@ const demandSchema = Schema.Struct({
   failures: Schema.Int.check(Schema.isBetween({minimum: 0, maximum: 8})),
 });
 export type RecallLexicalDemand = typeof demandSchema.Type;
+/** More stale documents than this, or more encoded bytes than this, no longer fit one demand file: reconcile instead. */
+const MAX_STALE_URIS = 32;
+const MAX_STALE_URI_BYTES = 3072;
+const MAX_STALE_URI_LENGTH = 512;
 export const recallLexicalDemandKey = (scope: Omit<RecallLexicalScope, 'agentContextHome'>) =>
   sha256HexSync(
     JSON.stringify([
@@ -189,7 +195,8 @@ const update = <A>(
           },
         );
         if (result.state === previous) return result.value;
-        const encoded = JSON.stringify({...result.state, version: 2}) + '\n';
+        // An older worker would drop `staleUris` and call the demand done, so it must reject this version.
+        const encoded = JSON.stringify({...result.state, version: result.state.staleUris?.length ? 3 : 2}) + '\n';
         yield* Schema.decodeEffect(Schema.fromJsonString(demandSchema))(encoded);
         if (new TextEncoder().encode(encoded).byteLength > 8192) return yield* unavailable();
         const temporary = path.join(files.directory, (yield* crypto.uuidV4()) + '.tmp');
@@ -207,7 +214,12 @@ const update = <A>(
 /** Coalesce configuration, but fence completion against every later enqueue event. */
 export const requestRecallLexicalRefresh = Effect.fn('recall.requestLexicalRefresh')(function* (
   scope: RecallLexicalScope,
-  options: {readonly reconcile?: boolean} = {},
+  options: {
+    readonly reconcile?: boolean;
+    readonly coalesce?: boolean;
+    /** Stale documents the caller observed; a targeted refresh covers them, a forced reconcile is not needed. */
+    readonly staleUris?: readonly string[];
+  } = {},
 ) {
   const revision = yield* (yield* SecureRandom.SecureRandom).uuidV4();
   const sourceGeneration = yield* readCanonicalMutationGeneration(
@@ -218,8 +230,29 @@ export const requestRecallLexicalRefresh = Effect.fn('recall.requestLexicalRefre
   );
   const now = yield* Clock.currentTimeMillis;
   const selected = yield* update(scope, state => {
-    const reconcile = (state.revision !== undefined && state.reconcile === true) || options.reconcile === true;
+    const pendingStale = state.revision !== undefined ? (state.staleUris ?? []) : [];
+    const staleUris = [...new Set([...pendingStale, ...(options.staleUris ?? [])])];
+    const overflow =
+      staleUris.length > MAX_STALE_URIS ||
+      EffectArray.some(staleUris, uri => uri.length > MAX_STALE_URI_LENGTH) ||
+      new TextEncoder().encode(JSON.stringify(staleUris)).byteLength > MAX_STALE_URI_BYTES;
+    const reconcile =
+      (state.revision !== undefined && state.reconcile === true) || options.reconcile === true || overflow;
     const escalated = reconcile && state.reconcile !== true;
+    const {staleUris: _staleUris, ...stateWithoutStale} = state;
+    // A read repeats its stale observation until the index catches up, so a pending revision of this canonical
+    // generation already covers it. Rotating the revision would fence the worker's running pass out of
+    // completion, and each read during a long pass restarted it. A writer's one-shot request never coalesces.
+    if (
+      options.coalesce === true &&
+      state.revision !== undefined &&
+      state.failures < 8 &&
+      state.sourceGeneration === sourceGeneration &&
+      !escalated &&
+      staleUris.length === pendingStale.length &&
+      scope.work === undefined
+    )
+      return {state, value: state.revision};
     return scope.work?.kind === 'synchronize' &&
       !reconcile &&
       !state.revision &&
@@ -237,8 +270,9 @@ export const requestRecallLexicalRefresh = Effect.fn('recall.requestLexicalRefre
           }
         : {
             state: {
-              ...state,
+              ...stateWithoutStale,
               ...(scope.work ? {work: scope.work} : {}),
+              ...(reconcile || staleUris.length === 0 ? {} : {staleUris}),
               revision,
               reconcile,
               sourceGeneration,
@@ -264,7 +298,7 @@ export const completeRecallLexicalRefresh = Effect.fn('recall.completeLexicalRef
   const completedAt = yield* Clock.currentTimeMillis;
   return yield* update(scope, state => {
     if (state.revision !== revision) return {state, value: false};
-    const {revision: _revision, notBefore: _notBefore, reconcile: _reconcile, ...rest} = state;
+    const {revision: _revision, notBefore: _notBefore, reconcile: _reconcile, staleUris: _staleUris, ...rest} = state;
     return {
       state: {...rest, failures: 0, completedAt},
       value: true,

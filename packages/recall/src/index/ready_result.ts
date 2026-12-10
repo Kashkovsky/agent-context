@@ -39,6 +39,8 @@ export const validateRecallReadyResult = Effect.fn('recall.validateReadyResult')
     readonly uri: string;
   }) => RecallCandidate,
   exactWindows: readonly RecallReadyExactWindow[],
+  /** The snapshot's content generation; it binds sources shared within one worker request. */
+  contentGeneration?: string,
 ) {
   const matches:
     | readonly (
@@ -75,15 +77,15 @@ export const validateRecallReadyResult = Effect.fn('recall.validateReadyResult')
     return yield* RecallReadyReadIncomplete.make({
       message: 'Ready recall selection exceeds its bounded source window.',
     });
-  const validate = yield* makeRecallReadyValidator(config, projected);
+  const validate = yield* makeRecallReadyValidator(config, projected, contentGeneration);
   const byUri = new Map(EffectArray.map(projected, candidate => [candidate.uri, candidate] as const));
-  let reconcileNeeded = false;
+  const staleUris = new Set<string>();
   let unverified = false;
   const check = (candidate: RecallCandidate, selection: Parameters<typeof validate>[1]) => {
     const indexed = byUri.get(candidate.uri);
     return (indexed ? validate(indexed, selection) : Effect.succeed('stale' as const)).pipe(
       Effect.map(state => {
-        if (state === 'stale') reconcileNeeded = true;
+        if (state === 'stale') staleUris.add(candidate.uri);
         if (state === 'unverified') unverified = true;
         return state === 'eligible';
       }),
@@ -92,7 +94,7 @@ export const validateRecallReadyResult = Effect.fn('recall.validateReadyResult')
   const incomplete = (message: string) =>
     RecallReadyReadIncomplete.make({
       message,
-      ...(reconcileNeeded ? {maintenance: 'reconcile' as const} : {}),
+      ...(staleUris.size > 0 ? {maintenance: 'reconcile' as const, staleUris: [...staleUris]} : {}),
     });
   const validateData = (data: RecallIndexData, selection: RecallIndexSelection) =>
     Effect.gen(function* () {
@@ -186,7 +188,7 @@ export const validateRecallReadyResult = Effect.fn('recall.validateReadyResult')
             return candidate
               ? check(candidate, options).pipe(Effect.map(eligible => ({uri, eligible})))
               : Effect.sync(() => {
-                  reconcileNeeded = true;
+                  staleUris.add(uri);
                   return {uri, eligible: false};
                 });
           },
@@ -216,9 +218,8 @@ export const validateRecallReadyResult = Effect.fn('recall.validateReadyResult')
       ),
     );
     const kept = EffectArray.filter(matches, match => eligibleUris.has(uriOf(match)));
-    if (EffectArray.some(matchUris, uri => !EffectArray.some(projected, candidate => candidate.uri === uri)))
-      reconcileNeeded = true;
+    for (const uri of matchUris) if (!byUri.has(uri)) staleUris.add(uri);
     result = kept;
   } else result = yield* validateData(recallIndexDataResult(result), options);
-  return {result, reconcileNeeded, unverified};
+  return {result, staleUris: [...staleUris], unverified};
 });

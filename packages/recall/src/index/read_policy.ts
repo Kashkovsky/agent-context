@@ -15,6 +15,9 @@ import * as SqliteClient from '@effect/sql-sqlite-bun/SqliteClient';
 import * as SqlClient from 'effect/sql/SqlClient';
 import type {SqlError} from 'effect/sql/SqlError';
 import type {RecallEligibilityPolicy} from '../eligibility.js';
+import type {RecallCandidate} from '../rank.js';
+import {makeRecallLexicalTermCache, type RecallLexicalTermCache} from '../tokenize.js';
+import {recallUriScopePredicate} from './scope.js';
 
 // This private marker permits candidate selection, never returning an authorized result.
 const pendingExternalAuthorization = Symbol('recall.pendingExternalAuthorization');
@@ -42,6 +45,7 @@ export class RecallReadyReadIncomplete extends Schema.TaggedError<
 >()('RecallReadyReadIncomplete', {
   message: Schema.String,
   maintenance: Schema.optionalKey(Schema.Literals(['refresh', 'reconcile'])),
+  staleUris: Schema.optionalKey(Schema.Array(Schema.String)),
 }) {}
 
 export function readyRecallSelectionPolicy(policy: RecallEligibilityPolicy | undefined) {
@@ -55,10 +59,73 @@ export function recallSelectionDefersExternalAuthorization(policy: RecallEligibi
   );
 }
 
+/** Upper bound of the memory map that a ready lexical read may request. */
+export const RECALL_READY_READ_MMAP_LIMIT_BYTES = 1024 * 1024 * 1024;
+
+/** State that one ready-read worker shares across the reads of its requests. */
+export interface RecallReadyWorkerScopeShape {
+  /**
+   * Live projections that this worker already read and indexed, keyed by the lexical content generation, the URI
+   * and the source file identity. Never a read result: each read still applies its own selection and fences.
+   */
+  readonly validatedSources: Map<string, RecallCandidate | undefined>;
+  /** Ranking terms this worker already tokenized; active only while the worker serves requests. */
+  readonly lexicalTerms: RecallLexicalTermCache;
+  /** The content generation each snapshot path last resolved to. */
+  readonly generations: Map<string, string>;
+}
+
+export function makeRecallReadyWorkerScope(): RecallReadyWorkerScopeShape {
+  return {validatedSources: new Map(), lexicalTerms: makeRecallLexicalTermCache(), generations: new Map()};
+}
+
+/**
+ * Record the content generation a ready read resolved for its snapshot. When a published pointer moved since an
+ * earlier read, drop every validated source, which belongs to an older generation. The ranking terms are dropped
+ * too, only to bound memory: tokenization is pure, so they stay correct across generations.
+ */
+export function observeRecallReadyGeneration(
+  scope: RecallReadyWorkerScopeShape,
+  databasePath: string,
+  generation: string,
+) {
+  const previous = scope.generations.get(databasePath);
+  if (previous !== undefined && previous !== generation) {
+    scope.validatedSources.clear();
+    scope.lexicalTerms.terms.clear();
+    scope.lexicalTerms.characters = 0;
+    scope.generations.clear();
+  }
+  scope.generations.set(databasePath, generation);
+}
+
+/**
+ * Present only inside a ready-read worker request. Its lexical reads then map the snapshot into memory instead of
+ * reading each page with a system call, so concurrent workers share the operating-system page cache without kernel
+ * contention, and its reads share validated sources.
+ */
+export const RecallReadyWorkerScope = Context.Reference<RecallReadyWorkerScopeShape | undefined>(
+  '@threadnote/recall/index/RecallReadyWorkerScope',
+  {defaultValue: () => undefined},
+);
+
+export interface RecallReadOnlyDatabaseOptions {
+  /** Requested `PRAGMA mmap_size`; clamped to `RECALL_READY_READ_MMAP_LIMIT_BYTES`. Absent means no memory map. */
+  readonly mmapBytes?: number;
+}
+
+/** @internal Exported for the read-policy test. */
+export function boundedRecallReadMmapBytes(requested: number | undefined): number | undefined {
+  if (requested === undefined || !Number.isFinite(requested) || requested <= 0) return undefined;
+  return Math.min(Math.floor(requested), RECALL_READY_READ_MMAP_LIMIT_BYTES);
+}
+
 export function useRecallDatabaseReadOnly<A, E, R>(
   databasePath: string,
   effect: Effect.Effect<A, E, R | SqlClient.SqlClient>,
+  options: RecallReadOnlyDatabaseOptions = {},
 ): Effect.Effect<A, E | SqlError, Exclude<R, SqlClient.SqlClient>> {
+  const mmapBytes = boundedRecallReadMmapBytes(options.mmapBytes);
   return Effect.scoped(
     Layer.build(
       SqliteClient.layer({
@@ -73,6 +140,11 @@ export function useRecallDatabaseReadOnly<A, E, R>(
       Effect.flatMap(context =>
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
+          // A memory map is safe because a published lexical file never shrinks: no lexical path runs VACUUM or
+          // enables auto_vacuum, and a refresh without activation writes in place under SQLite locks. SQLite takes
+          // its shared lock before it reads mapped pages. On Windows a mapped file cannot be deleted while it is
+          // open, so legacy cleanup after publication is best-effort (see removeLegacyRecallIndexArtifacts).
+          if (mmapBytes !== undefined) yield* sql.unsafe(`PRAGMA mmap_size = ${mmapBytes}`);
           return yield* sql.withTransaction(effect);
         }).pipe(Effect.provideService(SqlClient.SqlClient, Context.get(context, SqlClient.SqlClient))),
       ),
@@ -183,4 +255,32 @@ const resolveNegativeHintDatabasePath = Effect.fn('recall.resolveNegativeHintDat
       return (yield* fs.exists(databasePath)) ? databasePath : undefined;
     }),
   );
+});
+
+/**
+ * Find an earlier selection that differs from this one only by URI scopes, when this one is global. The two reads
+ * are equal when no indexed document lies outside the earlier scopes: they select from the same documents with the
+ * same statistics. The SQL scope test is not wider than the in-memory one, so an unclear case runs the query.
+ */
+export const coveringScopedRecallSelection = Effect.fn('recall.coveringScopedSelection')(function* (
+  sql: SqlClient.SqlClient,
+  selections: readonly {readonly allowedUriScopes?: readonly string[]}[],
+  index: number,
+) {
+  const selection = selections[index];
+  if (selection === undefined || (selection.allowedUriScopes?.length ?? 0) > 0) return undefined;
+  const comparable = (value: (typeof selections)[number]) =>
+    JSON.stringify({...value, allowedUriScopes: undefined, onQueryDiagnostics: undefined});
+  const target = comparable(selection);
+  for (let earlier = 0; earlier < index; earlier += 1) {
+    const candidate = selections[earlier];
+    if (!candidate.allowedUriScopes?.length || comparable(candidate) !== target) continue;
+    const scope = recallUriScopePredicate('d', candidate.allowedUriScopes);
+    const rows = yield* sql.unsafe<{readonly outside: number}>(
+      `SELECT EXISTS(SELECT 1 FROM documents AS d WHERE (${scope.sql}) IS NOT 1) AS outside`,
+      [...scope.params],
+    );
+    if (rows[0]?.outside === 0) return earlier;
+  }
+  return undefined;
 });

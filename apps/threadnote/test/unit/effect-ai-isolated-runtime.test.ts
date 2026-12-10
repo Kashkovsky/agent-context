@@ -19,6 +19,7 @@ import {
 import {EmbeddingFailed} from '@threadnote/inference/engine/errors';
 import {
   BACKGROUND_INFERENCE_ENV,
+  BACKGROUND_INFERENCE_INPUT_LIMIT,
   BackgroundInferenceDeferred,
   BackgroundInferenceAdmission,
   CurrentBackgroundBatchAuthority,
@@ -494,7 +495,7 @@ describe('isolated local model runtime', () => {
       const runtime = yield* LocalModelRuntime;
       const exit = yield* Effect.exit(
         runtime.embedMany({
-          inputs: ['first', 'second'],
+          inputs: Array.from({length: BACKGROUND_INFERENCE_INPUT_LIMIT + 1}, (_, index) => `input ${index}`),
           manifest: embeddingManifest,
           modelPath: '/models/embedding.gguf',
         }),

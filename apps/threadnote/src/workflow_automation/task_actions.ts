@@ -119,6 +119,7 @@ import {
   unwrapCycle,
   unwrapAuthoring,
   verifyRequalificationWitness,
+  reviewSourceMovedHint,
 } from './task_action_helpers.js';
 import {runNativeTaskFinish} from './task_closeout_action.js';
 import {runNativeTaskSnapshotAction} from './task_snapshot_actions.js';
@@ -1530,6 +1531,7 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
           replayed: true,
           snapshotRef: attemptRef,
           attempt: prior,
+          ...(yield* reviewSourceMovedHint(prior, request.runId, checkout, entry.snapshot)),
         };
       }
       const view = yield* readNativeTaskView(config, {
@@ -1554,8 +1556,6 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
       const userAuthority = recovery === 'authorized' ? request.userAuthority : undefined;
       if (view.next.snapshotId !== ref.snapshotId)
         return yield* fail('stale-snapshot-ref', 'The current review task no longer references this snapshot.');
-      const head = yield* gitValue(['rev-parse', 'HEAD'], checkout);
-      if (!head) return yield* fail('source-unavailable', 'Could not read the current review source head.');
       yield* inCheckout(
         runWorkflowAutomation(
           config,
@@ -1564,7 +1564,6 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
             phaseId: ref.phaseId,
             snapshotId: ref.snapshotId,
             attemptId,
-            acceptedHead: head,
             report,
             ...(userAuthority === undefined ? {} : {userAuthority}),
             expectedRevision: stored.revision,
@@ -1582,6 +1581,7 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
         replayed: false,
         snapshotRef: attemptRef,
         attempt,
+        ...(yield* reviewSourceMovedHint(attempt, request.runId, checkout, entry.snapshot)),
       };
     }
     if (request.command === 'record-validation') {

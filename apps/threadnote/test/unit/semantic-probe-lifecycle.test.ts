@@ -76,7 +76,7 @@ it('omits malformed or unsafe preparation context without changing the original 
         '',
         'a\nsecret',
         'hidden\u202Ename',
-        EffectString.repeat(513)('x'),
+        EffectString.repeat(256)('é'),
       ],
       relativePath => ({...valid, relativePath}),
     ),
@@ -89,13 +89,19 @@ it('omits malformed or unsafe preparation context without changing the original 
   Object.defineProperty(error, 'preparationDiagnostic', {value: valid, configurable: true});
   expect(candidateFailureEvidence(error)?.preparationDiagnostic).toEqual(valid);
   Object.defineProperty(error, 'preparationDiagnostic', {
-    value: {...valid, relativePath: EffectString.repeat(512)('x'), secret: '/external/cause'},
+    value: {...valid, relativePath: EffectString.repeat(510)('x'), secret: '/external/cause'},
     configurable: true,
   });
+  // The 512-byte limit covers the JSON form, so the two quotes leave 510 path bytes; multibyte paths count by bytes.
   expect(candidateFailureEvidence(error)?.preparationDiagnostic).toEqual({
     ...valid,
-    relativePath: EffectString.repeat(512)('x'),
+    relativePath: EffectString.repeat(510)('x'),
   });
+  Object.defineProperty(error, 'preparationDiagnostic', {
+    value: {...valid, relativePath: EffectString.repeat(255)('é')},
+    configurable: true,
+  });
+  expect(candidateFailureEvidence(error)?.preparationDiagnostic?.relativePath).toBe(EffectString.repeat(255)('é'));
   let reads = 0;
   const changing = {
     ...valid,

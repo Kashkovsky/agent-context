@@ -46,6 +46,7 @@ import {
   decodePortablePlanRef,
   encodePortablePlanPages,
   encodePortablePlanRef,
+  portablePlanRemoteIdentity,
   publishPortablePlanPayload,
   readPortablePlanPayload,
   portableEvidenceBody,
@@ -122,6 +123,7 @@ describe('portable plan admission', () => {
     expect(decodePortablePlanPages(root, pages, {team: 'team', project: 'project'}).plan).toEqual(plan);
     for (const change of [
       () => decodePortablePlanPages(root, pages, {team: 'other', project: 'project'}),
+      () => decodePortablePlanPages(root, pages, {remote: 'example.com/team', project: 'project'}),
       () => decodePortablePlanPages(root, pages, {team: 'team', project: 'other'}),
       () => decodePortablePlanPages(root, [], {team: 'team', project: 'project'}),
       () => decodePortablePlanPages(root, [{...pages[0], content: body + ' '}], {team: 'team', project: 'project'}),
@@ -130,6 +132,44 @@ describe('portable plan admission', () => {
       () => decodePortablePlanPayload({...payload, provenance: {...payload.provenance, documentHash: h('changed')}}),
     ])
       expect(change).toThrow();
+  });
+
+  it('verifies a recorded provenance policy strictly and accepts either legacy policy when it is absent', () => {
+    const provenance = (intentHash: string, intentPolicyVersion?: 3) => ({
+      ...payload,
+      provenance: {...payload.provenance, intentHash, ...(intentPolicyVersion ? {intentPolicyVersion} : {})},
+    });
+    expect(nativeSpecIntentDigest(plan, 3)).not.toBe(nativeSpecIntentDigest(plan, 2));
+    expect(decodePortablePlanPayload(provenance(nativeSpecIntentDigest(plan, 3), 3)).plan).toEqual(plan);
+    expect(() => decodePortablePlanPayload(provenance(nativeSpecIntentDigest(plan, 2), 3))).toThrowError(
+      expect.objectContaining({code: 'portable-plan-conflict'}),
+    );
+    // Shared before the policy field existed: standard plans hashed under 3, strict plans under 2.
+    for (const policy of [2, 3] as const)
+      expect(decodePortablePlanPayload(provenance(nativeSpecIntentDigest(plan, policy))).plan).toEqual(plan);
+    expect(() => decodePortablePlanPayload(provenance(h('neither policy')))).toThrowError(
+      expect.objectContaining({code: 'portable-plan-conflict'}),
+    );
+  });
+
+  it('binds a v2 root to the share remote instead of a local team name', () => {
+    const {team: _team, ...rest} = root;
+    const remoteRoot = {...rest, version: 2, remote: 'example.com/team'} as const;
+    const pages = [{reference: root.pages[0].reference, content: body}];
+    expect(decodePortablePlanPages(remoteRoot, pages, {remote: 'example.com/team', project: 'project'}).plan).toEqual(
+      plan,
+    );
+    for (const scope of [{remote: 'example.com/other'}, {team: 'team'}])
+      expect(() => decodePortablePlanPages(remoteRoot, pages, {...scope, project: 'project'})).toThrowError(
+        expect.objectContaining({code: 'portable-plan-scope'}),
+      );
+  });
+
+  it('gives one remote identity to each spelling of the same share remote', () => {
+    const identity = portablePlanRemoteIdentity('git@GitHub.com:Owner/Share.git');
+    expect(identity).toBe('github.com/owner/share');
+    for (const spelling of ['https://github.com/Owner/Share', 'https://user:secret@github.com/Owner/Share.git/'])
+      expect(portablePlanRemoteIdentity(spelling)).toBe(identity);
   });
 
   it('rejects oversized pages without inspecting their content', () => {
@@ -180,6 +220,22 @@ describe('portable plan admission', () => {
     const reference = encodePortablePlanRef({version: 1, team: 'team', project: 'project', payloadHash: h(body)});
     expect(decodePortablePlanRef(reference).payloadHash).toBe(h(body));
     expect(() => decodePortablePlanRef(reference + 'A')).toThrow();
+    const remoteReference = encodePortablePlanRef({
+      version: 2,
+      remote: 'example.com/team',
+      project: 'project',
+      payloadHash: h(body),
+    });
+    expect(pipe(remoteReference, EffectString.startsWith('portableplan-v2.'))).toBe(true);
+    expect(decodePortablePlanRef(remoteReference)).toEqual({
+      version: 2,
+      remote: 'example.com/team',
+      project: 'project',
+      payloadHash: h(body),
+    });
+    expect(() =>
+      decodePortablePlanRef(pipe(remoteReference, EffectString.replace('portableplan-v2.', 'portableplan-v1.'))),
+    ).toThrow();
   });
 
   it('retains a complete multibyte document across bounded pages', () => {
@@ -254,9 +310,9 @@ describe('portable plan admission', () => {
         trust: 'approved',
         authority: 'user_approved',
       },
-      'Share only reviewed decisions.',
+      'Share only reviewed decisions. The trailer opens with <!-- threadnote-authoring:v1 here.',
     );
-    expect(portableEvidenceBody({uri, memoryId: 'tn_handoff_policy', revision: h(body)}, body, 'project')).toBe(
+    expect(portableEvidenceBody({uri, memoryId: 'tn_handoff_policy', revision: h(body)}, body, 'project')).toContain(
       'Share only reviewed decisions.',
     );
   });
@@ -313,7 +369,9 @@ effectIt.effect.each([
       yield* git(donor.repo, ['config', '--local', 'core.autocrlf', String(direction.donorAutocrlf)]);
       if (direction.donorAutocrlf)
         yield* fs.writeFileString(path.join(donor.repo, 'source.ts'), 'export const fixture = true;\r\n');
-      yield* git(donor.repo, ['add', 'source.ts']);
+      // A cited file that no phase changes: drift there still refuses a shared start.
+      yield* fs.writeFileString(path.join(donor.repo, 'reference.ts'), 'export const reference = 1;\n');
+      yield* git(donor.repo, ['add', 'source.ts', 'reference.ts']);
       yield* git(donor.repo, ['commit', '-m', 'source']);
       yield* git(recipient.repo, ['config', '--local', 'core.autocrlf', String(direction.recipientAutocrlf)]);
       yield* git(recipient.repo, ['fetch', donor.repo, 'main']);
@@ -324,6 +382,8 @@ effectIt.effect.each([
       yield* setGitIdentity(recipient.repo);
       const donorConfig = {
         ...donor.config,
+        // One direction shares a standard-policy plan, whose intent omits phase paths.
+        workflowPolicyDefault: direction.fullEvidence ? ('strict' as const) : ('standard' as const),
         user: 'donor',
         account: 'donor-account',
         agentContextHome: donor.home,
@@ -432,7 +492,7 @@ effectIt.effect.each([
         }
       }
       const context = {
-        codeRefs: ['source.ts'],
+        codeRefs: ['source.ts', 'reference.ts'],
         evidenceRefs,
         note: pipe('P', EffectString.repeat(4096)),
         sharedPlanRef: encodePortablePlanRef({version: 1, team: 'older', project: 'repo', payloadHash: h('older')}),
@@ -540,6 +600,12 @@ effectIt.effect.each([
         }),
       );
       expect(readySpec.status).toBe('ready');
+      const citedSpecRoot = yield* Schema.decodeUnknownEffect(Schema.Struct({uri: Schema.String}))(readySpec.root);
+      // A plan may cite its own linked specification root as evidence; the share carries it through `spec`.
+      yield* fs.writeFileString(
+        planFile,
+        stableJson({...planBusiness, context: {...context, evidenceRefs: [...evidenceRefs, citedSpecRoot.uri]}}),
+      );
       const draftPlan = yield* decodeAuthor(
         'draft plan',
         yield* donorAuthor({
@@ -561,6 +627,18 @@ effectIt.effect.each([
         }),
       );
       expect(readyPlan.status).toBe('ready');
+      if (!direction.fullEvidence) {
+        const planRootRef = yield* Schema.decodeUnknownEffect(Schema.Struct({uri: Schema.String}))(readyPlan.root);
+        const authoringEvidenceFile = path.join(donor.root, 'plan-cites-authoring.json');
+        yield* fs.writeFileString(
+          authoringEvidenceFile,
+          stableJson({...planBusiness, context: {...context, evidenceRefs: [planRootRef.uri]}}),
+        );
+        const refused = yield* Effect.flip(
+          donorAuthor({command: 'save', authoringRef: readyPlan.authoringRef, contentFile: authoringEvidenceFile}),
+        );
+        expect(refused).toMatchObject({code: 'invalid-content'});
+      }
       // A commit that leaves every cited file unchanged moves HEAD but is not source drift.
       yield* fs.writeFileString(path.join(donor.repo, 'notes.md'), 'Unrelated donor note\n');
       yield* git(donor.repo, ['add', 'notes.md']);
@@ -655,7 +733,13 @@ effectIt.effect.each([
         authoringRef: readySpec.authoringRef,
         detail: 'document',
       });
-      expect(donorPlanRead).toMatchObject({root: readyPlan.root, status: 'ready', document: {context}});
+      expect(donorPlanRead).toMatchObject({
+        root: readyPlan.root,
+        status: 'ready',
+        document: {
+          context: {...context, evidenceRefs: [...evidenceRefs, expect.objectContaining({uri: citedSpecRoot.uri})]},
+        },
+      });
       expect(donorPlanRead).toMatchObject({document: {source: {head: expect.not.stringContaining(donorHead)}}});
       expect(donorSpecRead).toMatchObject({root: readySpec.root, status: 'ready', document: {context: specContext}});
       expect(
@@ -953,6 +1037,124 @@ effectIt.effect.each([
           const binaryState = yield* readNativeWorkflowState(mismatchConfig, started.taskRef);
           expect(binaryState?.state.cycle?.state.plan.source.root.uri).toContain('threadnote://user/mismatch/');
         }
+        const driftFixture = yield* nativeFixture();
+        const driftHome = yield* fs.realPath(driftFixture.home);
+        const driftRepo = yield* fs.realPath(driftFixture.repo);
+        yield* setGitIdentity(driftRepo);
+        yield* git(driftRepo, ['fetch', donor.repo, 'main']);
+        yield* git(driftRepo, ['reset', '--hard', 'FETCH_HEAD']);
+        const driftConfig = {
+          ...driftFixture.config,
+          user: 'drift',
+          account: 'drift-account',
+          agentContextHome: driftHome,
+          manifestPath: path.join(driftHome, 'manifest.json'),
+        };
+        const driftSystem = {...system, currentDirectory: () => driftRepo, homeDirectory: driftHome};
+        yield* applyDevSkills(driftConfig, 'install', {agent: 'codex'}).pipe(
+          Effect.provideService(SystemInfo, driftSystem),
+        );
+        yield* runShareInit(driftConfig, remote, {team: 'default'});
+        yield* setGitIdentity(yield* teamWorktreePath(driftConfig, 'default'));
+        yield* runShareSync(driftConfig, {team: 'default', push: false});
+        const driftStart = {...recipientStart, callerCwd: driftRepo};
+        const startDrift = runNativeTaskStart(driftConfig, driftStart).pipe(
+          Effect.provideService(SystemInfo, driftSystem),
+        );
+        yield* fs.writeFileString(path.join(driftRepo, 'reference.ts'), 'export const reference = 2;\n');
+        expect(yield* startDrift.pipe(Effect.result)).toMatchObject({failure: {code: 'source-drift'}});
+        expect(yield* readNativeWorkflowState(driftConfig, started.taskRef)).toBeUndefined();
+        yield* git(driftRepo, ['checkout', '--', 'reference.ts']);
+        yield* fs.writeFileString(path.join(driftRepo, 'source.ts'), 'export const fixture = false;\n');
+        yield* git(driftRepo, ['commit', '-am', 'change a phase path on main']);
+        expect(
+          (yield* (yield* CodeGraphIndexer).index({cwd: driftRepo, threadnoteHome: driftHome})).snapshot.state,
+        ).toBe('ready');
+        const reviewResult = Schema.decodeUnknownEffect(
+          Schema.Struct({
+            status: Schema.Literal('review-required'),
+            reason: Schema.Literal('source-drift'),
+            kind: Schema.Literals(['spec', 'plan']),
+            authoringRef: Schema.String,
+            sharedPlanRef: Schema.String,
+            driftedPaths: Schema.Array(Schema.String),
+          }),
+        );
+        const driftAuthor = (input: object) =>
+          runNativeTaskAuthoring(driftConfig, {callerCwd: driftRepo, ...input}).pipe(
+            Effect.provideService(SystemInfo, driftSystem),
+          );
+        const readDraft = (authoringRef: string) =>
+          Effect.gen(function* () {
+            const read = yield* Schema.decodeUnknownEffect(
+              Schema.Struct({status: Schema.String, document: Schema.Unknown}),
+            )(yield* driftAuthor({command: 'read', authoringRef, detail: 'document'}));
+            return {status: read.status, document: decodeNativeAuthoringDocument(read.document)};
+          });
+        const sharedHead = (read: unknown) =>
+          Schema.decodeUnknownEffect(
+            Schema.Struct({document: Schema.Struct({source: Schema.Struct({head: Schema.String})})}),
+          )(read).pipe(Effect.map(value => value.document.source.head));
+        const driftRecord = (head: string) =>
+          new RegExp(`^Recipient start found source drift .*${head} in source\\.ts\\.`, 'u');
+        const recipientHead = EffectString.trim((yield* git(driftRepo, ['rev-parse', 'HEAD'])).stdout);
+        // The linked spec pins source.ts too, so its draft stops for a fresh review first.
+        const firstReview = yield* startDrift;
+        const specReview = yield* reviewResult(firstReview);
+        expect(specReview).toMatchObject({
+          kind: 'spec',
+          sharedPlanRef: published.sharedPlanRef,
+          driftedPaths: ['source.ts'],
+        });
+        const specDraft = yield* readDraft(specReview.authoringRef);
+        expect(specDraft.status).toBe('draft');
+        expect(specDraft.document.context.note).toMatch(driftRecord(yield* sharedHead(donorSpecRead)));
+        expect(specDraft.document.source?.head).toBe(recipientHead);
+        const driftState = yield* readNativeWorkflowState(driftConfig, started.taskRef);
+        expect(driftState?.state.cycle).toBeUndefined();
+        // A repeated start replays the same draft and changes nothing.
+        expect(yield* startDrift).toEqual(firstReview);
+        expect((yield* readNativeWorkflowState(driftConfig, started.taskRef))?.revision).toBe(driftState?.revision);
+        const freshReview = {
+          userDecision: 'approve',
+          userResponse: 'I reviewed the refreshed draft against this checkout and approve it.',
+          review: {outcome: 'accepted', blockingIssueCount: 0},
+        } as const;
+        const specApproved = yield* decodeAuthor(
+          'drift spec approval',
+          yield* driftAuthor({command: 'decide', authoringRef: specReview.authoringRef, ...freshReview}),
+        );
+        expect(specApproved.status).toBe('ready');
+        const planReview = yield* reviewResult(yield* startDrift);
+        expect(planReview).toMatchObject({kind: 'plan', driftedPaths: ['source.ts']});
+        const planDraft = yield* readDraft(planReview.authoringRef);
+        expect(planDraft.status).toBe('draft');
+        expect(planDraft.document.context.note).toMatch(driftRecord(yield* sharedHead(donorPlanRead)));
+        expect(EffectString.endsWith('[shared note truncated]')(planDraft.document.context.note)).toBe(true);
+        expect(new TextEncoder().encode(planDraft.document.context.note).byteLength).toBeLessThanOrEqual(4096);
+        expect(planDraft.document.source?.head).toBe(recipientHead);
+        expect((yield* readNativeWorkflowState(driftConfig, started.taskRef))?.state.cycle).toBeUndefined();
+        // Drift that changes after the draft exists fails closed and changes nothing.
+        const beforeChange = (yield* readNativeWorkflowState(driftConfig, started.taskRef))?.revision;
+        yield* fs.writeFileString(path.join(driftRepo, 'source.ts'), 'export const fixture = 0;\n');
+        expect(yield* startDrift.pipe(Effect.result)).toMatchObject({
+          failure: {code: 'source-drift', message: expect.stringContaining('source.ts differ')},
+        });
+        expect((yield* readNativeWorkflowState(driftConfig, started.taskRef))?.revision).toBe(beforeChange);
+        yield* git(driftRepo, ['checkout', '--', 'source.ts']);
+        const approved = yield* decodeAuthor(
+          'drift plan approval',
+          yield* driftAuthor({command: 'decide', authoringRef: planReview.authoringRef, ...freshReview}),
+        );
+        expect(approved.status).toBe('ready');
+        expect(
+          yield* driftAuthor({
+            command: 'admit',
+            authoringRef: approved.authoringRef,
+            delivery: 'local',
+            bindings: recipientStart.bindings,
+          }),
+        ).toMatchObject({status: 'admitted', runId: started.taskRef});
       }
     }).pipe(TestClock.withLive, provideNative),
   {timeout: process.platform === 'win32' ? 180_000 : 120_000},

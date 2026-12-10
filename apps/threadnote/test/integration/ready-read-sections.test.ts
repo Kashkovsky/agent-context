@@ -24,6 +24,8 @@ import {
 } from '@threadnote/recall/sections_read';
 import type {RecallCandidate} from '@threadnote/recall/rank';
 import {ApplicationLayer} from '../../src/effect/runtime.js';
+import {recordReadyReadSubPhases, withProductionLogging} from '../../src/effect/production_log.js';
+import {THREADNOTE_STORAGE_LAYOUT_VERSION} from '@threadnote/store/layout';
 import {makeReadyRecallReadBoundary} from '../../src/recall/ready_read_boundary.js';
 import {RECALL_READY_READ_OUTPUT_BYTES, serveRecallReadyRead} from '../../src/recall/ready_read_worker.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
@@ -129,6 +131,15 @@ const transportFixture = (
   semantic: {},
   exactMatches: [],
 });
+
+interface ProductionEvent {
+  readonly event: string;
+  readonly phaseTimings?: readonly {
+    readonly durationMilliseconds: number;
+    readonly outcome: string;
+    readonly phase: string;
+  }[];
+}
 
 describe('complete ready sections', () => {
   fcEffectProp(
@@ -451,6 +462,50 @@ describe('complete ready sections', () => {
         expect(Option.getOrUndefined(refined.semanticResult.scores)?.size).toBe(uris.length);
         expect(refined.ranked.length).toBeGreaterThan(0);
         expect(EffectArray.every(refined.ranked, hit => EffectArray.contains(uris, hit.uri))).toBe(true);
+      }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
+    {timeout: 60000},
+  );
+
+  effectIt.effect(
+    'records worker start, worker work and parent decode in the finished invocation event',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        const {mode: _mode, exact: _exact, ...input} = f.options;
+        // The production log writes only into a home that carries the Threadnote layout receipt.
+        yield* f.fs.writeFileString(
+          f.path.join(f.config.agentContextHome, 'layout.json'),
+          `${JSON.stringify({createdBy: 'threadnote', version: THREADNOTE_STORAGE_LAYOUT_VERSION})}\n`,
+        );
+        const boundary = yield* makeReadyRecallReadBoundary(undefined);
+        yield* withProductionLogging(
+          f.config.agentContextHome,
+          {component: 'mcp', operation: 'recall_context'},
+          Effect.gen(function* () {
+            const prepared = yield* readReadyRecallSections(f.config, input);
+            expect(prepared.ranked.length).toBeGreaterThan(0);
+            yield* recordReadyReadSubPhases(prepared.readTiming);
+          }),
+        ).pipe(Effect.provideService(RecallReadyReadBoundary, boundary));
+        const content = yield* f.fs.readFileString(f.path.join(f.config.agentContextHome, 'logs', 'threadnote.log'));
+        const finished = EffectArray.findFirst(
+          EffectArray.map(EffectString.split('\n')(EffectString.trim(content)), (line): ProductionEvent =>
+            JSON.parse(line),
+          ),
+          entry => entry.event === 'invocation.finished',
+        );
+        expect(Option.isSome(finished), 'an invocation.finished entry exists').toBe(true);
+        const timings = Option.isSome(finished) ? (finished.value.phaseTimings ?? []) : [];
+        for (const timing of timings) {
+          expect(timing.outcome).toBe('success');
+          expect(timing.durationMilliseconds).toBeGreaterThanOrEqual(0);
+        }
+        expect(EffectArray.map(timings, timing => timing.phase)).toEqual([
+          'recall.lexical-ranking.worker-boot',
+          'recall.lexical-ranking.worker-work',
+          'recall.lexical-ranking.worker-io',
+          'recall.lexical-ranking.parent-decode',
+        ]);
       }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
     {timeout: 60000},
   );

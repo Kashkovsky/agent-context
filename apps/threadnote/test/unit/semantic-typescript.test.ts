@@ -1,3 +1,4 @@
+import {spawnSync} from 'node:child_process';
 import {SemanticPrivateSourceEvidence, SemanticSessionFault} from '../../src/semantic/provider.js';
 import * as HostProfile from '../../src/semantic/host_profile.js';
 import {makeSemanticAgentChanges, runSemanticAgentChangeWith} from '../../src/semantic/agent_changes.js';
@@ -572,7 +573,6 @@ const gitRepo = Effect.fn('test.gitRepo')(function* (prefix: string, initialize 
   yield* fs.writeFileString(file('tsconfig.json'), '{"compilerOptions":{}}');
   return {root, git, file};
 });
-type GitRepo = Effect.Success<ReturnType<typeof gitRepo>>;
 const gitIo = CommandExecutor.layer.pipe(
   Layer.provideMerge(
     SystemInfo.layer.pipe(
@@ -824,6 +824,80 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
       ),
     30000,
   );
+  effectIt.effect(
+    'follows HEAD through a packed-refs file over 4 MiB and names a refused file',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const repo = yield* gitRepo('semantic-packed-');
+        yield* repo.git('add', '-A');
+        yield* repo.git('commit', '-qm', 'first');
+        const oid = EffectString.trim((yield* repo.git('rev-parse', 'HEAD')).stdout);
+        const head = EffectString.trim((yield* repo.git('symbolic-ref', 'HEAD')).stdout);
+        const tags = EffectArray.join(
+          EffectArray.makeBy(90_000, index => `${oid} refs/tags/t${index}\n`),
+          '',
+        );
+        const pack = (value: string) =>
+          fs.writeFileString(repo.file('.git/packed-refs'), `# pack-refs with: sorted\n${tags}${value} ${head}\n`);
+        const loose = yield* semanticTypeScriptProjectDigest(repo.root);
+        yield* pack(oid);
+        yield* fs.remove(repo.file(`.git/${head}`));
+        expect(yield* semanticTypeScriptProjectDigest(repo.root)).toBe(loose);
+        yield* pack(EffectString.repeat(40)('1'));
+        expect(yield* semanticTypeScriptProjectDigest(repo.root)).not.toBe(loose);
+        yield* fs.writeFileString(repo.file('.git/packed-refs'), EffectString.repeat(1024 * 1024)('0'));
+        expect(yield* semanticTypeScriptProjectDigest(repo.root).pipe(Effect.flip)).toMatchObject({
+          preparationDiagnostic: {reason: 'git-metadata-invalid', relativePath: '.git/packed-refs'},
+        });
+        yield* fs.truncate(repo.file('.git/packed-refs'), 512 * 1024 * 1024 + 1);
+        expect(yield* semanticTypeScriptProjectDigest(repo.root).pipe(Effect.flip)).toMatchObject({
+          code: 'capacity',
+          preparationDiagnostic: {reason: 'file-too-large', relativePath: '.git/packed-refs'},
+        });
+      }).pipe(
+        // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+        Effect.provide(gitIo),
+        TestClock.withLive,
+      ),
+    30000,
+  );
+  // Git before 2.45 cannot create a reftable repository; the test then states why it did not run.
+  const gitVersion = /(\d+)\.(\d+)/u.exec(spawnSync('git', ['--version'], {encoding: 'utf8'}).stdout ?? '');
+  const reftableUnsupported =
+    !gitVersion || Number(gitVersion[1]) < 2 || (Number(gitVersion[1]) === 2 && Number(gitVersion[2]) < 45);
+  effectIt.effect.skipIf(reftableUnsupported)(
+    'changes the project basis with the branch and commit of a reftable repository',
+    () =>
+      Effect.gen(function* () {
+        const repo = yield* gitRepo('semantic-reftable-', false);
+        yield* repo.git('init', '-q', '--ref-format=reftable');
+        yield* repo.git('config', 'core.autocrlf', 'false');
+        yield* repo.git('add', '-A');
+        yield* repo.git('-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-qm', 'first');
+        const first = yield* semanticTypeScriptProjectDigest(repo.root);
+        yield* repo.git(
+          '-c',
+          'user.name=t',
+          '-c',
+          'user.email=t@example.test',
+          'commit',
+          '-q',
+          '--allow-empty',
+          '-m',
+          'second',
+        );
+        const second = yield* semanticTypeScriptProjectDigest(repo.root);
+        expect(second).not.toBe(first);
+        yield* repo.git('switch', '-q', '-c', 'other');
+        expect(yield* semanticTypeScriptProjectDigest(repo.root)).not.toBe(second);
+      }).pipe(
+        // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+        Effect.provide(gitIo),
+        TestClock.withLive,
+      ),
+    30000,
+  );
   effectIt.effect('reads project configuration and Git metadata without an unbounded text read', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -835,8 +909,11 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
       const wrapped = {...fs, readFileString: () => Effect.die('Unbounded text read')};
       const digest = yield* semanticTreeDigest(root, true).pipe(Effect.provideService(FileSystem.FileSystem, wrapped));
       expect(digest).toMatch(/^[a-f0-9]{64}$/u);
-      yield* fs.writeFileString(path.join(root, 'tsconfig.json'), EffectString.repeat(1024 * 1024 + 1)(' '));
-      expect(yield* semanticTreeDigest(root, true).pipe(Effect.flip)).toMatchObject({code: 'capacity'});
+      yield* fs.truncate(path.join(root, 'tsconfig.json'), 16 * 1024 * 1024 + 1);
+      expect(yield* semanticTreeDigest(root, true).pipe(Effect.flip)).toMatchObject({
+        code: 'capacity',
+        preparationDiagnostic: {reason: 'file-too-large', relativePath: 'tsconfig.json'},
+      });
     }).pipe(
       // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Narrow filesystem test entrypoint.
       Effect.provide(coordinatorIo),
@@ -1239,28 +1316,17 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
       ),
     120000,
   );
-  effectIt.effect('falls back to the walk for a gitlink or a nested repository', () =>
+  effectIt.effect('falls back to the walk for a gitlink directory that holds files but no repository', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const fallbacks = {
-        gitlink: (repo: GitRepo) =>
-          repo.git('update-index', '--add', '--cacheinfo', `160000,${EffectString.repeat(40)('1')},vendor`),
-        nested: (repo: GitRepo) =>
-          Effect.gen(function* () {
-            yield* fs.makeDirectory(repo.file('nested'));
-            yield* runCommandEffect('git', ['-C', repo.file('nested'), 'init', '-q']);
-            yield* fs.writeFileString(repo.file('nested/inner.ts'), 'export {};\n');
-          }),
-      };
-      for (const [name, arrange] of EffectRecord.toEntries(fallbacks)) {
-        const repo = yield* gitRepo(`semantic-${name}-`);
-        yield* fs.writeFileString(repo.file('main.ts'), 'export const a = 1;\n');
-        yield* repo.git('add', '-A');
-        yield* arrange(repo);
-        const {root} = repo;
-        // Without ignored paths or symlinks the walk-based basis equals the plain tree digest.
-        expect(yield* semanticTypeScriptProjectDigest(root)).toBe(yield* semanticTreeDigest(root, true));
-      }
+      const repo = yield* gitRepo('semantic-gitlink-');
+      yield* fs.writeFileString(repo.file('main.ts'), 'export const a = 1;\n');
+      yield* repo.git('add', '-A');
+      yield* repo.git('update-index', '--add', '--cacheinfo', `160000,${EffectString.repeat(40)('1')},vendor`);
+      yield* fs.makeDirectory(repo.file('vendor'));
+      yield* fs.writeFileString(repo.file('vendor/inner.ts'), 'export {};\n');
+      // Without ignored paths or symlinks the walk-based basis equals the plain tree digest.
+      expect(yield* semanticTypeScriptProjectDigest(repo.root)).toBe(yield* semanticTreeDigest(repo.root, true));
     }).pipe(
       // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
       Effect.provide(gitIo),
