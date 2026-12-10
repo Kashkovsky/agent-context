@@ -17,6 +17,8 @@ import {prepareAutomaticMemory} from '../../src/memory/context/maintenance_prepa
 import {handleManagerAutomaticMemory} from '../../src/manager/automatic_memory.js';
 import {it as effectIt} from '@effect/vitest';
 import {Deferred, Effect, Fiber, FileSystem, Option, Path, Ref, Result, Schema} from 'effect';
+import {TestClock} from 'effect/testing';
+import {FileLockTimeout} from '@threadnote/platform/file/lock';
 import {describe, expect, it, vi} from 'vitest';
 import fc from 'fast-check';
 import * as selectedDraft from '../../src/manager/selected_draft.js';
@@ -338,6 +340,82 @@ describe('Manager raw memory relation boundary', () => {
       }).pipe(Effect.provideService(ResourceStore, readFailingStore), Effect.flip);
       expect(resolutionFailure).toMatchObject({code: 'memory-relations-operation-failed', status: 500});
       expect(resolutionFailure.message).not.toContain('/private/target/detail');
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('retries a briefly busy relation target read and reports persistent busy as a conflict', () =>
+    Effect.gen(function* () {
+      const fixture = yield* relationFixture();
+      const sourceContent = memoryContent('tn_manager_source', 'source', 'Source.');
+      yield* fixture.store.write(fixture.location, fixture.sourceUri, sourceContent, {mode: 'create'});
+      yield* fixture.store.write(
+        fixture.location,
+        fixture.targetUri,
+        memoryContent('tn_manager_target', 'target', 'Target.'),
+        {mode: 'create'},
+      );
+      let busyReads = 2;
+      const busyStore = (remaining: () => boolean) =>
+        ResourceStore.of({
+          ...fixture.store,
+          read: (location, uri) =>
+            uri === fixture.targetUri && remaining()
+              ? Effect.fail(
+                  ResourceIoFailed.make({
+                    cause: FileLockTimeout.of('/private/lock/path'),
+                    message: '/private/lock/path',
+                    operation: 'read',
+                    uri,
+                  }),
+                )
+              : fixture.store.read(location, uri),
+        });
+      const input = {
+        expectedContent: sourceContent,
+        relations: [{type: 'related_to', uri: fixture.targetUri}],
+        uri: fixture.sourceUri,
+      };
+      const saved = yield* TestClock.withLive(
+        updateManagerMemoryRelations(fixture.config, input).pipe(
+          Effect.provideService(
+            ResourceStore,
+            busyStore(() => busyReads-- > 0),
+          ),
+        ),
+      );
+      expect(saved.relations).toHaveLength(1);
+
+      const stuck = yield* TestClock.withLive(
+        updateManagerMemoryRelations(fixture.config, {...input, expectedContent: saved.content}).pipe(
+          Effect.provideService(
+            ResourceStore,
+            busyStore(() => true),
+          ),
+          Effect.flip,
+        ),
+      );
+      expect(stuck).toMatchObject({code: 'memory-relations-conflict', status: 409});
+      expect(stuck.message).not.toContain('/private/lock/path');
+
+      // The same lock wait during the locked write phase is retried and ends as a conflict, while other I/O stays 500.
+      const writeFailure = (cause: unknown) =>
+        ResourceStore.of({
+          ...fixture.store,
+          writeChecked: (_location, uri) =>
+            Effect.fail(ResourceIoFailed.make({cause, message: '/private/write/detail', operation: 'write', uri})),
+        });
+      const lockedWrite = yield* TestClock.withLive(
+        updateManagerMemoryRelations(fixture.config, {...input, expectedContent: saved.content}).pipe(
+          Effect.provideService(ResourceStore, writeFailure(FileLockTimeout.of('/private/lock/path'))),
+          Effect.flip,
+        ),
+      );
+      expect(lockedWrite).toMatchObject({code: 'memory-relations-conflict', status: 409});
+      const otherWrite = yield* updateManagerMemoryRelations(fixture.config, {
+        ...input,
+        expectedContent: saved.content,
+      }).pipe(Effect.provideService(ResourceStore, writeFailure(new Error('disk'))), Effect.flip);
+      expect(otherWrite).toMatchObject({code: 'memory-relations-operation-failed', status: 500});
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 

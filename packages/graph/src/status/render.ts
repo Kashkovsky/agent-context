@@ -10,12 +10,13 @@ export function renderCodeGraphReadySnapshotStatus(status: {
     readonly symbolCount: number;
   };
   readonly stale: boolean;
+  readonly staleReason?: string;
 }): Effect.Effect<void> {
   return status.readySnapshot
     ? Console.log(
         `Current-worktree ready snapshot: ${status.readySnapshot.id} · ${status.readySnapshot.fileCount} files · ` +
           `${status.readySnapshot.symbolCount} symbols · ${status.readySnapshot.edgeCount} edges · ` +
-          `${status.stale ? 'stale' : 'current'}`,
+          `${status.stale ? `stale (${status.staleReason ?? 'unknown'})` : 'current'}`,
       )
     : Console.log('Current-worktree ready snapshot: none');
 }

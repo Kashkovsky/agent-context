@@ -208,7 +208,7 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
   const budget: TaskDiscoveryBudget = {
     remainingReads: 17,
     remainingBytes: DISCOVERY_BYTES,
-    remainingNodes: 12,
+    remainingNodes: 16,
     remainingEdges: NAVIGATION_INPUT_LIMITS.links,
     deadline,
   };

@@ -1,4 +1,4 @@
-import {Array as EffectArray, Effect, Option, Result, Schema} from 'effect';
+import {Array as EffectArray, Clock, Effect, Option, Result, Schema} from 'effect';
 import {it as effectIt} from '@effect/vitest';
 import {TestClock} from 'effect/testing';
 import {describe, expect, it} from 'vitest';
@@ -7,7 +7,11 @@ import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {decodeNativeAuthoringDocument} from '@threadnote/workflow-automations/authoring';
 import {captureConsole} from '../../src/effect/console.js';
 import {runRecall} from '../../src/memory/commands.js';
-import {planLineageProject, runWorkflowLineageRepair} from '../../src/workflow_automation/lineage_repair.js';
+import {
+  classifyLineageFamily,
+  planLineageProject,
+  runWorkflowLineageRepair,
+} from '../../src/workflow_automation/lineage_repair.js';
 import {readAuthoringTrailerPayload} from '../../src/workflow_automation/authoring_trailer.js';
 import {AuthoringRootSchema, decodeAuthoringArtifact} from '../../src/workflow_automation/authoring_artifacts.js';
 import {nativeFixture, provideNative} from './native-automation-fixture.js';
@@ -106,11 +110,15 @@ const currentClosure = (records: ReadonlyMap<string, MemoryRecord>, root: Memory
   return reached;
 };
 
-/** Native runs in progress protect their families; moving the run file aside ends that protection. */
-const parkRun = (f: Fixture, parked: boolean) =>
-  parked
-    ? f.fs.rename(f.statePath(), f.statePath() + '.parked')
-    : f.fs.rename(f.statePath() + '.parked', f.statePath());
+/** Date the run's recorded progress this many days back; without a live lock the run is idle that long. */
+const idleRun = (f: Fixture, days: number) =>
+  Effect.gen(function* () {
+    // Numeric file times are seconds.
+    const when = ((yield* Clock.currentTimeMillis) - days * 86_400_000 - 60_000) / 1000;
+    for (const name of yield* f.fs.readDirectory(f.path.dirname(f.statePath())))
+      if (EffectString.startsWith('native-run.json')(name))
+        yield* f.fs.utimes(f.path.join(f.path.dirname(f.statePath()), name), when, when);
+  });
 
 const recalled = (f: Fixture) =>
   captureConsole(
@@ -147,7 +155,7 @@ describe('workflow lineage repair', () => {
   effectIt.effect('previews, applies and chains lineage memories that hide superseded workflow versions', () =>
     Effect.gen(function* () {
       const f = yield* nativeFixture();
-      yield* f.init();
+      const {bindingId} = yield* f.init();
       const first = yield* save(f, 'Keep a verified lifecycle behavior available.', null);
       const second = yield* save(f, 'Keep a verified and revised lifecycle behavior available.', first.revision);
       // Legacy saves without supersedes links: twenty old data pages, and one page newer than the root.
@@ -165,11 +173,37 @@ describe('workflow lineage repair', () => {
         {mode: 'create'},
       );
 
-      const active = yield* runWorkflowLineageRepair(f.config, {project: 'fixture'});
+      const active = yield* runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture'});
       expect(active.families).toEqual([]);
-      expect(active.skipped).toEqual([{project: 'fixture', family: 'workflow-feature', reason: 'active-native-run'}]);
+      const activeStatus = {project: 'fixture', family: 'workflow-feature', status: 'skipped', reason: 'active'};
+      expect(active.statuses).toEqual([{...activeStatus, memberCount: 0}]);
 
-      yield* parkRun(f, true);
+      // Recorded progress 13 days ago still counts as in progress; 20 days without progress is stale.
+      yield* idleRun(f, 13);
+      expect((yield* runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture'})).statuses).toEqual([
+        {...activeStatus, memberCount: 0},
+      ]);
+      yield* idleRun(f, 20);
+      // A heartbeating run, job or binding journal lock, or a fresh job file, keeps an idle run in progress.
+      const reason = Effect.map(
+        runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture'}),
+        plan => plan.statuses[0].reason,
+      );
+      const runLock = f.statePath() + '.lock';
+      const jobs = f.path.join(f.path.dirname(f.statePath()), 'jobs', 'native-run');
+      const journalLock = f.path.join(f.home, 'workflow-memory', `${bindingId}.json.lock`);
+      yield* f.fs.makeDirectory(jobs, {recursive: true});
+      for (const evidence of [runLock, f.path.join(jobs, 'job-1.json'), journalLock]) {
+        yield* f.fs.writeFileString(evidence, '{}\n');
+        expect(yield* reason).toBe('active');
+        if (evidence === runLock) {
+          // An abandoned lock is old evidence like any other file.
+          yield* idleRun(f, 20);
+          expect(yield* reason).toBe('stale-20-days');
+        }
+        yield* f.fs.remove(evidence);
+      }
+      expect(yield* reason).toBe('stale-20-days');
       const before = yield* corpus(f);
       const root = decodeAuthoringArtifact(
         EffectString.trimEnd(before.get('workflow-feature-spec')!.body) + '\n',
@@ -178,11 +212,30 @@ describe('workflow lineage repair', () => {
       const currentIds = currentClosure(before, before.get('workflow-feature-spec')!, root.previous!.memoryId);
       // The closure holds the data index, its source chunks and the document children, not just the root's links.
       expect(currentIds.size).toBeGreaterThan(2 + root.documents.length);
-      const preview = yield* runWorkflowLineageRepair(f.config, {project: 'fixture'});
+      const preview = yield* runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture'});
       expect(preview.status).toBe('preview');
       expect(yield* corpus(f)).toEqual(before);
       const [family] = preview.families;
-      expect(family).toMatchObject({family: 'workflow-feature', featureId: 'feature', previousHead: null});
+      expect(family).toMatchObject({
+        family: 'workflow-feature',
+        featureId: 'feature',
+        reason: 'stale-20-days',
+        previousHead: null,
+      });
+      expect(preview.statuses).toEqual([
+        {
+          project: 'fixture',
+          family: 'workflow-feature',
+          status: 'eligible',
+          reason: 'stale-20-days',
+          memberCount: family.memberCount,
+        },
+      ]);
+      // The reason is part of the intent: the same members idle for longer give another hash.
+      yield* idleRun(f, 30);
+      const older = yield* runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture'});
+      expect(older.families[0]).toMatchObject({reason: 'stale-30-days', lineages: family.lineages});
+      expect(older.intentHash).not.toBe(preview.intentHash);
       expect(EffectArray.map(family.lineages, lineage => lineage.name)).toEqual([
         'workflow-feature-lineage-v1',
         'workflow-feature-lineage-v2',
@@ -210,15 +263,18 @@ describe('workflow lineage repair', () => {
         {mode: 'create'},
       );
       const changed = yield* corpus(f);
-      const stale = yield* runWorkflowLineageRepair(f.config, {apply: true, intent: preview.intentHash}).pipe(
-        Effect.result,
-      );
+      const stale = yield* runWorkflowLineageRepair(f.config, {
+        callerCwd: f.repo,
+        apply: true,
+        intent: preview.intentHash,
+      }).pipe(Effect.result);
       expect(Result.isFailure(stale)).toBe(true);
       expect(yield* corpus(f)).toEqual(changed);
 
-      const refreshed = yield* runWorkflowLineageRepair(f.config, {project: 'fixture'});
+      const refreshed = yield* runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture'});
       expect(refreshed.intentHash).not.toBe(preview.intentHash);
       const applied = yield* runWorkflowLineageRepair(f.config, {
+        callerCwd: f.repo,
         project: 'fixture',
         apply: true,
         intent: refreshed.intentHash,
@@ -234,7 +290,7 @@ describe('workflow lineage repair', () => {
       expect(superseded('workflow-feature-lineage-v2')[0]).toBe(v1.metadata.memoryId);
       expect(superseded('workflow-feature-lineage-v2').length).toBeLessThanOrEqual(16);
       for (const [name, record] of changed) expect(after.get(name)).toEqual(record);
-      expect((yield* runWorkflowLineageRepair(f.config, {project: 'fixture'})).families).toEqual([]);
+      expect((yield* runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture'})).families).toEqual([]);
 
       const recalledAfter = yield* recalled(f);
       expect(recalledAfter).toContain(root.documents[0].reference.uri);
@@ -242,12 +298,14 @@ describe('workflow lineage repair', () => {
       expect(recalledAfter).not.toContain(v1.uri);
 
       // A third save leaves more old versions; the next lineage memory supersedes the previous head first.
-      yield* parkRun(f, false);
       yield* save(f, 'Keep a verified, revised and extended lifecycle behavior available.', second.revision);
-      yield* parkRun(f, true);
-      const next = yield* runWorkflowLineageRepair(f.config, {project: 'fixture'});
+      expect(
+        (yield* runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture'})).statuses[0].reason,
+      ).toBe('active');
+      yield* idleRun(f, 20);
+      const next = yield* runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture'});
       expect(next.families[0].previousHead).toEqual({memoryId: v2.metadata.memoryId, uri: v2.uri});
-      yield* runWorkflowLineageRepair(f.config, {apply: true, intent: next.intentHash});
+      yield* runWorkflowLineageRepair(f.config, {callerCwd: f.repo, apply: true, intent: next.intentHash});
       const v3 = (yield* corpus(f)).get('workflow-feature-lineage-v3')!;
       expect(memoryIdFromIdentityAlias(v3.metadata.relations![0].uri)).toBe(v2.metadata.memoryId);
       const recalledLast = yield* recalled(f);
@@ -311,7 +369,10 @@ describe('workflow lineage repair', () => {
         [plan, ...others],
         [...others, plan],
       ],
-      records => planLineageProject('fixture', records, new Set(), ['workflow-x-lineage-v4']),
+      records =>
+        planLineageProject('fixture', records, () => ({status: 'eligible', reason: 'closed'}), [
+          'workflow-x-lineage-v4',
+        ]),
     );
     expect(plans[0]).toEqual(plans[1]);
     const [family] = plans[0].families;
@@ -322,5 +383,47 @@ describe('workflow lineage repair', () => {
       'tn_h1',
       'tn_h2',
     ]);
+  });
+
+  it('classifies every family by the activity and delivery of its native runs', () => {
+    const now = Date.parse('2026-12-09T00:00:00.000Z');
+    const daysAgo = (days: number) => now - days * 86_400_000;
+    const run = (changes: Partial<Parameters<typeof classifyLineageFamily>[0][number]> = {}) => ({
+      project: 'fixture',
+      family: 'workflow-x',
+      pending: false,
+      closed: false,
+      onPrimary: false,
+      locked: false,
+      lastProgressAt: daysAgo(30),
+      ...changes,
+    });
+    const classify = (...runs: ReturnType<typeof run>[]) => classifyLineageFamily(runs, now);
+    expect(classify()).toEqual({status: 'eligible', reason: 'no-native-run'});
+    expect(classify(run({lastProgressAt: daysAgo(13)}))).toEqual({status: 'skipped', reason: 'active'});
+    expect(classify(run({locked: true}))).toEqual({status: 'skipped', reason: 'active'});
+    expect(classify(run())).toEqual({status: 'eligible', reason: 'stale-30-days'});
+    expect(classify(run({lastProgressAt: daysAgo(14)}))).toEqual({status: 'eligible', reason: 'stale-14-days'});
+    // A delivery proven on the primary branch ends the run, even with fresh progress or a held lock.
+    expect(classify(run({onPrimary: true, locked: true, lastProgressAt: daysAgo(1)}))).toEqual({
+      status: 'eligible',
+      reason: 'merged',
+    });
+    expect(classify(run({closed: true, lastProgressAt: daysAgo(1)}))).toEqual({status: 'eligible', reason: 'closed'});
+    // A run with a save in flight is never closed or merged; it is active only with recent activity.
+    expect(classify(run({pending: true, closed: true, lastProgressAt: daysAgo(1)}))).toEqual({
+      status: 'skipped',
+      reason: 'active',
+    });
+    expect(classify(run({pending: true, onPrimary: true, lastProgressAt: daysAgo(1)}))).toEqual({
+      status: 'skipped',
+      reason: 'active',
+    });
+    expect(classify(run({pending: true, closed: true}))).toEqual({status: 'eligible', reason: 'stale-30-days'});
+    expect(classify(run({unreadable: true}))).toEqual({status: 'skipped', reason: 'active'});
+    expect(classify(run({onPrimary: true}), run({lastProgressAt: daysAgo(2)}))).toEqual({
+      status: 'skipped',
+      reason: 'active',
+    });
   });
 });

@@ -10,6 +10,7 @@ export {
 } from './semantic_evidence.js';
 import {Clock, DateTime, Effect, Schema} from 'effect';
 import {
+  isReadCleanupUnconfirmed,
   makeReadDeadline,
   ReadDeadlineExceeded,
   readDeadlineRemaining,
@@ -29,8 +30,10 @@ import {
 import {assembleContextBriefLogicalResult, planContextBrief} from './planner.js';
 import {projectContextBrief} from './projector.js';
 import {unavailableContextBriefGraphEvidence} from './graph/evidence.js';
+import {contextBriefLexicalAnchorPaths, fuseContextBriefLexicalGraphCards} from './lexical_fusion.js';
 import type {
   ContextBriefGraphEvidenceV1,
+  ContextBriefLexicalEvidenceV1,
   ContextBriefCitationValidationFenceV2,
   ContextBriefMemoryCandidateV1,
   ContextBriefMemoryRetrievalV1,
@@ -55,6 +58,15 @@ export interface ContextBriefCompilerDependencies<
     plan: ContextBriefPlanV1['memory'],
     deadline?: ReadDeadline,
   ) => Effect.Effect<ContextBriefMemoryRetrievalV1, unknown, MemoryR>;
+  /**
+   * Live text matches for change sites the graph does not index. It runs only for a repository scope, beside the
+   * graph read and inside the shared deadline, so it never makes the brief's deadline longer.
+   */
+  readonly lexicalEvidence?: (
+    callerCwd: string,
+    task: string,
+    deadline: ReadDeadline,
+  ) => Effect.Effect<ContextBriefLexicalEvidenceV1, unknown, GraphR>;
   readonly procedureEvidence?: (
     plan: ContextBriefPlanV1,
     deadline?: ReadDeadline,
@@ -204,7 +216,25 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
               ),
             ),
           );
-  const [eagerGraph, lexicalMemory, linkedMemory, procedureEvidence] = yield* Effect.all(
+  const scope = plan.scope;
+  const lexicalScan =
+    dependencies.lexicalEvidence === undefined || scope.kind !== 'repository' || plan.mode === 'resume'
+      ? succeedUndefined
+      : withinReadDeadline(
+          readDeadline,
+          Effect.suspend(() => dependencies.lexicalEvidence!(scope.callerCwd, plan.task, readDeadline)),
+        ).pipe(
+          // An owned git process whose exit is unconfirmed still fails the brief, like every other read.
+          Effect.catchIf(
+            error => !isReadCleanupUnconfirmed(error),
+            error =>
+              Effect.succeed<ContextBriefLexicalEvidenceV1>({
+                gaps: [Schema.is(ReadDeadlineExceeded)(error) ? 'lexical-scan-deadline' : 'lexical-scan-unavailable'],
+                hits: [],
+              }),
+          ),
+        );
+  const [eagerGraph, lexicalMemory, linkedMemory, procedureEvidence, lexical] = yield* Effect.all(
     [
       plan.mode === 'resume' ? succeedUndefined : readGraph(plan.graph),
       withinReadDeadline(
@@ -228,8 +258,9 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
               Effect.succeed({gaps: ['procedure-evidence-unavailable'] as const, procedures: []}),
             ),
           ),
+      lexicalScan,
     ],
-    {concurrency: 4},
+    {concurrency: 5},
   );
   const initialGraph =
     eagerGraph ??
@@ -376,6 +407,28 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
       }
     }
   }
+  if (
+    lexical !== undefined &&
+    lexical.hits.length > 0 &&
+    (plan.mode === 'brief' || plan.mode === 'locate') &&
+    plan.graph.codeRefs.length === 0 &&
+    graph.citationValidationFence?.kind === 'repository'
+  ) {
+    // Fuse the text scan into the graph lane: resolve the best text matches to indexed files, then order cards
+    // by both lanes. A failed or foreign follow-up read only leaves the task read's cards in fused order.
+    const anchorPaths = contextBriefLexicalAnchorPaths(graph, lexical.hits);
+    const taskGraph = graph;
+    const anchored =
+      anchorPaths.length > 0 && (yield* followUpGraphRead)
+        ? yield* readGraph({...plan.graph, codeRefs: anchorPaths, detail: 'compact', mode: 'locate'})
+        : undefined;
+    graph = fuseContextBriefLexicalGraphCards(
+      taskGraph,
+      anchored !== undefined && sameGraphValidationFence(taskGraph, anchored) ? anchored : undefined,
+      lexical.hits,
+    );
+  }
+  if (lexical !== undefined) graph = withLexicalEvidence(graph, lexical);
   const logical = assembleContextBriefLogicalResult({
     graph,
     memory: withCitationBudgetGap(validatedMemory),
@@ -403,6 +456,17 @@ const deadlineAfterGraph = (shared: ReadDeadline, maximum: ReadDeadline) =>
       });
     }),
   );
+
+function withLexicalEvidence(
+  graph: ContextBriefGraphEvidenceV1,
+  lexical: ContextBriefLexicalEvidenceV1,
+): ContextBriefGraphEvidenceV1 {
+  return {
+    ...graph,
+    gaps: [...new Set([...graph.gaps, ...lexical.gaps])],
+    ...(lexical.hits.length === 0 ? {} : {lexicalHits: lexical.hits}),
+  };
+}
 
 /** Budget expiry is missing proof, never a current/changed citation verdict. */
 function budgetExpiredCitationValidations(

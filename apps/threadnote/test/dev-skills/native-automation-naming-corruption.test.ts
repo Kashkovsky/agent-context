@@ -118,7 +118,7 @@ describe('native workflow naming corruption boundaries', () => {
             generation: 'skill-generation-v1',
             profile: 'desktop',
           }).pipe(Effect.provideService(SystemInfo, scopedSystem));
-          const family = yield* reserveWorkflowNameFamily(f.config, baseBinding, title);
+          const {family} = yield* reserveWorkflowNameFamily(f.config, baseBinding, title);
           const registryPath = f.path.join(
             f.home,
             'workflow-automations',

@@ -42,6 +42,7 @@ import {
 } from '@threadnote/recall/vector-index';
 import {vectorIndexMatchesGeneration, vectorIndexGenerationReadiness} from '@threadnote/recall/vector/semantic-read';
 import {readRecallEmbeddingDemand} from '@threadnote/recall/background/demand';
+import {readRecallLexicalDemand} from '@threadnote/recall/background/lexical-demand';
 import {writeModelSelection} from '@threadnote/inference/models/selection';
 import {EmbeddingFailed, InferenceInterrupted, ModelLoadFailed} from '@threadnote/inference/engine/errors';
 import {sha256HexSync} from '@threadnote/platform/sha256';
@@ -414,15 +415,53 @@ describe('development installer repair isolation', () => {
     checkRepairSupersessions(1).pipe(provideTestLayer(ApplicationLayer)),
   );
 
-  fcEffectProp(
-    effectIt,
-    'converges after finite corpus supersessions or stops after three attempts',
-    {supersessions: FC.integer({min: 0, max: 5})},
-    ({supersessions}) => checkRepairSupersessions(supersessions).pipe(provideTestLayer(ApplicationLayer)),
-    {fastCheck: {numRuns: 12}},
+  // The boundaries: no race, the last converging pass, and one supersession more than the bound.
+  effectIt.effect.each([
+    0,
+    RECALL_INDEX_MAINTENANCE_GENERATION_RETRY_LIMIT,
+    RECALL_INDEX_MAINTENANCE_GENERATION_RETRY_LIMIT + 1,
+  ])('converges after %i corpus supersessions or queues catch-up after bounded attempts', supersessions =>
+    checkRepairSupersessions(supersessions).pipe(provideTestLayer(ApplicationLayer)),
   );
 
-  effectIt.effect.each(['inference', 'corpus', 'selection', 'authorization'] as const)(
+  effectIt.effect('explicit repair under continuous writes leaves sound indexes with queued catch-up', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const uri = 'threadnote://resources/repos/demo/document.md';
+      const memoryPath = f.path.join(f.home, 'data/local/resources/repos/demo/document.md');
+      yield* f.fs.makeDirectory(f.path.dirname(memoryPath), {recursive: true});
+      yield* f.fs.writeFileString(memoryPath, '# Example\n\nInitial canonical body.');
+      let embeddingAttempts = 0;
+      // Another session changes the corpus during every embedding pass.
+      const runtime = f.embeddingRuntime(() =>
+        Effect.sync(() => {
+          embeddingAttempts += 1;
+        }).pipe(
+          Effect.andThen(
+            Effect.suspend(() =>
+              f.fs.writeFileString(memoryPath, `# Changed\n\nConcurrent canonical body ${embeddingAttempts}.`),
+            ),
+          ),
+          Effect.andThen(expireRecallIndexValidation(f.home, false, [uri])),
+        ),
+      );
+      const result = yield* f.provideWithRuntime(
+        captureConsole(
+          runRepair(f.config, {coreOnly: true, postUpdate: false, skipReleaseLifecycle: true}).pipe(Effect.result),
+        ),
+        runtime,
+      );
+      expect(embeddingAttempts).toBe(RECALL_INDEX_MAINTENANCE_GENERATION_RETRY_LIMIT + 1);
+      expect(Result.isSuccess(result.value)).toBe(true);
+      expect(result.output).not.toContain('indexes are ready');
+      expect(result.output).toContain('background maintenance indexes their changes');
+      expect((yield* recallIndexStatus(f.config)).reason).toBe('canonical documents changed; run `threadnote repair`');
+      expect((yield* readRecallLexicalDemand({...f.config, includeInactive: false}))?.revision).toBeDefined();
+      expect((yield* readRecallEmbeddingDemand(f.config))?.desired).toBeDefined();
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect.each(['inference', 'selection', 'authorization'] as const)(
     'fails explicit repair on %s failure without claiming readiness',
     failure =>
       Effect.gen(function* () {
@@ -498,19 +537,9 @@ describe('development installer repair isolation', () => {
                   Effect.andThen(
                     failure === 'selection'
                       ? writeModelSelection(f.home, {version: 1, roles: {}})
-                      : failure === 'authorization'
-                        ? Effect.sync(() => {
-                            accessEnabled = true;
-                          })
-                        : f.fs
-                            .writeFileString(memoryPath, `# Changed\n\nConcurrent canonical body ${embeddingAttempts}.`)
-                            .pipe(
-                              Effect.andThen(
-                                expireRecallIndexValidation(f.home, false, [
-                                  'threadnote://resources/repos/demo/document.md',
-                                ]),
-                              ),
-                            ),
+                      : Effect.sync(() => {
+                          accessEnabled = true;
+                        }),
                   ),
                 ),
               );
@@ -524,7 +553,7 @@ describe('development installer repair isolation', () => {
           ),
           runtime,
         );
-        expect(embeddingAttempts).toBe(failure === 'corpus' ? 3 : 1);
+        expect(embeddingAttempts).toBe(1);
         expect(Result.isFailure(result.value)).toBe(true);
         if (Result.isFailure(result.value))
           expect(result.value.failure).toMatchObject({
@@ -890,10 +919,12 @@ const checkRepairSupersessions = (supersessions: number) =>
       captureConsole(runDevelopmentInstallRepair(f.config, version).pipe(Effect.result)),
       runtime,
     );
-    const converges = supersessions <= 2;
-    expect(attempts).toBe(Math.min(supersessions + 1, 3));
-    expect(Result.isSuccess(result.value)).toBe(converges);
-    expect(yield* f.fs.readFileString(memoryPath)).toBe(canonical(Math.min(supersessions, 3)));
+    const limit = RECALL_INDEX_MAINTENANCE_GENERATION_RETRY_LIMIT;
+    const converges = supersessions <= limit;
+    expect(attempts).toBe(Math.min(supersessions + 1, limit + 1));
+    // Writers that outlast every bounded catch-up pass leave sound indexes with queued catch-up.
+    expect(Result.isSuccess(result.value)).toBe(true);
+    expect(yield* f.fs.readFileString(memoryPath)).toBe(canonical(Math.min(supersessions, limit + 1)));
     const lexical = yield* recallIndexStatus(f.config);
     expect(lexical.ready).toBe(converges);
     if (converges) {
@@ -902,6 +933,8 @@ const checkRepairSupersessions = (supersessions: number) =>
       if (supersessions > 0) expect(lexical.generation).not.toBe(initial.generation);
     } else {
       expect(result.output).not.toContain('indexes are ready');
+      expect(result.output).toContain('background maintenance indexes their changes');
+      expect((yield* readRecallLexicalDemand({...f.config, includeInactive: false}))?.revision).toBeDefined();
     }
     for (const generation of supersededGenerations)
       expect(yield* vectorIndexMatchesGeneration(f.home, embeddingManifest, generation)).toBe(false);

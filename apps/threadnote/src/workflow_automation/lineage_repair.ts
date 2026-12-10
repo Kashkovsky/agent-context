@@ -1,4 +1,4 @@
-import {Array as EffectArray, DateTime, Effect, Option} from 'effect';
+import {Array as EffectArray, Clock, DateTime, Effect, Option} from 'effect';
 import {SecureRandom} from 'effect/crypto';
 import * as EffectString from 'effect/String';
 import {parseMemoryDocument, type MemoryRecord, type MemoryRelation} from '@threadnote/memory/document';
@@ -16,7 +16,9 @@ import {resolveAuthoredMemoryRelations} from '../memory/relations.js';
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {readAuthoringTrailerPayload} from './authoring_trailer.js';
-import {readNativeCorpusWorkflowOwners} from './store.js';
+import {SystemInfo} from '@threadnote/platform/system';
+import {readPrimaryCorpusWorkflowOwners} from '../memory/context/corpus_inventory.js';
+import {readNativeRunActivity} from './store.js';
 
 /** One lineage memory carries at most this many supersedes relations, the memory relation limit. */
 export const LINEAGE_RELATION_LIMIT = 16;
@@ -53,7 +55,13 @@ interface Target {
   readonly memoryId: string;
   readonly uri: string;
 }
+/** Why a family is repaired or left alone: `active` is skipped; every other reason is eligible. */
+export interface LineageFamilyStatus {
+  readonly status: 'eligible' | 'skipped';
+  readonly reason: string;
+}
 export interface LineageFamilyPlan {
+  readonly reason: string;
   readonly project: string;
   readonly projectName: string;
   readonly family: string;
@@ -63,7 +71,11 @@ export interface LineageFamilyPlan {
 }
 export interface LineageRepairPlan {
   readonly families: readonly LineageFamilyPlan[];
-  readonly skipped: readonly {readonly project: string; readonly family: string; readonly reason: string}[];
+  readonly statuses: readonly (LineageFamilyStatus & {
+    readonly project: string;
+    readonly family: string;
+    readonly memberCount: number;
+  })[];
   readonly intentHash: string;
 }
 
@@ -153,9 +165,9 @@ const loadProjectEntries = Effect.fn('workflowLineage.loadProject')(function* (
 export function planLineageProject(
   project: string,
   records: readonly MemoryRecord[],
-  activeFamilies: ReadonlySet<string>,
+  familyStatus: (family: string) => LineageFamilyStatus,
   names: readonly string[] = [],
-): {readonly families: LineageFamilyPlan[]; readonly skipped: LineageRepairPlan['skipped'][number][]} {
+): {readonly families: LineageFamilyPlan[]; readonly statuses: LineageRepairPlan['statuses'][number][]} {
   const entries = EffectArray.flatMap(records, (record): Entry[] => {
     if (record.metadata.status !== 'active') return [];
     const trailer = readTrailer(record.body);
@@ -240,12 +252,13 @@ export function planLineageProject(
     known.members.push(entry);
   }
   const planned: LineageFamilyPlan[] = [];
-  const skipped: LineageRepairPlan['skipped'][number][] = [];
+  const statuses: LineageRepairPlan['statuses'][number][] = [];
   for (const family of [...families.keys()].sort(compareText)) {
     const known = families.get(family)!;
     const featureId = known.roots[0].trailer?.featureId ?? family;
-    if (activeFamilies.has(family)) {
-      skipped.push({project, family, reason: 'active-native-run'});
+    const status = familyStatus(family);
+    if (status.status === 'skipped') {
+      statuses.push({project, family, ...status, memberCount: 0});
       continue;
     }
     const superseded = new Set(
@@ -258,6 +271,7 @@ export function planLineageProject(
     const members = EffectArray.filter(known.members, member => !superseded.has(member.record.uri)).sort(
       (left, right) => left.updatedAt - right.updatedAt || compareText(left.record.uri, right.record.uri),
     );
+    statuses.push({project, family, ...status, memberCount: members.length});
     if (members.length === 0) continue;
     const head = EffectArray.findFirst(
       [...known.lineages].sort((left, right) => right.ordinal - left.ordinal),
@@ -272,6 +286,7 @@ export function planLineageProject(
     });
     const nextOrdinal = Math.max(0, ...ordinals, ...EffectArray.map(known.lineages, lineage => lineage.ordinal)) + 1;
     planned.push({
+      reason: status.reason,
       project,
       projectName: known.roots[0].record.metadata.project ?? project,
       family,
@@ -283,17 +298,79 @@ export function planLineageProject(
       })),
     });
   }
-  return {families: planned, skipped};
+  return {families: planned, statuses};
 }
 
-/** Compute the exact repair plan. Fails when the native run registry cannot prove which families are active. */
-export const planWorkflowLineageRepair = Effect.fn('workflowLineage.plan')(function* (
+/** Native run facts one family classification needs. */
+export interface LineageRunFacts {
+  readonly project: string;
+  readonly family?: string;
+  /** A save or prepared operation is in flight. */
+  readonly pending: boolean;
+  readonly closed: boolean;
+  readonly onPrimary: boolean;
+  readonly locked: boolean;
+  /** Activity evidence could not be read; the run is treated as in progress. */
+  readonly unreadable?: boolean;
+  readonly lastProgressAt?: number;
+}
+/** A run without a live lock or recorded progress for this long is abandoned. */
+export const LINEAGE_STALE_DAYS = 14;
+const DAY = 86_400_000;
+
+/**
+ * A run is open while its delivery is not closed out or proven on the primary branch, or while a save is in flight
+ * (then it is never closed or merged). An open run is in progress only with a live lock, unreadable activity or
+ * progress within the stale window, so a run that stopped mid-save also becomes stale. A family with any run in
+ * progress is skipped as `active`.
+ */
+export function classifyLineageFamily(runs: readonly LineageRunFacts[], now: number): LineageFamilyStatus {
+  if (runs.length === 0) return {status: 'eligible', reason: 'no-native-run'};
+  const open = EffectArray.filter(runs, run => run.pending || (!run.closed && !run.onPrimary));
+  const idleDays = (run: LineageRunFacts) =>
+    run.locked || run.unreadable === true
+      ? 0
+      : Math.floor((now - (run.lastProgressAt ?? Number.NEGATIVE_INFINITY)) / DAY);
+  if (EffectArray.some(open, run => idleDays(run) < LINEAGE_STALE_DAYS)) return {status: 'skipped', reason: 'active'};
+  if (open.length > 0) {
+    const days = Math.min(...EffectArray.map(open, idleDays));
+    return {status: 'eligible', reason: Number.isFinite(days) ? `stale-${days}-days` : 'stale-unknown-days'};
+  }
+  return EffectArray.some(runs, run => run.onPrimary)
+    ? {status: 'eligible', reason: 'merged'}
+    : {status: 'eligible', reason: 'closed'};
+}
+
+/** Every verified native run with its activity evidence; activity is read only for runs that can still be active. */
+const readLineageRuns = Effect.fn('workflowLineage.readRuns')(function* (
   config: RuntimeConfig,
-  options: {readonly project?: string},
+  callerCwd: string,
+  now: number,
 ) {
-  const ownership = yield* readNativeCorpusWorkflowOwners(config, {activeFeatures: []});
+  const ownership = yield* readPrimaryCorpusWorkflowOwners(config, callerCwd);
   if (!ownership.complete)
     return yield* fail(`The native run registry could not be verified (${ownership.reason}). Nothing was planned.`);
+  return yield* Effect.forEach(ownership.runs, run =>
+    !run.pending && (run.closed || run.onPrimary)
+      ? Effect.succeed({...run, locked: false})
+      : readNativeRunActivity(config, run, now).pipe(
+          Effect.map(activity => ({
+            ...run,
+            locked: activity.locked,
+            unreadable: activity.unreadable,
+            ...(activity.lastProgressAt === undefined ? {} : {lastProgressAt: activity.lastProgressAt}),
+          })),
+        ),
+  );
+});
+
+/** Compute the exact repair plan. Fails when the native run registry cannot prove which runs exist. */
+export const planWorkflowLineageRepair = Effect.fn('workflowLineage.plan')(function* (
+  config: RuntimeConfig,
+  options: {readonly project?: string; readonly callerCwd?: string},
+) {
+  const now = yield* Clock.currentTimeMillis;
+  const runs = yield* readLineageRuns(config, options.callerCwd ?? (yield* SystemInfo).currentDirectory(), now);
   const store = yield* ResourceStore;
   const projectsUri = `threadnote://user/${uriSegment(config.user)}/memories/durable/projects`;
   const listed = yield* store
@@ -308,30 +385,38 @@ export const planWorkflowLineageRepair = Effect.fn('workflowLineage.plan')(funct
     project => selected === undefined || project === selected,
   ).sort(compareText);
   const families: LineageFamilyPlan[] = [];
-  const skipped: LineageRepairPlan['skipped'][number][] = [];
+  const statuses: LineageRepairPlan['statuses'][number][] = [];
   for (const project of projects) {
     const {records, names} = yield* loadProjectEntries(config, `${projectsUri}/${project}`);
-    const active = new Set<string>();
-    for (const [owner, stems] of ownership.activeFamilies)
-      if (uriSegment(owner) === project) for (const stem of stems) active.add(stem);
-    const planned = planLineageProject(project, records, active, names);
+    const planned = planLineageProject(
+      project,
+      records,
+      family =>
+        classifyLineageFamily(
+          EffectArray.filter(runs, run => run.family === family && uriSegment(run.project) === project),
+          now,
+        ),
+      names,
+    );
     families.push(...planned.families);
-    skipped.push(...planned.skipped);
+    statuses.push(...planned.statuses);
   }
   const intentHash = sha256HexSync(
     stableJson({
       format: 'threadnote-workflow-lineage-repair',
-      version: 1,
+      version: 2,
+      statuses,
       families: EffectArray.map(families, family => ({
         project: family.project,
         family: family.family,
         featureId: family.featureId,
+        reason: family.reason,
         previousHead: family.previousHead,
         lineages: family.lineages,
       })),
     }),
   );
-  return {families, skipped, intentHash} satisfies LineageRepairPlan;
+  return {families, statuses, intentHash} satisfies LineageRepairPlan;
 });
 
 const summarize = (plan: LineageRepairPlan) => ({
@@ -343,6 +428,7 @@ const summarize = (plan: LineageRepairPlan) => ({
     project: family.project,
     family: family.family,
     featureId: family.featureId,
+    reason: family.reason,
     memberCount: EffectArray.reduce(family.lineages, 0, (sum, lineage) => sum + lineage.members.length),
     previousHead: family.previousHead,
     lineages: EffectArray.map(family.lineages, lineage => ({
@@ -351,7 +437,7 @@ const summarize = (plan: LineageRepairPlan) => ({
       members: EffectArray.map(lineage.members, member => member.uri),
     })),
   })),
-  skipped: plan.skipped,
+  statuses: plan.statuses,
 });
 
 /** Write one lineage memory through the remember path: verified relation targets, create-only, indexed. */
@@ -418,7 +504,12 @@ const writeLineage = Effect.fn('workflowLineage.write')(function* (
  */
 export const runWorkflowLineageRepair = Effect.fn('workflowLineage.run')(function* (
   config: RuntimeConfig,
-  options: {readonly project?: string; readonly apply?: boolean; readonly intent?: string},
+  options: {
+    readonly project?: string;
+    readonly apply?: boolean;
+    readonly intent?: string;
+    readonly callerCwd?: string;
+  },
 ) {
   if (options.apply !== true && options.intent !== undefined)
     return yield* fail('Use --intent only together with --apply.');

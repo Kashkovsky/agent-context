@@ -10,6 +10,7 @@ import type {
   ContextBriefGraphCoverageV1,
   ContextBriefMemoryActionCardV1,
   ContextBriefMemoryEvidenceV1,
+  ContextBriefProjectedLexicalHitV1,
   ContextBriefSourceExcerptV1,
   ContextBriefTopicMaintenanceV1,
   ContextBriefV1,
@@ -116,6 +117,11 @@ const SourceExcerptSchema: Schema.Schema<ContextBriefSourceExcerptV1> = Schema.S
   snapshotIdentity: Schema.Literals(['current-clean', 'current-dirty-overlay']),
   startLine: NonNegative,
   truncated: Schema.Boolean,
+});
+const LexicalHitSchema: Schema.Schema<ContextBriefProjectedLexicalHitV1> = Schema.Struct({
+  line: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  path: Schema.String,
+  terms: StringArray,
 });
 const ContextIssueSchema: Schema.Schema<ContextBriefContextIssueV1> = Schema.Struct({
   id: Schema.String,
@@ -362,6 +368,7 @@ const OmissionSchema = Schema.Struct({
   recommendedFollowUps: NonNegative,
   graphCards: NonNegative,
   graphContracts: NonNegative,
+  lexicalHits: Schema.optionalKey(NonNegative),
   sourceExcerpts: Schema.optionalKey(NonNegative),
   activeHandoffs: NonNegative,
   stalenessAndConflicts: NonNegative,
@@ -424,6 +431,7 @@ const AgentOutputSchema = Schema.Struct({
     graphCards: Schema.optionalKey(NonNegative),
     graphContracts: Schema.optionalKey(NonNegative),
     recommendedFollowUps: Schema.optionalKey(NonNegative),
+    lexicalHits: Schema.optionalKey(NonNegative),
     sourceExcerpts: Schema.optionalKey(NonNegative),
     stalenessAndConflicts: Schema.optionalKey(NonNegative),
     verifiedProcedures: Schema.optionalKey(NonNegative),
@@ -474,6 +482,7 @@ export const ContextBriefAgentViewSchema: Schema.Schema<ContextBriefAgentViewV1>
       cards: Schema.optionalKey(Schema.Array(GraphCardAgentSchema)),
       continuation: Schema.optionalKey(GraphContinuationSchema),
       contracts: Schema.optionalKey(Schema.Array(GraphContractAgentSchema)),
+      lexical: Schema.optionalKey(Schema.Array(LexicalHitSchema)),
       sources: Schema.optionalKey(Schema.Array(SourceExcerptSchema)),
     }),
   ),
@@ -496,6 +505,7 @@ const ContextBriefGraphSchema = Schema.Struct({
   cards: Schema.Array(ContextBriefGraphCardSchema),
   continuation: Schema.optionalKey(GraphContinuationSchema),
   contracts: Schema.Array(ContextBriefGraphContractSchema),
+  lexical: Schema.optionalKey(Schema.Array(LexicalHitSchema)),
   sources: Schema.optionalKey(Schema.Array(SourceExcerptSchema)),
 });
 const ContextBriefTrustSchema = Schema.Struct({

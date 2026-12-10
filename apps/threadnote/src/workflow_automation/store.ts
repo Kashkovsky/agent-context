@@ -173,10 +173,23 @@ interface CorpusNativeOwners {
   readonly activeFamilies: ReadonlyMap<string, ReadonlySet<string>>;
   readonly knownFeatures: ReadonlySet<string>;
   readonly activeRunIds: ReadonlySet<string>;
+  /** Every verified run with its name family, close-out state and whether its delivery is proven on the primary. */
+  readonly runs: readonly CorpusNativeRun[];
   readonly workflows: {readonly main: number; readonly closed: number; readonly protected: number};
   readonly revision?: string;
   readonly complete: boolean;
   readonly reason?: string;
+}
+
+export interface CorpusNativeRun {
+  readonly runId: string;
+  readonly project: string;
+  readonly family?: string;
+  readonly bindingId: string;
+  /** A save or prepared operation is in flight; the run is in progress whatever its close-out or delivery. */
+  readonly pending: boolean;
+  readonly closed: boolean;
+  readonly onPrimary: boolean;
 }
 
 interface CorpusNativeOwnerSummary {
@@ -184,6 +197,7 @@ interface CorpusNativeOwnerSummary {
   readonly project: string;
   readonly feature: string;
   readonly family?: string;
+  readonly bindingId: string;
   readonly pending: boolean;
   readonly closed: boolean;
   readonly delivery: readonly CorpusPhaseDelivery[];
@@ -511,6 +525,7 @@ function summarizeCorpusOwnership(
     project: state.project,
     feature,
     family: state.naming ? workflowFamilyStem(state.naming) : 'workflow-' + state.bindingId,
+    bindingId: state.bindingId,
     pending:
       closeoutPending ||
       state.authoringSave !== undefined ||
@@ -625,6 +640,7 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
   const activeFamilies = new Map<string, Set<string>>();
   const knownFeatures = new Set<string>();
   const activeRunIds = new Set<string>();
+  const verifiedRuns: CorpusNativeRun[] = [];
   const workflows = {main: 0, closed: 0, protected: 0};
   const active = new Set(policy?.activeFeatures);
   const result = (reason?: string, revision?: string): CorpusNativeOwners => ({
@@ -637,6 +653,7 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
     activeFamilies,
     knownFeatures,
     activeRunIds,
+    runs: verifiedRuns,
     workflows,
     revision,
     complete: reason === undefined,
@@ -726,6 +743,15 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
       summary.delivery.length > 0 &&
       policy?.onPrimary !== undefined &&
       (yield* policy.onPrimary(summary.project, summary.delivery));
+    verifiedRuns.push({
+      runId,
+      project: summary.project,
+      family: summary.family,
+      bindingId: summary.bindingId,
+      pending: summary.pending,
+      closed: summary.closed,
+      onPrimary: onMain,
+    });
     if (!active.has(summary.feature) && !summary.pending && (summary.closed || onMain)) {
       if (summary.closed) workflows.closed++;
       else workflows.main++;
@@ -762,6 +788,57 @@ export const readNativeCorpusWorkflowOwners = Effect.fn('workflowAutomation.corp
   if (EffectArray.some(policy?.activeRunIds ?? [], runId => !activeRunIds.has(runId)))
     return result('active-native-run-missing');
   return result(undefined, sha256HexSync(JSON.stringify([names, EffectArray.map(initial, stat => stat?.signature)])));
+});
+
+/** Native run, authoring, job, worker and binding journal locks share this stale window. */
+const NATIVE_LOCK_STALE_MILLISECONDS = 300_000;
+
+/**
+ * Read-only activity evidence of one native run: the newest modification of its state, close-out and job files (each
+ * recorded step rewrites one of them), and whether a run, authoring, job, worker or binding journal lock is still
+ * heartbeating (a held lock refreshes its file within the stale window). Evidence that cannot be read is `unreadable`.
+ */
+export const readNativeRunActivity = Effect.fn('workflowAutomation.runActivity')(function* (
+  config: RuntimeConfig,
+  run: {readonly runId: string; readonly bindingId: string},
+  now: number,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const unreadable = {lastProgressAt: undefined, locked: false, unreadable: true} as const;
+  const directory = yield* stateDirectory(config, false).pipe(Effect.option);
+  if (Option.isNone(directory) || directory.value === undefined) return unreadable;
+  const list = (folder: string, optional: boolean) =>
+    Effect.gen(function* () {
+      if (optional && !(yield* fs.exists(folder))) return [];
+      return yield* fs.readDirectory(folder);
+    }).pipe(Effect.option);
+  const jobs = path.join(directory.value, 'jobs', run.runId);
+  const journal = path.join(config.agentContextHome, 'workflow-memory', `${run.bindingId}.json.lock`);
+  const [states, jobFiles, journalLock] = [
+    yield* list(directory.value, false),
+    yield* list(jobs, true),
+    yield* fs.exists(journal).pipe(Effect.option),
+  ];
+  if (Option.isNone(states) || Option.isNone(jobFiles) || Option.isNone(journalLock)) return unreadable;
+  const files = [
+    ...EffectArray.flatMap(states.value, name =>
+      EffectString.startsWith(run.runId + '.json')(name) ? [path.join(directory.value!, name)] : [],
+    ),
+    ...EffectArray.map(jobFiles.value, name => path.join(jobs, name)),
+    ...(journalLock.value ? [journal] : []),
+  ];
+  let lastProgressAt: number | undefined;
+  let locked = false;
+  for (const file of files) {
+    const info = yield* fromPromise('workflowAutomation.runActivityStat', () => runtimeLstat(file)).pipe(Effect.option);
+    if (Option.isNone(info)) return unreadable;
+    if (!info.value.isFile()) continue;
+    const modified = Number(info.value.mtimeNs / 1_000_000n);
+    if (EffectString.endsWith('.lock')(file)) locked ||= now - modified <= NATIVE_LOCK_STALE_MILLISECONDS;
+    else lastProgressAt = Math.max(lastProgressAt ?? modified, modified);
+  }
+  return {lastProgressAt, locked, unreadable: false};
 });
 
 /** Pure storage representation used by mutation-free transaction admission. */
@@ -851,7 +928,7 @@ export function withNativeWorkflowLock<A, E, R>(
         category: 'native-run',
         createParentDirectory: false,
         retryIntervalMilliseconds: 25,
-        staleAfterMilliseconds: 300_000,
+        staleAfterMilliseconds: NATIVE_LOCK_STALE_MILLISECONDS,
         waitTimeoutMilliseconds: 2_000,
       },
       Effect.result(body),
@@ -883,7 +960,7 @@ export function withNativeAuthoringLock<A, E, R>(config: RuntimeConfig, runId: s
         category: 'native-authoring',
         createParentDirectory: false,
         retryIntervalMilliseconds: 25,
-        staleAfterMilliseconds: 300_000,
+        staleAfterMilliseconds: NATIVE_LOCK_STALE_MILLISECONDS,
         waitTimeoutMilliseconds: 2_000,
       },
       Effect.result(body),

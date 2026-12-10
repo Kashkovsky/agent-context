@@ -240,15 +240,37 @@ const clearRecallStaleMarkerInvalidationsUnlocked = Effect.fn('recall.clearStale
   fs: FileSystem.FileSystem,
   path: string,
   observed: RecallStaleMarker,
+  publishedCanonicalMutationGeneration: string | undefined,
 ) {
   const current = yield* readRecallStaleMarker(fs, path);
-  if (current?.generation !== observed.generation) {
-    return;
-  }
+  if (current === undefined) return;
   const system = yield* SystemInfo;
   const counter = yield* nextStaleMarkerGenerationCounter;
   const stalePath = `${path}.stale`;
   const temporaryPath = `${stalePath}.${system.processId}.${counter}.tmp`;
+  if (current.generation !== observed.generation) {
+    // Writers changed the marker after the published cut. Its invalidations stay pending, but
+    // when its unbroken chain started at the same point as the observed marker, it also passes
+    // through the published generation. Start it there, so the next pass stays incremental.
+    if (
+      current.forceRefresh ||
+      observed.forceRefresh ||
+      observed.canonicalMutationGeneration === undefined ||
+      observed.canonicalMutationGeneration !== publishedCanonicalMutationGeneration ||
+      current.previousCanonicalMutationGeneration !== observed.previousCanonicalMutationGeneration ||
+      current.previousCanonicalMutationGeneration === observed.canonicalMutationGeneration
+    )
+      return;
+    const rebased: RecallStaleMarker = {
+      ...current,
+      previousCanonicalMutationGeneration: observed.canonicalMutationGeneration,
+    };
+    yield* fs.writeFileString(temporaryPath, `${JSON.stringify(rebased)}\n`, {mode: 0o600});
+    yield* fs
+      .rename(temporaryPath, stalePath)
+      .pipe(Effect.ensuring(fs.remove(temporaryPath, {force: true}).pipe(Effect.ignore)));
+    return;
+  }
   const cleared: RecallStaleMarker = {
     ...(observed.canonicalMutationGeneration === undefined
       ? {}
@@ -285,12 +307,13 @@ export function clearRecallStaleMarkerInvalidations(
   fs: FileSystem.FileSystem,
   path: string,
   observed: RecallStaleMarker,
+  publishedCanonicalMutationGeneration?: string,
 ) {
   return withStaleMarkerPublication(
     fs,
     path,
     undefined,
-    clearRecallStaleMarkerInvalidationsUnlocked(fs, path, observed),
+    clearRecallStaleMarkerInvalidationsUnlocked(fs, path, observed, publishedCanonicalMutationGeneration),
   );
 }
 

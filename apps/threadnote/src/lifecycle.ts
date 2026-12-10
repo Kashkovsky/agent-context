@@ -5,6 +5,11 @@ import {
   requestRecallEmbeddings,
   recallEmbeddingObservedState,
 } from '@threadnote/recall/background/demand';
+import {
+  RECALL_LEXICAL_DEMAND_DIRECTORY,
+  readRecallLexicalScope,
+  requestRecallLexicalRefresh,
+} from '@threadnote/recall/background/lexical-demand';
 import {recallEmbeddingWorkerControlState} from './recall/embedding_worker_process.js';
 import {Array as EffectArray} from 'effect';
 import {queueAutomaticModelSetup} from './models/setup_lifecycle.js';
@@ -144,7 +149,7 @@ class LifecycleOperationError extends Schema.TaggedError<LifecycleOperationError
 ) {}
 
 const LAYOUT_RECEIPT = 'layout.json';
-export const RECALL_INDEX_MAINTENANCE_GENERATION_RETRY_LIMIT = 2;
+export const RECALL_INDEX_MAINTENANCE_GENERATION_RETRY_LIMIT = 4;
 
 // Only typed metadata crosses this error boundary; driver messages and SQL do not.
 const RECALL_REPAIR_SQL_REASONS = new Set([
@@ -229,14 +234,38 @@ export function recallIndexRepairFailureDiagnostic(error: unknown) {
   }
 }
 
+const isConcurrentRecallCorpusChange = (error: unknown) =>
+  Schema.is(VectorCorpusGenerationChanged)(error) || Schema.is(RecallIndexSourceChanged)(error);
+
 export function recallIndexMaintenanceShouldRetry(error: unknown, completedRetries: number): boolean {
   return (
     Number.isSafeInteger(completedRetries) &&
     completedRetries >= 0 &&
     completedRetries < RECALL_INDEX_MAINTENANCE_GENERATION_RETRY_LIMIT &&
-    (Schema.is(VectorCorpusGenerationChanged)(error) || Schema.is(RecallIndexSourceChanged)(error))
+    isConcurrentRecallCorpusChange(error)
   );
 }
+
+/**
+ * Other sessions kept writing memories through every bounded catch-up pass. The rebuilt indexes
+ * are sound and only behind by those writes, so queue background maintenance for them instead
+ * of failing. A structurally unsafe lexical index still fails.
+ */
+const queueRecallCatchUpAfterConcurrentWrites = Effect.fn('lifecycle.queueRecallCatchUpAfterConcurrentWrites')(
+  function* (config: RuntimeConfig) {
+    if (lexicalRefreshDisposition(yield* recallIndexStatus(config, false)) === 'unsafe') return false;
+    yield* requestRecallLexicalRefresh({...config, includeInactive: false});
+    yield* requestRecallEmbeddings(config, true);
+    yield* Console.log(
+      'Recall indexes were rebuilt. Other sessions are still writing memories; background maintenance indexes their changes.',
+    );
+    return true;
+  },
+  Effect.catchCauseIf(
+    cause => !Cause.hasInterrupts(cause),
+    () => Effect.succeed(false),
+  ),
+);
 
 export const verifyRecallIndexMaintenanceReadiness = Effect.fn('lifecycle.verifyRecallIndexMaintenanceReadiness')(
   function* <VectorError, VectorRequirements, LexicalError, LexicalRequirements>(input: {
@@ -280,19 +309,26 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
   // including a blocked one. Completion is fenced by revision, so a write during the build stays queued.
   const settled = Option.getOrUndefined(yield* readRecallEmbeddingDemand(config).pipe(Effect.option))?.desired;
   const covers = settled !== undefined && settled.manifestPath === config.manifestPath;
+  // Every pass forces a full lexical rebuild until one has published; later passes catch up incrementally.
+  let rebuilt = false;
   for (let completedRetries = 0; ; completedRetries += 1) {
     const attempt = yield* Effect.gen(function* () {
-      yield* Console.log('Preparing lexical recall from canonical documents.');
+      yield* Console.log(
+        !rebuilt
+          ? 'Preparing lexical recall from canonical documents.'
+          : 'Catching up lexical recall with concurrent memory changes.',
+      );
       const index = yield* Effect.acquireUseRelease(
         startProgress('Rebuilding lexical recall index from canonical documents.'),
         progress =>
           loadRecallIndexData(config, {
-            forceRefresh: true,
+            forceRefresh: !rebuilt,
             includeInactive: false,
             onProgress: state => progress.update(recallProgressMessage(state)).pipe(Effect.ignore),
           }),
         progress => progress.stop,
       );
+      rebuilt = true;
       yield* verifyInputs;
       yield* Console.log(`Lexical recall prepared: ${index.corpusStatistics.documentCount} canonical document(s).`);
       yield* Console.log(`Embedding ${index.candidates.length} canonical document(s) with ${manifest.id}.`);
@@ -326,8 +362,14 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
         );
       return;
     }
-    if (!recallIndexMaintenanceShouldRetry(attempt.failure, completedRetries))
-      return yield* Effect.fail(attempt.failure);
+    if (recallIndexMaintenanceShouldRetry(attempt.failure, completedRetries)) continue;
+    if (
+      rebuilt &&
+      isConcurrentRecallCorpusChange(attempt.failure) &&
+      (yield* queueRecallCatchUpAfterConcurrentWrites(config))
+    )
+      return;
+    return yield* Effect.fail(attempt.failure);
   }
 });
 
@@ -392,6 +434,7 @@ export const collectDoctorChecks = Effect.fn('lifecycle.collectDoctorChecks')(fu
       } satisfies RecallIndexStatus),
     ),
   );
+  const lexicalCatchUp = yield* recallLexicalCatchUpState(config, lexicalStatus);
   const checks: DoctorCheck[] = [
     {detail: options.dryRun ? 'dry run; no writes' : 'read-only checks', name: 'mode', status: 'ok'},
     {
@@ -441,9 +484,9 @@ export const collectDoctorChecks = Effect.fn('lifecycle.collectDoctorChecks')(fu
   const inferredMcpClients = yield* inferConfiguredMcpClients(config).pipe(Effect.orElseSucceed(() => []));
   checks.push(...(yield* safeDoctorChecks('MCP configuration', mcpConfigurationChecks(config, inferredMcpClients))));
   checks.push(
-    recallIndexCheck(lexicalStatus),
+    recallIndexCheck(lexicalStatus, lexicalCatchUp),
     yield* safeDoctorCheck('embedding model', embeddingModelCheck(config)),
-    yield* safeDoctorCheck('vector recall index', vectorRecallIndexCheck(config, lexicalStatus)),
+    yield* safeDoctorCheck('vector recall index', vectorRecallIndexCheck(config, lexicalStatus, lexicalCatchUp)),
     yield* safeDoctorCheck(
       'native code graph',
       options.withCodeGraphProgressLine === true && options.codeGraphCheck === undefined
@@ -1116,7 +1159,55 @@ function manifestCheck(manifestPath: string) {
   );
 }
 
-function recallIndexCheck(status: RecallIndexStatus): DoctorCheck {
+type RecallLexicalCatchUp = 'none' | 'queued' | 'blocked';
+
+/**
+ * A lexical index behind concurrent canonical writes converges while durable demand for its
+ * active scope is pending and the background worker can run. Read-only: no wake or new demand.
+ */
+export const recallLexicalCatchUpState = Effect.fn('lifecycle.recallLexicalCatchUpState')(
+  function* (config: RuntimeConfig, status: RecallIndexStatus) {
+    // Only an index that exists and is behind canonical writes is catching up; a missing one is not.
+    if (status.ready || status.reason !== 'canonical documents changed; run `threadnote repair`')
+      return 'none' as const;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.realPath(config.agentContextHome);
+    const directory = path.join(home, 'recall', RECALL_LEXICAL_DEMAND_DIRECTORY);
+    if (!(yield* fs.exists(directory))) return 'none' as const;
+    let pending = false;
+    for (const filename of yield* fs.readDirectory(directory)) {
+      // Only demand with retry budget left; exhausted demand is not converging.
+      const scope = yield* readRecallLexicalScope(home, filename).pipe(Effect.orElseSucceed(() => undefined));
+      if (
+        scope !== undefined &&
+        scope.account === config.account &&
+        scope.user === config.user &&
+        !scope.includeInactive &&
+        scope.work === undefined
+      )
+        pending = true;
+    }
+    if (!pending) return 'none' as const;
+    const control = yield* recallEmbeddingWorkerControlState(home);
+    return control.state === 'legacy-owner' || control.state === 'unavailable'
+      ? ('blocked' as const)
+      : ('queued' as const);
+  },
+  Effect.catchCauseIf(
+    cause => !Cause.hasInterrupts(cause),
+    () => Effect.succeed('none' as const),
+  ),
+);
+
+export function recallIndexCheck(status: RecallIndexStatus, catchUp: RecallLexicalCatchUp): DoctorCheck {
+  if (!status.ready && catchUp === 'queued') {
+    return {
+      detail: `${status.documentCount} canonical document(s); catching up with concurrent memory changes; background maintenance queued`,
+      name: 'lexical recall index',
+      status: 'warn',
+    };
+  }
   if (!status.ready) {
     return {
       detail: status.reason ?? 'not ready; run `threadnote repair`',
@@ -1206,7 +1297,11 @@ export const readRecallVectorStatusDetails = Effect.fn('lifecycle.recallVectorSt
   return {state: report.state, detail: formatRecallVectorStatusDetails(report, refresh)};
 });
 
-function vectorRecallIndexCheck(config: RuntimeConfig, lexicalStatus: RecallIndexStatus) {
+function vectorRecallIndexCheck(
+  config: RuntimeConfig,
+  lexicalStatus: RecallIndexStatus,
+  lexicalCatchUp: RecallLexicalCatchUp,
+) {
   return Effect.gen(function* () {
     const selection = yield* readModelSelection(config.agentContextHome);
     const modelId = selectedEmbeddingModelId(selection, 'recall');
@@ -1231,6 +1326,8 @@ function vectorRecallIndexCheck(config: RuntimeConfig, lexicalStatus: RecallInde
       name: 'vector recall index',
       status: severity,
     });
+    if (!lexicalStatus.ready && lexicalCatchUp === 'queued')
+      return check(`${manifest.id}; waits for the queued lexical catch-up`, 'warn');
     if (!lexicalStatus.ready || !lexicalStatus.generation)
       return check('unavailable until the lexical recall index is ready', 'fail');
     if (read.state === 'current')

@@ -29,7 +29,8 @@ export const NativeTaskStartRequestSchema = Schema.Union([
     graphProject: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
     installationTarget: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))),
     taskRef: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096))),
-    intent: NativeCompactIntentSchema,
+    /** A new task needs intent; a resume by featureName or taskRef may omit it. */
+    intent: Schema.optionalKey(NativeCompactIntentSchema),
     workflowProfile: Schema.optionalKey(Schema.Literals(nativeWorkflowPolicies)),
     delivery: Schema.optionalKey(Schema.Literals(['local', 'commit', 'pr'])),
     bindings: Schema.optionalKey(NativeBranchBindingsSchema),

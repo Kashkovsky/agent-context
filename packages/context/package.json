@@ -9,6 +9,7 @@
     "./compiler": "./src/compiler.ts",
     "./graph/anchor_evidence": "./src/graph/anchor_evidence.ts",
     "./graph/evidence": "./src/graph/evidence.ts",
+    "./lexical_evidence": "./src/lexical_evidence.ts",
     "./graph/source_evidence": "./src/graph/source_evidence.ts",
     "./graph/isolated_inspect": "./src/graph/isolated_inspect.ts",
     "./memory-evidence": "./src/memory-evidence.ts",

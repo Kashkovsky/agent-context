@@ -149,7 +149,14 @@ export const retrieveTaskNavigationAnswer = Effect.fn('navigation.retrieveTaskAn
           }
         : candidate;
     });
-    normalized = {...normalized, input: {...normalized.input, candidates}};
+    normalized = {
+      ...normalized,
+      input: {
+        ...normalized.input,
+        candidates,
+        taskSeedIds: EffectArray.map(discovery.evidence.candidates, candidate => candidate.id),
+      },
+    };
   }
   const assemblyStarted = yield* Clock.monotonicTimeNanos;
   const structural = {...normalized, source: acquired.source, answer: assembleNavigationAnswer(normalized.input)};

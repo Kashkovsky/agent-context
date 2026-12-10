@@ -1613,6 +1613,21 @@ describe('ranked co-occurrence task read', () => {
     expect(ranked[0]).toBe('zetaAlphaWidget');
   });
 
+  plainIt('keeps ranking owners that name more than five task terms instead of tying them at a cap', () => {
+    const {postings, ranked} = read(
+      [
+        {path: 'src/a/common.ts', names: ['alphaBetaGamma', 'alphaBetaDelta']},
+        {path: 'src/z/zeta.ts', names: ['alphaBetaGammaDeltaEpsilonZeta']},
+      ],
+      'alpha beta gamma delta epsilon zeta',
+      8,
+    );
+    expect(ranked[0]).toBe('alphaBetaGammaDeltaEpsilonZeta');
+    const weights = EffectArray.map(postings, row => row.weight);
+    expect(Math.max(...weights)).toBeGreaterThan(5);
+    expect(Math.max(...weights)).toBeLessThanOrEqual(16);
+  });
+
   plainIt('anchors on a term that only a path names and returns each owner once', () => {
     const {postings, ranked} = read(
       [
