@@ -3029,6 +3029,7 @@ effectIt.effect('background source refresh keeps the confirmed intent in its exa
 effectIt.effect.each([
   'initial-source',
   'update-source',
+  'update-changed-source',
   'update-history',
   'update-root',
   'verified-root',
@@ -3047,6 +3048,25 @@ effectIt.effect.each([
       installationTarget: 'codex',
     };
     const prior = cut === 'initial-source' ? undefined : yield* f.author(start);
+    if (cut === 'update-changed-source') {
+      // The admitted update inspects source that differs from its predecessor draft.
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "revised";\n');
+      yield* runCommandEffect('git', ['-C', f.repo, 'add', 'source.ts']);
+      yield* runCommandEffect('git', [
+        '-C',
+        f.repo,
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@example.invalid',
+        'commit',
+        '-m',
+        'Revised fixture source',
+      ]);
+      expect((yield* (yield* CodeGraphIndexer).index({cwd: f.repo, threadnoteHome: f.home})).snapshot.state).toBe(
+        'ready',
+      );
+    }
     const runId = prior
       ? String(prior.runId)
       : 'task-' + EffectString.slice(0, 48)(sha256HexSync('repo\nfault-recovery'));
@@ -3094,7 +3114,7 @@ effectIt.effect.each([
               if (
                 !injected &&
                 operation?.status === 'prepared' &&
-                (cut === 'initial-source' || cut === 'update-source'
+                (cut === 'initial-source' || cut === 'update-source' || cut === 'update-changed-source'
                   ? hint === 'source'
                   : cut === 'update-history'
                     ? hint === 'history'
