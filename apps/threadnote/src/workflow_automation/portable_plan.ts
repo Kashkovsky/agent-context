@@ -8,6 +8,7 @@ import {Effect} from 'effect';
 import {formatMemoryDocument, parseMemoryDocument} from '@threadnote/memory/document';
 import {decodeNativeDocument} from '@threadnote/workflow-automations/documents';
 import {decodeAuthoringArtifact} from './authoring_artifacts.js';
+import {hasAuthoringTrailer} from './authoring_trailer.js';
 import type {ShareRuntime} from '../types.js';
 import {uriSegment} from '@threadnote/workspace/manifest';
 import {
@@ -93,14 +94,13 @@ const PortablePlanRefSchema = Schema.Struct({
 });
 export type PortablePlanRef = typeof PortablePlanRefSchema.Type;
 
-/** Authoring roots and jobs carry the authoring marker but are not native documents, so no recipient can read them. */
-export function isUnshareableAuthoringBody(body: string): boolean {
-  if (!pipe(body, EffectString.includes('<!-- threadnote-authoring:v1 '))) return false;
+/** undefined: not an authoring artifact; null: an authoring root or job, which no recipient can read. */
+export function authoringDocumentKind(body: string) {
+  if (!hasAuthoringTrailer(body)) return undefined;
   try {
-    decodeNativeDocument(decodeAuthoringArtifact(body + '\n', Schema.Unknown));
-    return false;
+    return decodeNativeDocument(decodeAuthoringArtifact(body + '\n', Schema.Unknown)).kind;
   } catch {
-    return true;
+    return null;
   }
 }
 
@@ -130,11 +130,9 @@ export function portableEvidenceBody(
     record.metadata.status !== 'active'
   )
     throw fail('portable-plan-conflict', 'Required plan evidence changed identity or revision.');
-  if (isUnshareableAuthoringBody(record.body))
+  const nativeKind = authoringDocumentKind(record.body);
+  if (nativeKind === null)
     throw fail('portable-plan-private', unshareableAuthoringMessage(`Evidence ${reference.uri}`));
-  const nativeKind = pipe(record.body, EffectString.includes('<!-- threadnote-authoring:v1 '))
-    ? decodeNativeDocument(decodeAuthoringArtifact(record.body + '\n', Schema.Unknown)).kind
-    : undefined;
   if (
     nativeKind === 'handoff' ||
     (record.metadata.visibility !== 'shared' &&

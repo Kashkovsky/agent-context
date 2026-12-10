@@ -56,7 +56,7 @@ import {workflowEvidenceUriInScope} from '../workflow_memory/evidence.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {nativeWorkflowError} from './memory.js';
 import {
-  isUnshareableAuthoringBody,
+  authoringDocumentKind,
   portableEvidenceBody,
   portableEvidenceRefs,
   publishPortablePlanPayload,
@@ -278,7 +278,7 @@ const rejectAuthoringEvidence = (config: RuntimeConfig, project: string, documen
       const content = yield* store.read(location, reference.uri).pipe(Effect.option);
       if (O.isNone(content)) continue;
       const body = parseMemoryDocument(reference.uri, content.value)?.body;
-      if (body !== undefined && isUnshareableAuthoringBody(body))
+      if (body !== undefined && authoringDocumentKind(body) === null)
         return yield* fail('invalid-content', unshareableAuthoringMessage(`context.evidenceRefs ${reference.uri}`));
     }
   });

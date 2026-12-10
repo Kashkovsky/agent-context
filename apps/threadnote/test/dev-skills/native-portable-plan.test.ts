@@ -267,9 +267,9 @@ describe('portable plan admission', () => {
         trust: 'approved',
         authority: 'user_approved',
       },
-      'Share only reviewed decisions.',
+      'Share only reviewed decisions. The trailer opens with <!-- threadnote-authoring:v1 here.',
     );
-    expect(portableEvidenceBody({uri, memoryId: 'tn_handoff_policy', revision: h(body)}, body, 'project')).toBe(
+    expect(portableEvidenceBody({uri, memoryId: 'tn_handoff_policy', revision: h(body)}, body, 'project')).toContain(
       'Share only reviewed decisions.',
     );
   });
