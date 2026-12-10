@@ -1300,19 +1300,24 @@ export const runNativeTaskPrWatch = (
           `Start needs a host wakeup. ${nativeWatchHostRegistrationHint}`,
         );
       yield* admitProvisionalWatch();
-      yield* runNativeWatch(config, {
-        protocolVersion: 1,
-        executorVersion: 1,
-        action: 'watch',
-        command: 'start',
-        watchId,
-        pr: embeddedDelivery.pr.url,
-        consumerId,
-        wakeupId,
-        wakeup: wakeup,
-        ...(request.takeover === true ? {takeover: true} : {}),
-        ...(request.recoverWakeup === true ? {recoverWakeup: true} : {}),
-      });
+      yield* runNativeWatch(
+        config,
+        {
+          protocolVersion: 1,
+          executorVersion: 1,
+          action: 'watch',
+          command: 'start',
+          watchId,
+          pr: embeddedDelivery.pr.url,
+          consumerId,
+          wakeupId,
+          wakeup: wakeup,
+          ...(request.takeover === true ? {takeover: true} : {}),
+          ...(request.recoverWakeup === true ? {recoverWakeup: true} : {}),
+        },
+        undefined,
+        {adoptUnrecordedCollector: phase.delivery === undefined},
+      );
       const readback = yield* readNativeWatch(config, watchId);
       if (
         !readback ||

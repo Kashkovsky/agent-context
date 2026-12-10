@@ -3948,6 +3948,28 @@ describe('native task actions', () => {
       yield* f.fs.writeFileString(f.statePath(), runBytesBeforeStart);
       const provisionalState = yield* readNativeWorkflowState(taskConfig, 'native-run');
       expect(provisionalState?.state.cycle?.state.phases.one?.delivery).toBeUndefined();
+      // The next host session repeats start: it adopts the live collector and records the delivery.
+      const watchBytesBeforeRetry = yield* f.fs.readFileString(watchFile);
+      const nextWakeup = {...wakeup, threadId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'};
+      const retried = object(
+        yield* runNativeTaskAction(f.config, {
+          command: 'watch-pr',
+          operation: 'start',
+          runId: 'native-run',
+          callerCwd: f.repo,
+          validationRef,
+          deliveryRef,
+          takeover: true,
+          wakeup: nextWakeup,
+        }).pipe(Effect.provideService(CommandExecutor, fakeCommands), Effect.provideService(SystemInfo, fakeSystem)),
+      );
+      expect(retried).toMatchObject({status: 'watching', watchId, receipt: {watch: {state: 'active'}}});
+      expect(spawnCalls).toBe(1);
+      const adopted = yield* readNativeWatch(f.config, watchId);
+      expect(adopted?.envelope.notification?.target).toEqual(nextWakeup);
+      expect(adopted?.envelope.collector).toMatchObject({status: 'running', pid: 77777});
+      yield* f.fs.writeFileString(f.statePath(), runBytesBeforeStart);
+      yield* f.fs.writeFileString(watchFile, watchBytesBeforeRetry);
       const recoveryInput = {runId: 'native-run', callerCwd: repo, phaseId: 'one'};
       const watchBytesBeforeRecovery = yield* f.fs.readFileString(watchFile);
       const foreignRecovery = new EffectMcpServerAdapter('test', '1', 'fixture');

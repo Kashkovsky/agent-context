@@ -751,10 +751,19 @@ export const runNativeWatchCollector = Effect.fn('workflowWatch.collector')(func
   );
 });
 
+export interface NativeWatchRunOptions {
+  /**
+   * `start` keeps a live collector of this same consumer instead of refusing it. Only for a caller that knows no
+   * delivery receipt names this watch: an interrupted start leaves such a collector.
+   */
+  readonly adoptUnrecordedCollector?: boolean;
+}
+
 const runNativeWatchCommand = Effect.fn('workflowWatch.run')(function* (
   config: RuntimeConfig,
   input: unknown,
   owner?: NativeWatchOwner,
+  options: NativeWatchRunOptions = {},
 ) {
   const request = yield* from(() =>
     Schema.decodeUnknownSync(nativeWatchRequestSchema, {onExcessProperty: 'error'})(input),
@@ -903,7 +912,8 @@ const runNativeWatchCommand = Effect.fn('workflowWatch.run')(function* (
           : yield* from(() => attachNotification(envelope, state, request.wakeup, now, request.recoverWakeup));
         const collector = envelope.collector;
         if (collector && (yield* nativeWatchCollectorAlive(collector))) {
-          if (request.command !== 'renew')
+          const adopt = options.adoptUnrecordedCollector === true && !envelope.stopRequested;
+          if (request.command !== 'renew' && !adopt)
             return yield* fail('collector-busy', 'This watch already has a live collector; use its existing relay.');
           return {stored: yield* writeNativeWatch(config, {...envelope, state}, existing!.revision), token: null};
         }
@@ -1151,8 +1161,13 @@ const runNativeWatchCommand = Effect.fn('workflowWatch.run')(function* (
   }
 });
 
-export const runNativeWatch = (config: RuntimeConfig, input: unknown, owner?: NativeWatchOwner) =>
-  runNativeWatchCommand(config, input, owner).pipe(
+export const runNativeWatch = (
+  config: RuntimeConfig,
+  input: unknown,
+  owner?: NativeWatchOwner,
+  options?: NativeWatchRunOptions,
+) =>
+  runNativeWatchCommand(config, input, owner, options).pipe(
     Effect.scoped,
     Effect.flatMap(value => from(() => assertNativeWatchOutput(value))),
   );
