@@ -381,6 +381,45 @@ describe('navigation answer model', () => {
     expect(result.roles[1].status).toBe('supported');
     expect(result.roles[3].status).toBe('unknown');
   });
+  it('starts a task route in each of the best task-matched files, best route first, never at a test', () => {
+    const files = Array.from({length: 7}, (_, index) => source(`file-${index}`, `file-${index}.ts`, `hash-${index}`));
+    const matched = EffectArray.map(files, (file, index) => ({
+      ...node(`match-${index}`, 'implementation', file.id, 3),
+      relevance: 10 - index,
+    }));
+    const result = assembleNavigationAnswer({
+      ...fixture(),
+      target: {kind: 'task'},
+      sources: [...files, source('tests', 'operation.test.ts', 'hash-tests')],
+      candidates: [
+        ...matched,
+        // A second match in the best file and a matched test start no route of their own.
+        {...node('match-0-second', 'implementation', 'file-0', 9), relevance: 9.5},
+        {...node('matched-test', 'tests', 'tests', 4), relevance: 9.9},
+        // A neighbour of the fourth route joins that route, after the routes before it.
+        {...node('callee-3', 'implementation', 'file-6', 20), relevance: 0.5},
+      ],
+      links: [link('match-3', 'callee-3')],
+      taskSeedIds: ['match-6', 'match-5', 'match-4', 'match-3', 'match-2', 'match-1', 'match-0-second', 'matched-test'],
+    });
+    expect(EffectArray.map(result.nodes, item => item.id)).toEqual([
+      'match-0',
+      'match-1',
+      'match-2',
+      'match-3',
+      'callee-3',
+      'match-4',
+    ]);
+    // Without discovery seeds a task answer keeps its one best route.
+    const single = assembleNavigationAnswer({
+      ...fixture(),
+      target: {kind: 'task'},
+      sources: files,
+      candidates: matched,
+      links: [],
+    });
+    expect(EffectArray.map(single.nodes, item => item.id)).toEqual(['match-0']);
+  });
   it('keeps evidenced task routes ahead of higher relevance name-only candidates (NAV01-C04)', () => {
     const input = fixture();
     const result = assembleNavigationAnswer({

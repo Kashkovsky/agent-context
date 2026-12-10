@@ -121,7 +121,15 @@ export interface NavigationInput {
   readonly roleGaps?: readonly NavigationRoleGap[];
   readonly gaps?: readonly string[];
   readonly followUps?: readonly NavigationAcquisition[];
+  /**
+   * Task target only: the candidates that task discovery matched by task terms. The answer starts a route at the
+   * best of them in each of up to `NAVIGATION_TASK_SEED_FILES` files, so one strong file cannot hide the others.
+   */
+  readonly taskSeedIds?: readonly string[];
 }
+
+/** The most files whose best task-matched candidate starts a route in one task answer. */
+export const NAVIGATION_TASK_SEED_FILES = 5;
 
 export interface NavigationNode extends NavigationCandidate {
   readonly freshness: NavigationFreshness;

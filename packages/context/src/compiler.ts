@@ -30,6 +30,7 @@ import {
 import {assembleContextBriefLogicalResult, planContextBrief} from './planner.js';
 import {projectContextBrief} from './projector.js';
 import {unavailableContextBriefGraphEvidence} from './graph/evidence.js';
+import {contextBriefLexicalAnchorPaths, fuseContextBriefLexicalGraphCards} from './lexical_fusion.js';
 import type {
   ContextBriefGraphEvidenceV1,
   ContextBriefLexicalEvidenceV1,
@@ -405,6 +406,27 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
         };
       }
     }
+  }
+  if (
+    lexical !== undefined &&
+    lexical.hits.length > 0 &&
+    (plan.mode === 'brief' || plan.mode === 'locate') &&
+    plan.graph.codeRefs.length === 0 &&
+    graph.citationValidationFence?.kind === 'repository'
+  ) {
+    // Fuse the text scan into the graph lane: resolve the best text matches to indexed files, then order cards
+    // by both lanes. A failed or foreign follow-up read only leaves the task read's cards in fused order.
+    const anchorPaths = contextBriefLexicalAnchorPaths(graph, lexical.hits);
+    const taskGraph = graph;
+    const anchored =
+      anchorPaths.length > 0 && (yield* followUpGraphRead)
+        ? yield* readGraph({...plan.graph, codeRefs: anchorPaths, mode: 'locate'})
+        : undefined;
+    graph = fuseContextBriefLexicalGraphCards(
+      taskGraph,
+      anchored !== undefined && sameGraphValidationFence(taskGraph, anchored) ? anchored : undefined,
+      lexical.hits,
+    );
   }
   if (lexical !== undefined) graph = withLexicalEvidence(graph, lexical);
   const logical = assembleContextBriefLogicalResult({

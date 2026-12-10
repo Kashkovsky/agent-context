@@ -1059,7 +1059,8 @@ describe('Context Brief compiler', () => {
       expect(wide.text).toBe(narrow.text);
       expect(wide.structuredContent.activeHandoffs).toHaveLength(1);
       expect(wide.structuredContent.durableDecisions).toHaveLength(2);
-      expect(wide.structuredContent.graph.cards).toHaveLength(2);
+      // Up to four graph cards are change-site candidates; the fixture has three.
+      expect(wide.structuredContent.graph.cards).toHaveLength(3);
       expect(wide.structuredContent.graph.contracts).toHaveLength(1);
       expect(wide.measurement.totalBytes).toBeLessThan(1_250 * 3);
     }),
@@ -2357,7 +2358,8 @@ describe('Context Brief compiler', () => {
       for (const result of [floor, expanded]) {
         const view = projectContextBriefAgentView(result.structuredContent, true);
         expect(view.answer).toMatch(/locations(?: \([^)]+ graph\))?: /iu);
-        expect(view.graph?.cards).toHaveLength(2);
+        // A locate lists further locations after the two the answer names, never other lanes.
+        expect(view.graph?.cards?.length).toBeGreaterThanOrEqual(2);
         expect(view.answer).toContain(view.graph?.cards?.[0]?.path);
         expect(view.answer).toContain(view.graph?.cards?.[1]?.path);
         expect(view.recommendedFollowUps?.[0]).toMatchObject({
@@ -2409,7 +2411,7 @@ describe('Context Brief compiler', () => {
           operation => operation === 'continue-workset',
         );
 
-        expect(view.graph?.cards).toHaveLength(2);
+        expect(view.graph?.cards).toHaveLength(testCase.graph.cards.length);
         expect(scopeRecovery).toEqual(testCase.expected);
         expect(result.measurement.totalBytes).toBeLessThanOrEqual(result.maximumBytes);
       }
@@ -2428,8 +2430,9 @@ describe('Context Brief compiler', () => {
       );
       const partialPageView = projectContextBriefAgentView(partialPage.structuredContent, true);
 
-      expect(partialPageView.graph?.cards).toHaveLength(2);
-      expect(partialPageView.graph?.continuation).toMatchObject({omittedCards: 1, state: 'rerun-required'});
+      expect(partialPageView.graph?.cards).toHaveLength(graph.cards.length);
+      // Every card of the page fits, so the view keeps its upstream cursor.
+      expect(partialPageView.graph?.continuation).toMatchObject({state: 'available'});
       expect(partialPageView.recommendedFollowUps).toBeUndefined();
     }),
   );
