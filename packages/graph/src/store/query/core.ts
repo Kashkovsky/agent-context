@@ -415,11 +415,17 @@ export function taskPostingV2Statement(
 export const TASK_COOCCURRENCE_ANCHOR_OWNERS = 1024;
 
 /**
+ * Highest co-occurrence weight: the task terms an owner's symbol and file contain, less one. A cap of 5 tied every
+ * owner that named five or more task terms, so path order chose among the best candidates.
+ */
+export const TASK_COOCCURRENCE_MAXIMUM_WEIGHT = 16;
+
+/**
  * Ranked task read for a self-contained v2 snapshot (no base contributor). The one or two rarest task terms, by
  * bounded document frequency, are anchors: each anchor contributes up to half of
  * {@link TASK_COOCCURRENCE_ANCHOR_OWNERS} owners (shared path and package terms name every member of their file),
  * rarest anchor first, and each distinct owner is scored by how many task terms its own symbol and its file also contain. Only the
- * best `limit` owners are returned, with that score (1-5) as weight. Frequent terms therefore rank candidates
+ * best `limit` owners are returned, with that score (1 to {@link TASK_COOCCURRENCE_MAXIMUM_WEIGHT}) as weight. Frequent terms therefore rank candidates
  * but never use the bound, and the read does not depend on the alphabetical order of the task words.
  */
 export function taskCooccurrenceV2Statement(
@@ -519,7 +525,7 @@ export function taskCooccurrenceV2Statement(
           OR (SELECT count(*) FROM members)>(SELECT maximum FROM bounds)) AS posting_cap_reached
     ), mapped AS MATERIALIZED (
       SELECT ? AS snapshot_id,${taskBoundedText('dictionary.symbol_id', 128)} AS symbol_id,ranked.term,
-        min(5,max(1,ranked.member_terms+ranked.scope_terms-1)) AS weight
+        min(${TASK_COOCCURRENCE_MAXIMUM_WEIGHT},max(1,ranked.member_terms+ranked.scope_terms-1)) AS weight
       FROM ranked LEFT JOIN lexical_v2_members dictionary ON dictionary.snapshot_key=ranked.snapshot_key
         AND dictionary.scope_ordinal=ranked.scope_ordinal AND dictionary.member_ordinal=ranked.member_ordinal
     )`;

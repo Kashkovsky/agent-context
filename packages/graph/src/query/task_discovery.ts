@@ -7,6 +7,7 @@ import {readDeadlineRemaining, withinReadDeadline, type ReadDeadline} from '@thr
 import {BODY_DISCOVERY_PREFIX, discoveryTerms} from '../languages/body_discovery.js';
 import {withFreshCodeGraphReadTransaction} from '../store/session.js';
 import {
+  TASK_COOCCURRENCE_MAXIMUM_WEIGHT,
   taskCooccurrenceV2Statement,
   taskExpansionStatement,
   taskPostingStatement,
@@ -201,7 +202,7 @@ export function rankTaskPostings(
     if (
       !Number.isFinite(row.weight) ||
       row.weight <= 0 ||
-      row.weight > 5 ||
+      row.weight > TASK_COOCCURRENCE_MAXIMUM_WEIGHT ||
       EffectString.startsWith(BODY_DISCOVERY_PREFIX)(row.term) !== (origin === 'body')
     )
       continue;

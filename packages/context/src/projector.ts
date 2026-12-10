@@ -254,12 +254,20 @@ function projectContextBriefCore(
     const key = projectionItemKey(item);
     return !requiredKeys.has(key) && !excludedKeys.has(key);
   });
-  const optionalItems =
-    suppressOptional || suppressOptionalAgentLocate
-      ? []
-      : responseFormat === 'agent'
-        ? agentSemanticOptionalProjectionItems(eligibleOptionalItems, requiredItems)
-        : laneStableOptionalProjectionItems(eligibleOptionalItems);
+  // An agent locate keeps only more locations: further graph cards and text matches.
+  const optionalItems = suppressOptional
+    ? []
+    : responseFormat === 'agent'
+      ? agentSemanticOptionalProjectionItems(
+          suppressOptionalAgentLocate
+            ? EffectArray.filter(
+                eligibleOptionalItems,
+                item => item.lane === 'graph-card' || item.lane === 'lexical-hit',
+              )
+            : eligibleOptionalItems,
+          requiredItems,
+        )
+      : laneStableOptionalProjectionItems(eligibleOptionalItems);
   const selectItems = (count: number): readonly ProjectionItem[] => [
     ...requiredItems,
     ...optionalItems.slice(0, count),
@@ -1852,7 +1860,9 @@ function agentSemanticOptionalProjectionItems(
   });
 }
 function agentSemanticLaneLimit(lane: ProjectionLane): number {
-  if (lane === 'durable-decision' || lane === 'graph-card' || lane === 'lexical-hit') return 2;
+  // Change sites are the main answer of a task brief: up to four graph cards.
+  if (lane === 'graph-card') return 4;
+  if (lane === 'durable-decision' || lane === 'lexical-hit') return 2;
   return ['handoff', 'graph-contract', 'issue', 'follow-up', 'verified-procedure'].includes(lane) ? 1 : 0;
 }
 
