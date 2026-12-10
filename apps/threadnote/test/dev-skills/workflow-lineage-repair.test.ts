@@ -1,7 +1,8 @@
+import * as recallIndex from '@threadnote/recall/index';
 import {Array as EffectArray, Clock, Effect, Option, Result, Schema} from 'effect';
 import {it as effectIt} from '@effect/vitest';
 import {TestClock} from 'effect/testing';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {parseMemoryDocument, type MemoryRecord} from '@threadnote/memory/document';
 import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {decodeNativeAuthoringDocument} from '@threadnote/workflow-automations/authoring';
@@ -9,6 +10,8 @@ import {captureConsole} from '../../src/effect/console.js';
 import {runRecall} from '../../src/memory/commands.js';
 import {
   classifyLineageFamily,
+  LINEAGE_WRITE_RETRIES,
+  lineageIntentHash,
   planLineageProject,
   runWorkflowLineageRepair,
 } from '../../src/workflow_automation/lineage_repair.js';
@@ -119,6 +122,28 @@ const idleRun = (f: Fixture, days: number) =>
       if (EffectString.startsWith('native-run.json')(name))
         yield* f.fs.utimes(f.path.join(f.path.dirname(f.statePath()), name), when, when);
   });
+
+/** Fail recall identity preparation with the transient superseded error whenever `fails` says so. */
+const withSupersededRecall = <A, E, R>(fails: () => Effect.Effect<boolean>, use: Effect.Effect<A, E, R>) => {
+  let failures = 0;
+  return Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const original = recallIndex.loadRecallMemoryIdentities;
+      return vi.spyOn(recallIndex, 'loadRecallMemoryIdentities').mockImplementation((...args) =>
+        Effect.gen(function* () {
+          if (!(yield* fails())) return yield* original(...args);
+          failures++;
+          return yield* recallIndex.RecallIndexSourceChanged.make({
+            message:
+              'Lexical preparation was superseded by changed source or publication state; retain demand and retry.',
+          });
+        }),
+      );
+    }),
+    () => Effect.map(use, value => ({value, failures})),
+    spy => Effect.sync(() => spy.mockRestore()),
+  );
+};
 
 const recalled = (f: Fixture) =>
   captureConsole(
@@ -273,12 +298,52 @@ describe('workflow lineage repair', () => {
 
       const refreshed = yield* runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture'});
       expect(refreshed.intentHash).not.toBe(preview.intentHash);
-      const applied = yield* runWorkflowLineageRepair(f.config, {
-        callerCwd: f.repo,
-        project: 'fixture',
-        apply: true,
-        intent: refreshed.intentHash,
-      });
+      const apply = (intent: string) =>
+        runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture', apply: true, intent});
+      // Another writer creates the destination between attempts: the retry finds a foreign memory there and stops.
+      const v1Uri = `${directory}/workflow-feature-lineage-v1.md`;
+      let raced = false;
+      const foreign = yield* withSupersededRecall(
+        () =>
+          raced
+            ? Effect.succeed(false)
+            : f.store
+                .write(f.location, v1Uri, legacyPage('workflow-feature-lineage-v1', 77, '2020-01-01T00:00:00.000Z'), {
+                  mode: 'create',
+                })
+                .pipe(Effect.andThen(Effect.sync(() => (raced = true))), Effect.orDie),
+        apply(refreshed.intentHash).pipe(Effect.flip),
+      );
+      expect(foreign.value.message).toContain('stopped after 0 of 2 lineage memories were written');
+      expect(foreign.value.message).toContain('already exists');
+      expect((yield* corpus(f)).get('workflow-feature-lineage-v1')?.metadata.memoryId).toBe('tn_legacy77');
+      expect((yield* corpus(f)).has('workflow-feature-lineage-v2')).toBe(false);
+      yield* f.store.remove(f.location, v1Uri);
+      expect(yield* corpus(f)).toEqual(changed);
+
+      // Recall preparation superseded on every attempt once lineage-v1 exists: the second write stops after the bound.
+      const v1Exists = f.store.read(f.location, `${directory}/workflow-feature-lineage-v1.md`).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+      const stopped = yield* withSupersededRecall(() => v1Exists, apply(refreshed.intentHash).pipe(Effect.flip));
+      expect(stopped.failures).toBe(LINEAGE_WRITE_RETRIES + 1);
+      expect(stopped.value.message).toContain('stopped after 1 of 2 lineage memories were written');
+      expect(stopped.value.message).toContain('a fresh preview continues from them');
+      expect((yield* corpus(f)).has('workflow-feature-lineage-v2')).toBe(false);
+      // A fresh preview continues from the written head; one superseded preparation is retried and the write completes.
+      const resumed = yield* runWorkflowLineageRepair(f.config, {callerCwd: f.repo, project: 'fixture'});
+      expect(resumed.families[0].previousHead?.uri).toBe(`${directory}/workflow-feature-lineage-v1.md`);
+      expect(EffectArray.map(resumed.families[0].lineages, lineage => lineage.name)).toEqual([
+        'workflow-feature-lineage-v2',
+      ]);
+      let once = true;
+      const retried = yield* withSupersededRecall(
+        () => Effect.sync(() => (once ? !(once = false) : false)),
+        apply(resumed.intentHash),
+      );
+      expect(retried.failures).toBe(1);
+      const applied = retried.value;
       expect(applied.status).toBe('applied');
       const after = yield* corpus(f);
       const [v1, v2] = [after.get('workflow-feature-lineage-v1')!, after.get('workflow-feature-lineage-v2')!];
@@ -383,6 +448,30 @@ describe('workflow lineage repair', () => {
       'tn_h1',
       'tn_h2',
     ]);
+
+    // The intent hash covers only the write plan.
+    const hash = (records: readonly MemoryRecord[], status = (_family: string) => 'closed') =>
+      lineageIntentHash(
+        planLineageProject('fixture', records, name => {
+          const reason = status(name);
+          return {status: reason === 'active' ? 'skipped' : 'eligible', reason};
+        }).families,
+      );
+    const all = [plan, ...others];
+    const memberless = record('workflow-y-spec', 'tn_y', old, root('spec', 'tn_d1'));
+    const skippedMember = record('workflow-y-source', 'tn_y0', old, data);
+    const base = hash(all);
+    expect(hash([...all, memberless])).toBe(base);
+    expect(hash([...all, memberless, skippedMember], name => (name === 'workflow-y' ? 'active' : 'closed'))).toBe(base);
+    expect(hash(all, () => 'merged')).not.toBe(base);
+    expect(hash(EffectArray.filter(all, item => item.metadata.memoryId !== 'tn_d3'))).not.toBe(base);
+    // A family whose project name maps to another directory is never written.
+    expect(planLineageProject('other', all, () => ({status: 'eligible', reason: 'closed'}))).toEqual({
+      families: [],
+      statuses: [
+        {project: 'other', family: 'workflow-x', status: 'skipped', reason: 'project-name-mismatch', memberCount: 0},
+      ],
+    });
   });
 
   it('classifies every family by the activity and delivery of its native runs', () => {
