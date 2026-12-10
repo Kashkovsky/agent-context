@@ -1960,6 +1960,35 @@ describe('selected TypeScript configuration resolution', () => {
     30000,
   );
 
+  effectIt.effect(
+    'gives readiness and a native query the same verdict on a project that declares plugins',
+    () =>
+      Effect.gen(function* () {
+        const {git, file} = yield* gitRepo('semantic-plugin-verdict-');
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.writeFileString(file('base.json'), '{"compilerOptions":{"plugins":[{"name":"p"}]}}');
+        yield* fs.writeFileString(file('tsconfig.json'), '{"extends":"./base.json"}');
+        yield* git('add', '-A');
+        // Readiness hashes the project and does not refuse the plugins.
+        expect(yield* semanticTypeScriptProjectDigest(file('.'))).toMatch(/^[0-9a-f]{64}$/u);
+        // The native provider cannot load them, so its query accepts the same project, through `extends` too.
+        expect(yield* typeScriptConfigurationHasExtendsCycle(file('.'), file('tsconfig.json'), false)).toBe(false);
+        // A host whose compiler could load a plugin keeps the refusal and names the file.
+        const refused = yield* typeScriptConfigurationHasExtendsCycle(file('.'), file('tsconfig.json')).pipe(
+          Effect.flip,
+        );
+        expect(refused).toMatchObject({
+          code: 'prerequisite',
+          preparationDiagnostic: {reason: 'configuration-plugins', relativePath: 'base.json'},
+        });
+      }).pipe(
+        // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
+        Effect.provide(gitIo),
+        TestClock.withLive,
+      ),
+    30000,
+  );
+
   effectIt.effect('classifies extends cycles without confusing shared bases, foreign configs or reference cycles', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

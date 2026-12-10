@@ -132,8 +132,9 @@ import {
   semanticTreeDigest,
   semanticSdkDigest,
   semanticTypeScriptProjectDigest,
-  typeScriptConfigurationHasExtendsCycle,
+  nativeTypeScriptConfigurationHasExtendsCycle,
 } from './fingerprint.js';
+import {makeProvenTypeScriptBasis} from './typescript_basis_proof.js';
 export {semanticTreeDigest} from './fingerprint.js';
 export const verifyJavaSemanticCandidate = Effect.fn('semantic.verifyJavaCandidate')(function* (
   candidate: JavaHostCandidate | undefined,
@@ -479,18 +480,20 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
     ...(catalog.java ? [{candidate: catalog.java, id: 'jdtls', version: javaRuntimeQualification.serverVersion}] : []),
   ];
   if (!configured.length) return yield* LspFault.make({code: 'prerequisite'});
+  const provenTypeScriptBasis = yield* makeProvenTypeScriptBasis(command);
   const configurationBasis = (
     id: string,
     worktree: string,
     binding?: ReturnType<typeof makeSemanticStartupBinding>,
   ) => {
     const selected = EffectOption.getOrUndefined(EffectArray.findFirst(configured, entry => entry.id === id));
-    const result =
+    const computed =
       verifySelected && selected
         ? sdkVerification.withPermit(verifySelected(id, selected.candidate, false, true))
         : id === 'typescript-native'
           ? semanticTypeScriptProjectDigest(worktree).pipe(Effect.provideService(CommandExecutor, command))
           : semanticTreeDigest(worktree);
+    const result = id === 'typescript-native' ? provenTypeScriptBasis(worktree, computed) : computed;
     return binding ? binding.observeBasis(result) : result;
   };
   const retire = (id: string, session: AnalysisSession) =>
@@ -837,10 +840,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                     ),
                     captureEditSource,
                     configurationIncomplete: configuration =>
-                      typeScriptConfigurationHasExtendsCycle(worktree, configuration).pipe(
-                        Effect.provideService(FileSystem.FileSystem, fs),
-                        Effect.provideService(Path.Path, path),
-                      ),
+                      nativeTypeScriptConfigurationHasExtendsCycle(fs, path, worktree, configuration),
                     maxMemoryMb: 512,
                     startupMilliseconds: control ? yield* control.remaining : 10000,
                     native: {sdkRoot: candidate.sdkDirectory, assertOriginalCurrent},

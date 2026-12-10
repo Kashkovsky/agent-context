@@ -221,18 +221,34 @@ const configurationValidator = Effect.fn('semantic.configurationValidator')(func
 
 /** Unknown/inferred or foreign configuration is never a positive classification. */
 export const typeScriptConfigurationHasExtendsCycle = Effect.fn('semantic.typeScriptConfigurationHasExtendsCycle')(
-  function* (root: string, selected: string) {
+  /**
+   * `refusePlugins` is for a host whose compiler could load a language-service plugin. The native provider cannot, so
+   * its host passes false and the selected project is judged as the project basis is.
+   */
+  function* (root: string, selected: string, refusePlugins = true) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const canonical = yield* fs.realPath(root).pipe(Effect.mapError(diagnosed('resolve-root')));
     if (canonical !== path.resolve(root)) return yield* basisFault('prerequisite', 'root-not-canonical');
     if (!EffectString.startsWith(canonical + path.sep)(selected) || !EffectString.endsWith('.json')(selected))
       return false;
-    const validator = yield* configurationValidator(canonical, true);
+    const validator = yield* configurationValidator(canonical, refusePlugins);
     yield* validator.validateConfiguration(selected);
     return validator.hasExtendsCycle(selected);
   },
 );
+
+/** The selected-configuration check of the native provider, which cannot load a plugin; see the plugin parameter above. */
+export const nativeTypeScriptConfigurationHasExtendsCycle = (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  root: string,
+  selected: string,
+) =>
+  typeScriptConfigurationHasExtendsCycle(root, selected, false).pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, path),
+  );
 
 interface RustSdkDriver {
   readonly path: string;
@@ -439,7 +455,7 @@ const readGitMetadata = Effect.fn('semantic.gitMetadataEntries')(function* (cano
   }
   return entries;
 });
-const gitMetadataEntries = (canonical: string, prefix = '') =>
+export const gitMetadataEntries = (canonical: string, prefix = '') =>
   readGitMetadata(canonical, prefix).pipe(
     Effect.mapError(diagnosed('git-metadata', `${prefix}.git`, 'git-metadata-invalid')),
   );
@@ -448,7 +464,7 @@ const gitMetadataEntries = (canonical: string, prefix = '') =>
  * tables, so the metadata files say nothing about either. Git reads them. None for any other repository, including a
  * Git too old to know reftable (it cannot have created one).
  */
-const reftableHead = Effect.fn('semantic.reftableHead')(function* (canonical: string) {
+export const reftableHead = Effect.fn('semantic.reftableHead')(function* (canonical: string) {
   const format = yield* gitOutput(canonical, ['rev-parse', '--show-ref-format'], 64);
   if (Option.isNone(format) || EffectString.trim(format.value) !== 'reftable') return Option.none<string>();
   const branch = yield* gitOutput(canonical, ['symbolic-ref', '-q', 'HEAD'], 4096);
@@ -561,12 +577,12 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
 export const semanticTreeDigest = (root: string, projectConfiguration = false) =>
   treeDigest(root, projectConfiguration, false).pipe(Effect.mapError(diagnosed('digest')));
 /** npm, pnpm, Yarn Berry and Yarn Classic write these records in node_modules on each install. */
-const packageInstallRecords = ['.package-lock.json', '.modules.yaml', '.yarn-state.yml', '.yarn-integrity'];
+export const packageInstallRecords = ['.package-lock.json', '.modules.yaml', '.yarn-state.yml', '.yarn-integrity'];
 /**
  * Git-ignored paths below `root`, relative with `/` separators; ignored directories end with `/`. A root outside a Git
  * worktree, or a host without Git, has no ignored paths.
  */
-const gitIgnoredPaths = (root: string) =>
+export const gitIgnoredPaths = (root: string) =>
   gitOutput(
     root,
     ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
