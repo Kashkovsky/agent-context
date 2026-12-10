@@ -42,14 +42,28 @@ export const removeLegacyRecallIndexArtifacts = Effect.fn('recall.removeLegacyIn
       const relative = yield* recallPointerDatabaseRelativePath(fs, target);
       if (relative) {
         const generationPath = path.join(lexicalRoot, ...Effect2.pipe(relative, EffectString.split('/')));
-        if (!retainedGenerationPaths.has(generationPath)) {
-          yield* removeDatabaseFiles(fs, generationPath);
-        }
+        // A pointer whose generation is still held stays, so a later cleanup retries instead of orphaning it.
+        if (!retainedGenerationPaths.has(generationPath) && !(yield* removeDatabaseFiles(fs, generationPath))) continue;
       }
     }
-    yield* fs.remove(target, {force: true});
+    yield* removeLegacyFile(fs, target);
   }
 });
+
+/**
+ * Legacy cleanup runs after the new pointer is published, so it must not fail that refresh. On Windows a ready reader
+ * can still hold an old file open or mapped (EBUSY or EPERM); a later refresh removes it. Succeeds with false then.
+ */
+function removeLegacyFile(fs: FileSystem.FileSystem, target: string) {
+  return fs.remove(target, {force: true}).pipe(
+    Effect.as(true),
+    Effect.catchTag('PlatformError', error =>
+      error.reason._tag === 'Busy' || error.reason._tag === 'PermissionDenied'
+        ? Effect.succeed(false)
+        : Effect.fail(error),
+    ),
+  );
+}
 
 function recallPointerDatabaseRelativePath(fs: FileSystem.FileSystem, pointerPath: string) {
   return fs.readFileString(pointerPath).pipe(
@@ -78,7 +92,7 @@ function recallPointerDatabaseRelativePath(fs: FileSystem.FileSystem, pointerPat
 function removeDatabaseFiles(fs: FileSystem.FileSystem, databasePath: string) {
   return Effect.forEach(
     [databasePath, `${databasePath}-shm`, `${databasePath}-wal`],
-    target => fs.remove(target, {force: true}),
-    {concurrency: 1, discard: true},
-  );
+    target => removeLegacyFile(fs, target),
+    {concurrency: 1},
+  ).pipe(Effect.map(EffectArray.every(removed => removed)));
 }

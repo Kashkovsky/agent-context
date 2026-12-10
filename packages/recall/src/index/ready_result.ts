@@ -39,6 +39,8 @@ export const validateRecallReadyResult = Effect.fn('recall.validateReadyResult')
     readonly uri: string;
   }) => RecallCandidate,
   exactWindows: readonly RecallReadyExactWindow[],
+  /** The snapshot's content generation; it binds sources shared within one worker request. */
+  contentGeneration?: string,
 ) {
   const matches:
     | readonly (
@@ -75,7 +77,7 @@ export const validateRecallReadyResult = Effect.fn('recall.validateReadyResult')
     return yield* RecallReadyReadIncomplete.make({
       message: 'Ready recall selection exceeds its bounded source window.',
     });
-  const validate = yield* makeRecallReadyValidator(config, projected);
+  const validate = yield* makeRecallReadyValidator(config, projected, contentGeneration);
   const byUri = new Map(EffectArray.map(projected, candidate => [candidate.uri, candidate] as const));
   let reconcileNeeded = false;
   let unverified = false;

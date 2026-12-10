@@ -33,6 +33,7 @@ import {
   recallIndexStatus,
   currentRecallCorpusGeneration,
   RecallReadyReadUnavailable,
+  RecallReadyWorkerScope,
 } from '@threadnote/recall/index';
 import {
   recallReadyReadRequestSchema,
@@ -298,7 +299,10 @@ const readRequest = Effect.gen(function* () {
 export const recallReadyReadWorkerProgram = Effect.gen(function* () {
   const request = yield* readRequest;
   const workStartedAt = performance.now();
-  const completed = yield* serveRecallReadyRead(request);
+  // One request is one pass: its reads share mapped pages and validated sources, never a read result.
+  const completed = yield* serveRecallReadyRead(request).pipe(
+    Effect.provideService(RecallReadyWorkerScope, {validatedSources: new Map()}),
+  );
   // Numbers only. performance.now() counts from process start, so the value at work start is the worker's boot time
   // up to and including reading the request. The parent derives the remaining overhead from the command duration.
   const served: RecallReadyReadResponse = {
