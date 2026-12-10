@@ -15,15 +15,40 @@ import {resolveWorkflowBinding} from '../workflow_memory/profile.js';
 import {nativeWorkflowError} from './memory.js';
 import {shellQuote} from '../utils.js';
 
+/** The first readiness condition this status fails, in plain words; undefined means exact current ready evidence. */
+const notReadyReason = (
+  status: CodeGraphStatus,
+  roots: readonly string[],
+  selectedProject?: string,
+): string | undefined => {
+  const snapshot = status.readySnapshot;
+  if (snapshot === undefined || snapshot.state !== 'ready') return 'no ready snapshot exists (no-ready-snapshot)';
+  if (status.stale) return `the ready snapshot is stale (${status.staleReason ?? 'reason not reported'})`;
+  if (snapshot.commit !== status.identity.headCommit)
+    return `the ready snapshot is at commit ${snapshot.commit}, not HEAD ${status.identity.headCommit}`;
+  if (!roots.includes(status.identity.repoRoot))
+    return `the graph identifies repository root ${status.identity.repoRoot}, not this checkout`;
+  if (
+    selectedProject !== undefined &&
+    observationFromCodeGraphStatus(status)?.projectScope?.project.name !== selectedProject
+  )
+    return `the graph does not select project ${selectedProject}`;
+  if (status.freshness !== 'current') return `graph freshness is ${status.freshness}, not current`;
+  if (!snapshot.graphContentId) return 'the ready snapshot has no graph content identity';
+  return undefined;
+};
+
 const isReady = (status: CodeGraphStatus, roots: readonly string[], selectedProject?: string) =>
-  status.freshness === 'current' &&
-  !status.stale &&
-  roots.includes(status.identity.repoRoot) &&
-  (selectedProject === undefined ||
-    observationFromCodeGraphStatus(status)?.projectScope?.project.name === selectedProject) &&
-  status.readySnapshot?.state === 'ready' &&
-  status.readySnapshot.commit === status.identity.headCommit &&
-  Boolean(status.readySnapshot.graphContentId);
+  notReadyReason(status, roots, selectedProject) === undefined;
+
+const graphIndexArgs = (project: string | undefined) => [
+  'graph',
+  'index',
+  '--no-vectors',
+  ...(project ? ['--project', project] : []),
+];
+const graphIndexCommand = (project: string | undefined) =>
+  `threadnote ${EffectArray.join(EffectArray.map(graphIndexArgs(project), shellQuote), ' ')}`;
 
 /** One caller-owned preparation followed by a fresh source-bound readiness check. */
 export const makeWorkflowGraphAdapter = Effect.fn('workflowAutomation.graphAdapter')(function* (
@@ -60,10 +85,14 @@ export const makeWorkflowGraphAdapter = Effect.fn('workflowAutomation.graphAdapt
           });
           status = yield* query.status(config.agentContextHome, repo, statusOptions);
         }
-        if (!isReady(status, roots, binding.graphProject))
+        const notReady = notReadyReason(status, roots, binding.graphProject);
+        if (notReady !== undefined)
           return yield* WorkflowAutomationError.make({
             code: 'evidence-not-ready',
-            message: 'Preparation did not yield exact current ready graph evidence. Discovery must remain blocked.',
+            message:
+              `Preparation did not yield exact current ready graph evidence: ${notReady}. ` +
+              `Run \`${graphIndexCommand(project?.name)}\` from callerCwd, check \`threadnote graph status --json\` ` +
+              'for stale false, then retry. Discovery must remain blocked.',
             retryable: true,
           });
         return {
@@ -155,7 +184,7 @@ export const requireWorkflowGraphScope = Effect.fn('workflowAutomation.requireGr
   const route = yield* resolveWorkflowGraphScope(config, binding, input.recovery);
   yield* requireWorkflowGraphProjectHint(config, binding, input.recovery);
   const project = route.state === 'selected' ? route.project.name : undefined;
-  const indexArgs = ['graph', 'index', '--no-vectors', ...(project ? ['--project', project] : [])];
+  const indexArgs = graphIndexArgs(project);
   const ready = yield* Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const status = yield* (yield* CodeGraphQueryService).status(config.agentContextHome, input.checkout, {
@@ -169,7 +198,7 @@ export const requireWorkflowGraphScope = Effect.fn('workflowAutomation.requireGr
   if (input.policy === 'strict')
     return yield* WorkflowAutomationError.make({
       code: 'evidence-unavailable',
-      message: `A strict run requires an already-published ready graph; ${warming ? 'a background index started; run `threadnote graph status` from callerCwd to see when it is done, then retry' : `run \`threadnote ${EffectArray.join(EffectArray.map(indexArgs, shellQuote), ' ')}\` from callerCwd, then retry`}. No run was created.`,
+      message: `A strict run requires an already-published ready graph; ${warming ? 'a background index started; run `threadnote graph status` from callerCwd to see when it is done, then retry' : `run \`${graphIndexCommand(project)}\` from callerCwd, then retry`}. No run was created.`,
       retryable: warming,
     });
 });

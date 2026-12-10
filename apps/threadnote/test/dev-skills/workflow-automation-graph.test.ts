@@ -23,7 +23,15 @@ vi.mock('@threadnote/workspace/runtime-version', async importOriginal => ({
 
 const run = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(TestClock.withLive, provideNative);
 
-const graphStatus = (repo: string, options: {stale?: boolean; wrongRoot?: boolean; wrongHead?: boolean} = {}) => {
+const graphStatus = (
+  repo: string,
+  options: {
+    stale?: boolean;
+    staleReason?: CodeGraphStatus['staleReason'];
+    wrongRoot?: boolean;
+    wrongHead?: boolean;
+  } = {},
+) => {
   const identity = {
     caseMode: 'sensitive' as const,
     checkoutId: 'checkout-fixture',
@@ -56,6 +64,7 @@ const graphStatus = (repo: string, options: {stale?: boolean; wrongRoot?: boolea
       worktreeId: identity.worktreeId,
     },
     stale: options.stale ?? false,
+    ...(options.staleReason === undefined ? {} : {staleReason: options.staleReason}),
   } satisfies CodeGraphStatus;
 };
 
@@ -119,6 +128,19 @@ const makeReady = Effect.fn('test.workflowAutomationGraph.makeReady')(function* 
 });
 
 describe('native workflow graph adapter', () => {
+  effectIt.effect('names the failed readiness condition and the command that clears it', () =>
+    Effect.gen(function* () {
+      const f = yield* nativeFixture();
+      const stale = graphStatus(f.repo, {stale: true, staleReason: 'extractor-changed'});
+      const fixture = yield* makeReady(f, [stale], () => Effect.succeed(completedIndex(stale)));
+      const result = yield* fixture.adapter.ready(f.repo).pipe(Effect.flip);
+      expect(result).toMatchObject({code: 'evidence-not-ready', retryable: true});
+      expect(result.message).toContain('stale (extractor-changed)');
+      expect(result.message).toContain('`threadnote graph index --no-vectors`');
+      expect(fixture.counts()).toEqual({indexCalls: 1, statusCalls: 2});
+    }).pipe(run),
+  );
+
   effectIt.effect('requires selected-project observation even for full coverage', () =>
     Effect.gen(function* () {
       const f = yield* nativeFixture();
