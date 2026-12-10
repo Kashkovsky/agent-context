@@ -53,7 +53,7 @@ test('S01 failed startup and timed out CLI both release owned processes and home
   try {
     await rm(failed.home, {recursive: true});
     await writeFile(failed.home, 'A file cannot be a Manager home.');
-    await expect(failed.start()).rejects.toThrow('Fixture CLI failed');
+    await expect(failed.start()).rejects.toThrow('Manager exited before readiness');
   } finally {
     await failed.dispose();
   }
