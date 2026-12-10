@@ -23,6 +23,17 @@ export function jsonStringPrefix(value: string, maximumBytes: number): string {
  */
 export const CONTEXT_BRIEF_PATH_BYTES = 256;
 
+/** The longest whole-code-point prefix of value within maximumBytes, without an ellipsis. */
+export function utf8Head(value: string, maximumBytes: number): string {
+  const encoder = new TextEncoder();
+  let head = '';
+  for (const character of value) {
+    if (encoder.encode(`${head}${character}`).byteLength > maximumBytes) break;
+    head += character;
+  }
+  return head;
+}
+
 export function utf8Prefix(value: string, maximumBytes: number): string {
   const encoder = new TextEncoder();
   if (encoder.encode(value).byteLength <= maximumBytes) return value;

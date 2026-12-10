@@ -9,7 +9,7 @@ import {
 } from '@threadnote/platform/read_deadline';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
 import {
-  CodeGraphRepositoryError,
+  isCodeGraphGitTimeout,
   isCodeGraphStoreError,
   type CodeGraphEdge,
   type CodeGraphQueryResult,
@@ -26,6 +26,7 @@ import type {
   ContextBriefPlanV1,
   ContextBriefSnapshotV1,
 } from '../types.js';
+import {CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP} from '../types.js';
 import {
   contextBriefAnchoredRepositoryGraphResultMatches,
   contextBriefAnchoredRepositoryGraphRequests,
@@ -169,16 +170,10 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
               }).pipe(Effect.ignore),
           }),
     }),
-  ).pipe(
-    Effect.catchIf(
-      error => Schema.is(CodeGraphRepositoryError)(error) && error.reason === 'git-timeout',
-      () => Effect.void,
-    ),
-  );
-  // A Git timeout leaves the repository unknown, not absent: report a retryable gap instead of a missing match.
+  ).pipe(Effect.catchIf(isCodeGraphGitTimeout, () => Effect.void));
   if (observed === undefined) {
     return {
-      ...unavailableContextBriefGraphEvidence('graph-git-timeout', 1, {failed: 1}),
+      ...unavailableContextBriefGraphEvidence(CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP, 1, {failed: 1}),
       warnings: [CONTEXT_BRIEF_GIT_TIMEOUT_WARNING],
     };
   }

@@ -11,6 +11,7 @@ import type {
   ContextBriefV1,
 } from './types.js';
 import {
+  CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP,
   CONTEXT_BRIEF_AGENT_VIEW_VERSION,
   CONTEXT_BRIEF_PROCEDURE_AGENT_VIEW_VERSION,
   CONTEXT_BRIEF_PROCEDURE_VERSION,
@@ -416,7 +417,7 @@ function projectAgentAnswer(
     brief,
     projectMissingAgentAnswer(
       brief,
-      brief.coverage.gaps.includes('graph-git-timeout')
+      brief.coverage.gaps.includes(CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP)
         ? 'Git timed out before the graph read; retry'
         : 'No direct source evidence retained',
     ),

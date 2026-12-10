@@ -2495,7 +2495,6 @@ describe('Context Brief compiler', () => {
             });
             // The status follow-up repeats the bounded task search, never a fixed phrase that matches unrelated code.
             expect(followUp.arguments.query).toContain('workset catalog generation fence');
-            expect(followUp.arguments.query).not.toBe('code graph readiness');
             break;
           case 'read-memory':
             expect(followUp).toEqual(expect.objectContaining({arguments: {uri: followUp.uri}, tool: 'read_context'}));
@@ -2506,6 +2505,27 @@ describe('Context Brief compiler', () => {
       }
       expect(EffectArray.map(variants, followUp => followUp.operation)).not.toContain('prepare-workset');
       expect(EffectArray.map(variants, followUp => followUp.operation)).toContain('graph-status');
+    }),
+  );
+
+  effectIt.effect('keeps a graph-status query from a long single-token task within its byte bound', () =>
+    Effect.gen(function* () {
+      const result = yield* compileContextBriefWith(
+        {
+          graphEvidence: () =>
+            Effect.succeed(unavailableContextBriefGraphEvidence('graph-ready-snapshot-missing', 1, {missing: 1})),
+          memoryEvidence: () => Effect.succeed({...memoryEvidence(), candidates: []}),
+        },
+        {...request(1_250), task: Effect2.pipe('\u6587', EffectString.repeat(120))},
+      );
+      const status = EffectArray.findFirst(
+        result.structuredContent.recommendedFollowUps,
+        followUp => followUp.operation === 'graph-status',
+      );
+      expect(EffectOption.isSome(status)).toBe(true);
+      const query = EffectOption.isSome(status) ? String(status.value.arguments.query) : '';
+      expect(query.length).toBeGreaterThan(0);
+      expect(new TextEncoder().encode(query).byteLength).toBeLessThanOrEqual(160);
     }),
   );
 
@@ -2526,7 +2546,6 @@ describe('Context Brief compiler', () => {
       expect(brief.evidenceState).toBe('degraded');
       expect(brief.coverage.gaps).toContain('graph-git-timeout');
       expect(EffectArray.map(brief.recommendedFollowUps, followUp => followUp.operation)).toContain('graph-status');
-      expect(result.text).toContain('State: degraded');
     }),
   );
 

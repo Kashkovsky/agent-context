@@ -770,7 +770,6 @@ export const withForegroundBestEffort = <A, E, R>(
         Effect.catchIf(
           (error): error is BackgroundInferenceAdmissionUnavailable =>
             !started && Schema.is(BackgroundInferenceAdmissionUnavailable)(error),
-          // The fallback does not change the result, so it stays out of agent-facing output at the default level.
           () =>
             Effect.logDebug(
               'Background inference admission is unavailable; running foreground work without a lease.',

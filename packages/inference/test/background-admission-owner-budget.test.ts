@@ -239,7 +239,6 @@ describe('best-effort foreground admission', () => {
           ).pipe(Effect.provideService(Logger.CurrentLoggers, new Set([logger]))),
         ).toBe(1);
         expect(runs).toBe(1);
-        // The fallback does not change the result, so agent-facing output at the default level stays clean.
         expect(EffectArray.filter(logs, entry => entry.level !== 'Debug')).toEqual([]);
         // A failure from the work itself is never retried without a lease.
         const own = BackgroundInferenceAdmissionUnavailable.make({message: 'work failed'});

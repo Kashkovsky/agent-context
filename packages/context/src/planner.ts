@@ -38,6 +38,7 @@ import {
   reconcileContextBriefMemoryFreshness,
 } from '@threadnote/context/memory-evidence';
 import {taskSearchQuery} from '@threadnote/graph/query/task_discovery';
+import {utf8Head} from './projection_text.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 import {Option as EffectOption} from 'effect';
@@ -477,7 +478,7 @@ function graphStatusFollowUpQuery(task: string): string {
     if (new TextEncoder().encode(next).byteLength > CONTEXT_BRIEF_GRAPH_STATUS_QUERY_MAXIMUM_BYTES) break;
     query = next;
   }
-  return query.length === 0 ? EffectString.slice(0, 64)(EffectString.trim(task)) : query;
+  return query.length === 0 ? utf8Head(EffectString.trim(task), CONTEXT_BRIEF_GRAPH_STATUS_QUERY_MAXIMUM_BYTES) : query;
 }
 
 function exactFollowUps(

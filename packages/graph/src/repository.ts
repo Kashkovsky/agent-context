@@ -1072,7 +1072,6 @@ export function repositoryIdentityMatchesExpectation(
   );
 }
 
-/** A Git timeout is not proof that the checkout is not a repository: report it as a retryable timeout. */
 function repositoryIdentityCommandError(cause: {readonly message: string}) {
   return Schema.is(CommandTimedOut)(cause)
     ? CodeGraphRepositoryError.make({

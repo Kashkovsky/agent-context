@@ -911,6 +911,9 @@ export class CodeGraphRepositoryError extends Schema.TaggedError<
   reason: Schema.optionalKey(Schema.Literals(['git-timeout'])),
 }) {}
 
+export const isCodeGraphGitTimeout = (error: unknown): error is CodeGraphRepositoryError =>
+  Schema.is(CodeGraphRepositoryError)(error) && error.reason === 'git-timeout';
+
 export class CodeGraphSnapshotUnavailable extends Schema.TaggedError<
   CodeGraphSnapshotUnavailable,
   {readonly brand: unique symbol}
