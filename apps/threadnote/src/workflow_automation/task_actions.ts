@@ -19,7 +19,6 @@ import {
   NativeCompactSourceSnapshotSchema,
   nativeSpecIntentDigest,
   projectNativeCompactIntent,
-  type NativeCompactIntent,
   nativePlanIntentPolicyFor,
 } from '@threadnote/workflow-automations/authoring';
 import {NativeCloseoutProposalSchema} from '@threadnote/workflow-automations/closeout';
@@ -67,15 +66,30 @@ import {inspectWorkflowJournal, withWorkflowLock} from '../workflow_memory/journ
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {validateWorkflowGraphProject} from '../workflow_memory/graph_scope.js';
 import {stableJson} from '../workflow_memory/protocol.js';
-import {inspectNativeNewPaths, inspectNativeSourcePaths} from './authoring.js';
+import {
+  authoringSaveIntentMismatch,
+  compactSavePrefixMismatch,
+  inspectNativeNewPaths,
+  inspectNativeSourcePaths,
+} from './authoring.js';
 import {makeWorkflowGitAdapter} from './cycle_git.js';
 import {requireWorkflowGraphScope} from './graph.js';
 import {readNativeTaskInstalledTarget} from './task_admission.js';
 import {runCompactOriginAuthoringSave, runWorkflowAutomation} from './index.js';
 import {nativePlanDocumentFromBusiness} from './task_authoring.js';
+import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {nativeWorkflowError} from './memory.js';
 import {readNativeWorkflowState} from './store.js';
-import {decodeStoredBindings, nativeTaskStartShapeMessage, withConfirmArguments} from './task_start_support.js';
+import {
+  busyStartCodes,
+  compactIntentMatchesDocument,
+  decodeStoredBindings,
+  withBusyStartGuidance,
+  nativeCompactIntentRequirement,
+  nativeTaskStartMissingIntentMessage,
+  nativeTaskStartShapeMessage,
+  withConfirmArguments,
+} from './task_start_support.js';
 import {resumeReopenedNativeTaskPhase} from './task_reopen.js';
 import {nativeRunNotFoundMessage, readNativeTaskView, verifyNativeTaskReopen} from './task.js';
 import {inspectOldBindingOwners} from './task_binding_transition.js';
@@ -382,45 +396,6 @@ const requestSchema = Schema.Union([
   }),
 ]);
 export type NativeTaskActionRequest = typeof requestSchema.Type;
-const compactIntentMatchesDocument = (intent: NativeCompactIntent, value: unknown): boolean => {
-  if (!Predicate.isObject(value) || value.kind !== 'plan' || !Predicate.isObject(value.compactOrigin)) return false;
-  const phases = value.phases;
-  const current = value.current;
-  const target = value.target;
-  const requirements = value.requirements;
-  if (
-    !EffectArray.isArray(phases) ||
-    phases.length !== 1 ||
-    !Predicate.isObject(phases[0]) ||
-    !Predicate.isObject(current) ||
-    !Predicate.isObject(target) ||
-    !EffectArray.isArray(requirements) ||
-    requirements.length !== 1 ||
-    !Predicate.isObject(requirements[0])
-  )
-    return false;
-  const phase = phases[0];
-  const acceptance = phase.acceptance;
-  return (
-    value.title === intent.title &&
-    current.summary === intent.currentBehavior &&
-    target.summary === intent.desiredChange &&
-    requirements[0].behavior === intent.desiredChange &&
-    EffectArray.isArray(phase.affectedPaths) &&
-    stableJson(phase.affectedPaths) === stableJson(intent.affectedPaths) &&
-    stableJson(phase.newPaths ?? []) === stableJson(intent.newPaths ?? []) &&
-    EffectArray.isArray(acceptance) &&
-    acceptance.length === 1 &&
-    Predicate.isObject(acceptance[0]) &&
-    acceptance[0].criterion === intent.acceptanceCriterion &&
-    acceptance[0].verification === intent.verification &&
-    Predicate.isObject(value.review) &&
-    value.review.required === intent.review.required &&
-    value.review.reason === intent.review.reason &&
-    value.compactOrigin.eligibilityRationale === intent.eligibilityRationale &&
-    intent.eligibility.status === 'eligible'
-  );
-};
 const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
   Effect.gen(function* () {
     const request = yield* Schema.decodeUnknownEffect(NativeTaskStartRequestSchema, {onExcessProperty: 'error'})(
@@ -487,11 +462,8 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
           'graph-scope-conflict',
           'This run already has an immutable graph scope. Start a new task with a new feature name and graphProject or --graph-project, or make the manifest unambiguous.',
         );
-      if (
-        stored.state.project !== project ||
-        stored.state.featureId !== featureId ||
-        (stored.state.title !== undefined && stored.state.title !== request.intent.title)
-      )
+      // The run title only names its memory family; saved intent is compared below, so re-authored intent continues.
+      if (stored.state.project !== project || stored.state.featureId !== featureId)
         return yield* fail(
           'task-identity-conflict',
           'This task name already belongs to different canonical intent. Resume its current task card or choose a new feature name.',
@@ -551,6 +523,7 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
       );
       const reservation = stored.state.authoringSave;
       if (root._tag === 'Some' && !reservation) {
+        if (request.intent === undefined) return {status: 'resumed' as const, runId, taskRef: runId, view};
         const loaded = yield* inCallerCheckout(
           runWorkflowAutomation(
             config,
@@ -570,6 +543,20 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
       }
       // Only the initial compact save continues here; the saver verifies its complete digest and receipt prefix.
       const pendingCompactSave = reservation?.operationStart === 0 && reservation.rootUri === null;
+      const savedTitle = stored.state.title === undefined ? '' : ` (title "${stored.state.title}")`;
+      if (request.intent === undefined) {
+        if (pendingCompactSave)
+          return yield* fail(
+            'task-intent-missing',
+            `This task has an unfinished compact save. Repeat workflow_task_start with this featureName and its original intent${savedTitle} to finish it, or start a new featureName.`,
+          );
+        if (stored.state.operations.length > 0 || reservation)
+          return {status: 'resumed' as const, runId, taskRef: runId, view};
+        return yield* fail(
+          'task-intent-missing',
+          `This task has no saved intent yet. Repeat workflow_task_start with this featureName and ${nativeCompactIntentRequirement}.`,
+        );
+      }
       if ((stored.state.operations.length > 0 || reservation) && !pendingCompactSave)
         return yield* fail(
           'task-intent-missing',
@@ -599,7 +586,16 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
         runId,
         callerCwd: checkout,
         intent: request.intent,
-      });
+      }).pipe(
+        Effect.mapError(error =>
+          pendingCompactSave && intentMismatchMessages.has(error.message)
+            ? WorkflowAutomationError.make({
+                ...error,
+                message: `This task has an unfinished compact save from different intent${savedTitle}. Repeat that exact original intent to finish it, or start a new featureName; nothing was overwritten.`,
+              })
+            : error,
+        ),
+      );
       return {
         ...withConfirmArguments(started, request, runId, checkout),
         runId,
@@ -613,6 +609,8 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
         'run-not-found',
         'The supplied taskRef does not resolve to an existing native task. Use the runId that workflow_task_start returned.',
       );
+    if (request.intent === undefined)
+      return yield* fail('invalid-request', nativeTaskStartMissingIntentMessage(request.featureName));
     if (request.intent.eligibility.status === 'needs-planning')
       return {
         status: 'needs-planning' as const,
@@ -687,6 +685,8 @@ const standardRefusedRecoveries = new Set<string>([
 /** Admission waits no time while an account is held, so a lock another process releases within seconds is transient. */
 const nativeTaskStartAdmissionRetries = 3;
 const nativeTaskStartAdmissionBackoffMilliseconds = 250;
+/** The saver's refusals when a repeated start sends other intent than the admitted compact save. */
+const intentMismatchMessages = new Set([authoringSaveIntentMismatch, compactSavePrefixMismatch]);
 
 /**
  * Starting is idempotent under the same intent: the run ID derives from the project and feature, and a repeated start
@@ -699,8 +699,9 @@ export const runNativeTaskStart = (config: RuntimeConfig, input: unknown) =>
     Effect.retry({
       schedule: Schedule.exponential(nativeTaskStartAdmissionBackoffMilliseconds),
       times: nativeTaskStartAdmissionRetries,
-      while: error => ['admission-busy', 'memory-busy'].includes(nativeWorkflowError(error).code),
+      while: error => busyStartCodes.includes(nativeWorkflowError(error).code),
     }),
+    Effect.mapError(withBusyStartGuidance),
   );
 
 /** Typed task operations over the existing cycle state; references never authorize a mutation by themselves. */
