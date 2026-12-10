@@ -2,11 +2,18 @@ import {Array as EffectArray, Effect, String as EffectString} from 'effect';
 import {it as effectIt} from '@effect/vitest';
 import {describe, expect} from 'vitest';
 import {decodeNativeCycleRuntime} from '@threadnote/workflow-automations/cycle-runtime';
-import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
-import {fixture, object, reviewed, run, windowsCycleFixtureTimeout} from './native-cycle-lifecycle-fixture.js';
+import {CommandExecutor} from '@threadnote/platform/command';
+import {
+  advanceMain,
+  type AdvanceMainGit,
+  fixture,
+  object,
+  reviewed,
+  run,
+  windowsCycleFixtureTimeout,
+} from './native-cycle-lifecycle-fixture.js';
 
 type Reviewed = Effect.Success<ReturnType<typeof reviewed>>;
-type Git = (args: readonly string[]) => ReturnType<typeof runCommandEffect>;
 
 const validate = (f: Reviewed) =>
   f.mutate('validate-review', {snapshotId: f.snapshot.snapshotId, attemptId: 'review-1', report: f.report});
@@ -23,28 +30,6 @@ const ready = (f: Reviewed) =>
       acceptance: [{criterion: 'one works', result: 'passed', evidence: 'Private source readback.'}],
     },
   });
-/** Advances `main` through a temporary linked worktree so the phase checkout is never disturbed. */
-const advanceMain = (
-  f: Effect.Success<ReturnType<typeof fixture>>,
-  edit: (git: Git, dir: string) => Effect.Effect<unknown, unknown, CommandExecutor>,
-) =>
-  Effect.gen(function* () {
-    const dir = f.path.join(yield* f.fs.makeTempDirectoryScoped({prefix: 'threadnote-advance-'}), 'wt');
-    yield* f.git(['worktree', 'add', dir, 'main']);
-    const git: Git = args =>
-      runCommandEffect('git', [
-        '-C',
-        dir,
-        '-c',
-        'user.name=Fixture',
-        '-c',
-        'user.email=fixture@example.invalid',
-        ...args,
-      ]);
-    yield* edit(git, dir);
-    yield* f.git(['worktree', 'remove', '--force', dir]);
-  });
-
 describe('native cycle base advance', () => {
   effectIt.effect(
     'delivers after a disjoint base advance and keeps the reviewed base evidence',
@@ -161,7 +146,7 @@ describe('native cycle base advance', () => {
     yield* validate(f);
     return f;
   });
-  const editOnMain = (f: Reviewed, file: string) => (git: Git, dir: string) =>
+  const editOnMain = (f: Reviewed, file: string) => (git: AdvanceMainGit, dir: string) =>
     Effect.gen(function* () {
       yield* f.fs.writeFileString(f.path.join(dir, file), 'export const changed = "on main";\n');
       yield* git(['commit', '-am', 'Later base advance']);
