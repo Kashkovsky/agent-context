@@ -1879,7 +1879,7 @@ export function registerRecallFeedbackTool(server: EffectMcpServerAdapter, confi
         action: McpInput.requiredLiterals(['dismiss', 'pin', 'useful', 'wrong', 'applied']),
         project: McpInput.string('Optional project scope; pin is never global'),
         query: McpInput.requiredString('The recall query; only its SHA-256 fingerprint is stored'),
-        uri: McpInput.requiredString('The threadnote:// result URI receiving feedback'),
+        uri: McpInput.requiredString('The threadnote:// or compact memories/ result URI receiving feedback'),
       },
     },
     ({action, project, query, uri}) => {
@@ -1891,6 +1891,7 @@ export function registerRecallFeedbackTool(server: EffectMcpServerAdapter, confi
         uri,
         'recall_feedback',
         'threadnote://user/example/memories/durable/projects/threadnote/recall.md',
+        {personalMemoryUser: config.user},
       );
       if (!checkedUri.ok) {
         return checkedUri.error;
@@ -1941,7 +1942,7 @@ export function registerArchiveTool(
         kind: McpInput.literals(['durable', 'handoff', 'incident', 'preference', 'smoke']),
         project: McpInput.string('Project/repo namespace for the archived copy'),
         topic: McpInput.string('Topic for the archived copy'),
-        uri: McpInput.string('Required threadnote:// memory URI to archive'),
+        uri: McpInput.string('Required threadnote:// or compact memories/ memory URI to archive'),
       },
     },
     ({kind, project, topic, uri}) => {
@@ -1949,6 +1950,7 @@ export function registerArchiveTool(
         uri,
         name,
         'threadnote://user/example/memories/handoffs/active/repo/topic.md',
+        {personalMemoryUser: config.user},
       );
       if (!checkedUri.ok) {
         return checkedUri.error;
