@@ -119,7 +119,7 @@ import {
   unwrapCycle,
   unwrapAuthoring,
   verifyRequalificationWitness,
-  reviewSourceMovedHint,
+  reviewSourceHint,
 } from './task_action_helpers.js';
 import {runNativeTaskFinish} from './task_closeout_action.js';
 import {runNativeTaskSnapshotAction} from './task_snapshot_actions.js';
@@ -1531,7 +1531,7 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
           replayed: true,
           snapshotRef: attemptRef,
           attempt: prior,
-          ...(yield* reviewSourceMovedHint(prior, request.runId, checkout, entry.snapshot)),
+          ...(yield* reviewSourceHint(prior, request.runId, checkout, entry.snapshot, runtime.state.plan.phases)),
         };
       }
       const view = yield* readNativeTaskView(config, {
@@ -1581,7 +1581,7 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
         replayed: false,
         snapshotRef: attemptRef,
         attempt,
-        ...(yield* reviewSourceMovedHint(attempt, request.runId, checkout, entry.snapshot)),
+        ...(yield* reviewSourceHint(attempt, request.runId, checkout, entry.snapshot, runtime.state.plan.phases)),
       };
     }
     if (request.command === 'record-validation') {
