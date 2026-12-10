@@ -588,8 +588,8 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           return yield* LspFault.make({code: 'rejected'});
         const id = sessionIdentity(fixed);
         let session = sessions.get(id);
-        // A changed source or an interrupted write or check retires the session; this request starts a new one.
-        if (session && (session.sources?.poisoned() || (!existingOnly && !(yield* session.api.available))))
+        // Retire a session that a changed source or an interrupted write or check made unusable; attach starts anew.
+        if (session && (session.sources?.poisoned() || !(yield* session.api.available)))
           session = yield* retire(id, session).pipe(Effect.as(undefined));
         session?.startup.bind(control);
         const readyRustObservation =

@@ -632,7 +632,10 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
         expect(f.finishes()).toBe(1);
         expect(EffectArray.filter(f.events, event => event === 'source-upsert')).toHaveLength(upserts + 1);
         f.control.available = true;
-        yield* coordinator.closeView(replaced.observation);
+        const reused = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main');
+        expect(reused.observation.provider.generation).toBe(replaced.observation.provider.generation);
+        expect(f.constructions).toHaveLength(2);
+        yield* coordinator.closeView(reused.observation);
       }).pipe(TestClock.withLive),
     );
     layerIt.effect('old generations cannot poison or retire a healthy replacement source session', () =>
