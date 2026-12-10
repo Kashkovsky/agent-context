@@ -570,7 +570,14 @@ describe('native task actions', () => {
               object(yield* mcp.invokeTool('workflow_task_view', {runId: 'native-run', callerCwd: f.repo}))
                 .structuredContent,
             );
-            expect(card).toMatchObject({status: 'ready', next: {tool: 'workflow_task_snapshot'}});
+            expect(card).toMatchObject({
+              status: 'ready',
+              next: {
+                action: 'implement',
+                tool: 'workflow_task_snapshot',
+                reason: expect.stringContaining('record a snapshot'),
+              },
+            });
             const validation = yield* runNativeTaskAction(f.config, {
               command: 'record-validation',
               runId: 'native-run',
@@ -582,7 +589,10 @@ describe('native task actions', () => {
               },
             }).pipe(Effect.result);
             expect(validation).toMatchObject({failure: {code: 'source-drift'}});
-          } else expect(review.next).toBeUndefined();
+          } else {
+            expect(review).toMatchObject({branchDrift: {expectedBranch: 'feature/one', currentBranch: null}});
+            expect(review.next).toBeUndefined();
+          }
         }
       }).pipe(run),
   );
