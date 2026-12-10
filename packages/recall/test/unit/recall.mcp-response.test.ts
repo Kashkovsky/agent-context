@@ -300,7 +300,7 @@ describe('recall MCP response projection', () => {
     expect(
       new TextEncoder().encode(Effect.pipe(rendered, EffectString.slice('Notice: '.length))).byteLength,
     ).toBeLessThanOrEqual(180);
-    expect(rendered).toMatch(/ …$/u);
+    expect(rendered).toMatch(/[^\s-] …$/u);
     const pointers = EffectArray.map(
       [...Effect.pipe(rendered, EffectString.matchAll(/memories\/\S+/gu))],
       match => match[0],

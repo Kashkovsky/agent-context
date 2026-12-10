@@ -788,12 +788,13 @@ function truncateNotice(notice: string): string {
   const cut = truncateUtf8(notice, NOTICE_MAXIMUM_BYTES - 1);
   const prefix = Effect.pipe(cut, EffectString.slice(0, -1));
   const next = Effect.pipe(notice, EffectString.slice(prefix.length, prefix.length + 1));
-  if (/\s/u.test(next)) return `${prefix} …`;
-  const boundary = Effect.pipe(
-    prefix,
-    EffectString.lastIndexOf(' '),
-    EffectOption.getOrElse(() => -1),
-  );
+  const boundary = /\s/u.test(next)
+    ? prefix.length
+    : Effect.pipe(
+        prefix,
+        EffectString.lastIndexOf(' '),
+        EffectOption.getOrElse(() => -1),
+      );
   if (boundary <= 0) return cut;
   return `${Effect.pipe(prefix, EffectString.slice(0, boundary), EffectString.replace(/[\s-]+$/u, ''))} …`;
 }
