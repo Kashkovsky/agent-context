@@ -5939,13 +5939,14 @@ describe('Threadnote MCP toolsets', () => {
       {toolset: 'full'},
     );
   });
-  it('records applied recall feedback through the full MCP tool without persisting the raw query', async () => {
+  it('records applied recall feedback for a compact recall pointer without persisting the raw query', async () => {
     await withMcpClient(
       async (client, fixture) => {
         const query = 'private applied feedback query';
-        const uri = 'threadnote://user/test-user/memories/durable/projects/threadnote/applied.md';
+        const compactUri = 'memories/durable/projects/threadnote/applied.md';
+        const uri = `threadnote://user/test-user/${compactUri}`;
         const result = await client.callTool({
-          arguments: {action: 'applied', project: 'threadnote', query, uri},
+          arguments: {action: 'applied', project: 'threadnote', query, uri: compactUri},
           name: 'recall_feedback',
         });
         expect(result.isError).not.toBe(true);

@@ -181,7 +181,7 @@ export function registerStoreTool(
       if (!checkedText.ok) {
         return checkedText.error;
       }
-      const checkedReferences = optionalResourceUriList(references, name);
+      const checkedReferences = optionalResourceUriList(references, name, {personalMemoryUser: config.user});
       if (!checkedReferences.ok) {
         return checkedReferences.error;
       }
@@ -482,7 +482,7 @@ export function registerFinalizeCodeRefsTool(server: EffectMcpServerAdapter, con
     },
     ({uri}) =>
       Effect.gen(function* () {
-        const checkedUri = optionalResourceUri(uri, 'finalize_code_refs');
+        const checkedUri = optionalResourceUri(uri, 'finalize_code_refs', 'uri', {personalMemoryUser: config.user});
         if (!checkedUri.ok) return checkedUri.error;
         const receipt = yield* withCodeAnchorFinalizationAnonymousTelemetry(
           'explicit',
