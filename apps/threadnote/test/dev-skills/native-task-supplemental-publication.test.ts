@@ -119,6 +119,7 @@ describe('completed-local supplemental publication', () => {
                 number: 1,
                 url: pr.url,
                 baseRepository: 'example/repo',
+                headRepository: 'example/repo',
                 baseBranch: providerBase,
                 headBranch: pr.branch,
                 headSha: providerHead,
@@ -248,6 +249,7 @@ describe('completed-local supplemental publication', () => {
                   number: 1,
                   url: pr.url,
                   baseRepository: 'example/repo',
+                  headRepository: 'example/repo',
                   baseBranch: 'main',
                   headBranch: pr.branch,
                   headSha: wrongHead ? EffectString.repeat(40)('f') : pr.headSha,
@@ -307,6 +309,7 @@ describe('completed-local supplemental publication', () => {
                     number: 1,
                     url: pr.url,
                     baseRepository: 'example/repo',
+                    headRepository: 'example/repo',
                     baseBranch: 'main',
                     headBranch: pr.branch,
                     headSha: pr.headSha,
@@ -467,6 +470,10 @@ describe('completed-local supplemental publication', () => {
                       number: 1,
                       url: pr.url,
                       baseRepository: 'example/repo',
+                      // The standalone watch query does not ask for the head repository.
+                      ...(EffectArray.some(args, arg => EffectString.includes('headRepository')(arg))
+                        ? {headRepository: 'example/repo'}
+                        : {}),
                       baseBranch: pr.baseBranch,
                       headBranch: pr.branch,
                       headSha: pr.headSha,

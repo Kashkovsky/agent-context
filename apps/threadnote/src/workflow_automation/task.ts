@@ -128,7 +128,6 @@ const canonicalPhaseWatchProof = (
     !receipt.pr ||
     (receipt.pr.state !== 'open' && receipt.pr.state !== 'merged') ||
     receipt.pr.headSha !== proof.head ||
-    receipt.pr.branch !== phase.branch ||
     !receipt.watch ||
     (receipt.pr.state === 'open' || receipt.mergedSource
       ? receipt.watch.state !== 'active'

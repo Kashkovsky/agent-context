@@ -448,8 +448,6 @@ export const runNativeTaskCandidateWatch = (
         {phaseId: ref.phaseId, phaseHash: ref.phaseHash, head: ref.sourceHead, tree: ref.sourceTree},
         request.pr,
       );
-      if (baseBinding.headBranch !== phase.branch)
-        return yield* fail('watch-binding-drift', 'The PR must use the exact admitted phase branch.');
       owner = {
         kind: 'candidate-pr',
         runId: request.runId,

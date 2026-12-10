@@ -13,6 +13,44 @@ import * as Effect2 from 'effect';
 import {completeLocalPhase, fixture, object, reviewed, run} from './native-cycle-lifecycle-fixture.js';
 
 describe('native cycle lifecycle', () => {
+  effectIt.effect('refuses malformed review input without an attempt, then accepts a valid review', () =>
+    Effect.gen(function* () {
+      const f = yield* reviewed();
+      const attempts = Effect.map(
+        f.fs.readFileString(f.statePath()),
+        raw => decodeNativeCycleRuntime(JSON.parse(raw).cycle).attempts,
+      );
+      const before = yield* attempts;
+      const malformed = [
+        {...f.report, lanes: []},
+        {...f.report, findings: [{id: 'missing-fields'}]},
+        {...f.report, selected: ['simplicity'], lanes: [{name: 'simplicity', status: 'complete'}]},
+      ];
+      for (const [index, report] of malformed.entries())
+        expect(
+          yield* f
+            .mutate('validate-review', {snapshotId: f.snapshot.snapshotId, attemptId: `malformed-${index}`, report})
+            .pipe(Effect.result),
+        ).toMatchObject({failure: {code: 'review-input-invalid'}});
+      expect(
+        yield* f
+          .mutate('validate-review', {
+            snapshotId: f.snapshot.snapshotId,
+            attemptId: 'malformed-0',
+            report: malformed[0],
+          })
+          .pipe(Effect.result),
+      ).toMatchObject({failure: {code: 'review-input-invalid', message: expect.stringContaining('report.lanes')}});
+      expect(yield* attempts).toEqual(before);
+      expect(
+        yield* f.mutate('validate-review', {snapshotId: f.snapshot.snapshotId, attemptId: 'valid', report: f.report}),
+      ).toMatchObject({status: 'ok'});
+      expect(EffectArray.map(yield* attempts, attempt => [attempt.id, attempt.status])).toEqual([
+        ['valid', 'accepted'],
+      ]);
+    }).pipe(run),
+  );
+
   effectIt.effect('keeps a review current when the base advance only carries the reviewed file content', () =>
     Effect.gen(function* () {
       const f = yield* fixture(['one'], 'local');
@@ -174,7 +212,7 @@ describe('native cycle lifecycle', () => {
       yield* f.mutate('validate-review', {
         snapshotId: f.snapshot.snapshotId,
         attemptId: 'invalid-first',
-        report: {...f.report, selected: ['simplicity'], lanes: [{name: 'simplicity', status: 'complete'}]},
+        report: {...f.report, mode: 'incremental'},
       });
       yield* f.mutate('validate-review', {
         snapshotId: f.snapshot.snapshotId,
@@ -247,11 +285,7 @@ describe('native cycle lifecycle', () => {
         'invalid-snapshot-ref',
       );
 
-      const invalidReport = {
-        ...review,
-        selected: ['correctness'],
-        lanes: [{name: 'correctness', status: 'complete'}],
-      };
+      const invalidReport = {...review, mode: 'incremental'};
       const invalidAttempt = object(
         yield* record(blockedSnapshot.snapshotRef, invalidReport, {
           taskRef: blocked.taskRef,
@@ -526,8 +560,7 @@ describe('native cycle lifecycle', () => {
             attemptId: 'recovery-missing-simplicity',
             report: {
               ...report,
-              selected: ['correctness'],
-              lanes: [{name: 'correctness', status: 'complete'}],
+              mode: 'incremental',
               findings: [{...finding, state: 'carried'}],
             },
           }),
@@ -711,7 +744,7 @@ describe('native cycle lifecycle', () => {
         offsetBytes = page.nextOffsetBytes;
       }
       expect(JSON.parse(content)).toEqual(report);
-      const invalidFields = {...fields, attemptId: 'large-invalid-attempt', report: {...report, lanes: []}};
+      const invalidFields = {...fields, attemptId: 'large-invalid-attempt', report: {...report, mode: 'incremental'}};
       expect(yield* f.mutate('validate-review', invalidFields)).toMatchObject({
         status: 'error',
         code: 'invalid-cycle-review',

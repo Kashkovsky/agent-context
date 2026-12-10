@@ -149,6 +149,7 @@ effectIt.effect(
               number: 7,
               url: pr,
               baseRepository: 'example/project',
+              headRepository: 'example/project',
               baseBranch: 'main',
               headBranch: 'feature/one',
               headSha: providerHead,
