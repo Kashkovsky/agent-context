@@ -364,6 +364,7 @@
     "./store/repair": "./src/store/repair.ts",
     "./store/resolution": "./src/store/resolution.ts",
     "./store/resolution/candidate_closure": "./src/store/resolution/candidate_closure.ts",
+    "./store/resolution/candidate_projection": "./src/store/resolution/candidate_projection.ts",
     "./store/resolution/core": "./src/store/resolution/core.ts",
     "./store/resolution/matching": "./src/store/resolution/matching.ts",
     "./store/retirement": "./src/store/retirement.ts",

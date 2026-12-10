@@ -14,6 +14,8 @@ import {
   scanProjectResolutionCandidateClosure,
   type ProjectResolutionCandidateClosure,
   type ProjectResolutionCandidateIndex,
+  type ProjectResolutionCandidateSpill,
+  type ProjectResolutionCandidateSpillError,
   type ProjectResolutionReexportKeys,
 } from '@threadnote/graph/store/resolution/candidate_closure';
 import type {
@@ -22,6 +24,10 @@ import type {
   CodeGraphReference,
   CodeGraphSymbol,
 } from '@threadnote/graph/types';
+import {
+  createProjectionRecordBuffer,
+  PROJECTION_SYMBOL_RECORD,
+} from '@threadnote/graph/store/resolution/candidate_projection';
 import {citationPlatformLayer} from '../helpers/citation-platform.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
@@ -52,6 +58,107 @@ describe('resolution-candidate closure oracle', () => {
       }),
     {fastCheck: {numRuns: 300}},
   );
+
+  fcEffectProp(
+    effectIt,
+    'spills full record buffers without changing the closure or the recorded evidence',
+    {
+      edit: editArbitrary(),
+      model: modelArbitrary(),
+      pageMaximumFiles: FC.integer({max: 8, min: 1}),
+      spillCapacity: FC.integer({max: 6, min: 1}),
+      weakFingerprint: FC.boolean(),
+    },
+    ({edit, model, pageMaximumFiles, spillCapacity, weakFingerprint}) =>
+      Effect.gen(function* () {
+        const repository = repositoryFacts(model);
+        const query = editQuery(model, edit);
+        const options = {pageMaximumFiles, ...(weakFingerprint ? {projectionFingerprint: collidingFingerprint} : {})};
+        let memoryIndex: ProjectResolutionCandidateIndex | undefined;
+        let spilledIndex: ProjectResolutionCandidateIndex | undefined;
+        const inMemory = yield* fullScanClosure(repository, query, {
+          ...options,
+          onIndex: value => {
+            memoryIndex = value;
+          },
+        });
+        const spill = memorySpill();
+        const spilled = yield* fullScanClosure(repository, query, {
+          ...options,
+          onIndex: value => {
+            spilledIndex = value;
+          },
+          spill,
+          spillCapacity,
+        });
+        if (memoryIndex!.referenceEntries > spillCapacity) expect(spill.appendedBytes()).toBeGreaterThan(0);
+
+        expect(comparableClosure(spilled)).toEqual(comparableClosure(inMemory));
+        expect(spilledIndex?.referenceEntries).toBe(memoryIndex?.referenceEntries);
+        expect(yield* sortedIndexEntries(spilledIndex!)).toEqual(yield* sortedIndexEntries(memoryIndex!));
+      }),
+    {fastCheck: {numRuns: 150}},
+  );
+
+  effectIt.effect('merges spilled segments larger than one read block in persisted order', () =>
+    Effect.gen(function* () {
+      // 30 consumers of 400 distinct keys each: 12,000 references and as many symbols.
+      const model: ResolutionModel = {
+        barrels: [],
+        consumers: Array.from({length: 30}, (_, consumer) =>
+          Array.from({length: 400}, (_, key) => ({form: 'named' as const, name: `k${consumer}_${key}`, target: 0})),
+        ),
+        modules: [Array.from({length: 30 * 400}, (_, key) => `k${Math.floor(key / 400)}_${key % 400}`)],
+      };
+      const repository = repositoryFacts(model);
+      const query = {additionalReexports: [], initialLookupKeys: []};
+      let memoryIndex: ProjectResolutionCandidateIndex | undefined;
+      let spilledIndex: ProjectResolutionCandidateIndex | undefined;
+      yield* fullScanClosure(repository, query, {
+        onIndex: value => {
+          memoryIndex = value;
+        },
+      });
+      const spill = memorySpill();
+      yield* fullScanClosure(repository, query, {
+        onIndex: value => {
+          spilledIndex = value;
+        },
+        spill,
+        spillCapacity: 9_000,
+      });
+
+      expect(spill.appendedBytes()).toBeGreaterThan(9_000 * 8);
+      const spilledEntries = yield* sortedIndexEntries(spilledIndex!);
+      expect(spilledEntries).toEqual(yield* sortedIndexEntries(memoryIndex!));
+      expect(spilledEntries.references.length).toBeGreaterThan(4_096);
+    }),
+  );
+
+  effectIt.effect('bounds spilled records and surfaces scratch storage failures', () =>
+    Effect.gen(function* () {
+      const model: ResolutionModel = {
+        barrels: [],
+        consumers: [[{form: 'named', name: 'alpha', target: 0}], [{form: 'named', name: 'beta', target: 0}]],
+        modules: [['alpha', 'beta']],
+      };
+      const repository = repositoryFacts(model);
+      const query = {additionalReexports: [], initialLookupKeys: []};
+      const capped = yield* fullScanClosure(repository, query, {maximumSpilledRecords: 2, spillCapacity: 1});
+      expect(capped).toMatchObject({
+        detail: 'candidate-projection-spilled-records',
+        mode: 'fallback',
+        reason: 'project-closure-unbounded',
+      });
+
+      const failing: ProjectResolutionCandidateSpill = {
+        append: () => Effect.fail({_tag: 'ProjectResolutionCandidateSpillError', cause: new Error('disk full')}),
+        read: () => Effect.succeed(0),
+      };
+      const failed = yield* Effect.flip(fullScanClosure(repository, query, {spill: failing, spillCapacity: 1}));
+      expect(failed._tag).toBe('ProjectResolutionCandidateSpillError');
+    }),
+  );
 });
 
 describe('persisted resolution-candidate index', () => {
@@ -64,9 +171,10 @@ describe('persisted resolution-candidate index', () => {
         maximumSelectedFiles: FC.oneof(FC.constant(1_000), FC.integer({max: 4, min: 0})),
         model: modelArbitrary(),
         pageMaximumFiles: FC.integer({max: 8, min: 1}),
+        spillCapacity: FC.option(FC.integer({max: 6, min: 1}), {nil: undefined}),
         weakFingerprint: FC.boolean(),
       },
-      ({edits, maximumSelectedFiles, model, pageMaximumFiles, weakFingerprint}) =>
+      ({edits, maximumSelectedFiles, model, pageMaximumFiles, spillCapacity, weakFingerprint}) =>
         Effect.gen(function* () {
           const store = yield* CodeGraphStore;
           const databasePath = yield* readyBaseDatabase('base');
@@ -80,6 +188,7 @@ describe('persisted resolution-candidate index', () => {
           // The evidence does not depend on the edit that first collected it.
           yield* fullScanClosure(repository, editQuery(model, edits[0]), {
             ...options,
+            ...(spillCapacity === undefined ? {} : {spillCapacity}),
             onIndex: value => {
               index = value;
             },
@@ -131,6 +240,40 @@ describe('persisted resolution-candidate index', () => {
       }),
     );
 
+    it.effect('records degraded evidence paths after the scanned paths and returns them with the receipt', () =>
+      Effect.gen(function* () {
+        const store = yield* CodeGraphStore;
+        const databasePath = yield* readyBaseDatabase('base');
+        const model: ResolutionModel = {
+          barrels: [],
+          consumers: [[{form: 'named', name: 'alpha', target: 0}]],
+          modules: [['alpha']],
+        };
+        const repository = repositoryFacts(model);
+        const degradedPath = repository.files[0].path;
+        let index: ProjectResolutionCandidateIndex | undefined;
+        yield* fullScanClosure(
+          repository,
+          {additionalReexports: [], initialLookupKeys: []},
+          {
+            degradedPaths: new Set([degradedPath]),
+            onIndex: value => {
+              index = value;
+            },
+          },
+        );
+        expect(index?.degradedPaths).toEqual([degradedPath]);
+        expect(yield* store.recordResolutionCandidateIndex!(databasePath, 'base', CONTEXT, index!)).toBe(true);
+
+        expect(yield* store.resolutionCandidateIndex!(databasePath, 'base', CONTEXT)).toEqual({
+          degradedPaths: [degradedPath],
+          reexports: [],
+          state: 'indexed',
+        });
+        expect(yield* indexRowCounts(databasePath)).toMatchObject({paths: repository.files.length + 1});
+      }),
+    );
+
     it.effect('finds every entry across many sorted runs, signed boundaries, and an oversized run', () =>
       Effect.gen(function* () {
         const store = yield* CodeGraphStore;
@@ -151,13 +294,15 @@ describe('persisted resolution-candidate index', () => {
           fingerprints.push(fingerprint);
           ordinals.push(position);
         }
-        const index: ProjectResolutionCandidateIndex = {
+        const index = projectResolutionCandidateIndexFromEntries({
           paths: Array.from({length: 700}, (_, ordinal) => `src/file-${ordinal}.ts`),
-          referenceFingerprints: BigUint64Array.from(fingerprints),
-          referenceOrdinals: Uint32Array.from(ordinals),
+          references: EffectArray.map(fingerprints, (fingerprint, position) => ({
+            fingerprint,
+            ordinal: ordinals[position],
+          })),
           reexports: [],
-          symbolFingerprints: BigUint64Array.from([...fingerprints, ...edges]),
-        };
+          symbols: [...fingerprints, ...edges],
+        });
         expect(yield* store.recordResolutionCandidateIndex!(databasePath, 'base', CONTEXT, index)).toBe(true);
         const requested = new Set([...edges, fingerprints[17], fingerprints[8_999], 0x1234_5678n]);
         const matches = yield* store.matchResolutionCandidateIndex!(databasePath, 'base', CONTEXT, {
@@ -213,6 +358,7 @@ describe('persisted resolution-candidate index', () => {
 
         expect(yield* store.recordResolutionCandidateIndex!(databasePath, 'base', CONTEXT, index)).toBe(true);
         expect(yield* store.resolutionCandidateIndex!(databasePath, 'base', CONTEXT)).toEqual({
+          degradedPaths: [],
           reexports: [],
           state: 'indexed',
         });
@@ -251,13 +397,14 @@ describe('persisted resolution-candidate index', () => {
           consumers: [[{form: 'named', name: 'alpha', target: 0}]],
           modules: [['alpha']],
         });
+        const entries = yield* sortedIndexEntries(index);
         const query = {
           maximumReferencePaths: 10,
-          referenceFingerprints: new Set(index.referenceFingerprints),
-          symbolFingerprints: new Set(index.symbolFingerprints),
+          referenceFingerprints: new Set(EffectArray.map(entries.references, entry => entry.fingerprint)),
+          symbolFingerprints: new Set(entries.symbols),
         };
         expect(yield* store.recordResolutionCandidateIndex!(databasePath, 'base', CONTEXT, index)).toBe(true);
-        const consumers = new Set(Array.from(index.referenceOrdinals, ordinal => index.paths[ordinal]));
+        const consumers = new Set(EffectArray.map(entries.references, entry => index.paths[entry.ordinal]));
         expect(consumers.size).toBeGreaterThan(0);
         expect(
           (yield* store.matchResolutionCandidateIndex!(databasePath, 'base', CONTEXT, query))?.referencePaths,
@@ -591,8 +738,13 @@ function fullScanClosure(
     readonly onIndex?: (index: ProjectResolutionCandidateIndex) => void;
     readonly pageMaximumFiles?: number;
     readonly projectionFingerprint?: (identity: string) => bigint;
+    /** Buffered records per spilled segment; omitted keeps every record in memory. */
+    readonly spillCapacity?: number;
+    readonly spill?: ProjectResolutionCandidateSpill;
+    readonly maximumSpilledRecords?: number;
+    readonly degradedPaths?: ReadonlySet<string>;
   } = {},
-): Effect.Effect<ProjectResolutionCandidateClosure> {
+): Effect.Effect<ProjectResolutionCandidateClosure, ProjectResolutionCandidateSpillError> {
   const plan = planProjectResolutionCandidateScan({
     bytesByPath: new Map(EffectArray.map(repository.files, file => [file.path, 1])),
     files: repository.files,
@@ -605,12 +757,97 @@ function fullScanClosure(
     loadPage: files =>
       Effect.succeed({
         bytesByPath: new Map(EffectArray.map(files, file => [file.path, 1])),
+        ...(options.degradedPaths === undefined
+          ? {}
+          : {
+              degradedPaths: new Set(
+                EffectArray.flatMap(files, file => (options.degradedPaths!.has(file.path) ? [file.path] : [])),
+              ),
+            }),
         facts: new Map(EffectArray.map(files, file => [file.path, repository.facts.get(file.path)!])),
       }),
     maximumSelectedFiles: options.maximumSelectedFiles ?? 1_000,
     ...(options.onIndex === undefined ? {} : {onIndex: options.onIndex}),
+    ...(options.spillCapacity === undefined
+      ? {}
+      : {
+          maximumProjectionObservations: options.spillCapacity,
+          spill: options.spill ?? memorySpill(),
+          ...(options.maximumSpilledRecords === undefined
+            ? {}
+            : {maximumSpilledRecords: options.maximumSpilledRecords}),
+        }),
     plan,
     ...(options.projectionFingerprint === undefined ? {} : {projectionFingerprint: options.projectionFingerprint}),
+  });
+}
+
+/** Evidence from explicit entries held in memory; duplicate symbols are recorded once. */
+function projectResolutionCandidateIndexFromEntries(input: {
+  readonly paths: readonly string[];
+  readonly references: readonly {readonly fingerprint: bigint; readonly ordinal: number}[];
+  readonly reexports: readonly ProjectResolutionReexportKeys[];
+  readonly symbols: readonly bigint[];
+}): ProjectResolutionCandidateIndex {
+  const buffer = createProjectionRecordBuffer({capacity: input.references.length + input.symbols.length});
+  for (const reference of input.references) buffer.append(reference.fingerprint, reference.ordinal);
+  for (const symbol of input.symbols) buffer.append(symbol, PROJECTION_SYMBOL_RECORD);
+  return {
+    degradedPaths: [],
+    forEachSortedBlock: buffer.forEachSortedBlock,
+    paths: input.paths,
+    referenceEntries: input.references.length,
+    reexports: input.reexports,
+  };
+}
+
+/** Append-only in-memory scratch storage with the file contract: reads may return fewer bytes than asked. */
+function memorySpill(): ProjectResolutionCandidateSpill & {readonly appendedBytes: () => number} {
+  let bytes = new Uint8Array(0);
+  return {
+    appendedBytes: () => bytes.length,
+    append: value =>
+      Effect.sync(() => {
+        const offset = bytes.length;
+        const grown = new Uint8Array(offset + value.length);
+        grown.set(bytes);
+        grown.set(value, offset);
+        bytes = grown;
+        return offset;
+      }),
+    read: (buffer, position) =>
+      Effect.sync(() => {
+        // Short reads exercise the reader's refill loop.
+        const available = Math.min(buffer.length, Math.max(0, bytes.length - position), 20);
+        buffer.set(bytes.subarray(position, position + available));
+        return available;
+      }),
+  };
+}
+
+/** Decodes the sorted blocks an index would record. */
+function sortedIndexEntries(index: ProjectResolutionCandidateIndex) {
+  return Effect.gen(function* () {
+    const references: {readonly fingerprint: bigint; readonly ordinal: number}[] = [];
+    const symbols: bigint[] = [];
+    yield* index.forEachSortedBlock('reference', block =>
+      Effect.sync(() => {
+        const view = new DataView(block.buffer, block.byteOffset, block.byteLength);
+        for (let offset = 0; offset < block.byteLength; offset += 12) {
+          references.push({
+            fingerprint: view.getBigUint64(offset, true),
+            ordinal: view.getUint32(offset + 8, true),
+          });
+        }
+      }),
+    );
+    yield* index.forEachSortedBlock('symbol', block =>
+      Effect.sync(() => {
+        const view = new DataView(block.buffer, block.byteOffset, block.byteLength);
+        for (let offset = 0; offset < block.byteLength; offset += 8) symbols.push(view.getBigUint64(offset, true));
+      }),
+    );
+    return {references, symbols};
   });
 }
 
