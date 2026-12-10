@@ -38,6 +38,7 @@ import {
   type CodeGraphStatusObservation,
   type CodeGraphStatusOptions,
   type CodeGraphTraversalTimeBudgets,
+  codeGraphStatusWithoutSharedCandidate,
 } from './query/contract.js';
 import {codeGraphSnapshotRuntimeCurrent, codeGraphSnapshotRuntimeStaleReason} from './query/snapshot_runtime.js';
 import {selectCompatibleReadyCodeGraphSnapshot} from './query/ready_snapshot.js';
@@ -645,19 +646,8 @@ export class CodeGraphQueryService extends Context.Service<
             break;
           }
         }
-        if (candidate === undefined) {
-          return attachCodeGraphStatusObservation(
-            {
-              ...status,
-              semantic: {state: 'unavailable', reason: 'no-ready-snapshot'},
-              freshness: 'stale',
-              readySnapshot: undefined,
-              stale: true,
-              staleReason: 'no-ready-snapshot',
-            },
-            observation,
-          );
-        }
+        if (candidate === undefined)
+          return attachCodeGraphStatusObservation(codeGraphStatusWithoutSharedCandidate(status), observation);
         return attachCodeGraphStatusObservation(
           {
             ...status,
