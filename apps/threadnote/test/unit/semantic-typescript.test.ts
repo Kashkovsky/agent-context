@@ -847,10 +847,9 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
         yield* fs.writeFileString(path.join(root, 'main.ts'), 'export const a = 1;\n');
         yield* fs.makeDirectory(path.join(root, 'node_modules', 'demo'), {recursive: true});
         yield* fs.writeFileString(path.join(root, 'node_modules', 'demo', 'index.d.ts'), 'export {};\n');
-        // A symlink out of the root is refused, so an ignored one proves that ignored paths are not walked.
+        // A symlink to an outside directory is refused, so an ignored one proves that ignored paths are not walked.
         const outside = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-outside-'}));
-        yield* fs.writeFileString(path.join(outside, 'main.ts'), 'export const outside = 1;\n');
-        yield* fs.symlink(path.join(outside, 'main.ts'), path.join(root, 'out.ts'));
+        yield* fs.symlink(outside, path.join(root, 'out.ts'));
         const outsideGit = yield* semanticTypeScriptProjectDigest(root).pipe(Effect.flip);
         expect(outsideGit).toMatchObject({code: 'prerequisite'});
 
@@ -894,27 +893,54 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
     ),
   );
   effectIt.effect(
-    'accepts contained symlinks in the TypeScript project basis and refuses escaping targets',
+    'hashes symlink targets the TypeScript project basis does not cover and refuses uncovered directories',
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const {root, git, file} = yield* gitRepo('semantic-links-', false);
         const digest = semanticTypeScriptProjectDigest(root);
-        const refused = (target: string) =>
+        const outside = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-links-outside-'}));
+        const outsideFile = `${outside}/shared.ts`;
+        yield* fs.writeFileString(outsideFile, 'export const shared = 1;\n');
+        const refused = (target: string, reason: string) =>
           Effect.gen(function* () {
             yield* fs.symlink(target, file('escape'));
-            expect(yield* digest.pipe(Effect.flip)).toMatchObject({code: 'prerequisite'});
+            // The diagnostic names the link by its repository-relative path, never its target.
+            expect(yield* digest.pipe(Effect.flip)).toMatchObject({
+              code: 'prerequisite',
+              preparationDiagnostic: {reason, relativePath: 'escape'},
+            });
             yield* fs.remove(file('escape'));
+          });
+        // Each accepted link target changes the basis when the content the provider reads through it changes.
+        let writes = 0;
+        const followsTarget = (target: string, write: (text: string) => Effect.Effect<void, unknown>) =>
+          Effect.gen(function* () {
+            yield* fs.symlink(target, file('linked.ts'));
+            const before = yield* digest;
+            yield* write(`export const changed = ${++writes};\n`);
+            expect(yield* digest).not.toBe(before);
+            yield* fs.remove(file('linked.ts'));
+          });
+        const shapes = (ignoredFile?: string) =>
+          Effect.gen(function* () {
+            yield* refused(outside, 'symlink-to-outside-directory');
+            yield* refused('.', 'symlink-to-outside-directory');
+            yield* followsTarget(outsideFile, text => fs.writeFileString(outsideFile, text));
+            yield* followsTarget('../escaped.ts', text => fs.writeFileString(`${root}/../escaped.ts`, text));
+            yield* fs.remove(`${root}/../escaped.ts`);
+            yield* followsTarget(file('later.ts'), text => fs.writeFileString(file('later.ts'), text));
+            yield* fs.remove(file('later.ts'));
+            if (ignoredFile !== undefined)
+              yield* followsTarget(ignoredFile, text => fs.writeFileString(file(ignoredFile), text));
           });
         yield* fs.writeFileString(file('main.ts'), 'export const a = 1;\n');
         yield* fs.symlink('main.ts', file('alias.ts'));
         yield* fs.symlink('missing.ts', file('dangling.ts'));
-        // Outside Git the walk accepts the same contained and dangling links; other digests still refuse them.
+        // Outside Git the walk accepts the same links; other digests still refuse every symlink.
         expect(yield* digest).toMatch(/^[a-f0-9]{64}$/u);
         expect(yield* semanticTreeDigest(root, true).pipe(Effect.flip)).toMatchObject({code: 'prerequisite'});
-        const outside = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-links-outside-'}));
-        const escaping = [outside, '.', file('later.ts'), '../escaped.ts'];
-        for (const target of escaping) yield* refused(target);
+        yield* shapes();
 
         yield* git('init', '-q');
         yield* git('config', 'core.autocrlf', 'false');
@@ -929,7 +955,31 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
         yield* fs.remove(file('alias.ts'));
         yield* fs.symlink('./main.ts', file('alias.ts'));
         expect(yield* digest).not.toBe(target);
-        for (const target of [...escaping, '.git/config', 'dist/out.js']) yield* refused(target);
+        // A dangling target that appears changes the basis even when Git ignores it.
+        yield* fs.symlink('dist/later.js', file('pending.js'));
+        const pending = yield* digest;
+        yield* fs.writeFileString(file('dist/later.js'), 'export {};\n');
+        expect(yield* digest).not.toBe(pending);
+        // An ignored directory is not hashed, as every Git-ignored path.
+        yield* fs.symlink('dist', file('build'));
+        expect(yield* digest).toMatch(/^[a-f0-9]{64}$/u);
+        // A covered target records its resolved path, so an unhashed link along the way still changes the basis.
+        yield* fs.writeFileString(file('x.ts'), 'export {};\n');
+        yield* fs.writeFileString(file('y.ts'), 'export {};\n');
+        yield* fs.symlink('../x.ts', file('dist/hop.ts'));
+        yield* fs.symlink('dist/hop.ts', file('chain.ts'));
+        const chained = yield* digest;
+        yield* fs.remove(file('dist/hop.ts'));
+        yield* fs.symlink('../y.ts', file('dist/hop.ts'));
+        expect(yield* digest).not.toBe(chained);
+        yield* refused('.git/config', 'symlink-into-git-metadata');
+        // A symlinked project configuration names itself in the refusal.
+        yield* fs.symlink('tsconfig.json', file('tsconfig.app.json'));
+        expect(yield* digest.pipe(Effect.flip)).toMatchObject({
+          preparationDiagnostic: {reason: 'configuration-not-canonical', relativePath: 'tsconfig.app.json'},
+        });
+        yield* fs.remove(file('tsconfig.app.json'));
+        yield* shapes('dist/out.js');
       }).pipe(
         // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
         Effect.provide(gitIo),

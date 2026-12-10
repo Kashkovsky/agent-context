@@ -30,6 +30,7 @@ import {makeSemanticAdmission, semanticSessionLimits} from '../../src/semantic/c
 import {semanticSetupGap} from '../../src/semantic/host_catalog.js';
 import {native} from '@threadnote/graph/test/helpers/native-typescript-session';
 import {nativeTypeScriptTestCandidate} from '../helpers/native-typescript-asset.js';
+import {nativeTypeScriptAssetPins} from '@threadnote/graph/typescript_native_asset_pins';
 
 const layer = Layer.mergeAll(
   BunFileSystem.layer,
@@ -209,6 +210,42 @@ describe.skipIf(!privateProfileSupported)('semantic operational inspection', () 
         yield* guided(true);
         expect(exitCodes).toEqual([1]);
       }).pipe(provideTestLayer(layer), TestClock.withLive),
+  );
+
+  effectIt.effect('names semantic setup when the saved TypeScript pin is older than the shipped compiler', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const compiler = (name: string) => ({
+        executable: f.path.join(f.home, name, 'tsgo'),
+        executableDigest: sha256HexSync(name),
+        version: nativeTypeScriptAssetPins.version,
+        sdkDirectory: f.path.join(f.home, name, 'sdk'),
+        sdkTreeDigest: sha256HexSync(`${name}-sdk`),
+        sourceCommit: nativeTypeScriptAssetPins.provenance.sourceCommit,
+        sourceTree: nativeTypeScriptAssetPins.provenance.sourceTree,
+        overlaySha256: nativeTypeScriptAssetPins.provenance.overlaySha256,
+      });
+      const saved = compiler('previous-release');
+      yield* writeSemanticHostProfile(f.config, f.worktree, {
+        version: 1,
+        enabled: true,
+        worktree: f.worktree,
+        catalog: {nativeCandidate: saved},
+      });
+      const doctor = (shipped: ReturnType<typeof compiler>) =>
+        runSemanticDoctor(f.config, f.request, 'doctor', Effect.succeedSome(shipped));
+      const stale = yield* doctor(compiler('current-release'));
+      expect(stale).toMatchObject({
+        state: 'unavailable',
+        providers: [{id: 'typescript-native', state: 'unavailable', cause: 'stale-bundled-pin'}],
+      });
+      expect(stale.nextAction).toContain('threadnote semantic setup');
+      expect(JSON.stringify(stale)).not.toContain(f.home);
+      // A pin equal to the shipped compiler that fails verification is a damaged artifact, not a stale pin.
+      const damaged = yield* doctor(saved);
+      expect(damaged).toMatchObject({providers: [{id: 'typescript-native', state: 'unavailable'}]});
+      expect(damaged.nextAction).not.toContain('semantic setup');
+    }).pipe(provideTestLayer(layer), TestClock.withLive),
   );
 
   effectIt.effect('refuses only the TypeScript slot for a legacy Node TypeScript candidate', () =>

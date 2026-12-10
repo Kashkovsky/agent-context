@@ -63,7 +63,7 @@ const EndpointRefusal = Schema.Struct({
 /** The coordinator refuses with a value-free code; name that check and the next step an agent can take. */
 const UNAVAILABLE_CAUSES: Readonly<Record<string, string>> = {
   prerequisite:
-    'A semantic prerequisite check failed (for example a tracked symlink, an unsupported project layout, or host access to the provider); run semantic_readiness start for this file and read its failureOrigin and preparationFailureCode',
+    'A semantic prerequisite check failed (for example a tracked symlink, an unsupported project layout, or host access to the provider); run semantic_readiness start for this file and read its failureOrigin, preparationFailureCode and preparationDiagnostic',
   capacity:
     'Semantic analysis is over capacity for this worktree (tracked file count, bytes to hash, request size or open sessions); if Git index stat data is stale after a mass touch or copy, run git status in the worktree; otherwise narrow the project with request.project or close unused buffers',
   setup:

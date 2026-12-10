@@ -77,11 +77,13 @@ describe('semantic agent text', () => {
         ...running.progress,
         state: 'failed',
         failureOrigin: 'prerequisite',
-        preparationFailureCode: 'capacity',
+        preparationFailureCode: 'prerequisite',
+        preparationDiagnostic: {reason: 'symlink-to-outside-directory', relativePath: 'tools/link'},
       },
     });
     expect(failed).toContain('failed');
-    expect(failed).toContain('capacity');
+    expect(failed).toContain('prerequisite');
+    expect(failed).toContain('tools/link (symlink-to-outside-directory)');
     expect(failed).not.toContain('"status"');
   });
 

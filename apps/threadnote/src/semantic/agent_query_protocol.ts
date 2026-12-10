@@ -3,7 +3,7 @@ import {Counter, Digest, Evidence, Observation, FileUri, Identifier, Position} f
 import {Continuation} from '@threadnote/semantic/views';
 import {SemanticLanguage, SemanticQuery} from './provider.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {LspFault} from './lsp_transport.js';
+import {LspFault, PreparationDiagnostic} from './lsp_transport.js';
 
 const PathText = Schema.String.check(
   Schema.isMinLength(1),
@@ -39,8 +39,10 @@ export const SemanticReadinessStage = Schema.Literals([
 export type SemanticReadinessStage = typeof SemanticReadinessStage.Type;
 const BufferText = Schema.String.check(Schema.isMaxLength(1024 * 1024));
 const ReadinessBuffer = Schema.Struct({kind: Schema.Literal('buffer'), text: BufferText});
+const RequestVersion = Schema.optionalKey(Schema.Literal(1));
 export const SemanticReadinessRequest = Schema.Union([
   Schema.Struct({
+    version: RequestVersion,
     action: Schema.Literal('start'),
     callerCwd: PathText,
     file: PathText,
@@ -49,7 +51,12 @@ export const SemanticReadinessRequest = Schema.Union([
     environment: Schema.optionalKey(Identifier),
     view: Schema.optionalKey(ReadinessBuffer),
   }),
-  Schema.Struct({action: Schema.Literals(['status', 'cancel']), callerCwd: PathText, job: SemanticReadinessHandle}),
+  Schema.Struct({
+    version: RequestVersion,
+    action: Schema.Literals(['status', 'cancel']),
+    callerCwd: PathText,
+    job: SemanticReadinessHandle,
+  }),
 ]);
 export type SemanticReadinessRequest = typeof SemanticReadinessRequest.Type;
 export const SemanticReadinessSource = Schema.Struct({
@@ -92,6 +99,7 @@ export const SemanticReadinessProgress = Schema.Struct({
   ),
   initializationFailureCode: Schema.optionalKey(LspFault.fields.code),
   preparationFailureCode: Schema.optionalKey(LspFault.fields.code),
+  preparationDiagnostic: Schema.optionalKey(PreparationDiagnostic),
 });
 export type SemanticReadinessProgress = typeof SemanticReadinessProgress.Type;
 export const SemanticReadinessResult = Schema.Union([
@@ -301,4 +309,5 @@ export const SemanticVerificationFaultReply = Schema.Struct({
   version: Schema.Literal(1),
   provider: SemanticVerificationReply.fields.provider,
   fault: LspFault.fields.code,
+  diagnostic: Schema.optionalKey(PreparationDiagnostic),
 });
