@@ -1,5 +1,6 @@
 import {Array as EffectArray} from 'effect';
 import {makeCodexCloudCommand} from './codex_cloud_cli.js';
+import {makeServeCommand} from '../team_memory_server/cli.js';
 import {makeWorkflowMemoryCommand} from './workflow_memory_cli.js';
 import {makeWorkflowAutomationCommand} from './workflow_automation_cli.js';
 import {makeMemoryArchiveCommand} from './memory_archive_cli.js';
@@ -1877,6 +1878,7 @@ const topLevelCommandRegistrations = [
   registerTopLevelCommand('agents', makeAgentsCommand(withScopedRuntime), agentsCommandMetadata),
   registerTopLevelCommand('semantic', makeSemanticCommand(withRuntimeEffect), {productionLog: {mode: 'never'}}),
   registerTopLevelCommand('manage', manage),
+  registerTopLevelCommand('serve', makeServeCommand(withRuntimeEffect), {productionLog: {mode: 'never'}}),
   registerTopLevelCommand('memory-preview', makeMemoryPreviewCommand(withRuntimeEffect), {
     productionLog: {mode: 'never'},
   }),

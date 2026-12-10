@@ -2,7 +2,7 @@ import {isServableVectorReadiness, RecallReadyReadBoundary, type RecallSemanticP
 import {CallerReadCancellation, hasReadCleanupUnconfirmed} from '@threadnote/platform/read_deadline';
 import {recallPreflightSkipsSemanticRead} from './vector/negative-readiness.js';
 import {Array as EffectArray} from 'effect';
-import {Cause, Clock, Console, Effect, Metric, Option, Result, Schema} from 'effect';
+import {Cause, Clock, Console, Context, Effect, Metric, Option, Result, Schema} from 'effect';
 import {recallIndexPreselectionLimit} from '@threadnote/recall/results';
 import {LocalModelCatalog, type LocalModelManifest} from '@threadnote/inference/models/catalog';
 import {readModelSelection, selectedEmbeddingModelId} from '@threadnote/inference/models/selection';
@@ -31,6 +31,23 @@ import type {RecallRuntimeConfig} from './runtime.js';
 export const SEMANTIC_GENERATION_RETRY_LIMIT = 2;
 export const MCP_RECALL_SEMANTIC_RETRIEVAL_TIMEOUT_MILLISECONDS = 30_000;
 export const MCP_RECALL_SEMANTIC_TIMEOUT_COOLDOWN_MILLISECONDS = 60_000;
+
+/**
+ * `laptop` keeps one cooldown per model runtime after a semantic timeout. `server` (the team memory HTTP server) starts
+ * no cross-call cooldown: a timeout falls back to lexical results for that call only, and the next call tries again.
+ */
+export type McpRecallSemanticGateMode = 'laptop' | 'server';
+export const McpRecallSemanticGateMode = Context.Reference<McpRecallSemanticGateMode>(
+  '@threadnote/recall/McpRecallSemanticGateMode',
+  {defaultValue: () => 'laptop'},
+);
+export const RECALL_SEMANTIC_LEXICAL_FALLBACK_NOTICE =
+  'Semantic recall fallback: the semantic step timed out, so this call returned lexical results only. The next call runs the semantic step again.';
+
+/** The notice for a semantic timeout: in server mode a per-call lexical fallback, on a laptop a cooldown warning. */
+export const mcpRecallSemanticTimeoutNotice: Effect.Effect<string> = Effect.map(McpRecallSemanticGateMode, mode =>
+  mode === 'server' ? RECALL_SEMANTIC_LEXICAL_FALLBACK_NOTICE : semanticRecallTimeoutWarning(),
+);
 
 export type RecallSemanticReadState = 'current' | 'serving-older' | 'refreshable' | 'compaction';
 
@@ -113,6 +130,11 @@ export function createMcpRecallSemanticRetrievalGate() {
   ): Effect.Effect<GatedRecallSemanticRetrieval<A>, E, R | R2> =>
     Effect.gen(function* () {
       if (yield* CallerReadCancellation) return yield* boundedRecallSemanticRetrieval(retrieval);
+      if ((yield* McpRecallSemanticGateMode) === 'server') {
+        // The timeout interrupts the retrieval, which releases its inference permit before the call falls back.
+        const result = yield* boundedRecallSemanticRetrieval(retrieval);
+        return result.status === 'timed-out' && (yield* duringCompaction) ? ({status: 'compaction'} as const) : result;
+      }
       const now = yield* Clock.monotonicTimeNanos;
       const previousCooldown = retryAfterByRuntime.get(runtime);
       if (previousCooldown && previousCooldown.deadline > now) return {status: 'cooldown'} as const;
@@ -161,7 +183,7 @@ const readMcpRecallSemanticScoresResult = Effect.fn('recall.loadMcpSemanticScore
   }
   if (attempt.status === 'timed-out') {
     return {
-      result: emptyRecallSemanticScoresResult(Option.some(semanticRecallTimeoutWarning())),
+      result: emptyRecallSemanticScoresResult(Option.some(yield* mcpRecallSemanticTimeoutNotice)),
       status: 'timed-out',
     } satisfies McpRecallSemanticScoresResult;
   }

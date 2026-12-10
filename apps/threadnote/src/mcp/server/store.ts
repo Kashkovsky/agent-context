@@ -57,6 +57,23 @@ import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 import {Option as EffectOption} from 'effect';
 
+export function registerMemoryWriteStatusTool(server: EffectMcpServerRegistry, config: RuntimeConfig): void {
+  server.registerTool(
+    'memory_write_status',
+    {
+      nativeFree: true,
+      annotations: {readOnlyHint: false},
+      description:
+        'Owned handoff status. Resubmit only when state=failed and retrySafe=true; never for pending/unknown.',
+      inputSchema: {
+        operationId: Schema.String,
+        cancel: McpInput.boolean('Cancel before authorization'),
+      },
+    },
+    ({operationId, cancel}) => inspectHandoffSaveOperation(config, operationId, cancel),
+  );
+}
+
 export function registerStoreTool(
   server: EffectMcpServerRegistry,
   config: RuntimeConfig,
@@ -64,21 +81,7 @@ export function registerStoreTool(
   description: string,
   scopeSource?: MemoryScopeSource,
 ): void {
-  if (name === 'remember_context' && scopeSource === undefined)
-    server.registerTool(
-      'memory_write_status',
-      {
-        nativeFree: true,
-        annotations: {readOnlyHint: false},
-        description:
-          'Owned handoff status. Resubmit only when state=failed and retrySafe=true; never for pending/unknown.',
-        inputSchema: {
-          operationId: Schema.String,
-          cancel: McpInput.boolean('Cancel before authorization'),
-        },
-      },
-      ({operationId, cancel}) => inspectHandoffSaveOperation(config, operationId, cancel),
-    );
+  if (name === 'remember_context' && scopeSource === undefined) registerMemoryWriteStatusTool(server, config);
   const profileLabel = scopeSource?.label ?? 'Personal Cursor Cloud';
   const handoffDescription =
     name === 'remember_context'

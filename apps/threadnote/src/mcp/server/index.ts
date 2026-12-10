@@ -13,6 +13,8 @@ import {currentPackageVersion} from '../../utils.js';
 import {getRuntimeConfig as getApplicationRuntimeConfig} from '../../runtime.js';
 import {
   EffectMcpServerAdapter,
+  type EffectMcpServerRegistry,
+  MCP_PROGRESS_HEARTBEAT_MILLISECONDS,
   mcpResourceInvalidParamsError,
   McpInput,
   mcpProgressHeartbeatMilliseconds,
@@ -72,7 +74,7 @@ import {
   registerSearchTool,
 } from './recall.js';
 import {registerListTool} from './list.js';
-import {registerFinalizeCodeRefsTool, registerStoreTool} from './store.js';
+import {registerFinalizeCodeRefsTool, registerMemoryWriteStatusTool, registerStoreTool} from './store.js';
 import {registerSourceEvidenceTools} from './source_evidence.js';
 import {registerObsidianEvidenceTools} from './obsidian_evidence.js';
 import {
@@ -198,6 +200,36 @@ export const mcpServerEffect = (brokerChild: boolean) =>
       Effect.provideService(Logger.LogToStderr, true),
     ),
   );
+
+/**
+ * Registers exactly the team memory tools over a configured share scope. The team memory HTTP server composes this
+ * registration; the stdio toolsets do not use it.
+ */
+export function registerTeamMemoryTools(
+  server: EffectMcpServerRegistry,
+  config: RuntimeConfig,
+  scopeSource: MemoryScopeSource,
+): void {
+  const progressTiming: RecallProgressTiming = {heartbeatMilliseconds: MCP_PROGRESS_HEARTBEAT_MILLISECONDS};
+  registerSearchTool(
+    server,
+    config,
+    'recall_context',
+    'Call at the start of a task with project. Ranks memories from every allowed team share together; each result URI names its share. Results are unread threadnote:// pointers; read useful ones with read_context.',
+    progressTiming,
+    scopeSource,
+  );
+  registerReadTool(server, config, 'read_context', 'Read a recalled threadnote:// pointer as evidence.', scopeSource);
+  registerListTool(server, config, 'list_context', 'List a threadnote:// share directory.', scopeSource);
+  registerStoreTool(
+    server,
+    config,
+    'remember_context',
+    'Store memory. Write a handoff at the end of a task. Pass project, and pass team for a new durable project.',
+    scopeSource,
+  );
+  registerMemoryWriteStatusTool(server, config);
+}
 
 const MCP_STARTUP_TASK_LOG_WRITE_TIMEOUT_MILLISECONDS = 500;
 

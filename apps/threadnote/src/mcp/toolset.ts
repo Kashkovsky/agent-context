@@ -108,3 +108,12 @@ export function mcpToolCapabilities(toolset: McpToolset): McpToolCapabilities {
 export function isCursorCloudPersonalToolset(toolset: McpToolset): boolean {
   return toolset === 'cursor-cloud-personal' || toolset === 'cursor-cloud' || toolset === 'cursor-cloud-git-beta';
 }
+
+/** The team memory HTTP server exposes these memory tools and no other. */
+export const TEAM_MEMORY_TOOL_NAMES = [
+  'recall_context',
+  'read_context',
+  'list_context',
+  'remember_context',
+  'memory_write_status',
+] as const;
