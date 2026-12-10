@@ -113,6 +113,7 @@ effectIt.layer(TreeSitterRuntime.layer.pipe(Layer.provideMerge(citationPlatformL
               '  @Deprecated',
               '  // Kept for old callers.',
               '  public void stop() {}',
+              '  public @Deprecated void pause() {}',
               '}',
               '',
             ],
@@ -148,6 +149,7 @@ effectIt.layer(TreeSitterRuntime.layer.pipe(Layer.provideMerge(citationPlatformL
       // The ID that the extractor gave before this change: identity still hashes the raw first line.
       expect(run.id).toBe('cgs_618352c7078af7c044475469bdf8a020');
       expect(symbol(java.symbols, 'com.acme.Service.stop').signature).toBe('public void stop()');
+      expect(symbol(java.symbols, 'com.acme.Service.pause').signature).toBe('public @Deprecated void pause()');
       expect(symbol(kotlin.symbols, 'com.acme.ProjectRootPersistentStateComponent').signature).toBe(
         'class ProjectRootPersistentStateComponent : Base()',
       );

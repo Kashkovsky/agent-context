@@ -615,23 +615,21 @@ const ANNOTATION_NODE_TYPE = /annotation|decorator|attribute/;
  * skipped, also inside a leading modifier list. Declarations without such a prefix keep their full text.
  */
 function declarationHeaderText(node: Node): string {
-  const start = headerStart(node.children, false);
+  const start = headerStart(node);
   return start === undefined ? node.text : Effect2.pipe(node.text, EffectString.slice(start - node.startIndex));
 }
 
-/** Start index of the first header node, or undefined when no annotation precedes it or no header node remains. */
-function headerStart(nodes: readonly (Node | null)[], annotated: boolean): number | undefined {
-  let skipped = annotated;
-  for (const child of nodes) {
-    if (child === null) continue;
-    if (ANNOTATION_NODE_TYPE.test(child.type)) skipped = true;
-    else if (skipped && Effect2.pipe(child.type, EffectString.includes('comment'))) continue;
-    else if (child.type === 'modifiers' && child.childCount > 0) {
-      const nested = headerStart(child.children, skipped);
-      if (nested !== undefined) return nested;
-      skipped ||= EffectArray.some(child.children, item => item !== null && ANNOTATION_NODE_TYPE.test(item.type));
-      if (!skipped) return undefined;
-    } else return skipped ? child.startIndex : undefined;
+/** Start of the first header node after leading annotations; undefined when the declaration does not start with one. */
+function headerStart(node: Node): number | undefined {
+  const parts = EffectArray.flatMap(node.children, child =>
+    child === null ? [] : child.type === 'modifiers' ? child.children : [child],
+  );
+  let annotated = false;
+  for (const part of parts) {
+    if (part === null) continue;
+    if (ANNOTATION_NODE_TYPE.test(part.type)) annotated = true;
+    else if (!annotated) return undefined;
+    else if (!Effect2.pipe(part.type, EffectString.includes('comment'))) return part.startIndex;
   }
   return undefined;
 }

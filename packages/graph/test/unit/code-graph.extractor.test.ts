@@ -1011,6 +1011,7 @@ native(describe)('native code graph extraction', () => {
   });
 });
 
+// Without a native session the extractor uses the bundled compiler, the default backend.
 describe('bundled TypeScript signatures', () => {
   it('starts decorated declaration signatures at the header and keeps modifiers', async () => {
     const [facts] = await nativeRepositoryFileFacts([
