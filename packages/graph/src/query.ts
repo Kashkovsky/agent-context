@@ -44,6 +44,7 @@ import {selectCompatibleReadyCodeGraphSnapshot} from './query/ready_snapshot.js'
 import {
   codeGraphProjectCoverage,
   codeGraphQueryScopeCurrent,
+  codeGraphQueryScopeStaleReason,
   codeGraphQueryScopeReceipt,
   codeGraphQueryScopeSnapshotCompatible,
   discloseCodeGraphProjectCoverage,
@@ -270,19 +271,18 @@ export class CodeGraphQueryService extends Context.Service<
                 identity.worktreeId,
                 readySnapshot,
               ));
-            const current =
-              readySnapshot !== undefined &&
-              (yield* codeGraphQueryScopeCurrent(projectScope, store, layout, readySnapshot, identity, languagePacks));
-            const staleReason: CodeGraphStaleReason | undefined = current
-              ? undefined
-              : readySnapshot === undefined
+            const staleReason: CodeGraphStaleReason | undefined =
+              readySnapshot === undefined
                 ? 'no-ready-snapshot'
-                : ((yield* codeGraphSnapshotRuntimeStaleReason(
+                : yield* codeGraphQueryScopeStaleReason(
+                    projectScope,
                     store,
-                    layout.databasePath,
+                    layout,
                     readySnapshot,
+                    identity,
                     languagePacks,
-                  )) ?? 'scope-changed');
+                  );
+            const current = staleReason === undefined;
             return attachCodeGraphStatusObservation(
               {
                 ...(options?.observeSemantic === false
@@ -320,7 +320,7 @@ export class CodeGraphQueryService extends Context.Service<
                 languagePacks,
                 options?.observeWorktree === false || largeCheckout ? undefined : {layout, identity},
               )
-            : Effect.void.pipe(Effect.as<CodeGraphStaleReason | undefined>(undefined));
+            : Effect.void;
           const telemetryPhase = options?.telemetryPhase ?? 'graph.query.status';
           const overlayRead =
             options?.observeWorktree === false || largeCheckout

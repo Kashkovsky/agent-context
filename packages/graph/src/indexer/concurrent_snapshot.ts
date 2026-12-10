@@ -3,11 +3,11 @@ import * as EffectString from 'effect/String';
 import {Array as EffectArray, Option as EffectOption} from 'effect';
 import {Effect} from 'effect';
 import {readCodeGraphBuildStatuses} from '../build_status.js';
-import {codeGraphSnapshotMatchesCurrentLanguagePacks} from '../graph_identity.js';
+import {codeGraphSnapshotExtractorSetCurrent} from '../query/snapshot_runtime.js';
 import type {CodeGraphLanguagePackRegistryShape} from '../languages/registry.js';
 import type {CodeGraphLayout} from '../layout.js';
 import type {CodeGraphStoreShape} from '../store.js';
-import type {CodeGraphSnapshot, RepositoryIdentity} from '../types.js';
+import type {RepositoryIdentity} from '../types.js';
 
 /**
  * Reuse the exact snapshot published by a concurrent owner of the same request. An earlier runtime can publish under
@@ -45,16 +45,9 @@ export const completedConcurrentSnapshot = Effect.fn('codeGraph.completedConcurr
   ) {
     return undefined;
   }
-  return (yield* extractorSetCurrent(store, layout.databasePath, ready, languagePacks)) ? ready : undefined;
+  return (yield* codeGraphSnapshotExtractorSetCurrent(store, layout.databasePath, ready, languagePacks))
+    ? ready
+    : undefined;
 });
 
-/** Whether a stored snapshot carries this runtime's extractor set, as recorded by its language-pack provenance. */
-export const extractorSetCurrent = (
-  store: CodeGraphStoreShape,
-  databasePath: string,
-  snapshot: CodeGraphSnapshot,
-  languagePacks: CodeGraphLanguagePackRegistryShape,
-) =>
-  store
-    .snapshotPackProvenance(databasePath, snapshot.id)
-    .pipe(Effect.map(provenance => codeGraphSnapshotMatchesCurrentLanguagePacks(snapshot, provenance, languagePacks)));
+export {codeGraphSnapshotExtractorSetCurrent} from '../query/snapshot_runtime.js';

@@ -3,6 +3,7 @@ import {Effect, FileSystem, Path} from 'effect';
 import {USER_MANIFEST_NAME} from '@threadnote/workspace/constants';
 import type {ProjectManifest} from '@threadnote/workspace/config';
 import {codeGraphSnapshotAdmissionCurrentForIdentity} from '../admission_freshness.js';
+import {codeGraphSnapshotExtractorSetCurrent} from './snapshot_runtime.js';
 import {observeCodeGraphStatusScope} from '../inventory/scope.js';
 import {codeGraphIndexScopeMembershipDigest, type ResolvedCodeGraphIndexScope} from '../index_scope.js';
 import type {CodeGraphLanguagePackRegistryShape} from '../languages/registry.js';
@@ -119,7 +120,8 @@ export const observeCodeGraphQueryScope = Effect.fn('codeGraph.observeQueryScope
   } satisfies CodeGraphQueryScope;
 });
 
-export const codeGraphQueryScopeCurrent = Effect.fn('codeGraph.queryScopeCurrent')(function* (
+/** Why a scoped snapshot is not current for this selection; undefined means it is current. */
+export const codeGraphQueryScopeStaleReason = Effect.fn('codeGraph.queryScopeStaleReason')(function* (
   selection: CodeGraphQueryScope | CodeGraphReadyScopeReceipt,
   store: CodeGraphStoreShape,
   layout: CodeGraphLayout,
@@ -127,7 +129,7 @@ export const codeGraphQueryScopeCurrent = Effect.fn('codeGraph.queryScopeCurrent
   identity: RepositoryIdentity,
   languagePacks: CodeGraphLanguagePackRegistryShape,
 ) {
-  if (selection.scope === undefined || selection.evidence === undefined) return false;
+  if (selection.scope === undefined || selection.evidence === undefined) return 'scope-changed' as const;
   const active = yield* store.loadScopeApplicability(
     layout.databasePath,
     identity.worktreeId,
@@ -138,10 +140,12 @@ export const codeGraphQueryScopeCurrent = Effect.fn('codeGraph.queryScopeCurrent
     active.snapshotId !== snapshot.id ||
     assessCodeGraphScopeApplicability(active, selection.evidence).buildRequired
   )
-    return false;
+    return 'scope-changed' as const;
+  if (!(yield* codeGraphSnapshotExtractorSetCurrent(store, layout.databasePath, snapshot, languagePacks)))
+    return 'extractor-changed' as const;
   // The persisted admission receipt proves the older snapshot. The new observation
   // independently proves equivalent inputs at the current commit without a write.
-  return yield* codeGraphSnapshotAdmissionCurrentForIdentity(
+  const admitted = yield* codeGraphSnapshotAdmissionCurrentForIdentity(
     layout,
     snapshot,
     {...identity, headCommit: active.observedCommit},
@@ -149,7 +153,11 @@ export const codeGraphQueryScopeCurrent = Effect.fn('codeGraph.queryScopeCurrent
     false,
     codeGraphScopeAdmissionEvidence(active),
   );
+  return admitted ? undefined : ('admission-unverified' as const);
 });
+
+export const codeGraphQueryScopeCurrent = (...args: Parameters<typeof codeGraphQueryScopeStaleReason>) =>
+  codeGraphQueryScopeStaleReason(...args).pipe(Effect.map(reason => reason === undefined));
 
 export const codeGraphQueryScopeSnapshotCompatible = Effect.fn('codeGraph.queryScopeSnapshotCompatible')(function* (
   selection: CodeGraphQueryScope | CodeGraphReadyScopeReceipt | undefined,

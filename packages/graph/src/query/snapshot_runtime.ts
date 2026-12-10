@@ -1,4 +1,6 @@
-import {Effect} from 'effect';
+import {Effect, FileSystem, Path} from 'effect';
+import type {CommandExecutor} from '@threadnote/platform/command';
+import type {SystemInfo} from '@threadnote/platform/system';
 import {codeGraphSnapshotAdmissionCurrentForIdentity} from '../admission_freshness.js';
 import {codeGraphSnapshotMatchesCurrentLanguagePacks} from '../graph_identity.js';
 import type {CodeGraphLayout} from '../layout.js';
@@ -8,7 +10,16 @@ import type {CodeGraphSnapshot, CodeGraphStaleReason, RepositoryIdentity} from '
 
 export {codeGraphSnapshotMatchesCurrentLanguagePacks} from '../graph_identity.js';
 
-type RuntimeStaleReason = Extract<CodeGraphStaleReason, 'extractor-changed' | 'admission-unverified'>;
+/** Whether a stored snapshot carries this runtime's extractor set, as recorded by its language-pack provenance. */
+export const codeGraphSnapshotExtractorSetCurrent = (
+  store: CodeGraphStoreShape,
+  databasePath: string,
+  snapshot: CodeGraphSnapshot,
+  languagePacks: CodeGraphLanguagePackRegistryShape,
+) =>
+  store
+    .snapshotPackProvenance(databasePath, snapshot.id)
+    .pipe(Effect.map(provenance => codeGraphSnapshotMatchesCurrentLanguagePacks(snapshot, provenance, languagePacks)));
 
 /**
  * Say why a ready snapshot is not current for this runtime: its extractor contract changed, or its admission evidence
@@ -24,10 +35,13 @@ export function codeGraphSnapshotRuntimeStaleReason(
     readonly identity: RepositoryIdentity;
     readonly producingWorktree?: boolean;
   },
-) {
+): Effect.Effect<
+  Extract<CodeGraphStaleReason, 'extractor-changed' | 'admission-unverified'> | undefined,
+  never,
+  CommandExecutor | FileSystem.FileSystem | Path.Path | SystemInfo
+> {
   return Effect.gen(function* () {
-    const provenance = yield* store.snapshotPackProvenance(databasePath, snapshot.id);
-    if (!codeGraphSnapshotMatchesCurrentLanguagePacks(snapshot, provenance, languagePacks))
+    if (!(yield* codeGraphSnapshotExtractorSetCurrent(store, databasePath, snapshot, languagePacks)))
       return 'extractor-changed' as const;
     if (admission === undefined) return undefined;
     const admitted = yield* codeGraphSnapshotAdmissionCurrentForIdentity(
@@ -38,7 +52,7 @@ export function codeGraphSnapshotRuntimeStaleReason(
       admission.producingWorktree,
     );
     return admitted ? undefined : ('admission-unverified' as const);
-  }).pipe(Effect.orElseSucceed((): RuntimeStaleReason => 'admission-unverified'));
+  }).pipe(Effect.orElseSucceed(() => 'admission-unverified' as const));
 }
 
 export function codeGraphSnapshotRuntimeCurrent(
