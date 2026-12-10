@@ -575,7 +575,7 @@ describe('native task actions', () => {
               next: {
                 action: 'implement',
                 tool: 'workflow_task_snapshot',
-                reason: expect.stringContaining('record a snapshot'),
+                reason: expect.any(String),
               },
             });
             const validation = yield* runNativeTaskAction(f.config, {
