@@ -38,6 +38,7 @@ import {CODE_GRAPH_FULL_REPOSITORY_SCOPE_KEY} from './index_scope.js';
 import {codeGraphVectorViewId} from './vector/identity.js';
 import type {CodeGraphProgress, CodeGraphSnapshot, CodeGraphSymbol} from './types.js';
 import type {CodeGraphSymbolCursor} from './store.js';
+import {EMBEDDING_DATA_KEY_KINDS, EMBEDDING_DATA_LANGUAGES} from './store/analysis.js';
 import {
   CODE_GRAPH_VECTOR_GENERATIONS_TABLE_SQL,
   CODE_GRAPH_VECTOR_POINTER_GENERATION_INDEX_SQL,
@@ -83,8 +84,9 @@ class CodeGraphVectorClaimCleanupPending extends Schema.TaggedError<
   }
 }
 
-const CODE_GRAPH_EMBEDDING_TEMPLATE_VERSION = 1;
-const CODE_GRAPH_GEMMA_EMBEDDING_TEMPLATE_VERSION = 2;
+// Bumped when data-file keys left the vector lane, so generations that contain them are not resumed.
+const CODE_GRAPH_EMBEDDING_TEMPLATE_VERSION = 2;
+const CODE_GRAPH_GEMMA_EMBEDDING_TEMPLATE_VERSION = 3;
 const CODE_GRAPH_GEMMA_MODEL_ID = 'embeddinggemma-2-q8';
 const CODE_GRAPH_GEMMA_QUERY_PREFIX = 'task: search result | query: ';
 const CODE_GRAPH_GEMMA_SEMANTIC_MINIMUM_SCORE = 0.7313320191591935;
@@ -632,8 +634,9 @@ export const executeCodeGraphVectorGeneration = Effect.fn('codeGraph.executeVect
                 continue;
               }
               // The first missing input is inferred only after the copy transaction has ended.
-              forcedPrefix = rawPage.length > 1;
-              rawPage = rawPage.slice(0, 1);
+              // Only a reusable source can hold the later symbols; without one, infer the whole page.
+              forcedPrefix = copied.candidates > 0 && rawPage.length > 1;
+              if (forcedPrefix) rawPage = rawPage.slice(0, 1);
             }
             let projectedPage = EffectArray.map(selectGraphEmbeddingSymbols(rawPage), symbol =>
               projectSymbol(symbol, selected.manifest),
@@ -1007,6 +1010,7 @@ export function selectGraphEmbeddingSymbols(symbols: readonly CodeGraphSymbol[])
     symbols,
     (symbol, __effectArrayIndex) =>
       __effectArrayIndex in symbols &&
+      !isDataFileKey(symbol) &&
       (symbol.exported ||
         ['class', 'document', 'function', 'heading', 'interface', 'method', 'module', 'package', 'type'].includes(
           symbol.kind,
@@ -1018,6 +1022,13 @@ export function selectGraphEmbeddingSymbols(symbols: readonly CodeGraphSymbol[])
       compareCodeUnits(left.path, right.path) ||
       compareCodeUnits(left.qualifiedName, right.qualifiedName) ||
       compareCodeUnits(left.id, right.id),
+  );
+}
+
+function isDataFileKey(symbol: CodeGraphSymbol): boolean {
+  return (
+    (EMBEDDING_DATA_LANGUAGES as readonly string[]).includes(symbol.language) &&
+    (EMBEDDING_DATA_KEY_KINDS as readonly string[]).includes(symbol.kind)
   );
 }
 
