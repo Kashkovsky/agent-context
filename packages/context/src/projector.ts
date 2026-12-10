@@ -3,6 +3,7 @@ import {isSafeInteger as checkedIsSafeInteger} from '@threadnote/platform/valida
 import {Array as EffectArray, Option as EffectOption} from 'effect';
 import {Predicate, Schema} from 'effect';
 import {isContextBriefAgentViewV1, isContextBriefV1} from './projector-validation.js';
+import {CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP} from './memory-evidence.js';
 import {
   AGENT_RESPONSE_ESTIMATED_BYTES_PER_TOKEN,
   AgentResponseBudgetTooSmallError,
@@ -1350,8 +1351,11 @@ function projectionItems(
     responseFormat === 'agent' && logical.coverage.memory.codeAnchors === undefined && logical.mode === 'locate';
   // Reserve one linked memory, then the exact card, before admitting more stale handoffs.
   // A budget gap explains why evidence is missing, so it is the limitation that output trimming keeps first.
+  // A missing project memory is also stated first: it tells the agent that no decisions exist, not that they were cut.
   const budgetGapRank = (gap: string, rank: number) =>
-    EffectString.endsWith('-budget-exhausted')(gap) ? rank - logical.coverage.gaps.length : rank;
+    EffectString.endsWith('-budget-exhausted')(gap) || gap === CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP
+      ? rank - logical.coverage.gaps.length
+      : rank;
   const projected = [
     ...EffectArray.map(logical.coverage.gaps, (gap, rank) => ({
       id: coverageGapProjectionId(gap),
