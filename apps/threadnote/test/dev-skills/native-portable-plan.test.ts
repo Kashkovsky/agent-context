@@ -369,7 +369,9 @@ effectIt.effect.each([
       yield* git(donor.repo, ['config', '--local', 'core.autocrlf', String(direction.donorAutocrlf)]);
       if (direction.donorAutocrlf)
         yield* fs.writeFileString(path.join(donor.repo, 'source.ts'), 'export const fixture = true;\r\n');
-      yield* git(donor.repo, ['add', 'source.ts']);
+      // A cited file that no phase changes: drift there still refuses a shared start.
+      yield* fs.writeFileString(path.join(donor.repo, 'reference.ts'), 'export const reference = 1;\n');
+      yield* git(donor.repo, ['add', 'source.ts', 'reference.ts']);
       yield* git(donor.repo, ['commit', '-m', 'source']);
       yield* git(recipient.repo, ['config', '--local', 'core.autocrlf', String(direction.recipientAutocrlf)]);
       yield* git(recipient.repo, ['fetch', donor.repo, 'main']);
@@ -490,7 +492,7 @@ effectIt.effect.each([
         }
       }
       const context = {
-        codeRefs: ['source.ts'],
+        codeRefs: ['source.ts', 'reference.ts'],
         evidenceRefs,
         note: pipe('P', EffectString.repeat(4096)),
         sharedPlanRef: encodePortablePlanRef({version: 1, team: 'older', project: 'repo', payloadHash: h('older')}),
@@ -1035,6 +1037,95 @@ effectIt.effect.each([
           const binaryState = yield* readNativeWorkflowState(mismatchConfig, started.taskRef);
           expect(binaryState?.state.cycle?.state.plan.source.root.uri).toContain('threadnote://user/mismatch/');
         }
+        const driftFixture = yield* nativeFixture();
+        const driftHome = yield* fs.realPath(driftFixture.home);
+        const driftRepo = yield* fs.realPath(driftFixture.repo);
+        yield* setGitIdentity(driftRepo);
+        yield* git(driftRepo, ['fetch', donor.repo, 'main']);
+        yield* git(driftRepo, ['reset', '--hard', 'FETCH_HEAD']);
+        const driftConfig = {
+          ...driftFixture.config,
+          user: 'drift',
+          account: 'drift-account',
+          agentContextHome: driftHome,
+          manifestPath: path.join(driftHome, 'manifest.json'),
+        };
+        const driftSystem = {...system, currentDirectory: () => driftRepo, homeDirectory: driftHome};
+        yield* applyDevSkills(driftConfig, 'install', {agent: 'codex'}).pipe(
+          Effect.provideService(SystemInfo, driftSystem),
+        );
+        yield* runShareInit(driftConfig, remote, {team: 'default'});
+        yield* setGitIdentity(yield* teamWorktreePath(driftConfig, 'default'));
+        yield* runShareSync(driftConfig, {team: 'default', push: false});
+        const driftStart = {...recipientStart, callerCwd: driftRepo};
+        const startDrift = runNativeTaskStart(driftConfig, driftStart).pipe(
+          Effect.provideService(SystemInfo, driftSystem),
+        );
+        yield* fs.writeFileString(path.join(driftRepo, 'reference.ts'), 'export const reference = 2;\n');
+        expect(yield* startDrift.pipe(Effect.result)).toMatchObject({failure: {code: 'source-drift'}});
+        expect(yield* readNativeWorkflowState(driftConfig, started.taskRef)).toBeUndefined();
+        yield* git(driftRepo, ['checkout', '--', 'reference.ts']);
+        yield* fs.writeFileString(path.join(driftRepo, 'source.ts'), 'export const fixture = false;\n');
+        yield* git(driftRepo, ['commit', '-am', 'change a phase path on main']);
+        expect(
+          (yield* (yield* CodeGraphIndexer).index({cwd: driftRepo, threadnoteHome: driftHome})).snapshot.state,
+        ).toBe('ready');
+        const firstReview = yield* startDrift;
+        const review = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({
+            status: Schema.Literal('review-required'),
+            reason: Schema.Literal('source-drift'),
+            authoringRef: Schema.String,
+            sharedPlanRef: Schema.String,
+            driftedPaths: Schema.Array(Schema.String),
+          }),
+        )(firstReview);
+        expect(review).toMatchObject({sharedPlanRef: published.sharedPlanRef, driftedPaths: ['source.ts']});
+        const driftState = yield* readNativeWorkflowState(driftConfig, started.taskRef);
+        expect(driftState?.state.cycle).toBeUndefined();
+        // A repeated start replays the same draft and changes nothing.
+        expect(yield* startDrift).toEqual(firstReview);
+        expect((yield* readNativeWorkflowState(driftConfig, started.taskRef))?.revision).toBe(driftState?.revision);
+        const driftAuthor = (input: object) =>
+          runNativeTaskAuthoring(driftConfig, {callerCwd: driftRepo, ...input}).pipe(
+            Effect.provideService(SystemInfo, driftSystem),
+          );
+        const sharedSource = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({document: Schema.Struct({source: Schema.Struct({head: Schema.String})})}),
+        )(donorPlanRead);
+        const draftDocument = decodeNativeAuthoringDocument(
+          (yield* Schema.decodeUnknownEffect(Schema.Struct({document: Schema.Unknown}))(
+            yield* driftAuthor({command: 'read', authoringRef: review.authoringRef, detail: 'document'}),
+          )).document,
+        );
+        expect(draftDocument.context.note).toMatch(
+          new RegExp(
+            `^Recipient start found source drift .*${sharedSource.document.source.head} in source\\.ts\\.`,
+            'u',
+          ),
+        );
+        expect(draftDocument.source?.head).toBe(
+          EffectString.trim((yield* git(driftRepo, ['rev-parse', 'HEAD'])).stdout),
+        );
+        const approved = yield* decodeAuthor(
+          'drift plan approval',
+          yield* driftAuthor({
+            command: 'decide',
+            authoringRef: review.authoringRef,
+            userDecision: 'approve',
+            userResponse: 'I reviewed the refreshed plan against this checkout and approve it.',
+            review: {outcome: 'accepted', blockingIssueCount: 0},
+          }),
+        );
+        expect(approved.status).toBe('ready');
+        expect(
+          yield* driftAuthor({
+            command: 'admit',
+            authoringRef: approved.authoringRef,
+            delivery: 'local',
+            bindings: recipientStart.bindings,
+          }),
+        ).toMatchObject({status: 'admitted', runId: started.taskRef});
       }
     }).pipe(TestClock.withLive, provideNative),
   {timeout: process.platform === 'win32' ? 180_000 : 120_000},
