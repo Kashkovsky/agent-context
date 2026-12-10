@@ -29,7 +29,8 @@ const intent = (title: string, desiredChange = 'Expired fixture data is refreshe
 
 const committedFixture = Effect.gen(function* () {
   const f = yield* nativeFixture();
-  yield* runCommandEffect('git', ['-C', f.repo, 'add', 'source.ts']);
+  yield* f.fs.writeFileString(f.path.join(f.repo, 'existing.ts'), 'export const existing = true;\n');
+  yield* runCommandEffect('git', ['-C', f.repo, 'add', 'source.ts', 'existing.ts']);
   yield* runCommandEffect('git', [
     '-C',
     f.repo,
@@ -66,7 +67,8 @@ describe('native task start recovery', () => {
         callerCwd: repo,
         installationTarget: 'codex',
         workflowProfile: 'standard' as const,
-        intent: intent('Busy start'),
+        // One tracked file that the start moves, and one it does not have yet.
+        intent: {...intent('Busy start'), newPaths: ['existing.ts', 'later.ts']},
       };
       const runId = nativeTaskStartRunId(undefined, 'repo', workflowTitleSlug(start.featureName));
       const actualFs = yield* FileSystem.FileSystem;
@@ -96,7 +98,7 @@ describe('native task start recovery', () => {
         Effect.result,
       );
       expect(refused).toMatchObject({
-        failure: {code: 'admission-busy', message: expect.stringContaining('same featureName and the same intent')},
+        failure: {code: 'admission-busy', message: expect.stringContaining('the same arguments')},
       });
       // The caller re-authors its intent before it retries.
       const reauthored = {...start, intent: intent('Busy start, second wording', 'Expired data is refreshed.')};
@@ -113,8 +115,13 @@ describe('native task start recovery', () => {
       expect(retried).toMatchObject({
         failure: {code: 'pending-operation', message: expect.stringContaining('title "Busy start"')},
       });
+      // An untracked file that appears before the retry stays in newPaths, so the saved shape still matches.
+      yield* f.fs.writeFileString(f.path.join(repo, 'later.ts'), 'export const later = true;\n');
       const resumed = yield* runNativeTaskStart(config, start).pipe(Effect.provideService(SystemInfo, scopedSystem));
-      expect(object(resumed).status).toBe('awaiting-user-confirmation');
+      expect(object(resumed)).toMatchObject({
+        status: 'awaiting-user-confirmation',
+        movedToAffectedPaths: ['existing.ts'],
+      });
     }).pipe(run),
   );
 

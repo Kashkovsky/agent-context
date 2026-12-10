@@ -3817,4 +3817,93 @@ describe('native task actions', () => {
       expect(missing.message).toContain('newPaths');
     }).pipe(run),
   );
+
+  const unnamedStartFixture = Effect.gen(function* () {
+    const f = yield* nativeFixture();
+    const repo = yield* f.fs.realPath(f.repo);
+    const home = yield* f.fs.realPath(f.home);
+    yield* f.fs.writeFileString(f.path.join(repo, 'existing.ts'), 'export const existing = true;\n');
+    yield* runCommandEffect('git', ['-C', repo, 'add', 'source.ts', 'existing.ts']);
+    yield* runCommandEffect('git', [
+      '-C',
+      repo,
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.invalid',
+      'commit',
+      '-m',
+      'Fixture source',
+    ]);
+    const config = {...f.config, agentContextHome: home, manifestPath: f.path.join(home, 'manifest.json')};
+    const system = yield* SystemInfo;
+    const scoped = {...system, currentDirectory: () => repo, homeDirectory: home};
+    yield* applyDevSkills(config, 'install', {agent: 'codex'}).pipe(Effect.provideService(SystemInfo, scoped));
+    const request = {callerCwd: repo, installationTarget: 'codex', workflowProfile: 'standard' as const};
+    const start = (input: object) =>
+      runNativeTaskStart(config, {...request, ...input}).pipe(
+        Effect.provideService(SystemInfo, scoped),
+        Effect.map(object),
+      );
+    const intent = {
+      title: `Refresh expired fixture data ${EffectString.repeat(5)('before returning it ')}now`,
+      currentBehavior: 'Expired fixture data is returned.',
+      desiredChange: 'Expired fixture data is refreshed before return.',
+      affectedPaths: ['source.ts'],
+      acceptanceCriterion: 'The refreshed fixture value is returned.',
+      verification: 'Read an expired fixture.',
+      eligibilityRationale: 'One source-bound fixture behavior with no unresolved decisions.',
+      eligibility: {status: 'eligible' as const},
+      review: {required: false, reason: 'Bounded fixture correction.'},
+    };
+    return {...f, repo, start, intent};
+  });
+
+  effectIt.effect('names a task from its intent or task reference when featureName is omitted', () =>
+    Effect.gen(function* () {
+      const {start, intent} = yield* unnamedStartFixture;
+      const started = yield* start({intent});
+      const featureName = String(started.featureName);
+      expect(workflowTitleSlug(featureName)).toBe(featureName);
+      expect(yield* start({intent})).toMatchObject({status: 'resumed', runId: started.runId, featureName});
+      expect(yield* start({taskRef: started.runId})).toMatchObject({status: 'resumed', featureName});
+      const named = yield* start({featureName, intent});
+      expect(named.runId).toBe(started.runId);
+      expect(named).not.toHaveProperty('featureName');
+      const other = yield* start({intent: {...intent, desiredChange: 'Discard expired fixture data.'}});
+      expect(other.runId).not.toBe(started.runId);
+      expect(other.featureName).not.toBe(featureName);
+      expect(yield* start({}).pipe(Effect.flip)).toMatchObject({code: 'invalid-request'});
+      const {verification: _verification, ...partial} = intent;
+      expect(yield* start({intent: partial}).pipe(Effect.flip)).toMatchObject({
+        code: 'invalid-request',
+        message: expect.stringContaining('missing verification'),
+      });
+    }).pipe(run),
+  );
+
+  effectIt.effect('treats an existing newPaths file as affected and resumes the same start', () =>
+    Effect.gen(function* () {
+      const f = yield* unnamedStartFixture;
+      const intent = {...f.intent, newPaths: ['existing.ts', 'created.ts']};
+      const started = yield* f.start({intent});
+      expect(started).toMatchObject({
+        status: 'awaiting-user-confirmation',
+        movedToAffectedPaths: ['existing.ts'],
+      });
+      const repeated = {status: 'resumed', runId: started.runId, movedToAffectedPaths: ['existing.ts']};
+      expect(yield* f.start({intent})).toMatchObject(repeated);
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'created.ts'), 'export const created = true;\n');
+      expect(yield* f.start({intent})).toMatchObject(repeated);
+      const corrected = {...intent, affectedPaths: ['source.ts', 'existing.ts'], newPaths: ['created.ts']};
+      expect(yield* f.start({intent: corrected})).toMatchObject({status: 'resumed', runId: started.runId});
+      // An untracked file is not an edit of the base: a new task still refuses it.
+      const untracked = {...intent, title: 'Another bounded change', newPaths: ['created.ts']};
+      expect(yield* f.start({intent: untracked}).pipe(Effect.flip)).toMatchObject({code: 'new-path-exists'});
+      const changed = yield* f
+        .start({featureName: started.featureName, intent: {...intent, desiredChange: 'Discard expired fixture data.'}})
+        .pipe(Effect.flip);
+      expect(changed).toMatchObject({code: 'task-intent-conflict'});
+    }).pipe(run),
+  );
 });

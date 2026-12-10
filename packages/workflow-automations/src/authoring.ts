@@ -246,7 +246,7 @@ const NativeCompactIntentInputSchema = Schema.Struct({
   newPaths: Schema.optionalKey(
     Schema.Array(relativePath).check(Schema.isMaxLength(16)).annotate({
       description:
-        'Repository files the change creates; each must not exist yet. Never list a new file in affectedPaths.',
+        'New files. workflow_task_start moves HEAD-tracked ones to affectedPaths. Never list new ones there.',
     }),
   ),
   acceptanceCriterion: prose,

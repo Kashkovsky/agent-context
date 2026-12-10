@@ -56,7 +56,6 @@ import {
   FileSystem,
   Path,
   Predicate,
-  Schedule,
   Schema,
 } from 'effect';
 import * as EffectRecord from 'effect/Record';
@@ -75,16 +74,16 @@ import {
 import {makeWorkflowGitAdapter} from './cycle_git.js';
 import {requireWorkflowGraphScope} from './graph.js';
 import {readNativeTaskInstalledTarget} from './task_admission.js';
+import {placeExistingNewPaths, runNamedNativeTaskStart} from './task_start_intent.js';
 import {runCompactOriginAuthoringSave, runWorkflowAutomation} from './index.js';
 import {nativePlanDocumentFromBusiness} from './task_authoring.js';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {nativeWorkflowError} from './memory.js';
 import {readNativeWorkflowState} from './store.js';
 import {
-  busyStartCodes,
-  compactIntentMatchesDocument,
+  compactIntentDocumentMatch,
+  movedPathFields,
   decodeStoredBindings,
-  withBusyStartGuidance,
   nativeCompactIntentRequirement,
   nativeTaskStartMissingIntentMessage,
   nativeTaskStartShapeMessage,
@@ -399,10 +398,12 @@ const requestSchema = Schema.Union([
 export type NativeTaskActionRequest = typeof requestSchema.Type;
 const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
   Effect.gen(function* () {
-    const request = yield* Schema.decodeUnknownEffect(NativeTaskStartRequestSchema, {onExcessProperty: 'error'})(
+    const decoded = yield* Schema.decodeUnknownEffect(NativeTaskStartRequestSchema, {onExcessProperty: 'error'})(
       input,
     ).pipe(Effect.mapError(() => fail('invalid-request', nativeTaskStartShapeMessage(input))));
-    if ('sharedPlanRef' in request) return yield* runNativeSharedPlanStart(config, request);
+    if ('sharedPlanRef' in decoded) return yield* runNativeSharedPlanStart(config, decoded);
+    // runNativeTaskStart names every compact start before it gets here.
+    const request = {...decoded, featureName: decoded.featureName ?? ''};
     // Delivery and bindings are chosen at compact-confirm, which owns the approval; start only returns them to repeat.
     const taskStartReference = request.taskRef ? decodeNativeTaskStartReference(request.taskRef) : undefined;
     if (request.taskRef && !taskStartReference)
@@ -535,12 +536,13 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
           try: () => decodeNativeAuthoringDocument(loaded.document),
           catch: nativeWorkflowError,
         });
-        if (!compactIntentMatchesDocument(request.intent, document))
+        const match = compactIntentDocumentMatch(request.intent, document);
+        if (!match)
           return yield* fail(
             'task-intent-conflict',
             'The saved task has different business intent. Continue its current task or choose a new feature name; existing intent was not overwritten.',
           );
-        return {status: 'resumed' as const, runId, taskRef: runId, view};
+        return {status: 'resumed' as const, ...match, runId, taskRef: runId, view};
       }
       // Only the initial compact save continues here; the saver verifies its complete digest and receipt prefix.
       const pendingCompactSave = reservation?.operationStart === 0 && reservation.rootUri === null;
@@ -549,13 +551,13 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
         if (pendingCompactSave)
           return yield* fail(
             'task-intent-missing',
-            `This task has an unfinished compact save. Repeat workflow_task_start with this featureName and its original intent${savedTitle} to finish it, or start a new featureName.`,
+            `This task has an unfinished compact save. Repeat workflow_task_start with featureName "${featureId}" and its original intent${savedTitle} to finish it, or start a new featureName.`,
           );
         if (stored.state.operations.length > 0 || reservation)
           return {status: 'resumed' as const, runId, taskRef: runId, view};
         return yield* fail(
           'task-intent-missing',
-          `This task has no saved intent yet. Repeat workflow_task_start with this featureName and ${nativeCompactIntentRequirement}.`,
+          `This task has no saved intent yet. Repeat workflow_task_start with featureName "${featureId}" and ${nativeCompactIntentRequirement}.`,
         );
       }
       if ((stored.state.operations.length > 0 || reservation) && !pendingCompactSave)
@@ -576,17 +578,18 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
           eligibilityRationale: request.intent.eligibilityRationale,
         };
       }
-      const source = yield* inCallerCheckout(inspectNativeSourcePaths(checkout, request.intent.affectedPaths));
+      const placed = yield* placeExistingNewPaths(checkout, request.intent);
+      const source = yield* inCallerCheckout(inspectNativeSourcePaths(checkout, placed.intent.affectedPaths));
       // The saved run proves this start is a resume: the change may already have created a declared file.
-      yield* inCallerCheckout(inspectNativeNewPaths(checkout, request.intent.newPaths ?? [], true));
-      const projected = projectNativeCompactIntent(request.intent, identity, source);
+      yield* inCallerCheckout(inspectNativeNewPaths(checkout, placed.intent.newPaths ?? [], true));
+      const projected = projectNativeCompactIntent(placed.intent, identity, source);
       if (projected.status !== 'eligible') return projected;
       yield* requireGraphScope(stored.state.generation, stored.state.profile, stored.state.team);
       const started = yield* runNativeTaskAction(config, {
         command: 'compact-start',
         runId,
         callerCwd: checkout,
-        intent: request.intent,
+        intent: placed.intent,
       }).pipe(
         Effect.mapError(error =>
           pendingCompactSave && intentMismatchMessages.has(error.message)
@@ -599,6 +602,7 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
       );
       return {
         ...withConfirmArguments(started, request, runId, checkout),
+        ...movedPathFields(placed.moved),
         runId,
         taskRef: runId,
         resumed: true,
@@ -620,9 +624,10 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
         eligibilityRationale: request.intent.eligibilityRationale,
       };
     const target = yield* readNativeTaskInstalledTarget(config, request.installationTarget, checkout);
-    const source = yield* inCallerCheckout(inspectNativeSourcePaths(checkout, request.intent.affectedPaths));
-    yield* inCallerCheckout(inspectNativeNewPaths(checkout, request.intent.newPaths ?? []));
-    const projected = projectNativeCompactIntent(request.intent, identity, source);
+    const placed = yield* placeExistingNewPaths(checkout, request.intent);
+    const source = yield* inCallerCheckout(inspectNativeSourcePaths(checkout, placed.intent.affectedPaths));
+    yield* inCallerCheckout(inspectNativeNewPaths(checkout, placed.intent.newPaths ?? []));
+    const projected = projectNativeCompactIntent(placed.intent, identity, source);
     if (projected.status !== 'eligible') return projected;
     yield* requireGraphScope(target.installedDigest, target.target.profile);
     const initialized = yield* inCallerCheckout(
@@ -650,9 +655,14 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
       command: 'compact-start',
       runId,
       callerCwd: checkout,
-      intent: request.intent,
+      intent: placed.intent,
     });
-    return {...withConfirmArguments(started, request, runId, checkout), runId, taskRef: runId};
+    return {
+      ...withConfirmArguments(started, request, runId, checkout),
+      ...movedPathFields(placed.moved),
+      runId,
+      taskRef: runId,
+    };
   }).pipe(
     Effect.catchDefect(error => Effect.fail(nativeWorkflowError(error))),
     Effect.mapError(nativeWorkflowError),
@@ -683,27 +693,11 @@ const standardRefusedRecoveries = new Set<string>([
   'requalify-invalid-tail',
 ]);
 
-/** Admission waits no time while an account is held, so a lock another process releases within seconds is transient. */
-const nativeTaskStartAdmissionRetries = 3;
-const nativeTaskStartAdmissionBackoffMilliseconds = 250;
 /** The saver's refusals when a repeated start sends other intent than the admitted compact save. */
 const intentMismatchMessages = new Set([authoringSaveIntentMismatch, compactSavePrefixMismatch]);
 
-/**
- * Starting is idempotent under the same intent: the run ID derives from the project and feature, and a repeated start
- * resumes any pending compact save. A transient admission-busy or memory-busy failure (a recall embedding worker can
- * hold the canonical-account lock for a while) therefore retries the whole start a few times. Every other failure
- * still surfaces at once.
- */
 export const runNativeTaskStart = (config: RuntimeConfig, input: unknown) =>
-  runNativeTaskStartOnce(config, input).pipe(
-    Effect.retry({
-      schedule: Schedule.exponential(nativeTaskStartAdmissionBackoffMilliseconds),
-      times: nativeTaskStartAdmissionRetries,
-      while: error => busyStartCodes.includes(nativeWorkflowError(error).code),
-    }),
-    Effect.mapError(withBusyStartGuidance),
-  );
+  runNamedNativeTaskStart(config, input, resolved => runNativeTaskStartOnce(config, resolved));
 
 /** Typed task operations over the existing cycle state; references never authorize a mutation by themselves. */
 export const runNativeTaskAction = (config: RuntimeConfig, input: unknown) =>
