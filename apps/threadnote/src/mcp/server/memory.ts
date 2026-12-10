@@ -1592,7 +1592,8 @@ export function runNativeListTool(
               ),
           );
     const limited = visible.slice(0, options.nodeLimit ?? 1000);
-    const text =
+    const omitted = visible.length - limited.length;
+    const listing =
       limited.length === 0
         ? `(nothing found at ${options.uri})`
         : options.simple === true
@@ -1607,9 +1608,16 @@ export function runNativeListTool(
               ),
               '\n',
             );
+    const text =
+      omitted === 0
+        ? listing
+        : `${listing}\n… ${omitted} more ${omitted === 1 ? 'entry' : 'entries'} omitted; raise nodeLimit (up to 1000) or list a narrower uri.`;
     return {
       content: [{type: 'text' as const, text}],
-      structuredContent: {entries: limited},
+      structuredContent: {
+        entries: options.simple === true ? EffectArray.map(limited, entry => entry.uri) : limited,
+        ...(omitted === 0 ? {} : {omitted, total: visible.length}),
+      },
     } satisfies CallToolResult;
   }).pipe(Effect.catch(error => Effect.succeed(mcpErrorResult(error))));
 }
