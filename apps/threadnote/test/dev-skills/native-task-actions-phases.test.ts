@@ -514,6 +514,79 @@ describe('native task actions', () => {
     }).pipe(run),
   );
 
+  effectIt.effect(
+    'records a review of its immutable snapshot after HEAD moved or detached, but not its validation',
+    () =>
+      Effect.gen(function* () {
+        for (const mode of ['moved', 'detached'] as const) {
+          const f = yield* fixture(['one'], 'local');
+          yield* f.mutate('begin-phase', {phaseId: 'one'});
+          const work = object(
+            yield* runNativeTaskAction(f.config, {command: 'work', runId: 'native-run', callerCwd: f.repo, packet}),
+          );
+          yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "reviewed";\n');
+          yield* f.git(['add', 'source.ts']);
+          yield* f.git(['commit', '-m', 'Reviewed implementation']);
+          const snapshot = object(
+            yield* runNativeTaskAction(f.config, {
+              command: 'record-snapshot',
+              runId: 'native-run',
+              callerCwd: f.repo,
+              workRef: String(work.workRef),
+            }),
+          );
+          if (mode === 'moved') {
+            yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "fix";\n');
+            yield* f.git(['add', 'source.ts']);
+            yield* f.git(['commit', '-m', 'Fix after snapshot']);
+          } else yield* f.git(['checkout', '--detach']);
+          const recordReview = () =>
+            runNativeTaskAction(f.config, {
+              command: 'record-review',
+              runId: 'native-run',
+              callerCwd: f.repo,
+              snapshotRef: String(snapshot.snapshotRef),
+              report: {
+                mode: 'full',
+                selected: ['correctness', 'simplicity'],
+                lanes: [
+                  {name: 'correctness', status: 'complete'},
+                  {name: 'simplicity', status: 'complete'},
+                ],
+                findings: [],
+              },
+            });
+          const review = object(yield* recordReview());
+          expect(review.status).toBe('recorded');
+          if (mode === 'moved') {
+            expect(review).toMatchObject({next: {tool: 'workflow_task_snapshot'}});
+            expect(object(yield* recordReview())).toMatchObject({
+              replayed: true,
+              next: {tool: 'workflow_task_snapshot'},
+            });
+            const mcp = new EffectMcpServerAdapter('test', '1', 'fixture');
+            registerWorkflowTaskTool(mcp, f.config);
+            const card = object(
+              object(yield* mcp.invokeTool('workflow_task_view', {runId: 'native-run', callerCwd: f.repo}))
+                .structuredContent,
+            );
+            expect(card).toMatchObject({status: 'ready', next: {tool: 'workflow_task_snapshot'}});
+            const validation = yield* runNativeTaskAction(f.config, {
+              command: 'record-validation',
+              runId: 'native-run',
+              callerCwd: f.repo,
+              snapshotRef: String(review.snapshotRef),
+              validation: {
+                checks: [{command: 'focused fixture check', result: 'passed', evidence: 'Moved tree checked.'}],
+                acceptance: [{criterion: 'one works', result: 'passed', evidence: 'Moved tree works.'}],
+              },
+            }).pipe(Effect.result);
+            expect(validation).toMatchObject({failure: {code: 'source-drift'}});
+          } else expect(review.next).toBeUndefined();
+        }
+      }).pipe(run),
+  );
+
   // prettier-ignore
   effectIt.effect('replays an exact snapshot and review but refuses a snapshot replay after source drift', () =>
     Effect.gen(function* () {
