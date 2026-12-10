@@ -93,6 +93,7 @@ import {
 } from './lsp_transport.js';
 import {sessionIdentity} from './session_identity.js';
 import {requestSemanticEndpoint, semanticEndpointReplies} from './endpoint_request.js';
+export {requestSemanticEndpoint} from './endpoint_request.js';
 import {SemanticProviderNotRunning} from './source_evidence.js';
 import {makeTypeScriptSession, semanticTypeScriptCoordinatorSession} from './providers/typescript.js';
 import {verifyNativeTypeScriptCandidate} from './providers/typescript_runtime.js';
@@ -1234,7 +1235,6 @@ const Request = Schema.Union([
   Schema.Struct({operation: Schema.Literal('close'), observation: Observation}),
 ]);
 export type SemanticRequest = typeof Request.Type;
-export {requestSemanticEndpoint};
 type Coordinator = Effect.Success<ReturnType<typeof makeSemanticCoordinator>>;
 type EndpointCoordinator = Omit<Coordinator, 'observe' | 'catalogKey' | 'usePrepared'> &
   Partial<Pick<Coordinator, 'observe' | 'catalogKey' | 'usePrepared'>>;
@@ -1824,9 +1824,9 @@ export const ensureSemanticEndpoint = Effect.fn('semantic.ensureEndpoint')(funct
       }
       const serialized = JSON.stringify(bootstrap);
       if (new TextEncoder().encode(serialized).length > 16 * 1024) return yield* LspFault.make({code: 'capacity'});
-      // The worker lease proves that no worker of the old bootstrap still runs while the file changes.
+      // Holding the worker lease proves that no worker runs while the file changes; a worker reads it under that lease.
       if (publish === 'replace')
-        yield* withSemanticEndpointLock(directory, privateDirectory, 'worker.lock', 10000, assertWorkerSync =>
+        yield* withSemanticEndpointLock(directory, privateDirectory, 'worker.lock', 2500, assertWorkerSync =>
           publishSemanticEndpointBootstrap(
             directory,
             privateDirectory,
@@ -1893,7 +1893,6 @@ export const runSemanticCoordinatorWorker = Effect.fn('semantic.worker')(functio
   if (arguments_.length !== 2 || arguments_[0] !== '--config') return yield* LspFault.make({code: 'protocol'});
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const bootstrap = yield* readSemanticBootstrap(arguments_[1]);
   const system = yield* SystemInfo;
   const command = yield* CommandExecutor;
   const childEnvironmentPolicy = yield* ChildEnvironmentPolicy;
@@ -1902,6 +1901,8 @@ export const runSemanticCoordinatorWorker = Effect.fn('semantic.worker')(functio
   return yield* withSemanticEndpointLock(directory, privateDirectory, 'worker.lock', 250, () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Read under the worker lease: a bootstrap replaced while this worker waited is the one it serves.
+        const bootstrap = yield* readSemanticBootstrap(arguments_[1]);
         const socket = path.join(directory, 'rpc.sock');
         yield* fs.remove(socket).pipe(Effect.ignore);
         const verify = (

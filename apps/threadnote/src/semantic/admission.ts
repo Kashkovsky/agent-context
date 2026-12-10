@@ -539,10 +539,10 @@ export const publishSemanticEndpointBootstrap = Effect.fn('semantic.publishEndpo
       return yield* fs.writeFileString(path.join(directory, 'host.json'), serialized, {flag: 'wx', mode: 0o600});
     // A private temporary file and one rename replace the bootstrap atomically; a reader sees the old or the new file.
     const pending = path.join(directory, `.pending-${nonce}`);
-    yield* fs.writeFileString(pending, serialized, {flag: 'wx', mode: 0o600});
-    return yield* fs
-      .rename(pending, path.join(directory, 'host.json'))
-      .pipe(Effect.tapError(() => fs.remove(pending).pipe(Effect.ignore)));
+    return yield* fs.writeFileString(pending, serialized, {flag: 'wx', mode: 0o600}).pipe(
+      Effect.andThen(fs.rename(pending, path.join(directory, 'host.json'))),
+      Effect.onError(() => fs.remove(pending).pipe(Effect.ignore)),
+    );
   }
   yield* Effect.try({
     try: () => {

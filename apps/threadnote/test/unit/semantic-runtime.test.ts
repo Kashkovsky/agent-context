@@ -12,6 +12,7 @@ import {
   Clock,
   Deferred,
   Effect,
+  Exit,
   Fiber,
   FileSystem,
   Layer,
@@ -3344,7 +3345,7 @@ effectIt.effect(
       const current = yield* ensure('current');
       expect(configs).toEqual([configs[0], configs[0]]);
       // The coordinator of the old catalog accepted shutdown and its worker ended before the replacement.
-      expect(workers[0].pollUnsafe()).toBeDefined();
+      expect(Exit.isSuccess(workers[0].pollUnsafe()!)).toBe(true);
       const after = yield* readBootstrap(configs[0]);
       expect(after.token).not.toBe(before.token);
       expect(after).toMatchObject({worktree, runtimeIdentity, dataHome, nativeCandidate: nativeCandidate('current')});
@@ -3360,10 +3361,19 @@ effectIt.effect(
       expect(yield* current.request({operation: 'status'})).toMatchObject({experimental: true, sessions: 0});
       // The old token no longer authorizes requests.
       expect(yield* old.request({operation: 'status'})).toEqual({status: 'unavailable'});
-      // The identity fences still refuse a different worktree or runtime bootstrap in the same directory.
+      // A stale bootstrap with no running coordinator is replaced as well.
+      expect(yield* current.request({operation: 'shutdown'})).toEqual({status: 'shutting-down'});
+      yield* Fiber.await(workers[1]);
+      const next = yield* ensure('next');
+      expect(yield* readBootstrap(configs[0])).toMatchObject({nativeCandidate: nativeCandidate('next')});
+      expect(yield* next.request({operation: 'status'})).toMatchObject({experimental: true});
+      expect(
+        EffectArray.filter(yield* fs.readDirectory(path.dirname(configs[0])), EffectString.startsWith('.pending-')),
+      ).toEqual([]);
+      // The identity fence still refuses a bootstrap of another worktree in the same directory.
       yield* fs.writeFileString(configs[0], JSON.stringify({...after, worktree: 'file:///elsewhere'}));
-      expect(yield* Effect.flip(ensure('next'))).toMatchObject({code: 'prerequisite'});
-      expect(configs).toHaveLength(2);
+      expect(yield* Effect.flip(ensure('last'))).toMatchObject({code: 'prerequisite'});
+      expect(configs).toHaveLength(3);
     }).pipe(
       // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Narrow endpoint process-boundary test entrypoint.
       Effect.provide(verifierProcessIo),
