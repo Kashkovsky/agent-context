@@ -609,7 +609,7 @@ export const makeLspSession = Effect.fn('semantic.makeLspSession')(function* (
         (fixed.view.kind === 'disk' ? fixed.documentVersion !== null : fixed.documentVersion === null && !internalDisk)
       )
         return yield* invalid();
-      // An interrupted write left engine state uncertain; the caller input is still valid.
+      // An invalidated session waits for retirement; valid input reports stale, not invalid.
       if (invalidated) return yield* SemanticSessionFault.make({reason: 'stale'});
       const previous = documents.get(fixed.uri);
       const unchanged = () =>

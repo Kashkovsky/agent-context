@@ -1248,6 +1248,9 @@ describe('Java request diagnostics', () => {
       yield* f.attach(1, 'bbbbbbbb', 2);
       expect(yield* Effect.flip(f.attach(0, 'aaaaa', 4))).toMatchObject({code: 'capacity'});
       expect(yield* f.session.available).toBe(true);
+      // An invalidated session reports valid input as stale, not as an invalid request.
+      yield* f.session.invalidate;
+      expect(yield* Effect.flip(f.attach(0, 'aaaa', 5))).toMatchObject({reason: 'stale'});
     }).pipe(Effect.provide(Layer.merge(BunServices.layer, cryptoLayer))),
   );
 

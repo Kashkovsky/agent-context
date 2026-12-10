@@ -617,6 +617,24 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
         yield* coordinator.closeView(again.observation);
       }).pipe(TestClock.withLive),
     );
+    layerIt.effect('replaces an invalidated provider session within the same attach request', () =>
+      Effect.gen(function* () {
+        const f = yield* javaCoordinatorFixture();
+        const coordinator = yield* f.make();
+        const basis = {...f.basis, view: {...f.basis.view, kind: 'disk' as const}, documentVersion: null};
+        const first = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main');
+        // An interrupted write or check leaves the provider registered but unavailable.
+        f.control.available = false;
+        const upserts = EffectArray.filter(f.events, event => event === 'source-upsert').length;
+        const replaced = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main');
+        expect(replaced.observation.provider.generation).toBeGreaterThan(first.observation.provider.generation);
+        expect(f.constructions).toHaveLength(2);
+        expect(f.finishes()).toBe(1);
+        expect(EffectArray.filter(f.events, event => event === 'source-upsert')).toHaveLength(upserts + 1);
+        f.control.available = true;
+        yield* coordinator.closeView(replaced.observation);
+      }).pipe(TestClock.withLive),
+    );
     layerIt.effect('old generations cannot poison or retire a healthy replacement source session', () =>
       Effect.gen(function* () {
         const f = yield* javaCoordinatorFixture();

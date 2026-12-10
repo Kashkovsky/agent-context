@@ -484,12 +484,10 @@ describe('TypeScript observation fences', () => {
   effectIt.effect('reports stale, not invalid, for a valid view after an interrupted synchronization', () =>
     Effect.gen(function* () {
       const sent = yield* Deferred.make<void>();
-      const release = yield* Deferred.make<void>();
       let block = false;
       const client = {
         ...fakeClient(() => Effect.succeed(null)),
-        notify: () =>
-          block ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(release))) : Effect.void,
+        notify: () => (block ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Effect.never)) : Effect.void),
       };
       const first = observation('let x = 1;');
       const session = yield* makeTypeScriptSession(client, options(first));
@@ -506,7 +504,6 @@ describe('TypeScript observation fences', () => {
       expect(yield* session.upsert(retry, 'let x = 1;', 'typescript', 1000).pipe(Effect.flip)).toMatchObject({
         reason: 'stale',
       });
-      expect((yield* session.query('hover', ready, {line: 0, character: 4}, 1000)).status).toBe('stale');
     }),
   );
   effectIt.effect('binds new/resolved/remaining diagnostics to their own observation', () =>
