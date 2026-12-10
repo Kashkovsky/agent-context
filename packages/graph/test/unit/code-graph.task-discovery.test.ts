@@ -33,6 +33,7 @@ import {
 } from '@threadnote/graph/query/task_discovery';
 import {BODY_DISCOVERY_PREFIX} from '@threadnote/graph/languages/body_discovery';
 import {
+  TASK_COOCCURRENCE_ANCHOR_OWNERS,
   taskCooccurrenceV2Statement,
   taskPostingStatement,
   taskPostingV2Statement,
@@ -958,8 +959,12 @@ effectIt.layer(citationPlatformLayer)(it => {
                         });
                         expect(budget.remainingReads).toBeGreaterThanOrEqual(0);
                         expect(budget.remainingBytes).toBeGreaterThanOrEqual(0);
-                        expect(acquired.evidence.counters.metadataPostings).toBeLessThanOrEqual(128);
-                        expect(acquired.evidence.counters.bodyPostings).toBeLessThanOrEqual(128);
+                        expect(acquired.evidence.counters.metadataPostings).toBeLessThanOrEqual(
+                          TASK_COOCCURRENCE_ANCHOR_OWNERS,
+                        );
+                        expect(acquired.evidence.counters.bodyPostings).toBeLessThanOrEqual(
+                          TASK_COOCCURRENCE_ANCHOR_OWNERS,
+                        );
                         return acquired;
                       });
                     const ordinary = yield* store.searchSymbols(
