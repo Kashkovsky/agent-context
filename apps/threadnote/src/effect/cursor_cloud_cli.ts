@@ -10,7 +10,7 @@ export function makeCursorCloudVerifyCommand(withRuntime: CliRuntimeRunner) {
     {
       agentId: optionalString('agent-id', 'Stable identity; defaults to the saved personal profile'),
       user: optionalString('user', 'Stable Threadnote user; defaults to the saved personal profile'),
-      cwd: requiredPath('cwd', 'Absolute Cursor Cloud checkout path used for local code-graph inspection'),
+      cwd: requiredPath('cwd', 'Cursor Cloud checkout path used for local code-graph inspection'),
       endpoint: optionalString('endpoint', 'Managed remote Streamable HTTP MCP endpoint'),
       json: boolean('json', 'Print a machine-readable verification receipt'),
       mode: makeCursorCloudModeFlag(defaultChoice),
@@ -31,7 +31,7 @@ export function makeCursorCloudStartCommand(withRuntime: CliRuntimeRunner) {
     {
       agentId: optionalString('agent-id', 'Stable identity; defaults to the saved personal profile'),
       user: optionalString('user', 'Stable Threadnote user; defaults to the saved personal profile'),
-      cwd: requiredPath('cwd', 'Existing absolute personal Cursor checkout'),
+      cwd: requiredPath('cwd', 'Existing personal Cursor checkout'),
       json: boolean('json', 'Print a machine-readable verification receipt'),
       teams: repeatedString(
         'team',

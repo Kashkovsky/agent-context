@@ -20,7 +20,7 @@ export const makeNativeTaskAuthoringCommand = (withRuntime: CliRuntimeRunner) =>
         ['start', 'read', 'save', 'decide', 'admit', 'share', 'job'],
         'Business authoring action',
       ),
-      callerCwd: requiredPath('caller-cwd', 'Absolute original checkout'),
+      callerCwd: requiredPath('caller-cwd', 'Original checkout'),
       featureName: optionalString('feature-name', 'Stable feature name for start'),
       kind: optionalChoice('kind', ['spec', 'plan'], 'Document kind for start'),
       contentFile: optionalString('content-file', 'Business JSON artifact; omit native metadata'),

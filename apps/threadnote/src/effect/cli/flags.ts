@@ -1,6 +1,8 @@
 import {Effect, Option, Path} from 'effect';
 import {Argument, Flag} from 'effect/cli';
 import * as EffectString from 'effect/String';
+import {expandPath} from '@threadnote/platform/paths';
+import {SystemInfo} from '@threadnote/platform/system';
 import {decodeCliStringFlagValue, registerCliBooleanFlag, registerCliValueFlag} from './invocation.js';
 
 export const describeFlag = <A>(flag: Flag.Flag<A>, description: string): Flag.Flag<A> =>
@@ -30,13 +32,18 @@ export const optionalString = (name: string, description: string): Flag.Flag<str
 export const requiredString = (name: string, description: string): Flag.Flag<string> =>
   describeFlag(stringFlag(name), description);
 
-// A relative path resolves against the process working directory, the same as a shell. A blank value stays blank so
-// that the command can apply its own default.
+// A relative or `~` path resolves like the rest of the CLI: against the caller directory that the launcher exports, or
+// the process directory. A blank value stays blank so that the command can apply its own default.
 const resolvedPath = (flag: Flag.Flag<string>): Flag.Flag<string> =>
   flag.pipe(
     Flag.mapEffect(value =>
       Effect.gen(function* () {
-        return EffectString.isEmpty(EffectString.trim(value)) ? value : (yield* Path.Path).resolve(value);
+        const trimmed = EffectString.trim(value);
+        if (EffectString.isEmpty(trimmed)) return value;
+        const system = yield* Effect.serviceOption(SystemInfo);
+        return Option.isSome(system)
+          ? yield* expandPath(trimmed).pipe(Effect.provideService(SystemInfo, system.value))
+          : (yield* Path.Path).resolve(trimmed);
       }),
     ),
   );

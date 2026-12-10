@@ -1361,7 +1361,7 @@ const recall = Command.make(
   'recall',
   {
     callerCwd: withValueAlias(
-      optionalPath('caller-cwd', 'Absolute caller workspace path for current repo/branch resolution'),
+      optionalPath('caller-cwd', 'Caller workspace path for current repo/branch resolution'),
       'cwd',
       'string',
     ),
@@ -1565,7 +1565,7 @@ const cursorCloudBootstrap = Command.make(
   'bootstrap',
   {
     ...cursorCloudIdentityFlags,
-    cwd: optionalPath('cwd', 'Absolute checkout path prepared for local graph inspection'),
+    cwd: optionalPath('cwd', 'Checkout path prepared for local graph inspection'),
     dryRun: boolean('dry-run', 'Preview configuration without changing or synchronizing the share'),
     noDevSkills: boolean('no-dev-skills', 'Persist disabled development workflow enrollment'),
     endpoint: optionalString('endpoint', 'Managed remote Streamable HTTP MCP endpoint'),
