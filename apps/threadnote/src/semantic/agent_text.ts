@@ -27,6 +27,13 @@ const isRange = (value: Json): value is Range =>
   typeof value.start.line === 'number' &&
   typeof value.start.character === 'number';
 
+/**
+ * Cited locations are one-based, but request.position is a zero-based LSP position. Say so next to every cited
+ * location, or an agent that reuses a citation as input silently queries the symbol one line and column later.
+ */
+const POSITION_BASE_NOTE =
+  'Locations are one-based line:column; as request.position pass zero-based {line: line-1, character: column-1}.';
+
 /** One-based line:column, as editors and agents cite source. */
 function location(uri: Json, range: Json, worktree: string): string {
   const path = typeof uri === 'string' ? displayPath(uri, worktree) : '';
@@ -145,6 +152,7 @@ export function formatSemanticAgentQuery(result: SemanticAgentQueryResult): stri
       ),
     );
   }
+  if (result.items.length > 0) lines.push(POSITION_BASE_NOTE);
   if (result.next !== null) lines.push(`More: pass request.cursor ${JSON.stringify(result.next)}`);
   return EffectArray.join(lines, '\n');
 }
