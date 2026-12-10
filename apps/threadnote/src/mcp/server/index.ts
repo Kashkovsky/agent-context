@@ -438,6 +438,7 @@ function registerTools(
           uris ?? uri,
           'obsidian_publish',
           'threadnote://user/example/memories/durable/projects/threadnote/obsidian.md',
+          {personalMemoryUser: config.user},
         );
         if (!checkedUris.ok) {
           return checkedUris.error;
@@ -518,7 +519,7 @@ function registerTools(
           push: McpInput.boolean('Push to remote after committing; defaults to true'),
           redact: McpInput.boolean('Replace soft-leak local paths with placeholders; credentials still block.'),
           team: McpInput.string('Team name; defaults to the configured default team'),
-          uri: McpInput.string('Required threadnote:// memory URI to publish'),
+          uri: McpInput.string('Required threadnote:// or compact memories/ memory URI to publish'),
         },
       },
       ({allowUncitedPendingCodeRefs, message, preview, push, redact, team, uri}) => {
@@ -526,6 +527,7 @@ function registerTools(
           uri,
           'share_publish',
           'threadnote://user/example/memories/durable/projects/foo/bar.md',
+          {personalMemoryUser: config.user},
         );
         if (!checkedUri.ok) {
           return checkedUri.error;

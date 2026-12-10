@@ -87,6 +87,31 @@ describe('semantic agent text', () => {
     expect(failed).toContain('"tools/link" (symlink-to-worktree-or-ancestor)');
     expect(failed).toContain('Untracked content: 2');
     expect(failed).not.toContain('"status"');
+    expect(failed).not.toContain('semantic doctor');
+    const unverified = formatSemanticReadiness({
+      ...running,
+      progress: {
+        ...running.progress,
+        state: 'failed',
+        stage: 'verifying-inputs',
+        failureOrigin: 'prerequisite',
+        failureNextStep: 'semantic-doctor',
+      },
+    });
+    expect(unverified).toMatch(/^Next: .*threadnote semantic doctor/m);
+    // Both codes at initializing: the platform-specific initialization code is the more exact cause.
+    const initializing = formatSemanticReadiness({
+      ...running,
+      progress: {
+        ...running.progress,
+        state: 'failed',
+        stage: 'initializing',
+        failureOrigin: 'prerequisite',
+        initializationFailureCode: 'timeout',
+        preparationFailureCode: 'prerequisite',
+      },
+    });
+    expect(initializing).toMatch(/^Failure: prerequisite \(timeout:/m);
   });
 
   it('gives the owned buffer handle once, on open', () => {

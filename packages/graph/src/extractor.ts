@@ -12,6 +12,7 @@ import {
   typescriptMergeCanonicalKey,
   typescriptNameKey,
   typescriptQualifiedKey,
+  isFunctionValuedDeclaration,
   isTypeScriptCallableImplementation,
   leadingDocumentation,
   propertyName,
@@ -23,7 +24,11 @@ import {
   relationshipExpressionName,
   spanFor,
   textSpan,
+  thisBinding,
+  typescriptMemberKey,
+  classMemberSide,
   typeScriptDeclarationArity,
+  typeScriptSignatures,
 } from './extractor_syntax.js';
 import {Array as EffectArray} from 'effect';
 import type * as ts from 'typescript/ast';
@@ -610,7 +615,52 @@ function extractTypeScript(
     const target = relationshipExpressionName(compiler, node.expression, localBindings);
     if (!target) return;
     dynamicRelationships += 1;
-    return addUnresolvedEdge(facts, context, node, owner, target, relation, 'syntactic', node.arguments?.length ?? 0);
+    const arity = node.arguments?.length ?? 0;
+    return addUnresolvedEdge(
+      facts,
+      context,
+      node,
+      owner,
+      target,
+      relation,
+      'syntactic',
+      arity,
+      thisMemberLookupTiers(node.expression, target, relation),
+    );
+  };
+
+  // Member keys of direct class-declaration members, by facts.symbols index. Only members that a `this.name` call
+  // in this file names receive them, so unreferenced members persist no extra lookup rows.
+  const classMemberKeys = new Map<string, {readonly index: number; readonly keys: readonly string[]}[]>();
+  const referencedMemberKeys = new Set<string>();
+  const recordClassMember = (node: ts.Node, index: number, owner: CodeGraphSymbol) => {
+    const symbol = facts.symbols[index];
+    const side = classMemberSide(compiler, node);
+    if (symbol.kind !== 'method' || side === undefined || !compiler.isClassDeclaration(node.parent)) return;
+    if (owner.kind !== 'class') return;
+    const key = typescriptMemberKey(context.path, side, symbol.qualifiedName);
+    const keys = isTypeScriptCallableImplementation(compiler, node)
+      ? [key, typescriptMemberKey(context.path, side, symbol.qualifiedName, 'implementation')]
+      : [key];
+    classMemberKeys.set(key, [...(classMemberKeys.get(key) ?? []), {index, keys}]);
+  };
+
+  // `this.name(...)` names a member of the class that binds `this`; look it up only in that class.
+  const thisMemberLookupTiers = (
+    expression: ts.Expression,
+    target: string,
+    relation: CodeGraphRelation,
+  ): readonly (readonly string[])[] | undefined => {
+    if (!Effect.pipe(target, EffectString.startsWith('this.'))) return undefined;
+    const binding = thisBinding(compiler, expression);
+    const classSymbol = binding === undefined ? undefined : declarationByNode.get(binding.classNode);
+    if (binding === undefined || classSymbol === undefined) return undefined;
+    const member = `${classSymbol.qualifiedName}.${Effect.pipe(target, EffectString.slice('this.'.length))}`;
+    const key = typescriptMemberKey(context.path, binding.side, member);
+    referencedMemberKeys.add(key);
+    return relation === 'calls' || relation === 'constructs'
+      ? [[typescriptMemberKey(context.path, binding.side, member, 'implementation')], [key]]
+      : [[key]];
   };
 
   const visit = (node: ts.Node): void => {
@@ -624,6 +674,7 @@ function extractTypeScript(
     let pushed = false;
     if (declaration) {
       facts.symbols.push(declaration);
+      recordClassMember(node, facts.symbols.length - 1, declarationStack.at(-1)!);
       declarationByNode.set(node, declaration);
       addEdge(facts, context, node, declarationStack.at(-1)!, declaration, 'contains', 'syntactic');
       declarationStack.push(declaration);
@@ -721,6 +772,12 @@ function extractTypeScript(
     if (namespace) namespaces.pop();
   };
   sourceFile.forEachChild(visit);
+  for (const key of referencedMemberKeys) {
+    for (const {index, keys} of classMemberKeys.get(key) ?? []) {
+      const symbol = facts.symbols[index];
+      facts.symbols[index] = {...symbol, lookupKeys: [...(symbol.lookupKeys ?? []), ...keys]};
+    }
+  }
 
   facts.diagnostics.push(...parseDiagnostics);
   if (dynamicRelationshipsBounded) {
@@ -800,7 +857,8 @@ function declarationForNode(
     (compiler.isMethodDeclaration(node) ||
       compiler.isMethodSignatureDeclaration(node) ||
       compiler.isGetAccessorDeclaration(node) ||
-      compiler.isSetAccessorDeclaration(node)) &&
+      compiler.isSetAccessorDeclaration(node) ||
+      (compiler.isPropertyDeclaration(node) && isFunctionValuedDeclaration(compiler, node))) &&
     node.name
   ) {
     const name = propertyName(compiler, node.name);
@@ -1581,39 +1639,6 @@ function compileProjectPattern(pattern: string): RegExp {
   return new RegExp(`^${expression}$`);
 }
 
-function boundedTypeScriptSignature(text: string, start: number, end: number): string | undefined {
-  return Effect.pipe(
-    Effect.pipe(text, EffectString.slice(start, Math.min(end, start + 300)), EffectString.trimStart)
-      // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The native split limit truncates results; Effect String split has no limit parameter.
-      .split(/[{\n]/, 1)[0],
-    effectOptionalString =>
-      effectOptionalString == null ? undefined : Effect.pipe(effectOptionalString, EffectString.trim),
-  );
-}
-
-/** Start of the declaration header after leading decorators and their comments; undefined without decorators. */
-function typeScriptDeclarationHeaderStart(sourceFile: ts.SourceFile, node: ts.Node): number | undefined {
-  if (!('modifiers' in node) || !EffectArray.isArray(node.modifiers)) return undefined;
-  let decoratorEnd: number | undefined;
-  for (const modifier of node.modifiers) {
-    if (
-      !Predicate.isObject(modifier) ||
-      modifier.kind !== compiler.SyntaxKind.Decorator ||
-      !('end' in modifier) ||
-      typeof modifier.end !== 'number'
-    )
-      break;
-    decoratorEnd = modifier.end;
-  }
-  if (decoratorEnd === undefined) return undefined;
-  // Trailing ranges hold same-line comments; leading ranges hold comments on later lines.
-  const comments = [
-    ...(compiler.getTrailingCommentRanges(sourceFile.text, decoratorEnd) ?? []),
-    ...(compiler.getLeadingCommentRanges(sourceFile.text, decoratorEnd) ?? []),
-  ];
-  return Math.max(decoratorEnd, ...EffectArray.map(comments, comment => comment.end));
-}
-
 function makeSymbol(
   context: ExtractionContext,
   sourceFile: ts.SourceFile,
@@ -1628,10 +1653,7 @@ function makeSymbol(
   const end = node.getEnd();
   const arity = typeScriptDeclarationArity(compiler, node);
   // Identity keeps the raw declaration text so existing symbol IDs do not change.
-  const identitySignature = boundedTypeScriptSignature(sourceFile.text, start, end);
-  const headerStart = typeScriptDeclarationHeaderStart(sourceFile, node);
-  const signature =
-    headerStart === undefined ? identitySignature : boundedTypeScriptSignature(sourceFile.text, headerStart, end);
+  const {display: signature, identity: identitySignature} = typeScriptSignatures(compiler, sourceFile, node);
   const identity =
     identities === undefined
       ? {groupOccurrence: 0, id: symbolId(context.path, context.language, kind, qualifiedName)}
@@ -1767,6 +1789,7 @@ function addUnresolvedEdge(
   relation: CodeGraphRelation,
   provenance: CodeGraphProvenance,
   arity?: number,
+  lookupTiers: readonly (readonly string[])[] = [],
 ): CodeGraphEdge {
   const sourceFile = node.getSourceFile();
   const evidenceSpan = spanFor(sourceFile, node.getStart(sourceFile, false), node.getEnd());
@@ -1799,7 +1822,7 @@ function addUnresolvedEdge(
       edgeId: edge.id,
       evidencePath: edge.evidencePath,
       evidenceSpan: edge.evidenceSpan,
-      lookupTiers: [],
+      lookupTiers,
       provenance: edge.provenance,
       relation: edge.relation,
       resolutionDomain: 'typescript',

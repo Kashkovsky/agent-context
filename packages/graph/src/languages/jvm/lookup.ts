@@ -1,6 +1,7 @@
 import {Array as EffectArray} from 'effect';
 import {Option} from 'effect';
 import {trimTrailingCharacters} from '@threadnote/platform/string-boundaries';
+import type {Node} from 'web-tree-sitter';
 import type {TreeSitterImport, TreeSitterReferenceInput, TreeSitterSymbolInput} from '../../tree_sitter/extractor.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
@@ -66,10 +67,28 @@ export function parseJvmImport(value: string): Option.Option<TreeSitterImport> {
   });
 }
 
-export function parseJvmNamespace(value: string): Option.Option<string> {
-  const namespace = trimJvmTerminator(stripJvmKeyword(value, 'package'));
-  return namespace ? Option.some(namespace) : Option.none();
+/**
+ * Read the dotted package name from a Java `package_declaration` or Kotlin `package_header` node.
+ * The node text can include comments, so the name is built from the identifier leaves only.
+ */
+export function jvmNamespaceFromNode(node: Node): Option.Option<string> {
+  return Option.flatMap(
+    EffectArray.findFirst(node.namedChildren, child => child !== null && PACKAGE_NAME_TYPES.has(child.type)),
+    name => {
+      const segments = EffectArray.filter(
+        name.descendantsOfType(['identifier', 'simple_identifier']),
+        child => child.childCount === 0,
+      );
+      const namespace = EffectArray.join(
+        EffectArray.map(segments, child => child.text),
+        '.',
+      );
+      return namespace ? Option.some(namespace) : Option.none();
+    },
+  );
 }
+
+const PACKAGE_NAME_TYPES = new Set(['identifier', 'scoped_identifier']);
 
 function stripJvmKeyword(value: string, keyword: string): string {
   const trimmed = Effect.pipe(value, EffectString.trimStart);

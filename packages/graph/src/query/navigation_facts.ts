@@ -6,17 +6,17 @@ import {CODE_GRAPH_NAVIGATION_FACT_VERSION, navigationProofEdgeSpan} from '../na
 import type {CodeGraphNavigationFacts, CodeGraphQueryResult, CodeGraphSpan} from '../types.js';
 
 /** The reviewed native TypeScript pack. A parser change requires renewed proof checks before admission. */
-export const NAVIGATION_PROOF_CACHE_IDENTITY = '9299723ba53ad64a4b886088f6b0b7961a26aad9021f22eb54fdd0fd5f0d3550';
+export const NAVIGATION_PROOF_CACHE_IDENTITY = '66df646322402dfbfaefff1d0fff0bd5e0e07da6536e3e33e9c5c8a622cb5949';
 /** The reviewed bundled TypeScript 5.9.3 pack. Its facts have separate provenance from the native pack. */
 export const BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY =
-  '9333ded1727fbd9b031b9dca5eb54e2c56bad484c4933b199637f44040b5446a';
+  'ead817bc4dd6964da4ba97c19533e5e9d6fe3a8eebfd52be6356c71ac60d88fc';
 /** The Python pack identity that carries open-write proofs; any Python pack policy change must update it. */
 export const PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY =
   '51bfc8ef085abe472dd6b4422c4f20fb43bd1d6e6df55eadbe4db129fd17794c';
 /** The Go, Rust and Java pack identities that carry qualified standard-library write proofs. */
 export const GO_NAVIGATION_PROOF_CACHE_IDENTITY = 'ff9841e6fd704248713320af4046f0104675d46f2acf776b87d737baaffc51f8';
 export const RUST_NAVIGATION_PROOF_CACHE_IDENTITY = '78c9ef8c941f3b3721f7dffc571e9556ac6252d31830b3ee9ed30743065e73bf';
-export const JAVA_NAVIGATION_PROOF_CACHE_IDENTITY = '5fb241aecc96dd03c596360794b54a34e2e4d9545ef619eab7d686b0c7eb9dc6';
+export const JAVA_NAVIGATION_PROOF_CACHE_IDENTITY = 'fcb9253f0e86aaf915a256ea2741684723f223a080942aab1c7b65a6cc45db92';
 /**
  * The extractor pack that owns proofs for a path; other files have no navigation proof capability.
  * These extensions mirror the TypeScript, Python, Go, Rust and Java pack matchers.
