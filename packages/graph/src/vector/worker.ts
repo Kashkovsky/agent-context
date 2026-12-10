@@ -1,6 +1,7 @@
 import {SecureRandom} from 'effect/crypto';
 import {Clock, Effect, Exit, FileSystem, Path, Schema} from 'effect';
 import {
+  BACKGROUND_INFERENCE_BATCH_MILLISECONDS,
   BACKGROUND_INFERENCE_INPUT_LIMIT,
   BackgroundInferenceAdmission,
   BackgroundInferenceDeferred,
@@ -108,6 +109,34 @@ interface WorkerMemo {
   count?: number;
 }
 
+/**
+ * Inputs per inference request, shared by every lane of one worker because request speed belongs to the machine.
+ * An overrun halves it; each checkpointed turn restores one input, so a slow machine converges on a size that
+ * finishes without a child kill every other turn.
+ */
+interface CodeGraphEmbeddingPacing {
+  batchSize: number;
+}
+const shrinkPacing = (pacing: CodeGraphEmbeddingPacing) => {
+  pacing.batchSize = Math.max(1, Math.floor(pacing.batchSize / 2));
+};
+const growPacing = (pacing: CodeGraphEmbeddingPacing) => {
+  pacing.batchSize = Math.min(BACKGROUND_INFERENCE_INPUT_LIMIT, pacing.batchSize + 1);
+};
+
+/** The child watchdog or the request deadline ended a request: the worker transport reports a timeout, exit or crash. */
+export function isCodeGraphEmbeddingRequestOverrun(error: unknown): boolean {
+  const cause = typeof error === 'object' && error !== null && 'cause' in error ? error.cause : undefined;
+  return (
+    typeof cause === 'object' &&
+    cause !== null &&
+    '_tag' in cause &&
+    cause._tag === 'LocalModelWorkerTransportError' &&
+    'reason' in cause &&
+    (cause.reason === 'timeout' || cause.reason === 'exit' || cause.reason === 'crash')
+  );
+}
+
 /** A single bounded lane turn; inference is outside every structural publication gate. */
 const processCodeGraphEmbeddingWorkerUnit = Effect.fn('codeGraph.embeddingWorkerUnit')(function* (input: {
   readonly home: string;
@@ -115,6 +144,7 @@ const processCodeGraphEmbeddingWorkerUnit = Effect.fn('codeGraph.embeddingWorker
   readonly lane: CodeGraphEmbeddingDemandLane;
   readonly owner: CodeGraphEmbeddingDemandOwner;
   readonly memo?: WorkerMemo;
+  readonly pacing?: CodeGraphEmbeddingPacing;
   readonly afterAttachment?: Effect.Effect<void, unknown>;
   readonly onClaim?: Effect.Effect<void, unknown>;
   readonly afterCheckpoint?: Effect.Effect<void, unknown>;
@@ -128,6 +158,10 @@ const processCodeGraphEmbeddingWorkerUnit = Effect.fn('codeGraph.embeddingWorker
   const path = yield* Path.Path;
   const crypto = yield* SecureRandom.SecureRandom;
   const {home, layout, lane, owner} = input;
+  const turnStartedAt = yield* Clock.currentTimeMillis;
+  const pacing = input.pacing ?? {batchSize: BACKGROUND_INFERENCE_INPUT_LIMIT};
+  // Shrinking can still help only while the batch is above one input.
+  const retriableOverrun = (error: unknown) => pacing.batchSize > 1 && isCodeGraphEmbeddingRequestOverrun(error);
   const capacity = yield* makeCodeGraphVectorRetirementCapacityProtector({
     databasePath: layout.databasePath,
     threadnoteHome: home,
@@ -323,11 +357,13 @@ const processCodeGraphEmbeddingWorkerUnit = Effect.fn('codeGraph.embeddingWorker
           publication,
           abandonedOwnerToken,
           ownerToken: pinned.owner.token,
-          retainPublicationClaimOnFailure: isCodeGraphEmbeddingWorkerContention,
+          retainPublicationClaimOnFailure: error =>
+            isCodeGraphEmbeddingWorkerContention(error) || retriableOverrun(error),
           maximumSteps: WORKER_STEPS_PER_ADMISSION,
-          maximumInferenceSymbolsPerStep: BACKGROUND_INFERENCE_INPUT_LIMIT,
+          maximumInferenceSymbolsPerStep: pacing.batchSize,
           maximumRawSymbolsPerStep: WORKER_RAW_PAGE_SIZE,
-          inferenceBatchSize: BACKGROUND_INFERENCE_INPUT_LIMIT,
+          inferenceBatchSize: pacing.batchSize,
+          turnDeadlineMilliseconds: turnStartedAt + BACKGROUND_INFERENCE_BATCH_MILLISECONDS,
           embeddingContextPoolSize: 1,
           lockWaitTimeoutMilliseconds: 0,
           symbols: {
@@ -360,6 +396,7 @@ const processCodeGraphEmbeddingWorkerUnit = Effect.fn('codeGraph.embeddingWorker
       return {state: 'ready' as const};
     }
     if (result.state === 'checkpointed') {
+      growPacing(pacing);
       yield* acknowledge({kind: 'checkpoint'});
       yield* input.afterCheckpoint ?? Effect.void;
       return {state: 'checkpointed' as const};
@@ -383,7 +420,9 @@ const processCodeGraphEmbeddingWorkerUnit = Effect.fn('codeGraph.embeddingWorker
       const superseded = tag === 'CodeGraphEmbeddingWorkerSuperseded' || tag === 'CodeGraphVectorPublicationSuperseded';
       const modelInvalidated = tag === 'CodeGraphEmbeddingWorkerModelInvalidated';
       const expired = tag === 'CodeGraphVectorOwnerExpired';
-      const contention = isCodeGraphEmbeddingWorkerContention(error);
+      const overrun = retriableOverrun(error);
+      if (overrun) shrinkPacing(pacing);
+      const contention = isCodeGraphEmbeddingWorkerContention(error) || overrun;
       return Effect.gen(function* () {
         const publicationModelChanged =
           tag === 'CodeGraphVectorPublicationSuperseded'
@@ -409,9 +448,11 @@ const processCodeGraphEmbeddingWorkerUnit = Effect.fn('codeGraph.embeddingWorker
               ? 'superseded'
               : expired
                 ? 'owner-expired'
-                : contention
-                  ? 'contention'
-                  : 'Embedding failed; inspect model installation and graph capacity, then retry.',
+                : overrun
+                  ? 'embedding-request-overrun'
+                  : contention
+                    ? 'contention'
+                    : 'Embedding failed; inspect model installation and graph capacity, then retry.',
           blocked: !contention && /DiskCapacity|ModelNotInstalled/.test(tag),
           retryAfterMilliseconds: contention || expired ? 1000 : undefined,
         }).pipe(
@@ -474,6 +515,7 @@ export const runCodeGraphEmbeddingWorker = Effect.fn('codeGraph.embeddingWorker'
   const receiptPath = codeGraphEmbeddingWorkerReceiptPath(path, canonicalHome);
   // Immutable snapshot counts and page-size hints only; no symbol/vector payloads.
   const memo = new Map<string, WorkerMemo>();
+  const pacing = {batchSize: BACKGROUND_INFERENCE_INPUT_LIMIT};
   return yield* withExclusiveFileLock(
     fs,
     codeGraphEmbeddingWorkerLockPath(path, canonicalHome),
@@ -545,6 +587,7 @@ export const runCodeGraphEmbeddingWorker = Effect.fn('codeGraph.embeddingWorker'
                   lane,
                   owner,
                   memo: state,
+                  pacing,
                   afterAttachment: options.afterAttachment,
                   onClaim: options.onClaim,
                   afterCheckpoint: options.afterCheckpoint,

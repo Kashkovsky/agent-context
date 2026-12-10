@@ -968,6 +968,41 @@ describe('spare capacity during sustained foreground work', () => {
       }).pipe(provideFixtureLayer(platform)),
   );
 
+  effectIt.effect('samples spare CPU once per admitted turn, however many requests the turn executes', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* TestClock.adjust(BACKGROUND_INFERENCE_FOREGROUND_AGE_MILLISECONDS);
+      yield* f.admission.withForeground(
+        f.home,
+        Effect.gen(function* () {
+          yield* f.admission.runBatch(f.home, 'recall', Effect.die('too early'));
+          yield* f.write({...(yield* f.read()), foregroundBusySince: 0});
+          yield* TestClock.adjust(500);
+          const started = yield* Deferred.make<void>();
+          const turn = yield* f.admission
+            .runBatch(
+              f.home,
+              'recall',
+              Effect.gen(function* () {
+                const authority = yield* CurrentBackgroundBatchAuthority;
+                if (authority?.capacityMode !== 'spare-cpu-v2') return yield* Effect.die('missing capacity authority');
+                yield* Deferred.succeed(started, undefined);
+                const first = yield* f.admission.withExecution(authority, Effect.succeed('first'));
+                // The second request would sleep a fresh 500 ms sample on the test clock and never finish.
+                const second = yield* f.admission.withExecution(authority, Effect.succeed('second'));
+                return [first, second];
+              }),
+            )
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(started);
+          yield* TestClock.adjust(500);
+          expect(yield* Fiber.join(turn)).toEqual({state: 'completed', value: ['first', 'second']});
+        }),
+        {nativeFree: true},
+      );
+    }).pipe(provideFixtureLayer(platform)),
+  );
+
   for (const fault of [
     'none',
     'cpu-busy',
