@@ -36,8 +36,13 @@ export interface NativeTaskSupplementalPublicationRequest extends Omit<NativeTas
 const digest = (value: unknown) => sha256HexSync(stableJson(value));
 const source = Effect.fn('workflowTask.supplementalSource')(function* (
   checkout: string,
-  init: {head: string; tree: string; pr: Pr},
+  init: {phaseId: string; head: string; tree: string},
+  runtime: NativeTaskCycleRuntime,
 ) {
+  // The checkout stays on the local phase branch; the PR head branch on the remote may have another name.
+  const phaseBranch = Option.getOrUndefined(
+    EffectArray.findFirst(runtime.state.plan.phases, item => item.id === init.phaseId),
+  )?.branch;
   const git = (args: string[]) =>
     runCommandEffect('git', ['--no-optional-locks', '-C', checkout, ...args], {
       timeoutMs: 15_000,
@@ -47,7 +52,7 @@ const source = Effect.fn('workflowTask.supplementalSource')(function* (
   const head = EffectString.trim((yield* git(['rev-parse', '--verify', 'HEAD^{commit}'])).stdout);
   const tree = EffectString.trim((yield* git(['rev-parse', '--verify', 'HEAD^{tree}'])).stdout);
   const clean = (yield* git(['status', '--porcelain=v2', '-z', '--ignore-submodules=none'])).stdout.length === 0;
-  if (!clean || branch !== init.pr.branch || head !== init.head || tree !== init.tree)
+  if (!clean || !phaseBranch || branch !== phaseBranch || head !== init.head || tree !== init.tree)
     return yield* fail(
       'supplemental-source-drift',
       'Changed or dirty source requires the ordinary development cycle and fresh validation.',
@@ -126,7 +131,7 @@ export const runNativeTaskSupplementalPublication = (
             'supplemental-replay-conflict',
             'The attachment request differs from the immutable supplemental receipt.',
           );
-        yield* source(checkout, init);
+        yield* source(checkout, init, runtime);
         const observed = yield* verifyNativeWatchBoundPr(init.pr.url, {
           head: init.head,
           baseBranch: init.pr.baseBranch,
@@ -187,7 +192,7 @@ export const runNativeTaskSupplementalPublication = (
         authority: request.userAuthority,
         taskRefDigest: digest(request.taskRef),
       };
-      yield* source(checkout, initialization);
+      yield* source(checkout, initialization, runtime);
       const observed = yield* verifyNativeWatchBoundPr(bound.pr.url, {
         head: initialization.head,
         baseBranch: bound.pr.baseBranch,
@@ -202,7 +207,7 @@ export const runNativeTaskSupplementalPublication = (
           const current = yield* readNativeWorkflowState(config, request.runId);
           if (!current?.state.cycle || current.revision !== stored.revision)
             return yield* fail('state-conflict', 'The native task changed during supplemental provider verification.');
-          const exactSource = yield* source(checkout, initialization);
+          const exactSource = yield* source(checkout, initialization, runtime);
           let updated = yield* Effect.try({
             try: () => initializeNativeCycleSupplementalPublication(current.state.cycle!, initialization, exactSource),
             catch: nativeWorkflowError,
@@ -261,7 +266,7 @@ export const runNativeTaskSupplementalPublication = (
     )
       return yield* fail('stale-supplemental-ref', 'Reload the current supplemental publication reference.');
 
-    if (!historical) yield* source(checkout, init);
+    if (!historical) yield* source(checkout, init, runtime);
 
     const identity = EffectString.slice(0, 48)(sha256HexSync(`${request.runId}\n${publication.publicationId}`));
     const watchId = `sup-${identity}`;
@@ -392,7 +397,7 @@ export const runNativeTaskSupplementalPublication = (
           if (after?.revision !== watch.revision)
             return yield* fail('supplemental-watch-conflict', 'The supplemental watch changed during completion.');
         }
-        const exactSource = yield* source(checkout, init);
+        const exactSource = yield* source(checkout, init, runtime);
         let updated = current.state.cycle;
         for (const event of events) {
           const currentPublication = Option.getOrUndefined(

@@ -937,7 +937,6 @@ function validateSupplementalInitialization(
     init.validationDigest !== supplementalDigest(phase.validation) ||
     init.localReceiptDigest !== supplementalDigest(phase.delivery) ||
     init.pr.headSha !== init.head ||
-    init.pr.branch !== definition.branch ||
     !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*$/u.test(init.pr.url) ||
     (definition.baseBranch !== init.pr.baseBranch &&
       definition.baseBranch !== init.pr.baseRefBinding?.ref &&

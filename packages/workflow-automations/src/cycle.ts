@@ -541,13 +541,7 @@ export function decodeNativeCycleState(value: unknown): NativeCycleState {
         )
       )
         err('PR delivery lacks commit evidence.');
-      if (
-        !pr ||
-        !/^https:\/\//u.test(pr.url) ||
-        pr.headSha !== r.delivery.headSha ||
-        pr.branch !== p.branch ||
-        !matchesPRBase(p.baseBranch, pr)
-      )
+      if (!pr || !/^https:\/\//u.test(pr.url) || pr.headSha !== r.delivery.headSha || !matchesPRBase(p.baseBranch, pr))
         err('PR receipt does not match plan metadata.');
       if (
         pr.state === 'open' &&
@@ -886,13 +880,7 @@ export function recordNativeCycleDelivery(value: NativeCycleState, idValue: stri
       )
     )
       err('PR delivery requires verified commit evidence.');
-    if (
-      !pr ||
-      !/^https:\/\//u.test(pr.url) ||
-      pr.headSha !== d.headSha ||
-      pr.branch !== p.branch ||
-      !matchesPRBase(p.baseBranch, pr)
-    )
+    if (!pr || !/^https:\/\//u.test(pr.url) || pr.headSha !== d.headSha || !matchesPRBase(p.baseBranch, pr))
       err('PR receipt does not match delivery metadata.');
     if (pr.state === 'open') {
       const w = d.watch;

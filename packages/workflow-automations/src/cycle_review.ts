@@ -421,23 +421,44 @@ const safePath = (value: string) =>
 export const nativeCycleOrchestratorLane = 'orchestrator';
 export const nativeCycleCorrectnessLane = 'correctness';
 
+/** Orchestrator or same-label self review is a recorded invalid attempt, not malformed input. */
+const reviewerViolation = (snapshot: NativeCycleSnapshot, review: NativeCycleReview) =>
+  review.selected.includes(nativeCycleOrchestratorLane) ||
+  EffectArray.some(review.lanes, lane => lane.name === nativeCycleOrchestratorLane) ||
+  (snapshot.version === 3 &&
+    (review.selected.includes('self') || EffectArray.some(review.lanes, lane => lane.name === 'self')));
+
+const requireReviewLanes = (review: NativeCycleReview) => {
+  if (!review.selected.includes(nativeCycleCorrectnessLane))
+    fail('Select the required correctness review lane and include its complete report.');
+  if (!review.selected.includes('simplicity'))
+    fail('Select the required simplicity review lane and include its complete report.');
+};
+
+/**
+ * Check the report shape and required lanes without source or history. A failure here is malformed input, not a
+ * review attempt. A reviewer violation passes, so that validation records it as an invalid attempt.
+ */
+export function checkNativeCycleReviewInput(snapshot: NativeCycleSnapshot, input: unknown): NativeCycleReview {
+  const review = decodeNativeCycleReview(input);
+  if (!reviewerViolation(snapshot, review)) requireReviewLanes(review);
+  return review;
+}
+
 export function validateNativeCycleReview(
   snapshot: NativeCycleSnapshot,
   input: unknown,
   previous?: NativeCycleAcceptedReview,
   findingBasis?: NativeCycleAcceptedReview | null,
 ) {
-  const review = decodeNativeCycleReview(input);
+  const review = checkNativeCycleReviewInput(snapshot, input);
   // A missing required lane is reported before any source or history mismatch.
   if (
     review.selected.includes(nativeCycleOrchestratorLane) ||
     EffectArray.some(review.lanes, lane => lane.name === nativeCycleOrchestratorLane)
   )
     fail('The orchestrator must not review source. Use independent correctness and simplicity review lanes.');
-  if (!review.selected.includes(nativeCycleCorrectnessLane))
-    fail('Select the required correctness review lane and include its complete report.');
-  if (!review.selected.includes('simplicity'))
-    fail('Select the required simplicity review lane and include its complete report.');
+  requireReviewLanes(review);
   if (
     snapshot.version === 3 &&
     (review.selected.includes('self') || EffectArray.some(review.lanes, lane => lane.name === 'self'))
