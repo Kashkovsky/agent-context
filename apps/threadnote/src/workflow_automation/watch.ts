@@ -956,6 +956,7 @@ const runNativeWatchCommand = Effect.fn('workflowWatch.run')(function* (
           return yield* fail('collector-starting', 'This collector startup is still owned.');
         if (state.prState !== 'open') {
           const saved = yield* writeNativeWatch(config, {...envelope, state}, existing?.revision ?? null);
+          yield* releaseDroppedClaim(existing?.envelope, saved.envelope);
           return {
             stored: saved,
             token: null,
