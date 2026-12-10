@@ -962,7 +962,7 @@ describe('native authoring documents', () => {
         {featureId: 'cache-refresh', project: 'threadnote'},
         compactSource,
       ),
-    ).toThrow('affectedPaths: Expected a value with a length between 1 and 16');
+    ).toThrow('affectedPaths: Expected a value with a length of at most 16');
   });
 
   it('returns the exact planning decision for ineligible compact intent without constructing a plan', () => {
