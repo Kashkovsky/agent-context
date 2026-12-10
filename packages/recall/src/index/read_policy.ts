@@ -17,6 +17,7 @@ import type {SqlError} from 'effect/sql/SqlError';
 import type {RecallEligibilityPolicy} from '../eligibility.js';
 import type {RecallCandidate} from '../rank.js';
 import {makeRecallLexicalTermCache, type RecallLexicalTermCache} from '../tokenize.js';
+import {recallUriScopePredicate} from './scope.js';
 
 // This private marker permits candidate selection, never returning an authorized result.
 const pendingExternalAuthorization = Symbol('recall.pendingExternalAuthorization');
@@ -254,4 +255,32 @@ const resolveNegativeHintDatabasePath = Effect.fn('recall.resolveNegativeHintDat
       return (yield* fs.exists(databasePath)) ? databasePath : undefined;
     }),
   );
+});
+
+/**
+ * Find an earlier selection that differs from this one only by URI scopes, when this one is global. The two reads
+ * are equal when no indexed document lies outside the earlier scopes: they select from the same documents with the
+ * same statistics. The SQL scope test is not wider than the in-memory one, so an unclear case runs the query.
+ */
+export const coveringScopedRecallSelection = Effect.fn('recall.coveringScopedSelection')(function* (
+  sql: SqlClient.SqlClient,
+  selections: readonly {readonly allowedUriScopes?: readonly string[]}[],
+  index: number,
+) {
+  const selection = selections[index];
+  if (selection === undefined || (selection.allowedUriScopes?.length ?? 0) > 0) return undefined;
+  const comparable = (value: (typeof selections)[number]) =>
+    JSON.stringify({...value, allowedUriScopes: undefined, onQueryDiagnostics: undefined});
+  const target = comparable(selection);
+  for (let earlier = 0; earlier < index; earlier += 1) {
+    const candidate = selections[earlier];
+    if (!candidate.allowedUriScopes?.length || comparable(candidate) !== target) continue;
+    const scope = recallUriScopePredicate('d', candidate.allowedUriScopes);
+    const rows = yield* sql.unsafe<{readonly outside: number}>(
+      `SELECT EXISTS(SELECT 1 FROM documents AS d WHERE (${scope.sql}) IS NOT 1) AS outside`,
+      [...scope.params],
+    );
+    if (rows[0]?.outside === 0) return earlier;
+  }
+  return undefined;
 });
