@@ -15,13 +15,65 @@ export function typeScriptDeclarationArity(compiler: typeof ts, node: ts.Node): 
   ) {
     return node.parameters.length;
   }
-  if (
-    compiler.isVariableDeclaration(node) &&
+  if (isFunctionValuedDeclaration(compiler, node)) return node.initializer.parameters.length;
+  return undefined;
+}
+
+/** A variable or class property whose initializer is an arrow function or function expression. */
+export function isFunctionValuedDeclaration(
+  compiler: typeof ts,
+  node: ts.Node,
+): node is (ts.VariableDeclaration | ts.PropertyDeclaration) & {
+  readonly initializer: ts.ArrowFunction | ts.FunctionExpression;
+} {
+  return (
+    (compiler.isVariableDeclaration(node) || compiler.isPropertyDeclaration(node)) &&
     node.initializer !== undefined &&
     (compiler.isArrowFunction(node.initializer) || compiler.isFunctionExpression(node.initializer))
-  ) {
-    return node.initializer.parameters.length;
+  );
+}
+
+export type TypeScriptMemberSide = 'instance' | 'static';
+
+/**
+ * The class declaration and member side that `this` denotes at `node`. Arrow functions keep the enclosing binding; any
+ * other function, a computed member name or a decorator binds `this` elsewhere.
+ */
+export function thisBinding(
+  compiler: typeof ts,
+  node: ts.Node,
+): {readonly classNode: ts.ClassDeclaration; readonly side: TypeScriptMemberSide} | undefined {
+  for (let current = node.parent; current && !compiler.isSourceFile(current); current = current.parent) {
+    if (compiler.isArrowFunction(current)) continue;
+    if (compiler.isComputedPropertyName(current) || compiler.isDecorator(current)) return undefined;
+    const side = classMemberSide(compiler, current);
+    if (side !== undefined)
+      return compiler.isClassDeclaration(current.parent) ? {classNode: current.parent, side} : undefined;
+    if (
+      compiler.isFunctionLikeDeclaration(current) ||
+      compiler.isClassDeclaration(current) ||
+      compiler.isClassExpression(current)
+    )
+      return undefined;
   }
+  return undefined;
+}
+
+/** The side of a direct class member (method, accessor, constructor, property or static block), if it is one. */
+export function classMemberSide(compiler: typeof ts, node: ts.Node): TypeScriptMemberSide | undefined {
+  if (!node.parent || !(compiler.isClassDeclaration(node.parent) || compiler.isClassExpression(node.parent)))
+    return undefined;
+  if (compiler.isClassStaticBlockDeclaration(node)) return 'static';
+  if (compiler.isConstructorDeclaration(node)) return 'instance';
+  if (
+    compiler.isMethodDeclaration(node) ||
+    compiler.isGetAccessorDeclaration(node) ||
+    compiler.isSetAccessorDeclaration(node) ||
+    compiler.isPropertyDeclaration(node)
+  )
+    return hasModifier(compiler, node, compiler.ModifierFlags.Static, compiler.SyntaxKind.StaticKeyword)
+      ? 'static'
+      : 'instance';
   return undefined;
 }
 
@@ -35,11 +87,7 @@ export function isTypeScriptCallableImplementation(compiler: typeof ts, node: ts
   ) {
     return node.body !== undefined;
   }
-  return (
-    compiler.isVariableDeclaration(node) &&
-    node.initializer !== undefined &&
-    (compiler.isArrowFunction(node.initializer) || compiler.isFunctionExpression(node.initializer))
-  );
+  return isFunctionValuedDeclaration(compiler, node);
 }
 
 export function declarationKind(compiler: typeof ts, node: ts.Node): string {
@@ -51,15 +99,15 @@ export function declarationKind(compiler: typeof ts, node: ts.Node): string {
 }
 
 export function hasExportModifier(compiler: typeof ts, node: ts.Node): boolean {
-  if ('modifierFlags' in node && typeof node.modifierFlags === 'number')
-    return (node.modifierFlags & compiler.ModifierFlags.Export) !== 0;
+  return hasModifier(compiler, node, compiler.ModifierFlags.Export, compiler.SyntaxKind.ExportKeyword);
+}
+
+function hasModifier(compiler: typeof ts, node: ts.Node, flag: ts.ModifierFlags, keyword: ts.SyntaxKind): boolean {
+  if ('modifierFlags' in node && typeof node.modifierFlags === 'number') return (node.modifierFlags & flag) !== 0;
   return (
     'modifiers' in node &&
     EffectArray.isArray(node.modifiers) &&
-    EffectArray.some(
-      node.modifiers,
-      modifier => Predicate.isObject(modifier) && modifier.kind === compiler.SyntaxKind.ExportKeyword,
-    )
+    EffectArray.some(node.modifiers, modifier => Predicate.isObject(modifier) && modifier.kind === keyword)
   );
 }
 
@@ -271,6 +319,17 @@ export function parseLocallyBoundTarget(value: string): string | undefined {
 
 export function typescriptNameKey(path: string, name: string): string {
   return `typescript:path:${encodeURIComponent(path)}:name:${encodeURIComponent(name)}`;
+}
+
+/** A key that only direct members of a class declaration carry, so `this.name` never matches nested or merged names. */
+export function typescriptMemberKey(
+  path: string,
+  side: TypeScriptMemberSide,
+  qualifiedName: string,
+  discriminator?: 'implementation',
+): string {
+  const key = `typescript:path:${encodeURIComponent(path)}:member:${side}:${encodeURIComponent(qualifiedName)}`;
+  return discriminator === undefined ? key : `${key}:${discriminator}`;
 }
 
 export function typescriptQualifiedKey(path: string, qualifiedName: string): string {
