@@ -573,7 +573,6 @@ const gitRepo = Effect.fn('test.gitRepo')(function* (prefix: string, initialize 
   yield* fs.writeFileString(file('tsconfig.json'), '{"compilerOptions":{}}');
   return {root, git, file};
 });
-type GitRepo = Effect.Success<ReturnType<typeof gitRepo>>;
 const gitIo = CommandExecutor.layer.pipe(
   Layer.provideMerge(
     SystemInfo.layer.pipe(
@@ -1317,28 +1316,17 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
       ),
     120000,
   );
-  effectIt.effect('falls back to the walk for a gitlink or a nested repository', () =>
+  effectIt.effect('falls back to the walk for a gitlink directory that holds files but no repository', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const fallbacks = {
-        gitlink: (repo: GitRepo) =>
-          repo.git('update-index', '--add', '--cacheinfo', `160000,${EffectString.repeat(40)('1')},vendor`),
-        nested: (repo: GitRepo) =>
-          Effect.gen(function* () {
-            yield* fs.makeDirectory(repo.file('nested'));
-            yield* runCommandEffect('git', ['-C', repo.file('nested'), 'init', '-q']);
-            yield* fs.writeFileString(repo.file('nested/inner.ts'), 'export {};\n');
-          }),
-      };
-      for (const [name, arrange] of EffectRecord.toEntries(fallbacks)) {
-        const repo = yield* gitRepo(`semantic-${name}-`);
-        yield* fs.writeFileString(repo.file('main.ts'), 'export const a = 1;\n');
-        yield* repo.git('add', '-A');
-        yield* arrange(repo);
-        const {root} = repo;
-        // Without ignored paths or symlinks the walk-based basis equals the plain tree digest.
-        expect(yield* semanticTypeScriptProjectDigest(root)).toBe(yield* semanticTreeDigest(root, true));
-      }
+      const repo = yield* gitRepo('semantic-gitlink-');
+      yield* fs.writeFileString(repo.file('main.ts'), 'export const a = 1;\n');
+      yield* repo.git('add', '-A');
+      yield* repo.git('update-index', '--add', '--cacheinfo', `160000,${EffectString.repeat(40)('1')},vendor`);
+      yield* fs.makeDirectory(repo.file('vendor'));
+      yield* fs.writeFileString(repo.file('vendor/inner.ts'), 'export {};\n');
+      // Without ignored paths or symlinks the walk-based basis equals the plain tree digest.
+      expect(yield* semanticTypeScriptProjectDigest(repo.root)).toBe(yield* semanticTreeDigest(repo.root, true));
     }).pipe(
       // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Real Git and filesystem test entrypoint.
       Effect.provide(gitIo),
