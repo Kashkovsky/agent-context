@@ -132,6 +132,19 @@ describe('portable plan admission', () => {
       expect(change).toThrow();
   });
 
+  it('verifies the provenance intent only under the recorded policy', () => {
+    const provenance = (intentHash: string, intentPolicyVersion?: 3) => ({
+      ...payload,
+      provenance: {...payload.provenance, intentHash, ...(intentPolicyVersion ? {intentPolicyVersion} : {})},
+    });
+    expect(nativeSpecIntentDigest(plan, 3)).not.toBe(nativeSpecIntentDigest(plan, 2));
+    expect(decodePortablePlanPayload(provenance(nativeSpecIntentDigest(plan, 3), 3)).plan).toEqual(plan);
+    for (const change of [provenance(nativeSpecIntentDigest(plan, 3)), provenance(nativeSpecIntentDigest(plan, 2), 3)])
+      expect(() => decodePortablePlanPayload(change)).toThrowError(
+        expect.objectContaining({code: 'portable-plan-conflict'}),
+      );
+  });
+
   it('rejects oversized pages without inspecting their content', () => {
     expect(() =>
       decodePortablePlanPages(
@@ -254,9 +267,9 @@ describe('portable plan admission', () => {
         trust: 'approved',
         authority: 'user_approved',
       },
-      'Share only reviewed decisions.',
+      'Share only reviewed decisions. The trailer opens with <!-- threadnote-authoring:v1 here.',
     );
-    expect(portableEvidenceBody({uri, memoryId: 'tn_handoff_policy', revision: h(body)}, body, 'project')).toBe(
+    expect(portableEvidenceBody({uri, memoryId: 'tn_handoff_policy', revision: h(body)}, body, 'project')).toContain(
       'Share only reviewed decisions.',
     );
   });
@@ -324,6 +337,8 @@ effectIt.effect.each([
       yield* setGitIdentity(recipient.repo);
       const donorConfig = {
         ...donor.config,
+        // One direction shares a standard-policy plan, whose intent omits phase paths.
+        workflowPolicyDefault: direction.fullEvidence ? ('strict' as const) : ('standard' as const),
         user: 'donor',
         account: 'donor-account',
         agentContextHome: donor.home,
@@ -540,6 +555,12 @@ effectIt.effect.each([
         }),
       );
       expect(readySpec.status).toBe('ready');
+      const citedSpecRoot = yield* Schema.decodeUnknownEffect(Schema.Struct({uri: Schema.String}))(readySpec.root);
+      // A plan may cite its own linked specification root as evidence; the share carries it through `spec`.
+      yield* fs.writeFileString(
+        planFile,
+        stableJson({...planBusiness, context: {...context, evidenceRefs: [...evidenceRefs, citedSpecRoot.uri]}}),
+      );
       const draftPlan = yield* decodeAuthor(
         'draft plan',
         yield* donorAuthor({
@@ -561,6 +582,18 @@ effectIt.effect.each([
         }),
       );
       expect(readyPlan.status).toBe('ready');
+      if (!direction.fullEvidence) {
+        const planRootRef = yield* Schema.decodeUnknownEffect(Schema.Struct({uri: Schema.String}))(readyPlan.root);
+        const authoringEvidenceFile = path.join(donor.root, 'plan-cites-authoring.json');
+        yield* fs.writeFileString(
+          authoringEvidenceFile,
+          stableJson({...planBusiness, context: {...context, evidenceRefs: [planRootRef.uri]}}),
+        );
+        const refused = yield* Effect.flip(
+          donorAuthor({command: 'save', authoringRef: readyPlan.authoringRef, contentFile: authoringEvidenceFile}),
+        );
+        expect(refused).toMatchObject({code: 'invalid-content'});
+      }
       // A commit that leaves every cited file unchanged moves HEAD but is not source drift.
       yield* fs.writeFileString(path.join(donor.repo, 'notes.md'), 'Unrelated donor note\n');
       yield* git(donor.repo, ['add', 'notes.md']);
@@ -655,7 +688,13 @@ effectIt.effect.each([
         authoringRef: readySpec.authoringRef,
         detail: 'document',
       });
-      expect(donorPlanRead).toMatchObject({root: readyPlan.root, status: 'ready', document: {context}});
+      expect(donorPlanRead).toMatchObject({
+        root: readyPlan.root,
+        status: 'ready',
+        document: {
+          context: {...context, evidenceRefs: [...evidenceRefs, expect.objectContaining({uri: citedSpecRoot.uri})]},
+        },
+      });
       expect(donorPlanRead).toMatchObject({document: {source: {head: expect.not.stringContaining(donorHead)}}});
       expect(donorSpecRead).toMatchObject({root: readySpec.root, status: 'ready', document: {context: specContext}});
       expect(

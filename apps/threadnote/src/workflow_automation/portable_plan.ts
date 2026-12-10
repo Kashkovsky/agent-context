@@ -8,6 +8,7 @@ import {Effect} from 'effect';
 import {formatMemoryDocument, parseMemoryDocument} from '@threadnote/memory/document';
 import {decodeNativeDocument} from '@threadnote/workflow-automations/documents';
 import {decodeAuthoringArtifact} from './authoring_artifacts.js';
+import {hasAuthoringTrailer} from './authoring_trailer.js';
 import type {ShareRuntime} from '../types.js';
 import {uriSegment} from '@threadnote/workspace/manifest';
 import {
@@ -30,6 +31,8 @@ import {
   canonicalAuthoringJson,
   nativeAuthoringDigest,
   nativeSpecIntentDigest,
+  NativeDerivedOwnershipPlanIntentPolicyVersion,
+  NativePlanIntentPolicyVersion,
   type NativeAuthoringDocument,
 } from '@threadnote/workflow-automations/authoring';
 
@@ -61,6 +64,8 @@ export const PortablePlanPayloadSchema = Schema.Struct({
     root: reference,
     documentHash: hash,
     intentHash: hash,
+    /** Absent means `NativePlanIntentPolicyVersion`, which keeps strict-run payloads unchanged. */
+    intentPolicyVersion: Schema.optionalKey(Schema.Literals([1, NativeDerivedOwnershipPlanIntentPolicyVersion])),
     review: Schema.Struct({
       outcome: Schema.Literal('accepted'),
       blockingIssueCount: Schema.Literal(0),
@@ -89,6 +94,27 @@ const PortablePlanRefSchema = Schema.Struct({
 });
 export type PortablePlanRef = typeof PortablePlanRefSchema.Type;
 
+/** undefined: not an authoring artifact; null: an authoring root or job, which no recipient can read. */
+export function authoringDocumentKind(body: string) {
+  if (!hasAuthoringTrailer(body)) return undefined;
+  try {
+    return decodeNativeDocument(decodeAuthoringArtifact(body + '\n', Schema.Unknown)).kind;
+  } catch {
+    return null;
+  }
+}
+
+/** The linked specification root travels through `spec`, so its exact pin is not separate evidence. */
+export function portableEvidenceRefs<A extends PortablePlanPayload['evidence'][number]['reference']>(
+  references: readonly A[],
+  plan: NativeAuthoringDocument,
+): readonly A[] {
+  const specRoot = plan.kind === 'plan' ? plan.spec?.root : undefined;
+  return specRoot
+    ? EffectArray.filter(references, reference => stableJson(reference) !== stableJson(specRoot))
+    : references;
+}
+
 /** Semantic handoff/preferences remain private even when a producer used a durable path. */
 export function portableEvidenceBody(
   reference: PortablePlanPayload['evidence'][number]['reference'],
@@ -104,14 +130,9 @@ export function portableEvidenceBody(
     record.metadata.status !== 'active'
   )
     throw fail('portable-plan-conflict', 'Required plan evidence changed identity or revision.');
-  let nativeKind: string | undefined;
-  if (pipe(record.body, EffectString.includes('<!-- threadnote-authoring:v1 '))) {
-    try {
-      nativeKind = decodeNativeDocument(decodeAuthoringArtifact(record.body + '\n', Schema.Unknown)).kind;
-    } catch {
-      throw fail('portable-plan-private', 'Malformed native authoring evidence cannot enter a shared plan.');
-    }
-  }
+  const nativeKind = authoringDocumentKind(record.body);
+  if (nativeKind === null)
+    throw fail('portable-plan-private', unshareableAuthoringMessage(`Evidence ${reference.uri}`));
   if (
     nativeKind === 'handoff' ||
     (record.metadata.visibility !== 'shared' &&
@@ -129,6 +150,10 @@ export function portableEvidenceBody(
     throw fail('portable-plan-private', 'Required evidence contains material that cannot be shared.');
   return record.body;
 }
+
+export const unshareableAuthoringMessage = (subject: string) =>
+  `${subject} is a workflow authoring artifact and cannot be shared. Remove it from context.evidenceRefs; ` +
+  'a linked specification already travels through spec.';
 
 const fail = (code: string, message: string) => WorkflowAutomationError.make({code, message});
 const MAX_PAYLOAD_BYTES = 1_250_000;
@@ -218,9 +243,10 @@ export function decodePortablePlanPayload(input: unknown): {
   if (plan.kind !== 'plan') throw fail('portable-plan-malformed', 'The shared plan has the wrong kind.');
   if (plan.project !== payload.project || nativeAuthoringDigest(plan) !== payload.plan.documentHash)
     throw fail('portable-plan-conflict', 'The shared plan project or document digest changed.');
+  const intentPolicy = payload.provenance.intentPolicyVersion ?? NativePlanIntentPolicyVersion;
   if (
     payload.provenance.documentHash !== payload.plan.documentHash ||
-    nativeSpecIntentDigest(plan, 2) !== payload.provenance.intentHash
+    nativeSpecIntentDigest(plan, intentPolicy) !== payload.provenance.intentHash
   )
     throw fail('portable-plan-conflict', 'The shared plan provenance differs from its document.');
   const spec = payload.spec ? decodeDocument(payload.spec.document, 'spec') : undefined;
@@ -250,7 +276,10 @@ export function decodePortablePlanPayload(input: unknown): {
       throw fail('portable-plan-private', 'Shared evidence contains material that cannot be published.');
   }
   const required = new Map<string, PortablePlanPayload['evidence'][number]['reference']>();
-  for (const reference of [...plan.context.evidenceRefs, ...(spec?.context.evidenceRefs ?? [])]) {
+  for (const reference of portableEvidenceRefs(
+    [...plan.context.evidenceRefs, ...(spec?.context.evidenceRefs ?? [])],
+    plan,
+  )) {
     const prior = required.get(reference.uri);
     if (prior && stableJson(prior) !== stableJson(reference))
       throw fail('portable-plan-conflict', 'The linked documents pin different revisions of one evidence URI.');
