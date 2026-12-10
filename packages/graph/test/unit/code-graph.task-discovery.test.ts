@@ -959,12 +959,11 @@ effectIt.layer(citationPlatformLayer)(it => {
                         });
                         expect(budget.remainingReads).toBeGreaterThanOrEqual(0);
                         expect(budget.remainingBytes).toBeGreaterThanOrEqual(0);
-                        expect(acquired.evidence.counters.metadataPostings).toBeLessThanOrEqual(
-                          TASK_COOCCURRENCE_ANCHOR_OWNERS,
-                        );
-                        expect(acquired.evidence.counters.bodyPostings).toBeLessThanOrEqual(
-                          TASK_COOCCURRENCE_ANCHOR_OWNERS,
-                        );
+                        // A self-contained snapshot reads ranked co-occurrence anchors; an overlay keeps the 128-row merged cursor.
+                        const postingBound =
+                          current.snapshot.baseSnapshotId === undefined ? TASK_COOCCURRENCE_ANCHOR_OWNERS : 128;
+                        expect(acquired.evidence.counters.metadataPostings).toBeLessThanOrEqual(postingBound);
+                        expect(acquired.evidence.counters.bodyPostings).toBeLessThanOrEqual(postingBound);
                         return acquired;
                       });
                     const ordinary = yield* store.searchSymbols(
