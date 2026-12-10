@@ -46,6 +46,7 @@ import {
   decodePortablePlanRef,
   encodePortablePlanPages,
   encodePortablePlanRef,
+  portablePlanRemoteIdentity,
   publishPortablePlanPayload,
   readPortablePlanPayload,
   portableEvidenceBody,
@@ -157,6 +158,13 @@ describe('portable plan admission', () => {
       expect(() => decodePortablePlanPages(remoteRoot, pages, {...scope, project: 'project'})).toThrowError(
         expect.objectContaining({code: 'portable-plan-scope'}),
       );
+  });
+
+  it('gives one remote identity to each spelling of the same share remote', () => {
+    const identity = portablePlanRemoteIdentity('git@GitHub.com:Owner/Share.git');
+    expect(identity).toBe('github.com/owner/share');
+    for (const spelling of ['https://github.com/Owner/Share', 'https://user:secret@github.com/Owner/Share.git/'])
+      expect(portablePlanRemoteIdentity(spelling)).toBe(identity);
   });
 
   it('rejects oversized pages without inspecting their content', () => {

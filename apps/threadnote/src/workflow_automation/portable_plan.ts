@@ -41,8 +41,12 @@ import {
 /** A shared plan is data. Its donor identifiers are never an execution capability. */
 const hash = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
 const scopeId = Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9._-]{0,127}$/u));
-/** Normalized share remote: the team identity that is the same on every machine. */
-const remoteId = Schema.String.check(Schema.isPattern(/^[^\s]{1,256}$/u));
+/**
+ * Normalized share remote: the team identity that is the same on every machine.
+ * Printable ASCII keeps the ref encodable; a normalized remote never keeps `@`,
+ * so an `@` means a malformed remote that could carry credentials into the ref.
+ */
+const remoteId = Schema.String.check(Schema.isPattern(/^[!-?A-~]{1,256}$/u));
 const reference = Schema.Struct({
   uri: Schema.String.check(Schema.isPattern(/^threadnote:\/\/[^\s]+$/u), Schema.isMaxLength(4096)),
   memoryId: Schema.String.check(Schema.isPattern(/^tn_[A-Za-z0-9_-]{1,128}$/u)),
@@ -530,8 +534,10 @@ const selectPortablePlanTeam = Effect.fn('workflowAutomation.selectPortablePlanT
     if ((yield* gitFileContent(team.config.worktree, 'HEAD', rootRelative)) !== undefined) holding.push(team);
   // A v1 label does not name a remote. Two different remotes that hold the same
   // root path are ambiguous, so fail closed instead of choosing one of them.
-  const remotes = new Set(EffectArray.map(holding, team => portablePlanRemoteIdentity(team.config.remote)));
-  if (decoded.version === 1 && remotes.size > 1)
+  if (
+    decoded.version === 1 &&
+    new Set(EffectArray.map(holding, team => portablePlanRemoteIdentity(team.config.remote))).size > 1
+  )
     return yield* fail('portable-plan-scope', 'More than one shared team holds this plan. Use a current reference.');
   return holding[0] ?? scoped[0];
 });
