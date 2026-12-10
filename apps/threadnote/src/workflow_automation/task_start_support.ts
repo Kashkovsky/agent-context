@@ -3,7 +3,7 @@ import * as EffectRecord from 'effect/Record';
 import {NativeCompactIntentSchema, type NativeCompactIntent} from '@threadnote/workflow-automations/authoring';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {stableJson} from '../workflow_memory/protocol.js';
-import {nativeNextCommand} from '@threadnote/workflow-automations/gates';
+import {nativeNext, nativeNextCommand} from '@threadnote/workflow-automations/gates';
 import {NativeBranchBindingsSchema, NativeTaskStartRequestSchema} from '@threadnote/workflow-automations/task';
 
 export const decodeStoredBindings = (value: unknown) =>
@@ -56,6 +56,40 @@ export const withConfirmArguments = <A extends object>(
     next,
   };
 };
+export const nativeCompactPlanReviewInstruction =
+  'Get an independent review of the plan document. Then call workflow_task_compact_confirm again with only review.documentHash, review.outcome and review.blockingIssueCount.';
+
+const blockerCode = (blocker: unknown) => (Predicate.isObject(blocker) && 'code' in blocker ? blocker.code : undefined);
+
+/**
+ * The compact confirm result when the saved plan is not ready. The review instruction and next command appear only
+ * when a readiness blocker is `review-required` and the saved document has a hash to review.
+ */
+export const nativeCompactAwaitingReview = (
+  scope: {readonly runId: string; readonly callerCwd: string},
+  intentHash: string,
+  saved: Readonly<Record<string, unknown>>,
+  confirmation: Record<string, unknown>,
+) => {
+  const blockers = EffectArray.isArray(saved.readinessBlockers) ? saved.readinessBlockers : [];
+  const reviewRequired = EffectArray.some(blockers, blocker => blockerCode(blocker) === 'review-required');
+  const documentHash = typeof saved.documentHash === 'string' ? saved.documentHash : undefined;
+  return {
+    status: 'awaiting-review' as const,
+    intentHash,
+    ...(reviewRequired && documentHash !== undefined
+      ? {
+          instruction: nativeCompactPlanReviewInstruction,
+          next: nativeNext.compactPlanReview(scope, intentHash, documentHash),
+        }
+      : {}),
+    root: saved.root,
+    blockers,
+    confirmation,
+    actorIdentity: 'caller-asserted; not independently verified by this local command boundary',
+  };
+};
+
 const compactIntentFields = NativeCompactIntentSchema.fields;
 const fieldShape = (field: string) =>
   field === 'eligibility'

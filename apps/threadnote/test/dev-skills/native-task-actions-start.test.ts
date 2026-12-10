@@ -3610,12 +3610,20 @@ describe('native task actions', () => {
           baseBranch: 'main',
         }),
       );
-      expect(approvedWithoutReview.status).toBe('awaiting-review');
+      const planReviewCall = {
+        tool: 'workflow_task_compact_confirm',
+        arguments: {
+          runId: 'native-run',
+          presentedIntentHash: expandedIntentHash,
+          review: {documentHash: expandedContent.documentHash},
+        },
+      };
+      expect(approvedWithoutReview).toMatchObject({status: 'awaiting-review', next: planReviewCall});
       const reviewState = yield* f.fs.readFileString(f.statePath());
       const awaitingReview = object(yield* readNativeTaskView(f.config, {runId: 'native-run', callerCwd: f.repo}));
       expect(awaitingReview).toMatchObject({
         status: 'blocked',
-        next: {action: 'compact-confirm'},
+        next: {action: 'compact-confirm', ...planReviewCall},
         authoring: {
           status: 'awaiting-review',
           intentHash: expandedIntentHash,
