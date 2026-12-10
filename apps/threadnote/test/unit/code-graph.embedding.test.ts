@@ -461,6 +461,22 @@ describe('native code graph vector generations', () => {
     );
     expect(selectGraphEmbeddingSymbols(symbols)).toHaveLength(20_001);
   });
+  it('keeps data-file keys out of the vector lane while keeping code symbols and data modules', () => {
+    const data = (id: string, language: string, kind: CodeGraphSymbol['kind']): CodeGraphSymbol => ({
+      ...symbol(id, id, ''),
+      exported: true,
+      language,
+      kind,
+    });
+    const selected = selectGraphEmbeddingSymbols([
+      data('theme-key', 'json', 'property'),
+      data('workflow-step', 'yaml', 'item'),
+      data('config-key', 'toml', 'property'),
+      data('theme-file', 'json', 'module'),
+      data('exported-constant', 'typescript', 'variable'),
+    ]);
+    expect(EffectArray.map(selected, item => item.id).sort()).toEqual(['exported-constant', 'theme-file']);
+  });
   effectIt.effect('reuses unchanged vectors, preserves sibling pointers, and serves semantic scores', () =>
     Effect.gen(function* () {
       const home = yield* Effect.promise(() => mkdtemp('threadnote-code-graph-vectors-'));

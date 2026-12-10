@@ -540,6 +540,29 @@ const EMBEDDING_SYMBOL_KINDS = [
   'type',
 ] as const;
 
+/**
+ * Keys and list items of data files (themes, manifests, workflows) outnumber code symbols in large repositories and
+ * rank near nothing in code search, so they stay lexical and never enter the vector lane.
+ */
+const EMBEDDING_DATA_LANGUAGES = ['ini', 'json', 'jsonc', 'toml', 'yaml'] as const;
+const EMBEDDING_DATA_KEY_KINDS = ['item', 'property'] as const;
+
+const embeddingSymbolEligibility = `(exported = 1 OR kind IN (${EffectArray.join(
+  EffectArray.map(EMBEDDING_SYMBOL_KINDS, () => '?'),
+  ', ',
+)})) AND NOT (language IN (${EffectArray.join(
+  EffectArray.map(EMBEDDING_DATA_LANGUAGES, () => '?'),
+  ', ',
+)}) AND kind IN (${EffectArray.join(
+  EffectArray.map(EMBEDDING_DATA_KEY_KINDS, () => '?'),
+  ', ',
+)}))`;
+const embeddingSymbolEligibilityParameters = [
+  ...EMBEDDING_SYMBOL_KINDS,
+  ...EMBEDDING_DATA_LANGUAGES,
+  ...EMBEDDING_DATA_KEY_KINDS,
+];
+
 const selectEmbeddingSymbolCount = Effect.fn('codeGraph.selectEmbeddingSymbolCount')(function* (snapshotId: string) {
   const sql = yield* SqlClient.SqlClient;
   yield* configureConnection(sql);
@@ -548,11 +571,8 @@ const selectEmbeddingSymbolCount = Effect.fn('codeGraph.selectEmbeddingSymbolCou
     `${effectiveSymbolsCte()}
      SELECT COUNT(*) AS count
      FROM effective_symbols
-     WHERE exported = 1 OR kind IN (${EffectArray.join(
-       EffectArray.map(EMBEDDING_SYMBOL_KINDS, () => '?'),
-       ', ',
-     )})`,
-    [...effectiveSnapshotParameters(snapshotId, baseSnapshotId), ...EMBEDDING_SYMBOL_KINDS],
+     WHERE ${embeddingSymbolEligibility}`,
+    [...effectiveSnapshotParameters(snapshotId, baseSnapshotId), ...embeddingSymbolEligibilityParameters],
   );
   return Number(rows[0]?.count ?? 0);
 });
@@ -565,16 +585,15 @@ const selectEmbeddingSymbolPage = Effect.fn('codeGraph.selectEmbeddingSymbolPage
   const sql = yield* SqlClient.SqlClient;
   yield* configureConnection(sql);
   const baseSnapshotId = yield* selectBaseSnapshotId(sql, snapshotId);
-  const eligibility = `exported = 1 OR kind IN (${EffectArray.join(
-    EffectArray.map(EMBEDDING_SYMBOL_KINDS, () => '?'),
-    ', ',
-  )})`;
-  const parameters = [...effectiveSnapshotParameters(snapshotId, baseSnapshotId), ...EMBEDDING_SYMBOL_KINDS];
+  const parameters = [
+    ...effectiveSnapshotParameters(snapshotId, baseSnapshotId),
+    ...embeddingSymbolEligibilityParameters,
+  ];
   const rows = cursor
     ? yield* sql.unsafe<SymbolRow>(
         `${effectiveSymbolsCte()}
          SELECT * FROM effective_symbols
-         WHERE (${eligibility})
+         WHERE ${embeddingSymbolEligibility}
            AND (path, qualified_name, id) > (?, ?, ?)
          ORDER BY path, qualified_name, id
          LIMIT ?`,
@@ -583,7 +602,7 @@ const selectEmbeddingSymbolPage = Effect.fn('codeGraph.selectEmbeddingSymbolPage
     : yield* sql.unsafe<SymbolRow>(
         `${effectiveSymbolsCte()}
          SELECT * FROM effective_symbols
-         WHERE ${eligibility}
+         WHERE ${embeddingSymbolEligibility}
          ORDER BY path, qualified_name, id
          LIMIT ?`,
         [...parameters, boundedPageLimit(limit)],
@@ -597,6 +616,8 @@ export {
   analysisSymbolAggregateFromRow,
   analysisEdgeAggregateFromRow,
   EMBEDDING_SYMBOL_KINDS,
+  EMBEDDING_DATA_LANGUAGES,
+  EMBEDDING_DATA_KEY_KINDS,
   AnalysisSymbolAggregateRow,
   selectAnalysisSummary,
   AnalysisEdgeAggregateRow,

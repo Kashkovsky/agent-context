@@ -308,7 +308,7 @@ export function isolatedLocalModelRuntimeLayer(
                     return yield* EmbeddingFailed.make({
                       cause: new Error('Background embedding input budget exceeded.'),
                       modelId: input.manifest.id,
-                      message: 'Background embedding requires one bounded input per admitted batch.',
+                      message: 'Background embedding input exceeds the admitted batch bound.',
                     });
                   }
                   const vectors: (readonly number[])[] = [];
@@ -1095,7 +1095,12 @@ function dispatchWorkerRequest(
         return yield* BackgroundInferenceDeferred.make({message: 'Background execution is unavailable.'});
       const authority = Schema.decodeUnknownOption(backgroundBatchAuthoritySchema)(request.payload.authority);
       const decoded = decodeEmbeddingRequest(request.payload.request);
-      if (Option.isNone(authority) || Option.isNone(decoded) || decoded.value.inputs.length !== 1)
+      if (
+        Option.isNone(authority) ||
+        Option.isNone(decoded) ||
+        decoded.value.inputs.length < 1 ||
+        decoded.value.inputs.length > BACKGROUND_INFERENCE_INPUT_LIMIT
+      )
         return yield* Effect.fail({_tag: 'WorkerProtocolInvalid'});
       if ((request.operation === 'embedManyCapacityV2') !== (authority.value.capacityMode === 'spare-cpu-v2'))
         return yield* Effect.fail({_tag: 'WorkerProtocolInvalid'});

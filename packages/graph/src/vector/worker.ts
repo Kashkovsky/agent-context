@@ -1,6 +1,10 @@
 import {SecureRandom} from 'effect/crypto';
 import {Clock, Effect, Exit, FileSystem, Path, Schema} from 'effect';
-import {BackgroundInferenceAdmission, BackgroundInferenceDeferred} from '@threadnote/inference/background/admission';
+import {
+  BACKGROUND_INFERENCE_INPUT_LIMIT,
+  BackgroundInferenceAdmission,
+  BackgroundInferenceDeferred,
+} from '@threadnote/inference/background/admission';
 import {
   BACKGROUND_WORKER_LOCK_STALE_MILLISECONDS,
   type BackgroundWorkerLifecycle,
@@ -93,12 +97,15 @@ export function isCodeGraphEmbeddingWorkerContention(error: unknown): boolean {
   );
 }
 
+/**
+ * One admission pays for CPU sampling, claim validation and leases, so it embeds several bounded inference batches.
+ * Each step commits on its own: a batch deadline loses at most the step in flight.
+ */
+const WORKER_STEPS_PER_ADMISSION = 4;
+const WORKER_RAW_PAGE_SIZE = 400;
+
 interface WorkerMemo {
   count?: number;
-  pageLimit: 1 | 400;
-  embedded: number;
-  reused: number;
-  generation?: string;
 }
 
 /** A single bounded lane turn; inference is outside every structural publication gate. */
@@ -317,10 +324,10 @@ const processCodeGraphEmbeddingWorkerUnit = Effect.fn('codeGraph.embeddingWorker
           abandonedOwnerToken,
           ownerToken: pinned.owner.token,
           retainPublicationClaimOnFailure: isCodeGraphEmbeddingWorkerContention,
-          maximumSteps: 1,
-          maximumInferenceSymbolsPerStep: 1,
-          maximumRawSymbolsPerStep: input.memo?.pageLimit ?? 1,
-          inferenceBatchSize: 1,
+          maximumSteps: WORKER_STEPS_PER_ADMISSION,
+          maximumInferenceSymbolsPerStep: BACKGROUND_INFERENCE_INPUT_LIMIT,
+          maximumRawSymbolsPerStep: WORKER_RAW_PAGE_SIZE,
+          inferenceBatchSize: BACKGROUND_INFERENCE_INPUT_LIMIT,
           embeddingContextPoolSize: 1,
           lockWaitTimeoutMilliseconds: 0,
           symbols: {
@@ -335,18 +342,18 @@ const processCodeGraphEmbeddingWorkerUnit = Effect.fn('codeGraph.embeddingWorker
                   )
                 : Effect.succeed(input.memo.count),
             loadPage: (cursor, limit) =>
-              read(store.loadEmbeddingSymbolPage(layout.databasePath, snapshot.id, cursor, Math.min(400, limit))),
+              read(
+                store.loadEmbeddingSymbolPage(
+                  layout.databasePath,
+                  snapshot.id,
+                  cursor,
+                  Math.min(WORKER_RAW_PAGE_SIZE, limit),
+                ),
+              ),
           },
         }),
       token => store.releaseSnapshotLease(layout.databasePath, token, {waitTimeoutMilliseconds: 0}).pipe(Effect.ignore),
     );
-    if (input.memo) {
-      const priorEmbedded = input.memo.generation === result.generation ? input.memo.embedded : 0;
-      input.memo.pageLimit = result.embedded > priorEmbedded ? 1 : 400;
-      input.memo.embedded = result.embedded;
-      input.memo.reused = result.reused;
-      input.memo.generation = result.generation;
-    }
     if (result.ready) {
       yield* input.afterAttachment ?? Effect.void;
       yield* acknowledge({kind: 'finish'});
@@ -529,7 +536,7 @@ export const runCodeGraphEmbeddingWorker = Effect.fn('codeGraph.embeddingWorker'
                 let state = memo.get(key);
                 if (!state) {
                   if (memo.size >= 64) memo.delete(memo.keys().next().value!);
-                  state = {pageLimit: 1, embedded: 0, reused: 0};
+                  state = {};
                   memo.set(key, state);
                 }
                 const result = yield* runCodeGraphEmbeddingWorkerUnit({

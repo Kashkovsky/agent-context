@@ -18,7 +18,8 @@ import {SystemInfo, type SystemCpuTimes} from '@threadnote/platform/system';
 
 export const BACKGROUND_INFERENCE_THREADS = 1;
 export const BACKGROUND_INFERENCE_ENV = 'THREADNOTE_BACKGROUND_INFERENCE';
-export const BACKGROUND_INFERENCE_INPUT_LIMIT = 1;
+/** Each request pays a fixed capacity sample, so callers batch inputs up to this bound. */
+export const BACKGROUND_INFERENCE_INPUT_LIMIT = 32;
 export const BACKGROUND_INFERENCE_REQUEST_MILLISECONDS = 10_000;
 export const BACKGROUND_INFERENCE_BATCH_MILLISECONDS = 15_000;
 export const BACKGROUND_INFERENCE_QUIET_MILLISECONDS = 1_000;
