@@ -1316,7 +1316,7 @@ export const runNativeTaskPrWatch = (
           ...(request.recoverWakeup === true ? {recoverWakeup: true} : {}),
         },
         undefined,
-        {adoptUnrecordedCollector: phase.delivery === undefined},
+        {deliveryUnrecorded: phase.delivery === undefined},
       );
       const readback = yield* readNativeWatch(config, watchId);
       if (

@@ -237,6 +237,7 @@ function attachNotification(
   wakeup: NativeWatchWakeup | undefined,
   now: number,
   recoverWakeup = false,
+  dropSettledAttempt = false,
 ): NativeWatchEnvelope {
   const consumer = state.consumer!;
   const previous = envelope.notification;
@@ -247,12 +248,12 @@ function attachNotification(
     previous.outbox &&
     previous.outbox.attempts > 0 &&
     !(previous.outbox.status === 'failed' && previous.outbox.error === 'host-session-owned');
-  if (rebind && previous?.target.host === 'codex' && previous.outbox && previous.outbox.attempts > 0)
+  if (rebind && !dropSettledAttempt && previous?.target.host === 'codex' && previous.outbox && previous.outbox.attempts > 0)
     throw fail(
       'wakeup-recovery-required',
       'Consume and acknowledge the original Codex notice, or explicitly recover its ambiguous attempt before rebinding.',
     );
-  if (rebind && retainedSessionAttempt)
+  if (rebind && !dropSettledAttempt && retainedSessionAttempt)
     throw fail(
       'wakeup-recovery-required',
       'Recover or finalize the original session host attempt before changing its owner or target.',
@@ -753,10 +754,10 @@ export const runNativeWatchCollector = Effect.fn('workflowWatch.collector')(func
 
 export interface NativeWatchRunOptions {
   /**
-   * `start` keeps a live collector of this same consumer instead of refusing it. Only for a caller that knows no
-   * delivery receipt names this watch: an interrupted start leaves such a collector.
+   * No delivery receipt names this watch, as after an interrupted `start`. A repeat `start` then keeps a live collector
+   * of this same consumer, and may drop a settled wake attempt so the watch can move to the current host.
    */
-  readonly adoptUnrecordedCollector?: boolean;
+  readonly deliveryUnrecorded?: boolean;
 }
 
 const runNativeWatchCommand = Effect.fn('workflowWatch.run')(function* (
@@ -907,13 +908,16 @@ const runNativeWatchCommand = Effect.fn('workflowWatch.run')(function* (
         const state = yield* from(() =>
           attachNativeWatchConsumer(envelope.state, {id: consumerId, wakeupId}, now, {takeover: request.takeover}),
         );
+        const unrecorded = request.command === 'start' && options.deliveryUnrecorded === true;
+        if (unrecorded && existing) yield* assertNoOwnedAttempt(existing.envelope);
         envelope = plainRenew
           ? envelope
-          : yield* from(() => attachNotification(envelope, state, request.wakeup, now, request.recoverWakeup));
+          : yield* from(() =>
+              attachNotification(envelope, state, request.wakeup, now, request.recoverWakeup, unrecorded),
+            );
         const collector = envelope.collector;
         if (collector && (yield* nativeWatchCollectorAlive(collector))) {
-          const adopt = options.adoptUnrecordedCollector === true && !envelope.stopRequested;
-          if (request.command !== 'renew' && !adopt)
+          if (request.command !== 'renew' && !(unrecorded && !envelope.stopRequested))
             return yield* fail('collector-busy', 'This watch already has a live collector; use its existing relay.');
           return {stored: yield* writeNativeWatch(config, {...envelope, state}, existing!.revision), token: null};
         }

@@ -3951,6 +3951,31 @@ describe('native task actions', () => {
       // The next host session repeats start: it adopts the live collector and records the delivery.
       const watchBytesBeforeRetry = yield* f.fs.readFileString(watchFile);
       const nextWakeup = {...wakeup, threadId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'};
+      // The collector already tried to wake the ended host; that attempt must not pin the unrecorded watch to it.
+      const orphaned = yield* readNativeWatch(f.config, watchId);
+      if (!orphaned?.envelope.notification) throw new Error('Expected the orphaned subscription.');
+      const notified = recordNativeWatchLifecycle(orphaned.envelope.state, 'watcher_error', 'fixture-event', now);
+      yield* writeNativeWatch(
+        f.config,
+        {
+          ...orphaned.envelope,
+          state: notified,
+          notification: {
+            ...orphaned.envelope.notification,
+            outbox: {
+              key: `${watchId}:1:1`,
+              first: 1,
+              last: 1,
+              createdAt: now,
+              attempts: 1,
+              nextAttemptAt: now,
+              status: 'failed',
+              error: 'host-delivery-ambiguous',
+            },
+          },
+        },
+        orphaned.revision,
+      );
       const retried = object(
         yield* runNativeTaskAction(f.config, {
           command: 'watch-pr',
@@ -3966,7 +3991,7 @@ describe('native task actions', () => {
       expect(retried).toMatchObject({status: 'watching', watchId, receipt: {watch: {state: 'active'}}});
       expect(spawnCalls).toBe(1);
       const adopted = yield* readNativeWatch(f.config, watchId);
-      expect(adopted?.envelope.notification?.target).toEqual(nextWakeup);
+      expect(adopted?.envelope.notification).toMatchObject({target: nextWakeup, outbox: null});
       expect(adopted?.envelope.collector).toMatchObject({status: 'running', pid: 77777});
       yield* f.fs.writeFileString(f.statePath(), runBytesBeforeStart);
       yield* f.fs.writeFileString(watchFile, watchBytesBeforeRetry);
