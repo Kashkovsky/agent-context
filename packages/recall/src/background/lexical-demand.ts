@@ -207,7 +207,7 @@ const update = <A>(
 /** Coalesce configuration, but fence completion against every later enqueue event. */
 export const requestRecallLexicalRefresh = Effect.fn('recall.requestLexicalRefresh')(function* (
   scope: RecallLexicalScope,
-  options: {readonly reconcile?: boolean} = {},
+  options: {readonly reconcile?: boolean; readonly coalesce?: boolean} = {},
 ) {
   const revision = yield* (yield* SecureRandom.SecureRandom).uuidV4();
   const sourceGeneration = yield* readCanonicalMutationGeneration(
@@ -220,6 +220,18 @@ export const requestRecallLexicalRefresh = Effect.fn('recall.requestLexicalRefre
   const selected = yield* update(scope, state => {
     const reconcile = (state.revision !== undefined && state.reconcile === true) || options.reconcile === true;
     const escalated = reconcile && state.reconcile !== true;
+    // A read repeats its stale observation until the index catches up, so a pending revision of this canonical
+    // generation already covers it. Rotating the revision would fence the worker's running pass out of
+    // completion, and each read during a long pass restarted it. A writer's one-shot request never coalesces.
+    if (
+      options.coalesce === true &&
+      state.revision !== undefined &&
+      state.failures < 8 &&
+      state.sourceGeneration === sourceGeneration &&
+      !escalated &&
+      scope.work === undefined
+    )
+      return {state, value: state.revision};
     return scope.work?.kind === 'synchronize' &&
       !reconcile &&
       !state.revision &&

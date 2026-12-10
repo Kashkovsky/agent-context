@@ -98,4 +98,64 @@ effectIt.layer(services)(it => {
           expect((yield* readRecallLexicalDemand(scope))?.revision).toBeUndefined();
         }).pipe(TestClock.withLive),
       );
+
+  it.effect('keeps one revision across same-generation requests so a running pass completes', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const store = yield* ResourceStore;
+      const home = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'lexical-demand-coalesce-'}));
+      const scope = {account: 'local', user: 'me', agentContextHome: home, includeInactive: false};
+      const location = {account: 'local', user: 'me', home};
+      const write = (id: number, body: string) =>
+        store.mutateChecked(
+          location,
+          [
+            {
+              type: 'write',
+              uri: `threadnote://user/me/memories/durable/${id}.md`,
+              content: `MEMORY\nkind: durable\nstatus: active\nmemory_id: tn_${id}\nsource_agent_client: test\ntimestamp: 2026-11-03T00:00:00.000Z\n\n${body}`,
+              options: {mode: 'upsert'},
+            },
+          ],
+          Effect.void,
+        );
+      yield* write(0, 'old');
+      yield* loadRecallIndexData(scope, {includeInactive: false, memoryIds: []});
+      yield* write(0, 'prepared');
+      yield* requestRecallLexicalRefresh(scope);
+      const original = yield* readRecallLexicalDemand(scope);
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const target = path.join(home, 'data', 'local', 'user', 'me', 'memories', 'durable', '0.md');
+      let calls = 0;
+      const observed = FileSystem.FileSystem.of({
+        ...fs,
+        realPath: filename => {
+          if (filename !== target || ++calls !== 1) return fs.realPath(filename);
+          return Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.andThen(fs.realPath(filename)),
+          );
+        },
+      });
+      const worker = yield* runRecallLexicalWorkerUnit(scope).pipe(
+        Effect.provideService(FileSystem.FileSystem, observed),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(entered).pipe(Effect.timeout('15 seconds'));
+      // Reads that find the index stale keep asking while the pass runs; no canonical write happened since.
+      for (let read = 0; read < 3; read++) yield* requestRecallLexicalRefresh(scope, {coalesce: true});
+      expect((yield* readRecallLexicalDemand(scope))?.revision).toBe(original?.revision);
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(worker)).toMatchObject({state: 'complete'});
+      expect((yield* readRecallLexicalDemand(scope))?.revision).toBeUndefined();
+
+      // A writer's request is one-shot and always rotates the pending revision.
+      yield* requestRecallLexicalRefresh(scope, {coalesce: true});
+      const queued = yield* readRecallLexicalDemand(scope);
+      yield* requestRecallLexicalRefresh(scope);
+      expect((yield* readRecallLexicalDemand(scope))?.revision).not.toBe(queued?.revision);
+    }).pipe(TestClock.withLive),
+  );
 });
