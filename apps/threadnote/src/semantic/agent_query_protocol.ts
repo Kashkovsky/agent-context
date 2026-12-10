@@ -3,7 +3,7 @@ import {Counter, Digest, Evidence, Observation, FileUri, Identifier, Position} f
 import {Continuation} from '@threadnote/semantic/views';
 import {SemanticLanguage, SemanticQuery} from './provider.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {LspFault, PreparationDiagnostic} from './lsp_transport.js';
+import {LspFault, PreparationDiagnostic, UntrackedContentNote} from './lsp_transport.js';
 
 const PathText = Schema.String.check(
   Schema.isMinLength(1),
@@ -100,6 +100,7 @@ export const SemanticReadinessProgress = Schema.Struct({
   initializationFailureCode: Schema.optionalKey(LspFault.fields.code),
   preparationFailureCode: Schema.optionalKey(LspFault.fields.code),
   preparationDiagnostic: Schema.optionalKey(PreparationDiagnostic),
+  untrackedContent: Schema.optionalKey(UntrackedContentNote),
 });
 export type SemanticReadinessProgress = typeof SemanticReadinessProgress.Type;
 export const SemanticReadinessResult = Schema.Union([
@@ -303,6 +304,7 @@ export const SemanticVerificationReply = Schema.Struct({
   mode: Schema.Union([Schema.Literals(['candidate', 'configuration']), SemanticVerificationPairMode]),
   digest: Digest,
   runtimeVersion: Schema.Boolean,
+  untracked: Schema.optionalKey(UntrackedContentNote),
 });
 /** A bounded project check refused the worktree; the value-free fault code replaces a bare process failure. */
 export const SemanticVerificationFaultReply = Schema.Struct({

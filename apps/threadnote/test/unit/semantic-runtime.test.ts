@@ -21,6 +21,7 @@ import {
   Schema,
   Semaphore,
   Stream,
+  Result,
 } from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect, it, vi} from 'vitest';
@@ -79,8 +80,10 @@ import {
   runWindowsProjectProbe,
   spawnLspWire,
   spawnSemanticProcess,
+  SemanticUntrackedContent,
   SemanticWireStartup,
   type LspWire,
+  type UntrackedContentNote,
   type WireStop,
 } from '../../src/semantic/lsp_transport.js';
 // Intercept only libraries opened in the panic fixture's scope, using the same native seam as provider-process tests.
@@ -3290,6 +3293,54 @@ effectIt.layer(verifierProcessLayer)(layerIt => {
         Effect.flip,
       );
       expect(failure).toMatchObject({_tag: 'LspFault', code: 'capacity'});
+    }),
+  );
+  layerIt.effect('passes the refusal diagnostic and the untracked-content note across the verifier boundary', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const system = yield* SystemInfo;
+      const root = yield* fs.makeTempDirectoryScoped({prefix: 'tn-verifier-note-'});
+      const verify = (reply: unknown) =>
+        Effect.gen(function* () {
+          const entrypoint = path.join(root, 'verifier.ts');
+          yield* fs.writeFileString(entrypoint, `console.log(${JSON.stringify(JSON.stringify(reply))});\n`);
+          const notes: UntrackedContentNote[] = [];
+          const result = yield* runSemanticSelectedVerification(
+            path.join(root, 'private-fixture.json'),
+            'typescript-native',
+            sha256HexSync('fixture'),
+            false,
+            true,
+          ).pipe(
+            Effect.provideService(SystemInfo, {
+              ...system,
+              executablePath: process.execPath,
+              developmentEntrypoint: entrypoint,
+            }),
+            Effect.provideService(SemanticUntrackedContent, note => {
+              notes.push(note);
+            }),
+            Effect.result,
+          );
+          return {result, notes};
+        });
+      const diagnostic = {reason: 'symlink-to-worktree-or-ancestor', relativePath: 'tools/loop'};
+      const refused = yield* verify({version: 1, provider: 'typescript-native', fault: 'prerequisite', diagnostic});
+      expect(refused.result).toMatchObject({failure: {code: 'prerequisite', preparationDiagnostic: diagnostic}});
+      const note = {count: 3, paths: ['tools/shared']};
+      const digest = sha256HexSync('basis');
+      const ready = yield* verify({
+        version: 1,
+        provider: 'typescript-native',
+        candidate: sha256HexSync('fixture'),
+        mode: 'configuration',
+        digest,
+        runtimeVersion: false,
+        untracked: note,
+      });
+      expect(Result.getOrUndefined(ready.result)).toBe(digest);
+      expect(ready.notes).toEqual([note]);
     }),
   );
 });

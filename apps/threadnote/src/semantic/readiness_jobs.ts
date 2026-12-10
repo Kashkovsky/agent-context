@@ -29,7 +29,9 @@ import {observationKey, type Observation} from '@threadnote/semantic/contracts';
 import {
   LspFault,
   runWindowsOwnedOutput,
+  SemanticUntrackedContent,
   SemanticWireStartup,
+  type UntrackedContentNote,
   windowsOwnedOutputCleanupReserve,
 } from './lsp_transport.js';
 import {SemanticSessionFault} from './provider.js';
@@ -104,6 +106,7 @@ export interface SemanticStartupControl {
   readonly cleanupUnknown: () => boolean;
   readonly initializationFailure?: (code: LspFault['code']) => void;
   readonly preparationFailure?: (fault: LspFault) => void;
+  readonly untrackedContent?: (note: UntrackedContentNote) => void;
 }
 /** A retained session owns the native callback; each authenticated attach binds its current startup observer. */
 export function makeSemanticStartupBinding(initial?: SemanticStartupControl) {
@@ -141,6 +144,7 @@ export function makeSemanticStartupBinding(initial?: SemanticStartupControl) {
         if (runtimePlatform === 'win32' && Schema.is(LspFault)(error)) control?.initializationFailure?.(error.code);
       }),
     cleanupUnknown: () => unknown || control?.cleanupUnknown() === true,
+    untrackedContent: (note: UntrackedContentNote) => control?.untrackedContent?.(note),
   };
 }
 interface Job {
@@ -428,6 +432,9 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
               },
               preparationFailure: fault => {
                 if (job.progress.stage === 'preparing-project') preparationFault ??= fault;
+              },
+              untrackedContent: note => {
+                if (!terminal(job)) job.progress = {...job.progress, untrackedContent: note};
               },
             };
             const work = Effect.gen(function* () {
@@ -720,11 +727,15 @@ export const runSemanticVerificationWorker = Effect.fn('semantic.verificationWor
   const configurationOnly = arguments_.includes('--configuration-only');
   const candidateDigest = sha256HexSync(JSON.stringify([id, candidate]));
   let configurationFault: LspFault | undefined;
+  let untracked: UntrackedContentNote | undefined;
   const configurationDigest = Effect.gen(function* () {
     const path = yield* Path.Path;
     const worktree = yield* path.fromFileUrl(new URL(bootstrap.worktree));
     return yield* id === 'typescript-native' ? semanticTypeScriptProjectDigest(worktree) : semanticTreeDigest(worktree);
   }).pipe(
+    Effect.provideService(SemanticUntrackedContent, note => {
+      untracked = note;
+    }),
     Effect.tapError(error =>
       Effect.sync(() => {
         if (Schema.is(LspFault)(error)) configurationFault = error;
@@ -781,6 +792,7 @@ export const runSemanticVerificationWorker = Effect.fn('semantic.verificationWor
       mode: pairMode ?? (configurationOnly ? 'configuration' : 'candidate'),
       digest,
       runtimeVersion,
+      untracked,
     }),
   );
 });
@@ -855,5 +867,6 @@ export const runSemanticSelectedVerification = Effect.fn('semantic.selectedVerif
     (!pairMode && !configurationOnly && reply.digest !== expected)
   )
     return yield* LspFault.make({code: 'rejected'});
+  if (reply.untracked !== undefined) (yield* SemanticUntrackedContent)?.(reply.untracked);
   return reply.digest;
 });

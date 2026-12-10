@@ -10,7 +10,13 @@ import {
 import {fromPromiseInterruptibleAwaiting} from '@threadnote/platform/errors';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {parse as parseJsonc, type ParseError} from 'jsonc-parser';
-import {LspFault, PreparationRelativePath, type ProjectPreparationDiagnostic} from './lsp_transport.js';
+import {
+  LspFault,
+  PreparationRelativePath,
+  SemanticUntrackedContent,
+  type ProjectPreparationDiagnostic,
+  type UntrackedContentNote,
+} from './lsp_transport.js';
 import {
   chargeBudget,
   digestLimits,
@@ -190,25 +196,25 @@ const projectConfigurationName = (name: string) => /^(?:tsconfig|jsconfig)(?:\..
  * - a target inside the root, outside `.git` and not Git-ignored is hashed on its own path: `covered:<path>`;
  * - a missing target is `missing`, so a later target changes this entry;
  * - a regular file outside the root or Git-ignored is hashed here on its content;
- * - a Git-ignored directory inside the root is recorded by path but not hashed, as every Git-ignored path.
+ * - a Git-ignored directory inside the root, or a directory outside it, is recorded by path but not hashed, as every
+ *   Git-ignored path; the link of an outside directory is added to `untracked` so readiness can say so.
  * The resolved path is part of the entry, so a change of an unhashed link along the way changes it too.
- * Other targets are refused with a bounded reason and the link's repository-relative path: a directory outside the
- * root (the root and its ancestors included), Git metadata anywhere, another file type, or an unreadable target.
+ * Other targets are refused with a bounded reason and the link's repository-relative path: the root or one of its
+ * ancestors (a cycle), Git metadata anywhere, another file type, or an unreadable target.
  */
 const symlinkTargetEntry = Effect.fn('semantic.symlinkTargetEntry')(function* (
   canonical: string,
   file: string,
   ignored: ReadonlySet<string> | undefined,
   budget: DigestBudget,
+  untracked: string[],
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const refuse = (reason: ProjectPreparationDiagnostic['reason']) => refusal(path, canonical, file, reason);
+  const relative = portableRelative(path, canonical, file);
   // A NUL cannot occur in a path, so this key never names a file entry.
-  const entry = (state: string): [string, string] => [
-    `\0symlink-target\0${portableRelative(path, canonical, file)}`,
-    state,
-  ];
+  const entry = (state: string): [string, string] => [`\0symlink-target\0${relative}`, state];
   const target = yield* fs.realPath(file).pipe(
     Effect.asSome,
     Effect.catchIf(
@@ -220,13 +226,18 @@ const symlinkTargetEntry = Effect.fn('semantic.symlinkTargetEntry')(function* (
   if (Option.isNone(target)) return entry('missing');
   // Git metadata outside the root, such as the main worktree's, is refused as well.
   if (EffectString.split(path.sep)(target.value).includes('.git')) return yield* refuse('symlink-into-git-metadata');
+  // The root or an ancestor would put the whole worktree, and the link, under the link: a cycle.
+  const up = path.relative(target.value, canonical);
+  if (up === '' || (!path.isAbsolute(up) && EffectString.split(path.sep)(up)[0] !== '..'))
+    return yield* refuse('symlink-to-worktree-or-ancestor');
   const inside = EffectString.startsWith(canonical + path.sep)(target.value);
   const targetRelative = portableRelative(path, canonical, target.value);
   if (inside && !ignoredPath(ignored, targetRelative)) return entry(`covered:${targetRelative}`);
   const info = yield* fs.stat(target.value).pipe(Effect.mapError(() => refuse('symlink-target-unreadable')));
   if (info.type === 'Directory') {
     if (inside) return entry(`ignored-directory:${targetRelative}`);
-    return yield* refuse('symlink-to-outside-directory');
+    untracked.push(relative);
+    return entry(`outside-directory:${target.value}`);
   }
   if (info.type !== 'File') return yield* refuse('symlink-to-unsupported-file-type');
   const size = Number(info.size);
@@ -312,8 +323,10 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
   sdk: boolean,
   rustSdkDriver?: RustSdkDriver,
   ignored?: ReadonlySet<string>,
-  /** Only the TypeScript project basis accepts contained symlinks; every other digest refuses all symlinks. */
-  options: {readonly symlinks: 'refuse' | 'contained'} = {symlinks: 'refuse'},
+  /** Only the TypeScript project basis accepts symlinks; every other digest refuses all symlinks. */
+  options: {readonly symlinks: 'refuse'} | {readonly symlinks: 'contained'; readonly untracked: string[]} = {
+    symlinks: 'refuse',
+  },
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -345,7 +358,7 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
           const link = yield* fs.readLink(file).pipe(Effect.option);
           if (Option.isSome(link)) {
             if (options.symlinks === 'refuse') return yield* LspFault.make({code: 'prerequisite'});
-            entries.push(yield* symlinkTargetEntry(canonical, file, ignored, budget));
+            entries.push(yield* symlinkTargetEntry(canonical, file, ignored, budget, options.untracked));
             // A symlinked project configuration keeps its refusal: validation requires a canonical path.
             if (projectConfiguration && projectConfigurationName(name)) yield* validateConfiguration(file);
             entries.push([relative, `symlink:${link.value}`]);
@@ -413,6 +426,7 @@ const gitIgnoredPaths = (root: string) =>
 const gitIndexDigest = Effect.fn('semantic.gitIndexDigest')(function* (
   canonical: string,
   ignored: ReadonlySet<string>,
+  untracked: string[],
 ) {
   const path = yield* Path.Path;
   const budget: DigestBudget = {totalBytes: 0};
@@ -425,7 +439,7 @@ const gitIndexDigest = Effect.fn('semantic.gitIndexDigest')(function* (
     if (identity === 'missing') continue;
     const file = path.join(canonical, relative);
     if (EffectString.startsWith('120000 ')(identity))
-      targets.push(yield* symlinkTargetEntry(canonical, file, ignored, budget));
+      targets.push(yield* symlinkTargetEntry(canonical, file, ignored, budget, untracked));
     if (projectConfigurationName(path.basename(file))) configurations.push(file);
   }
   // Validation shares traversal state, so it runs in one deterministic order.
@@ -444,7 +458,8 @@ const gitIndexDigest = Effect.fn('semantic.gitIndexDigest')(function* (
  * TypeScript project basis. Git-ignored paths such as node_modules and build output are not hashed, so the basis
  * stays bounded; the provider still reads them. Tracked package manifests and lockfiles are hashed as usual.
  * In a Git worktree, tracked identity comes from the Git index; elsewhere the bounded walk hashes every file.
- * Symlinks are hashed on their link text plus the target state of symlinkTargetEntry.
+ * Symlinks are hashed on their link text plus the target state of symlinkTargetEntry. Links to outside directories
+ * are reported once per digest to SemanticUntrackedContent.
  */
 export const semanticTypeScriptProjectDigest = Effect.fn('semantic.typeScriptProjectDigest')(function* (root: string) {
   const fs = yield* FileSystem.FileSystem;
@@ -452,9 +467,21 @@ export const semanticTypeScriptProjectDigest = Effect.fn('semantic.typeScriptPro
   const canonical = yield* fs.realPath(root);
   if (canonical !== path.resolve(root)) return yield* LspFault.make({code: 'prerequisite'});
   const ignored = yield* gitIgnoredPaths(root);
-  const indexed = yield* gitIndexDigest(canonical, ignored);
-  if (Option.isSome(indexed)) return indexed.value;
-  return yield* treeDigest(root, true, false, undefined, ignored, {symlinks: 'contained'});
+  const untracked: string[] = [];
+  const indexed = yield* gitIndexDigest(canonical, ignored, untracked);
+  const digest = Option.isSome(indexed)
+    ? indexed.value
+    : yield* treeDigest(root, true, false, undefined, ignored, {symlinks: 'contained', untracked});
+  if (untracked.length > 0) (yield* SemanticUntrackedContent)?.(untrackedContentNote(untracked));
+  return digest;
+});
+/** At most two link paths that fit the note schema, in path order, and the full count. */
+export const untrackedContentNote = (links: ReadonlyArray<string>): UntrackedContentNote => ({
+  count: links.length,
+  paths: [...links]
+    .sort()
+    .filter(link => Schema.is(PreparationRelativePath)(link))
+    .slice(0, 2),
 });
 /** Fixed host SDK bound; repository requests cannot choose or widen source limits. */
 export const semanticSdkDigest = (root: string, provider?: 'gopls' | 'rust-analyzer') =>
