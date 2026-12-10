@@ -98,11 +98,12 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
     'retains termination and unknown cleanup when failed or interrupted preparation returns no observation',
     () =>
       Effect.gen(function* () {
-        for (const [cancel, stage] of [
-          [false, 'initializing'],
-          [true, 'initializing'],
-          [false, 'preparing-project'],
-          [false, 'verifying-inputs'],
+        for (const [cancel, stage, code] of [
+          [false, 'initializing', 'prerequisite'],
+          [true, 'initializing', 'prerequisite'],
+          [false, 'preparing-project', 'prerequisite'],
+          [false, 'verifying-inputs', 'prerequisite'],
+          [false, 'synchronizing', 'capacity'],
         ] as const) {
           const entered = yield* Deferred.make<void>();
           let terminations = 0;
@@ -113,16 +114,17 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
               Effect.gen(function* () {
                 yield* control.stage(stage);
                 control.initializationFailure?.('rejected');
-                // The startup binding reports the project check's fault code; only the preparation stage keeps it.
+                // The startup binding reports the fault code of any stage; the first fault wins.
                 makeSemanticStartupBinding(control).untrackedContent({count: 5, paths: ['tools/shared']});
                 yield* makeSemanticStartupBinding(control).failed(
                   Cause.fail(
                     LspFault.make({
-                      code: 'prerequisite',
+                      code,
                       preparationDiagnostic: {reason: 'symlink-to-worktree-or-ancestor', relativePath: 'tools/link'},
                     }),
                   ),
                 );
+                yield* makeSemanticStartupBinding(control).failed(Cause.fail(LspFault.make({code: 'exit'})));
                 control.termination(
                   Effect.sync(() => {
                     terminations++;
@@ -148,14 +150,14 @@ effectIt.layer(cryptoLayer, {buildPerTest: true})(layerIt => {
             cleanup: 'pending',
           });
           expect(evidence.initializationFailureCode).toBe(!cancel && stage === 'initializing' ? 'rejected' : undefined);
-          const prepared = !cancel && stage === 'preparing-project';
-          expect(evidence.preparationFailureCode).toBe(prepared ? 'prerequisite' : undefined);
+          expect(evidence.failureOrigin).toBe(cancel ? 'cancelled' : code);
+          expect(evidence.preparationFailureCode).toBe(cancel ? undefined : code);
           expect(evidence.failureNextStep).toBe(
             !cancel && stage === 'verifying-inputs' ? 'semantic-doctor' : undefined,
           );
           expect(evidence.untrackedContent).toEqual({count: 5, paths: ['tools/shared']});
           expect(evidence.preparationDiagnostic).toEqual(
-            prepared ? {reason: 'symlink-to-worktree-or-ancestor', relativePath: 'tools/link'} : undefined,
+            cancel ? undefined : {reason: 'symlink-to-worktree-or-ancestor', relativePath: 'tools/link'},
           );
           expect(closes).toBe(0);
           yield* TestClock.adjust(2000);

@@ -164,7 +164,7 @@ export function formatSemanticReadiness(result: SemanticReadinessResult): string
   const lines = [
     `READINESS/1 ${progress.state} | stage ${progress.stage} | ${progress.elapsedMilliseconds} ms | cleanup ${progress.cleanup}`,
   ];
-  const code = progress.preparationFailureCode ?? progress.initializationFailureCode;
+  const code = progress.initializationFailureCode ?? progress.preparationFailureCode;
   if (progress.failureOrigin !== undefined)
     lines.push(
       `Failure: ${progress.failureOrigin}${code === undefined ? '' : ` (${code}: ${READINESS_FAILURE_HINTS[code] ?? 'provider fault'})`}`,

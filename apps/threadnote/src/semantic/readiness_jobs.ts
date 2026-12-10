@@ -452,8 +452,9 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
               initializationFailure: code => {
                 if (job.progress.stage === 'initializing') initializationFailureCode ??= code;
               },
+              // The first value-free fault wins; later stages report the same fault again as the startup unwinds.
               preparationFailure: fault => {
-                if (job.progress.stage === 'preparing-project') preparationFault ??= fault;
+                if (!terminal(job)) preparationFault ??= fault;
               },
               untrackedContent: note => {
                 if (!terminal(job)) job.progress = {...job.progress, untrackedContent: note};
@@ -517,29 +518,25 @@ export const makeSemanticReadinessJobs = Effect.fn('semantic.readinessJobs')(fun
                     ...(job.cancelled
                       ? {failureOrigin: 'cancelled' as const}
                       : Exit.isFailure(exit)
-                        ? {
-                            failureOrigin: deadlineExpired
-                              ? ('deadline' as const)
-                              : sourceChanged
-                                ? ('source' as const)
-                                : ('prerequisite' as const),
-                            ...(!deadlineExpired &&
-                            !sourceChanged &&
-                            job.progress.stage === 'initializing' &&
-                            initializationFailureCode
-                              ? {initializationFailureCode}
-                              : {}),
-                            ...(!deadlineExpired &&
-                            !sourceChanged &&
-                            job.progress.stage === 'preparing-project' &&
-                            preparationFault
-                              ? preparationFailureFields(preparationFault)
-                              : {}),
-                            // Pinned provider inputs fail verification without a code; doctor names the cause and fix.
-                            ...(!deadlineExpired && !sourceChanged && job.progress.stage === 'verifying-inputs'
-                              ? {failureNextStep: 'semantic-doctor' as const}
-                              : {}),
-                          }
+                        ? deadlineExpired
+                          ? {failureOrigin: 'deadline' as const}
+                          : sourceChanged
+                            ? {failureOrigin: 'source' as const}
+                            : {
+                                // A value-free fault from any stage names the cause; a capacity fault keeps its origin.
+                                failureOrigin:
+                                  preparationFault?.code === 'capacity'
+                                    ? ('capacity' as const)
+                                    : ('prerequisite' as const),
+                                ...(job.progress.stage === 'initializing' && initializationFailureCode
+                                  ? {initializationFailureCode}
+                                  : {}),
+                                ...(preparationFault ? preparationFailureFields(preparationFault) : {}),
+                                // Pinned provider inputs fail verification without a code; doctor names the cause and fix.
+                                ...(job.progress.stage === 'verifying-inputs' && preparationFault?.code !== 'capacity'
+                                  ? {failureNextStep: 'semantic-doctor' as const}
+                                  : {}),
+                              }
                         : {}),
                   };
                   if (job.source.buffer) job.content = '';
