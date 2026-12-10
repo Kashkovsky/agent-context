@@ -688,7 +688,14 @@ function projectNativeTaskCoreView(
       ? {action: 'validate', phaseId: validationWork.phase.id, snapshotId: validationWork.snapshot.snapshot.snapshotId}
       : localDelivery
         ? {action: 'deliver', phaseId: localDelivery.id}
-        : canonicalNext;
+        : pendingSnapshot && coverage && nativeCycleCoverageAccepts(coverage) && canonicalNext.action === 'implement'
+          ? {
+              ...canonicalNext,
+              // The accepted snapshot no longer matches the live source or its base, so the next step records a new one.
+              reason:
+                'The accepted snapshot no longer matches the checkout or its declared base. Resolve that, then record a snapshot of the current source and review it.',
+            }
+          : canonicalNext;
   const phase = next.phaseId
     ? EffectOption.getOrUndefined(EffectArray.findFirst(cycle.plan.phases, item => item.id === next.phaseId))
     : undefined;

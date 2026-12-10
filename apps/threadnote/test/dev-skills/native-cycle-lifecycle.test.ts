@@ -194,6 +194,16 @@ describe('native cycle lifecycle', () => {
       expect(stalePredecessor).toMatchObject({failure: {code: 'review-history'}});
       expect(yield* f.fs.readFileString(f.statePath())).toBe(afterRecovery);
 
+      const supersededReview = yield* f
+        .mutate('validate-review', {
+          snapshotId: first.snapshotId,
+          attemptId: 'cannot-review-superseded',
+          report: reviewReport(first, 'full'),
+        })
+        .pipe(Effect.result);
+      expect(supersededReview).toMatchObject({failure: {code: 'review-superseded'}});
+      expect(yield* f.fs.readFileString(f.statePath())).toBe(afterRecovery);
+
       const incremental = yield* f.mutate('validate-review', {
         snapshotId: second.snapshotId,
         attemptId: 'candidate-two-incremental-refused',

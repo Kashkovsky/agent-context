@@ -608,26 +608,42 @@ export const runNativeTaskSameLabelIntegration = (
 
 /**
  * A review is recorded for its immutable snapshot even when the checkout moved on. Validation and delivery need the
- * current snapshot, so name that step. A capture failure also counts as moved: the hint must not vanish.
+ * current snapshot on the declared phase branch, so name the step that restores that. A capture failure counts as
+ * moved: the hint must not vanish. A checkout on the same tree but off the phase branch (detached HEAD) keeps the
+ * branch binding that publication relies on, so it gets a typed checkout step instead of a silent `branch-drift` later.
  */
-export const reviewSourceMovedHint = (
+export const reviewSourceHint = (
   attempt: {readonly status: string},
   runId: string,
   checkout: string,
-  snapshot: {readonly tree: string; readonly baseTree: string},
+  snapshot: {readonly tree: string; readonly baseTree: string; readonly phaseId: string},
+  phases: readonly {readonly id: string; readonly branch: string}[],
 ) =>
   attempt.status !== 'accepted'
     ? Effect.succeed({})
-    : captureNativeCycleSource(checkout, snapshot.baseTree).pipe(
-        Effect.map(current => current.tree !== snapshot.tree),
-        Effect.orElseSucceed(() => true),
-        Effect.map(moved =>
-          moved
-            ? {
-                sourceMoved:
-                  'The checkout changed after this snapshot. Record a new snapshot of it, then review it in incremental mode (no findings to carry after a clean review).',
-                next: nativeNext.snapshot({runId, callerCwd: checkout}),
-              }
-            : {},
-        ),
-      );
+    : Effect.gen(function* () {
+        const moved = yield* captureNativeCycleSource(checkout, snapshot.baseTree).pipe(
+          Effect.map(current => current.tree !== snapshot.tree),
+          Effect.orElseSucceed(() => true),
+        );
+        if (moved)
+          return {
+            sourceMoved:
+              'The checkout changed after this snapshot. Record a new snapshot of it, then review it in incremental mode (no findings to carry after a clean review).',
+            next: nativeNext.snapshot({runId, callerCwd: checkout}),
+          };
+        const phaseBranch = Option.getOrUndefined(
+          EffectArray.findFirst(phases, item => item.id === snapshot.phaseId),
+        )?.branch;
+        const branch = phaseBranch === undefined ? undefined : yield* gitValue(['branch', '--show-current'], checkout);
+        // An unreadable branch gives no hint; only a readable mismatch counts.
+        return phaseBranch === undefined || branch === undefined || branch === phaseBranch
+          ? {}
+          : {
+              branchDrift: {
+                expectedBranch: phaseBranch,
+                currentBranch: branch || null,
+                message: `This checkout is ${branch ? `on branch ${branch}` : 'on a detached HEAD'}, not the phase branch. Run git switch ${phaseBranch} at the reviewed commit, then continue with workflow_task_view. Validation and delivery refuse a checkout off the phase branch.`,
+              },
+            };
+      });

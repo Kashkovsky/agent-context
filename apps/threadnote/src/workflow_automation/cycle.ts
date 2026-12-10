@@ -1433,6 +1433,9 @@ const runNativeCycleRequest = <R>(
               attempt: repeated,
             };
           }
+          // Only the phase's newest snapshot is reviewed, whichever entry point calls.
+          if (nativeCycleLatestSnapshot(runtime, snapshot.phaseId, snapshot.phaseHash)?.snapshot !== snapshot)
+            return yield* fail('review-superseded', 'A newer snapshot of this phase exists; review the latest one.');
           if (nativeCyclePhaseReviewUsage(runtime, snapshot.phaseId).exhausted)
             return yield* fail(
               'review-budget',
