@@ -25,8 +25,9 @@ export function contextBriefLexicalAnchorPaths(
 /**
  * Fuse the graph's task search with the text scan. A file that a text match names and the graph resolves gets one
  * card (its module, else its first card in the anchored read). Cards are then ordered by file with reciprocal rank
- * fusion of the graph rank and the text rank; on a tie the text match ranks first, because it joins several task
- * words where a graph search match can name one. The order inside one file is kept. Only card order and the added
+ * fusion of the graph rank and the text rank. On a tie, a text match of two or more distinct terms ranks first,
+ * because it joins task words that a graph search match names one at a time; a text match of one term yields to the
+ * graph match, which often names the exact symbol. The order inside one file is kept. Only card order and the added
  * cards change: contracts, coverage, gaps and the validation fence stay those of the task read.
  */
 export function fuseContextBriefLexicalGraphCards(
@@ -36,7 +37,14 @@ export function fuseContextBriefLexicalGraphCards(
 ): ContextBriefGraphEvidenceV1 {
   if (hits.length === 0) return graph;
   const lexicalRank = new Map<string, number>();
-  for (const hit of hits) if (!lexicalRank.has(hit.path)) lexicalRank.set(hit.path, lexicalRank.size);
+  // The text rank of a file whose text match has several distinct terms: only that rank breaks a fusion tie.
+  const multiTermRank = new Map<string, number>();
+  for (const hit of hits)
+    if (!lexicalRank.has(hit.path)) {
+      const rank = lexicalRank.size;
+      lexicalRank.set(hit.path, rank);
+      if (hit.terms.length >= 2) multiTermRank.set(hit.path, rank);
+    }
   const anchorPaths = contextBriefLexicalAnchorPaths(graph, hits);
   const known = new Set(EffectArray.map(graph.cards, card => card.id));
   const added: ContextBriefGraphCardV1[] = [];
@@ -79,13 +87,14 @@ export function fuseContextBriefLexicalGraphCards(
       leads.push(card);
     }
   }
-  const textRank = (path: string) => lexicalRank.get(path) ?? Number.MAX_SAFE_INTEGER;
+  const multiTermOrder = (path: string) => multiTermRank.get(path) ?? Number.MAX_SAFE_INTEGER;
+  const graphOrder = (path: string) => graphRank.get(path) ?? Number.MAX_SAFE_INTEGER;
   const ordered = [
     ...[...leads].sort(
       (left, right) =>
         score(right.symbol.path) - score(left.symbol.path) ||
-        textRank(left.symbol.path) - textRank(right.symbol.path) ||
-        (graphRank.get(left.symbol.path) ?? 0) - (graphRank.get(right.symbol.path) ?? 0),
+        multiTermOrder(left.symbol.path) - multiTermOrder(right.symbol.path) ||
+        graphOrder(left.symbol.path) - graphOrder(right.symbol.path),
     ),
     ...rest,
   ];
