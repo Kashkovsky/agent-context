@@ -12,8 +12,10 @@ import {
   describeFlag,
   integerFlag,
   negatedBoolean,
+  optionalPath,
   optionalString,
   repeatedString,
+  requiredPath,
   requiredString,
 } from '../cli/flags.js';
 
@@ -50,7 +52,7 @@ export function makeShareMemoryCommands<PE, PR, GE, GR, ME, MR, TE, TR>(
     {
       approved: boolean('approved', 'Confirm explicit approval to propose these exact candidates for shared Git'),
       approvalDigest: optionalString('approval-digest', 'For topic maintenance, echo the exact preview proposalHash'),
-      sourceCwd: optionalString('source-cwd', 'Absolute cited source checkout for topic maintenance verification'),
+      sourceCwd: optionalPath('source-cwd', 'Absolute cited source checkout for topic maintenance verification'),
       candidateIds: repeatedString('candidate-id', 'Applied candidate ID to include; repeat up to three times', 3),
       output: optionalString('output', 'Explicit local path for the canonical proposal JSON; default prints it'),
       reviewId: requiredString('review-id', 'Candidate review ID from closeout preview'),
@@ -68,7 +70,7 @@ export function makeShareMemoryCommands<PE, PR, GE, GR, ME, MR, TE, TR>(
     {
       apply: boolean('apply', 'Create the local deterministic proposal branch and commit'),
       approvalDigest: optionalString('approval-digest', 'For topic maintenance, approve the exact proposalHash'),
-      sourceCwd: optionalString('source-cwd', 'Absolute cited source checkout for topic maintenance verification'),
+      sourceCwd: optionalPath('source-cwd', 'Absolute cited source checkout for topic maintenance verification'),
       proposal: requiredString('proposal', 'Local Knowledge Delta Git proposal JSON'),
       team: optionalString('team', 'Shared Git team; defaults to configured default'),
     },
@@ -79,7 +81,7 @@ export function makeShareMemoryCommands<PE, PR, GE, GR, ME, MR, TE, TR>(
     'topic-propose',
     {
       uri: requiredString('uri', 'Exact existing enrolled shared topic URI'),
-      sourceCwd: requiredString('source-cwd', 'Absolute cited source checkout'),
+      sourceCwd: requiredPath('source-cwd', 'Absolute cited source checkout'),
       draftFile: optionalString('draft-file', 'Canonical draft JSON; omit to inspect the fresh packet and basis'),
       reviewId: optionalString('review-id', 'Existing private review ID when editing a pending proposal'),
       revision: integerFlag('revision').pipe(Flag.optional),

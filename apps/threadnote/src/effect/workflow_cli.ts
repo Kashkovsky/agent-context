@@ -12,9 +12,11 @@ import {
   integerFlag,
   optional,
   optionalChoice,
+  optionalPath,
   optionalString,
   repeatedString,
   requiredChoice,
+  requiredPath,
   requiredString,
 } from './cli/flags.js';
 import {CONTEXT_BRIEF_CWD_OPTION, type runContextBrief} from '../context_brief/commands.js';
@@ -78,7 +80,7 @@ export function makeNativeTaskViewCommand<E, R>(
     'task-view',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path for this task context'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path for this task context'),
       role: optionalChoice('role', ['implementation', 'review', 'delivery'], 'Optional task role'),
       cursor: optionalString('cursor', 'Opaque continuation returned by the previous task-view page'),
       phaseId: optionalString('phase-id', 'Historical watch phase or known canonical notice phase'),
@@ -114,7 +116,7 @@ export function makeNativeTaskPrDeliveryCommand<E, R>(
     'deliver-pr',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       validationRef: requiredString('validation-ref', 'Opaque current validation reference from the task flow'),
       commitEvidence: requiredString('commit-evidence', 'Actual verified PR commit evidence'),
       pr: requiredString('pr', 'Physical PR metadata as JSON'),
@@ -202,7 +204,7 @@ export function makeNativeTaskPrWatchCommand<E, R>(
       ),
       prUrl: optionalString('pr-url', 'Explicit GitHub PR URL for standalone setup'),
       watchRef: optionalString('watch-ref', 'Opaque standalone watch identity returned by setup'),
-      callerCwd: requiredString('caller-cwd', 'Bound checkout path'),
+      callerCwd: requiredPath('caller-cwd', 'Bound checkout path'),
       validationRef: optionalString('validation-ref', 'Current opaque validation reference'),
       deliveryRef: optionalString('delivery-ref', 'Opaque open PR delivery reference'),
       maintenanceValidationRef: optionalString(
@@ -366,7 +368,7 @@ export function makeNativeTaskStartCommand<E, R>(
   return Command.make(
     'task-start',
     {
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path for this task'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path for this task'),
       featureName: optionalString('feature-name', 'Task name; derived from the task reference or intent when omitted'),
       installationTarget: requiredString(
         'installation-target',
@@ -535,7 +537,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'begin',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       taskRef: requiredString('task-ref', 'Opaque current phase task reference from workflow task view'),
     },
     options => lifecycle({command: 'begin', ...options}),
@@ -544,7 +546,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'resume',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       taskRef: requiredString('task-ref', 'Opaque current blocked phase task reference'),
       reason: requiredString('reason', 'Concrete recovery reason for resuming the blocked phase'),
     },
@@ -554,7 +556,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'reopen',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       taskRef: requiredString('task-ref', 'Opaque current task card reference from workflow task view'),
       phaseId: requiredString('phase-id', 'Exact validated or published phase to reopen'),
       reason: requiredString('reason', 'Observed failure or source-drift reason'),
@@ -565,7 +567,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'reconcile',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       taskRef: requiredString('task-ref', 'Opaque current approved-plan reconciliation reference'),
       reason: requiredString('reason', 'Concrete reason for reconciling the approved plan'),
       bindings: optionalString(
@@ -594,7 +596,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'extend-review-budget',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       taskRef: requiredString('task-ref', 'Opaque current exhausted-review task reference'),
       additionalReviews: integerFlag('additional-reviews'),
       reason: requiredString('reason', 'Concrete reason to add review attempts'),
@@ -609,7 +611,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'work',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       model: requiredString('model', 'Selected background worker model'),
       effort: requiredString('effort', 'Selected worker effort'),
       selection: requiredChoice(
@@ -684,7 +686,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'record-snapshot',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       workRef: optionalString(
         'work-ref',
         'Work packet reference; required by the strict profile, ignored by standard tree snapshots',
@@ -697,7 +699,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'requalify-base-snapshot',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       snapshotRef: requiredString('snapshot-ref', 'Exact reviewed predecessor reference from workflow task view'),
       reason: requiredString('reason', 'Why the reviewed source is being requalified on the approved new base'),
       userAuthority: requiredString(
@@ -719,7 +721,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'integrate-same-label-base-snapshot',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       snapshotRef: requiredString('snapshot-ref', 'Exact reviewed predecessor reference from workflow task view'),
       reason: requiredString(
         'reason',
@@ -744,7 +746,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'recover-unreviewed-rebase-snapshot',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute bound checkout path'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute bound checkout path'),
       snapshotRef: requiredString('snapshot-ref', 'Exact latest unreviewed predecessor reference'),
       reason: requiredString('reason', 'Why corrected source must recover after rebase'),
       userAuthority: requiredString('user-authority', 'Quote actual existing user authority for this recovery'),
@@ -763,7 +765,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'supersede-unreviewed-snapshot',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       snapshotRef: requiredString('snapshot-ref', 'Exact immutable reference for the unreviewed source snapshot'),
       reason: requiredString('reason', 'Why corrected source supersedes the unreviewed snapshot'),
     },
@@ -781,7 +783,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'record-review',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       snapshotRef: requiredString('snapshot-ref', 'Opaque snapshot reference returned by snapshot recording'),
       taskRef: optionalString(
         'task-ref',
@@ -818,7 +820,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'record-validation',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       snapshotRef: requiredString('snapshot-ref', 'Opaque snapshot reference returned by review recording'),
       validation: requiredString(
         'validation',
@@ -839,7 +841,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'deliver-local',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       validationRef: requiredString('validation-ref', 'Opaque validation reference returned by validation recording'),
     },
     deliveryHandler,
@@ -848,7 +850,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'deliver-commit',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       validationRef: requiredString('validation-ref', 'Opaque current validation reference from the task flow'),
       commitEvidence: requiredString('commit-evidence', 'Commit evidence to retain with the canonical receipt'),
     },
@@ -863,7 +865,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'finish',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       proposal: optionalString('proposal', 'Typed semantic closeout proposal as JSON, strictly schema-validated'),
       prepareRef: optionalString('prepare-ref', 'Opaque reference returned while closeout preparation is pending'),
       finishRef: optionalString('finish-ref', 'Opaque reference returned while verified finish is pending'),
@@ -900,7 +902,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'compact-start',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       intent: requiredString(
         'intent',
         'Compact intent JSON with current behavior, desired change, scope, acceptance and eligibility',
@@ -917,7 +919,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'compact-expand',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       document: requiredString(
         'document',
         'Expanded plan business JSON, as for authoring save; the runtime fills identity, source hashes and compact origin',
@@ -934,7 +936,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'compact-confirm',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       presentedIntentHash: requiredString('intent-hash', 'Exact intent hash from the complete approval packet'),
       userResponse: optionalString('user-response', 'Caller-provided response to the displayed exact-intent packet'),
       userDecision: optionalChoice('user-decision', ['approve', 'reject', 'defer'], 'Caller-provided user decision'),
@@ -978,7 +980,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'waive',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       gate: requiredChoice('gate', nativeWaivableGateIds, 'Review gate to waive for the current tree'),
       reason: requiredString('reason', 'Concrete reason this gate is waived'),
       userAuthority: requiredString(
@@ -997,7 +999,7 @@ export function makeNativeTaskActionCommands<E, R>(
     'set-profile',
     {
       runId: requiredString('run-id', 'Existing native workflow run identifier'),
-      callerCwd: requiredString('caller-cwd', 'Absolute checkout path bound to this workflow run'),
+      callerCwd: requiredPath('caller-cwd', 'Absolute checkout path bound to this workflow run'),
       profile: requiredChoice('profile', ['standard', 'strict'], 'Dev-cycle profile for this run'),
       reason: requiredString('reason', 'Why the run changes profile'),
       userAuthority: optionalString(
@@ -1080,9 +1082,9 @@ export function makeContextBriefCommand<E, R>(
         'Canonical graph-indexed repository-relative path (no ./ or ..) or exact cgs_<32 lowercase hex>; cgr_ unsupported; repeat up to eight times',
         8,
       ),
-      cwd: optionalString(
+      cwd: optionalPath(
         CONTEXT_BRIEF_CWD_OPTION.name,
-        'Absolute repository path, at most 4096 UTF-8 bytes; defaults to the current directory',
+        'Repository path, absolute or relative to the current directory, at most 4096 UTF-8 bytes; defaults to the current directory',
       ),
       detail: defaultChoice(
         'detail',
@@ -1448,7 +1450,7 @@ export function makeContextMaintainCommand<E, R>(
       revision: optional(integerFlag('revision')),
       approvalDigest: optionalString('approval-digest', 'Exact reviewed full-document approval digest'),
       approved: boolean('approved', 'Explicit approval for reviewed topic application'),
-      sourceCwd: optionalString('source-cwd', 'Absolute evidence checkout for topic review'),
+      sourceCwd: optionalPath('source-cwd', 'Absolute evidence checkout for topic review'),
       inspectionDigest: optionalString('inspection-digest', 'Exact inspected note vector digest'),
       fragmentStart: optional(integerFlag('fragment-start')),
       fragmentEnd: optional(integerFlag('fragment-end')),
@@ -1492,7 +1494,7 @@ export function makeNativeTaskSupplementalCommand<E, R>(
     'publish-local',
     {
       runId: requiredString('run-id', 'Run ID'),
-      callerCwd: requiredString('caller-cwd', 'Bound checkout'),
+      callerCwd: requiredPath('caller-cwd', 'Bound checkout'),
       taskRef: requiredString('task-ref', 'Completed task reference'),
       phaseId: requiredString('phase-id', 'Completed local phase'),
       pr: requiredString('pr', 'Already-created typed PR receipt as JSON'),
@@ -1520,7 +1522,7 @@ export function makeNativeTaskInvalidTailCommand<E, R>(
     'requalify-invalid-tail',
     {
       runId: requiredString('run-id', 'Run ID'),
-      callerCwd: requiredString('caller-cwd', 'Bound checkout'),
+      callerCwd: requiredPath('caller-cwd', 'Bound checkout'),
       taskRef: requiredString('task-ref', 'Current invalid-tail task reference'),
       predecessorRef: requiredString('predecessor-ref', 'Exact invalid leaf snapshot reference'),
       reason: requiredString('reason', 'Reason for normal-merge requalification'),

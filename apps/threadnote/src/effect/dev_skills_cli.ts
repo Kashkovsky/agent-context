@@ -16,7 +16,7 @@ import {
   type DevSkillsResult,
 } from '../dev_skills/contract.js';
 import type {CliRuntimeRunner} from './cli.js';
-import {boolean, optionalChoice, optionalString, requiredChoice, requiredString} from './cli/flags.js';
+import {boolean, optionalChoice, optionalPath, optionalString, requiredChoice, requiredString} from './cli/flags.js';
 import {
   prepareCandidateDevSkillsUpdate,
   readCandidateDevSkillsUpdate,
@@ -27,7 +27,7 @@ export const devSkillsCommandMetadata = {productionLog: {mode: 'never'}} as cons
 
 const selectionFlags = () => ({
   scope: optionalChoice('scope', ['user', 'project', 'local'], 'Native skill scope supported by the selected host'),
-  cwd: optionalString('cwd', 'Project checkout for project or local scope'),
+  cwd: optionalPath('cwd', 'Project checkout for project or local scope'),
   profile: optionalChoice(
     'profile',
     ['desktop', 'codex-cloud-personal', 'cursor-cloud-personal'],

@@ -14,12 +14,13 @@ import {
   describeFlag,
   integerFlag,
   optional,
+  optionalPath,
   optionalString,
   withValueAlias,
 } from './cli/flags.js';
 
 export const codeGraphCliBounds = {
-  cwd: optionalString('cwd', 'Repository or worktree directory; defaults to the current directory'),
+  cwd: optionalPath('cwd', 'Repository or worktree directory; defaults to the current directory'),
   depth: optional(
     describeFlag(
       integerFlag('depth').pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({minimum: 0, maximum: 8})))),
