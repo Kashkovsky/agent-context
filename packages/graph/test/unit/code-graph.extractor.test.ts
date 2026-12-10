@@ -881,6 +881,68 @@ native(describe)('native code graph extraction', () => {
     expect(call('invoke', 'this.missing')?.targetId).toBeUndefined();
   });
 
+  it('resolves this members only inside the class that binds this', async () => {
+    const scoped = await extractRepositoryFacts([
+      sourceFile(
+        'src/members.ts',
+        EffectArray.join(
+          [
+            'export class Owner {',
+            '  update(): void {',
+            '    this.apply(1);',
+            '    this.handler();',
+            '    [1].forEach(() => this.finish());',
+            '    function detached(this: Other) { this.apply(4); }',
+            '    this.unknown();',
+            '    this.save();',
+            '    this.merged();',
+            '  }',
+            '  static build(): void { this.apply(6); this.create(); }',
+            '  static create(): void {}',
+            '  actions = { save(): void {} };',
+            '  apply(value: number): number { return value; }',
+            '  finish(): void {}',
+            '  handler = (): void => { this.apply(5); };',
+            '}',
+            'export class Other { apply(value: number): number { return value; } }',
+            'export namespace Owner { export function merged(): void {} }',
+          ],
+          '\n',
+        ),
+      ),
+    ]);
+    const symbols = EffectArray.flatMap(scoped, file => file.symbols);
+    const calls = EffectArray.filter(
+      EffectArray.flatMap(scoped, file => file.edges),
+      edge => edge.relation === 'calls',
+    );
+    const idOf = (qualifiedName: string) =>
+      EffectOption.getOrUndefined(EffectArray.findFirst(symbols, symbol => symbol.qualifiedName === qualifiedName))?.id;
+    const targetsFrom = (source: string) =>
+      EffectArray.map(
+        EffectArray.filter(calls, edge => edge.sourceName === source),
+        edge => [edge.targetName, edge.provenance, edge.targetId] as const,
+      );
+
+    expect(idOf('Owner.handler')).toBeDefined();
+    expect(targetsFrom('update')).toEqual(
+      expect.arrayContaining([
+        ['apply', 'resolved', idOf('Owner.apply')],
+        ['handler', 'resolved', idOf('Owner.handler')],
+        ['finish', 'resolved', idOf('Owner.finish')],
+        ['this.unknown', 'syntactic', undefined],
+        ['this.save', 'syntactic', undefined],
+        ['this.merged', 'syntactic', undefined],
+      ]),
+    );
+    expect(targetsFrom('build')).toEqual([
+      ['this.apply', 'syntactic', undefined],
+      ['create', 'resolved', idOf('Owner.create')],
+    ]);
+    expect(targetsFrom('detached')).toEqual([['this.apply', 'syntactic', undefined]]);
+    expect(targetsFrom('handler')).toEqual([['apply', 'resolved', idOf('Owner.apply')]]);
+  });
+
   it('keeps shadowed parameters, locals, and nested declarations syntactic', async () => {
     const scoped = await extractRepositoryFacts([
       sourceFile('src/helper.ts', 'export function helper(): string { return "module"; }\n'),
