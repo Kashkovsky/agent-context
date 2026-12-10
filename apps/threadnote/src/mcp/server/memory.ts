@@ -82,6 +82,7 @@ import {
   readMemoryWithRelocations,
   recordMemoryRelocation,
 } from '@threadnote/memory/relocation';
+import {documentCallerContentHash, expectedContentHashOutcome} from './memory_content_hash.js';
 import {resolveLocalMemoryReplacementTarget} from '../../memory/replacement_target.js';
 import {topicMaintenanceReplacementError, type TopicMaintenanceManifestV1} from '@threadnote/memory/topic-maintenance';
 import {validateApprovedTopicMaintenanceSourceWrite} from '@threadnote/memory/topic-maintenance-acceptance';
@@ -517,6 +518,8 @@ export interface WriteDurableMemoryParams {
   readonly deferredCodeAnchor?: DeferredCodeAnchorWriteRequest;
   /** Composite mutations refresh once from their final state after every enclosing lock is released. */
   readonly deferRecallIndexRefresh?: boolean;
+  /** A caller content hash, or `absent`; checked inside the memory URI lock. */
+  readonly expectedContentHash?: string;
   readonly expectedReplaceContent?: string;
   readonly expectedReplaceContentHash?: string;
   readonly expectedReplaceMemoryId?: string;
@@ -771,6 +774,14 @@ function writeDurableMemoryResolved(config: RuntimeConfig, params: WriteDurableM
         const schemaRewriteError = memorySchemaRewriteError(destinationRecord.content);
         if (schemaRewriteError) return argumentError(schemaRewriteError.message);
       }
+      const hashEarlyResult = yield* expectedContentHashOutcome(
+        config,
+        params.expectedContentHash,
+        {memory, metadata: finalMetadata, uri: memoryUri},
+        destinationRecord ?? currentReplaceTarget,
+        () => inactiveMemoryDirectoryUris(config, finalMetadata, uri => uri),
+      );
+      if (hashEarlyResult !== undefined) return hashEarlyResult;
       if (destinationExists && !params.replaceUri) {
         return argumentError(
           `Memory ${memoryUri} already exists. Pass replaceUri: "${memoryUri}" to update it explicitly.`,
@@ -839,6 +850,7 @@ function writeDurableMemoryResolved(config: RuntimeConfig, params: WriteDurableM
           yield* discardDeferredCodeAnchorIntent(config, params.replaceUri);
         }
       }
+      const callerHash = documentCallerContentHash(memoryUri, memory);
       const messages = [`Stored memory: ${memoryUri}`];
       let replacementCleanupPending = false;
       if (params.replaceUri && !isInPlaceUpdate) {
@@ -854,7 +866,11 @@ function writeDurableMemoryResolved(config: RuntimeConfig, params: WriteDurableM
       }
       const result: CallToolResult = {
         content: [{type: 'text', text: EffectArray.join(messages, '\n')}],
-        structuredContent: {memoryUri, replacementCleanupPending},
+        structuredContent: {
+          memoryUri,
+          replacementCleanupPending,
+          ...(callerHash === undefined ? {} : {contentHash: callerHash}),
+        },
       };
       return result;
     });
@@ -926,6 +942,19 @@ export function writeCursorCloudSharedMemory(
           yield* verifyAuthoredMemoryRelationTargetIdentities(config, params.expectedSourceContent ?? []);
           const existingTarget = yield* readSharedPublicationMemory(config, targetUri);
           const resumed = publication?.resume === true && existingTarget?.content === prepared.memory;
+          if (!resumed) {
+            const hashEarlyResult = yield* expectedContentHashOutcome(
+              config,
+              params.expectedContentHash,
+              {memory: prepared.memory, metadata: prepared.finalMetadata, uri: targetUri},
+              existingTarget,
+              () =>
+                inactiveMemoryDirectoryUris(config, prepared.finalMetadata, uri =>
+                  sharedUriFor(config, uri, scope.team),
+                ),
+            );
+            if (hashEarlyResult !== undefined) return hashEarlyResult;
+          }
           if (params.operation === 'create' && existingTarget && !resumed)
             return argumentError(`Shared memory ${targetUri} already exists.`);
           if (
@@ -1045,6 +1074,9 @@ export function writeCursorCloudSharedMemory(
             structuredContent: {
               memoryUri: targetUri,
               persistence: 'shared-git-pushed',
+              ...(documentCallerContentHash(targetUri, scrub.cleaned) === undefined
+                ? {}
+                : {contentHash: documentCallerContentHash(targetUri, scrub.cleaned)}),
               ...(verified
                 ? {publication: verified, memoryId: projected.metadata.memoryId, content: prepared.memory}
                 : {}),
@@ -1263,6 +1295,14 @@ const writeSharedMemoryReplacement = Effect.fn('mcp_server.writeSharedMemoryRepl
   if (!existingTarget) {
     return argumentError(`Shared memory ${targetUri} no longer exists.`);
   }
+  const hashEarlyResult = yield* expectedContentHashOutcome(
+    config,
+    params.expectedContentHash,
+    {memory: scrub.cleaned, metadata, uri: targetUri},
+    existingTarget,
+    () => inactiveMemoryDirectoryUris(config, metadata, uri => uri),
+  );
+  if (hashEarlyResult !== undefined) return hashEarlyResult;
   const projected = parseMemoryDocument(targetUri, scrub.cleaned);
   if (!projected || projected.metadata.topicMaintenanceError)
     return argumentError('Topic maintenance shared projection is malformed or stale.');
@@ -1292,7 +1332,11 @@ const writeSharedMemoryReplacement = Effect.fn('mcp_server.writeSharedMemoryRepl
   messages.push(
     ...(yield* publishShareGitChange(resolved.config.worktree, relativePath, `share: update ${relativePath}`)),
   );
-  const result: CallToolResult = {content: [{type: 'text', text: EffectArray.join(messages, '\n')}]};
+  const callerHash = documentCallerContentHash(targetUri, scrub.cleaned);
+  const result: CallToolResult = {
+    content: [{type: 'text', text: EffectArray.join(messages, '\n')}],
+    ...(callerHash === undefined ? {} : {structuredContent: {contentHash: callerHash}}),
+  };
   return result;
 });
 
@@ -1360,6 +1404,16 @@ const memoryUriFor = Effect.fn('mcpServer.memoryUriFor')(function* (
     : `threadnote-${safeTimestamp()}-${Effect2.pipe(yield* sha256(memory), EffectString.slice(0, 12))}.md`;
   return `${memoryDirectoryUri(config, metadata)}/${filename}`;
 });
+
+function inactiveMemoryDirectoryUris(
+  config: RuntimeConfig,
+  metadata: MemoryMetadata,
+  mapDirectoryUri: (uri: string) => string,
+): readonly string[] {
+  return EffectArray.map(['archived', 'expired', 'superseded'] as const, status =>
+    mapDirectoryUri(memoryDirectoryUri(config, {...metadata, status})),
+  );
+}
 
 function memoryDirectoryUri(config: RuntimeConfig, metadata: MemoryMetadata): string {
   const baseUri = `threadnote://user/${uriSegment(config.user)}/memories`;

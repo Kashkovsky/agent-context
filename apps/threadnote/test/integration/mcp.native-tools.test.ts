@@ -2,7 +2,7 @@ import {Array as EffectArray, Option as EffectOption, Record as EffectRecord} fr
 import {TestError} from '@threadnote/testing/test-error';
 import {createHash} from '@threadnote/testing/node-crypto';
 import {existsSync} from '@threadnote/testing/node-fs';
-import {mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile} from '@threadnote/testing/node-fs-promises';
+import {mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile} from '@threadnote/testing/node-fs-promises';
 import {execFileSync} from '@threadnote/testing/node-child-process';
 import {tmpdir} from '@threadnote/testing/node-os';
 import {basename, join} from '@threadnote/testing/node-path';
@@ -2701,6 +2701,175 @@ describe('Threadnote MCP toolsets', () => {
         expect(readTextAt(output, 0)).toContain('Replacement evidence.');
         expect(readTextAt(output, 1)).toContain(`canonical ${canonicalUri}`);
         expect(structured).toMatchObject({canonicalUri, requestedUri});
+      },
+      {toolset: 'core'},
+    );
+  });
+  it('returns a caller content hash and rejects stale or absent-conflicting durable writes', async () => {
+    await withMcpClient(
+      async (client, fixture) => {
+        const uri = 'threadnote://user/test-user/memories/durable/projects/threadnote/mcp-content-hash.md';
+        const file = join(
+          fixture.home,
+          'data',
+          'local',
+          'user',
+          'test-user',
+          'memories',
+          'durable',
+          'projects',
+          'threadnote',
+          'mcp-content-hash.md',
+        );
+        const write = (text: string, extra: Record<string, unknown> = {}) =>
+          client.callTool(
+            {
+              arguments: {
+                kind: 'durable',
+                project: 'threadnote',
+                sourceAgentClient: 'integration-test',
+                text,
+                topic: 'mcp-content-hash',
+                ...extra,
+              },
+              name: 'remember_context',
+            },
+            undefined,
+            {timeout: 30000},
+          );
+        const hashOf = (result: CallToolResult): string => {
+          const hash = decodeJsonObject(result.structuredContent).contentHash;
+          if (typeof hash !== 'string') throw new TypeError('Expected a contentHash string.');
+          return hash;
+        };
+        const created = await write('Hash body one.', {expectedContentHash: 'absent'});
+        expect(created.isError, JSON.stringify(created)).not.toBe(true);
+        const firstHash = hashOf(created);
+
+        const read = await client.callTool(
+          {arguments: {responseFormat: 'dual', uri}, name: 'read_context'},
+          undefined,
+          {timeout: 30000},
+        );
+        expect(read.isError, JSON.stringify(read)).not.toBe(true);
+        expect(decodeJsonObject(read.structuredContent).contentHash).toBe(firstHash);
+
+        // absent fails when the topic exists, and the file stays as it was.
+        const before = await readFile(file, 'utf8');
+        const absentConflict = await write('Hash body two.', {expectedContentHash: 'absent'});
+        expect(absentConflict.isError).toBe(true);
+        expect(decodeJsonObject(absentConflict.structuredContent)).toMatchObject({
+          contentHash: firstHash,
+          failureCode: 'memory-conflict',
+          memoryUri: uri,
+        });
+        expect(await readFile(file, 'utf8')).toBe(before);
+
+        // A stale hash fails the same way; the current hash updates the memory.
+        const stale = await write('Hash body two.', {
+          expectedContentHash: Effect.pipe('f', EffectString.repeat(64)),
+          replaceUri: uri,
+        });
+        expect(stale.isError).toBe(true);
+        expect(decodeJsonObject(stale.structuredContent)).toMatchObject({
+          contentHash: firstHash,
+          failureCode: 'memory-conflict',
+        });
+        expect(await readFile(file, 'utf8')).toBe(before);
+        const updated = await write('Hash body two.', {expectedContentHash: firstHash, replaceUri: uri});
+        expect(updated.isError, JSON.stringify(updated)).not.toBe(true);
+        const secondHash = hashOf(updated);
+        expect(secondHash).not.toBe(firstHash);
+
+        // Same content makes no write, even with an old hash or absent.
+        const stored = await readFile(file, 'utf8');
+        const mtime = (await stat(file)).mtimeMs;
+        for (const expectedContentHash of [firstHash, 'absent']) {
+          const retry = await write('Hash body two.', {expectedContentHash, replaceUri: uri});
+          expect(retry.isError, JSON.stringify(retry)).not.toBe(true);
+          expect(decodeJsonObject(retry.structuredContent)).toMatchObject({contentHash: secondHash, unchanged: true});
+        }
+        expect(await readFile(file, 'utf8')).toBe(stored);
+        expect((await stat(file)).mtimeMs).toBe(mtime);
+
+        // Without the argument the write replaces the file as before.
+        const replaced = await write('Hash body three.', {replaceUri: uri});
+        expect(replaced.isError, JSON.stringify(replaced)).not.toBe(true);
+        expect(await readFile(file, 'utf8')).toContain('Hash body three.');
+      },
+      {toolset: 'core'},
+    );
+  });
+  it('counts an archived memory as existing for an absent content hash and recalls the caller hash', async () => {
+    await withMcpClient(
+      async (client, fixture) => {
+        const archivedDirectory = join(
+          fixture.home,
+          'data',
+          'local',
+          'user',
+          'test-user',
+          'memories',
+          'durable',
+          'archived',
+          'threadnote',
+        );
+        await mkdir(archivedDirectory, {recursive: true});
+        await writeFile(
+          join(archivedDirectory, 'threadnote-archived-hash.md'),
+          Effect.pipe(
+            canonicalMemoryContent('mcp-archived-hash', 'Archived hash body.'),
+            EffectString.replace('status: active', 'status: archived'),
+          ),
+          'utf8',
+        );
+        const conflict = await client.callTool(
+          {
+            arguments: {
+              expectedContentHash: 'absent',
+              kind: 'durable',
+              project: 'threadnote',
+              sourceAgentClient: 'integration-test',
+              text: 'New body for an archived topic.',
+              topic: 'mcp-archived-hash',
+            },
+            name: 'remember_context',
+          },
+          undefined,
+          {timeout: 30000},
+        );
+        expect(conflict.isError).toBe(true);
+        expect(decodeJsonObject(conflict.structuredContent)).toMatchObject({failureCode: 'memory-conflict'});
+
+        await writeCanonicalMemory(
+          fixture.home,
+          'mcp-recall-hash.md',
+          canonicalMemoryContent('mcp-recall-hash', 'Recall hash anchor qz-hash-4411.'),
+        );
+        await prepareReadyFixture(fixture);
+        const recalled = await client.callTool(
+          {
+            arguments: {project: 'threadnote', query: 'qz-hash-4411', responseFormat: 'dual', threshold: 0},
+            name: 'recall_context',
+          },
+          undefined,
+          {timeout: 5000},
+        );
+        expect(recalled.isError).not.toBe(true);
+        const [first] = recordArray(decodeJsonObject(recalled.structuredContent).results);
+        const read = await client.callTool(
+          {
+            arguments: {
+              responseFormat: 'dual',
+              uri: 'threadnote://user/test-user/memories/durable/projects/threadnote/mcp-recall-hash.md',
+            },
+            name: 'read_context',
+          },
+          undefined,
+          {timeout: 30000},
+        );
+        expect(typeof first?.contentHash).toBe('string');
+        expect(first?.contentHash).toBe(decodeJsonObject(read.structuredContent).contentHash);
       },
       {toolset: 'core'},
     );

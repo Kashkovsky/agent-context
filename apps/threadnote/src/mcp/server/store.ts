@@ -100,6 +100,7 @@ export function registerStoreTool(
           'defer: nonempty codeRefs; status=active (default)',
         ),
         clearKeywords: McpInput.boolean('handoff/smoke allowed'),
+        expectedContentHash: McpInput.string(),
         kind: McpInput.literals(['durable', 'handoff', 'incident', 'preference', 'smoke']),
         keywords: McpInput.stringOrStrings('Explicit search keywords; no smoke', {
           maximumItems: 32,
@@ -112,11 +113,7 @@ export function registerStoreTool(
               type: Schema.Literals(MEMORY_RELATION_TYPES),
               uri: Schema.String,
             }),
-          )
-            .check(Schema.isMaxLength(MAX_MEMORY_RELATIONS))
-            .annotate({
-              description: `Typed links; max ${MAX_MEMORY_RELATIONS}`,
-            }),
+          ).check(Schema.isMaxLength(MAX_MEMORY_RELATIONS)),
         ),
         replaceUri: McpInput.string('Replaced memory URI'),
         regenerateKeywords: McpInput.boolean('no handoff/smoke'),
@@ -133,6 +130,7 @@ export function registerStoreTool(
         citationPolicy,
         clearKeywords,
         codeRefs,
+        expectedContentHash,
         keywords,
         kind,
         project,
@@ -174,6 +172,7 @@ export function registerStoreTool(
       if (
         scopeSource === undefined &&
         context.requestContext.liveTransport &&
+        expectedContentHash === undefined &&
         compiledHandoffSaveIdentity() &&
         eligibleOwnedHandoff(ownedArgs, config.user)
       )
@@ -379,6 +378,7 @@ export function registerStoreTool(
           }
           const result = yield* writeCursorCloudSharedMemory(config, selectedShare!, {
             bodyText: checkedText.value,
+            expectedContentHash,
             expectedSourceContent: authoredRelations.targets,
             metadata: scopedMetadata,
             replaceUri,
@@ -416,6 +416,7 @@ export function registerStoreTool(
         const result = yield* writeDurableMemory(config, {
           bodyText: checkedText.value,
           deferredCodeAnchor,
+          expectedContentHash,
           expectedReplaceContent: replacement?.record?.content,
           expectedReplaceMemoryId: replacement?.memoryId,
           expectedSourceContent: authoredRelations.targets,

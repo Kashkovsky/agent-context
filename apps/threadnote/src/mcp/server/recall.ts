@@ -96,6 +96,9 @@ import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {
   canonicalReadMetadata,
   canonicalReadMissing,
+  memoryReadContentHashFields,
+  memoryReadContentHashNotices,
+  memoryReadContentHashes,
   memoryReadResourcesFromNativeResult,
 } from './recall/read_projection.js';
 export {memoryReadResourcesFromNativeResult} from './recall/read_projection.js';
@@ -1705,6 +1708,7 @@ export function registerReadTool(
               return argumentError(errorMessage(failure));
             }
             const read = projected.success;
+            const contentHashes = memoryReadContentHashes(resources);
             return {
               _meta: {
                 ...(memoryScope ? {'threadnote.io/memory-scope': cursorCloudMemoryScopeReceipt(memoryScope)} : {}),
@@ -1728,8 +1732,11 @@ export function registerReadTool(
                 ...(read.receipt === undefined ? [] : [{type: 'text' as const, text: read.receipt}]),
                 ...EffectArray.map(memoryReadMcpNotices(read, responseFormat), text => ({type: 'text' as const, text})),
                 ...EffectArray.map(missingRecoveries, text => ({type: 'text' as const, text})),
+                ...(responseFormat === 'dual' ? [] : memoryReadContentHashNotices(contentHashes)),
               ],
-              ...(responseFormat === 'dual' ? {structuredContent: read.structuredContent} : {}),
+              ...(responseFormat === 'dual'
+                ? {structuredContent: {...read.structuredContent, ...memoryReadContentHashFields(contentHashes)}}
+                : {}),
             };
           }),
           {boundProgram: true},
