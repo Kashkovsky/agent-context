@@ -83,8 +83,8 @@ fcEffectProp(
         expect(yield* fs.readFileString(configPath)).toBe(original);
       }),
     ).pipe(provideTestLayer(ApplicationLayer)),
-  // Each run is a full MCP install: about 0.9 s of CPU and 1.7 s wall time on a loaded host. Eight runs sample the
-  // 16 layout and order shapes; 40 runs needed 36 s of CPU alone and timed out at 30 s.
+  // Each run is a full MCP install: about 0.9 s of CPU and 1.7 s wall time on a loaded host. Eight random runs sample
+  // the 16 layout and order shapes; 40 runs needed 36 s of CPU alone and timed out at 30 s.
   {fastCheck: {numRuns: 8}},
 );
 
@@ -148,6 +148,6 @@ fcEffectProp(
         expect(yield* fs.readFileString(configPath)).toBe(original);
       }),
     ).pipe(provideTestLayer(ApplicationLayer)),
-  // Same per-run install cost as above; eight runs sample the 8 layout and order shapes.
+  // Same per-run install cost as above; eight random runs sample, not enumerate, the 8 layout and order shapes.
   {fastCheck: {numRuns: 8}},
 );
