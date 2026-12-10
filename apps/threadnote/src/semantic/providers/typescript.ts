@@ -388,10 +388,11 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
           : fixed.view.kind === 'disk'
             ? fixed.documentVersion !== null
             : fixed.documentVersion === null) ||
-        invalidated ||
         !['typescript', 'typescriptreact', 'javascript', 'javascriptreact'].includes(language)
       )
         return yield* invalid();
+      // An interrupted write or policy check left engine state uncertain; the caller input is still valid.
+      if (invalidated) return yield* SemanticSessionFault.make({reason: 'stale'});
       const previous = documents.get(fixed.uri);
       const diskCapture =
         sourceEvidence && fixed.documentVersion === null

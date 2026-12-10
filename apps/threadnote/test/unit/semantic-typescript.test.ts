@@ -481,6 +481,34 @@ describe('TypeScript observation fences', () => {
       expect((yield* session.query('definition', next, {line: 0, character: 4}, 1000)).status).toBe('stale');
     }),
   );
+  effectIt.effect('reports stale, not invalid, for a valid view after an interrupted synchronization', () =>
+    Effect.gen(function* () {
+      const sent = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let block = false;
+      const client = {
+        ...fakeClient(() => Effect.succeed(null)),
+        notify: () =>
+          block ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(release))) : Effect.void,
+      };
+      const first = observation('let x = 1;');
+      const session = yield* makeTypeScriptSession(client, options(first));
+      const ready = yield* session.upsert(first, 'let x = 1;', 'typescript', 1000);
+      expect((yield* session.query('hover', ready, {line: 0, character: 4}, 1000)).status).toBe('ok');
+      block = true;
+      const edited = observation('let x = 2;', {documentVersion: 2});
+      const pending = yield* Effect.forkChild(session.upsert(edited, 'let x = 2;', 'typescript', 1000));
+      yield* Deferred.await(sent);
+      yield* Fiber.interrupt(pending);
+      block = false;
+      expect(yield* session.available).toBe(false);
+      const retry = observation('let x = 1;', {documentVersion: 3});
+      expect(yield* session.upsert(retry, 'let x = 1;', 'typescript', 1000).pipe(Effect.flip)).toMatchObject({
+        reason: 'stale',
+      });
+      expect((yield* session.query('hover', ready, {line: 0, character: 4}, 1000)).status).toBe('stale');
+    }),
+  );
   effectIt.effect('binds new/resolved/remaining diagnostics to their own observation', () =>
     Effect.gen(function* () {
       let mismatch = true;
