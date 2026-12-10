@@ -596,6 +596,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           !session.sources
             ? yield* Rust.readySavedDiskObservation(session.api, session.basis, fixed)
             : undefined;
+        if (session && control) yield* control.stage('preparing-project');
         let diskBasis =
           readyRustObservation?.configuration ??
           (session ? yield* configurationBasis(providerId, worktree, session.startup) : '');

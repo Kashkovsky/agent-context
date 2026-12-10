@@ -1,7 +1,7 @@
 import {Digest as EffectDigest} from 'effect/crypto';
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
-import {Effect, FileSystem, Option, Path, Schema, Semaphore} from 'effect';
+import {Effect, FileSystem, Option, Path, Schema, Semaphore, Stream} from 'effect';
 import {
   runtimeNativePlatformTarget,
   runtimeReadBoundedStableRegularFile,
@@ -18,6 +18,7 @@ import {
   type UntrackedContentNote,
 } from './lsp_transport.js';
 import {
+  basisFault,
   chargeBudget,
   digestLimits,
   gitIndexEntries,
@@ -51,16 +52,20 @@ export const boundedFileDigest = Effect.fn('semantic.boundedFileDigest')(functio
   );
 });
 /** A `prerequisite` refusal with a bounded reason; the path is the refused entry's, relative to the root. */
-const refusal = (path: Path.Path, canonical: string, file: string, reason: ProjectPreparationDiagnostic['reason']) => {
-  const relativePath = EffectString.replaceAll(path.sep, '/')(path.relative(canonical, file));
-  return LspFault.make({
-    code: 'prerequisite',
-    preparationDiagnostic: {
-      reason,
-      relativePath: Schema.is(PreparationRelativePath)(relativePath) ? relativePath : undefined,
-    },
-  });
-};
+const refusal = (path: Path.Path, canonical: string, file: string, reason: ProjectPreparationDiagnostic['reason']) =>
+  basisFault('prerequisite', reason, portableRelative(path, canonical, file));
+/** An error without a diagnostic would be a silent refusal; it gets one with the entry it was reading. */
+const diagnosed =
+  (relative?: string) =>
+  (error: unknown): unknown =>
+    Schema.is(LspFault)(error) && error.preparationDiagnostic !== undefined
+      ? error
+      : basisFault(Schema.is(LspFault)(error) ? error.code : 'rejected', 'unreadable', relative);
+/** Real monorepos have one configuration or more for each package, and generated `files` lists. */
+const maximumConfigurations = 20_000;
+const maximumConfigurationBytes = 16 * 1024 * 1024;
+/** `packed-refs` grows with the ref count. It is scanned line by line, never held or hashed as one. */
+const maximumPackedRefsBytes = 512 * 1024 * 1024;
 /**
  * Shared bounded validation; only extends backedges classify configuration resolution.
  * Plugins are refused only when `refusePlugins` is set, for the selected project's closure.
@@ -78,18 +83,19 @@ const configurationValidator = Effect.fn('semantic.configurationValidator')(func
   const validateConfiguration = (file: string): Effect.Effect<void, unknown> =>
     Effect.gen(function* () {
       if (configurations.has(file)) return;
-      if (
-        configurations.size >= 256 ||
-        !EffectString.startsWith(canonical + path.sep)(file) ||
-        (yield* fs.realPath(file)) !== file
-      )
+      if (configurations.size >= maximumConfigurations) return yield* refuse(file, 'configuration-count-over-limit');
+      if (!EffectString.startsWith(canonical + path.sep)(file) || (yield* fs.realPath(file)) !== file)
         return yield* refuse(file, 'configuration-not-canonical');
       configurations.add(file);
       const resolvedExtensions: string[] = [];
       extensionsByFile.set(file, resolvedExtensions);
-      if (Number((yield* fs.stat(file)).size) > 1024 * 1024) return yield* LspFault.make({code: 'capacity'});
+      if (Number((yield* fs.stat(file)).size) > maximumConfigurationBytes)
+        return yield* basisFault('capacity', 'file-too-large', portableRelative(path, canonical, file));
       const errors: ParseError[] = [];
-      const raw: unknown = parseJsonc(yield* readBoundedText(file, 1024 * 1024), errors, {allowTrailingComma: true});
+      const text = yield* readBoundedText(file, maximumConfigurationBytes).pipe(
+        Effect.mapError(() => refuse(file, 'configuration-invalid')),
+      );
+      const raw: unknown = parseJsonc(text, errors, {allowTrailingComma: true});
       if (errors.length) return yield* refuse(file, 'configuration-invalid');
       const configuration = yield* Schema.decodeUnknownEffect(
         Schema.Struct({
@@ -153,7 +159,7 @@ export const typeScriptConfigurationHasExtendsCycle = Effect.fn('semantic.typeSc
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const canonical = yield* fs.realPath(root);
-    if (canonical !== path.resolve(root)) return yield* LspFault.make({code: 'prerequisite'});
+    if (canonical !== path.resolve(root)) return yield* basisFault('prerequisite', 'root-not-canonical');
     if (!EffectString.startsWith(canonical + path.sep)(selected) || !EffectString.endsWith('.json')(selected))
       return false;
     const validator = yield* configurationValidator(canonical, true);
@@ -241,8 +247,8 @@ const symlinkTargetEntry = Effect.fn('semantic.symlinkTargetEntry')(function* (
   }
   if (info.type !== 'File') return yield* refuse('symlink-to-unsupported-file-type');
   const size = Number(info.size);
-  if (size > digestLimits.fileBytes) return yield* LspFault.make({code: 'capacity'});
-  yield* chargeBudget(budget, size, digestLimits.totalBytes);
+  if (size > digestLimits.fileBytes) return yield* basisFault('capacity', 'file-too-large', relative);
+  yield* chargeBudget(budget, size, digestLimits.totalBytes, relative);
   // The target may be on a slow mount: the streamed hash stops when the readiness deadline interrupts it.
   const hash = yield* fromPromiseInterruptibleAwaiting(
     signal => runtimeSha256BoundedStableRegularFile(target.value, size, signal),
@@ -263,36 +269,58 @@ const packageInstallRecordEntries = Effect.fn('semantic.packageInstallRecordEntr
   for (const record of packageInstallRecords) {
     const file = path.join(directory, record);
     if (Option.isSome(yield* fs.readLink(file).pipe(Effect.option)))
-      return yield* LspFault.make({code: 'prerequisite'});
+      return yield* basisFault('prerequisite', 'symlink-not-allowed', `${relative}/${record}`);
     const info = yield* fs.stat(file).pipe(Effect.option);
     if (Option.isNone(info)) continue;
     const size = Number(info.value.size);
-    if (info.value.type !== 'File' || size > digestLimits.fileBytes) return yield* LspFault.make({code: 'capacity'});
-    yield* chargeBudget(budget, size, digestLimits.totalBytes);
-    entries.push([`${relative}/${record}`, yield* boundedFileDigest(file, size)]);
+    if (info.value.type !== 'File')
+      return yield* basisFault('prerequisite', 'unsupported-file-type', `${relative}/${record}`);
+    if (size > digestLimits.fileBytes) return yield* basisFault('capacity', 'file-too-large', `${relative}/${record}`);
+    yield* chargeBudget(budget, size, digestLimits.totalBytes, `${relative}/${record}`);
+    entries.push([
+      `${relative}/${record}`,
+      yield* boundedFileDigest(file, size).pipe(Effect.mapError(diagnosed(`${relative}/${record}`))),
+    ]);
   }
   return entries;
+});
+/** One small Git metadata file; the diagnostic names it by its place under `.git`, also for a linked worktree. */
+const gitMetadataText = (file: string, name: string) =>
+  readBoundedText(file, 8192).pipe(Effect.mapError(() => basisFault('prerequisite', 'git-metadata-invalid', name)));
+/** The `<oid>\n` form of a loose ref, so `git pack-refs` alone does not change the basis. */
+const packedRef = Effect.fn('semantic.packedRef')(function* (file: string, ref: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const info = yield* fs.stat(file);
+  if (info.type !== 'File') return yield* basisFault('prerequisite', 'unsupported-file-type', '.git/packed-refs');
+  if (Number(info.size) > maximumPackedRefsBytes)
+    return yield* basisFault('capacity', 'file-too-large', '.git/packed-refs');
+  const line = yield* fs
+    .stream(file)
+    .pipe(Stream.decodeText(), Stream.splitLines, Stream.filter(EffectString.endsWith(` ${ref}`)), Stream.runHead);
+  return Option.map(line, value => `${EffectString.slice(0, -ref.length - 1)(value)}\n`);
 });
 /** Worktree and common branch metadata, read without traversing Git object storage. */
 const gitMetadataEntries = Effect.fn('semantic.gitMetadataEntries')(function* (canonical: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const entries: [string, string][] = [];
+  const invalid = (name: string) => basisFault('prerequisite', 'git-metadata-invalid', name);
   const git = path.join(canonical, '.git');
   if (yield* fs.exists(git)) {
     const info = yield* fs.stat(git);
     let directory = git;
     if (info.type === 'File') {
-      if (Number(info.size) > 8192) return yield* LspFault.make({code: 'prerequisite'});
-      const text = EffectString.trim(yield* readBoundedText(git, 8192));
-      if (!EffectString.startsWith('gitdir: ')(text)) return yield* LspFault.make({code: 'prerequisite'});
-      directory = yield* fs.realPath(path.resolve(canonical, EffectString.slice(8)(text)));
+      const text = EffectString.trim(yield* gitMetadataText(git, '.git'));
+      if (!EffectString.startsWith('gitdir: ')(text)) return yield* invalid('.git');
+      directory = yield* fs
+        .realPath(path.resolve(canonical, EffectString.slice(8)(text)))
+        .pipe(Effect.mapError(() => invalid('.git')));
     }
-    const head = yield* readBoundedText(path.join(directory, 'HEAD'), 8192);
+    const head = yield* gitMetadataText(path.join(directory, 'HEAD'), '.git/HEAD');
     entries.push(['git:HEAD', head]);
     const commonFile = path.join(directory, 'commondir');
     const common = (yield* fs.exists(commonFile))
-      ? path.resolve(directory, EffectString.trim(yield* readBoundedText(commonFile, 8192)))
+      ? path.resolve(directory, EffectString.trim(yield* gitMetadataText(commonFile, '.git/commondir')))
       : directory;
     if (EffectString.startsWith('ref: ')(head)) {
       const ref = EffectString.trim(EffectString.slice(5)(head));
@@ -301,13 +329,13 @@ const gitMetadataEntries = Effect.fn('semantic.gitMetadataEntries')(function* (c
         EffectString.includes('..')(ref) ||
         EffectString.includes('\\')(ref)
       )
-        return yield* LspFault.make({code: 'prerequisite'});
+        return yield* invalid('.git/HEAD');
       const file = path.join(common, ref);
-      if (yield* fs.exists(file)) entries.push(['git:ref', yield* readBoundedText(file, 8192)]);
       const packed = path.join(common, 'packed-refs');
-      if (yield* fs.exists(packed)) {
-        if (Number((yield* fs.stat(packed)).size) > 4 * 1024 * 1024) return yield* LspFault.make({code: 'capacity'});
-        entries.push(['git:packed', yield* boundedFileDigest(packed, 4 * 1024 * 1024)]);
+      if (yield* fs.exists(file)) entries.push(['git:ref', yield* gitMetadataText(file, `.git/${ref}`)]);
+      else if (yield* fs.exists(packed)) {
+        const value = yield* packedRef(packed, ref).pipe(Effect.mapError(diagnosed('.git/packed-refs')));
+        if (Option.isSome(value)) entries.push(['git:ref', value.value]);
       }
     }
   }
@@ -329,7 +357,7 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const canonical = yield* fs.realPath(root);
-  if (canonical !== path.resolve(root)) return yield* LspFault.make({code: 'prerequisite'});
+  if (canonical !== path.resolve(root)) return yield* basisFault('prerequisite', 'root-not-canonical');
   const pending = [canonical];
   const entries: [string, string][] = [];
   let files = 0;
@@ -338,8 +366,10 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
   const largeReads = sdk ? yield* Semaphore.make(1) : undefined;
   while (pending.length) {
     const directory = pending.pop()!;
-    const names = (yield* fs.readDirectory(directory)).sort();
-    if (names.length + files > digestLimits.walkFiles) return yield* LspFault.make({code: 'capacity'});
+    const directoryRelative = portableRelative(path, canonical, directory);
+    const names = (yield* fs.readDirectory(directory).pipe(Effect.mapError(diagnosed(directoryRelative)))).sort();
+    if (names.length + files > digestLimits.walkFiles)
+      return yield* basisFault('capacity', 'file-count-over-limit', directoryRelative);
     yield* Effect.forEach(
       names,
       name =>
@@ -351,11 +381,11 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
             if (name === 'node_modules') entries.push(...(yield* packageInstallRecordEntries(file, relative, budget)));
             return;
           }
-          if (++files > digestLimits.walkFiles) return yield* LspFault.make({code: 'capacity'});
+          if (++files > digestLimits.walkFiles) return yield* basisFault('capacity', 'file-count-over-limit', relative);
           // Symlinked or external project roots need explicit provider qualification; never silently omit them.
           const link = yield* fs.readLink(file).pipe(Effect.option);
           if (Option.isSome(link)) {
-            if (untracked === undefined) return yield* LspFault.make({code: 'prerequisite'});
+            if (untracked === undefined) return yield* basisFault('prerequisite', 'symlink-not-allowed', relative);
             entries.push(yield* symlinkTargetEntry(canonical, file, ignored, budget, untracked));
             // A symlinked project configuration keeps its refusal: validation requires a canonical path.
             if (projectConfiguration && projectConfigurationName(name)) yield* validateConfiguration(file);
@@ -371,30 +401,28 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
           const size = Number(before.size);
           const rustDriver =
             rustSdkDriver?.path === relative && rustSdkDriver.bytes === size ? rustSdkDriver : undefined;
-          if (
-            before.type !== 'File' ||
-            (!rustDriver && size > (sdk ? digestLimits.sdkFileBytes : digestLimits.fileBytes))
-          )
-            return yield* LspFault.make({code: 'capacity'});
-          yield* chargeBudget(budget, size, sdk ? digestLimits.sdkTotalBytes : digestLimits.totalBytes);
+          if (before.type !== 'File') return yield* basisFault('capacity', 'unsupported-file-type', relative);
+          if (!rustDriver && size > (sdk ? digestLimits.sdkFileBytes : digestLimits.fileBytes))
+            return yield* basisFault('capacity', 'file-too-large', relative);
+          yield* chargeBudget(budget, size, sdk ? digestLimits.sdkTotalBytes : digestLimits.totalBytes, relative);
           const read = rustDriver
             ? fromPromiseInterruptibleAwaiting(
                 signal => runtimeSha256BoundedStableRegularFile(file, size, signal),
-                () => LspFault.make({code: 'rejected'}),
+                () => basisFault('rejected', 'unreadable', relative),
               )
             : boundedFileDigest(file, size);
           const hash = yield* largeReads && size > digestLimits.sharedReadBytes ? largeReads.withPermit(read) : read;
           if (rustDriver?.sha256 !== undefined && hash !== rustDriver.sha256)
-            return yield* LspFault.make({code: 'rejected'});
+            return yield* basisFault('rejected', 'file-changed', relative);
           if (projectConfiguration && projectConfigurationName(name)) yield* validateConfiguration(file);
           const after = yield* fs.stat(file);
           if (
             after.size !== before.size ||
             Option.getOrUndefined(after.mtime)?.getTime() !== Option.getOrUndefined(before.mtime)?.getTime()
           )
-            return yield* LspFault.make({code: 'rejected'});
+            return yield* basisFault('rejected', 'file-changed', relative);
           entries.push([relative, hash]);
-        }),
+        }).pipe(Effect.mapError(diagnosed(portableRelative(path, canonical, path.join(directory, name))))),
       {concurrency: sdk ? 8 : 1, discard: true},
     );
   }
@@ -402,7 +430,7 @@ const treeDigest = Effect.fn('semantic.treeDigest')(function* (
   return sha256HexSync(JSON.stringify(sortEntries(entries)));
 });
 export const semanticTreeDigest = (root: string, projectConfiguration = false) =>
-  treeDigest(root, projectConfiguration, false);
+  treeDigest(root, projectConfiguration, false).pipe(Effect.mapError(diagnosed()));
 /** npm, pnpm, Yarn Berry and Yarn Classic write these records in node_modules on each install. */
 const packageInstallRecords = ['.package-lock.json', '.modules.yaml', '.yarn-state.yml', '.yarn-integrity'];
 /**
@@ -413,7 +441,7 @@ const gitIgnoredPaths = (root: string) =>
   gitOutput(
     root,
     ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
-    4 * 1024 * 1024,
+    digestLimits.ignoredListingBytes,
   ).pipe(
     Effect.map(
       output =>
@@ -459,11 +487,11 @@ const gitIndexDigest = Effect.fn('semantic.gitIndexDigest')(function* (
  * Symlinks are hashed on their link text plus the target state of symlinkTargetEntry. Links to outside directories
  * are reported once per digest to SemanticUntrackedContent.
  */
-export const semanticTypeScriptProjectDigest = Effect.fn('semantic.typeScriptProjectDigest')(function* (root: string) {
+const typeScriptProjectDigest = Effect.fn('semantic.typeScriptProjectDigest')(function* (root: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const canonical = yield* fs.realPath(root);
-  if (canonical !== path.resolve(root)) return yield* LspFault.make({code: 'prerequisite'});
+  if (canonical !== path.resolve(root)) return yield* basisFault('prerequisite', 'root-not-canonical');
   const ignored = yield* gitIgnoredPaths(root);
   const untracked: string[] = [];
   const indexed = yield* gitIndexDigest(canonical, ignored, untracked);
@@ -473,6 +501,8 @@ export const semanticTypeScriptProjectDigest = Effect.fn('semantic.typeScriptPro
   if (untracked.length > 0) (yield* SemanticUntrackedContent)(untrackedContentNote(untracked));
   return digest;
 });
+export const semanticTypeScriptProjectDigest = (root: string) =>
+  typeScriptProjectDigest(root).pipe(Effect.mapError(diagnosed()));
 /** At most two link paths that fit the note schema, in path order, and the full count. */
 const untrackedContentNote = (links: ReadonlyArray<string>): UntrackedContentNote => ({
   count: links.length,

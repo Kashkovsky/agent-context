@@ -12,6 +12,7 @@ import {
   Schema,
   Semaphore,
   String as EffectString,
+  Predicate,
 } from 'effect';
 import {commandEnvironment, CommandExecutor} from '@threadnote/platform/command';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
@@ -149,7 +150,23 @@ export function makeSemanticStartupBinding(initial?: SemanticStartupControl) {
     untrackedContent,
     /** A project-basis digest for this startup: its refusal and its untracked-content note reach the job. */
     observeBasis: <A, E, R>(basis: Effect.Effect<A, E, R>) =>
-      basis.pipe(Effect.onError(failed), Effect.provideService(SemanticUntrackedContent, untrackedContent)),
+      basis.pipe(
+        Effect.onError(failed),
+        // A verifier process that dies or times out raises no LspFault; the reply must still say what failed.
+        Effect.tapError(error =>
+          Effect.sync(() => {
+            if (Schema.is(LspFault)(error)) return;
+            const timedOut = Predicate.isTagged(error, 'CommandTimedOut');
+            control?.preparationFailure?.(
+              LspFault.make({
+                code: timedOut ? 'timeout' : 'rejected',
+                preparationDiagnostic: {reason: 'verifier-failed'},
+              }),
+            );
+          }),
+        ),
+        Effect.provideService(SemanticUntrackedContent, untrackedContent),
+      ),
   };
 }
 interface Job {

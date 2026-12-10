@@ -39,7 +39,7 @@ export const JavaPreparationDiagnostic = Schema.Struct({
   entryType: Schema.Literals(['File', 'Directory']),
   relativePath: Schema.optional(PreparationRelativePath),
 });
-/** Why the project basis refused an entry; for a symlink the path names the link, never its target. */
+/** Why the project basis refused; for a symlink the path names the link, never its target. */
 export const ProjectPreparationDiagnostic = Schema.Struct({
   reason: Schema.Literals([
     'symlink-to-worktree-or-ancestor',
@@ -51,6 +51,21 @@ export const ProjectPreparationDiagnostic = Schema.Struct({
     'configuration-plugins',
     'configuration-unresolved-extends',
     'configuration-reference-outside',
+    'configuration-count-over-limit',
+    'file-too-large',
+    'file-count-over-limit',
+    'byte-total-over-limit',
+    'direct-read-over-limit',
+    'git-output-over-limit',
+    'git-timeout',
+    'git-failed',
+    'git-metadata-invalid',
+    'unsupported-file-type',
+    'symlink-not-allowed',
+    'root-not-canonical',
+    'file-changed',
+    'unreadable',
+    'verifier-failed',
   ]),
   relativePath: Schema.optional(PreparationRelativePath),
 });
