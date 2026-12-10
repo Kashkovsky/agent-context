@@ -64,6 +64,10 @@ const diagnosed =
 /** Real monorepos have one configuration or more for each package, and generated `files` lists. */
 const maximumConfigurations = 20_000;
 const maximumConfigurationBytes = 16 * 1024 * 1024;
+/** All configurations of one digest, also those reached only through `extends` or `references`. */
+const maximumConfigurationTotalBytes = 256 * 1024 * 1024;
+/** A ref line is an object ID and a ref name; a longer line is not a `packed-refs` file and is not buffered. */
+const maximumPackedRefsLine = 16 * 1024;
 /** `packed-refs` grows with the ref count. It is scanned line by line, never held or hashed as one. */
 const maximumPackedRefsBytes = 512 * 1024 * 1024;
 /**
@@ -77,6 +81,7 @@ const configurationValidator = Effect.fn('semantic.configurationValidator')(func
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const configurations = new Set<string>();
+  const budget: DigestBudget = {totalBytes: 0};
   const extensionsByFile = new Map<string, string[]>();
   const refuse = (file: string, reason: ProjectPreparationDiagnostic['reason']) =>
     refusal(path, canonical, file, reason);
@@ -89,8 +94,10 @@ const configurationValidator = Effect.fn('semantic.configurationValidator')(func
       configurations.add(file);
       const resolvedExtensions: string[] = [];
       extensionsByFile.set(file, resolvedExtensions);
-      if (Number((yield* fs.stat(file)).size) > maximumConfigurationBytes)
-        return yield* basisFault('capacity', 'file-too-large', portableRelative(path, canonical, file));
+      const size = Number((yield* fs.stat(file)).size);
+      const relative = portableRelative(path, canonical, file);
+      if (size > maximumConfigurationBytes) return yield* basisFault('capacity', 'file-too-large', relative);
+      yield* chargeBudget(budget, size, maximumConfigurationTotalBytes, relative);
       const errors: ParseError[] = [];
       const text = yield* readBoundedText(file, maximumConfigurationBytes).pipe(
         Effect.mapError(() => refuse(file, 'configuration-invalid')),
@@ -294,9 +301,20 @@ const packedRef = Effect.fn('semantic.packedRef')(function* (file: string, ref: 
   if (info.type !== 'File') return yield* basisFault('prerequisite', 'unsupported-file-type', '.git/packed-refs');
   if (Number(info.size) > maximumPackedRefsBytes)
     return yield* basisFault('capacity', 'file-too-large', '.git/packed-refs');
-  const line = yield* fs
-    .stream(file)
-    .pipe(Stream.decodeText(), Stream.splitLines, Stream.filter(EffectString.endsWith(` ${ref}`)), Stream.runHead);
+  let open = 0;
+  const line = yield* fs.stream(file).pipe(
+    Stream.decodeText(),
+    Stream.mapEffect(chunk => {
+      const newline = Option.getOrElse(EffectString.lastIndexOf('\n')(chunk), () => -1);
+      open = newline < 0 ? open + chunk.length : chunk.length - newline - 1;
+      return open > maximumPackedRefsLine
+        ? Effect.fail(basisFault('prerequisite', 'git-metadata-invalid', '.git/packed-refs'))
+        : Effect.succeed(chunk);
+    }),
+    Stream.splitLines,
+    Stream.filter(EffectString.endsWith(` ${ref}`)),
+    Stream.runHead,
+  );
   return Option.map(line, value => `${EffectString.slice(0, -ref.length - 1)(value)}\n`);
 });
 /** Worktree and common branch metadata, read without traversing Git object storage. */

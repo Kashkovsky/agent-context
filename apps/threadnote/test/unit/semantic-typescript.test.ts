@@ -846,6 +846,10 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
         expect(yield* semanticTypeScriptProjectDigest(repo.root)).toBe(loose);
         yield* pack(EffectString.repeat(40)('1'));
         expect(yield* semanticTypeScriptProjectDigest(repo.root)).not.toBe(loose);
+        yield* fs.writeFileString(repo.file('.git/packed-refs'), EffectString.repeat(1024 * 1024)('0'));
+        expect(yield* semanticTypeScriptProjectDigest(repo.root).pipe(Effect.flip)).toMatchObject({
+          preparationDiagnostic: {reason: 'git-metadata-invalid', relativePath: '.git/packed-refs'},
+        });
         yield* fs.truncate(repo.file('.git/packed-refs'), 512 * 1024 * 1024 + 1);
         expect(yield* semanticTypeScriptProjectDigest(repo.root).pipe(Effect.flip)).toMatchObject({
           code: 'capacity',
