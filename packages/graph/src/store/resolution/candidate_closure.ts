@@ -667,7 +667,7 @@ function createResolutionCandidateProjection(input: {
   let observations = 0;
   let observedKeyBytes = 0;
   let referenceFileOrdinal = -1;
-  const referenceFingerprintsForFile = new Set<bigint>();
+  let referenceFingerprintsForFile = new Set<bigint>();
 
   const observe = (
     identity: string,
@@ -723,7 +723,7 @@ function createResolutionCandidateProjection(input: {
       }
       if (fileOrdinal !== referenceFileOrdinal) {
         referenceFileOrdinal = fileOrdinal;
-        referenceFingerprintsForFile.clear();
+        referenceFingerprintsForFile = new Set<bigint>();
       }
       if (referenceFingerprintsForFile.has(observation.fingerprint)) return undefined;
       if (!spilling && associations >= input.maximumAssociations) {
