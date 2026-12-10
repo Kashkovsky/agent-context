@@ -7,7 +7,7 @@ import {
   TREE_SITTER_EXTRACTOR_POLICY_VERSION,
   type TreeSitterLanguageDefinition,
 } from '../../tree_sitter/extractor.js';
-import {jvmReferenceLookupTiers, jvmSymbolLookupKeys, parseJvmImport, parseJvmNamespace} from '../jvm/lookup.js';
+import {jvmReferenceLookupTiers, jvmSymbolLookupKeys, parseJvmImport, jvmNamespaceFromNode} from '../jvm/lookup.js';
 import {KOTLIN_GRAMMAR} from '../tree_sitter_assets.js';
 import type {CodeGraphLanguagePack} from '../types.js';
 import * as EffectString from 'effect/String';
@@ -77,7 +77,7 @@ const definition: TreeSitterLanguageDefinition = {
   lookupKeysForSymbol: jvmSymbolLookupKeys,
   lookupTiersForReference: jvmReferenceLookupTiers,
   metadataQuery: METADATA,
-  namespaceFromNode: node => parseJvmNamespace(node.text),
+  namespaceFromNode: jvmNamespaceFromNode,
   referenceQuery: REFERENCES,
   referenceRelation: (capture, node) => {
     if (capture === 'reference.call') {
@@ -105,7 +105,7 @@ const definition: TreeSitterLanguageDefinition = {
 };
 
 const extractorVersion = sha256HexSync(
-  `tree-sitter-kotlin-v1\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${KOTLIN_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
+  `tree-sitter-kotlin-v2-package-name-leaves\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${KOTLIN_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
 );
 
 export const codeGraphLanguagePack: CodeGraphLanguagePack = {
