@@ -15,7 +15,7 @@ export const decodeStoredBindings = (value: unknown) =>
 
 /** A compact plan has one phase, so a start refuses other binding keys instead of echoing them into a failing confirm. */
 export const compactBindingsMessage = (bindings: object | undefined) =>
-  bindings === undefined || EffectArray.join(EffectRecord.keys(bindings), ',') === NATIVE_COMPACT_PHASE_ID
+  bindings === undefined || (EffectRecord.keys(bindings).length === 1 && NATIVE_COMPACT_PHASE_ID in bindings)
     ? undefined
     : `A compact plan has one phase, ${NATIVE_COMPACT_PHASE_ID}. Key bindings by that phase ID, not by project: {"${NATIVE_COMPACT_PHASE_ID}":{"branch":"<branch>","baseBranch":"<base>"}}.`;
 

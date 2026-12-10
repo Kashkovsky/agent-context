@@ -408,7 +408,6 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
     // runNativeTaskStart names every compact start before it gets here.
     const request = {...decoded, featureName: decoded.featureName ?? ''};
     // Delivery and bindings are chosen at compact-confirm, which owns the approval; start only returns them to repeat.
-    // A compact plan has exactly one phase, so refuse other keys here instead of echoing them into a confirm that fails.
     const bindingsMessage = compactBindingsMessage(request.bindings);
     if (bindingsMessage) return yield* fail('invalid-request', bindingsMessage);
     const taskStartReference = request.taskRef ? decodeNativeTaskStartReference(request.taskRef) : undefined;
