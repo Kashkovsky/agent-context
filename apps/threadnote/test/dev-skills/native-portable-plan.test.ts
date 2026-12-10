@@ -132,6 +132,15 @@ describe('portable plan admission', () => {
       expect(change).toThrow();
   });
 
+  it('admits provenance that a standard run confirmed without phase paths, and rejects another intent', () => {
+    const provenance = (intentHash: string) => ({...payload, provenance: {...payload.provenance, intentHash}});
+    expect(nativeSpecIntentDigest(plan, 3)).not.toBe(nativeSpecIntentDigest(plan, 2));
+    expect(decodePortablePlanPayload(provenance(nativeSpecIntentDigest(plan, 3))).plan).toEqual(plan);
+    expect(() => decodePortablePlanPayload(provenance(nativeSpecIntentDigest(plan, 1)))).toThrowError(
+      expect.objectContaining({code: 'portable-plan-conflict'}),
+    );
+  });
+
   it('rejects oversized pages without inspecting their content', () => {
     expect(() =>
       decodePortablePlanPages(

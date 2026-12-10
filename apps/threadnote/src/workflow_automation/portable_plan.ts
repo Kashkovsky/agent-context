@@ -30,6 +30,8 @@ import {
   canonicalAuthoringJson,
   nativeAuthoringDigest,
   nativeSpecIntentDigest,
+  NativeDerivedOwnershipPlanIntentPolicyVersion,
+  NativePlanIntentPolicyVersion,
   type NativeAuthoringDocument,
 } from '@threadnote/workflow-automations/authoring';
 
@@ -218,9 +220,11 @@ export function decodePortablePlanPayload(input: unknown): {
   if (plan.kind !== 'plan') throw fail('portable-plan-malformed', 'The shared plan has the wrong kind.');
   if (plan.project !== payload.project || nativeAuthoringDigest(plan) !== payload.plan.documentHash)
     throw fail('portable-plan-conflict', 'The shared plan project or document digest changed.');
+  /** A strict run confirms intent under policy 2 and a standard run under policy 3; both derive from the document. */
+  const intentPolicies = [NativePlanIntentPolicyVersion, NativeDerivedOwnershipPlanIntentPolicyVersion] as const;
   if (
     payload.provenance.documentHash !== payload.plan.documentHash ||
-    nativeSpecIntentDigest(plan, 2) !== payload.provenance.intentHash
+    !EffectArray.some(intentPolicies, policy => nativeSpecIntentDigest(plan, policy) === payload.provenance.intentHash)
   )
     throw fail('portable-plan-conflict', 'The shared plan provenance differs from its document.');
   const spec = payload.spec ? decodeDocument(payload.spec.document, 'spec') : undefined;
