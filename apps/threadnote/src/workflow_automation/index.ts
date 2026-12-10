@@ -247,8 +247,12 @@ const initialize = Effect.fn('workflowAutomation.initialize')(function* (
     },
     request.graphProject,
   );
-  const title = request.title ?? request.featureId;
-  const naming = yield* reserveWorkflowNameFamily(config, baseBinding, title);
+  // A refused earlier attempt of this run may have reserved another title; the run keeps that reserved name family.
+  const {title, family: naming} = yield* reserveWorkflowNameFamily(
+    config,
+    baseBinding,
+    request.title ?? request.featureId,
+  );
   const binding = yield* resolveWorkflowBinding(
     config,
     {

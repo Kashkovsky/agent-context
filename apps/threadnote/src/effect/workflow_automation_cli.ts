@@ -1,5 +1,5 @@
 import {makeNativeTaskAuthoringCommand, printWorkflowRefusal} from './task_authoring_cli.js';
-import {Console, Effect, FileSystem, Path, Schema, Stdio, Stream} from 'effect';
+import {Array as EffectArray, Console, Effect, FileSystem, Path, Schema, Stdio, Stream} from 'effect';
 import {Command, Flag} from 'effect/cli';
 import type {CliRuntimeRunner} from './cli.js';
 import {runWorkflowAutomation} from '../workflow_automation/index.js';
@@ -180,6 +180,26 @@ export function makeWorkflowAutomationCommand(withRuntime: CliRuntimeRunner) {
               yield* Console.log(JSON.stringify(result));
               return;
             }
+            // A resume repeats only the feature name, so a start without any intent flag sends no intent.
+            const intentSupplied =
+              EffectArray.some(
+                [
+                  fields.title,
+                  fields.currentBehavior,
+                  fields.desiredChange,
+                  fields.acceptanceCriterion,
+                  fields.verification,
+                  fields.eligibilityRationale,
+                  eligibility,
+                  missingDecision,
+                  reviewReason,
+                ],
+                value => value !== undefined,
+              ) ||
+              reviewRequired ||
+              fields.affectedPaths.length > 0 ||
+              fields.newPaths.length > 0 ||
+              evidenceRefs.length > 0;
             const intent = {
               title: fields.title,
               currentBehavior: fields.currentBehavior,
@@ -204,7 +224,7 @@ export function makeWorkflowAutomationCommand(withRuntime: CliRuntimeRunner) {
               ...(fields.workflowProfile === undefined ? {} : {workflowProfile: fields.workflowProfile}),
               ...(delivery === undefined ? {} : {delivery}),
               ...(bindings === undefined ? {} : {bindings}),
-              intent,
+              ...(intentSupplied ? {intent} : {}),
             }).pipe(printTaskResult);
           }),
         ),
