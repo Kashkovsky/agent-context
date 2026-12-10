@@ -1804,8 +1804,10 @@ const ensureRecallDatabaseFresh = Effect.fn('recall.ensureDatabaseFresh')(functi
       yield* sql.unsafe('PRAGMA wal_checkpoint(TRUNCATE)');
       yield* sql.unsafe('PRAGMA journal_mode = DELETE');
       yield* removeRecallDatabaseAuxiliaryFiles(fs, databasePath);
+      // Like the normal path, a later canonical write does not supersede recovery: the cut publishes
+      // behind and the next pass catches up incrementally. Otherwise steady writers block repair forever.
       activation.publication = {
-        seal: base.seal,
+        structuralSeal: base.structuralSeal,
         metadataCut: recallMetadataCut(yield* loadRecallMetadata(sql)),
         sourceInputs: prepared.sourceInputs,
         finish,

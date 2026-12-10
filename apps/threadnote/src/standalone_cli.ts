@@ -5,6 +5,7 @@ import {Array as EffectArray} from 'effect';
 import type {RuntimeEntrypoint} from '@threadnote/platform/runtime-entrypoint';
 import {SystemInfo} from '@threadnote/platform/system';
 import {runtimeEntrypointLayer} from './effect/runtime-entrypoint.js';
+import {awaitDetachedRecallWakes} from './recall/detached_wakes.js';
 import * as BunRuntime from '@effect/platform-bun/BunRuntime';
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {Cause, Console, Effect, Layer, Option, Runtime} from 'effect';
@@ -156,6 +157,8 @@ if (
                                       ? await contextMaintenanceWorkerProgram(arguments_.slice(1))
                                       : await applicationProgram(arguments_, isMcpServer, isMcpBroker);
   const program: Effect.Effect<void, unknown, never> = selectedProgram.pipe(
+    // runMain exits at once on a failure; first let accepted recall maintenance wakes launch their worker.
+    Effect.ensuring(awaitDetachedRecallWakes),
     Effect.provide(Layer.merge(telemetryChildEnvironmentPolicyLayer, runtimeEntrypointLayer)),
     withCliDiagnostics,
   );

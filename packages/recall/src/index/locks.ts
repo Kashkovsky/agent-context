@@ -104,7 +104,8 @@ export interface RecallIndexActivation {
   readonly relativeDatabasePath: string;
   readonly markPublished: () => void;
   publication?: {
-    readonly seal: string;
+    /** The file cut without canonical mutation state; see captureRecallRefreshCut. */
+    readonly structuralSeal: string;
     readonly metadataCut: string;
     readonly sourceInputs: ReadonlyMap<string, string>;
     readonly finish: Effect.Effect<
@@ -148,7 +149,10 @@ export function withVerifiedRecallIndexActivation<A, E, R>(
               Effect.flatMap(SqlClient.SqlClient, loadRecallMetadata),
             );
             const cut = yield* captureRecallRefreshCut(fs, path, config, includeInactive, location);
-            if (cut.seal !== publication.seal || recallMetadataCut(metadata) !== publication.metadataCut)
+            if (
+              cut.structuralSeal !== publication.structuralSeal ||
+              recallMetadataCut(metadata) !== publication.metadataCut
+            )
               return yield* recallRefreshSuperseded();
             return yield* publish;
           }),
