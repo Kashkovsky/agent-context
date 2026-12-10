@@ -530,8 +530,9 @@ const executeRecallIndexQuery = Effect.fn('recall.executeIndexQuery')(function* 
         exactWindows,
       );
       result = validated.result;
-      if (validated.reconcileNeeded || selectorCanonicalMismatch || metadataStale) {
-        const maintenance = yield* readyMaintenance.request(validated.reconcileNeeded || selectorCanonicalMismatch);
+      if (validated.staleUris.length > 0 || selectorCanonicalMismatch || metadataStale) {
+        // Named stale documents get a targeted refresh. A canonical mismatch names none, so it reconciles.
+        const maintenance = yield* readyMaintenance.request(selectorCanonicalMismatch, undefined, validated.staleUris);
         readState = {freshness: 'stale', maintenance};
       } else if (validated.unverified) readState = {freshness: 'stale', maintenance: 'unavailable'};
       if (readState) options.onReadState?.(readState);
