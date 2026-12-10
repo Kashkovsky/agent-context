@@ -19,6 +19,7 @@ import {
   type ReadDeadline,
 } from '@threadnote/platform/read_deadline';
 import {RecallEmbeddingWakePort} from '@threadnote/recall/background/demand';
+import {forkDetachedRecallWake} from './detached_wakes.js';
 import {readRecallLexicalDemand} from '@threadnote/recall/background/lexical-demand';
 import {requestMissingRecallReadyDirectory} from '@threadnote/recall/index';
 import {SystemInfo} from '@threadnote/platform/system';
@@ -113,10 +114,8 @@ export const makeReadyRecallReadBoundary = Effect.fn('recall.makeReadyReadBounda
         queued
           ? // The wake bounds its own lock waits and spawn. Detach it so the read budget or the
             // caller's cancellation cannot cut it off before launch and strand the accepted demand.
-            Effect.forkDetach(wake(request.config.agentContextHome).pipe(Effect.ignore)).pipe(
-              Effect.asVoid,
-              Effect.uninterruptible,
-            )
+            // The process exit awaits it, so a command that fails right after the read keeps the wake.
+            forkDetachedRecallWake(wake(request.config.agentContextHome).pipe(Effect.ignore))
           : Effect.void,
       ),
       Effect.provide(maintenanceContext),

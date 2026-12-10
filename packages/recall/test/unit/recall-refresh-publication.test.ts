@@ -674,6 +674,31 @@ effectIt.effect('permits a canonical write while publication waits for the SQLit
   }).pipe(provide, TestClock.withLive),
 );
 
+effectIt.effect('recovers a corrupt index while a writer passes the cut, then catches up incrementally', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture(2);
+    const database = f.path.join(f.home, 'indexes', 'lexical', recallIndexDatabaseFilename(false));
+    yield* f.fs.writeFileString(database, 'not SQLite');
+    let wrote = false;
+    // Another session writes a new memory after recovery prepared its cut and before it activates.
+    yield* f.refresh(progress =>
+      progress.phase === 'writing' && progress.completed === 0 && !wrote
+        ? Effect.suspend(() => {
+            wrote = true;
+            return f.write(5, 'alpha during recovery');
+          })
+        : Effect.void,
+    );
+    expect(wrote).toBe(true);
+    expect(yield* f.fs.exists(EffectString.replace(/\.sqlite$/, '.pointer.json')(database))).toBe(true);
+    expect((yield* recallIndexStatus(f.config)).reason).toBe('canonical documents changed; run `threadnote repair`');
+    yield* f.refresh();
+    expect((yield* recallIndexStatus(f.config)).ready).toBe(true);
+    const data = yield* readRecallIndexData(f.config, {includeInactive: false, memoryIds: ['tn_5']});
+    expect(data.candidates[0]?.text).toContain('alpha during recovery');
+  }).pipe(provide, TestClock.withLive),
+);
+
 effectIt.effect('publishes an incremental cut that a writer passed, and the next pass stays incremental', () =>
   Effect.gen(function* () {
     const f = yield* fixture(3);
