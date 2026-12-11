@@ -75,7 +75,7 @@ const dependencies = Layer.mergeAll(
 
 type File = Parameters<CodeGraphParserPoolShape['extract']>[0];
 /** How a scripted worker treats each attempt of a file: `ok` parses it, a reason degrades it as that failure. */
-type Attempt = 'ok' | 'spawn' | 'exit';
+type Attempt = 'ok' | 'spawn' | 'spawn-unproven' | 'exit';
 
 const index = (fileCount: number, script: (path: string, attempt: number) => Attempt) =>
   Effect.gen(function* () {
@@ -133,7 +133,14 @@ const index = (fileCount: number, script: (path: string, attempt: number) => Att
           ? extract(file)
           : broken
               .extract(file, brokenHome)
-              .pipe(Effect.map(result => ({...result, degradationReason: outcome}) satisfies CodeGraphParserResult));
+              .pipe(
+                Effect.map(
+                  result =>
+                    (outcome === 'spawn-unproven'
+                      ? {...result, degradationReason: 'spawn', startFailure: 'ownership-unknown:close-timeout'}
+                      : {...result, degradationReason: outcome}) satisfies CodeGraphParserResult,
+                ),
+              );
       };
     const scriptedParser = CodeGraphParserPool.of({
       ...parser,
@@ -169,10 +176,10 @@ describe('parser infrastructure degradation', () => {
   effectIt.layer(dependencies)('with the indexer dependencies', it => {
     it.effect.each([
       {
-        name: 'parser workers cannot start',
+        name: 'an unproven earlier worker blocks every parser worker start',
         files: 3,
-        script: () => 'spawn' as const,
-        error: /could not start.*Retry the index/su,
+        script: () => 'spawn-unproven' as const,
+        error: /could not start for \S+ \(ownership-unknown:close-timeout\).*Retry the index/su,
       },
       {
         name: 'more distinct files than the bound crash a worker that a fresh worker then parses',
@@ -190,6 +197,14 @@ describe('parser infrastructure degradation', () => {
       Effect.gen(function* () {
         const result = yield* index(files, script);
         expect(result).toMatchObject({_tag: 'Failed', error: expect.stringMatching(error)});
+      }).pipe(TestClock.withLive),
+    );
+
+    it.effect('retries a worker that could not start after a backoff and publishes complete facts', () =>
+      Effect.gen(function* () {
+        const result = yield* index(2, (path, attempt) => (path === 'module_0.py' && attempt < 2 ? 'spawn' : 'ok'));
+        expect(result).toMatchObject({_tag: 'Published', degraded: 0});
+        expect(result.attempts.get('module_0.py')).toBe(3);
       }).pipe(TestClock.withLive),
     );
 
