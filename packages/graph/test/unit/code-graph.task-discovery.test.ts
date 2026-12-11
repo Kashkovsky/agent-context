@@ -1652,7 +1652,6 @@ describe('task query repository identity words', () => {
   const queryWords = (query: string) => EffectString.split(' ')(query);
 
   plainIt('drops the product word and keeps the task words', () => {
-    expect(intellij).toEqual(new Set(['jetbrains', 'intellij', 'community']));
     const words = queryWords(
       taskSearchQuery('Where does IntelliJ decide whether soft wraps are used for an editor?', intellij),
     );
@@ -1676,14 +1675,19 @@ describe('task query repository identity words', () => {
     expect(taskSearchQuery('`IntelliJ` soft wraps', intellij)).toContain('`IntelliJ`');
     expect(taskSearchQuery('intellij.foo soft wraps', intellij)).toContain('intellij.foo');
     expect(taskSearchQuery('IntelliJ', intellij)).toBe('IntelliJ');
-    expect(taskSearchQuery('VS Code?', repositoryIdentityWords({displayName: 'microsoft/vscode'}))).toBe('VS Code?');
+    expect(taskSearchQuery('Where does IntelliJ do it?', intellij)).toBe('IntelliJ');
+    expect(taskSearchQuery('VS Code?', repositoryIdentityWords({displayName: 'microsoft/vscode'}))).toBe('VS Code');
   });
 
   plainIt('never uses a linked worktree folder name', () => {
+    expect(intellij).toEqual(new Set(['jetbrains', 'intellij', 'community']));
     expect(
-      repositoryIdentityWords({displayName: 'owner/threadnote', gitCommonDirectory: '/src/threadnote/.git'}),
-    ).toEqual(new Set(['owner', 'threadnote']));
-    expect(repositoryIdentityWords({displayName: '', gitCommonDirectory: '/srv/foo.git'})).toEqual(new Set(['foo']));
+      repositoryIdentityWords({
+        displayName: 'fix-ts-this-member-calls-a8b9ef',
+        gitCommonDirectory: '/src/threadnote/.git',
+      }),
+    ).toEqual(new Set(['threadnote']));
+    expect(repositoryIdentityWords({gitCommonDirectory: '/srv/foo.git'})).toEqual(new Set(['foo']));
   });
 
   plainIt('excludes the product word from discovery terms', () => {

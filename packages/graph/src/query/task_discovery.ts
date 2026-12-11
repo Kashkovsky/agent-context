@@ -91,15 +91,19 @@ const NO_IDENTITY_WORDS: ReadonlySet<string> = new Set();
 
 /**
  * Words that name the repository, such as the product name and the owner. They occur in package and namespace
- * prefixes across the whole repository, so as a task word they flood a query. The names are the display name and the
- * main checkout folder, never a linked worktree folder. Each name splits on `/`, `-`, `_`, `.` and spaces. Only
- * lower case words of three letters or more stay.
+ * prefixes across the whole repository, so as a task word they flood a query. The names are the remote display name
+ * (`owner/name`) and the main checkout folder from the Git common directory. A display name without `/` is the
+ * checkout folder, which can be a linked worktree folder, so it never counts. Each name splits on `/`, `-`, `_`, `.`
+ * and spaces. The words are lower-cased. Words under three letters or with non-letters are ignored.
  */
 export function repositoryIdentityWords(identity: {
-  readonly displayName: string;
+  readonly displayName?: string;
   readonly gitCommonDirectory?: string;
 }): ReadonlySet<string> {
-  const names = [identity.displayName];
+  const names =
+    identity.displayName !== undefined && EffectString.includes('/')(identity.displayName)
+      ? [identity.displayName]
+      : [];
   if (identity.gitCommonDirectory !== undefined) {
     const segments = EffectArray.filter(
       EffectString.split('/')(EffectString.replace(/\\/gu, '/')(identity.gitCommonDirectory)),
@@ -124,28 +128,41 @@ export function repositoryIdentityWords(identity: {
  * The task as a ranked symbol search query: the task words without question, function and request words, and
  * without trailing sentence punctuation. A word that names the repository is also dropped, alone or as two
  * adjacent words ("VS Code" for `vscode`). A token that is not only letters (an identifier in backticks, a call,
- * a path or a dotted name) stays as written, so an explicit identity still resolves. A task that has only such
+ * a path or a dotted name) stays as written, so an explicit identity still resolves. If no word is left, the query
+ * keeps the repository words and drops only question, function and request words. A task that has only such
  * words is returned unchanged.
  */
 export function taskSearchQuery(task: string, identityWords: ReadonlySet<string> = NO_IDENTITY_WORDS): string {
-  const tokens = EffectArray.map(EffectString.split(/\s+/u)(EffectString.trim(task)), token =>
-    EffectString.replace(/[.,;:!?]+$/u, '')(token),
+  const tokens = EffectArray.filter(
+    EffectArray.map(EffectString.split(/\s+/u)(EffectString.trim(task)), token =>
+      EffectString.replace(/[.,;:!?]+$/u, '')(token),
+    ),
+    token => token.length > 0,
   );
   const isWord = (token: string | undefined): token is string => token !== undefined && /^\p{L}+$/u.test(token);
-  const kept: string[] = [];
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    const next = tokens[index + 1];
-    if (isWord(token) && isWord(next) && identityWords.has(EffectString.toLowerCase(token + next))) {
-      index += 1;
-      continue;
-    }
+  const isStopOrRequestWord = (token: string) => {
     const word = EffectString.toLowerCase(token);
-    if (token.length === 0) continue;
-    if (isWord(token) && (TASK_STOP_WORDS.has(word) || TASK_REQUEST_WORDS.has(word) || identityWords.has(word)))
-      continue;
-    kept.push(token);
-  }
+    return isWord(token) && (TASK_STOP_WORDS.has(word) || TASK_REQUEST_WORDS.has(word));
+  };
+  const pairStarts = new Set(
+    EffectArray.filter(
+      EffectArray.range(0, tokens.length - 2),
+      index =>
+        isWord(tokens[index]) &&
+        isWord(tokens[index + 1]) &&
+        identityWords.has(EffectString.toLowerCase(tokens[index] + tokens[index + 1])),
+    ),
+  );
+  const withoutIdentity = EffectArray.filter(
+    tokens,
+    (token, index) =>
+      !isStopOrRequestWord(token) &&
+      !(isWord(token) && identityWords.has(EffectString.toLowerCase(token))) &&
+      !pairStarts.has(index) &&
+      !pairStarts.has(index - 1),
+  );
+  const kept =
+    withoutIdentity.length > 0 ? withoutIdentity : EffectArray.filter(tokens, token => !isStopOrRequestWord(token));
   return kept.length === 0 ? task : EffectArray.join(kept, ' ');
 }
 

@@ -2,6 +2,7 @@ import {it as effectIt} from '@effect/vitest';
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {Array as EffectArray, Effect, Fiber, Layer} from 'effect';
 import {TestClock} from 'effect/testing';
+import * as EffectString from 'effect/String';
 import {describe, expect, it} from 'vitest';
 import {
   CommandCleanupUnconfirmed,
@@ -209,8 +210,10 @@ const fakeGit = (outcomes: {
   readonly index?: FakeOutcome;
   readonly config: FakeOutcome;
   readonly code: FakeOutcome;
+  readonly revParseOutput?: string;
 }) => {
   const calls: string[] = [];
+  const grepArguments: (readonly string[])[] = [];
   const fields = (args: readonly string[]) => ({args, executable: 'git', message: 'fake'});
   const answer = (outcome: FakeOutcome, args: readonly string[], stdout: string) => {
     switch (outcome) {
@@ -248,8 +251,9 @@ const fakeGit = (outcomes: {
     execute: (_executable, args) => {
       if (EffectArray.contains(args, 'rev-parse')) {
         calls.push('rev-parse');
-        return answer(outcomes.index ?? 'matches', args, '/missing/lexical/index\n');
+        return answer(outcomes.index ?? 'matches', args, outcomes.revParseOutput ?? '/missing/lexical/index\n');
       }
+      grepArguments.push(args);
       const config = EffectArray.contains(args, '*.xml');
       calls.push(config ? 'config' : 'code');
       return config
@@ -258,18 +262,31 @@ const fakeGit = (outcomes: {
     },
     executeStreaming: () => Effect.die('not used'),
   });
-  return {calls, executor};
+  return {calls, executor, grepArguments};
 };
 
 describe('Context Brief lexical scan outcomes', () => {
-  const read = (git: ReturnType<typeof fakeGit>) =>
+  const read = (git: ReturnType<typeof fakeGit>, task = 'Add an action to the Editor popup menu') =>
     makeReadDeadline(5_000).pipe(
-      Effect.flatMap(deadline =>
-        readContextBriefLexicalEvidence('/workspace/editor', 'Add an action to the Editor popup menu', deadline),
-      ),
+      Effect.flatMap(deadline => readContextBriefLexicalEvidence('/workspace/editor', task, deadline)),
       Effect.provideService(CommandExecutor, git.executor),
     );
   effectIt.layer(Layer.mergeAll(BunServices.layer, citationSystemInfoLayer))(effectIt => {
+    effectIt.effect('leaves the repository product word out of the scan patterns', () =>
+      Effect.gen(function* () {
+        const git = fakeGit({
+          config: 'matches',
+          code: 'matches',
+          revParseOutput: '/missing/lexical/index\n/x/intellij-community/.git\n',
+        });
+        yield* read(git, 'Where does intellij decide whether soft wraps are used for an editor?');
+        const patterns = EffectArray.flatMap(git.grepArguments, args =>
+          EffectArray.filter(args, (_, index) => args[index - 1] === '-e'),
+        );
+        expect(patterns.length).toBeGreaterThan(0);
+        expect(EffectArray.some(patterns, pattern => EffectString.includes('intellij')(pattern))).toBe(false);
+      }),
+    );
     effectIt.effect('maps a timed-out or oversized code scan to its gap and keeps the configuration hits', () =>
       Effect.gen(function* () {
         const timedOut = yield* read(fakeGit({config: 'matches', code: 'timeout'}));

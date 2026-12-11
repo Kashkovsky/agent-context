@@ -125,6 +125,7 @@ const retrieveWorksetGraphEvidence = Effect.fn('contextBrief.retrieveWorksetGrap
     evidenceCards: plan.evidenceCards,
     maximumEstimatedTokens: plan.maximumEstimatedTokens,
     nodeLimit: plan.nodeLimit,
+    // A workset spans several repositories, so it has no single repository identity.
     query: taskSearchQuery(plan.query),
     worksetName: plan.scope.name,
   };

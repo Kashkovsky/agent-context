@@ -324,6 +324,9 @@ export const readContextBriefLexicalEvidence = Effect.fn('contextBrief.lexicalEv
   task: string,
   deadline: ReadDeadline,
 ) {
+  // Identity words only remove words, so a task without patterns here has none later: no Git process starts.
+  if (contextBriefLexicalPatterns(task).length === 0)
+    return {gaps: [], hits: []} satisfies ContextBriefLexicalEvidenceV1;
   const command = yield* CommandExecutor;
   const system = yield* SystemInfo;
   const fs = yield* FileSystem.FileSystem;
@@ -364,15 +367,15 @@ export const readContextBriefLexicalEvidence = Effect.fn('contextBrief.lexicalEv
           EffectString.trim,
         );
         const identityWords = repositoryIdentityWords({
-          displayName: '',
           ...(commonDirectory === undefined || commonDirectory.length === 0
             ? {}
             : {gitCommonDirectory: commonDirectory}),
         });
         // A checkout without an index has no tracked files yet.
         return fs.stat(indexPath).pipe(
-          Effect.map(info => ({bytes: Number(info.size), identityWords}) as const),
-          Effect.orElseSucceed(() => ({bytes: 0, identityWords}) as const),
+          Effect.map(info => Number(info.size)),
+          Effect.orElseSucceed(() => 0),
+          Effect.map(bytes => ({bytes, identityWords}) as const),
         );
       }),
       Effect.catchIf(
