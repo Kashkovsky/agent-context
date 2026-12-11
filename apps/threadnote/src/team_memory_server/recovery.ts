@@ -4,6 +4,7 @@ import {cursorCloudMemoryRoot} from '../cursor/cloud.js';
 import {foldChangeFeedAfter, makeTeamMemoryChangeFeed, type TeamMemoryChangeFeedRecord} from './change_feed.js';
 import {runTeamMemoryHandoffCleanup, scheduleTeamMemoryHandoffCleanup} from './handoff_cleanup.js';
 import {catchLogged, writeJsonFileDurably} from './lane.js';
+import {requireShareJournal} from './reconcile.js';
 import type {TeamMemoryMetrics} from './metrics.js';
 import type {TeamMemoryObjectStore} from './object_store.js';
 import {
@@ -498,8 +499,49 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
     ...(tuning.snapshotKeep === undefined ? {} : {keep: tuning.snapshotKeep}),
   });
 
+  /**
+   * True once the start snapshot found every configured share served: the writer is running, and a share that it
+   * starts to serve after that was not served in this run, so its memories may be in no snapshot or feed record that
+   * readers at the head hold (it left the config before a snapshot of this or the last run, and came back).
+   */
+  let running = false;
+  /**
+   * True when the memories of a share that the writer starts to serve may be missing for readers at the feed head:
+   * the writer is running, or the newest snapshot lacks the share (it left the config while the server was down, or
+   * while an earlier run published snapshots). At the start of an existing volume, a share in the newest snapshot has
+   * its later changes in the feed already: nothing changes the worktree of a share that the writer does not serve.
+   * Without a snapshot, the start snapshot is the first one, and holds it. When the bucket cannot tell, it journals.
+   */
+  const feedMayLackShare = (share: string) =>
+    Effect.gen(function* () {
+      if (running) return true;
+      const newest = (yield* listSnapshotKeys(options.objectStore)).at(-1);
+      if (newest === undefined) return false;
+      const manifest = yield* readSnapshotManifest(options.objectStore, newest);
+      return manifest === undefined || !EffectArray.some(manifest.parts, part => part.name === `share/${share}`);
+    }).pipe(
+      catchLogged(
+        `Team memory share ${share}: the newest snapshot could not be read; its memories are journaled.`,
+        true,
+      ),
+    );
+
+  /**
+   * Serves a share. When readers at the feed head may lack its memories (see `feedMayLackShare`), the store sync
+   * marker first makes the writer journal its tracked memory files as one `remote` batch before it serves the share
+   * (see `requireShareJournal`); a share that config onboarding cloned has that marker already.
+   */
   const addShare = (share: {readonly id: string; readonly worktree: string}) =>
     Effect.gen(function* () {
+      if (!writer.hasShare(share.id) && (yield* feedMayLackShare(share.id))) {
+        // Without the marker the share is not served; the next onboarding pass tries again.
+        const marked = yield* requireShareJournal(runtime.agentContextHome, share.id).pipe(
+          Effect.as(true),
+          Effect.provideContext(services),
+          catchLogged(`Team memory share ${share.id}: the marker that journals its memories was not written.`, false),
+        );
+        if (!marked) return;
+      }
       yield* writer.addShare(share);
       if (recovery.pendingCount() > 0 && writer.hasShare(share.id))
         yield* Effect.forkIn(
@@ -555,6 +597,7 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
           Effect.tap(() => Effect.ignore(options.metrics.snapshotPublish('ok'))),
         );
       startSnapshotShares = new Set(configured);
+      running = true;
       return outcome;
     });
 

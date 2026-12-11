@@ -145,9 +145,9 @@ export interface StoreSyncMarker {
    */
   readonly own?: boolean;
   /**
-   * True after a config onboarding ingest (see `finishShareOnboarding`): the store has every owned memory file of
-   * HEAD (`from` is `undefined`), so the follow does not fill it again; it only journals the files as one `remote`
-   * batch, which the clone lacks. A rebase that replaces the marker drops it, and the store follows all of HEAD.
+   * True after a config onboarding ingest (see `finishShareOnboarding`), or for a registered share that readers may
+   * lack (see `requireShareJournal`): the store has every owned memory file of HEAD (`from` is `undefined`), so the
+   * follow does not fill it again; it only journals the files as one `remote` batch, which the feed lacks. A rebase that replaces the marker drops it, and the store follows all of HEAD.
    */
   readonly ingested?: boolean;
 }

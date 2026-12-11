@@ -949,7 +949,9 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
    * it. When Git changed the memory since that base, Git wins as in a rebase conflict: a conflict record keeps the
    * restored version for the operator, and the journal marks `sequence`, the write of the lost volume, as a restored
    * conflict. The snapshot puts the pushed version of an unpushed memory first in `versions`, so a memory whose
-   * update was committed but not pushed restores when Git still holds the pushed version. A share that refreshes its
+   * update was committed but not pushed restores when Git still holds the pushed version. An `in-git` or `conflict`
+   * outcome where HEAD differs from the latest version journals a `remote` record of the path, so readers that follow
+   * the change feed move from the restored version to the one that the writer serves. A share that refreshes its
    * store, or that is stuck, answers `retry`.
    */
   const restoreDurable = (
@@ -962,7 +964,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       const lane = lanes.get(share);
       if (lane === undefined) return 'not-served' as const;
       const content = versions.at(-1);
-      if (content === undefined || !OWNED_MEMORY_PATH.test(relativePath)) return 'in-git' as const;
+      if (!OWNED_MEMORY_PATH.test(relativePath)) return 'in-git' as const;
       const call: WriteCall = {
         committedWithoutRecord: false,
         diverged: false,
@@ -978,6 +980,13 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
             if (lane.storeSync !== undefined || lane.permanentFailure !== undefined) return 'retry' as const;
             const head = yield* reconciler.showAt(lane, 'HEAD', relativePath);
             if (sameContent(head, content)) return 'in-git' as const;
+            // Readers that follow the change feed hold `content`, the restored version of the lost volume, but the
+            // writer serves HEAD, and the clone batch of the share left this path out (see `restoredPendingPath`).
+            // An outcome that commits nothing journals a `remote` record of the path, so the feed carries what the
+            // worktree and the store hold now (HEAD wins over a restored conflict), and readers converge on it.
+            const servedHead = <A>(outcome: A) =>
+              Effect.as(reconciler.journalRemoteChanges(lane, [relativePath]), outcome);
+            if (content === undefined) return yield* servedHead('in-git' as const);
             const log = yield* git.run(lane.worktree, [
               'log',
               '--format=%H',
@@ -995,7 +1004,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
             const inGit = (version: string | undefined) =>
               version !== undefined &&
               EffectArray.some(commits, commit => sameContent(known.get(`${commit}:${relativePath}`), version));
-            if (inGit(content)) return 'in-git' as const;
+            if (inGit(content)) return yield* servedHead('in-git' as const);
             const base = EffectArray.findLast(versions.slice(0, -1), inGit);
             if (sameContent(head, Option.getOrUndefined(base))) {
               // The store sync marker is durable before the commit: a crash before the store follows leaves it, and
@@ -1020,7 +1029,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
               yield* Clock.currentTimeMillis,
             );
             if (sequence !== undefined) yield* journal.markRestoredConflict([sequence]);
-            return 'conflict' as const;
+            return yield* servedHead('conflict' as const);
           }).pipe(
             Effect.provideService(ShareWorktreeFileFsync, true),
             Effect.provideService(ShareWorktreeRefuseMissingTracked, true),

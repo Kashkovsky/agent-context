@@ -30,7 +30,11 @@ import {
   makeTeamMemoryRecallGate,
   teamMemoryToolHandlerWrapper,
 } from '@threadnote/threadnote/team_memory_server/recall_gate';
-import {markShareOnboarding, TEAM_MEMORY_STORE_SYNC_PATH} from '@threadnote/threadnote/team_memory_server/reconcile';
+import {
+  finishShareOnboarding,
+  markShareOnboarding,
+  TEAM_MEMORY_STORE_SYNC_PATH,
+} from '@threadnote/threadnote/team_memory_server/reconcile';
 import {makeTeamMemoryWriter} from '@threadnote/threadnote/team_memory_server/write_pipeline';
 import {runCommand} from '@threadnote/threadnote/utils';
 import {provideTestLayer} from '../helpers/effect-layer.js';
@@ -182,6 +186,7 @@ describe('team memory config onboarding', () => {
         expect(writer.journal.lastWriteForUri(uri)).toMatchObject({
           kind: 'remote',
           path: 'durable/projects/mobile-app/release-train.md',
+          sequence: sequenceBefore + 1,
           share: 'mobile',
         });
         expect(writer.journal.lastSequence()).toBe(sequenceBefore + 1);
@@ -295,6 +300,57 @@ describe('team memory config onboarding', () => {
         );
         expect(writer.hasShare('mobile')).toBe(true);
         expect(yield* fs.readFileString(stored)).toContain('every Thursday at noon');
+        expect(yield* fs.exists(path.join(home, ...TEAM_MEMORY_STORE_SYNC_PATH, 'mobile.json'))).toBe(false);
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    120_000,
+  );
+
+  effectIt.live(
+    'a crash after the ingest journals the clone batch on the next start, without a path that recovery restores',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-onboarding-ingested-'});
+        const mobile = yield* makeBareRemote(
+          root,
+          'mobile',
+          'MEMORY\nkind: durable\nstatus: active\nproject: mobile-app\ntopic: release-train\nmemory_id: tn_mobile_release_train\n\nThe mobile release train leaves every Thursday at noon.\n',
+        );
+        const home = path.join(root, 'home');
+        yield* fs.makeDirectory(home, {recursive: true});
+        const runtime = {
+          account: 'local',
+          agentContextHome: home,
+          agentId: 'threadnote',
+          manifestPath: path.join(home, 'seed-manifest.yaml'),
+          user: USER,
+        };
+        // The last run cloned and ingested the share and wrote the `ingested` marker, and stopped before the batch.
+        yield* runShareInit(runtime, mobile, {push: false, setDefault: false, team: 'mobile'});
+        const worktree = (yield* readTeamsFile(runtime)).teams.mobile?.worktree ?? '';
+        const pending = 'durable/projects/mobile-app/restored.md';
+        yield* fs.writeFileString(
+          path.join(worktree, pending),
+          'MEMORY\nkind: durable\nstatus: active\nproject: mobile-app\ntopic: restored\nmemory_id: tn_mobile_restored\n\nAn older version.\n',
+        );
+        yield* identity(worktree);
+        yield* git(worktree, 'add', '.');
+        yield* git(worktree, 'commit', '-m', 'older version');
+        yield* finishShareOnboarding(home, 'mobile');
+
+        const writer = yield* makeTeamMemoryWriter({
+          batchWindowMilliseconds: 0,
+          metrics: makeTeamMemoryMetrics(),
+          restoredPendingPath: (share, file) => share === 'mobile' && file === pending,
+          runtime,
+          shares: [{id: 'mobile', worktree}],
+        });
+        const memories = `threadnote://user/${USER}/memories/shared/mobile`;
+        expect(
+          writer.journal.lastWriteForUri(`${memories}/durable/projects/mobile-app/release-train.md`),
+        ).toMatchObject({kind: 'remote', path: 'durable/projects/mobile-app/release-train.md', share: 'mobile'});
+        expect(writer.journal.lastWriteForUri(`${memories}/${pending}`)).toBeUndefined();
         expect(yield* fs.exists(path.join(home, ...TEAM_MEMORY_STORE_SYNC_PATH, 'mobile.json'))).toBe(false);
       }).pipe(provideTestLayer(ApplicationLayer)),
     120_000,

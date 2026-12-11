@@ -450,7 +450,9 @@ export interface TeamMemoryOnboardingTarget {
  * setup commit with the share backlog. An interrupted clone is recovered when it matches exactly. A store sync marker
  * is written before the clone and replaced only after the ingest, so an interrupted ingest makes the writer store
  * follow all of HEAD. The replacement makes the writer journal every memory file of the clone as one `remote` batch
- * before it serves the share, so readers that follow the change feed get them. A share without a remote, a read-only share, or a failed clone is left out and reported by
+ * before it serves the share, so readers that follow the change feed get them. A share that is registered already is
+ * served as it is; the writer role journals its memory files the same way when readers may lack them (see
+ * `requireShareJournal`). A share without a remote, a read-only share, or a failed clone is left out and reported by
  * readiness; the next pass tries it again. Concurrent onboardings pass one `registryLock` for the local registration
  * after the clone (the share registry update and the ingest): without it, two new shares overwrite each other's
  * registry entry. The clone itself runs outside the lock, so a stalled clone does not hold another share.

@@ -83,6 +83,32 @@ const StoreSyncFile = Schema.Struct({
 });
 const decodeStoreSyncFile = Schema.decodeUnknownOption(Schema.fromJsonString(StoreSyncFile));
 
+/**
+ * A share that the writer starts to serve, whose memories the change feed and the newest snapshot may lack (see
+ * `TeamMemoryWriterRole` `addShare`): before the writer serves it, the store sync marker makes `prepareLane` journal
+ * every tracked memory file as one `remote` batch, so readers that follow the feed get them. Without a marker, the
+ * store follows HEAD already (nothing changes a worktree that the writer does not serve), so the marker is `ingested`
+ * and the follow only journals. A marker with a start (a crash during a rebase) becomes a full follow, which also
+ * journals every owned file; it keeps its capture. A marker without a start, or one that does not parse, journals
+ * every file already.
+ */
+export const requireShareJournal = Effect.fnUntraced(function* (home: string, share: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const file = storeSyncMarkerFile(path, home, share);
+  const text = yield* fs.readFileString(file).pipe(Effect.option);
+  if (Option.isNone(text)) {
+    yield* writeJsonFileDurably(fs, path.dirname(file), file, {ingested: true, since: yield* Clock.currentTimeMillis});
+    return;
+  }
+  const decoded = decodeStoreSyncFile(text.value);
+  if (Option.isNone(decoded) || decoded.value.from === undefined) return;
+  yield* writeJsonFileDurably(fs, path.dirname(file), file, {
+    since: decoded.value.since ?? (yield* Clock.currentTimeMillis),
+    ...(decoded.value.capture === undefined ? {} : {capture: decoded.value.capture}),
+  });
+});
+
 const UnresolvedRemoteFile = Schema.Array(
   Schema.Struct({path: Schema.String, reason: Schema.Literals(['identity-changed', 'unparseable'])}),
 );
@@ -583,7 +609,8 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           if (head === undefined) return yield* Effect.fail('git-head-unknown' as const);
           yield* captureLostVersions(lane, marker, head);
           // An `ingested` marker journals the memory files of the clone, except the ones that volume recovery still
-          // restores: their restore commit journals them, and the clone has an older version or none.
+          // restores: `restoreDurable` journals each of them, with its restore commit or, when it commits nothing,
+          // with a `remote` record of what the worktree holds then.
           if (marker.ingested === true)
             return EffectArray.filter(
               yield* trackedOwnedFiles(lane),
@@ -873,6 +900,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
 
   return {
     integrateRemote,
+    journalRemoteChanges,
     markStoreLag,
     prepareLane,
     remoteChanged,

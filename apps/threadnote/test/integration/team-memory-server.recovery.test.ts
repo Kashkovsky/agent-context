@@ -352,6 +352,17 @@ describe('team memory volume recovery', () => {
         expect(yield* second.status(updates.kept)).toMatchObject({state: 'settled'});
         const conflicts = yield* second.role.writer.shareConflicts(SHARE);
         expect(JSON.stringify(conflicts)).toContain('raced-note');
+        // Readers that follow the feed hold the restored version; a `remote` record moves them to the Git version that
+        // the writer serves, since the clone batch left the restored path out.
+        yield* uploadedThrough(second.role, second.role.writer.journal.lastSequence());
+        const raced = EffectArray.filter(
+          yield* feedRecords(objectStore),
+          record =>
+            record.kind === 'remote' &&
+            EffectArray.some(record.changes, change => change.path === durablePath('raced-note')),
+        );
+        expect(raced).toHaveLength(1);
+        expect(JSON.stringify(raced[0])).toContain('The raced note, laptop version.');
       }).pipe(provideTestLayer(ApplicationLayer)),
     240_000,
   );

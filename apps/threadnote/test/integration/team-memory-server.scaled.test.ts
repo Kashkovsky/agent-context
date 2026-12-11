@@ -16,6 +16,7 @@ import {describe, expect} from 'vitest';
 import {loadRecallIndexData} from '@threadnote/recall/index';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {registerTeamMemoryTools} from '@threadnote/threadnote/mcp/server/index';
+import {runShareInit} from '@threadnote/threadnote/share/admin';
 import {
   DEFAULT_TEAM_MEMORY_LIMITS,
   makeTeamMemoryOnboarding,
@@ -187,9 +188,11 @@ describe('team memory scaled-deployment readers', () => {
         expect(text(seed)).toContain('every Thursday at noon');
         expect(readerMeta(seed)).toMatchObject({snapshotSequence: snapshot.manifest.sequence});
 
-        // A share added to the config at runtime. Before the next pass checks the start snapshot, a write to another
-        // share and a scheduled snapshot hold the new share at the feed head: the memories of its clone reach reader A,
-        // which follows the feed, only through the change feed.
+        // A share that the writer volume registered in an earlier run comes back to the config at runtime: onboarding
+        // serves it without a clone. Before the next pass checks the start snapshot, a write to another share and a
+        // scheduled snapshot hold the share at the feed head: its memories reach reader A, which follows the feed,
+        // only through the change feed.
+        yield* runShareInit(runtimeAt(path.join(root, 'writer')), notes, {push: false, setDefault: false, team: NOTES});
         yield* Fiber.joinAll(
           yield* (yield* makeTeamMemoryOnboarding(runtimeAt(path.join(root, 'writer')), writer.role.onboarding))(
             config(remote, notes),
