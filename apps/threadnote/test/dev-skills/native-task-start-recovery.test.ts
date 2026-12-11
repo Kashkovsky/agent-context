@@ -1,4 +1,4 @@
-import {Effect, FileSystem, Record as EffectRecord} from 'effect';
+import {Array as EffectArray, Effect, FileSystem, Record as EffectRecord} from 'effect';
 import * as EffectString from 'effect/String';
 import {it as effectIt} from '@effect/vitest';
 import {describe, expect} from 'vitest';
@@ -136,6 +136,71 @@ describe('native task start recovery', () => {
         status: 'awaiting-user-confirmation',
         movedToAffectedPaths: ['existing.ts'],
       });
+    }).pipe(run),
+  );
+
+  effectIt.effect('restarts an unfinished compact save on the current source after each in-scope edit', () =>
+    Effect.gen(function* () {
+      const {f, repo, home, config, scopedSystem} = yield* committedFixture;
+      const start = {
+        featureName: 'Edited start',
+        callerCwd: repo,
+        installationTarget: 'codex',
+        workflowProfile: 'standard' as const,
+        intent: intent('Edited start'),
+      };
+      const runId = nativeTaskStartRunId(undefined, 'repo', workflowTitleSlug(start.featureName));
+      const actualFs = yield* FileSystem.FileSystem;
+      // Each stopped start keeps only the first data page of a save that begins at or after the given operation.
+      const stoppedStart = (minimumStart: number) =>
+        Effect.gen(function* () {
+          let stopped = false;
+          const stoppingFs = {
+            ...actualFs,
+            rename: (source: string, to: string) =>
+              stopped
+                ? Effect.fail(FileLockTimeout.of(f.path.join(home, 'recall-index.lock')))
+                : actualFs.rename(source, to).pipe(
+                    Effect.tap(() =>
+                      Effect.gen(function* () {
+                        const save = (yield* readNativeWorkflowState(config, runId))?.state;
+                        const reservation = save?.authoringSave;
+                        stopped =
+                          reservation !== undefined &&
+                          reservation.operationStart >= minimumStart &&
+                          save?.operations[reservation.operationStart]?.status === 'verified';
+                      }).pipe(Effect.provideService(FileSystem.FileSystem, actualFs)),
+                    ),
+                  ),
+          };
+          const refused = yield* runNativeTaskStart(config, start).pipe(
+            Effect.provideService(SystemInfo, scopedSystem),
+            Effect.provideService(FileSystem.FileSystem, stoppingFs),
+            Effect.result,
+          );
+          expect(refused).toMatchObject({failure: {retryable: true}});
+        });
+      const edit = (content: string) => f.fs.writeFileString(f.path.join(repo, 'source.ts'), content);
+      yield* stoppedStart(0);
+      yield* edit('export const first = true;\n');
+      yield* stoppedStart(1);
+      yield* edit('export const second = true;\n');
+      // Changed task text never replaces the unfinished save.
+      const changed = yield* runNativeTaskStart(config, {
+        ...start,
+        intent: intent('Edited start', 'Expired data is removed.'),
+      }).pipe(Effect.provideService(SystemInfo, scopedSystem), Effect.result);
+      expect(changed).toMatchObject({failure: {code: 'pending-operation'}});
+      const resumed = yield* runNativeTaskStart(config, start).pipe(Effect.provideService(SystemInfo, scopedSystem));
+      expect(object(resumed).status).toBe('awaiting-user-confirmation');
+      const complete = (yield* readNativeWorkflowState(config, runId))?.state;
+      expect(complete?.authoringSave).toBeUndefined();
+      // Two discarded first data pages precede the complete save on the current source.
+      expect(EffectArray.map(complete?.operations ?? [], item => item.intent.nameHint).slice(0, 3)).toEqual([
+        'source',
+        'source',
+        'source',
+      ]);
     }).pipe(run),
   );
 
