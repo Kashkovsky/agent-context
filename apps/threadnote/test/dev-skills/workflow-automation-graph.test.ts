@@ -1,6 +1,6 @@
 import {Array as EffectArray} from 'effect';
 import {it as effectIt} from '@effect/vitest';
-import {Clock, DateTime, Deferred, Effect, Fiber, Path} from 'effect';
+import {Clock, DateTime, Deferred, Effect, Fiber, FileSystem, Path} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect, vi} from 'vitest';
 import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
@@ -14,7 +14,11 @@ import {
   withCodeGraphBuilderAdmission,
 } from '@threadnote/graph/builder/admission';
 import {CodeGraphStoreBusyError, type CodeGraphStatus} from '@threadnote/graph/types';
-import {makeWorkflowGraphAdapter, requireWorkflowGraphScope} from '../../src/workflow_automation/graph.js';
+import {
+  makeWorkflowGraphAdapter,
+  requireWorkflowGraphScope,
+  warmWorkflowDeliveredCommitGraph,
+} from '../../src/workflow_automation/graph.js';
 import type {WorkflowBinding} from '../../src/workflow_memory/protocol.js';
 import {nativeFixture, provideNative} from './native-automation-fixture.js';
 import * as EffectString from 'effect/String';
@@ -501,6 +505,70 @@ describe('native workflow graph adapter', () => {
         retryable: true,
         retryAfterMilliseconds: 15_000,
       });
+    }).pipe(run),
+  );
+});
+
+const deliveredCommit = Effect2.pipe('a', EffectString.repeat(40));
+
+describe('delivered commit background index', () => {
+  /** Detached spawns are recorded, never run; the test writes what the job would write. */
+  const warmDelivered = (f: Effect.Success<ReturnType<typeof nativeFixture>>, spawned: (readonly string[])[]) =>
+    Effect.gen(function* () {
+      const commands = yield* CommandExecutor;
+      return yield* warmWorkflowDeliveredCommitGraph(f.config, f.repo, undefined, deliveredCommit).pipe(
+        released,
+        Effect.provideService(
+          CommandExecutor,
+          CommandExecutor.of({
+            ...commands,
+            spawnDetached: (executable, args) =>
+              Effect.sync(() => spawned.push([executable, ...args])).pipe(Effect.as(true)),
+          }),
+        ),
+      );
+    });
+
+  effectIt.effect('starts one job for a delivered commit and reports it done when it exits with status 0', () =>
+    Effect.gen(function* () {
+      const f = yield* nativeFixture();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const spawned: (readonly string[])[] = [];
+      const started = yield* warmDelivered(f, spawned);
+      expect(started).toMatchObject({state: 'started', retryAfterMilliseconds: 15_000});
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]).toEqual(
+        expect.arrayContaining(['/bin/sh', f.repo, deliveredCommit, 'graph', 'index', '--no-vectors']),
+      );
+      if (started.state !== 'started') return;
+      yield* fs.writeFileString(path.join(path.dirname(started.statusPath), 'exit'), '0\n');
+      expect(yield* warmDelivered(f, spawned)).toEqual({state: 'done', statusPath: started.statusPath});
+      expect(spawned).toHaveLength(1);
+    }).pipe(run),
+  );
+
+  effectIt.effect('reuses a running job on retry and reports an interrupted one with no second start', () =>
+    Effect.gen(function* () {
+      const f = yield* nativeFixture();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const spawned: (readonly string[])[] = [];
+      const started = yield* warmDelivered(f, spawned);
+      if (started.state !== 'started') return expect(started.state).toBe('started');
+      const state = path.dirname(started.statusPath);
+      // Before the job records its process id, and while that process lives, a retry reuses the job.
+      expect(yield* warmDelivered(f, spawned)).toMatchObject({state: 'live'});
+      yield* fs.writeFileString(path.join(state, 'pid'), String(process.pid));
+      expect(yield* warmDelivered(f, spawned)).toMatchObject({state: 'live', statusPath: started.statusPath});
+      // A job whose process is gone without an exit status was interrupted.
+      yield* fs.writeFileString(path.join(state, 'pid'), '2147483646');
+      expect(yield* warmDelivered(f, spawned)).toMatchObject({
+        state: 'failed',
+        reason: expect.stringContaining('stopped'),
+      });
+      expect(yield* warmDelivered(f, spawned)).toMatchObject({state: 'failed'});
+      expect(spawned).toHaveLength(1);
     }).pipe(run),
   );
 });

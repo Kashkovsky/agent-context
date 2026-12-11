@@ -54,7 +54,7 @@ import {
   nativeCloseoutDeliveredHead,
   nativeCloseoutDelivery,
 } from './closeout_source.js';
-import {warmWorkflowCheckoutGraph} from './graph.js';
+import {warmWorkflowCheckoutGraph, warmWorkflowDeliveredCommitGraph} from './graph.js';
 import {graphShareCommitIsAncestor} from '@threadnote/graph/sharing/git';
 import type {NativeWorkflowState} from '@threadnote/workflow-automations/native';
 import * as EffectString from 'effect/String';
@@ -1079,11 +1079,33 @@ const graphEvidenceRefusal = Effect.fn('nativeJobs.graphEvidenceRefusal')(functi
   const fetch = (yield* gitSucceeds(root, ['cat-file', '-e', `${anchored}^{commit}`]))
     ? ''
     : `git -C ${repo} fetch origin ${anchored} && `;
+  // A delivered commit present here is indexed by one detached job in its own temporary worktree.
+  const background =
+    fetch === '' ? yield* warmWorkflowDeliveredCommitGraph(config, root, project, anchored) : undefined;
+  if (background?.state === 'started' || background?.state === 'live')
+    return yield* WorkflowAutomationError.make({
+      code: 'evidence-not-ready',
+      message: `${missing} The checkout ${root} ${reason}, so a background job ${
+        background.state === 'started' ? 'now indexes' : 'indexes'
+      } the delivered commit in a temporary detached worktree and then removes that worktree. Its log is ${background.statusPath}. ${
+        !job
+          ? 'Retry after retryAfterMilliseconds. No job was accepted.'
+          : job.closeout
+            ? 'The same workflow_task_finish resumes the job after retryAfterMilliseconds.'
+            : `After about ${Math.ceil(background.retryAfterMilliseconds / 1000)} seconds, ${resume}.`
+      }`,
+      retryable: true,
+      retryAfterMilliseconds: background.retryAfterMilliseconds,
+    });
+  const failed =
+    background?.state === 'failed'
+      ? ` The background index of the delivered commit did not make it ready: ${background.reason} (log: ${background.statusPath}).`
+      : '';
   // The snapshot stays in the graph store after the temporary worktree is removed.
   const command = `${fetch}tmp=$(mktemp -d) && git -C ${repo} worktree add --detach "$tmp" ${anchored} && (cd "$tmp" && ${graphIndexCommand(project)}); git -C ${repo} worktree remove --force "$tmp"`;
   return yield* WorkflowAutomationError.make({
     code: 'job-capability',
-    message: `${missing} The checkout ${root} ${reason}, so no index was started there. This command indexes the delivered commit in a temporary detached worktree and then removes that worktree; the checkout stays as it is: \`${command}\`. ${retry}`,
+    message: `${missing} The checkout ${root} ${reason}, so no index was started there.${failed} This command indexes the delivered commit in a temporary detached worktree and then removes that worktree; the checkout stays as it is: \`${command}\`. ${retry}`,
   });
 });
 const gitText = (repo: string, args: readonly string[]) =>

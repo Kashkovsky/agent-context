@@ -1,9 +1,16 @@
 import {Array as EffectArray, Clock, Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {readAllCodeGraphBuildStatuses, type ObservedCodeGraphBuildStatus} from '@threadnote/graph/build_status';
 import {CODE_GRAPH_BUILDER_ADMISSION_CLASS_ENV} from '@threadnote/graph/builder/admission';
-import {CommandExecutor, runDetachedCommandEffect} from '@threadnote/platform/command';
+import {
+  CommandExecutor,
+  runCommandEffect,
+  runDetachedCommandEffect,
+  withoutGitEnvironment,
+} from '@threadnote/platform/command';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {SystemInfo} from '@threadnote/platform/system';
+import {pipe as Effect2Pipe} from 'effect';
+import * as EffectString from 'effect/String';
+import {runtimeAssertProcessExistsSync, SystemInfo} from '@threadnote/platform/system';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
 import {CodeGraphStoreBusyError, CodeGraphStoreTransientIoError, type CodeGraphStatus} from '@threadnote/graph/types';
 import {WorkflowAutomationError, WorkflowGraph} from '@threadnote/workflow-automations/contracts';
@@ -233,6 +240,171 @@ export const warmWorkflowCheckoutGraph = Effect.fn('workflowAutomation.warmCheck
     sentence: graphBuildSentence(build, graphIndexCommand(project), checkout),
     retryAfterMilliseconds: build.retryAfterMilliseconds,
   };
+});
+
+/**
+ * The detached job that indexes a delivered commit: it adds a detached worktree of the commit, runs the graph index
+ * there, and removes the worktree when it ends, fails or is interrupted. Its state directory keeps its process id, its
+ * log and, when the index ended, its exit status. Arguments: repository, commit, worktree, state directory, executable,
+ * then the executable's arguments.
+ */
+const deliveredCommitIndexScript = `repo=$1; commit=$2; worktree=$3; state=$4; exe=$5; shift 5
+echo $$ > "$state/pid"
+cleanup() { git -C "$repo" worktree remove --force "$worktree" >/dev/null 2>&1; rm -rf "$worktree"; git -C "$repo" worktree prune >/dev/null 2>&1; }
+trap cleanup EXIT
+code=1
+if git -C "$repo" worktree add --detach "$worktree" "$commit" > "$state/index.log" 2>&1; then
+  (cd "$worktree" && exec "$exe" "$@") >> "$state/index.log" 2>&1 &
+  child=$!
+  trap 'kill "$child" 2>/dev/null; wait "$child"; exit 130' HUP INT TERM
+  wait "$child"
+  code=$?
+fi
+echo "$code" > "$state/exit.tmp" && mv "$state/exit.tmp" "$state/exit"
+`;
+
+/** The time a requested job may take to record its process id before a retry treats it as gone. */
+const deliveredCommitJobStartMilliseconds = 30_000;
+
+export type DeliveredCommitGraphJob =
+  | {readonly state: 'started' | 'live'; readonly statusPath: string; readonly retryAfterMilliseconds: number}
+  | {readonly state: 'done'; readonly statusPath: string}
+  | {readonly state: 'failed'; readonly reason: string; readonly statusPath: string}
+  | {readonly state: 'unavailable'};
+
+const deliveredJob = (job: DeliveredCommitGraphJob): DeliveredCommitGraphJob => job;
+
+/**
+ * Make sure one detached job indexes `commit` of `repo` in a temporary worktree, so a delivered closeout does not wait
+ * for a manual index. One job exists per repository, commit and project: a retry reuses a running job and reports a
+ * finished or failed one, and it never starts a second job for the same commit. A job whose process is gone before it
+ * recorded an exit status was interrupted; its worktree is removed here and it is reported as failed. A source build or
+ * a platform without `sh` starts no job.
+ */
+export const warmWorkflowDeliveredCommitGraph = Effect.fn('workflowAutomation.warmDeliveredCommitGraph')(
+  function* (config: RuntimeConfig, repo: string, project: string | undefined, commit: string) {
+    const system = yield* SystemInfo;
+    if (!isStandaloneThreadnoteBuild() || system.platform === 'win32') return deliveredJob({state: 'unavailable'});
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = path.join(
+      config.agentContextHome,
+      'runtime',
+      'graph-delivered',
+      Effect2Pipe(sha256HexSync(`${repo}\0${commit}\0${project ?? ''}`), EffectString.slice(0, 32)),
+    );
+    const statusPath = path.join(directory, 'index.log');
+    const worktree = path.join(directory, 'worktree');
+    const read = (name: string) =>
+      fs.readFileString(path.join(directory, name)).pipe(
+        Effect.map(EffectString.trim),
+        Effect.orElseSucceed(() => undefined),
+      );
+    const exit = yield* read('exit');
+    if (exit === '0') return deliveredJob({state: 'done', statusPath});
+    if (exit !== undefined)
+      return deliveredJob({
+        state: 'failed',
+        reason: `the background index exited with status ${exit}`,
+        statusPath,
+      });
+    const pid = Number(yield* read('pid'));
+    const now = yield* Clock.currentTimeMillis;
+    if (Number.isInteger(pid) && pid > 0) {
+      const alive = yield* Effect.try(() => runtimeAssertProcessExistsSync(pid)).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+      if (alive)
+        return deliveredJob({
+          state: 'live',
+          statusPath,
+          retryAfterMilliseconds: workflowGraphRetryMilliseconds,
+        });
+    } else {
+      const requested = Number(yield* read('requested'));
+      if (!Number.isFinite(requested))
+        return yield* startDeliveredCommitJob(config, repo, project, commit, directory, worktree, statusPath, now);
+      if (now - requested < deliveredCommitJobStartMilliseconds)
+        return deliveredJob({
+          state: 'live',
+          statusPath,
+          retryAfterMilliseconds: workflowGraphRetryMilliseconds,
+        });
+    }
+    // The job ended without an exit status: remove what it left and report it once as failed.
+    yield* runDetachedCleanup(repo, worktree);
+    yield* fs.writeFileString(path.join(directory, 'exit'), 'interrupted').pipe(Effect.ignoreCause);
+    return deliveredJob({
+      state: 'failed',
+      reason: 'the background index stopped before it finished',
+      statusPath,
+    });
+  },
+  // Any failure to read or start the job leaves the manual command as the way forward.
+  Effect.catchCause(() => Effect.succeed(deliveredJob({state: 'unavailable'}))),
+);
+
+const runDetachedCleanup = Effect.fn('workflowAutomation.removeDeliveredCommitWorktree')(function* (
+  repo: string,
+  worktree: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  yield* runCommandEffect('git', ['-C', repo, 'worktree', 'remove', '--force', worktree], {
+    allowFailure: true,
+    timeoutMs: 30_000,
+  }).pipe(Effect.ignoreCause);
+  yield* fs.remove(worktree, {recursive: true, force: true}).pipe(Effect.ignoreCause);
+  yield* runCommandEffect('git', ['-C', repo, 'worktree', 'prune'], {allowFailure: true, timeoutMs: 30_000}).pipe(
+    Effect.ignoreCause,
+  );
+});
+
+const startDeliveredCommitJob = Effect.fn('workflowAutomation.startDeliveredCommitJob')(function* (
+  config: RuntimeConfig,
+  repo: string,
+  project: string | undefined,
+  commit: string,
+  directory: string,
+  worktree: string,
+  statusPath: string,
+  now: number,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const system = yield* SystemInfo;
+  yield* fs.makeDirectory(directory, {recursive: true});
+  yield* fs.writeFileString(path.join(directory, 'requested'), String(now));
+  const started = yield* runDetachedCommandEffect(
+    '/bin/sh',
+    [
+      '-c',
+      deliveredCommitIndexScript,
+      'threadnote-delivered-index',
+      repo,
+      commit,
+      worktree,
+      directory,
+      system.executablePath,
+      ...graphIndexArgs(project),
+    ],
+    {
+      env: {
+        ...withoutGitEnvironment(system.environment()),
+        THREADNOTE_HOME: config.agentContextHome,
+        [CODE_GRAPH_BUILDER_ADMISSION_CLASS_ENV]: 'background',
+      },
+    },
+  );
+  if (!started) {
+    yield* fs.remove(directory, {recursive: true, force: true}).pipe(Effect.ignoreCause);
+    return deliveredJob({state: 'unavailable'});
+  }
+  return deliveredJob({
+    state: 'started',
+    statusPath,
+    retryAfterMilliseconds: workflowGraphRetryMilliseconds,
+  });
 });
 
 /** The plain-words state of the build, and the command to run first when no build will make the graph ready. */
