@@ -102,7 +102,6 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   // writer fails closed on Linux without the identity: its lease would then fall back to PID checks, which another
   // container can pass.
   const container = yield* readContainerInstanceIdentity();
-  // The writer fails closed without the container identity: another container could take over the lease of a live writer.
   if (options.role === 'all' && container !== undefined && container.missing.length > 0)
     return yield* TeamMemoryServeError.make({
       message: `The writer lease needs the container identity, but ${EffectArray.join(container.missing, ' and ')} is empty or cannot be read. Without it, another container could take over the lease of a live writer; the writer does not start.`,
@@ -256,8 +255,9 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   // Config onboarding runs after the HTTP routes are up, so health checks answer while shares clone. Each
   // configured share is served, cloned from its remote when it is not registered yet, in its own fiber. The pass runs
   // again on a schedule, so a share added to the config file needs no restart; `/readyz` reports a share that is not
-  // served yet. After each pass, a bucket without a current snapshot gets the start snapshot once every configured
-  // share is served, so a reader that starts before the first write is ready from a snapshot with all shares.
+  // served yet. After each pass, a bucket whose newest snapshot is behind the feed head or lacks a configured share
+  // gets the start snapshot once every configured share is served, so a reader that starts before the first write is
+  // ready from a snapshot with all shares.
   const onboard = yield* makeTeamMemoryOnboarding(runtime, role.onboarding);
   const onboardPass = Effect.gen(function* () {
     const config = yield* configSource.current;

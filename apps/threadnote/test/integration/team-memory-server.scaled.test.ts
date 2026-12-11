@@ -168,10 +168,25 @@ describe('team memory scaled-deployment readers', () => {
         // Once a later pass has onboarded it, the start snapshot publishes, and only once.
         expect(yield* writer.role.publishStartSnapshot([SHARE])).toBe('published');
         expect(yield* writer.role.publishStartSnapshot([SHARE])).toBe('current');
+        const first = yield* readSnapshotManifest(objectStore, (yield* listSnapshotKeys(objectStore))[0] ?? '');
+        // A share added to the config while the start snapshot is at the feed head: its clone has no feed records, so
+        // its memory files are journaled and a snapshot with a higher sequence, which readers adopt, holds them.
+        const notes = yield* makeBareShareRemote(root, 'notes', EffectString.replace('tn_mobile_', 'tn_notes_')(SEED));
+        yield* Fiber.joinAll(
+          yield* (yield* makeTeamMemoryOnboarding(runtimeAt(path.join(root, 'writer')), writer.role.onboarding))({
+            ...config(remote),
+            shares: [...config(remote).shares, {id: 'notes', remote: notes}],
+          }),
+        );
+        expect(yield* writer.role.publishStartSnapshot([SHARE, 'notes'])).toBe('published');
+        expect(yield* writer.role.publishStartSnapshot([SHARE, 'notes'])).toBe('current');
         const snapshotKeys = yield* listSnapshotKeys(objectStore);
-        expect(snapshotKeys).toHaveLength(1);
-        const manifest = yield* readSnapshotManifest(objectStore, snapshotKeys[0] ?? '');
-        if (manifest === undefined) return yield* Effect.die(new Error('the start snapshot manifest does not parse'));
+        expect(snapshotKeys).toHaveLength(2);
+        const manifest = yield* readSnapshotManifest(objectStore, snapshotKeys[1] ?? '');
+        if (manifest === undefined || first === undefined)
+          return yield* Effect.die(new Error('the start snapshot manifest does not parse'));
+        expect(manifest.sequence).toBeGreaterThan(first.sequence);
+        expect(EffectArray.map(manifest.parts, part => part.name)).toContain('share/notes');
         const snapshot = {manifest};
         expect(EffectArray.some(snapshot.manifest.parts, part => EffectString.startsWith('index/')(part.name))).toBe(
           true,

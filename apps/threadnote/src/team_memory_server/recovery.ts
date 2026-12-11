@@ -516,20 +516,41 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
   /**
    * The snapshot after the start-up ingest. Config onboarding calls it after each pass with the configured shares.
    * While a configured share is not served yet, or volume recovery still needs the restored snapshot, it publishes
-   * nothing, so a reader never becomes ready from a snapshot without a configured share. Then, when the bucket has no
-   * snapshot, or its newest snapshot is older than the feed head, it publishes one, so a reader that starts before the
-   * first write starts from a snapshot with the memories of each share clone. After that it does nothing: the
-   * snapshot schedule publishes the next ones.
+   * nothing, so a reader never becomes ready from a snapshot without a configured share. The newest snapshot is
+   * current only when its sequence is at the feed head and it has a part for each configured share. Otherwise it
+   * publishes one, so a reader that starts before the first write starts from a snapshot with the memories of each
+   * share clone. A share that the newest snapshot lacks was cloned without journal records: its memory files are
+   * journaled first as one `remote` batch, so the feed carries them and the new snapshot has a higher sequence, which
+   * readers adopt (they adopt only a newer sequence). A share without memory files adds nothing for a reader. After
+   * that it does nothing for the same shares; a configured share that it did not check makes it check again, and so
+   * does a share whose files could not be journaled.
    */
-  let startSnapshotDone = false;
+  let startSnapshotShares: ReadonlySet<string> | undefined;
   const publishStartSnapshot = (configured: readonly string[]) =>
     Effect.gen(function* () {
-      if (startSnapshotDone) return 'current' as const;
+      const checked = startSnapshotShares;
+      if (checked !== undefined && EffectArray.every(configured, share => checked.has(share)))
+        return 'current' as const;
       if (!EffectArray.every(configured, share => writer.hasShare(share))) return 'shares-pending' as const;
       if (recovery.pendingCount() > 0) return 'recovery-pending' as const;
-      const head = yield* feed.flush;
       const newest = (yield* listSnapshotKeys(options.objectStore)).at(-1);
       const manifest = newest === undefined ? undefined : yield* readSnapshotManifest(options.objectStore, newest);
+      const inManifest = new Set(EffectArray.map(manifest?.parts ?? [], part => part.name));
+      const missing = EffectArray.filter(configured, share => !inManifest.has(`share/${share}`));
+      let journaled = true;
+      if (manifest !== undefined)
+        for (const share of missing)
+          journaled =
+            (yield* writer
+              .journalShareFiles(share)
+              .pipe(
+                Effect.as(true),
+                catchLogged(
+                  `Team memory: the memory files of share ${share} were not journaled for the start snapshot.`,
+                  false,
+                ),
+              )) && journaled;
+      const head = yield* feed.flush;
       const outcome =
         manifest !== undefined && manifest.sequence >= head ? ('current' as const) : ('published' as const);
       if (outcome === 'published')
@@ -537,7 +558,8 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
           Effect.tapError(() => Effect.ignore(options.metrics.snapshotPublish('error'))),
           Effect.tap(() => Effect.ignore(options.metrics.snapshotPublish('ok'))),
         );
-      startSnapshotDone = true;
+      // A share whose files were not journaled is checked again on the next pass.
+      if (journaled) startSnapshotShares = new Set(configured);
       return outcome;
     });
 

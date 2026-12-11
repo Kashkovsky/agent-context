@@ -29,8 +29,13 @@ export const TEAM_MEMORY_INDEX_PENDING_GUIDANCE =
  */
 const LOCAL_COMMAND_ADVICE =
   /[^\s.;][^.;\n]*`?threadnote (?:doctor|repair|index rebuild|report-issue)\b[^.;\n]*[.;]?/gu;
-/** A text line of a recall warning; other lines, such as memory summaries, are left as they are. */
-const WARNING_LINE = /\bwarning\b/iu;
+/**
+ * A text line that the recall package writes for a warning: an operational warning, a semantic or auto-sync warning
+ * (as a notice line in the agent format), or the warning of one result. Other lines, such as memory summaries, hints
+ * and JSON, are left as they are, also when they contain the word "warning".
+ */
+const WARNING_LINE =
+  /^(?:(?:Notice: )?(?:Recall index warning|Local AI recall warning|Auto-sync warning): | {3}Warning: )/u;
 
 const withoutLocalCommandAdvice = EffectString.replace(LOCAL_COMMAND_ADVICE, TEAM_MEMORY_INDEX_PENDING_GUIDANCE);
 
@@ -42,7 +47,7 @@ const withoutLocalCommandAdviceInWarningLines = (text: string) =>
     '\n',
   );
 
-/** Each string in a warning or notice value, with local command advice replaced. */
+/** Each string in a warning value, with local command advice replaced. */
 const rewriteAdvice = (value: unknown): unknown =>
   typeof value === 'string'
     ? withoutLocalCommandAdvice(value)
@@ -52,10 +57,28 @@ const rewriteAdvice = (value: unknown): unknown =>
         ? EffectRecord.map(value, item => rewriteAdvice(item))
         : value;
 
+/** A notice is rewritten only when it is a warning line; other notices can carry memory content. */
+const rewriteNotices = (notices: unknown): unknown =>
+  EffectArray.isArray(notices)
+    ? EffectArray.map(notices, notice =>
+        typeof notice === 'string' && WARNING_LINE.test(notice) ? withoutLocalCommandAdvice(notice) : notice,
+      )
+    : notices;
+
+/** The `warnings` of each result; the other result fields are memory content and stay as they are. */
+const rewriteResultWarnings = (results: unknown): unknown =>
+  EffectArray.isArray(results)
+    ? EffectArray.map(results, result =>
+        Predicate.isObject(result) && 'warnings' in result
+          ? {...result, warnings: rewriteAdvice(result.warnings)}
+          : result,
+      )
+    : results;
+
 /**
  * A server recall result without advice to run local Threadnote commands: in the warning lines of its text, and in the
- * `warnings` and `notices` of its structured content. The recall package words its warnings for a laptop, where the agent runs the
- * CLI; the laptop output does not change.
+ * `warnings`, `results[].warnings` and warning `notices` of its structured content. The recall package words its
+ * warnings for a laptop, where the agent runs the CLI; the laptop output does not change.
  */
 export const withServerRecallGuidance = (result: McpToolResult): McpToolResult => {
   const structured = result.structuredContent;
@@ -71,7 +94,8 @@ export const withServerRecallGuidance = (result: McpToolResult): McpToolResult =
           structuredContent: {
             ...structured,
             ...('warnings' in structured ? {warnings: rewriteAdvice(structured.warnings)} : {}),
-            ...('notices' in structured ? {notices: rewriteAdvice(structured.notices)} : {}),
+            ...('results' in structured ? {results: rewriteResultWarnings(structured.results)} : {}),
+            ...('notices' in structured ? {notices: rewriteNotices(structured.notices)} : {}),
           },
         }
       : {}),

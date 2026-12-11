@@ -1,5 +1,5 @@
 import {it as effectIt} from '@effect/vitest';
-import {Deferred, Effect, Exit, Fiber} from 'effect';
+import {Deferred, Effect, Exit, Fiber, Predicate, String as EffectString} from 'effect';
 import {TestClock} from 'effect/testing';
 import {expect} from 'vitest';
 import {
@@ -158,26 +158,45 @@ effectIt.layer(TestSystemInfoLayer)('team memory recall gate', it => {
       const laptopWarning = {
         code: 'lexical_index_unavailable',
         message: 'The lexical memory index has no readable ready snapshot.',
-        remediation: 'Retry after background maintenance, or run `threadnote repair` for explicit maintenance.',
+        remediation: 'Run `threadnote repair` for explicit maintenance.',
       };
+      const memoryLine = '1. Upgrade warning: run threadnote repair after an upgrade · threadnote://memory/upgrade';
       const recalled = yield* wrap(
         'recall_context',
         Effect.succeed({
           content: [
             {
               type: 'text',
-              text: 'Local AI recall warning: lexical recall continued. Run threadnote doctor --dry-run.\nMemory: run threadnote doctor after an upgrade.',
+              text: `Local AI recall warning: lexical recall continued. Run threadnote doctor --dry-run.\n${memoryLine}\n   Warning: The memory has a conflict. Run threadnote repair.`,
             },
           ],
-          structuredContent: {results: [], warnings: [laptopWarning]},
+          structuredContent: {
+            notices: ['Local AI recall warning: blocked. Run threadnote doctor --dry-run.', memoryLine],
+            results: [
+              {
+                reason: memoryLine,
+                uri: 'threadnote://memory/upgrade',
+                warnings: [
+                  {code: 'memory_identity_conflict', message: 'Conflict.', remediation: 'Run threadnote repair.'},
+                ],
+              },
+            ],
+            warnings: [laptopWarning],
+          },
         }),
       );
-      const text = JSON.stringify(recalled.content);
-      expect(text).not.toContain('--dry-run');
-      expect(text).toContain(TEAM_MEMORY_INDEX_PENDING_GUIDANCE);
-      // A memory line is not a warning, so it stays as it is.
-      expect(text).toContain('Memory: run threadnote doctor after an upgrade.');
-      expect(JSON.stringify(recalled.structuredContent)).not.toContain('threadnote repair');
+      const first: unknown = recalled.content[0];
+      const lines =
+        Predicate.isObject(first) && typeof first.text === 'string' ? EffectString.split('\n')(first.text) : [];
+      expect(lines[0]).toBe(`Local AI recall warning: lexical recall continued. ${TEAM_MEMORY_INDEX_PENDING_GUIDANCE}`);
+      // A memory line that mentions a warning and a command is not a warning line, so it stays as it is.
+      expect(lines[1]).toBe(memoryLine);
+      expect(lines[2]).toBe(`   Warning: The memory has a conflict. ${TEAM_MEMORY_INDEX_PENDING_GUIDANCE}`);
+      expect(recalled.structuredContent).toMatchObject({
+        notices: [`Local AI recall warning: blocked. ${TEAM_MEMORY_INDEX_PENDING_GUIDANCE}`, memoryLine],
+        results: [{reason: memoryLine, warnings: [{remediation: TEAM_MEMORY_INDEX_PENDING_GUIDANCE}]}],
+        warnings: [{remediation: TEAM_MEMORY_INDEX_PENDING_GUIDANCE}],
+      });
 
       const entry: TeamMemoryRequestLogEntry = {requestId: 'failed-call'};
       yield* Effect.exit(

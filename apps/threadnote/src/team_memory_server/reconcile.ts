@@ -544,6 +544,23 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
     );
 
   /**
+   * Journals every owned memory file of a lane as one `remote` batch, in the share lock. Config onboarding fills the
+   * store of a new share without journal records; this batch puts its memories in the change feed, so a reader that
+   * follows the feed gets them, and the next snapshot has a newer sequence that readers adopt. It fails when Git or
+   * the store cannot list the files.
+   */
+  const journalAllOwnedFiles = (lane: Lane) =>
+    lane.lock(
+      Effect.gen(function* () {
+        const files = yield* allOwnedFiles(lane);
+        yield* journalRemoteChanges(
+          lane,
+          EffectArray.filter(files, file => !lane.unresolvedRemote.has(file)),
+        );
+      }),
+    );
+
+  /**
    * Store follows Git: completes the store sync marker of a lane. In the share lock it records the lost local
    * versions if that is not done yet and lists the memory files of `from..HEAD`, or every owned path for a full
    * follow; outside the lock the native store and the recall index follow them; in the lock again the marker is
@@ -849,6 +866,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
 
   return {
     integrateRemote,
+    journalAllOwnedFiles,
     markStoreLag,
     prepareLane,
     remoteChanged,
