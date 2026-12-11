@@ -636,7 +636,7 @@ describe('MCP code graph indexing progress', () => {
       "`threadnote graph index --project 'web app'`",
     );
     // A long project name still keeps the whole command inside the bounded MCP warning.
-    const longProject = Effect2.pipe('feature-', EffectString.repeat(8));
+    const longProject = Effect2.pipe('feature-', EffectString.repeat(16));
     const long = codeGraphResultWithRefreshContinuity(
       {...result, projectCoverage: {...coverage, project: longProject}},
       undefined,
