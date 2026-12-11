@@ -20,7 +20,7 @@ export const busyRetryCapMilliseconds = 60_000;
 
 const repeatsRequest = 'After retryAfterMilliseconds, call next; it repeats this request.';
 const placeholderHints = [
-  ['<proposal>', 'In next.cli, replace <proposal> with the proposal JSON from next.arguments.'],
+  ['<proposal>', 'In next.cli, replace <proposal> with the proposal JSON from next.arguments, quoted for the shell.'],
   ['<bindingsFile>', 'In next.cli, replace <bindingsFile> with a file that holds the bindings from next.arguments.'],
 ] as const;
 
@@ -30,17 +30,22 @@ export const jobResumeHint = (runId: string, jobId: string) =>
 const jobResumeHintPattern =
   / ?Inspect status\/result and existing canonical receipts, then resume job \S+ in run \S+ with the same operation IDs after contention clears\./u;
 
-/** A prepared closeout continues at once by its reference; it does not wait for the contention that refused it. */
-const continuesPreparation = (next: WorkflowNextCommand | undefined) =>
-  next?.tool === 'workflow_task_finish' && typeof next.arguments.prepareRef === 'string';
+/**
+ * A refused proposal whose preparation is already admitted continues at once by its prepareRef. A request that
+ * already carried a prepareRef keeps the wait of the contention that refused it.
+ */
+const movesToPreparation = (request: Readonly<Record<string, unknown>>, next: WorkflowNextCommand | undefined) =>
+  request.prepareRef === undefined &&
+  next?.tool === 'workflow_task_finish' &&
+  typeof next.arguments.prepareRef === 'string';
 
 /**
  * A busy refusal is retryable and names its wait, capped for each retry. A `next` that repeats the request replaces
  * the refusal's own next command; without one the message does not claim that `next` repeats it.
  */
-export const withBusyRetry = (error: WorkflowAutomationError, next?: WorkflowNextCommand) => {
+export const withBusyRetry = (error: WorkflowAutomationError, next?: WorkflowNextCommand, atOnce = false) => {
   if (!busyRefusalCodes.has(error.code)) return error;
-  const wait = continuesPreparation(next) ? 0 : (error.retryAfterMilliseconds ?? defaultBusyRetryMilliseconds);
+  const wait = atOnce ? 0 : (error.retryAfterMilliseconds ?? defaultBusyRetryMilliseconds);
   const repeat = next ?? error.next;
   const base = next ? EffectString.replace(jobResumeHintPattern, '')(error.message) : error.message;
   const hints = next
@@ -164,16 +169,15 @@ const compactConfirmRetryNext = (input: Readonly<Record<string, unknown>>): Work
 export const busyTaskRefusal = (input: unknown, error: WorkflowAutomationError) => {
   if (!busyRefusalCodes.has(error.code)) return error;
   const request = Predicate.isObject(input) ? input : {};
-  return withBusyRetry(
-    error,
+  const next =
     typeof request.runId !== 'string' || typeof request.callerCwd !== 'string'
       ? undefined
       : request.command === 'finish'
         ? (referencedFinishNext(error) ?? finishRetryNext(request))
         : request.command === 'compact-confirm'
           ? compactConfirmRetryNext(request)
-          : undefined,
-  );
+          : undefined;
+  return withBusyRetry(error, next, movesToPreparation(request, next));
 };
 
 /** The same start again with the original arguments; a start is idempotent and resumes where it stopped. */

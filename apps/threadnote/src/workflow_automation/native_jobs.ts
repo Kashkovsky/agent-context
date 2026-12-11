@@ -60,7 +60,6 @@ const retryableContention = (error: unknown): error is WorkflowAutomationError =
   Schema.is(WorkflowAutomationError)(error) &&
   error.retryable === true &&
   ['memory-busy', 'admission-busy', 'state-busy', 'job-busy', 'evidence-busy'].includes(error.code);
-const resumeAfterContention = jobResumeHint;
 const id = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u));
 const hash = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
 const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
@@ -942,7 +941,7 @@ const withJobLock = <A, E, R>(
         Effect.fail(
           WorkflowAutomationError.make({
             code: 'job-busy',
-            message: `${fileLockBusyMessage(error)} ${resumeAfterContention(runId, jobId)}`,
+            message: `${fileLockBusyMessage(error)} ${jobResumeHint(runId, jobId)}`,
             retryable: true,
           }),
         ),
@@ -1545,7 +1544,7 @@ export const runNativeJobWorker = Effect.fn('nativeJobs.worker')(function* <R>(
           action: stop
             ? 'Resume this exact job after reviewing partial receipts.'
             : contended
-              ? `${error.code === 'evidence-busy' ? 'Evidence admission is busy.' : error.message} ${resumeAfterContention(runId, jobId)}`
+              ? `${error.code === 'evidence-busy' ? 'Evidence admission is busy.' : error.message} ${jobResumeHint(runId, jobId)}`
               : code === 'job-source-drift'
                 ? error.message
                 : blocked
@@ -1561,7 +1560,7 @@ export const runNativeJobWorker = Effect.fn('nativeJobs.worker')(function* <R>(
       Effect.fail(
         WorkflowAutomationError.make({
           code: 'job-busy',
-          message: `${fileLockBusyMessage(error)} ${resumeAfterContention(runId, jobId)}`,
+          message: `${fileLockBusyMessage(error)} ${jobResumeHint(runId, jobId)}`,
           retryable: true,
         }),
       ),

@@ -29,13 +29,14 @@ describe('busy refusal next', () => {
     expect(busy.message).toContain('replace <proposal>');
   });
 
-  it('continues a prepareRef at once and keeps no proposal', () => {
+  it('repeats a prepareRef request with its own wait and keeps no proposal', () => {
     const busy = busyTaskRefusal(
       {command: 'finish', runId: 'run', callerCwd: '/repo', proposal: {}, prepareRef: 'ref', resume: true},
       refusal('admission-busy', {retryAfterMilliseconds: 30_000}),
     );
+    // The request already continues its preparation, so the contention that refused it still sets the wait.
     expect(busy).toMatchObject({
-      retryAfterMilliseconds: 0,
+      retryAfterMilliseconds: 30_000,
       next: {arguments: {runId: 'run', callerCwd: '/repo', prepareRef: 'ref', resume: true}},
     });
     expect(busy.next?.arguments).not.toHaveProperty('proposal');

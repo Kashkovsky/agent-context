@@ -157,7 +157,7 @@ describe('native workflow graph adapter', () => {
       const fixture = yield* makeReady(f, [stale]);
       const result = yield* fixture.adapter.ready(f.repo).pipe(Effect.flip);
       // A source build cannot start a background build, so the refusal names the command to run first.
-      expect(result).toMatchObject({code: 'evidence-not-ready', retryable: true, retryAfterMilliseconds: 0});
+      expect(result).toMatchObject({code: 'evidence-not-ready', retryable: true, retryAfterMilliseconds: 15_000});
       expect(result.message).toContain('stale (extractor-changed)');
       expect(result.message).toContain('`threadnote graph index --no-vectors`');
       expect(fixture.spawned).toEqual([]);
@@ -418,7 +418,7 @@ describe('native workflow graph adapter', () => {
       yield* builder.fail(new Error('synthetic extractor failure'));
       yield* TestClock.adjust(30_001);
       const refused = yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
-      expect(refused).toMatchObject({code: 'evidence-not-ready', retryable: true, retryAfterMilliseconds: 0});
+      expect(refused).toMatchObject({code: 'evidence-not-ready', retryable: true, retryAfterMilliseconds: 15_000});
       expect(refused.message).toContain('did not finish: it failed');
       expect(refused.message).toContain('Run `threadnote graph index --no-vectors` from callerCwd first.');
       expect(refused.message).not.toContain('runs for this checkout');

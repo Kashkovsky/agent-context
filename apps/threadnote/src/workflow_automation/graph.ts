@@ -182,13 +182,13 @@ const startWorkflowGraphBuild = Effect.fn('workflowAutomation.startGraphBuild')(
   if (builds?.own) return {state: 'live', retryAfterMilliseconds: wait};
   const last = Option.getOrUndefined(yield* lastWorkflowGraphWarm(config, checkout));
   if (builds?.failed && builds.failed.startedAt >= (last ?? 0))
-    return {state: 'failed', reason: builds.failed.reason, retryAfterMilliseconds: 0};
+    return {state: 'failed', reason: builds.failed.reason, retryAfterMilliseconds: workflowGraphRetryMilliseconds};
   const now = yield* Clock.currentTimeMillis;
   if (last !== undefined && now - last < graphWarmIntervalMillis)
     return {state: 'requested', retryAfterMilliseconds: wait};
   return (yield* warmWorkflowGraph(config, checkout, args))
     ? {state: 'started', retryAfterMilliseconds: wait}
-    : {state: 'none', retryAfterMilliseconds: 0};
+    : {state: 'none', retryAfterMilliseconds: workflowGraphRetryMilliseconds};
 });
 
 /** The plain-words state of the build, and the command to run first when no build will make the graph ready. */
