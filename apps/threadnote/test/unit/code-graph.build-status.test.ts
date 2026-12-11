@@ -1293,6 +1293,8 @@ describe('code graph cross-process build status', () => {
             worktreeId: otherIdentity.worktreeId,
           });
           expect(outputs.human).toContain(`Repository lock (worktree eeeeeeee): PID ${process.pid}`);
+          expect(outputs.human).toContain('Build (worktree eeeeeeee): ');
+          expect(outputs.human).not.toMatch(/^Build: /mu);
         }).pipe(provideTestLayer(ApplicationLayer)),
       ),
     ),

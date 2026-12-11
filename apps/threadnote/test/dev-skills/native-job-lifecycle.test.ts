@@ -49,6 +49,7 @@ import {
   runNativeJobWorker,
 } from '../../src/workflow_automation/native_jobs.js';
 import {nativeFixture, provideNative} from './native-automation-fixture.js';
+import {contentionBlockedJob} from '../../src/workflow_automation/busy_refusal.js';
 import {nativeCloseoutFixture} from './native-closeout-fixture.js';
 import {runCloseout} from './native-closeout-diagnostics.js';
 
@@ -395,10 +396,11 @@ describe('native private job lifecycle', () => {
           );
           expect(yield* f.operations).toEqual(prefix);
         }
-        expect(object(yield* f.call({...f.base('job'), command: 'resume', jobId: f.jobId}))).toMatchObject({
-          jobId: f.jobId,
-          status: 'accepted',
-        });
+        const resumed = object(yield* f.call({...f.base('job'), command: 'resume', jobId: f.jobId}));
+        expect(resumed).toMatchObject({jobId: f.jobId, status: 'accepted'});
+        // A resumed job keeps no code or next action of its earlier block.
+        expect(resumed.code).toBeUndefined();
+        expect(resumed.nextAction).toBeUndefined();
         expect(object(yield* runNativeJobWorker(f.config, 'native-run', f.jobId, f.call)).status).toBe('completed');
         const completed = yield* f.operations;
         expect(completed.slice(0, prefix.length)).toEqual(prefix);
@@ -459,6 +461,8 @@ describe('native private job lifecycle', () => {
       const blocked = object(yield* runNativeJobWorker(f.config, 'native-run', f.jobId, f.call));
       expect(blocked).toMatchObject({jobId: f.jobId, status: 'blocked-with-progress', code: 'evidence-conflict'});
       expect(requiredString(blocked.nextAction)).toContain('re-review');
+      // The next action names the cause before the generic reconciliation step.
+      expect(requiredString(blocked.nextAction)).toMatch(/^Evidence changed .+ Reconcile the original source/u);
       expect(object(yield* f.call({...f.base('job'), command: 'result', jobId: f.jobId})).result).toBeUndefined();
     }).pipe(run),
   );
@@ -657,6 +661,36 @@ describe('native private job lifecycle', () => {
       expect(yield* f.call({...f.base('job'), command: 'result', jobId}).pipe(Effect.result)).toMatchObject({
         failure: {code: 'task-state-lost'},
       });
+    }).pipe(run),
+  );
+
+  effectIt.effect('blocks a job that lacks graph evidence with the cause, without a busy resume loop', () =>
+    Effect.gen(function* () {
+      const f = yield* nativeFixture();
+      const head = yield* commit(f.repo, 'source');
+      yield* (yield* CodeGraphIndexer).index({cwd: f.repo, threadnoteHome: f.home});
+      yield* f.init();
+      const source = {head, files: [{path: 'source.ts', sha256: sha256HexSync('export const fixture = true;\n')}]};
+      const work = {
+        ...f.base('authoring'),
+        command: 'save',
+        document: document(source, ['source.ts']),
+        ready: false,
+        expectedRevision: null,
+      };
+      const jobId = requiredString(object(yield* submit(f, work)).jobId);
+      const missing = WorkflowAutomationError.make({code: 'evidence-unavailable', message: 'No exact evidence.'});
+      const blocked = object(yield* runNativeJobWorker(f.config, 'native-run', jobId, () => Effect.fail(missing)));
+      // A ready snapshot at HEAD already exists, so no background index can help: the block needs the user.
+      expect(blocked).toMatchObject({status: 'blocked-with-progress', code: 'job-capability'});
+      expect(contentionBlockedJob(blocked)).toBe(false);
+      const action = requiredString(blocked.nextAction);
+      expect(action).toContain(`No ready graph snapshot has the cited source of admitted commit ${head}`);
+      expect(action).toContain(`Then resume job ${jobId} in run native-run.`);
+      const resumed = object(yield* f.call({...f.base('job'), command: 'resume', jobId}));
+      expect(resumed).toMatchObject({status: 'accepted'});
+      expect(resumed.code).toBeUndefined();
+      expect(object(yield* runNativeJobWorker(f.config, 'native-run', jobId, f.call)).status).toBe('completed');
     }).pipe(run),
   );
 
