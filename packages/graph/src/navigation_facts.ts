@@ -13,6 +13,7 @@ export const CODE_GRAPH_NAVIGATION_FACT_VERSION = 1 as const;
 export const CODE_GRAPH_NAVIGATION_PROOF_LIMIT = 32;
 export const CODE_GRAPH_NAVIGATION_FACT_BYTES = 64 * 1024;
 const encoder = new TextEncoder();
+const fsFamilySpecifier = /['"`](?:node:)?(?:fs|fs-extra|graceful-fs|original-fs)(?:\/promises)?['"`]/u;
 export function createNavigationFactCollector(
   compiler: typeof ts,
   source: ts.SourceFile,
@@ -47,7 +48,19 @@ export function createNavigationFactCollector(
       }
   }
   const imports = canonical;
-  if (!imports) return undefined;
+  if (!imports) {
+    // Any fs-family reference the collector cannot prove keeps the capability gap; otherwise empty facts are complete.
+    if (fsFamilySpecifier.test(source.text)) return undefined;
+    return {
+      observe() {},
+      call() {},
+      finish: (): CodeGraphNavigationFacts => ({
+        version: CODE_GRAPH_NAVIGATION_FACT_VERSION,
+        omitted: false,
+        proofs: [],
+      }),
+    };
+  }
   const bindings = new Map<string, number>();
   const invalid = new Set<string>();
   const proofs: CodeGraphNavigationProof[] = [];

@@ -247,7 +247,7 @@ states.push(loaded());
 const packageVersion = (await import('typescript/package.json')).default.version;
 const compilerVersion = packageVersion;
 const expectedIdentity = new Bun.CryptoHasher('sha256')
-  .update('typescript-native-7.1-v5-full-utf16-finite-navigation-proofs-sync-writes-namespace-names-this-members\\ntypescript:' + compilerVersion + '\\nasset:' + JSON.stringify(nativeTypeScriptAssetPins))
+  .update('typescript-native-7.1-v6-full-utf16-finite-navigation-proofs-sync-writes-namespace-names-this-members-decorator-free-signatures-empty-navigation-facts-fs-family\\ntypescript:' + compilerVersion + '\\nasset:' + JSON.stringify(nativeTypeScriptAssetPins))
   .digest('hex');
 process.stdout.write(JSON.stringify({
   states, compilerVersion, packageVersion, expectedIdentity, identityBefore,
