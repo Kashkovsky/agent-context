@@ -1814,8 +1814,7 @@ export function codeGraphQueryTimeoutResult(
   if (!readyReadStarted && (status?.state === 'deferred' || status?.state === 'indexing')) {
     return codeGraphRefreshResult(operation, status);
   }
-  const mermaidAction =
-    'Retry the same inspect_code_graph request with output="mermaid" after the suggested delay. If it repeats, name a narrower subject.';
+  const mermaidAction = `Retry the same inspect_code_graph request with output="mermaid" in about ${MCP_CODE_GRAPH_RETRY_FALLBACK_MILLISECONDS / 1_000} seconds. If it repeats, name a narrower subject.`;
   return attachAnonymousTelemetryReportedOutcome(
     {
       content: [
@@ -1827,7 +1826,7 @@ export function codeGraphQueryTimeoutResult(
               ? `Code graph ready-snapshot inspection exceeded this request's ${MCP_CODE_GRAPH_QUERY_TIMEOUT_MILLISECONDS / 1_000}-second MCP budget. ` +
                 'The ready snapshot remains available; use the matching `threadnote graph` command with `--freshness ready --read-timeout-ms 120000` for a longer foreground read.'
               : `Code graph inspection exceeded this request's ${MCP_CODE_GRAPH_QUERY_TIMEOUT_MILLISECONDS / 1_000}-second ` +
-                'MCP budget. Retry the same request after the suggested delay. If it repeats, run ' +
+                `MCP budget. Retry the same request in about ${MCP_CODE_GRAPH_RETRY_FALLBACK_MILLISECONDS / 1_000} seconds. If it repeats, run ` +
                 '`threadnote graph status`, then ' +
                 '`threadnote doctor --dry-run`, and report the bounded diagnostic.',
         },
