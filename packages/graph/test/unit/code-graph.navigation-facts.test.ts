@@ -147,16 +147,28 @@ native(it)('retains canonical proof beside an export-only alias', async () => {
   expect((await facts(source + 'export {pure as persistFile} from "pure";')).navigationFacts?.proofs).toHaveLength(1);
 });
 const noWriteImport = 'export function f(a: number) { return g(a); }\nfunction g(x: number) { return x; }\n';
+const fsFamilyUnprovable = [
+  "import fs from 'fs';",
+  "import * as fs from 'node:fs';",
+  "import {writeFile} from 'fs/promises';",
+  "import {promises} from 'fs';",
+  "import type {writeFile} from 'node:fs/promises';",
+  "export {writeFile} from 'node:fs';",
+  "const fs = require('node:fs');",
+  "const fs = await import('node:fs');",
+];
+const noFsFamily = ['export const plain = 1;', "import {writeFile} from 'not:canonical';"];
 const emptyFacts = {version: 1, omitted: false, proofs: []};
-native(it)('records empty facts for a native parse with no write import', async () => {
-  const file = await facts(noWriteImport);
-  expect(file.navigationFacts).toEqual(emptyFacts);
-  expect(file.diagnostics ?? []).toEqual([]);
-});
 it('records empty facts for a bundled parse with no write import', () => {
-  const file = extractFileFacts(proofSource(noWriteImport, 'operation.ts'));
-  expect(file.navigationFacts).toEqual(emptyFacts);
-  expect(file.diagnostics ?? []).toEqual([]);
+  for (const content of [noWriteImport, ...noFsFamily]) {
+    const file = extractFileFacts(proofSource(content, 'operation.ts'));
+    expect(file.navigationFacts, content).toEqual(emptyFacts);
+    expect(file.diagnostics ?? []).toEqual([]);
+  }
+});
+it('keeps the capability gap for fs-family files the collector cannot prove', () => {
+  for (const content of fsFamilyUnprovable)
+    expect(extractFileFacts(proofSource(content, 'operation.ts')).navigationFacts, content).toBeUndefined();
 });
 it('retains finite TypeScript and JavaScript proofs with bundled parsing and refuses the same unsafe inputs', () => {
   const bundled = (text: string, path = 'operation.ts') => extractFileFacts(proofSource(text, path)).navigationFacts;
@@ -1233,16 +1245,14 @@ it('pins each supported proof policy to its exact TypeScript cache identity', ()
   expect(packCacheIdentity(typeScriptLanguagePack('native'))).toBe(NAVIGATION_PROOF_CACHE_IDENTITY);
 });
 
-native(it)('does not create a collector for unsupported or no canonical import files', async () => {
+native(it)('keeps the capability gap only for unprovable fs-family files', async () => {
   const session = await currentNativeSession();
   const compiler = session.ast;
-  for (const content of [
-    'export const plain = 1;',
-    "import type {writeFile} from 'node:fs/promises';",
-    "import {writeFile} from 'not:canonical';",
-  ]) {
+  for (const content of [...noFsFamily, ...fsFamilyUnprovable]) {
     await session.withSourceFile({fileName: 'unsupported.ts', text: content}, parsed => {
-      expect(createNavigationFactCollector(compiler, parsed, new Map())).toBeUndefined();
+      const collector = createNavigationFactCollector(compiler, parsed, new Map());
+      if (EffectArray.contains(noFsFamily, content)) expect(collector?.finish()).toEqual(emptyFacts);
+      else expect(collector).toBeUndefined();
     });
   }
 });

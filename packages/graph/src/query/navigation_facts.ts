@@ -441,8 +441,9 @@ export const readCodeGraphNavigationFacts = Effect.fn('codeGraph.readNavigationF
 
 /**
  * The tree-sitter proof packs store no facts for a file without a write call, so a clean parse without facts is a
- * complete answer with no proofs. The TypeScript pack always stores facts for a clean parse, and a parser
- * diagnostic can hide a write call, so both of those keep the capability gap.
+ * complete answer with no proofs. A TypeScript row without facts stays unsupported for three cases: rows from older
+ * extractors, files with parse diagnostics or surface-only extraction, and files with fs usage the collector cannot
+ * prove. A parser diagnostic can hide a write call, so it keeps the capability gap.
  */
 function noWriteCallFacts(path: string, diagnostics: readonly string[]): CodeGraphNavigationFacts | undefined {
   const pack = navigationProofPack(path);
