@@ -45,6 +45,9 @@ const Request = Schema.Struct({
 });
 const actions = {
   missing: `No semantic provider is configured for this worktree or its repository. To turn on TypeScript analysis, ${semanticSetupHint}`,
+  // Setup itself found nothing to verify, so pointing back at setup would be circular.
+  missingDuringSetup:
+    'Configure an explicit private host profile with already installed, pinned provider and SDK artifacts; preview semantic setup first',
   disabled:
     'Graph and memory remain available; explicitly enable the known profile with semantic setup when analysis is wanted',
   incompatible:
@@ -57,8 +60,6 @@ const actions = {
   indeterminate:
     'Setup publication is indeterminate; inspect the retained profile with a qualified client before retrying. Do not assume no write or remove recovery evidence',
 } as const;
-const setupWithoutProviderAction =
-  'Configure an explicit private host profile with already installed, pinned provider and SDK artifacts; preview semantic setup first';
 const staleBundledPinAction = `The saved profile pins a TypeScript compiler that fails verification and is not the one this Threadnote release ships, for example after an update. To pin the shipped compiler, ${semanticSetupHint}`;
 const sameNativeCandidate = (a: NativeTypeScriptHostCandidate, b: NativeTypeScriptHostCandidate) =>
   a.executable === b.executable &&
@@ -194,7 +195,8 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
           (action !== 'setup' || selected.scope === setupScope)
         ? 'none'
         : 'update';
-    if (!profile) return result('missing', actions.missing);
+    const missingAction = action === 'setup' ? actions.missingDuringSetup : actions.missing;
+    if (!profile) return result('missing', missingAction);
     if (profile.worktree !== worktree) return result('incompatible', actions.incompatible);
     if (action === 'setup' && JSON.stringify(profile.javaImport) !== JSON.stringify(selected?.profile.javaImport))
       return result(
@@ -314,8 +316,7 @@ export const runSemanticDoctor = Effect.fn('semantic.doctor')(function* <R = nev
       JSON.stringify(selected.profile.catalog) === '{}' &&
       JSON.stringify(catalog) === '{}';
     if ((checks.length === 0 && !policyOnlyReactivation) || (request.language && providers.length === 0))
-      // Setup itself found nothing to verify, so pointing back at setup would be circular.
-      return result('missing', action === 'setup' ? setupWithoutProviderAction : actions.missing, {providers});
+      return result('missing', missingAction, {providers});
     const unavailable = EffectArray.filter(providers, provider => provider.state === 'unavailable');
     if (unavailable.length > 0)
       return result(
