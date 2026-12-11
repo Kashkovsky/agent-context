@@ -1281,7 +1281,7 @@ function renderMinimumProjection(
   const readIncomplete = EffectArray.findFirst(logical.coverage.gaps, gap =>
     CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap),
   );
-  // Keep an incomplete-read gap, else the first gap that ranked trimming also keeps first.
+  // Keep an incomplete-read gap. Otherwise keep the first leading gap, as ranked trimming does.
   const leadingGap = EffectOption.orElse(readIncomplete, () =>
     EffectArray.findFirst(logical.coverage.gaps, isLeadingCoverageGap),
   );

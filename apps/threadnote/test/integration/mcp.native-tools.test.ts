@@ -1048,7 +1048,7 @@ describe('Threadnote MCP toolsets', () => {
         );
         // Preserve the P1 budgets for the catalog without the later workflow-task additions. The NAV04 navigate mode
         // and its continuation argument add about 190 bytes to context_brief. The context_health responseFormat
-        // argument (#1378) adds about 160 bytes to this and the two larger catalogs below.
+        // argument (#1378) adds about 170 bytes to this and the two larger catalogs below.
         expect(Buffer.byteLength(JSON.stringify(priorCore))).toBeLessThanOrEqual(37_200);
         expect(status).toBeDefined();
         expect(Buffer.byteLength(JSON.stringify(status))).toBeLessThanOrEqual(500);

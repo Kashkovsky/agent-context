@@ -316,8 +316,8 @@ export const attemptSparseReusableOverlay = Effect.fn('codeGraph.attemptSparseRe
         input.identity.worktreeId,
         new Set([logicalSnapshotId]),
         retiredSnapshotCleanupReporter(input.options.onProgress),
-        // A small overlay does not need the retired payload of an earlier build removed first. This run reclaims
-        // one bounded page; routine graph maintenance reclaims the rest after the overlay is ready.
+        // A small overlay does not wait for retired payload removal. This run reclaims one bounded page.
+        // Routine graph maintenance reclaims the rest.
         {cleanupMode: 'deferred', scopeId: input.scopeObservation?.scope?.scopeKey},
       );
       yield* input.options.onProgress?.({
