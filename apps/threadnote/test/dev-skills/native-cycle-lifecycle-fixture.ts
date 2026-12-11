@@ -432,3 +432,26 @@ export const completeLocalPhase = Effect.fn('test.nativeCycle.completeLocalPhase
     },
   });
 });
+
+/**
+ * A first finish needs exact current graph evidence and never indexes in the call. A released runtime starts a
+ * background build; a source runtime has none, so the fixture plays the finished build before the finish.
+ */
+export const readyGraphForFinish = (
+  config: {readonly agentContextHome: string},
+  input: unknown,
+): Effect.Effect<void, never, CodeGraphIndexer> => {
+  const request = input !== null && typeof input === 'object' ? object(input) : undefined;
+  const cwd = request?.callerCwd;
+  if (
+    request?.command !== 'finish' ||
+    request.proposal === undefined ||
+    request.prepareRef !== undefined ||
+    request.finishRef !== undefined ||
+    typeof cwd !== 'string'
+  )
+    return Effect.void;
+  return Effect.gen(function* () {
+    yield* (yield* CodeGraphIndexer).index({cwd, threadnoteHome: config.agentContextHome, ensureVectors: false});
+  }).pipe(Effect.orDie);
+};

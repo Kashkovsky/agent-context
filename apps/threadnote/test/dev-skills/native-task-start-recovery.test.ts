@@ -97,9 +97,23 @@ describe('native task start recovery', () => {
         Effect.provideService(FileSystem.FileSystem, stoppingFs),
         Effect.result,
       );
+      // The refusal names its wait and a next call that repeats the original arguments, on MCP and on the CLI.
       expect(refused).toMatchObject({
-        failure: {code: 'admission-busy', message: expect.stringContaining('the same arguments')},
+        failure: {
+          code: 'admission-busy',
+          retryable: true,
+          retryAfterMilliseconds: expect.any(Number),
+          message: expect.stringContaining('it repeats this request'),
+          next: {tool: 'workflow_task_start', command: 'start', arguments: start},
+        },
       });
+      if (refused._tag !== 'Failure') throw new Error('Expected a busy start refusal.');
+      expect(refused.failure.retryAfterMilliseconds).toBeLessThanOrEqual(60_000);
+      expect(refused.failure.next?.cli).toContain('task-start --caller-cwd');
+      expect(refused.failure.next?.cli).toContain("--feature-name 'Busy start'");
+      expect(refused.failure.next?.cli).toContain('--affected-path source.ts');
+      expect(refused.failure.next?.cli).toContain('--new-path existing.ts --new-path later.ts');
+      const repeat = refused.failure.next?.arguments;
       // The caller re-authors its intent before it retries.
       const reauthored = {...start, intent: intent('Busy start, second wording', 'Expired data is refreshed.')};
       const retried = yield* runNativeTaskStart(config, reauthored).pipe(
@@ -117,7 +131,7 @@ describe('native task start recovery', () => {
       });
       // An untracked file that appears before the retry stays in newPaths, so the saved shape still matches.
       yield* f.fs.writeFileString(f.path.join(repo, 'later.ts'), 'export const later = true;\n');
-      const resumed = yield* runNativeTaskStart(config, start).pipe(Effect.provideService(SystemInfo, scopedSystem));
+      const resumed = yield* runNativeTaskStart(config, repeat).pipe(Effect.provideService(SystemInfo, scopedSystem));
       expect(object(resumed)).toMatchObject({
         status: 'awaiting-user-confirmation',
         movedToAffectedPaths: ['existing.ts'],

@@ -7,10 +7,12 @@ import {nextNativeCycle} from '@threadnote/workflow-automations/cycle';
 import {decodeNativeTaskActionRef, encodeNativeTaskActionRef} from '@threadnote/workflow-automations/task';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {Effect, Array as EffectArray, Option, Predicate, Schema} from 'effect';
+import type {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import * as EffectString from 'effect/String';
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {stableJson} from '../workflow_memory/protocol.js';
-import {decodeJournal} from './closeout_request_schema.js';
+import {decodeJournal, readNativeCloseoutJobEpoch} from './closeout_request_schema.js';
+import {busyRefusalCodes, busyTaskRefusal} from './busy_refusal.js';
 import {readNativeCloseoutJournal} from './closeout_store.js';
 import {
   CurrentNativeCloseoutMerge,
@@ -407,6 +409,32 @@ export const runNativeTaskFinish = (
           proposal: closeoutProposal,
         }
       : undefined;
+    // A busy refusal before preparation names the preparation already admitted for this exact proposal, if any, so
+    // the caller continues it by reference instead of sending the proposal again.
+    const withAdmittedPrepareRef = (error: WorkflowAutomationError) =>
+      Effect.gen(function* () {
+        if (!prepareWork || !proposalDigest || !busyRefusalCodes.has(error.code)) return yield* error;
+        const digest = proposalDigest;
+        const prepareRef = yield* Effect.gen(function* () {
+          const epoch = yield* readNativeCloseoutJobEpoch(config, request.runId, stored.state.generation, 'prepare');
+          const jobId = nativeJobId(stored.state.bindingId, prepareWork, epoch);
+          yield* inCheckout(jobRequest('result', jobId), checkout);
+          return encodeNativeTaskActionRef({
+            version: 1,
+            kind: 'closeout-prepare',
+            runId: request.runId,
+            generationHash: sha256HexSync(stored.state.generation),
+            payloadDigest: digest,
+            jobId,
+          });
+        }).pipe(Effect.option);
+        return yield* Option.isSome(prepareRef)
+          ? busyTaskRefusal(
+              {command: 'finish', runId: request.runId, callerCwd: request.callerCwd, prepareRef: prepareRef.value},
+              error,
+            )
+          : error;
+      });
     const finishWorkAt = (revision: string) => ({
       protocolVersion: 1,
       executorVersion: 1,
@@ -700,7 +728,7 @@ export const runNativeTaskFinish = (
           generation: stored.state.generation,
         }),
         checkout,
-      );
+      ).pipe(Effect.catch(cause => nativeWorkflowError(cause).pipe(withAdmittedPrepareRef)));
       const graphValue: unknown = graphResult;
       if (
         !Predicate.isObject(graphValue) ||

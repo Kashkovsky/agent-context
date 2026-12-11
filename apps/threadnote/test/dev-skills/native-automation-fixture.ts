@@ -1,9 +1,12 @@
-import {Effect, FileSystem, Path} from 'effect';
+import {Effect, FileSystem, Path, Predicate} from 'effect';
 import {runCommandEffect} from '@threadnote/platform/command';
 import {SystemInfo} from '@threadnote/platform/system';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {ApplicationLayer} from '../../src/effect/runtime.js';
 import {runWorkflowAutomation} from '../../src/workflow_automation/index.js';
+import {readNativeWorkflowState} from '../../src/workflow_automation/store.js';
+import {CodeGraphIndexer} from '@threadnote/graph/indexer';
+import {resolveCodeGraphScopeRoute} from '@threadnote/graph/scope/routing';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {
   classifyNativeProgress,
@@ -52,8 +55,32 @@ export const nativeFixture = Effect.fn('test.nativeAutomation.fixture')(function
     manifestPath: path.join(home, 'manifest.json'),
   };
   const scopedSystem = {...system, currentDirectory: () => repo, environment: () => environment};
-  const originalCall = (input: unknown, current = config) =>
+  const automation = (input: unknown, current: typeof config) =>
     runWorkflowAutomation(current, input).pipe(Effect.provideService(SystemInfo, scopedSystem));
+  // graph-ready never indexes in the call. A source runtime has no background builder, so the fixture runs the
+  // graph index the refusal names, as a caller would, and repeats the call once.
+  const playGraphBuild = (current: typeof config, runId: string) =>
+    Effect.gen(function* () {
+      const graphProject = (yield* readNativeWorkflowState(current, runId))?.state.graphProject;
+      const route = yield* resolveCodeGraphScopeRoute(current.manifestPath, repo, graphProject);
+      yield* (yield* CodeGraphIndexer).index({
+        cwd: repo,
+        threadnoteHome: current.agentContextHome,
+        ensureVectors: false,
+        ...(route.state === 'selected' ? {project: route.project} : {}),
+      });
+    }).pipe(Effect.orDie);
+  const originalCall = (input: unknown, current = config) => {
+    const runId = Predicate.isObject(input) && input.action === 'graph-ready' ? input.runId : undefined;
+    return typeof runId !== 'string'
+      ? automation(input, current)
+      : automation(input, current).pipe(
+          Effect.catchIf(
+            error => error.code === 'evidence-not-ready',
+            () => playGraphBuild(current, runId).pipe(Effect.andThen(automation(input, current))),
+          ),
+        );
+  };
   const call = observer
     ? nativeProgressMethod(undefined, originalCall, classifyNativeProgress, observer)
     : originalCall;

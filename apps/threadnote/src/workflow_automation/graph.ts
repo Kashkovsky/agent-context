@@ -1,6 +1,7 @@
 import {Array as EffectArray, Clock, Effect, FileSystem, Option, Path, Schema} from 'effect';
-import {CodeGraphIndexer} from '@threadnote/graph/indexer';
-import {runDetachedCommandEffect} from '@threadnote/platform/command';
+import {readCodeGraphBuildStatuses, type ObservedCodeGraphBuildStatus} from '@threadnote/graph/build_status';
+import {codeGraphLayout} from '@threadnote/graph/layout';
+import {CommandExecutor, runDetachedCommandEffect} from '@threadnote/platform/command';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {SystemInfo} from '@threadnote/platform/system';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
@@ -50,72 +51,52 @@ const graphIndexArgs = (project: string | undefined) => [
 const graphIndexCommand = (project: string | undefined) =>
   `threadnote ${EffectArray.join(EffectArray.map(graphIndexArgs(project), shellQuote), ' ')}`;
 
-/** One caller-owned preparation followed by a fresh source-bound readiness check. */
-export const makeWorkflowGraphAdapter = Effect.fn('workflowAutomation.graphAdapter')(function* (
-  config: RuntimeConfig,
-  binding: WorkflowBinding,
-) {
-  const query = yield* CodeGraphQueryService;
-  const indexer = yield* CodeGraphIndexer;
-  const fs = yield* FileSystem.FileSystem;
-  // A memory project tag is not a graph scope selector.
-  const route = yield* resolveWorkflowGraphScope(config, binding);
-  const project = route.state === 'selected' ? route.project : undefined;
-  const statusOptions = {
-    manifestPath: config.manifestPath,
-    ...(project ? {project: project.name} : {}),
-  };
-  return WorkflowGraph.of({
-    ready: repo =>
-      Effect.gen(function* () {
-        if (repo !== binding.repo)
-          return yield* WorkflowAutomationError.make({
-            code: 'binding-drift',
-            message: 'Graph preparation must use the native run checkout.',
-          });
-        // Either the bound path or the checkout storage it now names identifies this checkout.
-        const roots = [repo, yield* fs.realPath(repo)];
-        let status = yield* query.status(config.agentContextHome, repo, statusOptions);
-        if (!isReady(status, roots, binding.graphProject)) {
-          yield* indexer.index({
-            cwd: repo,
-            threadnoteHome: config.agentContextHome,
-            ensureVectors: false,
-            ...(project ? {project} : {}),
-          });
-          status = yield* query.status(config.agentContextHome, repo, statusOptions);
-        }
-        const notReady = notReadyReason(status, roots, binding.graphProject);
-        if (notReady !== undefined)
-          return yield* WorkflowAutomationError.make({
-            code: 'evidence-not-ready',
-            message:
-              `Preparation did not yield exact current ready graph evidence: ${notReady}. ` +
-              `Run \`${graphIndexCommand(project?.name)}\` from callerCwd, check \`threadnote graph status --json\` ` +
-              'for stale false, then retry. Discovery must remain blocked.',
-            retryable: true,
-          });
-        return {
-          state: 'ready' as const,
-          snapshotId: status.readySnapshot!.id,
-          head: status.identity.headCommit,
-          graphContentId: status.readySnapshot!.graphContentId!,
-          repositoryRoot: status.identity.repoRoot,
-          dirty: status.readySnapshot!.dirty,
-        };
-      }).pipe(
-        Effect.mapError(error =>
-          Schema.is(CodeGraphStoreBusyError)(error) || Schema.is(CodeGraphStoreTransientIoError)(error)
-            ? WorkflowAutomationError.make({
-                code: 'evidence-busy',
-                message: 'The graph evidence writer is busy. Preserve this run and retry the same request.',
-                retryable: true,
-              })
-            : nativeWorkflowError(error),
-        ),
+/** A graph refusal asks for a retry no later than this; the caller polls again while a build runs. */
+const workflowGraphRetryCapMilliseconds = 60_000;
+const workflowGraphRetryMilliseconds = 15_000;
+
+/** The wait one live build reports: its phase ETA, or one poll interval for each place ahead of it in the queue. */
+const buildWaitMilliseconds = (build: ObservedCodeGraphBuildStatus) =>
+  Math.min(
+    workflowGraphRetryCapMilliseconds,
+    Math.max(
+      1_000,
+      Math.ceil(
+        build.eta?.remainingMilliseconds ?? (build.scheduling?.queue?.position ?? 1) * workflowGraphRetryMilliseconds,
       ),
-  });
-});
+    ),
+  );
+
+/**
+ * Live builds that decide when this checkout's graph can be ready: any builder or waiter of this worktree, and any
+ * whole-repository build, because the graph writer lock is shared by the repository. Unreadable status reads as none.
+ */
+const liveWorkflowGraphBuilds = Effect.fn('workflowAutomation.liveGraphBuilds')(
+  function* (config: RuntimeConfig, status: CodeGraphStatus) {
+    const path = yield* Path.Path;
+    const {checkoutId, worktreeId} = status.identity;
+    const scopeId = observationFromCodeGraphStatus(status)?.projectScope?.scope?.scopeKey;
+    const layouts = [
+      codeGraphLayout(path, config.agentContextHome, checkoutId, worktreeId),
+      ...(scopeId === undefined
+        ? []
+        : [codeGraphLayout(path, config.agentContextHome, checkoutId, worktreeId, scopeId)]),
+    ];
+    const statuses = EffectArray.flatten(yield* Effect.forEach(layouts, readCodeGraphBuildStatuses));
+    const live = EffectArray.dedupeWith(
+      EffectArray.filter(statuses, build => build.observation.liveness === 'active'),
+      (left: ObservedCodeGraphBuildStatus, right: ObservedCodeGraphBuildStatus) => left.buildId === right.buildId,
+    );
+    return {
+      own: EffectArray.some(live, build => build.identity.worktreeId === worktreeId),
+      retryAfterMilliseconds: live.length
+        ? Math.max(...EffectArray.map(live, buildWaitMilliseconds))
+        : workflowGraphRetryMilliseconds,
+    };
+  },
+  // An invalid layout identity is a defect there; it still only means no build is known.
+  Effect.catchCause(() => Effect.succeed({own: false, retryAfterMilliseconds: workflowGraphRetryMilliseconds})),
+);
 
 const graphWarmIntervalMillis = 30_000;
 
@@ -146,6 +127,90 @@ const warmWorkflowGraph = Effect.fn('workflowAutomation.warmGraph')(
   },
   Effect.catchCause(() => Effect.succeed(false)),
 );
+
+/**
+ * Make sure one background build will make this checkout's graph ready, and say how long to wait. A live builder or
+ * waiter of this worktree is reused; otherwise a released build starts one. A source build cannot start one.
+ */
+const startWorkflowGraphBuild = Effect.fn('workflowAutomation.startGraphBuild')(function* (
+  config: RuntimeConfig,
+  checkout: string,
+  args: readonly string[],
+  status: CodeGraphStatus | undefined,
+) {
+  const live = status === undefined ? undefined : yield* liveWorkflowGraphBuilds(config, status);
+  const building = live?.own === true || (yield* warmWorkflowGraph(config, checkout, args));
+  return {building, retryAfterMilliseconds: live?.retryAfterMilliseconds ?? workflowGraphRetryMilliseconds};
+});
+
+/**
+ * A source-bound readiness check. It never indexes in the call: when the graph is not ready it makes sure one
+ * background build runs and refuses at once with the wait that build reports.
+ */
+export const makeWorkflowGraphAdapter = Effect.fn('workflowAutomation.graphAdapter')(function* (
+  config: RuntimeConfig,
+  binding: WorkflowBinding,
+) {
+  const query = yield* CodeGraphQueryService;
+  const fs = yield* FileSystem.FileSystem;
+  // The background build start reads build status and may spawn the indexer.
+  const services = yield* Effect.context<CommandExecutor | FileSystem.FileSystem | Path.Path | SystemInfo>();
+  // A memory project tag is not a graph scope selector.
+  const route = yield* resolveWorkflowGraphScope(config, binding);
+  const project = route.state === 'selected' ? route.project : undefined;
+  const statusOptions = {
+    manifestPath: config.manifestPath,
+    ...(project ? {project: project.name} : {}),
+  };
+  return WorkflowGraph.of({
+    ready: repo =>
+      Effect.gen(function* () {
+        if (repo !== binding.repo)
+          return yield* WorkflowAutomationError.make({
+            code: 'binding-drift',
+            message: 'Graph preparation must use the native run checkout.',
+          });
+        // Either the bound path or the checkout storage it now names identifies this checkout.
+        const roots = [repo, yield* fs.realPath(repo)];
+        const status = yield* query.status(config.agentContextHome, repo, statusOptions);
+        const notReady = notReadyReason(status, roots, binding.graphProject);
+        if (notReady !== undefined) {
+          const build = yield* startWorkflowGraphBuild(config, repo, graphIndexArgs(project?.name), status);
+          return yield* WorkflowAutomationError.make({
+            code: 'evidence-not-ready',
+            message:
+              `Graph evidence is not exact current: ${notReady}. ` +
+              (build.building
+                ? 'A background graph build runs for this checkout. '
+                : `Run \`${graphIndexCommand(project?.name)}\` from callerCwd. `) +
+              'Retry after retryAfterMilliseconds. Discovery must remain blocked.',
+            retryable: true,
+            retryAfterMilliseconds: build.retryAfterMilliseconds,
+          });
+        }
+        return {
+          state: 'ready' as const,
+          snapshotId: status.readySnapshot!.id,
+          head: status.identity.headCommit,
+          graphContentId: status.readySnapshot!.graphContentId!,
+          repositoryRoot: status.identity.repoRoot,
+          dirty: status.readySnapshot!.dirty,
+        };
+      }).pipe(
+        Effect.provideContext(services),
+        Effect.mapError(error =>
+          Schema.is(CodeGraphStoreBusyError)(error) || Schema.is(CodeGraphStoreTransientIoError)(error)
+            ? WorkflowAutomationError.make({
+                code: 'evidence-busy',
+                message: 'The graph evidence store is busy. Preserve this run and retry after retryAfterMilliseconds.',
+                retryable: true,
+                retryAfterMilliseconds: workflowGraphRetryMilliseconds,
+              })
+            : nativeWorkflowError(error),
+        ),
+      ),
+  });
+});
 
 /**
  * Check a proposed native run's graph scope before init creates its binding or reserves its name. A missing or stale
@@ -185,16 +250,16 @@ export const requireWorkflowGraphScope = Effect.fn('workflowAutomation.requireGr
   yield* requireWorkflowGraphProjectHint(config, binding, input.recovery);
   const project = route.state === 'selected' ? route.project.name : undefined;
   const indexArgs = graphIndexArgs(project);
-  const ready = yield* Effect.gen(function* () {
+  const observed = yield* Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const status = yield* (yield* CodeGraphQueryService).status(config.agentContextHome, input.checkout, {
       manifestPath: config.manifestPath,
       ...(project ? {project} : {}),
     });
-    return isReady(status, [input.checkout, yield* fs.realPath(input.checkout)], binding.graphProject);
-  }).pipe(Effect.orElseSucceed(() => false));
-  if (ready) return;
-  const warming = yield* warmWorkflowGraph(config, input.checkout, indexArgs);
+    return {status, ready: isReady(status, [input.checkout, yield* fs.realPath(input.checkout)], binding.graphProject)};
+  }).pipe(Effect.orElseSucceed(() => ({status: undefined, ready: false})));
+  if (observed.ready) return;
+  const warming = (yield* startWorkflowGraphBuild(config, input.checkout, indexArgs, observed.status)).building;
   if (input.policy === 'strict')
     return yield* WorkflowAutomationError.make({
       code: 'evidence-unavailable',

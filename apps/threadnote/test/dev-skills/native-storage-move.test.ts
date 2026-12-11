@@ -6,7 +6,7 @@ import {describe, expect} from 'vitest';
 import {CurrentNativeJobAutoLaunch, runNativeJobWorker} from '../../src/workflow_automation/native_jobs.js';
 import {readNativeTaskView} from '../../src/workflow_automation/task.js';
 import {runNativeTaskAction} from '../../src/workflow_automation/task_actions.js';
-import {fixture, object, run} from './native-cycle-lifecycle-fixture.js';
+import {fixture, object, readyGraphForFinish, run} from './native-cycle-lifecycle-fixture.js';
 
 const packet = {
   capacity: {
@@ -50,7 +50,8 @@ describe('native run storage moves', () => {
           const runId = 'native-run';
           const view = (callerCwd = f.repo, config = f.config) => readNativeTaskView(config, {runId, callerCwd});
           const action = (fields: Record<string, unknown>) =>
-            runNativeTaskAction(f.config, {runId, callerCwd: f.repo, ...fields}).pipe(
+            readyGraphForFinish(f.config, {callerCwd: f.repo, ...fields}).pipe(
+              Effect.andThen(runNativeTaskAction(f.config, {runId, callerCwd: f.repo, ...fields})),
               Effect.map(object),
               Effect.provideService(CurrentNativeJobAutoLaunch, false),
             );
