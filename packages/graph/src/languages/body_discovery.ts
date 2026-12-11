@@ -23,8 +23,8 @@ export const BODY_DISCOVERY_RECORD_BYTES = 65_536;
 /**
  * Lowercase terms of identifiers and words. A camelCase name is split into its words; a snake_case name gives its
  * whole token and its parts, so the task word "save" matches `save_note`. A hyphenated or dotted token, such as the
- * file name `scroll-sync.ts`, also gives its parts of three or more characters, so "scroll sync" matches it while a
- * file extension such as `ts` adds no term.
+ * file name `scroll-sync.ts`, also gives its parts of three or more characters, so "scroll sync" matches it. A part
+ * shorter than three characters, such as the extension `ts`, adds no term.
  */
 export function discoveryTerms(value: string): readonly string[] {
   const tokens =

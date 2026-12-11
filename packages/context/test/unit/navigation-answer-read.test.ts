@@ -12,7 +12,7 @@ import {
 } from 'effect';
 import {TestClock} from 'effect/testing';
 import * as FetchHttpClient from 'effect/http/FetchHttpClient';
-import {describe, expect} from 'vitest';
+import {describe, expect, it as plainIt} from 'vitest';
 import {CodeGraphEmbeddingIndex} from '@threadnote/graph/embedding';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
@@ -27,7 +27,7 @@ import {makeReadDeadline} from '@threadnote/platform/read_deadline';
 import {SystemInfo} from '@threadnote/platform/system';
 import {citationPlatformLayer} from '../helpers/citation-platform.js';
 import {assembleNavigationAnswer} from '../../src/navigation/assemble.js';
-import {admitNavigationRead, readNavigationEvidence} from '../../src/navigation/read.js';
+import {admitNavigationRead, namedSeedIds, readNavigationEvidence} from '../../src/navigation/read.js';
 
 const platform = Layer.effect(
   SystemInfo,
@@ -269,4 +269,14 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
       ),
     );
   });
+});
+
+plainIt('keeps the brief seed order for named seeds: score first, then id, and the top four', () => {
+  const node = (id: string, score: number) => ({id, score});
+  expect(namedSeedIds([node('e', 1), node('c', 3), node('b', 3), node('a', 2), node('d', 5), node('f', 0.5)])).toEqual([
+    'd',
+    'b',
+    'c',
+    'a',
+  ]);
 });
