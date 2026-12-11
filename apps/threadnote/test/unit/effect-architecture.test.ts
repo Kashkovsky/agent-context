@@ -506,6 +506,8 @@ describe('Effect architecture boundaries', () => {
         ["process.platform === 'win32'", 'process.kill(-child.pid, 0);', 'process.kill(-child!.pid!, signal);'],
       ],
       ['apps/threadnote/src/semantic/coordinator.ts', ['process.kill(-pid, 0);']],
+      // The repair CLI sets the temporary-failure exit status (75) of its own process.
+      ['apps/threadnote/src/effect/repair_cli.ts', ['process.exitCode = RECALL_CATCHING_UP_EXIT_CODE;']],
       // Qualification requires the exact host OS/architecture before inspecting pinned SDKs.
       ['apps/threadnote/src/semantic/providers/java_runtime.ts', ['`${process.platform}-${process.arch}`']],
       // These expressions are inside the generated external Node metadata responder.

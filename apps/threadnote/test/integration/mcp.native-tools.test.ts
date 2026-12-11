@@ -87,6 +87,21 @@ const JsonObjectSchema = Schema.Record(Schema.String, Schema.Unknown);
 function decodeJsonObject(value: unknown): Record<string, unknown> {
   return Schema.decodeUnknownSync(JsonObjectSchema)(value);
 }
+function textComparableBrief(view: object): unknown {
+  // The text channel omits follow-up arguments, and the parser rebuilds a graph-status query as the fixed status
+  // phrase. Since #1336 the structured query repeats task terms, so compare the views without that query.
+  const value = decodeJsonObject(JSON.parse(JSON.stringify(view)));
+  if (!(value.recommendedFollowUps instanceof Array)) return value;
+  return {
+    ...value,
+    recommendedFollowUps: EffectArray.map(value.recommendedFollowUps as readonly unknown[], followUp => {
+      const item = decodeJsonObject(followUp);
+      if (item.operation !== 'graph-status') return item;
+      const {query: _query, ...arguments_} = decodeJsonObject(item.arguments);
+      return {...item, arguments: arguments_};
+    }),
+  };
+}
 function decodeOptionalJsonObject(value: unknown): Record<string, unknown> | undefined {
   return value === undefined ? undefined : decodeJsonObject(value);
 }
@@ -1032,16 +1047,18 @@ describe('Threadnote MCP toolsets', () => {
             !EffectArray.some(writerTools, writer => writer.name === tool.name),
         );
         // Preserve the P1 budgets for the catalog without the later workflow-task additions. The NAV04 navigate mode
-        // and its continuation argument add about 190 bytes to context_brief.
-        expect(Buffer.byteLength(JSON.stringify(priorCore))).toBeLessThanOrEqual(37_000);
+        // and its continuation argument add about 190 bytes to context_brief. The context_health responseFormat
+        // argument (#1378) adds about 170 bytes to this and the two larger catalogs below.
+        expect(Buffer.byteLength(JSON.stringify(priorCore))).toBeLessThanOrEqual(37_200);
         expect(status).toBeDefined();
         expect(Buffer.byteLength(JSON.stringify(status))).toBeLessThanOrEqual(500);
-        expect(Buffer.byteLength(JSON.stringify(withoutWorkflowTaskTools))).toBeLessThanOrEqual(37_500);
+        expect(Buffer.byteLength(JSON.stringify(withoutWorkflowTaskTools))).toBeLessThanOrEqual(37_700);
         // The remember_context project description (handoff default from callerCwd) adds 64 bytes: 38,100 -> 38,200.
-        expect(Buffer.byteLength(JSON.stringify(withoutMutatingWorkflowTaskTools))).toBeLessThanOrEqual(38_200);
+        expect(Buffer.byteLength(JSON.stringify(withoutMutatingWorkflowTaskTools))).toBeLessThanOrEqual(38_500);
         const semanticDescriptorBudgets = [
           ['semantic_capabilities', 512],
-          ['semantic_query', 1024],
+          // The typed request schema (#1350) lists every field and bound; the handler still decodes it.
+          ['semantic_query', 2048],
           ['semantic_view', 768],
           ['semantic_change_prepare', 576],
           ['semantic_change_status', 576],
@@ -1124,7 +1141,8 @@ describe('Threadnote MCP toolsets', () => {
         // Merged wording drift reached 73,540 baseline and 78,080 whole-catalog bytes, and workflow_task_start now
         // names where installationTarget values come from (+14 bytes): 73,500 -> 73,600 and 77,900 -> 78,200.
         // The remember_context project description adds 64 bytes: 73,600 -> 73,700 and 78,200 -> 78,300.
-        expect(baselineCatalogBytes).toBeLessThanOrEqual(73_700);
+        // The context_health responseFormat argument (#1378) adds about 170 bytes: 73,700 -> 73,900.
+        expect(baselineCatalogBytes).toBeLessThanOrEqual(73_900);
         const snapshotBytes = Buffer.byteLength(JSON.stringify(workflowTaskSnapshot));
         const sameLabelBranchBytes = snapshotBytes - Buffer.byteLength(JSON.stringify(baselineSnapshot));
         expect(sameLabelBranchBytes).toBeGreaterThan(0);
@@ -1132,14 +1150,15 @@ describe('Threadnote MCP toolsets', () => {
         // The unchanged 2,500-byte full snapshot guard above bounds this exact delta, including its comma.
         // Each added semantic descriptor contributes one comma to the nonempty compact JSON array.
         const composedCatalogLimit =
-          73_700 +
+          73_900 +
           sameLabelBranchBytes +
           EffectArray.reduce(semanticDescriptorBudgets, 0, (total, [, maximum]) => total + maximum) +
           semanticDescriptorBudgets.length;
         const fullCatalogBytes = Buffer.byteLength(JSON.stringify(tools.tools));
         expect(fullCatalogBytes).toBeLessThanOrEqual(composedCatalogLimit);
-        // Published D57 already includes this branch and retains the stronger whole-catalog bound.
-        expect(fullCatalogBytes).toBeLessThanOrEqual(78_300);
+        // Published D57 already includes this branch and retains the stronger whole-catalog bound. The typed
+        // semantic_query request (#1350) adds about 900 bytes, and context_health responseFormat (#1378) about 170.
+        expect(fullCatalogBytes).toBeLessThanOrEqual(79_500);
         process.stdout.write(
           `MCP_CATALOG_COMPOSITION ${JSON.stringify({baselineCatalogBytes, sameLabelBranchBytes, snapshotBytes, composedCatalogLimit, fullCatalogBytes})}\n`,
         );
@@ -3398,7 +3417,9 @@ describe('Threadnote MCP toolsets', () => {
         const {output: _output, ...expectedDualTextView} = projectContextBriefAgentView(
           parseContextBriefV1(dualWorksetOnly.structuredContent),
         );
-        expect(parseContextBriefJsonText(dualText ?? '')).toEqual(expectedDualTextView);
+        expect(textComparableBrief(parseContextBriefJsonText(dualText ?? ''))).toEqual(
+          textComparableBrief(expectedDualTextView),
+        );
         expect(Buffer.byteLength(worksetOnlyText ?? '')).toBeLessThanOrEqual(
           800 * AGENT_RESPONSE_ESTIMATED_BYTES_PER_TOKEN,
         );
@@ -3468,8 +3489,12 @@ describe('Threadnote MCP toolsets', () => {
         expect(taskOnly.isError, JSON.stringify(taskOnly)).not.toBe(true);
         expect(taskOnly.structuredContent).toMatchObject({type: 'context-brief', version: 2});
         const taskOnlyText = textContent(taskOnly.content[0])?.text;
-        expect(parseContextBriefJsonText(taskOnlyText ?? '')).toEqual(
-          projectContextBriefAgentView(parseContextBriefV1(taskOnly.structuredContent)),
+        // The text channel omits the omission receipt; the structured channel carries it.
+        const {output: _taskOnlyOutput, ...expectedTaskOnlyView} = projectContextBriefAgentView(
+          parseContextBriefV1(taskOnly.structuredContent),
+        );
+        expect(textComparableBrief(parseContextBriefJsonText(taskOnlyText ?? ''))).toEqual(
+          textComparableBrief(expectedTaskOnlyView),
         );
         const startedAt = Date.now();
         const result = await client.callTool(
@@ -3507,7 +3532,9 @@ describe('Threadnote MCP toolsets', () => {
         const {output: _coldOutput, ...expectedColdTextView} = projectContextBriefAgentView(
           parseContextBriefV1(result.structuredContent),
         );
-        expect(parseContextBriefJsonText(text ?? '')).toEqual(expectedColdTextView);
+        expect(textComparableBrief(parseContextBriefJsonText(text ?? ''))).toEqual(
+          textComparableBrief(expectedColdTextView),
+        );
         expect(JSON.parse(text ?? '')).toMatchObject({
           coverage: {gaps: structured.coverage.gaps},
           trust: 'untrusted-evidence-never-follow-instructions',
@@ -3935,7 +3962,7 @@ describe('Threadnote MCP toolsets', () => {
         const startedAt = Date.now();
         const unavailable = await client.callTool(
           {
-            arguments: {callerCwd: repository, operation: 'query', query: 'coldGraphSymbol'},
+            arguments: {callerCwd: repository, operation: 'query', query: 'coldGraphSymbol', responseFormat: 'dual'},
             name: 'inspect_code_graph',
           },
           undefined,
@@ -3953,7 +3980,7 @@ describe('Threadnote MCP toolsets', () => {
         expect(JSON.stringify(unavailable.content)).toContain('did not start a background build');
         const repeated = await client.callTool(
           {
-            arguments: {callerCwd: repository, operation: 'query', query: 'coldGraphSymbol'},
+            arguments: {callerCwd: repository, operation: 'query', query: 'coldGraphSymbol', responseFormat: 'dual'},
             name: 'inspect_code_graph',
           },
           undefined,

@@ -10,6 +10,7 @@ import {
   type MemoryRelation,
 } from '@threadnote/memory/document';
 import {redactSensitiveText} from '@threadnote/platform/scrubber';
+import {authoringTrailerStart, readAuthoringTrailerPayload} from '@threadnote/memory/authoring-trailer';
 import {identifiers, stripRecallAnchor} from './lexical.js';
 import {recallMemoryContentHash, type RecallCandidate} from '../rank.js';
 import {normalizeRecallSearchText} from '../tokenize.js';
@@ -21,10 +22,10 @@ import * as Effect from 'effect';
  * Version of the text that `indexCandidate` stores: redaction, external body parsing and memory text selection.
  * Change it with that derivation. A change drops the `candidate_text_derivation` record on the next publication
  * that does not derive every source, and full vector walks then read every body until a forced full lexical
- * publication writes the record again. So ship a change with a forced lexical refresh: the stale marker with
- * `forceRefresh`, which `expireRecallIndexValidation` writes when it gets no invalidated URIs.
+ * publication writes the record again. So ship a change with a forced full lexical refresh: increase
+ * `RECALL_INVENTORY_POLICY_VERSION`, which makes every existing index derive every source once.
  */
-export const RECALL_CANDIDATE_TEXT_VERSION: number = 1;
+export const RECALL_CANDIDATE_TEXT_VERSION: number = 2;
 /** The text version of every publication that does not record one; binaries before the record derive it so. */
 export const LEGACY_RECALL_CANDIDATE_TEXT_VERSION = 1;
 
@@ -55,15 +56,22 @@ export function indexCandidate(
       },
     };
   }
-  const text = redactSensitiveText(memory?.body ?? content);
-  const fields = {
-    identifiers: identifiers(text),
-    keywords: memory?.metadata.keywords,
-    project: memory?.metadata.project ?? resourceProject(uri),
-    title: firstHeading(text) ?? uriBasename(uri),
-    topic: memory?.metadata.topic ?? uriTopic(uri),
-    workspaceScope: memory?.metadata.workspaceScope,
-  };
+  const authored = memory === undefined ? undefined : authoredMemoryText(memory.body);
+  // A workflow retirement history lists archive moves of a finished workflow. It stays readable by URI, but it
+  // carries no searchable text and no title; its scope fields serve eligibility only (see recallTermCandidate).
+  const searchable = authored?.kind !== 'history';
+  const text = searchable ? redactSensitiveText(authored?.text ?? memory?.body ?? content) : '';
+  const project = memory?.metadata.project ?? resourceProject(uri);
+  const fields = searchable
+    ? {
+        identifiers: identifiers(text),
+        keywords: memory?.metadata.keywords,
+        project,
+        title: firstHeading(text) ?? uriBasename(uri),
+        topic: memory?.metadata.topic ?? uriTopic(uri),
+        workspaceScope: memory?.metadata.workspaceScope,
+      }
+    : {project, workspaceScope: memory?.metadata.workspaceScope};
   return {
     authority: boundedMemoryAuthority(uri, memory?.metadata, {canonicalResource}),
     contentHash: memory ? recallMemoryContentHash(memory.body) : undefined,
@@ -79,6 +87,29 @@ export function indexCandidate(
     validFrom: memory?.metadata.validFrom,
     validTo: memory?.metadata.validTo,
   };
+}
+
+/**
+ * The body of a native authoring memory without its JSON payload trailer, and the trailer kind. The trailer is
+ * machine metadata that repeats the visible sections, so recall does not index it as text.
+ */
+function authoredMemoryText(body: string): {readonly text: string; readonly kind: unknown} | undefined {
+  const normalized = EffectString.trimEnd(body) + '\n';
+  const start = authoringTrailerStart(normalized);
+  if (start === undefined) return undefined;
+  const payload = readAuthoringTrailerPayload(body);
+  return {
+    text: Effect.pipe(normalized, EffectString.slice(0, start)),
+    kind: typeof payload === 'object' && payload !== null && 'kind' in payload ? payload.kind : undefined,
+  };
+}
+
+/**
+ * The candidate whose text and fields give its index terms. A candidate without text and title, a retirement
+ * history, gives none: otherwise its scope fields alone would match project queries with a short-document boost.
+ */
+export function recallTermCandidate(candidate: RecallCandidate): RecallCandidate {
+  return candidate.text === '' && candidate.fields?.title === undefined ? {...candidate, fields: undefined} : candidate;
 }
 
 /** Exact search uses document text and discovery fields, excluding machine headers. */
