@@ -372,7 +372,7 @@ export function makeNativeTaskStartCommand<E, R>(
       featureName: optionalString('feature-name', 'Task name; derived from the task reference or intent when omitted'),
       installationTarget: requiredString(
         'installation-target',
-        'Installed Threadnote host target verified on start or resume',
+        'Installed agent target from `threadnote dev-skills list`, such as claude-code; verified on start or resume',
       ),
       taskRef: optionalString('task-ref', 'Opaque task reference returned by a previous start'),
       sharedPlanRef: optionalString('shared-plan-ref', 'One verified portable plan reference'),

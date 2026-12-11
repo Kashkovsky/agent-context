@@ -3,7 +3,9 @@ import * as BunPath from '@effect/platform-bun/BunPath';
 import {it as effectIt} from '@effect/vitest';
 import {ByteSize, Effect, FileSystem, Layer, Option, Path, PlatformError, Schema} from 'effect';
 import {describe, expect} from 'vitest';
-import {assertSafePath} from '../../src/dev_skills/files.js';
+import * as BunServices from '@effect/platform-bun/BunServices';
+import {assertSafePath, enumerateFiles} from '../../src/dev_skills/files.js';
+import {provideTestLayer} from '../helpers/effect-layer.js';
 
 type Entry = 'File' | 'Directory' | 'link' | 'dangling-link' | 'noncanonical';
 const platformError = (method: string, file: string, reason: PlatformError.SystemErrorTag = 'NotFound') =>
@@ -239,4 +241,28 @@ describe('development skills destination safety', () => {
         }).pipe(providePath(variant.layer)),
       {arbitrary: {runs: 40}},
     );
+
+  effectIt.effect('enumerates nested files, refuses a linked descendant and walks root ancestors only once', () =>
+    Effect.gen(function* () {
+      const real = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* real.realPath(yield* real.makeTempDirectoryScoped());
+      yield* real.makeDirectory(path.join(root, 'a/b'), {recursive: true});
+      yield* real.writeFileString(path.join(root, 'a/b/c.md'), 'c');
+      yield* real.writeFileString(path.join(root, 'd.md'), 'd');
+      let readLinks = 0;
+      const fs = FileSystem.FileSystem.of({
+        ...real,
+        readLink: file => Effect.suspend(() => (readLinks++, real.readLink(file))),
+      });
+      const enumerate = enumerateFiles(root).pipe(Effect.provideService(FileSystem.FileSystem, fs));
+      expect(yield* enumerate).toEqual(['a/b/c.md', 'd.md']);
+      // Only the root's own ancestor chain is checked, not one chain per entry.
+      let ancestors = 1;
+      for (let current = root; path.dirname(current) !== current; current = path.dirname(current)) ancestors++;
+      expect(readLinks).toBe(ancestors);
+      yield* real.symlink(path.join(root, 'd.md'), path.join(root, 'a/link.md'));
+      expect(yield* Effect.flip(enumerate)).toMatchObject({code: 'unsafe-path'});
+    }).pipe(provideTestLayer(BunServices.layer)),
+  );
 });
