@@ -355,7 +355,7 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
   // `index rebuild` always forces one full lexical pass. Repair reuses a reusable index and catches it up
   // incrementally; an unreadable status counts as not reusable. Later passes always catch up incrementally.
   const initialLexical = options.repair ? yield* recallIndexStatus(config, false).pipe(Effect.option) : Option.none();
-  let lexicalPublished = Option.isSome(initialLexical) && !repairForcesLexicalRebuild(initialLexical.value);
+  let lexicalPublished = Option.exists(initialLexical, status => !repairForcesLexicalRebuild(status));
   for (let completedRetries = 0; ; completedRetries += 1) {
     const attempt = yield* Effect.gen(function* () {
       yield* Console.log(
@@ -427,8 +427,8 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
       (yield* queueRecallCatchUpAfterConcurrentWrites(config))
     )
       return 'catching-up';
-    // Under load the isolated worker can time out after its retry. Built chunks stay in the resumable
-    // generation, so background maintenance continues the embedding from them.
+    // Under load the isolated worker can time out after its retry. Embedded values stay stored by vector
+    // key, so background maintenance reuses them when it continues the embedding.
     if (options.repair && lexicalPublished && isLocalAiEmbeddingTimeout(attempt.failure)) {
       yield* requestRecallEmbeddings(config, true);
       yield* Console.log(
