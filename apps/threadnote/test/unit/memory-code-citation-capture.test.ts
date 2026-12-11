@@ -25,6 +25,7 @@ import type {
 import {
   CodeGraphStoreBusyError,
   type CodeGraphInventoryFile,
+  type CodeGraphSnapshot,
   type CodeGraphStatus,
   type CodeGraphStoreFailure,
   type CodeGraphSymbol,
@@ -624,6 +625,7 @@ function citationFixture(
     readonly stale?: boolean;
     readonly statusFor?: (cwd: string, observeWorktree: boolean | undefined) => CodeGraphStatus;
     readonly withoutReadySnapshot?: boolean;
+    readonly snapshotAtCommit?: CodeGraphSnapshot;
   } = {},
 ) {
   const file: CodeGraphInventoryFile = {
@@ -749,6 +751,8 @@ function citationFixture(
         ? Effect.sync(() => evidence(request))
         : Effect.fail(statusOptions.evidenceFailure),
     releaseSnapshotLease: () => Effect.sync(() => void ++released),
+    readySnapshotForCommit: () => Effect.succeed(statusOptions.snapshotAtCommit),
+    recentReadySnapshotsForRepository: () => Effect.succeed([]),
   } satisfies Partial<CodeGraphStoreShape>;
   const readStatus: Parameters<typeof CodeGraphQueryService.of>[0]['status'] = (_home, cwd, options) =>
     Effect.sync(() => statusOptions.statusFor?.(cwd, options?.observeWorktree) ?? status);
@@ -882,6 +886,55 @@ describe('stale-tolerant citation capture', () => {
       const root = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({prefix: 'threadnote-stale-cite-'});
       const result = yield* capture(root, SOURCE + '// edited after indexing\n');
       expect(result).toMatchObject({
+        _tag: 'Failure',
+        failure: {recovery: {code: 'exact-current-evidence-unavailable', indexingStarted: false}},
+      });
+    }).pipe(provideTestLayer(StandaloneBrokerLayer)),
+  );
+});
+
+describe('delivered-commit citation capture', () => {
+  const git = (root: string, args: readonly string[]) =>
+    Effect.sync(() => {
+      const result = Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], {
+        cwd: root,
+      });
+      if (result.exitCode !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr.toString()}`);
+      return EffectString.trim(result.stdout.toString());
+    });
+  // The snapshot indexed SOURCE at another commit; the delivered commit holds `delivered`; the worktree moved on.
+  const capture = (delivered: string) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-delivered-cite-'});
+      yield* fs.makeDirectory(path.join(root, 'src'), {recursive: true});
+      yield* fs.writeFileString(path.join(root, 'src', 'value.ts'), delivered);
+      yield* git(root, ['init', '-q']);
+      yield* git(root, ['add', '.']);
+      yield* git(root, ['commit', '-q', '-m', 'delivered']);
+      const deliveredCommit = yield* git(root, ['rev-parse', 'HEAD']);
+      yield* fs.writeFileString(path.join(root, 'src', 'value.ts'), '// the worktree moved on\n');
+      const fixture = citationFixture(root, {freshness: 'stale', stale: true});
+      return yield* captureMemoryCodeCitations(CONFIG, {
+        callerCwd: root,
+        refs: ['src/value.ts'],
+        deliveredCommit,
+      }).pipe(provideTestLayer(fixture.layer), Effect.result);
+    });
+
+  effectIt.effect('cites a delivered file from a snapshot with the same content at another commit', () =>
+    Effect.gen(function* () {
+      expect(yield* capture(SOURCE)).toMatchObject({
+        _tag: 'Success',
+        success: [{path: 'src/value.ts', sourceCommit: COMMIT, fileContentHash: {value: SOURCE_HASH}}],
+      });
+    }).pipe(provideTestLayer(StandaloneBrokerLayer)),
+  );
+
+  effectIt.effect('refuses when no snapshot has the delivered content', () =>
+    Effect.gen(function* () {
+      expect(yield* capture(SOURCE + '// changed in the delivery\n')).toMatchObject({
         _tag: 'Failure',
         failure: {recovery: {code: 'exact-current-evidence-unavailable', indexingStarted: false}},
       });
