@@ -15,7 +15,7 @@ import {
   type CodeGraphQueryResult,
   type CodeGraphStatus,
 } from '@threadnote/graph/types';
-import {taskSearchQuery} from '@threadnote/graph/query/task_discovery';
+import {repositoryIdentityWords, taskSearchQuery} from '@threadnote/graph/query/task_discovery';
 import {queryCodeGraphWorksetV2, type QueryCodeGraphWorksetV2OptionsV1} from '@threadnote/graph/workset/query_v2';
 import type {CodeGraphWorksetEvidenceProjectionV2} from '@threadnote/graph/workset/evidence';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
@@ -131,6 +131,7 @@ const retrieveWorksetGraphEvidence = Effect.fn('contextBrief.retrieveWorksetGrap
     evidenceCards: plan.evidenceCards,
     maximumEstimatedTokens: plan.maximumEstimatedTokens,
     nodeLimit: plan.nodeLimit,
+    // A workset spans several repositories, so it has no single repository identity.
     query: taskSearchQuery(plan.query),
     worksetName: plan.scope.name,
   };
@@ -234,7 +235,7 @@ const retrieveScopedReadyPreview = Effect.fn('contextBrief.retrieveScopedReadyPr
     ...(stableId
       ? {operation: 'node', nodeId: ref}
       : ref === undefined
-        ? {operation: 'query', query: taskSearchQuery(plan.query)}
+        ? {operation: 'query', query: taskSearchQuery(plan.query, repositoryIdentityWords(status.identity))}
         : {operation: 'impact', query: ref, seedQueries: [ref], seedQueryCount: 1}),
     refresh: false,
     requestMaintenance: false,
@@ -452,7 +453,7 @@ const retrieveReadyRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveRea
         edgeLimit: plan.edgeLimit,
         nodeLimit: plan.nodeLimit,
         operation: 'query',
-        query: taskSearchQuery(plan.query),
+        query: taskSearchQuery(plan.query, repositoryIdentityWords(status.identity)),
         refresh: false,
         requestMaintenance: false,
         statusObservation: observationFromCodeGraphStatus(status),
