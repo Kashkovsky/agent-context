@@ -106,6 +106,7 @@ const compiledRuntimeIdentity = semanticCompiledRuntimeIdentity;
 const CLIENT_DEADLINE_EXPIRED = `Semantic query deadline expired before a reply; if semantic_readiness for this file is not ready, start it and wait for ready, otherwise retry with a larger request.milliseconds (at most ${semanticReadinessLimits.maxQueryMilliseconds})`;
 /** The coordinator deadline ends this much before the client deadline, so its reply that names the slow stage arrives. */
 const coordinatorReplyMargin = (milliseconds: number) => Math.min(500, Math.floor(milliseconds / 10));
+const OUTSIDE_PROJECT = 'Source must remain inside the canonical project';
 const MISSING_FILE =
   'The file does not exist on disk; semantic reads and views need a saved file inside the project. Save the new file first';
 
@@ -639,7 +640,7 @@ export const runSemanticAgentViewWith = <ContextR = never>(
       const inside =
         (project === root || EffectString.startsWith(root + path.sep)(project)) &&
         EffectString.startsWith(project + path.sep)(file);
-      if (!inside) return fail('invalid-request', 'Source must remain inside the canonical project');
+      if (!inside) return fail('invalid-request', OUTSIDE_PROJECT);
       if (!(yield* fs.exists(file))) return fail('invalid-request', MISSING_FILE);
       if (
         EffectString.split(path.sep)(file).includes('.git') ||
@@ -647,7 +648,7 @@ export const runSemanticAgentViewWith = <ContextR = never>(
         (yield* fs.realPath(file)) !== file ||
         (yield* fs.stat(file)).type !== 'File'
       )
-        return fail('invalid-request', 'Source must remain inside the canonical project');
+        return fail('invalid-request', OUTSIDE_PROJECT);
       scope = {
         project: canonicalFileUri((yield* path.toFileUrl(project)).href),
         uri: canonicalFileUri((yield* path.toFileUrl(file)).href),

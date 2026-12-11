@@ -36,6 +36,7 @@ import {CommandCleanupUnconfirmed, CommandExecutor} from '@threadnote/platform/c
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {nativeTypeScriptAssetPins} from '@threadnote/graph/typescript_native_asset_pins';
 import * as nativeTypeScriptRuntime from '@threadnote/graph/typescript_runtime';
+import {semanticSessionLimits} from '../../src/semantic/admission.js';
 import {semanticTreeDigest} from '../../src/semantic/fingerprint.js';
 import * as fingerprint from '../../src/semantic/fingerprint.js';
 import {Observation, type QueryOutcome} from '@threadnote/semantic/contracts';
@@ -571,31 +572,52 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
         expect(yield* coordinator.status).toMatchObject({providers: 0, queued: 0, quarantined: 0});
       }).pipe(TestClock.withLive),
     );
-    layerIt.effect('a read that times out keeps the provider session and the restart quarantine empty', () =>
+    layerIt.effect('read timeouts keep the session until consecutive ones retire it, and none quarantine it', () =>
       Effect.gen(function* () {
         const f = yield* javaCoordinatorFixture();
         const coordinator = yield* f.make();
         const basis = {...f.basis, view: {...f.basis.view, kind: 'disk' as const}, documentVersion: null};
         const attached = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main');
         const timeout = () => Effect.fail(LspFault.make({code: 'timeout'}));
+        const read = (observation: typeof attached.observation, milliseconds = 1000) =>
+          coordinator.use(observation, milliseconds, api => api.query('symbols', observation, undefined, 1000));
+        const timedOut = (observation: typeof attached.observation) =>
+          Effect.flip(coordinator.use(observation, 1000, timeout));
+        const awaitFinishes = (count: number) =>
+          Effect.gen(function* () {
+            for (let attempt = 0; attempt < 100 && f.finishes() < count; attempt++) yield* Effect.sleep(10);
+            expect(f.finishes()).toBe(count);
+          });
         // Navigation reads only attach: a timeout in its short budget must not retire the session it found.
         expect(yield* Effect.flip(coordinator.use(attached.observation, 1000, timeout, 'attach-read'))).toMatchObject({
           code: 'timeout',
         });
         expect(yield* coordinator.status).toMatchObject({providers: 1, quarantined: 0, failures: []});
         expect(f.finishes()).toBe(0);
-        expect(
-          yield* coordinator.use(attached.observation, 1000, api =>
-            api.query('symbols', attached.observation, undefined, 1000),
+        expect(yield* read(attached.observation)).toMatchObject({status: 'ok'});
+        // A deadline that ends while the read waits for a query permit says nothing about the provider.
+        const gate = yield* Deferred.make<void>();
+        const holders = yield* Effect.forkChild(
+          Effect.forEach(
+            EffectArray.range(1, semanticSessionLimits.queriesPerSession),
+            () => coordinator.use(attached.observation, 5000, () => Deferred.await(gate)),
+            {concurrency: 'unbounded'},
           ),
-        ).toMatchObject({status: 'ok'});
+        );
+        for (
+          let attempt = 0;
+          attempt < 100 && (yield* coordinator.status).queued !== semanticSessionLimits.queriesPerSession;
+          attempt++
+        )
+          yield* Effect.sleep(10);
+        for (let attempt = 0; attempt < 3; attempt++)
+          expect(yield* Effect.flip(read(attached.observation, 20))).toMatchObject({code: 'timeout'});
+        yield* Deferred.succeed(gate, undefined);
+        yield* Fiber.join(holders);
+        expect(f.finishes()).toBe(0);
         // A read past its caller's deadline was cancelled on the wire: the warm session stays and nothing counts
         // toward the restart quarantine, so a later attach (readiness included) reuses it. An answered read resets
         // the count of consecutive read timeouts.
-        const read = (observation: typeof attached.observation) =>
-          coordinator.use(observation, 1000, api => api.query('symbols', observation, undefined, 1000));
-        const timedOut = (observation: typeof attached.observation) =>
-          Effect.flip(coordinator.use(observation, 1000, timeout));
         expect(yield* timedOut(attached.observation)).toMatchObject({code: 'timeout'});
         expect(yield* read(attached.observation)).toMatchObject({status: 'ok'});
         expect(yield* timedOut(attached.observation)).toMatchObject({code: 'timeout'});
@@ -606,16 +628,14 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
         expect(again.observation.provider.generation).toBe(attached.observation.provider.generation);
         // A third read timeout in a row means the provider stopped answering: it is retired, still not quarantined.
         expect(yield* timedOut(again.observation)).toMatchObject({code: 'timeout'});
-        for (let attempt = 0; attempt < 100 && f.finishes() === 0; attempt++) yield* Effect.sleep(10);
-        expect(f.finishes()).toBe(1);
+        yield* awaitFinishes(1);
         expect(yield* coordinator.status).toMatchObject({quarantined: 0, failures: []});
         // A timeout for any other purpose retires the session at once, and it is not quarantined either.
         const replaced = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main');
         expect(yield* Effect.flip(coordinator.use(replaced.observation, 1000, timeout, 'prepare'))).toMatchObject({
           code: 'timeout',
         });
-        for (let attempt = 0; attempt < 100 && f.finishes() === 1; attempt++) yield* Effect.sleep(10);
-        expect(f.finishes()).toBe(2);
+        yield* awaitFinishes(2);
         expect(yield* coordinator.status).toMatchObject({quarantined: 0, failures: []});
       }).pipe(TestClock.withLive),
     );

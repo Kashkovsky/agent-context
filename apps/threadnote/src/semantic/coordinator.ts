@@ -269,7 +269,7 @@ interface AnalysisSession {
   lastUsed: number;
   closing: boolean;
   faulted: boolean;
-  /** Consecutive reads that timed out; any answered read resets it. */
+  /** Consecutive admitted reads that timed out; an answered read resets it. */
   readTimeouts: number;
   closed: Deferred.Deferred<void, unknown>;
 }
@@ -502,7 +502,8 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
     const result = id === 'typescript-native' ? provenTypeScriptBasis(worktree, computed) : computed;
     return binding ? binding.observeBasis(result) : result;
   };
-  const retire = (id: string, session: AnalysisSession) =>
+  /** `slow` retires a provider that stopped answering in time: a missed shutdown handshake is then no quarantine fault. */
+  const retire = (id: string, session: AnalysisSession, slow = false) =>
     Effect.uninterruptible(
       Effect.suspend(() => {
         if (session.closing) return Deferred.await(session.closed);
@@ -515,7 +516,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             receipt.drained && receipt.stdioClosed && !session.startup.cleanupUnknown(),
           );
           if (sessions.get(id) === session) sessions.delete(id);
-          if (!receipt.graceful) recordFailure(id, receipt.fault?.code ?? 'shutdown', session);
+          if (!receipt.graceful && !slow) recordFailure(id, receipt.fault?.code ?? 'shutdown', session);
         }).pipe(Effect.onExit(exit => Deferred.done(session.closed, exit)));
       }),
     );
@@ -908,8 +909,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               recordFailure(id, `setup-${error.value.component}-${error.value.reason}`);
               return yield* error.value;
             }
-            // A start that outlived the caller's deadline is slow, not faulty: it is not quarantined. A query gets the
-            // timeout so it can name the loading stage; readiness keeps its prerequisite contract.
+            // A start that outlived the caller's deadline is slow, not faulty: it is not quarantined.
             const timedOut = Option.isSome(error) && Schema.is(LspFault)(error.value) && error.value.code === 'timeout';
             if (!timedOut) recordFailure(id, 'startup');
             if (hasReadCleanupUnconfirmed(created.cause)) return yield* Effect.failCause(created.cause);
@@ -989,9 +989,12 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
       if (!session || session.closing) return yield* LspFault.make({code: 'prerequisite'});
       if (session.queued >= semanticSessionLimits.queuedPerSession) return yield* LspFault.make({code: 'capacity'});
       session.queued++;
+      // A deadline that ends while the read still waits for a query permit says nothing about the provider.
+      let admitted = false;
       return yield* session.queries
         .withPermit(
           Effect.gen(function* () {
+            admitted = true;
             if (session.closing) return yield* LspFault.make({code: 'closing'});
             if (session.sources && fixed.provider.generation !== session.basis.provider.generation)
               return yield* SemanticSessionFault.make({reason: 'stale'});
@@ -1075,22 +1078,22 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           ),
           Effect.tap(() =>
             Effect.sync(() => {
-              session.readTimeouts = 0;
+              if (purpose === undefined) session.readTimeouts = 0;
             }),
           ),
           Effect.tapError(error => {
             if (!Schema.is(LspFault)(error) || !isLspRetirementCode(error.code, purpose)) return Effect.void;
             // A read past its caller's deadline was cancelled on the wire, so one slow read keeps the warm session.
-            // Consecutive read timeouts mean the provider stopped answering: retire it. A timeout is slowness, not a
-            // fault, so no purpose counts it toward the restart quarantine.
-            if (
-              error.code === 'timeout' &&
-              purpose === undefined &&
-              ++session.readTimeouts < CONSECUTIVE_READ_TIMEOUT_LIMIT
-            )
-              return Effect.void;
-            if (error.code !== 'timeout') recordFailure(id, error.code, session);
-            return retire(id, session).pipe(Effect.ignore, Effect.forkIn(scope), Effect.asVoid);
+            // Consecutive admitted read timeouts mean the provider stopped answering: retire it. A timeout is
+            // slowness, not a fault, so no purpose counts it toward the restart quarantine.
+            const timedOut = error.code === 'timeout';
+            if (timedOut && purpose === undefined) {
+              if (!admitted) return Effect.void;
+              session.readTimeouts++;
+              if (session.readTimeouts < CONSECUTIVE_READ_TIMEOUT_LIMIT) return Effect.void;
+            }
+            if (!timedOut) recordFailure(id, error.code, session);
+            return retire(id, session, timedOut).pipe(Effect.ignore, Effect.forkIn(scope), Effect.asVoid);
           }),
           Effect.ensuring(
             Effect.gen(function* () {
