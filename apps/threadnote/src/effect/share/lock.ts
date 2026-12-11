@@ -1,16 +1,4 @@
-import {
-  Array as EffectArray,
-  Clock,
-  Context,
-  Deferred,
-  Effect,
-  Fiber,
-  FileSystem,
-  Option,
-  Path,
-  Schema,
-  Semaphore,
-} from 'effect';
+import {Clock, Context, Deferred, Effect, Fiber, FileSystem, Option, Path, Schema, Semaphore} from 'effect';
 import type {MemoryRecord} from '@threadnote/memory/document';
 import type {ShareRuntime} from '../../types.js';
 import {FileLockLost, readExclusiveFileLockOwner, withExclusiveFileLock} from '@threadnote/platform/file/lock';
@@ -237,53 +225,30 @@ export const acquireSharedRepositoryHomeLease = Effect.fn('share.acquireReposito
 export const CONTAINER_BOOT_ID_SOURCE = '/proc/sys/kernel/random/boot_id';
 export const CONTAINER_HOST_NAME_SOURCE = '/proc/sys/kernel/hostname';
 
-/** The writer needs the container identity, and a source of it on Linux is empty or cannot be read. */
-export class ContainerInstanceIdentityUnavailable extends Schema.TaggedError<
-  ContainerInstanceIdentityUnavailable,
-  {readonly brand: unique symbol}
->()('ContainerInstanceIdentityUnavailable', {message: Schema.String, sources: Schema.Array(Schema.String)}) {}
-
-export interface ContainerInstanceIdentityOptions {
-  /**
-   * Fail closed on Linux when a source is empty or cannot be read. The team memory writer sets it: a lease without an
-   * identity falls back to PID checks, which another container in its own PID namespace can pass.
-   */
-  readonly required?: boolean;
-  /** Reads one source file; tests inject it. Default: the file system. */
-  readonly readSource?: (file: string) => Effect.Effect<string, unknown>;
-}
-
 /**
  * The identity of this Linux container: the boot ID of the kernel and the host name of the UTS namespace. A crash
  * restart of the same container (Docker restart policy, Kubernetes container restart in the same pod) keeps both;
  * another container or pod has another host name, and another node has another boot ID. It is undefined on other
- * platforms. On Linux, a source that is empty or cannot be read gives undefined, so the lease keeps the stale-age
- * recovery, or with `required` fails with `ContainerInstanceIdentityUnavailable`. Containers that share the host name
- * on one node (host network, a fixed host name with more than one replica) must not mount the same data home at the
- * same time.
+ * platforms. On Linux, `missing` names each source that is empty or cannot be read, and then `identity` is undefined:
+ * the lease keeps the stale-age recovery, and the team memory writer does not start, because a lease without an
+ * identity falls back to PID checks, which another container in its own PID namespace can pass. Containers that share
+ * the host name on one node (host network, a fixed host name with more than one replica) must not mount the same data
+ * home at the same time.
  */
-export const readContainerInstanceIdentity = Effect.fn('share.readContainerInstanceIdentity')(function* (
-  options: ContainerInstanceIdentityOptions = {},
-) {
+export const readContainerInstanceIdentity = Effect.fn('share.readContainerInstanceIdentity')(function* () {
   const system = yield* SystemInfo;
   if (system.platform !== 'linux') return undefined;
   const fs = yield* FileSystem.FileSystem;
-  const readSource = options.readSource ?? ((file: string) => fs.readFileString(file));
   const read = (file: string) =>
-    readSource(file).pipe(
+    fs.readFileString(file).pipe(
       Effect.map(EffectString.trim),
       Effect.orElseSucceed(() => ''),
     );
   const bootId = yield* read(CONTAINER_BOOT_ID_SOURCE);
   const hostName = yield* read(CONTAINER_HOST_NAME_SOURCE);
-  if (bootId !== '' && hostName !== '') return `${bootId}/${hostName}`;
-  if (options.required !== true) return undefined;
-  const sources = [
+  const missing = [
     ...(bootId === '' ? [CONTAINER_BOOT_ID_SOURCE] : []),
     ...(hostName === '' ? [CONTAINER_HOST_NAME_SOURCE] : []),
   ];
-  return yield* ContainerInstanceIdentityUnavailable.make({
-    message: `The writer lease needs the container identity, but ${EffectArray.join(sources, ' and ')} is empty or cannot be read. Without it, another container could take over the lease of a live writer; the writer does not start.`,
-    sources,
-  });
+  return {identity: missing.length === 0 ? `${bootId}/${hostName}` : undefined, missing};
 });

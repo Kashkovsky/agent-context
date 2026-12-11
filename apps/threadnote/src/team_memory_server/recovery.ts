@@ -514,22 +514,32 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
   yield* Effect.forkIn(scheduleTeamMemoryHandoffCleanup(runTeamMemoryHandoffCleanup(runtime, writer)), scope);
 
   /**
-   * The snapshot after the start-up ingest. When the bucket has no snapshot, or its newest snapshot is older than the
-   * feed head, it publishes one, so a reader that starts before the first write starts from a snapshot with the
-   * memories of each share clone. It publishes nothing while volume recovery still needs the restored snapshot.
+   * The snapshot after the start-up ingest. Config onboarding calls it after each pass with the configured shares.
+   * While a configured share is not served yet, or volume recovery still needs the restored snapshot, it publishes
+   * nothing, so a reader never becomes ready from a snapshot without a configured share. Then, when the bucket has no
+   * snapshot, or its newest snapshot is older than the feed head, it publishes one, so a reader that starts before the
+   * first write starts from a snapshot with the memories of each share clone. After that it does nothing: the
+   * snapshot schedule publishes the next ones.
    */
-  const publishStartSnapshot = Effect.gen(function* () {
-    if (recovery.pendingCount() > 0) return 'recovery-pending' as const;
-    const head = yield* feed.flush;
-    const newest = (yield* listSnapshotKeys(options.objectStore)).at(-1);
-    const manifest = newest === undefined ? undefined : yield* readSnapshotManifest(options.objectStore, newest);
-    if (manifest !== undefined && manifest.sequence >= head) return 'current' as const;
-    yield* snapshots.publish.pipe(
-      Effect.tapError(() => Effect.ignore(options.metrics.snapshotPublish('error'))),
-      Effect.tap(() => Effect.ignore(options.metrics.snapshotPublish('ok'))),
-    );
-    return 'published' as const;
-  });
+  let startSnapshotDone = false;
+  const publishStartSnapshot = (configured: readonly string[]) =>
+    Effect.gen(function* () {
+      if (startSnapshotDone) return 'current' as const;
+      if (!EffectArray.every(configured, share => writer.hasShare(share))) return 'shares-pending' as const;
+      if (recovery.pendingCount() > 0) return 'recovery-pending' as const;
+      const head = yield* feed.flush;
+      const newest = (yield* listSnapshotKeys(options.objectStore)).at(-1);
+      const manifest = newest === undefined ? undefined : yield* readSnapshotManifest(options.objectStore, newest);
+      const outcome =
+        manifest !== undefined && manifest.sequence >= head ? ('current' as const) : ('published' as const);
+      if (outcome === 'published')
+        yield* snapshots.publish.pipe(
+          Effect.tapError(() => Effect.ignore(options.metrics.snapshotPublish('error'))),
+          Effect.tap(() => Effect.ignore(options.metrics.snapshotPublish('ok'))),
+        );
+      startSnapshotDone = true;
+      return outcome;
+    });
 
   return {
     feed,

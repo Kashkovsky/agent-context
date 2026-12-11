@@ -1,13 +1,82 @@
-import {Array as EffectArray, Clock, Effect, Option, Predicate, Semaphore, String as EffectString} from 'effect';
+import {
+  Array as EffectArray,
+  Cause,
+  Clock,
+  Effect,
+  Option,
+  Predicate,
+  Record as EffectRecord,
+  Semaphore,
+  String as EffectString,
+} from 'effect';
 import {McpRecallSemanticGateMode, RECALL_SEMANTIC_LEXICAL_FALLBACK_NOTICE} from '@threadnote/recall/semantic_scores';
 import type {McpToolHandlerWrapper, McpToolResult} from '../effect/ai/mcp.js';
 import {TeamMemoryServerReads} from '../effect/share/lock.js';
 import type {TeamMemoryMetrics, TeamMemoryToolResultClass} from './metrics.js';
-import {recordTeamMemoryToolOutcome} from './request_log.js';
+import {recordTeamMemoryToolFailure, recordTeamMemoryToolOutcome} from './request_log.js';
 
 export const TEAM_MEMORY_BUSY_RETRY_AFTER_SECONDS = 2;
 
 export type TeamMemoryFailureCode = 'busy' | 'deadline-exceeded';
+
+/** The guidance of a write whose index update is blocked: a remote agent cannot run local repair commands. */
+export const TEAM_MEMORY_INDEX_PENDING_GUIDANCE =
+  'The server repairs its index; retry the recall later, and tell the server operator if this continues.';
+
+/**
+ * A sentence of recall warning text that tells the agent to run a local Threadnote command. A remote agent cannot run
+ * it on the server, so the server gives `TEAM_MEMORY_INDEX_PENDING_GUIDANCE` instead.
+ */
+const LOCAL_COMMAND_ADVICE =
+  /[^\s.;][^.;\n]*`?threadnote (?:doctor|repair|index rebuild|report-issue)\b[^.;\n]*[.;]?/gu;
+/** A text line of a recall warning; other lines, such as memory summaries, are left as they are. */
+const WARNING_LINE = /\bwarning\b/iu;
+
+const withoutLocalCommandAdvice = EffectString.replace(LOCAL_COMMAND_ADVICE, TEAM_MEMORY_INDEX_PENDING_GUIDANCE);
+
+const withoutLocalCommandAdviceInWarningLines = (text: string) =>
+  EffectArray.join(
+    EffectArray.map(EffectString.split('\n')(text), line =>
+      WARNING_LINE.test(line) ? withoutLocalCommandAdvice(line) : line,
+    ),
+    '\n',
+  );
+
+/** Each string in a warning or notice value, with local command advice replaced. */
+const rewriteAdvice = (value: unknown): unknown =>
+  typeof value === 'string'
+    ? withoutLocalCommandAdvice(value)
+    : EffectArray.isArray(value)
+      ? EffectArray.map(value, item => rewriteAdvice(item))
+      : Predicate.isObject(value)
+        ? EffectRecord.map(value, item => rewriteAdvice(item))
+        : value;
+
+/**
+ * A server recall result without advice to run local Threadnote commands: in the warning lines of its text, and in the
+ * `warnings` and `notices` of its structured content. The recall package words its warnings for a laptop, where the agent runs the
+ * CLI; the laptop output does not change.
+ */
+export const withServerRecallGuidance = (result: McpToolResult): McpToolResult => {
+  const structured = result.structuredContent;
+  return {
+    ...result,
+    content: EffectArray.map(result.content, item =>
+      Predicate.isObject(item) && item.type === 'text' && typeof item.text === 'string'
+        ? {...item, text: withoutLocalCommandAdviceInWarningLines(item.text)}
+        : item,
+    ),
+    ...(Predicate.isObject(structured)
+      ? {
+          structuredContent: {
+            ...structured,
+            ...('warnings' in structured ? {warnings: rewriteAdvice(structured.warnings)} : {}),
+            ...('notices' in structured ? {notices: rewriteAdvice(structured.notices)} : {}),
+          },
+        }
+      : {}),
+  };
+};
 
 /** A server refusal that a caller can retry. `failureCode` lets the production log label it. */
 export function teamMemoryRetryResult(
@@ -174,14 +243,20 @@ export function teamMemoryToolHandlerWrapper(options: TeamMemoryToolWrapperOptio
             ),
         }),
       );
+      const recalled = name === 'recall_context' ? Effect.map(bounded, withServerRecallGuidance) : bounded;
       const result =
         name === 'recall_context' && options.stuckShares !== undefined
-          ? yield* Effect.flatMap(bounded, recalled => withStuckShareNotices(recalled, options.stuckShares!))
-          : yield* bounded;
+          ? yield* Effect.flatMap(recalled, served => withStuckShareNotices(served, options.stuckShares!))
+          : yield* recalled;
       const seconds = ((yield* Clock.currentTimeMillis) - started) / 1000;
       yield* options.metrics.toolCall(name, resultClass(result), seconds);
       yield* recordTeamMemoryToolOutcome(name, result);
       if (name === 'recall_context' && hasSemanticFallbackNotice(result)) yield* options.metrics.recallFallback;
       return result;
-    });
+    }).pipe(
+      // A tool that fails or dies returns no result; the request log names it, so it is not logged as `rejected`.
+      Effect.onError(cause =>
+        recordTeamMemoryToolFailure(name, Cause.hasInterruptsOnly(cause) ? 'interrupted' : 'internal-error'),
+      ),
+    );
 }

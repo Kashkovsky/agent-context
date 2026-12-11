@@ -21,7 +21,7 @@ export type MemoryScopeSource =
       /** The team memory writer: durable writes take the server write path and get receipts. */
       readonly writer?: TeamMemoryWriter;
       /**
-       * A phase 2 team memory reader: it serves the server reads from its copy. Writes never reach its tools; the
+       * A team memory reader: it serves the server reads from its copy. Writes never reach its tools; the
        * reader routes them to the writer.
        */
       readonly reader?: TeamMemoryServerReadSource;
@@ -41,7 +41,7 @@ export const memoryScopeServerReads = (
 ): TeamMemoryServerReadSource | undefined =>
   source !== undefined && 'resolve' in source ? (source.writer ?? source.reader) : undefined;
 
-/** True on a phase 2 reader: it has the server tools, but its writes go to the writer and never reach its handlers. */
+/** True on a reader: it has the server tools, but its writes go to the writer and never reach its handlers. */
 export const memoryScopeForwardsWrites = (source: MemoryScopeSource | undefined): boolean =>
   memoryScopeServerReads(source) !== undefined && memoryScopeWriter(source) === undefined;
 

@@ -20,7 +20,12 @@ import {optionalResourceUri, requiredResourceUriList} from '../mcp/server/common
 import {TEAM_MEMORY_MCP_PATH} from './http.js';
 import {withNotice} from './read_consistency.js';
 import type {TeamMemoryReader, TeamMemoryReaderSequences} from './reader.js';
-import {recordTeamMemoryForwarded, recordTeamMemoryToolOutcome} from './request_log.js';
+import {
+  CurrentTeamMemoryRequestLogEntry,
+  recordTeamMemoryForwarded,
+  recordTeamMemoryRequestMethod,
+  recordTeamMemoryToolOutcome,
+} from './request_log.js';
 
 /** A write that reaches a reader while the writer restarts gets this retry hint. */
 export const TEAM_MEMORY_WRITER_UNAVAILABLE_RETRY_AFTER_MILLISECONDS = 5000;
@@ -48,8 +53,9 @@ const WRITER_TOOLS: ReadonlySet<string> = new Set(['memory_write_status', 'remem
 const READ_TOOLS: ReadonlySet<string> = new Set(['list_context', 'read_context', 'recall_context']);
 
 /**
- * The only caller headers that go to the writer: the bearer token, the MCP content negotiation and protocol, the client
- * name that the MCP gateway adds (`source_agent_client`), and the correlation ID.
+ * The only caller headers that go to the writer: the bearer token, the MCP content negotiation and protocol, and the
+ * client name that the MCP gateway adds (`source_agent_client`). The forwarder adds the request ID of the reader
+ * request log line as `x-request-id`, so the reader and the writer lines of one call have the same request ID.
  */
 const FORWARDED_HEADERS: ReadonlySet<string> = new Set([
   'accept',
@@ -59,7 +65,6 @@ const FORWARDED_HEADERS: ReadonlySet<string> = new Set([
   'mcp-name',
   'mcp-protocol-version',
   'x-forwarded-user-agent',
-  'x-request-id',
 ]);
 
 /** The writer answer of a forwarded call. */
@@ -149,6 +154,8 @@ export const makeTeamMemoryForwarder = (writerUrl: string, timeoutMilliseconds: 
           (value, name): value is string =>
             value !== undefined && FORWARDED_HEADERS.has(EffectString.toLowerCase(name)),
         );
+        const entry = yield* CurrentTeamMemoryRequestLogEntry;
+        if (entry !== undefined) headers['x-request-id'] = entry.requestId;
         const response = yield* HttpClient.execute(
           HttpClientRequest.post(url).pipe(
             HttpClientRequest.setHeaders(headers),
@@ -370,6 +377,7 @@ export const makeTeamMemoryReaderRoute = (options: TeamMemoryReaderRouteOptions)
   ) =>
     Effect.gen(function* () {
       const payload = parseJsonRpc(request.body);
+      yield* recordTeamMemoryRequestMethod(payload);
       const params =
         payload?.method === 'tools/call' && Predicate.isObject(payload.params) ? payload.params : undefined;
       const name = typeof params?.name === 'string' ? params.name : undefined;

@@ -25,7 +25,7 @@ import {
 import {makeTeamMemoryRecallGate, teamMemoryToolHandlerWrapper, type TeamMemoryRecallGate} from './recall_gate.js';
 import {
   CurrentTeamMemoryRequestLogEntry,
-  jsonRpcMethodOf,
+  recordTeamMemoryRequestMethod,
   teamMemoryRequestId,
   type TeamMemoryRequestLogEntry,
   writeTeamMemoryRequestLog,
@@ -154,9 +154,12 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
           const config = yield* options.configSource.current;
           const now = yield* Clock.currentTimeMillis;
           const identity = teamMemoryRequestIdentity(config, request.headers);
+          // The handler derives the request ID once, in the request log entry. Only the internal session termination
+          // dispatches without an entry.
           const entry = yield* CurrentTeamMemoryRequestLogEntry;
+          if (entry !== undefined) entry.identity = identity;
           return {
-            correlationId: entry?.requestId ?? teamMemoryRequestId(request.headers['x-request-id'], nextRequestId(now)),
+            correlationId: entry?.requestId ?? 'internal',
             deadlineEpochMilliseconds: now + options.limits.toolDeadlineSeconds * 1000,
             identity,
             policy: {allowedShares: identity.allowedShares},
@@ -255,7 +258,9 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
       const parsed = yield* Effect.option(
         Effect.try({catch: () => undefined, try: (): unknown => JSON.parse(read.success)}),
       );
-      return {body: Option.getOrUndefined(parsed), tooLarge: false};
+      const body = Option.getOrUndefined(parsed);
+      yield* recordTeamMemoryRequestMethod(body);
+      return {body, tooLarge: false};
     });
 
   const routeOf = (pathname: string): TeamMemoryRoute =>
@@ -353,6 +358,11 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
         Effect.provideService(request.text, HttpIncomingMessage.MaxBodySize, maxBodySize),
       );
       if (read._tag === 'Failure') return isBodyTooLarge(read.failure) ? tooLarge : json({error: 'bad-request'}, 400);
+      // A forwarded call does not reach the local MCP dispatch, so the reader records the caller identity here.
+      const entry = yield* CurrentTeamMemoryRequestLogEntry;
+      const config = Option.getOrUndefined(yield* Effect.option(options.configSource.current));
+      if (entry !== undefined && config !== undefined)
+        entry.identity = teamMemoryRequestIdentity(config, request.headers);
       return yield* route({body: read.success, headers: request.headers}, dispatch(request));
     });
 
@@ -405,8 +415,8 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
 
   const role = options.readerRoute === undefined ? 'all' : 'reader';
   /**
-   * Writes the request log line of one MCP request to stdout. The method comes from the `mcp-method` header, else
-   * from the body that admission already read; an unauthorized or too large request is not read again.
+   * Writes the request log line of one MCP request to stdout from its entry. It does not read the request again: a
+   * method or identity that the request did not set is logged as `unknown`.
    */
   const logRequest = (
     request: HttpServerRequest.HttpServerRequest,
@@ -415,19 +425,10 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
     startedAt: number,
   ) =>
     Effect.gen(function* () {
-      const bodyMethod =
-        request.headers['mcp-method'] === undefined && request.method === 'POST' && status !== 401 && status !== 413
-          ? Option.getOrUndefined(
-              yield* Effect.option(Effect.provideService(request.text, HttpIncomingMessage.MaxBodySize, maxBodySize)),
-            )
-          : undefined;
-      const config = Option.getOrUndefined(yield* Effect.option(options.configSource.current));
       yield* writeTeamMemoryRequestLog({
-        ...(bodyMethod === undefined ? {} : {bodyMethod: jsonRpcMethodOf(bodyMethod)}),
         endedAt: yield* Clock.currentTimeMillis,
         entry,
         headers: request.headers,
-        identity: config === undefined ? undefined : teamMemoryRequestIdentity(config, request.headers),
         role,
         startedAt,
         status,

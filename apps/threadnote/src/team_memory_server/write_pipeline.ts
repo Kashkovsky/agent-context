@@ -61,6 +61,7 @@ import {
 import {makeTeamMemoryHandoffJournal} from './handoffs.js';
 import {makeTeamMemoryReadConsistency} from './read_consistency.js';
 import {makeLane, makeLaneReconciler, pendingCommit, type TeamMemoryRetryFailureCause, wakeLane} from './reconcile.js';
+import {TEAM_MEMORY_INDEX_PENDING_GUIDANCE} from './recall_gate.js';
 import {makeShareRefreshQueue} from './refresh_queue.js';
 import {routeDurableWrite, shareProjects, type DurableWriteRouteInput} from './routing.js';
 import {
@@ -94,10 +95,6 @@ const SHARE_REFRESHING_RETRY_AFTER_MILLISECONDS = 2000;
 
 /** The retry hint of a `share-starting` refusal: config onboarding runs every 15 seconds. */
 const SHARE_STARTING_RETRY_AFTER_MILLISECONDS = 15_000;
-
-/** The guidance of a write whose index update is blocked: a remote agent cannot run local repair commands. */
-export const TEAM_MEMORY_INDEX_PENDING_GUIDANCE =
-  'The server repairs its index; retry the recall later, and tell the server operator if this continues.';
 
 /** What volume recovery did with one durable memory; see `restoreDurable`. */
 export type TeamMemoryRestoreOutcome = 'committed' | 'conflict' | 'in-git' | 'not-served' | 'retry';

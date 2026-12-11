@@ -82,6 +82,8 @@ const startWriter = Effect.fnUntraced(function* (root: string, remote: string, o
     tuning: {feedUploadDelayMilliseconds: 50, snapshotIntervalMilliseconds: 3_600_000},
   });
   yield* loadRecallIndexData(runtime, {includeInactive: false, validateNow: true});
+  // A configured share that is not served yet, as after a failed onboarding pass, blocks the start snapshot.
+  expect(yield* role.publishStartSnapshot([SHARE])).toBe('shares-pending');
   yield* Fiber.joinAll(yield* (yield* makeTeamMemoryOnboarding(runtime, role.onboarding))(config(remote)));
   expect(role.writer.hasShare(SHARE)).toBe(true);
   const fixture = yield* makeTeamMemoryFixture({
@@ -163,8 +165,9 @@ describe('team memory scaled-deployment readers', () => {
         const objectStore = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
         const writer = yield* startWriter(root, remote, objectStore);
         // S-NEW-READER: before any write, the start snapshot holds the share clone, so a new reader is ready from it.
-        expect(yield* writer.role.publishStartSnapshot).toBe('published');
-        expect(yield* writer.role.publishStartSnapshot).toBe('current');
+        // Once a later pass has onboarded it, the start snapshot publishes, and only once.
+        expect(yield* writer.role.publishStartSnapshot([SHARE])).toBe('published');
+        expect(yield* writer.role.publishStartSnapshot([SHARE])).toBe('current');
         const snapshotKeys = yield* listSnapshotKeys(objectStore);
         expect(snapshotKeys).toHaveLength(1);
         const manifest = yield* readSnapshotManifest(objectStore, snapshotKeys[0] ?? '');

@@ -18,7 +18,8 @@ repository. This guide gives the values that they must have.
 - Memory metadata records the client name from `X-Forwarded-User-Agent` in `source_agent_client` with the prefix
   `unverified:`. The gateway does not prove the name.
 - The server does not read the checkout of a remote agent: `callerCwd` gives a handoff no project and no workspace
-  scope, and a write with `codeRefs` is refused. Pass `project` explicitly.
+  scope, and a write with `codeRefs` is refused. Agents must pass `project` explicitly on each handoff write; the
+  `threadnote-team-memory` skill of the Cursor plugin tells them to.
 
 ## Image
 

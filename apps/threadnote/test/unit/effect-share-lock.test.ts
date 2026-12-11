@@ -1,13 +1,12 @@
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {it as effectIt} from '@effect/vitest';
-import {Effect, Fiber, FileSystem, Layer, Option, Path, Result, Schema} from 'effect';
+import {Effect, Fiber, FileSystem, Layer, Option, Path, PlatformError, Result, Schema} from 'effect';
 import {TestClock} from 'effect/testing';
 import {afterEach, beforeEach, describe, expect, it} from 'vitest';
 import {FileLockLost, FileLockTimeout} from '@threadnote/platform/file/lock';
 import {
   acquireSharedRepositoryHomeLease,
   CONTAINER_BOOT_ID_SOURCE,
-  ContainerInstanceIdentityUnavailable,
   observeSharedRepositoryHomeLock,
   readContainerInstanceIdentity,
 } from '@threadnote/threadnote/effect/share/lock';
@@ -127,32 +126,36 @@ describe('shared repository home lease', () => {
     }),
   );
 
-  effectIt.effect('the writer fails closed on Linux when a source of the container identity is unreadable', () =>
+  effectIt.effect('the container identity names each Linux source that is empty or cannot be read', () =>
     Effect.gen(function* () {
       const system = yield* SystemInfo;
-      const identity = (platform: NodeJS.Platform, bootId: string | undefined, required: boolean) =>
-        readContainerInstanceIdentity({
-          readSource: file =>
-            file === CONTAINER_BOOT_ID_SOURCE
-              ? bootId === undefined
-                ? Effect.fail('unreadable')
-                : Effect.succeed(bootId)
-              : Effect.succeed('pod-a\n'),
-          required,
-        }).pipe(Effect.provideService(SystemInfo, SystemInfo.of({...system, platform})), Effect.result);
-      const unavailable = yield* identity('linux', undefined, true);
-      expect(unavailable._tag).toBe('Failure');
-      if (unavailable._tag === 'Failure') {
-        expect(Schema.is(ContainerInstanceIdentityUnavailable)(unavailable.failure)).toBe(true);
-        expect(unavailable.failure.sources).toEqual([CONTAINER_BOOT_ID_SOURCE]);
-        expect(unavailable.failure.message).toContain(CONTAINER_BOOT_ID_SOURCE);
-      }
-      expect((yield* identity('linux', ' ', true))._tag).toBe('Failure');
-      // Without `required`, and on other platforms, the lease keeps the stale-age recovery.
-      expect(yield* identity('linux', undefined, false)).toEqual(Result.succeed(undefined));
-      expect(yield* identity('darwin', undefined, true)).toEqual(Result.succeed(undefined));
-      expect(yield* identity('linux', 'boot-1\n', true)).toEqual(Result.succeed('boot-1/pod-a'));
-    }).pipe(provideTestLayer(TestSystemInfoLayer.pipe(Layer.provideMerge(BunServices.layer)))),
+      const identity = (platform: NodeJS.Platform, bootId: string | undefined) =>
+        readContainerInstanceIdentity().pipe(
+          Effect.provideService(SystemInfo, SystemInfo.of({...system, platform})),
+          Effect.provideService(
+            FileSystem.FileSystem,
+            FileSystem.makeNoop({
+              readFileString: file =>
+                file !== CONTAINER_BOOT_ID_SOURCE
+                  ? Effect.succeed('pod-a\n')
+                  : bootId === undefined
+                    ? Effect.fail(
+                        PlatformError.systemError({
+                          _tag: 'NotFound',
+                          module: 'FileSystem',
+                          method: 'readFileString',
+                          pathOrDescriptor: file,
+                        }),
+                      )
+                    : Effect.succeed(bootId),
+            }),
+          ),
+        );
+      expect(yield* identity('linux', undefined)).toEqual({identity: undefined, missing: [CONTAINER_BOOT_ID_SOURCE]});
+      expect(yield* identity('linux', ' ')).toEqual({identity: undefined, missing: [CONTAINER_BOOT_ID_SOURCE]});
+      expect(yield* identity('linux', 'boot-1\n')).toEqual({identity: 'boot-1/pod-a', missing: []});
+      expect(yield* identity('darwin', undefined)).toBeUndefined();
+    }).pipe(provideTestLayer(TestSystemInfoLayer)),
   );
 
   effectIt.effect('the lease reports its loss when another process replaces it', () =>

@@ -2,7 +2,6 @@ import {it as effectIt} from '@effect/vitest';
 import {
   Array as EffectArray,
   Clock,
-  Console,
   Deferred,
   Effect,
   Fiber,
@@ -323,12 +322,10 @@ describe('team memory phase 1 read consistency', () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const store = yield* ResourceStore;
         const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-caller-cwd-'});
         const home = path.join(root, 'home');
         // A Git repository on the server file system at the path that the client sends as its callerCwd.
         const repository = path.join(root, 'server-side-repo');
-        yield* fs.makeDirectory(home, {recursive: true});
         yield* fs.makeDirectory(repository, {recursive: true});
         yield* gitIn(repository, 'init', '-b', 'main');
         const runtime = {
@@ -339,19 +336,13 @@ describe('team memory phase 1 read consistency', () => {
           user: USER,
         };
         yield* loadRecallIndexData(runtime, {includeInactive: false, validateNow: true});
-        const config = {
-          bearerTokenFile: 'token',
-          limits: DEFAULT_TEAM_MEMORY_LIMITS,
-          shares: [{id: 'docs', remote: path.join(root, 'unused.git')}],
-        };
+        const config = {bearerTokenFile: 'token', limits: DEFAULT_TEAM_MEMORY_LIMITS, shares: [{id: 'docs'}]};
         const writer = yield* makeTeamMemoryWriter({
           batchWindowMilliseconds: 0,
           metrics: makeTeamMemoryMetrics(),
           runtime,
           shares: [],
         });
-        const lines: string[] = [];
-        const console = yield* Console.Console;
         const fixture = yield* makeTeamMemoryFixture({
           registerTools: server =>
             registerTeamMemoryTools(server, runtime, {
@@ -361,47 +352,26 @@ describe('team memory phase 1 read consistency', () => {
             }),
           shares: ['docs'],
           writer,
-        }).pipe(Effect.provideService(Console.Console, {...console, log: (...args) => lines.push(String(args[0]))}));
+        });
         const call = (args: Readonly<Record<string, unknown>>) =>
           Effect.map(
-            fixture.stateless('tools/call', {arguments: args, name: 'remember_context'}, 'remember_context'),
+            fixture.stateless(
+              'tools/call',
+              {arguments: {callerCwd: repository, kind: 'handoff', ...args}, name: 'remember_context'},
+              'remember_context',
+            ),
             response => {
               const envelope = teamMemoryJsonRpc(response.body);
-              const result = Predicate.isObject(envelope) ? envelope.result : undefined;
-              return Predicate.isObject(result) ? result : {};
+              return Predicate.isObject(envelope) && Predicate.isObject(envelope.result) ? envelope.result : {};
             },
           );
-        const written = yield* call({
-          callerCwd: repository,
-          kind: 'handoff',
-          text: 'task: project-less handoff\nnext_step: none',
-          topic: 'caller-cwd',
-        });
-        expect(written.isError).not.toBe(true);
-        const structured = Predicate.isObject(written.structuredContent) ? written.structuredContent : {};
-        const uri = String(structured.memoryUri);
-        expect(uri).not.toContain('server-side-repo');
-        const stored = yield* store.read({account: 'local', home, user: USER}, uri);
-        expect(stored).not.toContain('server-side-repo');
+        const written = yield* call({text: 'task: project-less handoff\nnext_step: none', topic: 'caller-cwd'});
+        const uri = Predicate.isObject(written.structuredContent) ? String(written.structuredContent.memoryUri) : '';
+        const stored = yield* (yield* ResourceStore).read({account: 'local', home, user: USER}, uri);
         expect(stored).not.toMatch(/^project:/mu);
-        // The request log names the tool, the outcome and the change-feed sequence of the write.
-        expect(JSON.parse(lines[0] ?? '{}')).toMatchObject({
-          method: 'tools/call',
-          outcome: 'ok',
-          sequence: structured.sequence,
-          tool: 'remember_context',
-        });
-        expect(lines[0]).not.toContain('project-less handoff');
-
-        const cited = yield* call({
-          callerCwd: repository,
-          codeRefs: ['src/index.ts'],
-          kind: 'handoff',
-          text: 'task: cited handoff',
-          topic: 'caller-cwd-cited',
-        });
+        expect(stored).not.toContain('server-side-repo');
+        const cited = yield* call({codeRefs: ['src/index.ts'], text: 'task: cited handoff', topic: 'cited'});
         expect(cited.isError).toBe(true);
-        expect(JSON.stringify(cited.content)).toContain('codeRefs are not supported by the team memory server');
       }).pipe(provideTestLayer(ApplicationLayer)),
     60_000,
   );

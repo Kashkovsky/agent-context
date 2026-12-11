@@ -12,6 +12,7 @@ import {
   TEAM_MEMORY_WRITER_ANSWER_LOST,
   type TeamMemoryForwardedResponse,
 } from '@threadnote/threadnote/team_memory_server/forward';
+import {CurrentTeamMemoryRequestLogEntry} from '@threadnote/threadnote/team_memory_server/request_log';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {makeTeamMemoryFixture, teamMemoryJsonRpc} from '../helpers/team-memory-server.js';
 
@@ -177,13 +178,26 @@ describe('team memory reader route', () => {
       expect(yield* makeTeamMemoryForwarder(`http://127.0.0.1:${resetPort}`, 5000).forward(request)).toBe(
         TEAM_MEMORY_WRITER_ANSWER_LOST,
       );
+      const requestIds: (string | null)[] = [];
       const gateway = yield* Effect.acquireRelease(
-        Effect.sync(() => Bun.serve({fetch: () => new Response('bad gateway', {status: 502}), port: 0})),
+        Effect.sync(() =>
+          Bun.serve({
+            fetch: received => {
+              requestIds.push(received.headers.get('x-request-id'));
+              return new Response('bad gateway', {status: 502});
+            },
+            port: 0,
+          }),
+        ),
         server => Effect.promise(() => server.stop(true)),
       );
-      expect(yield* makeTeamMemoryForwarder(`http://127.0.0.1:${gateway.port}`, 5000).forward(request)).toBe(
-        TEAM_MEMORY_WRITER_ANSWER_LOST,
-      );
+      // The writer gets the request ID of the reader log line, not the raw caller header.
+      expect(
+        yield* makeTeamMemoryForwarder(`http://127.0.0.1:${gateway.port}`, 5000)
+          .forward({...request, headers: {...request.headers, 'x-request-id': 'raw caller value'}})
+          .pipe(Effect.provideService(CurrentTeamMemoryRequestLogEntry, {requestId: 'reader-request-1'})),
+      ).toBe(TEAM_MEMORY_WRITER_ANSWER_LOST);
+      expect(requestIds).toEqual(['reader-request-1']);
     }),
   );
 

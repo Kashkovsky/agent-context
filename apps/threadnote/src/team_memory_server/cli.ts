@@ -1,4 +1,4 @@
-import {Console, Effect, Fiber, FileSystem, Path, Schedule, Schema} from 'effect';
+import {Array as EffectArray, Console, Effect, FileSystem, Path, Schedule, Schema} from 'effect';
 import {Command, Flag} from 'effect/cli';
 import {SystemInfo} from '@threadnote/platform/system';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
@@ -101,11 +101,13 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   // retry of a failed refresh), so the orchestrator restarts it; two writers can overlap for up to that time. The
   // writer fails closed on Linux without the identity: its lease would then fall back to PID checks, which another
   // container can pass.
-  const instanceIdentity = yield* readContainerInstanceIdentity({required: options.role === 'all'}).pipe(
-    Effect.catchTag('ContainerInstanceIdentityUnavailable', error =>
-      Effect.fail(TeamMemoryServeError.make({message: error.message})),
-    ),
-  );
+  const container = yield* readContainerInstanceIdentity();
+  // The writer fails closed without the container identity: another container could take over the lease of a live writer.
+  if (options.role === 'all' && container !== undefined && container.missing.length > 0)
+    return yield* TeamMemoryServeError.make({
+      message: `The writer lease needs the container identity, but ${EffectArray.join(container.missing, ' and ')} is empty or cannot be read. Without it, another container could take over the lease of a live writer; the writer does not start.`,
+    });
+  const instanceIdentity = container?.identity;
   const lease = yield* acquireSharedRepositoryHomeLease(
     runtime.agentContextHome,
     instanceIdentity === undefined ? {} : {instanceIdentity},
@@ -254,33 +256,17 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   // Config onboarding runs after the HTTP routes are up, so health checks answer while shares clone. Each
   // configured share is served, cloned from its remote when it is not registered yet, in its own fiber. The pass runs
   // again on a schedule, so a share added to the config file needs no restart; `/readyz` reports a share that is not
-  // served yet.
+  // served yet. After each pass, a bucket without a current snapshot gets the start snapshot once every configured
+  // share is served, so a reader that starts before the first write is ready from a snapshot with all shares.
   const onboard = yield* makeTeamMemoryOnboarding(runtime, role.onboarding);
-  const onboardPass = Effect.flatMap(configSource.current, onboard).pipe(
-    Effect.catchCause(cause =>
-      Effect.as(
-        Effect.logError('Team memory config onboarding failed.', cause),
-        [] as Effect.Success<ReturnType<typeof onboard>>,
-      ),
-    ),
-  );
-  // After the first pass has ingested each share clone, a bucket without a current snapshot gets one, so a reader
-  // that starts before the first write is ready from a snapshot.
-  const startSnapshot = (started: Effect.Success<ReturnType<typeof onboard>>) =>
-    Effect.andThen(Fiber.joinAll(started), role.publishStartSnapshot).pipe(
-      Effect.tap(outcome =>
-        outcome === 'published' ? Console.error('Team memory published the start snapshot.') : Effect.void,
-      ),
-      Effect.catchCause(cause =>
-        Effect.logError('Team memory start snapshot failed; the next snapshot follows the first write.', cause),
-      ),
-    );
+  const onboardPass = Effect.gen(function* () {
+    const config = yield* configSource.current;
+    yield* onboard(config);
+    const outcome = yield* role.publishStartSnapshot(EffectArray.map(config.shares, share => share.id));
+    if (outcome === 'published') yield* Console.error('Team memory published the start snapshot.');
+  }).pipe(Effect.catchCause(cause => Effect.logError('Team memory config onboarding pass failed.', cause)));
   yield* Effect.forkScoped(
-    Effect.gen(function* () {
-      yield* Effect.forkScoped(startSnapshot(yield* onboardPass));
-      yield* Effect.sleep(TEAM_MEMORY_SHARE_ONBOARDING_INTERVAL_MILLISECONDS);
-      yield* Effect.repeat(onboardPass, Schedule.spaced(TEAM_MEMORY_SHARE_ONBOARDING_INTERVAL_MILLISECONDS));
-    }),
+    Effect.repeat(onboardPass, Schedule.spaced(TEAM_MEMORY_SHARE_ONBOARDING_INTERVAL_MILLISECONDS)),
   );
   yield* Console.error(
     `Threadnote team memory admin routes on http://${admin.TEAM_MEMORY_ADMIN_HOST}:${adminPort} (loopback only)`,

@@ -30,8 +30,8 @@ import {
   makeTeamMemoryWriter,
   type PushBackoffSleep,
   type ShareGitRunner,
-  TEAM_MEMORY_INDEX_PENDING_GUIDANCE,
 } from '@threadnote/threadnote/team_memory_server/write_pipeline';
+import {TEAM_MEMORY_INDEX_PENDING_GUIDANCE} from '@threadnote/threadnote/team_memory_server/recall_gate';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {fakeSharedWrite, gitResult, makeScriptedShareGit, scriptedSha} from '../helpers/team-memory-server.js';

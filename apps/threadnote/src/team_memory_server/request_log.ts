@@ -1,4 +1,4 @@
-import {Array as EffectArray, Console, Context, DateTime, Effect, Option, Predicate} from 'effect';
+import {Array as EffectArray, Console, Context, DateTime, Effect, Predicate} from 'effect';
 import type {McpToolResult} from '../effect/ai/mcp.js';
 import {teamMemorySourceAgentClient} from './config.js';
 import {teamMemoryToolLabel} from './metrics.js';
@@ -9,6 +9,10 @@ import {teamMemoryToolLabel} from './metrics.js';
  */
 export interface TeamMemoryRequestLogEntry {
   readonly requestId: string;
+  /** The JSON-RPC method, set where the request body is already parsed. */
+  method?: string;
+  /** The gateway identity of an authorized request, as the server uses it for the author attribution. */
+  identity?: unknown;
   tool?: string;
   outcome?: string;
   sequence?: number;
@@ -50,6 +54,14 @@ export const recordTeamMemoryToolOutcome = (tool: string, result: McpToolResult)
       entry.sequence = sequence;
   });
 
+/** Records on the current request a tool call that failed or was interrupted before it returned a result. */
+export const recordTeamMemoryToolFailure = (tool: string, outcome: 'interrupted' | 'internal-error') =>
+  Effect.map(CurrentTeamMemoryRequestLogEntry, entry => {
+    if (entry === undefined) return;
+    entry.tool = teamMemoryToolLabel(tool);
+    entry.outcome = outcome;
+  });
+
 /** Records on the current request that a reader forwarded the tool call to the writer, which logs its outcome. */
 export const recordTeamMemoryForwarded = (tool: string) =>
   Effect.map(CurrentTeamMemoryRequestLogEntry, entry => {
@@ -58,24 +70,25 @@ export const recordTeamMemoryForwarded = (tool: string) =>
     entry.outcome = 'forwarded';
   });
 
-/** The JSON-RPC method of a request body: the method of one message, or `batch`. */
-export const jsonRpcMethodOf = (body: string): string | undefined => {
-  const parsed = Option.getOrUndefined(Option.liftThrowable((text: string): unknown => JSON.parse(text))(body));
-  if (EffectArray.isArray(parsed)) return 'batch';
-  return Predicate.isObject(parsed) && 'method' in parsed ? plainToken(parsed.method) : undefined;
-};
+/** Records the JSON-RPC method of a parsed request body on the current request: its method, or `batch`. */
+export const recordTeamMemoryRequestMethod = (body: unknown) =>
+  Effect.map(CurrentTeamMemoryRequestLogEntry, entry => {
+    if (entry === undefined) return;
+    const method = EffectArray.isArray(body)
+      ? 'batch'
+      : Predicate.isObject(body) && 'method' in body
+        ? plainToken(body.method)
+        : undefined;
+    if (method !== undefined) entry.method = method;
+  });
 
 export interface TeamMemoryRequestLogInput {
   readonly entry: TeamMemoryRequestLogEntry;
   readonly role: 'all' | 'reader';
   readonly headers: Readonly<Record<string, string | undefined>>;
-  /** The JSON-RPC method from the body, when the request has no `mcp-method` header. */
-  readonly bodyMethod?: string;
   readonly status: number;
   readonly startedAt: number;
   readonly endedAt: number;
-  /** The gateway identity of the request, as the server uses it for the author attribution. */
-  readonly identity: unknown;
 }
 
 /**
@@ -85,7 +98,7 @@ export interface TeamMemoryRequestLogInput {
  */
 export function teamMemoryRequestLogLine(input: TeamMemoryRequestLogInput): string {
   const method =
-    plainToken(input.headers['mcp-method']) ?? input.bodyMethod ?? (input.entry.tool ? 'tools/call' : undefined);
+    plainToken(input.headers['mcp-method']) ?? input.entry.method ?? (input.entry.tool ? 'tools/call' : undefined);
   const headerTool = input.headers['mcp-name'];
   const tool =
     input.entry.tool ??
@@ -94,7 +107,13 @@ export function teamMemoryRequestLogLine(input: TeamMemoryRequestLogInput): stri
   const outcome =
     input.entry.outcome ?? (input.status >= 400 ? `http-${input.status}` : method === 'tools/call' ? 'rejected' : 'ok');
   return JSON.stringify({
-    caller: {client: teamMemorySourceAgentClient(input.identity, undefined), principal: principalOf(input.identity)},
+    caller:
+      input.entry.identity === undefined
+        ? {client: 'unknown', principal: 'unknown'}
+        : {
+            client: teamMemorySourceAgentClient(input.entry.identity, undefined),
+            principal: principalOf(input.entry.identity),
+          },
     durationMs: Math.max(0, input.endedAt - input.startedAt),
     event: 'mcp-request',
     method: method ?? 'unknown',

@@ -13,8 +13,13 @@ import {DEFAULT_TEAM_MEMORY_LIMITS} from '@threadnote/threadnote/team_memory_ser
 import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
 import {
   makeTeamMemoryRecallGate,
+  TEAM_MEMORY_INDEX_PENDING_GUIDANCE,
   teamMemoryToolHandlerWrapper,
 } from '@threadnote/threadnote/team_memory_server/recall_gate';
+import {
+  CurrentTeamMemoryRequestLogEntry,
+  type TeamMemoryRequestLogEntry,
+} from '@threadnote/threadnote/team_memory_server/request_log';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 
 const ok = (text: string): McpToolResult => ({content: [{type: 'text', text}]});
@@ -140,6 +145,47 @@ effectIt.layer(TestSystemInfoLayer)('team memory recall gate', it => {
       }
       const text = yield* metrics.scrape({recallQueued: 0, recallRunning: 0, sessions: 0});
       expect(text).toContain('threadnote_recall_semantic_fallback_total 2');
+    }),
+  );
+
+  it.effect('a server recall gives server guidance for local CLI advice, and a failed tool is logged as such', () =>
+    Effect.gen(function* () {
+      const wrap = teamMemoryToolHandlerWrapper({
+        deadlineSeconds: 50,
+        metrics: makeTeamMemoryMetrics(),
+        recallGate: yield* makeTeamMemoryRecallGate({concurrency: 1, queue: 1}),
+      });
+      const laptopWarning = {
+        code: 'lexical_index_unavailable',
+        message: 'The lexical memory index has no readable ready snapshot.',
+        remediation: 'Retry after background maintenance, or run `threadnote repair` for explicit maintenance.',
+      };
+      const recalled = yield* wrap(
+        'recall_context',
+        Effect.succeed({
+          content: [
+            {
+              type: 'text',
+              text: 'Local AI recall warning: lexical recall continued. Run threadnote doctor --dry-run.\nMemory: run threadnote doctor after an upgrade.',
+            },
+          ],
+          structuredContent: {results: [], warnings: [laptopWarning]},
+        }),
+      );
+      const text = JSON.stringify(recalled.content);
+      expect(text).not.toContain('--dry-run');
+      expect(text).toContain(TEAM_MEMORY_INDEX_PENDING_GUIDANCE);
+      // A memory line is not a warning, so it stays as it is.
+      expect(text).toContain('Memory: run threadnote doctor after an upgrade.');
+      expect(JSON.stringify(recalled.structuredContent)).not.toContain('threadnote repair');
+
+      const entry: TeamMemoryRequestLogEntry = {requestId: 'failed-call'};
+      yield* Effect.exit(
+        wrap('read_context', Effect.die(new Error('handler defect'))).pipe(
+          Effect.provideService(CurrentTeamMemoryRequestLogEntry, entry),
+        ),
+      );
+      expect(entry).toMatchObject({outcome: 'internal-error', tool: 'read_context'});
     }),
   );
 });

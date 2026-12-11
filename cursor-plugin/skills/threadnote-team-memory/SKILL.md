@@ -40,7 +40,8 @@ workspace.
 ## End of a task
 
 Write a handoff with `remember_context`: `kind: handoff`, `project`, and `topic` set to the handoff scope (the branch
-name or the run ID). Include the task, the decisions, the checks that you did, the blockers, and the next step. Do not
+name or the run ID). Always pass `project` for a handoff: the server cannot find the project from your workspace, so a
+handoff without it has no project, and a later `recall_context` of the project does not find it. Include the task, the decisions, the checks that you did, the blockers, and the next step. Do not
 pass `expectedContentHash` for a handoff: the topic already makes it unique to your branch or run.
 
 ## Code graph
