@@ -29,7 +29,14 @@ const responseFormat = McpInput.literals(['agent', 'dual'], 'Default agent; dual
 // The advertised request: the handler still decodes it, so its refusals and limits stay the single authority.
 const SemanticQueryToolRequest = SemanticAgentQuery.mapFields(fields => ({
   ...fields,
-  operation: McpInput.requiredLiterals([...SemanticAgentReadOperation.literals, 'context']),
+  file: fields.file.annotate({
+    description: 'Source file: absolute, or relative to project when given, else to callerCwd',
+  }),
+  language: fields.language.annotate({description: 'Language id, for example typescript; see semantic_capabilities'}),
+  operation: McpInput.requiredLiterals(
+    [...SemanticAgentReadOperation.literals, 'context'],
+    'Read operation; rename and code-action edits use semantic_change_prepare',
+  ),
   position: Schema.optionalKey(
     Position.annotate({
       description: 'Zero-based LSP position (UTF-16 character); text output cites one-based line:column',

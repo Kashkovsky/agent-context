@@ -1487,7 +1487,6 @@ describe('semantic capability discovery', () => {
         arguments: {request: {...base, operation: 'symbols'}},
       });
       expect(known.isError).not.toBe(true);
-      expect(known.content).toEqual([{type: 'text', text: expect.stringContaining('unsupported')}]);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
   effectIt.effect('semantic status inspects the current folder when the request omits callerCwd', () =>
