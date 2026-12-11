@@ -40,7 +40,7 @@ import {
   startAutomaticModelSetupScheduler,
 } from '../../src/models/setup_lifecycle.js';
 import {withSetupMutationLock} from '../../src/setup/lock.js';
-import {runInstall} from '../../src/lifecycle.js';
+import {repairForcesLexicalRebuild, runInstall} from '../../src/lifecycle.js';
 import {threadnoteUpdateCommandMode} from '../../src/release/auto_update.js';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import * as EffectString from 'effect/String';
@@ -750,4 +750,17 @@ it('treats a model-setup opt-out as a release option while retaining explicit st
   expect(threadnoteUpdateCommandMode({modelSetup: false})).toBe('release');
   expect(threadnoteUpdateCommandMode({modelSetup: false, json: true})).toBe('release');
   expect(threadnoteUpdateCommandMode({modelSetup: false, status: true})).toBe('invalid');
+});
+
+it('repair reuses a ready or canonically stale lexical index and rebuilds any other state', () => {
+  const status = (ready: boolean, reason?: string) => ({
+    documentCount: 7523,
+    ready,
+    ...(ready ? {generation: 'g1'} : {}),
+    ...(reason ? {reason} : {}),
+  });
+  expect(repairForcesLexicalRebuild(status(true))).toBe(false);
+  expect(repairForcesLexicalRebuild(status(false, 'canonical documents changed; run `threadnote repair`'))).toBe(false);
+  expect(repairForcesLexicalRebuild(status(false, 'not built; run `threadnote repair`'))).toBe(true);
+  expect(repairForcesLexicalRebuild(status(false, 'schema mismatch'))).toBe(true);
 });

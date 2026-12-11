@@ -323,6 +323,17 @@ export const verifyRecallIndexMaintenanceReadiness = Effect.fn('lifecycle.verify
   },
 );
 
+/**
+ * Repair reuses a lexical index that is ready or behind only canonical document changes: the incremental
+ * refresh re-indexes just the changed documents. A missing, policy-changed, or unsafe index is rebuilt in full.
+ */
+export function repairForcesLexicalRebuild(status: RecallIndexStatus): boolean {
+  return !(
+    lexicalRefreshDisposition(status) === 'current' ||
+    status.reason === 'canonical documents changed; run `threadnote repair`'
+  );
+}
+
 /** Foreground preparation shared by explicit repair and index rebuild. */
 export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(function* <E, R>(
   config: RuntimeConfig,
@@ -334,14 +345,15 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
   // including a blocked one. Completion is fenced by revision, so a write during the build stays queued.
   const settled = Option.getOrUndefined(yield* readRecallEmbeddingDemand(config).pipe(Effect.option))?.desired;
   const covers = settled !== undefined && settled.manifestPath === config.manifestPath;
-  // Every pass forces a full lexical rebuild until one has published; later passes catch up incrementally.
-  let rebuilt = false;
+  // A reusable lexical index catches up incrementally; any other state forces one full rebuild first.
+  const initialLexical = yield* recallIndexStatus(config, false).pipe(Effect.option);
+  let rebuilt = Option.isSome(initialLexical) && !repairForcesLexicalRebuild(initialLexical.value);
   for (let completedRetries = 0; ; completedRetries += 1) {
     const attempt = yield* Effect.gen(function* () {
       yield* Console.log(
         !rebuilt
           ? 'Preparing lexical recall from canonical documents.'
-          : 'Catching up lexical recall with concurrent memory changes.',
+          : 'Catching up lexical recall with changed canonical documents.',
       );
       const index = yield* Effect.acquireUseRelease(
         startProgress('Rebuilding lexical recall index from canonical documents.'),
