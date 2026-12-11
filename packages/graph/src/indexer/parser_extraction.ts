@@ -73,8 +73,7 @@ export function serializeParserResult(parsed: CodeGraphParserResult): CodeGraphS
  * Retries the build's worker-failure degradations once each, after the parser slots of their window are free.
  * A file whose worker crashes again on a fresh worker keeps its recorded per-file degradation; the build continues.
  * A worker that could not start gets further attempts after a backoff. A worker that still cannot start, or more
- * distinct crashing files than either bound, fail the build (a host that refuses the native TypeScript compiler only
- * degrades TypeScript files):
+ * distinct crashing files than either bound, fail the build:
  * a ready snapshot must not hold files that only the parser infrastructure degraded. Progress events keep the first
  * attempt; the caller corrects its degraded count through `onRecovered`.
  */
@@ -93,7 +92,6 @@ export function parserInfrastructureRetry(options: CodeGraphParserExtractionOpti
   ): Effect.Effect<Observed, unknown> => {
     const reason = observed.result.degraded ? observed.result.degradationReason : undefined;
     if (reason !== 'spawn' && reason !== 'exit') return Effect.succeed(observed);
-    // A refused native compiler degrades only TypeScript files, on every attempt; the build continues without it.
     if (reason === 'spawn' && isNativeTypeScriptAdmissionRefusal(observed.result.startFailure))
       return Effect.succeed(observed);
     return Effect.gen(function* () {
@@ -111,6 +109,8 @@ export function parserInfrastructureRetry(options: CodeGraphParserExtractionOpti
       };
       const key = observed.file.contentHash || observed.file.path;
       if (result.degraded) {
+        if (result.degradationReason === 'spawn' && isNativeTypeScriptAdmissionRefusal(result.startFailure))
+          return retried;
         if (result.degradationReason === 'spawn')
           return yield* CodeGraphIndexOperationError.make({
             message: `Code graph parser workers could not start for ${observed.file.path} (${result.startFailure ?? 'unknown cause'}). ${RETRY_HINT}`,

@@ -1,5 +1,7 @@
 import {Predicate, Schema} from 'effect';
+import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
+import type {NativeTypeScriptRefusal} from './typescript_runtime.js';
 
 const ParserWorkerUnprovenOwner = Schema.Literals([
   'close-timeout',
@@ -44,22 +46,18 @@ export function isTransientParserWorkerStartFailure(startFailure: string): boole
 }
 
 /**
- * The host refused to admit the native TypeScript compiler, for example a macOS kernel that refuses an unsigned
- * compiler image. Every later start refuses it in the same way, so TypeScript files keep their per-file degradation and
- * the other files proceed; it is not a parser infrastructure fault.
+ * The Darwin kernel refused the started native TypeScript compiler image, for example an unsigned compiler on macOS 15.
+ * Every later start is refused in the same way, so a refused start keeps its per-file degradation and the build
+ * continues; it is not a parser infrastructure fault. Asset faults and runtime faults of a started compiler are left out.
  */
-const NATIVE_TYPESCRIPT_ADMISSION_REFUSALS: ReadonlySet<string> = new Set([
-  'native-image-mismatch',
-  'native-code-signature-unavailable',
-  'native-missing-asset',
-  'native-missing-manifest',
-  'native-non-canonical-path',
-  'native-no-reviewed-pin',
-  'native-pin-mismatch',
-  'native-unsafe-asset',
-  'native-group-writable-ancestor',
-]);
+const NATIVE_TYPESCRIPT_ADMISSION_REFUSALS = [
+  'image-mismatch',
+  'code-signature-unavailable',
+] as const satisfies ReadonlyArray<NativeTypeScriptRefusal>;
+const nativeAdmissionRefusals: ReadonlySet<string> = new Set(
+  EffectArray.map(NATIVE_TYPESCRIPT_ADMISSION_REFUSALS, reason => `native-${reason}`),
+);
 
 export function isNativeTypeScriptAdmissionRefusal(startFailure: string | undefined): boolean {
-  return startFailure !== undefined && NATIVE_TYPESCRIPT_ADMISSION_REFUSALS.has(startFailure);
+  return startFailure !== undefined && nativeAdmissionRefusals.has(startFailure);
 }

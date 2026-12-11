@@ -223,9 +223,19 @@ describe('parser infrastructure degradation', () => {
 
     it.effect('keeps a refused native compiler as a per-file degradation without a retry', () =>
       Effect.gen(function* () {
-        const result = yield* index(2, path => (path === 'module_0.py' ? 'spawn-native-refused' : 'ok'));
-        expect(result).toMatchObject({_tag: 'Published', degraded: 1});
+        // A first refusal is not retried; a retry that the compiler image refusal ends keeps its degradation.
+        const result = yield* index(3, (path, attempt) =>
+          path === 'module_0.py'
+            ? 'spawn-native-refused'
+            : path === 'module_1.py' && attempt === 0
+              ? 'spawn'
+              : path === 'module_1.py'
+                ? 'spawn-native-refused'
+                : 'ok',
+        );
+        expect(result).toMatchObject({_tag: 'Published', degraded: 2});
         expect(result.attempts.get('module_0.py')).toBe(1);
+        expect(result.attempts.get('module_1.py')).toBe(2);
       }).pipe(TestClock.withLive),
     );
 
