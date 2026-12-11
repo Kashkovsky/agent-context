@@ -1,7 +1,7 @@
 export const RECALL_LOGICAL_SCOPE_CHANGED_REASON = 'logical scope changed; background lexical maintenance required';
 export const RECALL_INVENTORY_POLICY_CHANGED_REASON =
   'inventory policy changed; background lexical maintenance required';
-export const RECALL_INVENTORY_POLICY_VERSION = '2';
+export const RECALL_INVENTORY_POLICY_VERSION = '3';
 export const recallInventoryPolicyIsCurrent = (metadata: ReadonlyMap<string, string>) =>
   metadata.get('inventory_policy_version') === RECALL_INVENTORY_POLICY_VERSION &&
   metadata.get('inventory_policy_content_generation') === metadata.get('content_generation') &&
