@@ -1275,7 +1275,7 @@ const remember = Command.make(
       'replace-uri',
       'string',
     ),
-    sourceAgentClient: defaultString('source-agent-client', 'Originating agent client name', 'codex'),
+    sourceAgentClient: defaultString('source-agent-client', 'Originating agent client name', 'cli'),
     status: defaultChoice(
       'status',
       ['active', 'archived', 'expired', 'superseded'],
@@ -1502,7 +1502,7 @@ const handoff = Command.make(
       'require-current-code-refs',
       'Fail before writing unless every code reference has exact-current graph evidence',
     ),
-    sourceAgentClient: defaultString('source-agent-client', 'Originating agent client name', 'codex'),
+    sourceAgentClient: defaultString('source-agent-client', 'Originating agent client name', 'cli'),
     task: optionalString('task', 'Current task summary'),
     tests: optionalString('tests', 'Tests or checks run'),
     timestamped: boolean('timestamped', 'Store a historical timestamped handoff'),
