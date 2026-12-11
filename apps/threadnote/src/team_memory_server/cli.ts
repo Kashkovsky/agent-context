@@ -48,7 +48,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   const [
     {
       makeTeamMemoryConfigSource,
-      onboardTeamMemoryShares,
+      makeTeamMemoryOnboarding,
       TEAM_MEMORY_SHARE_ONBOARDING_INTERVAL_MILLISECONDS,
       teamMemoryScope,
       teamMemoryShareReadiness,
@@ -84,29 +84,11 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     yield* Console.error(
       'Team memory bearer token file is missing, empty or unreadable; every MCP and metrics request gets 401 until a valid token appears.',
     );
-  const readiness = Effect.flatMap(configSource.current, config => teamMemoryShareReadiness(runtime, config)).pipe(
-    Effect.provideContext(platform),
-  );
   const metrics = makeTeamMemoryMetrics();
   const writer = yield* makeTeamMemoryWriter({metrics, runtime, shares: []});
-  // Config onboarding: each configured share is served, cloned from its remote when it is not registered yet. The
-  // pass runs again on a schedule, so a share added to the config file needs no restart.
-  const onboard = Effect.flatMap(configSource.current, config => onboardTeamMemoryShares(runtime, config, writer));
-  yield* onboard;
-  yield* Effect.forkScoped(
-    Effect.repeat(
-      onboard.pipe(
-        Effect.catchCause(cause => Effect.logError('Team memory config onboarding failed.', cause)),
-        Effect.delay(TEAM_MEMORY_SHARE_ONBOARDING_INTERVAL_MILLISECONDS),
-      ),
-      Schedule.forever,
-    ),
-  );
-  const startReadiness = yield* Effect.option(readiness);
-  if (startReadiness._tag === 'Some' && startReadiness.value !== undefined)
-    yield* Console.error(
-      `Team memory server is not ready (${startReadiness.value.reason}: ${startReadiness.value.detail}).`,
-    );
+  const readiness = Effect.flatMap(configSource.current, config =>
+    teamMemoryShareReadiness(runtime, config, writer.hasShare),
+  ).pipe(Effect.provideContext(platform));
   const app = yield* makeTeamMemoryHttpApp({
     configSource,
     instructions: TEAM_MEMORY_SERVER_INSTRUCTIONS,
@@ -143,6 +125,19 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     ),
   );
   yield* admin.recordTeamMemoryAdminPort(runtime.agentContextHome, adminPort);
+  // Config onboarding runs after the HTTP routes are up, so health checks answer while shares clone. Each
+  // configured share is served, cloned from its remote when it is not registered yet, in its own fiber. The pass runs
+  // again on a schedule, so a share added to the config file needs no restart; `/readyz` reports a share that is not
+  // served yet.
+  const onboard = yield* makeTeamMemoryOnboarding(runtime, writer);
+  yield* Effect.forkScoped(
+    Effect.repeat(
+      Effect.flatMap(configSource.current, onboard).pipe(
+        Effect.catchCause(cause => Effect.logError('Team memory config onboarding failed.', cause)),
+      ),
+      Schedule.spaced(TEAM_MEMORY_SHARE_ONBOARDING_INTERVAL_MILLISECONDS),
+    ),
+  );
   yield* Console.error(
     `Threadnote team memory admin routes on http://${admin.TEAM_MEMORY_ADMIN_HOST}:${adminPort} (loopback only)`,
   );

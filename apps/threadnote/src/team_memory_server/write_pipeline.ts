@@ -51,7 +51,7 @@ import {
   type PushBackoffSleep,
 } from './push_lane.js';
 import {makeLane, makeLaneReconciler, pendingCommit, type TeamMemoryRetryFailureCause, wakeLane} from './reconcile.js';
-import {makeShareRefreshQueue, type ShareRefreshQueueOptions} from './refresh_queue.js';
+import {makeShareRefreshQueue} from './refresh_queue.js';
 import {routeDurableWrite, shareProjects, type DurableWriteRouteInput} from './routing.js';
 import {
   DEFAULT_SHARE_HEALTH_LIMITS,
@@ -103,13 +103,12 @@ export interface TeamMemoryWriterOptions {
   /** Test hook: the wait of a push backoff. Production sleeps on the clock. */
   readonly backoffSleep?: PushBackoffSleep;
   readonly healthLimits?: ShareHealthLimits;
-  /** The debounce window and the reconcile interval of the share refresh queue. */
-  readonly refresh?: ShareRefreshQueueOptions;
+  /**
+   * Test hook: the debounce window of the share refresh queue. The writer Git integration test sets a window that
+   * never ends, so the refresh that an operator retry queues cannot race the push lane rebase that it checks.
+   */
+  readonly refreshDebounceMilliseconds?: number;
 }
-
-/** What one share refresh did: `unchanged` when HEAD already had the remote branch. */
-export type TeamMemoryRefreshResult = 'followed' | 'not-served' | 'skipped' | 'store-lags' | 'unchanged' | PushFailure;
-type PushFailure = Exclude<TeamMemoryPushResult, 'ok' | 'rejected'>;
 
 export interface TeamMemoryShareStatus {
   readonly share: string;
@@ -759,7 +758,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         );
       yield* Effect.asVoid(Queue.offer(lane.retryNow, undefined));
       yield* wakeLane(lane);
-      yield* refreshes.request(share);
+      yield* refreshes.request(share, {urgent: true});
       return Option.getOrUndefined(EffectArray.findFirst(yield* shareStatuses, status => status.share === share));
     }).pipe(Effect.provideContext(services));
 
@@ -812,9 +811,9 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
   const refreshShare = (share: string) =>
     Effect.gen(function* () {
       const lane = lanes.get(share);
-      if (lane === undefined) return 'not-served' as const;
+      if (lane === undefined) return;
       const branch = lane.branch;
-      if (branch === undefined || lane.permanentFailure !== undefined) return 'skipped' as const;
+      if (branch === undefined || lane.permanentFailure !== undefined) return;
       const integrated = yield* reconciler
         .integrateRemote(lane, branch, {skipWhenContained: true})
         .pipe(Effect.orElseSucceed(() => 'transient' as const));
@@ -824,35 +823,34 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         yield* Effect.logWarning(
           `Team memory share ${share}: the refresh did not integrate the remote (${integrated}).`,
         );
-        return integrated;
+        return;
       }
-      const followed = yield* reconciler.storeFollowsGit(lane);
+      yield* reconciler.storeFollowsGit(lane);
       if (lane.pending.length > 0 || lane.storeSync !== undefined) yield* wakeLane(lane);
-      if (integrated === 'unchanged' && followed) return 'unchanged' as const;
-      return followed ? ('followed' as const) : ('store-lags' as const);
     });
 
   const refreshes = yield* makeShareRefreshQueue(
-    {
-      refresh: refreshShare,
-      remoteChanged: share => {
-        const lane = lanes.get(share);
-        return lane === undefined ? Effect.succeed(false) : reconciler.remoteChanged(lane);
-      },
+    refreshShare,
+    share => {
+      const lane = lanes.get(share);
+      return lane === undefined ? Effect.succeed(false) : reconciler.remoteChanged(lane);
     },
-    options.refresh,
+    options.refreshDebounceMilliseconds,
   );
 
+  /** Shares whose lane is being prepared; a second `addShare` of one of them does nothing. */
+  const starting = new Set<string>();
+
   /**
-   * Serves a share: its lane reads the branch and the store sync state, and its push fiber and refresh fiber start
-   * in the writer scope. A share that the writer serves already is left as it is. A worktree that Git cannot use
-   * makes the share `stuck` with `git-unavailable` until the operator retries it.
+   * Serves a share: its lane reads the branch and the store sync state, and only then is it registered, so no write
+   * reaches it before its store sync marker is read; its push fiber and refresh fiber start in the writer scope. A
+   * share that the writer serves already is left as it is. A worktree that Git cannot use makes the share `stuck` with `git-unavailable` until the operator retries it.
    */
   const addShare = (share: TeamMemoryWriterShare) =>
     Effect.gen(function* () {
-      if (lanes.has(share.id)) return;
+      if (lanes.has(share.id) || starting.has(share.id)) return;
+      starting.add(share.id);
       const lane = yield* makeLane(share, options.runtime.user, locks.forShare(share.id), backoff.initialMilliseconds);
-      lanes.set(share.id, lane);
       yield* reconciler.prepareLane(lane, true).pipe(
         Effect.provideContext(services),
         Effect.catchCause(cause =>
@@ -863,9 +861,16 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
           ),
         ),
       );
+      lanes.set(share.id, lane);
       yield* Effect.forkIn(pushLane.runLane(lane).pipe(Effect.provideContext(services)), scope);
       yield* refreshes.add(share.id);
-    });
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          starting.delete(share.id);
+        }),
+      ),
+    );
 
   for (const share of options.shares) yield* addShare(share);
 
@@ -882,13 +887,20 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
      * network waits out of it.
      */
     lockFor: (share: string): ShareWriteLock | undefined => lanes.get(share)?.lock,
-    /** One refresh of a share at once, without the queue; the queue calls it for each signal. */
-    refreshShare: (share: string): Effect.Effect<TeamMemoryRefreshResult> => refreshShare(share),
     /**
-     * Signals that a share changed in Git, for a publish notification or a webhook: the refresh queue coalesces it.
-     * Returns false when the writer does not serve the share.
+     * Signals that a share changed in Git, for a publish notification or a webhook: the refresh queue coalesces it
+     * and keeps the minimum signal interval. Returns false when the writer does not serve the share.
      */
-    requestRefresh: refreshes.request,
+    requestRefresh: (share: string) => refreshes.request(share),
+    /**
+     * Refreshes only the served shares in `configured`: a share that left the config stops its refreshes, and its
+     * lane stays, so it gets them back when it returns to the config.
+     */
+    retainRefreshes: (configured: ReadonlySet<string>) =>
+      Effect.gen(function* () {
+        for (const share of refreshes.shares()) if (!configured.has(share)) yield* refreshes.remove(share);
+        for (const share of lanes.keys()) if (configured.has(share)) yield* refreshes.add(share);
+      }),
     resolveShareConflict,
     retryShare,
     route,

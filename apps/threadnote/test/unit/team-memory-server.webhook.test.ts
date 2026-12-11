@@ -1,10 +1,10 @@
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Effect} from 'effect';
+import {Effect} from 'effect';
 import {describe, expect, it} from 'vitest';
 import {hmacSha256HexWithTextKey} from '@threadnote/platform/hmac';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {
-  normalizeGitRemote,
+  sharesOfGitHubPush,
   TEAM_MEMORY_GITHUB_WEBHOOK_PATH,
   TEAM_MEMORY_PUBLISH_NOTIFICATION_PATH,
 } from '@threadnote/threadnote/team_memory_server/webhook';
@@ -85,18 +85,32 @@ describe('team memory share refresh routes', () => {
   );
 });
 
-describe('normalizeGitRemote', () => {
-  it('maps the HTTPS, SSH and scp forms of one repository to one name', () => {
-    const names = EffectArray.map(
-      [
-        'https://github.com/Example-Org/team-docs.git',
-        'git@github.com:example-org/team-docs.git',
-        'ssh://git@github.com/example-org/team-docs',
-        'git://github.com/example-org/team-docs.git',
-      ],
-      remote => normalizeGitRemote(remote),
-    );
-    expect(new Set(names)).toEqual(new Set(['github.com/example-org/team-docs']));
-    expect(normalizeGitRemote('/srv/git/team-docs.git')).toBeUndefined();
+describe('sharesOfGitHubPush', () => {
+  it('matches the HTTPS, SSH and scp forms of one repository in either direction, without case', () => {
+    const push = JSON.stringify({
+      repository: {
+        clone_url: 'https://github.com/Example-Org/team-docs.git',
+        git_url: 'git://github.com/Example-Org/team-docs.git',
+        html_url: 'https://github.com/Example-Org/team-docs',
+        ssh_url: 'git@github.com:Example-Org/team-docs.git',
+      },
+    });
+    const shares = [
+      {id: 'https', remote: 'https://github.com/example-org/team-docs'},
+      {id: 'scp', remote: 'git@github.com:example-org/team-docs.git'},
+      {id: 'ssh', remote: 'ssh://git@github.com/example-org/team-docs.git'},
+      {id: 'ssh-port', remote: 'ssh://git@github.com:22/Example-Org/team-docs'},
+      {id: 'other', remote: 'git@github.com:example-org/other-docs.git'},
+      {id: 'local', remote: '/srv/git/team-docs.git'},
+      {id: 'none'},
+    ];
+    expect(sharesOfGitHubPush(push, shares)).toEqual(['https', 'scp', 'ssh', 'ssh-port']);
+    for (const field of ['clone_url', 'git_url', 'html_url', 'ssh_url'] as const) {
+      const one = JSON.stringify({repository: {[field]: JSON.parse(push).repository[field]}});
+      expect(sharesOfGitHubPush(one, [{id: 'ssh', remote: 'ssh://git@github.com/example-org/team-docs.git'}])).toEqual([
+        'ssh',
+      ]);
+    }
+    expect(sharesOfGitHubPush('not json', shares)).toEqual([]);
   });
 });

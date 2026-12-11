@@ -1,4 +1,4 @@
-import {Array as EffectArray, Cause, Clock, Effect, Queue} from 'effect';
+import {Array as EffectArray, Cause, Clock, Effect, Queue, Semaphore} from 'effect';
 import type {TeamMemoryPushResult} from './metrics.js';
 import {classifyPushFailure, type Lane, type LaneDependencies, parseGitSha} from './lane.js';
 import {type LaneReconciler, wakeLane} from './reconcile.js';
@@ -88,7 +88,10 @@ export function makePushLane(dependencies: LaneDependencies, reconciler: LaneRec
         }),
       );
       if (target.sha === undefined) return 'transient' as const;
-      const pushed = yield* git.run(lane.worktree, ['push', 'origin', `${target.sha}:refs/heads/${branch}`]);
+      const pushed = yield* Semaphore.withPermits(
+        lane.network,
+        1,
+      )(git.run(lane.worktree, ['push', 'origin', `${target.sha}:refs/heads/${branch}`]));
       if (pushed.exitCode !== 0) return classifyPushFailure(`${pushed.stderr}\n${pushed.stdout}`);
       // A lost local version that is not recorded yet must not become `pushed`; the store sync records it first.
       if (lane.storeSync?.capture === undefined) yield* markPushedLogged(lane, target.through);

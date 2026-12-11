@@ -3,6 +3,7 @@ import {
   Array as EffectArray,
   Clock,
   Deferred,
+  Duration,
   Effect,
   Fiber,
   FileSystem,
@@ -21,6 +22,7 @@ import {registerMemoryWriteStatusTool} from '@threadnote/threadnote/mcp/server/s
 import {ShareOperationError} from '@threadnote/threadnote/share/core';
 import {writeSharedWorktreeFile} from '@threadnote/threadnote/share/git';
 import {makeTeamMemoryMetrics, type TeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
+import {DEFAULT_REFRESH_DEBOUNCE_MILLISECONDS} from '@threadnote/threadnote/team_memory_server/refresh_queue';
 import {makeTeamMemoryWriteJournal} from '@threadnote/threadnote/team_memory_server/write_journal';
 import {
   classifyPushFailure,
@@ -545,6 +547,32 @@ describe('push retry by class', () => {
         Effect.map(writer.shareStatuses, statuses => statuses[0]?.unpushedCommits === 0),
       );
       expect(git.pushes(worktrees.docs)).toBe(1);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('a refresh fetch waits for a push in flight of the same share, and writes do not', () =>
+    Effect.gen(function* () {
+      const network = yield* Deferred.make<void>();
+      const git = makeScriptedShareGit(() => Effect.as(Deferred.await(network), gitResult()));
+      const {writer, worktrees} = yield* startWriter(git.runner);
+      const fetches = () =>
+        EffectArray.filter(git.calls, call => call.args[0] === 'fetch' && call.worktree === worktrees.docs).length;
+      yield* write(writer, worktrees, 'docs', 'cache');
+      yield* until(
+        'the push in flight',
+        Effect.sync(() => git.pushes(worktrees.docs) === 1),
+      );
+      expect(yield* writer.requestRefresh('docs')).toBe(true);
+      yield* TestClock.adjust(Duration.millis(DEFAULT_REFRESH_DEBOUNCE_MILLISECONDS));
+      for (let attempt = 0; attempt < 20; attempt += 1) yield* TestClock.withLive(Effect.sleep('2 millis'));
+      // Both update the remote-tracking ref, so the fetch waits; a write takes only the share lock and goes on.
+      expect(fetches()).toBe(0);
+      expect(structured(yield* write(writer, worktrees, 'docs', 'runbook')).persistence).toBe('shared-git-committed');
+      yield* Deferred.succeed(network, undefined);
+      yield* until(
+        'the refresh fetch',
+        Effect.sync(() => fetches() === 1),
+      );
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 

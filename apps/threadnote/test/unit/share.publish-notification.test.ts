@@ -1,5 +1,6 @@
 import {it as effectIt} from '@effect/vitest';
 import {Array as EffectArray, Effect, FileSystem, Path} from 'effect';
+import * as FetchHttpClient from 'effect/http/FetchHttpClient';
 import * as HttpClient from 'effect/http/HttpClient';
 import * as HttpClientError from 'effect/http/HttpClientError';
 import type * as HttpClientRequest from 'effect/http/HttpClientRequest';
@@ -10,6 +11,8 @@ import {succeedUndefined} from '@threadnote/platform/optional';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {runSharePublish} from '@threadnote/threadnote/effect/share';
 import {
+  isAllowedSharePublishNotificationEndpoint,
+  notifySharePublished,
   SHARE_PUBLISH_NOTIFY_URL_ENV,
   sendSharePublishNotification,
 } from '@threadnote/threadnote/share/publish_notification';
@@ -54,6 +57,33 @@ const recordingClient = (sent: SentNotification[], answer: number | 'network-err
       return HttpClientResponse.fromWeb(request, new Response(null, {status: answer}));
     }),
   );
+
+/** A plain function as the `fetch` of the fetch client. */
+const asFetch = (fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>): typeof globalThis.fetch =>
+  Object.assign(fetch, {preconnect: globalThis.fetch.preconnect});
+
+/**
+ * A `fetch` that records each request with its redirect mode and answers with `status`, or rejects like a network
+ * error. The publish sends with the fetch client, so tests replace `FetchHttpClient.Fetch`.
+ */
+const recordingFetch = (
+  sent: (SentNotification & {readonly redirect: string | undefined})[],
+  answer: number | 'network-error',
+) =>
+  asFetch((input: RequestInfo | URL, init?: RequestInit) => {
+    const body = init?.body;
+    sent.push({
+      body: body instanceof Uint8Array ? new TextDecoder().decode(body) : typeof body === 'string' ? body : '',
+      contentType: new Headers(init?.headers).get('content-type') ?? undefined,
+      method: init?.method ?? 'GET',
+      redirect: init?.redirect,
+      url: input instanceof Request ? input.url : String(input),
+    });
+    if (answer === 'network-error') return Promise.reject(new Error('connection refused'));
+    return Promise.resolve(
+      new Response(null, {status: answer, ...(answer === 302 ? {headers: {location: 'https://elsewhere.test/'}} : {})}),
+    );
+  });
 
 /** A data home with a personal memory and one writable share whose Git calls are scripted. */
 const makeHome = Effect.gen(function* () {
@@ -141,15 +171,18 @@ describe('share publish notification', () => {
       const fs = yield* FileSystem.FileSystem;
       const home = yield* makeHome;
       vi.stubEnv(SHARE_PUBLISH_NOTIFY_URL_ENV, ENDPOINT);
-      const sent: SentNotification[] = [];
+      const sent: (SentNotification & {readonly redirect: string | undefined})[] = [];
       const pushesAtNotification: number[] = [];
       const pushes = () =>
         EffectArray.filter(vi.mocked(utils.runCommand).mock.calls, ([, args]) => args.includes('push')).length;
-      const client = recordingClient(sent, 'network-error').pipe(
-        HttpClient.tapRequest(() => Effect.sync(() => pushesAtNotification.push(pushes()))),
-      );
-      yield* runSharePublish(home.runtime, SOURCE_URI, {}).pipe(Effect.provideService(HttpClient.HttpClient, client));
-      expect(sent).toEqual([expect.objectContaining({body: '{"share":"default"}'})]);
+      const failing = recordingFetch(sent, 'network-error');
+      const fetch = asFetch((input: RequestInfo | URL, init?: RequestInit) => {
+        pushesAtNotification.push(pushes());
+        return failing(input, init);
+      });
+      yield* runSharePublish(home.runtime, SOURCE_URI, {}).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
+      // Redirects are not followed, so the body never goes to another host.
+      expect(sent).toEqual([expect.objectContaining({body: '{"share":"default"}', redirect: 'manual', url: ENDPOINT})]);
       // The notification came after the push.
       expect(pushesAtNotification).toEqual([1]);
       // The publish result stands: the shared copy exists and the personal source is gone.
@@ -162,11 +195,40 @@ describe('share publish notification', () => {
     Effect.gen(function* () {
       const home = yield* makeHome;
       vi.stubEnv(SHARE_PUBLISH_NOTIFY_URL_ENV, '');
-      const sent: SentNotification[] = [];
+      const sent: (SentNotification & {readonly redirect: string | undefined})[] = [];
       yield* runSharePublish(home.runtime, SOURCE_URI, {}).pipe(
-        Effect.provideService(HttpClient.HttpClient, recordingClient(sent, 202)),
+        Effect.provideService(FetchHttpClient.Fetch, recordingFetch(sent, 202)),
       );
       expect(sent).toEqual([]);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('an endpoint that is not https or loopback http is skipped, and a redirect is a failure', () =>
+    Effect.gen(function* () {
+      expect(isAllowedSharePublishNotificationEndpoint(ENDPOINT)).toBe(true);
+      expect(isAllowedSharePublishNotificationEndpoint('http://127.0.0.1:8080/notifications/share-published')).toBe(
+        true,
+      );
+      expect(isAllowedSharePublishNotificationEndpoint('http://localhost:8080/n')).toBe(true);
+      expect(isAllowedSharePublishNotificationEndpoint('http://[::1]:8080/n')).toBe(true);
+      expect(isAllowedSharePublishNotificationEndpoint('http://team-memory.example.test/n')).toBe(false);
+      expect(isAllowedSharePublishNotificationEndpoint('file:///tmp/n')).toBe(false);
+      expect(isAllowedSharePublishNotificationEndpoint('not a url')).toBe(false);
+
+      const home = yield* makeHome;
+      vi.stubEnv(SHARE_PUBLISH_NOTIFY_URL_ENV, 'http://team-memory.example.test/notifications/share-published');
+      const sent: (SentNotification & {readonly redirect: string | undefined})[] = [];
+      yield* runSharePublish(home.runtime, SOURCE_URI, {}).pipe(
+        Effect.provideService(FetchHttpClient.Fetch, recordingFetch(sent, 202)),
+      );
+      expect(sent).toEqual([]);
+
+      // A redirect answer is a failed notification, without a second request to another host.
+      vi.stubEnv(SHARE_PUBLISH_NOTIFY_URL_ENV, ENDPOINT);
+      yield* notifySharePublished('default').pipe(
+        Effect.provideService(FetchHttpClient.Fetch, recordingFetch(sent, 302)),
+      );
+      expect(sent).toEqual([expect.objectContaining({redirect: 'manual', url: ENDPOINT})]);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

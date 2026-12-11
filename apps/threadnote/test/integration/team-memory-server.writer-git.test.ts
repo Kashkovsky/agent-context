@@ -15,7 +15,6 @@ import {
   makeTeamMemoryRecallGate,
   teamMemoryToolHandlerWrapper,
 } from '@threadnote/threadnote/team_memory_server/recall_gate';
-import type {ShareRefreshQueueOptions} from '@threadnote/threadnote/team_memory_server/refresh_queue';
 import type {ShareHealthLimits} from '@threadnote/threadnote/team_memory_server/share_health';
 import {
   makeDefaultShareGitRunner,
@@ -158,7 +157,7 @@ const startWriter = Effect.fnUntraced(function* (
     readonly batchWindowMilliseconds?: number;
     readonly healthLimits?: ShareHealthLimits;
     readonly metrics?: TeamMemoryMetrics;
-    readonly refresh?: ShareRefreshQueueOptions;
+    readonly refreshDebounceMilliseconds?: number;
   } = {},
 ) {
   const metrics = options.metrics ?? makeTeamMemoryMetrics();
@@ -168,7 +167,9 @@ const startWriter = Effect.fnUntraced(function* (
     git: runner,
     ...(options.healthLimits === undefined ? {} : {healthLimits: options.healthLimits}),
     metrics,
-    ...(options.refresh === undefined ? {} : {refresh: options.refresh}),
+    ...(options.refreshDebounceMilliseconds === undefined
+      ? {}
+      : {refreshDebounceMilliseconds: options.refreshDebounceMilliseconds}),
     runtime: fixture.runtime,
     shares: [{id: SHARE, worktree: fixture.worktree}],
   });
@@ -663,7 +664,7 @@ describe('team memory writer over a local bare Git remote', () => {
         // The retry queues a refresh too; it waits here, so only the push lane rebases and the push count holds.
         const {counter, tool, writer} = yield* startWriter(fixture, {
           batchWindowMilliseconds: 600_000,
-          refresh: {debounceMilliseconds: 600_000},
+          refreshDebounceMilliseconds: 600_000,
         });
         const remoteBefore = yield* remoteCommits(fixture.bare);
         const body = (last: string) => `Line one.\n\nLine two.\n\nLine three.\n\nLine four.\n\n${last}`;

@@ -346,6 +346,8 @@ export interface ShareTeamsFile {
 }
 
 export interface ShareInitOptions {
+  /** Server mode: Git config of the clone, such as transfer speed limits; each entry is `key=value`. */
+  readonly cloneConfig?: readonly string[];
   readonly dryRun?: boolean;
   readonly push?: boolean;
   readonly readOnly?: boolean;

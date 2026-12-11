@@ -18,8 +18,9 @@ import {makeTeamMemoryMetrics, type TeamMemoryMetrics, type TeamMemoryRoute} fro
 import {makeTeamMemoryRecallGate, teamMemoryToolHandlerWrapper, type TeamMemoryRecallGate} from './recall_gate.js';
 import {makeTeamMemorySessions, type TeamMemorySessions} from './sessions.js';
 import {
-  handleGitHubWebhook,
+  githubSignatureMatches,
   publishNotificationShare,
+  sharesOfGitHubPush,
   TEAM_MEMORY_GITHUB_WEBHOOK_PATH,
   TEAM_MEMORY_PUBLISH_NOTIFICATION_MAX_BYTES,
   TEAM_MEMORY_PUBLISH_NOTIFICATION_PATH,
@@ -254,7 +255,11 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
       return json({status: 'accepted'}, 202);
     });
 
-  /** The optional GitHub push webhook; see `handleGitHubWebhook`. A bad signature changes nothing. */
+  /**
+   * The optional GitHub push webhook. Without a configured secret the route does not exist (`404`). A signature that
+   * does not verify gets `401` and signals nothing. A verified `ping` gets `200`; a verified `push` signals the
+   * shares of its repository; any other event is accepted and ignored.
+   */
   const githubWebhook = (
     request: HttpServerRequest.HttpServerRequest,
     requestRefresh: (share: string) => Effect.Effect<boolean>,
@@ -268,15 +273,14 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
       if (request.method !== 'POST') return json({error: 'method-not-allowed'}, 405, {allow: 'POST'});
       const body = yield* bodyBytes(request, options.limits.maxRequestBodyBytes);
       if (body === undefined) return tooLarge;
-      const outcome = handleGitHubWebhook({
-        body,
-        event: request.headers['x-github-event'],
-        secret,
-        shares: (yield* options.configSource.current).shares,
-        signature: request.headers['x-hub-signature-256'],
-      });
-      for (const share of outcome.shares) yield* requestRefresh(share);
-      return json(outcome.body, outcome.status);
+      if (!githubSignatureMatches(secret, body, request.headers['x-hub-signature-256']))
+        return json({error: 'bad-signature'}, 401);
+      const event = request.headers['x-github-event'];
+      if (event === 'ping') return json({status: 'ok'}, 200);
+      if (event !== 'push') return json({status: 'ignored'}, 202);
+      const shares = sharesOfGitHubPush(new TextDecoder().decode(body), (yield* options.configSource.current).shares);
+      for (const share of shares) yield* requestRefresh(share);
+      return json({shares: shares.length, status: 'accepted'}, 202);
     });
 
   const respond = (request: HttpServerRequest.HttpServerRequest, pathname: string) =>

@@ -1,8 +1,10 @@
 import {
   Array as EffectArray,
+  Cause,
   Clock,
   Console,
   Effect,
+  type Fiber,
   FileSystem,
   Option,
   Path,
@@ -260,7 +262,12 @@ export const makeTeamMemoryConfigSource = Effect.fnUntraced(function* (configPat
 });
 
 export type TeamMemoryNotReadyReason =
-  'readiness-check-failed' | 'share-not-registered' | 'share-not-writable' | 'share-root-missing' | 'token-unavailable';
+  | 'readiness-check-failed'
+  | 'share-not-registered'
+  | 'share-not-served'
+  | 'share-not-writable'
+  | 'share-root-missing'
+  | 'token-unavailable';
 
 /** Why the server is not ready. `reason` is a bounded code for `/readyz`; `detail` names paths and goes to stderr only. */
 export interface TeamMemoryNotReady {
@@ -268,10 +275,14 @@ export interface TeamMemoryNotReady {
   readonly reason: TeamMemoryNotReadyReason;
 }
 
-/** Checks that every configured share is registered, writable, and has its local root on disk. */
+/**
+ * Checks that every configured share is registered, writable, has its local root on disk, and, with `served`, that
+ * the writer serves it, which it does once its onboarding finished.
+ */
 export const teamMemoryShareReadiness = Effect.fnUntraced(function* (
   runtime: RuntimeConfig,
   config: TeamMemoryServerConfig,
+  served?: (share: string) => boolean,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const teams = (yield* readTeamsFile(runtime)).teams;
@@ -286,6 +297,8 @@ export const teamMemoryShareReadiness = Effect.fnUntraced(function* (
         detail: `share ${share.id} local root ${team.worktree} is missing`,
         reason: 'share-root-missing',
       } as const;
+    if (served !== undefined && !served(share.id))
+      return {detail: `share ${share.id} is not served yet`, reason: 'share-not-served'} as const;
   }
   return undefined;
 });
@@ -329,45 +342,103 @@ export function teamMemoryScope(
 /** The config onboarding pass runs this often, so a share added to the config file is served without a restart. */
 export const TEAM_MEMORY_SHARE_ONBOARDING_INTERVAL_MILLISECONDS = 15_000;
 
+/** The onboarding of one share, its clone and ingest included, gives up after this; the next pass tries again. */
+export const TEAM_MEMORY_SHARE_ONBOARDING_TIMEOUT_MILLISECONDS = 10 * 60 * 1000;
+
+/**
+ * Git config of a server clone: a transfer slower than 1000 bytes per second for 60 seconds fails, so a stalled
+ * remote cannot hold a share. It stays in the clone, so later fetches and pushes of the writer get it too.
+ */
+const SERVER_CLONE_CONFIG = ['http.lowSpeedLimit=1000', 'http.lowSpeedTime=60'] as const;
+
 /** What config onboarding needs from the writer. */
 export interface TeamMemoryOnboardingTarget {
   readonly hasShare: (share: string) => boolean;
   readonly addShare: (share: {readonly id: string; readonly worktree: string}) => Effect.Effect<void>;
+  readonly retainRefreshes: (configured: ReadonlySet<string>) => Effect.Effect<void>;
 }
 
 /**
- * One config onboarding pass: each configured share that the writer does not serve yet is served. A share that is
- * not in the share registry is cloned from its configured `remote` first, as `threadnote share init` does, without
- * a push; the writer pushes its setup commit with the share backlog. An interrupted clone is recovered when it
- * matches exactly. A share without a remote, a read-only share, or a failed clone is left out and reported by
- * readiness; the next pass tries it again. The command and the tool catalog do not change: tools resolve the shares
- * from the config on each call.
+ * Onboards one configured share that the writer does not serve yet. A share that is not in the share registry is
+ * cloned from its configured `remote` first, as `threadnote share init` does, without a push; the writer pushes its
+ * setup commit with the share backlog. An interrupted clone is recovered when it matches exactly. A store sync marker
+ * is written before the clone and cleared only after the ingest, so an interrupted ingest makes the writer store
+ * follow all of HEAD. A share without a remote, a read-only share, or a failed clone is left out and reported by
+ * readiness; the next pass tries it again.
  */
-export const onboardTeamMemoryShares = Effect.fnUntraced(function* (
+export const onboardTeamMemoryShare = Effect.fnUntraced(function* (
   runtime: RuntimeConfig,
-  config: TeamMemoryServerConfig,
+  share: TeamMemoryShare,
   writer: TeamMemoryOnboardingTarget,
 ) {
-  const {recoverShareInit, runShareInit} = yield* Effect.promise(() => import('../share/admin.js'));
-  for (const share of config.shares) {
-    if (writer.hasShare(share.id)) continue;
-    let team = (yield* readTeamsFile(runtime)).teams[share.id];
-    if (team === undefined && share.remote !== undefined) {
-      const remote = share.remote;
-      const cloned = yield* Effect.gen(function* () {
-        const options = {push: false, setDefault: false, team: share.id};
-        if (!(yield* recoverShareInit(runtime, remote, options))) yield* runShareInit(runtime, remote, options);
-        return true;
-      }).pipe(
-        Effect.catchCause(cause =>
+  let team = (yield* readTeamsFile(runtime)).teams[share.id];
+  if (team === undefined && share.remote !== undefined) {
+    const remote = share.remote;
+    const [{recoverShareInit, runShareInit}, {clearShareOnboarding, markShareOnboarding}] = yield* Effect.promise(() =>
+      Promise.all([import('../share/admin.js'), import('./reconcile.js')]),
+    );
+    const cloned = yield* Effect.gen(function* () {
+      yield* markShareOnboarding(runtime.agentContextHome, share.id);
+      const options = {cloneConfig: SERVER_CLONE_CONFIG, push: false, setDefault: false, team: share.id};
+      if (!(yield* recoverShareInit(runtime, remote, options))) yield* runShareInit(runtime, remote, options);
+      yield* clearShareOnboarding(runtime.agentContextHome, share.id);
+      return true;
+    }).pipe(
+      Effect.catchCauseIf(
+        cause => !Cause.hasInterrupts(cause),
+        cause =>
           Effect.as(Effect.logError(`Team memory share ${share.id}: the clone of its remote failed.`, cause), false),
-        ),
-      );
-      if (!cloned) continue;
-      yield* Console.error(`Team memory share ${share.id} was cloned from its configured remote.`);
-      team = (yield* readTeamsFile(runtime)).teams[share.id];
-    }
-    if (team === undefined || shareTeamAccess(team) !== 'read-write') continue;
-    yield* writer.addShare({id: share.id, worktree: team.worktree});
+      ),
+    );
+    if (!cloned) return;
+    yield* Console.error(`Team memory share ${share.id} was cloned from its configured remote.`);
+    team = (yield* readTeamsFile(runtime)).teams[share.id];
   }
+  if (team === undefined || shareTeamAccess(team) !== 'read-write') return;
+  yield* writer.addShare({id: share.id, worktree: team.worktree});
+});
+
+/**
+ * Config onboarding. Each pass stops the refreshes of shares that left the config and starts the onboarding of each
+ * configured share that the writer does not serve yet, in its own fiber in the caller scope with a time limit, so a
+ * stalled clone never holds another share or the next pass. A share is not routed until its onboarding finishes. A
+ * pass returns the fibers that it started. The command and the tool catalog do not change: tools resolve the shares
+ * from the config on each call.
+ */
+export const makeTeamMemoryOnboarding = Effect.fnUntraced(function* (
+  runtime: RuntimeConfig,
+  writer: TeamMemoryOnboardingTarget,
+) {
+  const scope = yield* Effect.scope;
+  const services = yield* Effect.context<
+    FileSystem.FileSystem | Path.Path | Effect.Services<ReturnType<typeof onboardTeamMemoryShare>>
+  >();
+  const inFlight = new Set<string>();
+  return (config: TeamMemoryServerConfig) =>
+    Effect.gen(function* () {
+      yield* writer.retainRefreshes(new Set(EffectArray.map(config.shares, share => share.id)));
+      const started: Fiber.Fiber<void, unknown>[] = [];
+      for (const share of config.shares) {
+        if (writer.hasShare(share.id) || inFlight.has(share.id)) continue;
+        inFlight.add(share.id);
+        const onboarding = onboardTeamMemoryShare(runtime, share, writer).pipe(
+          Effect.timeoutOrElse({
+            duration: TEAM_MEMORY_SHARE_ONBOARDING_TIMEOUT_MILLISECONDS,
+            orElse: () => Effect.logError(`Team memory share ${share.id}: the onboarding timed out.`),
+          }),
+          Effect.catchCauseIf(
+            cause => !Cause.hasInterrupts(cause),
+            cause => Effect.logError(`Team memory share ${share.id}: the onboarding failed.`, cause),
+          ),
+          Effect.ensuring(
+            Effect.sync(() => {
+              inFlight.delete(share.id);
+            }),
+          ),
+          Effect.provideContext(services),
+        );
+        started.push(yield* Effect.forkIn(onboarding, scope));
+      }
+      return started;
+    });
 });

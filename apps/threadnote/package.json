@@ -382,6 +382,7 @@
     "./team_memory_server/http": "./src/team_memory_server/http.ts",
     "./team_memory_server/metrics": "./src/team_memory_server/metrics.ts",
     "./team_memory_server/recall_gate": "./src/team_memory_server/recall_gate.ts",
+    "./team_memory_server/reconcile": "./src/team_memory_server/reconcile.ts",
     "./team_memory_server/refresh_queue": "./src/team_memory_server/refresh_queue.ts",
     "./team_memory_server/routing": "./src/team_memory_server/routing.ts",
     "./team_memory_server/share_health": "./src/team_memory_server/share_health.ts",

@@ -5,6 +5,7 @@ import {
   FileSystem,
   type Path,
   type Queue,
+  type Semaphore,
   String as EffectString,
 } from 'effect';
 import {canonicalMemoryDocumentContent} from '@threadnote/memory/document';
@@ -136,6 +137,13 @@ export interface Lane {
   /** The share root URI; a memory URI is this root, a slash, and its worktree path. */
   readonly root: string;
   readonly lock: ShareWriteLock;
+  /**
+   * Serializes the network Git commands of the share, `git fetch` and `git push`, which both update
+   * `refs/remotes/origin/<branch>`. It is apart from `lock`, so writes never wait for the network. Lock order: it is a
+   * leaf lock. It is held only around one network Git command, never while `lock` is held, and nothing takes `lock`
+   * while holding it, so the two locks cannot deadlock.
+   */
+  readonly network: Semaphore.Semaphore;
   readonly wake: Queue.Queue<void>;
   /** The operator retry: it ends a backoff wait at once. */
   readonly retryNow: Queue.Queue<void>;

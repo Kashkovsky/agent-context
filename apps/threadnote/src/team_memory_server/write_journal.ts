@@ -198,72 +198,57 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
     );
   });
 
-  const writeLine = (line: typeof JournalLine.Type) =>
+  /** Appends lines with one fsync. */
+  const writeLines = (lines: readonly (typeof JournalLine.Type)[]) =>
     Effect.scoped(
       Effect.gen(function* () {
         const created = !(yield* fs.exists(file));
         // Check the file, not memory: an earlier append may have failed after a partial write.
         const prefix = (yield* endsWithoutNewline) ? '\n' : '';
         const handle = yield* fs.open(file, {flag: 'a', mode: 0o600});
-        yield* handle.writeAll(new TextEncoder().encode(`${prefix}${JSON.stringify(line)}\n`));
+        yield* handle.writeAll(
+          new TextEncoder().encode(
+            `${prefix}${EffectArray.join(
+              EffectArray.map(lines, line => `${JSON.stringify(line)}\n`),
+              '',
+            )}`,
+          ),
+        );
         yield* handle.sync;
         if (created) yield* syncDirectoryBestEffort(fs, directory);
-        apply(line);
+        for (const line of lines) apply(line);
       }),
     );
+  const writeLine = (line: typeof JournalLine.Type) => writeLines([line]);
 
-  const append = (entry: TeamMemoryWriteAppend) =>
+  /**
+   * Appends write records with one fsync; each takes the next sequence in order. The sequence is taken before the
+   * write: after a failed write or fsync the line may still reach the disk, so the sequence is never given to another
+   * record.
+   */
+  const appendRecords = (entries: EffectArray.NonEmptyReadonlyArray<TeamMemoryWriteAppend>) =>
     Semaphore.withPermits(
       lock,
       1,
     )(
       Effect.gen(function* () {
         const at = yield* Clock.currentTimeMillis;
-        // The sequence is taken before the write: after a failed write or fsync the line may still reach the disk,
-        // so the sequence is never given to another record.
-        sequence += 1;
-        const record: TeamMemoryWriteRecord = {type: 'write', sequence, at, ...entry};
-        yield* writeLine(record);
-        return record;
+        const records = EffectArray.map(entries, (entry): TeamMemoryWriteRecord => {
+          sequence += 1;
+          return {type: 'write', sequence, at, ...entry};
+        });
+        yield* writeLines(records);
+        return records;
       }),
     ).pipe(Effect.provideContext(services));
 
-  /**
-   * Appends several write records with one fsync, for the remote changes of one store follow. Each record takes the
-   * next sequence in order.
-   */
+  const append = (entry: TeamMemoryWriteAppend) => Effect.map(appendRecords([entry]), EffectArray.headNonEmpty);
+
+  /** Appends several write records with one fsync, for the remote changes of one store follow. */
   const appendMany = (entries: readonly TeamMemoryWriteAppend[]) =>
-    entries.length === 0
-      ? Effect.succeed([] as readonly TeamMemoryWriteRecord[])
-      : Semaphore.withPermits(
-          lock,
-          1,
-        )(
-          Effect.scoped(
-            Effect.gen(function* () {
-              const at = yield* Clock.currentTimeMillis;
-              const records = EffectArray.map(entries, (entry): TeamMemoryWriteRecord => {
-                sequence += 1;
-                return {type: 'write', sequence, at, ...entry};
-              });
-              const created = !(yield* fs.exists(file));
-              const prefix = (yield* endsWithoutNewline) ? '\n' : '';
-              const handle = yield* fs.open(file, {flag: 'a', mode: 0o600});
-              yield* handle.writeAll(
-                new TextEncoder().encode(
-                  `${prefix}${EffectArray.join(
-                    EffectArray.map(records, record => `${JSON.stringify(record)}\n`),
-                    '',
-                  )}`,
-                ),
-              );
-              yield* handle.sync;
-              if (created) yield* syncDirectoryBestEffort(fs, directory);
-              for (const record of records) apply(record);
-              return records;
-            }),
-          ),
-        ).pipe(Effect.provideContext(services));
+    EffectArray.isReadonlyArrayNonEmpty(entries)
+      ? appendRecords(entries)
+      : Effect.succeed<readonly TeamMemoryWriteRecord[]>([]);
 
   const markPushed = (share: string, through: number) =>
     Semaphore.withPermits(

@@ -4,6 +4,7 @@ import {
   Deferred,
   Duration,
   Effect,
+  Fiber,
   FileSystem,
   Path,
   Predicate,
@@ -15,9 +16,11 @@ import {loadRecallIndexData} from '@threadnote/recall/index';
 import {EffectMcpServerRegistry} from '@threadnote/threadnote/effect/ai/mcp';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {registerTeamMemoryTools} from '@threadnote/threadnote/mcp/server/index';
+import {runShareInit} from '@threadnote/threadnote/share/admin';
 import {
+  DEFAULT_TEAM_MEMORY_LIMITS,
   makeTeamMemoryConfigSource,
-  onboardTeamMemoryShares,
+  makeTeamMemoryOnboarding,
   teamMemoryScope,
 } from '@threadnote/threadnote/team_memory_server/config';
 import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
@@ -26,8 +29,14 @@ import {
   teamMemoryToolHandlerWrapper,
 } from '@threadnote/threadnote/team_memory_server/recall_gate';
 import {
+  markShareOnboarding,
+  TEAM_MEMORY_STORE_SYNC_PATH,
+  TEAM_MEMORY_UNRESOLVED_REMOTE_PATH,
+} from '@threadnote/threadnote/team_memory_server/reconcile';
+import {
   DEFAULT_RECONCILE_INTERVAL_MILLISECONDS,
   DEFAULT_REFRESH_DEBOUNCE_MILLISECONDS,
+  MIN_SIGNAL_REFRESH_INTERVAL_MILLISECONDS,
 } from '@threadnote/threadnote/team_memory_server/refresh_queue';
 import {makeTeamMemoryWriter} from '@threadnote/threadnote/team_memory_server/write_pipeline';
 import {runCommand} from '@threadnote/threadnote/utils';
@@ -41,13 +50,20 @@ import {
 
 const USER = 'refresh-user';
 
-/** A data home with one empty share worktree; Git is scripted. */
-const startScriptedWriter = Effect.fnUntraced(function* (git: ReturnType<typeof makeScriptedShareGit>) {
+/**
+ * A data home with one empty share worktree; Git is scripted. `prepare` runs on the data home before the writer
+ * starts.
+ */
+const startScriptedWriter = Effect.fnUntraced(function* (
+  git: ReturnType<typeof makeScriptedShareGit>,
+  prepare: (home: string) => Effect.Effect<void, unknown, FileSystem.FileSystem | Path.Path> = () => Effect.void,
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const home = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-refresh-'});
   const worktree = path.join(home, 'shared', 'docs');
   yield* fs.makeDirectory(path.join(worktree, 'durable', 'projects'), {recursive: true});
+  yield* prepare(home);
   return yield* makeTeamMemoryWriter({
     batchWindowMilliseconds: 0,
     git: git.runner,
@@ -102,11 +118,23 @@ describe('team memory share refresh queue', () => {
         expect(fetchesOf(git)).toBe(1);
         yield* Deferred.succeed(hold, undefined);
         yield* settle;
+        // The notification route needs no token, so a flood refreshes a share at most once per minimum interval.
         yield* TestClock.adjust(Duration.millis(DEFAULT_REFRESH_DEBOUNCE_MILLISECONDS));
+        yield* settle;
+        expect(fetchesOf(git)).toBe(1);
+        yield* TestClock.adjust(Duration.millis(MIN_SIGNAL_REFRESH_INTERVAL_MILLISECONDS));
         yield* until('the pending fetch', () => fetchesOf(git) === 2);
-        yield* TestClock.adjust(Duration.millis(5 * DEFAULT_REFRESH_DEBOUNCE_MILLISECONDS));
+        for (let index = 0; index < 50; index += 1) {
+          yield* writer.requestRefresh('docs');
+          yield* TestClock.adjust(Duration.millis(500));
+        }
         yield* settle;
         expect(fetchesOf(git)).toBe(2);
+        yield* TestClock.adjust(Duration.millis(MIN_SIGNAL_REFRESH_INTERVAL_MILLISECONDS));
+        yield* until('the third fetch', () => fetchesOf(git) === 3);
+        yield* TestClock.adjust(Duration.millis(MIN_SIGNAL_REFRESH_INTERVAL_MILLISECONDS));
+        yield* settle;
+        expect(fetchesOf(git)).toBe(3);
         // A share that the writer does not serve is not queued.
         expect(yield* writer.requestRefresh('unknown')).toBe(false);
       }).pipe(provideTestLayer(ApplicationLayer)),
@@ -147,6 +175,100 @@ describe('team memory share refresh queue', () => {
       yield* TestClock.adjust(Duration.millis(DEFAULT_REFRESH_DEBOUNCE_MILLISECONDS));
       yield* until('the refresh fetch', () => fetchesOf(git) === 1);
     }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('an operator retry does not wait for the minimum signal interval', () =>
+    Effect.gen(function* () {
+      const git = makeScriptedShareGit(() => Effect.succeed(gitResult()));
+      const writer = yield* startScriptedWriter(git);
+      yield* writer.requestRefresh('docs');
+      yield* TestClock.adjust(Duration.millis(DEFAULT_REFRESH_DEBOUNCE_MILLISECONDS));
+      yield* until('the first fetch', () => fetchesOf(git) === 1);
+      yield* writer.requestRefresh('docs');
+      yield* settle;
+      yield* writer.retryShare('docs');
+      yield* TestClock.adjust(Duration.millis(DEFAULT_REFRESH_DEBOUNCE_MILLISECONDS));
+      yield* until('the retry fetch', () => fetchesOf(git) === 2);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('a share that left the config takes no signal and runs no reconcile check', () =>
+    Effect.gen(function* () {
+      const git = makeScriptedShareGit(() => Effect.succeed(gitResult()));
+      const writer = yield* startScriptedWriter(git);
+      const checks = () => EffectArray.filter(git.calls, call => call.args[0] === 'ls-remote').length;
+      yield* writer.retainRefreshes(new Set());
+      expect(yield* writer.requestRefresh('docs')).toBe(false);
+      yield* TestClock.adjust(Duration.millis(2 * DEFAULT_RECONCILE_INTERVAL_MILLISECONDS));
+      yield* settle;
+      expect(checks()).toBe(0);
+      expect(fetchesOf(git)).toBe(0);
+      // Back in the config, the share refreshes again.
+      yield* writer.retainRefreshes(new Set(['docs']));
+      expect(yield* writer.requestRefresh('docs')).toBe(true);
+      yield* TestClock.adjust(Duration.millis(DEFAULT_REFRESH_DEBOUNCE_MILLISECONDS));
+      yield* until('the fetch', () => fetchesOf(git) === 1);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('a share is not served until its lane read its store sync state', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const hold = yield* Deferred.make<void>();
+      const git = makeScriptedShareGit(
+        () => Effect.succeed(gitResult()),
+        call =>
+          call.args[0] === 'rev-parse' &&
+          call.args[1] === '--abbrev-ref' &&
+          EffectString.endsWith('mobile')(call.worktree)
+            ? Effect.andThen(Deferred.await(hold), Effect.succeed(gitResult('main\n')))
+            : undefined,
+      );
+      const writer = yield* startScriptedWriter(git);
+      const worktree = path.join(yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-lane-'}), 'mobile');
+      yield* fs.makeDirectory(worktree, {recursive: true});
+      const adding = yield* Effect.forkChild(writer.addShare({id: 'mobile', worktree}));
+      yield* until('the lane preparation', () =>
+        EffectArray.some(git.calls, call => EffectString.endsWith('mobile')(call.worktree)),
+      );
+      expect(writer.hasShare('mobile')).toBe(false);
+      expect(writer.lockFor('mobile')).toBeUndefined();
+      expect(yield* writer.requestRefresh('mobile')).toBe(false);
+      yield* Deferred.succeed(hold, undefined);
+      yield* Fiber.join(adding);
+      expect(writer.hasShare('mobile')).toBe(true);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect(
+    'a corrupt unresolved remote file makes the store follow all of HEAD over a marker with a start',
+    () =>
+      Effect.gen(function* () {
+        const git = makeScriptedShareGit(() => Effect.succeed(gitResult()));
+        yield* startScriptedWriter(git, home =>
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const markers = path.join(home, ...TEAM_MEMORY_STORE_SYNC_PATH);
+            const unresolved = path.join(home, ...TEAM_MEMORY_UNRESOLVED_REMOTE_PATH);
+            yield* fs.makeDirectory(markers, {recursive: true});
+            yield* fs.makeDirectory(unresolved, {recursive: true});
+            yield* fs.writeFileString(
+              path.join(markers, 'docs.json'),
+              JSON.stringify({from: scriptedSha(9), since: 1}),
+            );
+            yield* fs.writeFileString(path.join(unresolved, 'docs.json'), '{not json');
+          }),
+        );
+        // A full follow lists every owned memory path instead of the changes since the marker start.
+        expect(
+          EffectArray.some(git.calls, call => call.args[0] === 'ls-files' && call.args.includes('durable/projects')),
+        ).toBe(true);
+        expect(EffectArray.some(git.calls, call => call.args[0] === 'diff' && call.args.includes(scriptedSha(9)))).toBe(
+          false,
+        );
+      }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });
 
@@ -214,11 +336,13 @@ describe('team memory config onboarding', () => {
         // from the config on each call, so the catalog never changes.
         const metrics = makeTeamMemoryMetrics();
         const writer = yield* makeTeamMemoryWriter({batchWindowMilliseconds: 0, metrics, runtime, shares: []});
-        const onboard = Effect.flatMap(configSource.current, config =>
-          onboardTeamMemoryShares(runtime, config, writer),
-        );
+        const pass = yield* makeTeamMemoryOnboarding(runtime, writer);
+        const onboard = Effect.flatMap(Effect.flatMap(configSource.current, pass), Fiber.joinAll);
+        const marker = (share: string) => path.join(home, ...TEAM_MEMORY_STORE_SYNC_PATH, `${share}.json`);
         yield* onboard;
         expect(writer.hasShare('docs')).toBe(true);
+        // A finished ingest clears the onboarding marker, so the store does not follow all of HEAD again.
+        expect(yield* fs.exists(marker('docs'))).toBe(false);
         const registry = new EffectMcpServerRegistry(
           teamMemoryToolHandlerWrapper({
             deadlineSeconds: 50,
@@ -295,5 +419,67 @@ describe('team memory config onboarding', () => {
         expect(JSON.stringify(yield* registry.invokeTool('read_context', {uri}))).toContain('every Friday at nine');
       }).pipe(provideTestLayer(ApplicationLayer)),
     180_000,
+  );
+
+  effectIt.live(
+    'an onboarding interrupted after the share was registered makes the store follow all of HEAD on the next pass',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-onboarding-crash-'});
+        const mobile = yield* makeBareRemote(
+          root,
+          'mobile',
+          'MEMORY\nkind: durable\nstatus: active\nproject: mobile-app\ntopic: release-train\nmemory_id: tn_mobile_release_train\n\nThe mobile release train leaves every Thursday at noon.\n',
+        );
+        const home = path.join(root, 'home');
+        yield* fs.makeDirectory(home, {recursive: true});
+        const runtime = {
+          account: 'local',
+          agentContextHome: home,
+          agentId: 'threadnote',
+          manifestPath: path.join(home, 'seed-manifest.yaml'),
+          user: USER,
+        };
+        // The last run wrote the marker and registered the share, and the ingest never finished.
+        yield* markShareOnboarding(home, 'mobile');
+        yield* runShareInit(runtime, mobile, {push: false, setDefault: false, team: 'mobile'});
+        const stored = path.join(
+          home,
+          'data',
+          'local',
+          'user',
+          USER,
+          'memories',
+          'shared',
+          'mobile',
+          'durable',
+          'projects',
+          'mobile-app',
+          'release-train.md',
+        );
+        expect(yield* fs.exists(stored)).toBe(true);
+        yield* fs.remove(stored);
+
+        const writer = yield* makeTeamMemoryWriter({
+          batchWindowMilliseconds: 0,
+          metrics: makeTeamMemoryMetrics(),
+          runtime,
+          shares: [],
+        });
+        const pass = yield* makeTeamMemoryOnboarding(runtime, writer);
+        yield* Fiber.joinAll(
+          yield* pass({
+            bearerTokenFile: 'token',
+            limits: DEFAULT_TEAM_MEMORY_LIMITS,
+            shares: [{id: 'mobile', remote: mobile}],
+          }),
+        );
+        expect(writer.hasShare('mobile')).toBe(true);
+        expect(yield* fs.readFileString(stored)).toContain('every Thursday at noon');
+        expect(yield* fs.exists(path.join(home, ...TEAM_MEMORY_STORE_SYNC_PATH, 'mobile.json'))).toBe(false);
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    120_000,
   );
 });

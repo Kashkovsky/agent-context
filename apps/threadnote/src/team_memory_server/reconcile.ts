@@ -8,6 +8,7 @@ import {
   Path,
   Queue,
   Schema,
+  Semaphore,
   String as EffectString,
 } from 'effect';
 import {parseMemoryDocument} from '@threadnote/memory/document';
@@ -42,6 +43,31 @@ export const TEAM_MEMORY_STORE_SYNC_PATH = ['threadnote', 'team-memory', 'store-
 
 /** The remote files that the store refuses for good, one file per share; see `Lane.unresolvedRemote`. */
 export const TEAM_MEMORY_UNRESOLVED_REMOTE_PATH = ['threadnote', 'team-memory', 'unresolved-remote'] as const;
+
+/** The store sync marker file of a share in a writer data home. */
+const storeSyncMarkerFile = (path: Path.Path, home: string, share: string) =>
+  path.join(home, ...TEAM_MEMORY_STORE_SYNC_PATH, `${encodeURIComponent(share)}.json`);
+
+/**
+ * Config onboarding: before the writer clones a share and fills the native store from it, a store sync marker
+ * without a start says that the store may lag all of HEAD. Only a finished ingest clears it, so a crash or a failed
+ * ingest leaves it, and the next `prepareLane` makes the store follow every owned memory path of HEAD.
+ */
+export const markShareOnboarding = Effect.fnUntraced(function* (home: string, share: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const file = storeSyncMarkerFile(path, home, share);
+  yield* writeJsonFileDurably(fs, path.dirname(file), file, {since: yield* Clock.currentTimeMillis});
+});
+
+/** Clears the onboarding marker of a share after its ingest finished; the writer does not serve the share yet. */
+export const clearShareOnboarding = Effect.fnUntraced(function* (home: string, share: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const file = storeSyncMarkerFile(path, home, share);
+  yield* fs.remove(file, {force: true});
+  yield* syncDirectoryBestEffort(fs, path.dirname(file));
+});
 
 const StoreSyncFile = Schema.Struct({
   from: Schema.optionalKey(Schema.String),
@@ -122,7 +148,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
   const path = yield* Path.Path;
   const storeLocation = {account: runtime.account, home: runtime.agentContextHome, user: runtime.user};
   const markerDirectory = path.join(runtime.agentContextHome, ...TEAM_MEMORY_STORE_SYNC_PATH);
-  const markerFile = (lane: Lane) => path.join(markerDirectory, `${encodeURIComponent(lane.share)}.json`);
+  const markerFile = (lane: Lane) => storeSyncMarkerFile(path, runtime.agentContextHome, lane.share);
   const unresolvedDirectory = path.join(runtime.agentContextHome, ...TEAM_MEMORY_UNRESOLVED_REMOTE_PATH);
   const unresolvedFile = (lane: Lane) => path.join(unresolvedDirectory, `${encodeURIComponent(lane.share)}.json`);
 
@@ -644,7 +670,10 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
   const integrateRemote = (lane: Lane, branch: string, options: {readonly skipWhenContained?: boolean} = {}) =>
     Effect.gen(function* () {
       const upstream = `origin/${branch}`;
-      const fetched = yield* git.run(lane.worktree, ['fetch', 'origin', branch]);
+      const fetched = yield* Semaphore.withPermits(
+        lane.network,
+        1,
+      )(git.run(lane.worktree, ['fetch', 'origin', branch]));
       if (fetched.exitCode !== 0) {
         const failure = classifyPushFailure(`${fetched.stderr}\n${fetched.stdout}`);
         return failure === 'rejected' ? ('transient' as const) : failure;
@@ -727,8 +756,13 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
             lane.storeSync = yield* readMarker(lane);
             const unresolved = yield* readUnresolvedRemote(lane);
             lane.unresolvedRemote = unresolved.files;
-            if (unresolved.corrupt && lane.storeSync === undefined)
-              yield* setMarker(lane, {capture: undefined, from: undefined, since: yield* Clock.currentTimeMillis});
+            // A lost list forces a full follow, also over a marker with a start, which would follow only its range.
+            if (unresolved.corrupt && (lane.storeSync === undefined || lane.storeSync.from !== undefined))
+              yield* setMarker(lane, {
+                capture: lane.storeSync?.capture,
+                from: undefined,
+                since: lane.storeSync?.since ?? (yield* Clock.currentTimeMillis),
+              });
           }
           let branch = yield* readBranch;
           if (branch === 'HEAD') {
@@ -826,6 +860,7 @@ export const makeLane = Effect.fnUntraced(function* (
     branch: undefined,
     lastPush: undefined,
     lock,
+    network: yield* Semaphore.make(1),
     pending: [],
     permanentFailure: undefined,
     recovering: false,

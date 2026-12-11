@@ -112,6 +112,7 @@ export const runShareInit = Effect.fn('share.runShareInit')(function* (
     'clone',
     '-c',
     'core.symlinks=false',
+    ...EffectArray.flatMap(options.cloneConfig ?? [], entry => ['-c', entry]),
     `--separate-git-dir=${gitdir}`,
     '--',
     remoteUrl,
