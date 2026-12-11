@@ -137,7 +137,7 @@ export const readNavigationEvidence = Effect.fn('navigation.readEvidence')(funct
   const status = yield* withinReadDeadline(baseDeadline, readStatus);
   const ready = status.readySnapshot;
   if (ready === undefined) return unavailable('navigation-graph-ready-snapshot-missing');
-  const graphDeadline = contextBriefGraphQueryDeadline(baseDeadline, deadline, ready.symbolCount);
+  const graphDeadline = navigationGraphDeadline(baseDeadline, deadline, {readySymbolCount: ready.symbolCount});
   return yield* withinReadDeadline(graphDeadline, readReady(config, request, graphDeadline, status, ready));
 });
 

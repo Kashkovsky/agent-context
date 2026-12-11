@@ -1,10 +1,14 @@
 import {describe, expect, it} from 'vitest';
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Effect, Option, String as EffectString} from 'effect';
+import {Array as EffectArray, Clock, Duration, Effect, Option, String as EffectString} from 'effect';
 import {TestClock} from 'effect/testing';
 import {observationKey, type Observation} from '@threadnote/semantic/contracts';
 import {makeReadDeadline, readDeadlineRemaining} from '@threadnote/platform/read_deadline';
 import {navigationGraphDeadline} from '@threadnote/context/navigation/read';
+import {
+  NAVIGATION_SEMANTIC_MILLISECONDS,
+  NAVIGATION_SEMANTIC_MINIMUM_MILLISECONDS,
+} from '@threadnote/context/navigation/lane';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {assembleNavigationAnswer} from '@threadnote/context/navigation/assemble';
 import {navigationSourceId, type NavigationInput, type NavigationScope} from '@threadnote/context/navigation/model';
@@ -15,7 +19,12 @@ import {
   type SemanticNavigationQuery,
 } from '../../src/context_brief/navigation_evidence.js';
 import {navigationMemoryDeadline} from '../../src/context_brief/navigation_memory.js';
-import {nativeReadRemaining} from '../../src/context_brief/native_read_boundary.js';
+import {
+  nativeBaseRemaining,
+  nativeReadRemaining,
+  type ContextBriefNativeReadRequest,
+} from '../../src/context_brief/native_read_boundary.js';
+import {nativeReadWorkerDeadlines} from '../../src/context_brief/native_read_worker.js';
 
 const worktreeUri = 'file:///fixture/worktree';
 /**
@@ -481,35 +490,72 @@ describe('navigation read deadlines', () => {
   effectIt.effect('leaves a ready semantic step its share before the effective deadline', () =>
     Effect.gen(function* () {
       const [base, maximum] = yield* deadlines;
-      // About 930k symbols earn about 9.15 s.
       const large = navigationGraphDeadline(base, maximum, {readySymbolCount: 930_720});
-      const at = (elapsed: number, ready: boolean) =>
-        TestClock.adjust(elapsed).pipe(
+      expect(large.expiresAtNanos > base.expiresAtNanos).toBe(true);
+      /** Memory's own time when `left` milliseconds remain before the effective deadline. */
+      const at = (left: number, ready: boolean) =>
+        Clock.monotonicTimeNanos.pipe(
+          Effect.flatMap(now =>
+            TestClock.adjust(Duration.nanos(large.expiresAtNanos - now - BigInt(left) * 1_000_000n)),
+          ),
           Effect.andThen(navigationMemoryDeadline(large, ready)),
           Effect.flatMap(memory => readDeadlineRemaining(memory)),
         );
-      // At 6 s memory keeps its 750 ms cap: 1.5 s for semantic and the parent reserve still fit after it.
-      expect(yield* at(6000, true)).toBe(750);
-      // At 7 s memory ends 1.5 s plus the 150 ms parent reserve before the deadline.
-      expect(yield* at(1000, true)).toBe(503);
-      expect(yield* at(0, false)).toBe(750);
-      // Less than the full share: memory yields all of it while the 500 ms minimum still fits.
-      expect(yield* at(1000, true)).toBe(0);
-      // Too little for semantic at all: memory keeps its own cap inside the reply reserve.
-      expect(yield* at(553, true)).toBe(350);
+      const parentReserve = 150;
+      // Room for memory's 750 ms cap, the parent reserve and the full semantic share.
+      expect(yield* at(3000, true)).toBe(750);
+      // Less room: memory ends the parent reserve and the full semantic share before the deadline.
+      expect(yield* at(2000, true)).toBe(2000 - parentReserve - NAVIGATION_SEMANTIC_MILLISECONDS);
+      expect(yield* at(2000, false)).toBe(750);
+      // Less than the full share: memory yields all of it while the semantic minimum still fits.
+      expect(yield* at(NAVIGATION_SEMANTIC_MINIMUM_MILLISECONDS + parentReserve, true)).toBe(0);
+      // Too little for semantic at all: memory keeps its own cap inside the 250 ms reply reserve.
+      expect(yield* at(600, true)).toBe(350);
     }),
   );
 
   effectIt.effect('takes the cleanup reserve only from the outer worker deadline, not from the base', () =>
     Effect.gen(function* () {
       const [base, maximum] = yield* deadlines;
-      const navigate = yield* nativeReadRemaining(maximum, base);
-      expect(navigate.remainingMilliseconds).toBe(13_900);
-      expect(navigate.baseRemainingMilliseconds).toBe(5000);
+      const outer = yield* nativeReadRemaining(maximum);
+      expect(outer.remainingMilliseconds).toBe(13_900);
+      expect(outer.dispatchedAt).toBe(yield* Clock.currentTimeMillis);
+      // Only the 250 ms reply reserve comes off the base, so a small-graph reply arrives before the parent's base.
+      expect(yield* nativeBaseRemaining(base, outer)).toBe(4750);
       // The base never outlives the outer worker deadline.
-      const short = yield* nativeReadRemaining(yield* makeReadDeadline(5500), base);
-      expect(short.baseRemainingMilliseconds).toBe(4400);
-      expect((yield* nativeReadRemaining(maximum, undefined)).baseRemainingMilliseconds).toBeUndefined();
+      const short = yield* nativeReadRemaining(yield* makeReadDeadline(5500));
+      expect(yield* nativeBaseRemaining(base, short)).toBe(4400);
+    }),
+  );
+
+  effectIt.effect('starts the worker deadlines at the parent dispatch, not at worker start', () =>
+    Effect.gen(function* () {
+      const request = (dispatchedAt: number): ContextBriefNativeReadRequest => ({
+        protocol: 1,
+        config: {account: 'local', agentContextHome: '/home', agentId: 'fixture', manifestPath: '/m.yaml', user: 'u'},
+        operation: 'navigation',
+        request: {
+          scope: {kind: 'repository', callerCwd: '/fixture'},
+          task: 'task',
+          codeRefs: [],
+          maximumEstimatedTokens: 1250,
+        },
+        remainingMilliseconds: 13_900,
+        baseRemainingMilliseconds: 4750,
+        dispatchedAt,
+      });
+      const remaining = (deadlines: Effect.Success<ReturnType<typeof nativeReadWorkerDeadlines>>) =>
+        Effect.all([
+          readDeadlineRemaining(deadlines.deadline),
+          readDeadlineRemaining(deadlines.baseDeadline ?? deadlines.deadline),
+        ]);
+      const dispatchedAt = yield* Clock.currentTimeMillis;
+      // A cold worker starts and reads its request 2 s after the parent dispatched it.
+      yield* TestClock.adjust('2 seconds');
+      expect(yield* remaining(yield* nativeReadWorkerDeadlines(request(dispatchedAt)))).toEqual([11_900, 2750]);
+      // A dispatch time later than the worker clock counts as no elapsed time.
+      const ahead = request((yield* Clock.currentTimeMillis) + 500);
+      expect(yield* remaining(yield* nativeReadWorkerDeadlines(ahead))).toEqual([13_900, 4750]);
     }),
   );
 });

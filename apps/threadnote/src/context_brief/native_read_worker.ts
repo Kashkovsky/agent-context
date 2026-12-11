@@ -1,4 +1,4 @@
-import {Array as EffectArray, Cause, Effect, Option, Schema, Stdio, Stream} from 'effect';
+import {Array as EffectArray, Cause, Clock, Effect, Option, Schema, Stdio, Stream} from 'effect';
 import * as EffectString from 'effect/String';
 import {
   CommandCleanupUnconfirmed,
@@ -118,18 +118,30 @@ export function nativeContextReadCommands(
   });
 }
 
+/**
+ * The worker's deadlines start when the parent dispatched the request, not when this worker started: the time spent
+ * to start the worker and read stdin is already gone from the parent's deadlines. A clock that reads earlier than the
+ * dispatch counts as no elapsed time.
+ */
+export const nativeReadWorkerDeadlines = Effect.fn('contextBrief.nativeReadWorkerDeadlines')(function* (
+  request: ContextBriefNativeReadRequest,
+) {
+  const elapsed =
+    request.dispatchedAt === undefined ? 0 : Math.max(0, (yield* Clock.currentTimeMillis) - request.dispatchedAt);
+  const base =
+    request.operation === 'navigation' || request.operation === 'graph' ? request.baseRemainingMilliseconds : undefined;
+  return {
+    deadline: yield* makeReadDeadline(request.remainingMilliseconds - elapsed),
+    baseDeadline: base === undefined ? undefined : yield* makeReadDeadline(base - elapsed),
+  };
+});
+
 export const serveContextBriefNativeRead = Effect.fn('contextBrief.serveNativeRead')(function* (
   request: ContextBriefNativeReadRequest,
   progress?: Pick<ContextBriefGraphReadBudget, 'onStatusObserved' | 'onScopedReadyEvidence'>,
 ) {
-  const deadline = yield* makeReadDeadline(request.remainingMilliseconds);
-  const baseDeadline =
-    request.operation === 'navigation'
-      ? yield* makeReadDeadline(request.baseRemainingMilliseconds)
-      : request.operation === 'graph' && request.baseRemainingMilliseconds !== undefined
-        ? yield* makeReadDeadline(request.baseRemainingMilliseconds)
-        : undefined;
-  const budget = {
+  const {deadline, baseDeadline} = yield* nativeReadWorkerDeadlines(request);
+  const budget: ContextBriefGraphReadBudget = {
     remaining: request.operation === 'graph' ? request.counters.remaining : 0,
     primaryRemaining: request.operation === 'graph' ? request.counters.primaryRemaining : 0,
     deadline,
@@ -181,6 +193,7 @@ export const serveContextBriefNativeRead = Effect.fn('contextBrief.serveNativeRe
           operation: request.operation,
           value,
           counters: {remaining: budget.remaining, primaryRemaining: budget.primaryRemaining},
+          ...(budget.readySymbolCount === undefined ? {} : {readySymbolCount: budget.readySymbolCount}),
           ...(request.semantic === undefined ? {} : {semantic}),
         };
       }

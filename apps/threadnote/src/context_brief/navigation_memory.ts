@@ -83,13 +83,10 @@ export const navigationMemoryDeadline = Effect.fn('navigation.memoryDeadline')(f
 ) {
   const remaining = yield* readDeadlineRemaining(graphDeadline);
   const afterSemantic = (share: number) => remaining - PARENT_RESERVE_MILLISECONDS - share;
-  const semanticYield = !semanticReady
-    ? NAVIGATION_MEMORY_MILLISECONDS
-    : afterSemantic(NAVIGATION_SEMANTIC_MILLISECONDS) > 0
-      ? afterSemantic(NAVIGATION_SEMANTIC_MILLISECONDS)
-      : afterSemantic(NAVIGATION_SEMANTIC_MINIMUM_MILLISECONDS) >= 0
-        ? 0
-        : NAVIGATION_MEMORY_MILLISECONDS;
+  const semanticYield =
+    semanticReady && afterSemantic(NAVIGATION_SEMANTIC_MINIMUM_MILLISECONDS) >= 0
+      ? Math.max(0, afterSemantic(NAVIGATION_SEMANTIC_MILLISECONDS))
+      : Infinity;
   return yield* makeReadDeadline(
     Math.min(NAVIGATION_MEMORY_MILLISECONDS, semanticYield, remaining - REPLY_RESERVE_MILLISECONDS),
   );

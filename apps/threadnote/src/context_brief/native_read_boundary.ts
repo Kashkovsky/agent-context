@@ -1,6 +1,7 @@
 import {
   Array as EffectArray,
   Cause,
+  Clock,
   Context,
   Deferred,
   Effect,
@@ -63,6 +64,8 @@ import {CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS} from '@threadnote/context/compi
 export const CONTEXT_BRIEF_NATIVE_READ_INPUT_BYTES = 2 * 1024 * 1024;
 export const CONTEXT_BRIEF_NATIVE_READ_OUTPUT_BYTES = 2 * 1024 * 1024;
 const CLEANUP_AND_DECODE_RESERVE_MILLISECONDS = 1_100;
+/** The worker's base deadline ends this long before the parent's, so its reply is transferred and decoded in time. */
+const BASE_REPLY_RESERVE_MILLISECONDS = 250;
 /** An unused prestarted worker stops after this; its request deadline, not this, bounds a request. */
 const PRESTARTED_WORKER_IDLE_MILLISECONDS = 30_000;
 /** The graph status and attach reads completed. */
@@ -280,6 +283,11 @@ const sharedRequest = {
   remainingMilliseconds: Schema.Int.check(
     Schema.isBetween({minimum: 1, maximum: CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS}),
   ),
+  /**
+   * Wall-clock epoch milliseconds at which the parent measured the remaining allowances. The worker subtracts the time
+   * since then (its start and stdin read), so its deadlines end no later than the parent's.
+   */
+  dispatchedAt: optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
 };
 
 const span = Schema.Struct({column: count, endColumn: count, endLine: count, line: count});
@@ -778,6 +786,8 @@ export const contextBriefNativeReadResponseSchema = Schema.Union([
     operation: Schema.Literal('graph'),
     value: graphEvidence,
     counters,
+    /** The ready snapshot's symbol count: only a large graph moves the brief's later lanes past the shared deadline. */
+    readySymbolCount: optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
     semantic: optional(semanticState),
   }),
   Schema.Struct({
@@ -1015,27 +1025,33 @@ export const prestartContextBriefNativeReadWorkers = Effect.fn('contextBrief.pre
   return ContextBriefNativeReadWorkers.of({home, execute: yield* makeNativeReadExecutor(home, true)});
 });
 
-const requireRemaining = Effect.fn('contextBrief.requireNativeRemaining')(function* (deadline?: ReadDeadline) {
+/**
+ * The outer worker allowance, measured now. The cleanup and decode reserve protects the worker process lifetime, so
+ * it comes off this outer deadline only. `dispatchedAt` lets the worker subtract its own start time.
+ */
+export const nativeReadRemaining = Effect.fn('contextBrief.nativeReadRemaining')(function* (deadline?: ReadDeadline) {
   if (deadline === undefined) return yield* ReadDeadlineExceeded.make({});
+  const dispatchedAt = yield* Clock.currentTimeMillis;
   const remainingMilliseconds = yield* readDeadlineRemaining(deadline, CLEANUP_AND_DECODE_RESERVE_MILLISECONDS);
   if (remainingMilliseconds <= 0) return yield* ReadDeadlineExceeded.make({});
-  return {deadline, remainingMilliseconds: Math.min(CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS, remainingMilliseconds)};
+  return {
+    deadline,
+    dispatchedAt,
+    remainingMilliseconds: Math.min(CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS, remainingMilliseconds),
+  };
 });
 
 /**
- * The outer worker deadline and, for a graph or navigate read, the base deadline the worker gets for status. The
- * cleanup and decode reserve protects only the worker process lifetime, so it comes off the outer deadline only. The
- * base is capped at the outer remaining time and is otherwise unchanged.
+ * The base allowance a graph or navigate worker gets for status: only the reply reserve comes off it, never the
+ * cleanup reserve, and it never outlives the outer allowance.
  */
-export const nativeReadRemaining = Effect.fn('contextBrief.nativeReadRemaining')(function* (
-  deadline: ReadDeadline | undefined,
-  baseDeadline: ReadDeadline | undefined,
+export const nativeBaseRemaining = Effect.fn('contextBrief.nativeBaseRemaining')(function* (
+  baseDeadline: ReadDeadline,
+  remaining: {readonly remainingMilliseconds: number},
 ) {
-  const remaining = yield* requireRemaining(deadline);
-  if (baseDeadline === undefined) return {...remaining, baseRemainingMilliseconds: undefined};
-  const baseMilliseconds = yield* readDeadlineRemaining(baseDeadline);
+  const baseMilliseconds = yield* readDeadlineRemaining(baseDeadline, BASE_REPLY_RESERVE_MILLISECONDS);
   if (baseMilliseconds <= 0) return yield* ReadDeadlineExceeded.make({});
-  return {...remaining, baseRemainingMilliseconds: Math.min(baseMilliseconds, remaining.remainingMilliseconds)};
+  return Math.min(baseMilliseconds, remaining.remainingMilliseconds);
 });
 
 /** The normal compiler stays in the parent, preserving completed lexical memory on graph failure. */
@@ -1068,8 +1084,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
     ...sources,
     graphEvidence: (plan, budget) =>
       Effect.gen(function* () {
-        const remaining = yield* nativeReadRemaining(budget?.deadline, budget?.baseDeadline);
-        const base = remaining.baseRemainingMilliseconds;
+        const remaining = yield* nativeReadRemaining(budget?.deadline);
         const admittedCounters = {remaining: budget?.remaining ?? 2, primaryRemaining: budget?.primaryRemaining ?? 17};
         if (admittedCounters.primaryRemaining <= 0) return yield* ReadDeadlineExceeded.make({});
         const request: ContextBriefNativeReadRequest = {
@@ -1082,7 +1097,10 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
             ? {}
             : {semantic: {evidence: options.semantic.evidence, target: options.semantic.target}}),
           remainingMilliseconds: remaining.remainingMilliseconds,
-          ...(base === undefined ? {} : {baseRemainingMilliseconds: base}),
+          dispatchedAt: remaining.dispatchedAt,
+          ...(budget?.baseDeadline === undefined
+            ? {}
+            : {baseRemainingMilliseconds: yield* nativeBaseRemaining(budget.baseDeadline, remaining)}),
         };
         // A lost response cannot prove which traversals completed. Reserve the
         // remaining count allowance until a joined worker returns its counters.
@@ -1128,6 +1146,8 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
           options.semantic.state.selection = response.success.semantic.selection;
         }
         if (budget) {
+          if (response.success.readySymbolCount !== undefined)
+            budget.readySymbolCount = response.success.readySymbolCount;
           budget.remaining = Math.min(admittedCounters.remaining, response.success.counters.remaining);
           budget.primaryRemaining = Math.min(
             admittedCounters.primaryRemaining,
@@ -1147,7 +1167,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
                   1,
                   semantic.selection.gap ?? 'semantic-symbol-target-unavailable',
                 );
-              const remaining = yield* requireRemaining(deadline);
+              const remaining = yield* nativeReadRemaining(deadline);
               const response = yield* execute(
                 {
                   protocol: 1,
@@ -1157,6 +1177,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
                   ...(options.allowedUriScopes === undefined ? {} : {allowedUriScopes: options.allowedUriScopes}),
                   ...(semantic === undefined ? {} : {semantic}),
                   remainingMilliseconds: remaining.remainingMilliseconds,
+                  dispatchedAt: remaining.dispatchedAt,
                 },
                 remaining.deadline,
               );
@@ -1167,7 +1188,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
         }),
     memoryEvidenceAfterGraph: (plan, lexicalMemory, fence, deadline) =>
       Effect.gen(function* () {
-        const remaining = yield* requireRemaining(deadline);
+        const remaining = yield* nativeReadRemaining(deadline);
         const response = yield* execute(
           {
             protocol: 1,
@@ -1180,6 +1201,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
             ...(options.allowedUriScopes === undefined ? {} : {allowedUriScopes: options.allowedUriScopes}),
             ...(options.semantic === undefined ? {} : {semantic: options.semantic.state}),
             remainingMilliseconds: remaining.remainingMilliseconds,
+            dispatchedAt: remaining.dispatchedAt,
           },
           remaining.deadline,
         );
@@ -1189,7 +1211,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
       }),
     citationValidation: (scope, candidates, fence, deadline) =>
       Effect.gen(function* () {
-        const remaining = yield* requireRemaining(deadline);
+        const remaining = yield* nativeReadRemaining(deadline);
         if (EffectArray.every(candidates, candidate => candidate.codeCitations.length === 0)) return [];
         const response = yield* execute(
           {
@@ -1200,6 +1222,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
             candidates,
             ...(fence === undefined ? {} : {fence}),
             remainingMilliseconds: remaining.remainingMilliseconds,
+            dispatchedAt: remaining.dispatchedAt,
           },
           remaining.deadline,
         );
@@ -1212,7 +1235,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
       : {
           procedureEvidence: (plan, deadline) =>
             Effect.gen(function* () {
-              const remaining = yield* requireRemaining(deadline);
+              const remaining = yield* nativeReadRemaining(deadline);
               const response = yield* execute(
                 {
                   protocol: 1,
@@ -1221,6 +1244,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
                   task: plan.task,
                   ...(plan.surface === undefined ? {} : {surface: plan.surface}),
                   remainingMilliseconds: remaining.remainingMilliseconds,
+                  dispatchedAt: remaining.dispatchedAt,
                 },
                 remaining.deadline,
               );
@@ -1235,7 +1259,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
           // The same executor serves the navigate lane, so take/spare/handoff and cleanup mapping are unchanged.
           navigationEvidence: (request, deadline, baseDeadline) =>
             Effect.gen(function* () {
-              const remaining = yield* nativeReadRemaining(deadline, baseDeadline);
+              const remaining = yield* nativeReadRemaining(deadline);
               const response = yield* execute(
                 {
                   protocol: 1,
@@ -1243,7 +1267,8 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
                   operation: 'navigation',
                   request,
                   remainingMilliseconds: remaining.remainingMilliseconds,
-                  baseRemainingMilliseconds: remaining.baseRemainingMilliseconds!,
+                  dispatchedAt: remaining.dispatchedAt,
+                  baseRemainingMilliseconds: yield* nativeBaseRemaining(baseDeadline, remaining),
                 },
                 remaining.deadline,
               );
