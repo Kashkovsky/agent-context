@@ -1,12 +1,12 @@
 import {describe, expect, it} from 'vitest';
-import {completesWithinObservedWait} from '../../src/parser_worker_wait.js';
+import {completesWithinObservedWait} from '../src/observed_wait.js';
 
 const stall = (milliseconds: number) => {
   const until = performance.now() + milliseconds;
   while (performance.now() < until);
 };
 
-describe('observed parser worker wait', () => {
+describe('observed wait', () => {
   it('does not spend the budget while the event loop stalls', async () => {
     // The loop stalls for three budgets; the promise settles soon after the stall ends.
     setTimeout(() => stall(300), 1);

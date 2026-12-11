@@ -1,6 +1,7 @@
 import {SecureRandom} from 'effect/crypto';
 import {Array as EffectArray} from 'effect';
 import {Context, Effect, FileSystem, Layer, Option, Path, Predicate, Queue, Stdio, Stream, Schema, Scope} from 'effect';
+import {completesWithinObservedWait} from '@threadnote/platform/observed-wait';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {fromPromise, fromPromiseInterruptibleAwaiting} from '@threadnote/platform/errors';
 import {isFileLockTimeout, withExclusiveFileLock} from '@threadnote/platform/file/lock';
@@ -49,7 +50,6 @@ import {
   type ParserWorkerSourceSequenceResponse,
 } from './parser_worker_sequence.js';
 import {parserWorkerSpawnOptions} from './parser_worker_launch.js';
-import {completesWithinObservedWait} from './parser_worker_wait.js';
 import {
   ParserWorkerOwnershipUnknown,
   parserWorkerStartFailure,
