@@ -273,7 +273,7 @@ export const runRemember = Effect.fn('runRemember')(function* (config: RuntimeCo
   }
   const codeCitations = citationCapture.citations;
   const citationSourceCommit = commonMemoryCodeCitationCommit(codeCitations);
-  const workspaceComponent = yield* resolveWorkspaceComponentContext({includeProcessCwd: true});
+  const workspaceComponent = yield* resolveWorkspaceComponentContext({cwd: callerCwd, includeProcessCwd: false});
   const crypto = yield* SecureRandom.SecureRandom;
   const memoryId =
     replacement?.memoryId ?? `tn_${Effect2.pipe(yield* crypto.uuidV4(), EffectString.replaceAll('-', ''))}`;

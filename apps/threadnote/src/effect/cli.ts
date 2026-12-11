@@ -1238,7 +1238,7 @@ const codexResumeHook = hooksCli.makeCodexResumeHookCommand(options =>
 const remember = Command.make(
   'remember',
   {
-    callerCwd: callerCwdFlag('Caller workspace path; a handoff without --project defaults to its repository name'),
+    callerCwd: callerCwdFlag('Workspace for citations, component scope and the handoff project default'),
     codeRefs: repeatedString(
       'code-ref',
       'Graph-indexed repository-relative path, cgs_ symbol, or cgr_ qualified ref to cite; repeat for multiple',
