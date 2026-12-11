@@ -1,4 +1,4 @@
-import {Array as EffectArray, Clock, DateTime, Effect, Schema} from 'effect';
+import {Array as EffectArray, DateTime, Effect, Schema} from 'effect';
 import {
   isReadCleanupUnconfirmed,
   makeReadDeadline,
@@ -12,6 +12,11 @@ import {validateContextBriefMemoryCitations} from '@threadnote/context/citation_
 import {contextBriefMemoryUriScope} from '@threadnote/context/memory-evidence';
 import {CONTEXT_BRIEF_MAXIMUM_CODE_REFS} from '@threadnote/context/types';
 import {
+  NAVIGATION_SEMANTIC_MILLISECONDS,
+  NAVIGATION_SEMANTIC_MINIMUM_MILLISECONDS,
+} from '@threadnote/context/navigation/lane';
+import {
+  navigationGraphDeadline,
   readNavigationEvidence,
   type NavigationMemoryReadV1,
   type NavigationReadEvidenceV1,
@@ -21,7 +26,7 @@ import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {contextBriefMemoryEligibility, retrieveContextBriefCodeLinkedMemoryEvidence} from './memory_evidence.js';
 import {navigationSemanticReadiness} from './navigation_semantic_adapter.js';
 
-/** The memory step's own cap; the request's `semanticFloorAt` and the read deadline can end it earlier. */
+/** The memory step's own cap; the effective graph deadline and the semantic step's share can end it earlier. */
 const NAVIGATION_MEMORY_MILLISECONDS = 750;
 /** The memories one answer can carry. */
 const NAVIGATION_MEMORY_CANDIDATES = 4;
@@ -54,8 +59,40 @@ export const readNavigationEvidenceWithMemory = Effect.fn('navigation.readEviden
     : {
         ...evidence,
         semanticReadiness,
-        memory: yield* readNavigationMemory(config, request, {...evidence, semanticReadiness}, deadline),
+        memory: yield* readNavigationMemory(
+          config,
+          request,
+          {...evidence, semanticReadiness},
+          yield* navigationMemoryDeadline(
+            navigationGraphDeadline(baseDeadline, deadline, evidence),
+            semanticReadiness === 'ready',
+          ),
+        ),
       };
+});
+
+/**
+ * The memory step's deadline inside `graphDeadline`, the effective deadline the structural read used. When the semantic
+ * step can run, memory ends early enough to leave it its full share before that deadline. With less time than the
+ * full share, memory yields all of it while the semantic minimum still fits; below that, semantic cannot run, so
+ * memory keeps its own cap. Memory always keeps the worker's reply reserve.
+ */
+export const navigationMemoryDeadline = Effect.fn('navigation.memoryDeadline')(function* (
+  graphDeadline: ReadDeadline,
+  semanticReady: boolean,
+) {
+  const remaining = yield* readDeadlineRemaining(graphDeadline);
+  const afterSemantic = (share: number) => remaining - PARENT_RESERVE_MILLISECONDS - share;
+  const semanticYield = !semanticReady
+    ? NAVIGATION_MEMORY_MILLISECONDS
+    : afterSemantic(NAVIGATION_SEMANTIC_MILLISECONDS) > 0
+      ? afterSemantic(NAVIGATION_SEMANTIC_MILLISECONDS)
+      : afterSemantic(NAVIGATION_SEMANTIC_MINIMUM_MILLISECONDS) >= 0
+        ? 0
+        : NAVIGATION_MEMORY_MILLISECONDS;
+  return yield* makeReadDeadline(
+    Math.min(NAVIGATION_MEMORY_MILLISECONDS, semanticYield, remaining - REPLY_RESERVE_MILLISECONDS),
+  );
 });
 
 /**
@@ -67,7 +104,7 @@ const readNavigationMemory = Effect.fn('navigation.readMemory')(function* (
   config: RuntimeConfig,
   request: NavigationReadRequestV1,
   evidence: NavigationReadEvidenceV1,
-  parent: ReadDeadline,
+  deadline: ReadDeadline,
 ) {
   // The first route candidates, in answer order: the anchors come first.
   const codeRefs = EffectArray.take(
@@ -75,19 +112,6 @@ const readNavigationMemory = Effect.fn('navigation.readMemory')(function* (
     CONTEXT_BRIEF_MAXIMUM_CODE_REFS,
   );
   if (codeRefs.length === 0) return unavailable('navigation-memory-no-route-candidates');
-  // Memory gives way to the semantic floor only when the semantic step can run and the floor is not lost yet.
-  const untilFloor =
-    request.semanticFloorAt === undefined
-      ? 0
-      : request.semanticFloorAt - PARENT_RESERVE_MILLISECONDS - (yield* Clock.currentTimeMillis);
-  const yields = untilFloor > 0 && evidence.semanticReadiness === 'ready';
-  const deadline = yield* makeReadDeadline(
-    Math.min(
-      yields ? untilFloor : NAVIGATION_MEMORY_MILLISECONDS,
-      NAVIGATION_MEMORY_MILLISECONDS,
-      yield* readDeadlineRemaining(parent, REPLY_RESERVE_MILLISECONDS),
-    ),
-  );
   const scope = request.scope;
   const read = Effect.gen(function* () {
     const eligibility = yield* contextBriefMemoryEligibility(config, scope, request.task);

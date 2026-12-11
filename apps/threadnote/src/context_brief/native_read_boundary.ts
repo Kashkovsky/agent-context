@@ -666,6 +666,7 @@ const navigationRead = Schema.Union([
       freshness: Schema.Literals(['current', 'deferred', 'stale']),
     }),
     repositoryIdentityKind: Schema.Literals(['local', 'remote']),
+    readySymbolCount: optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
     input: navigationInput,
     proofLocators: Schema.Array(
       Schema.Struct({
@@ -712,7 +713,6 @@ const navigationRequest = Schema.Struct({
       Schema.isMaxLength(NAVIGATION_CONTINUATION_LOCATORS),
     ),
   ),
-  semanticFloorAt: optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
 });
 const boundedMilliseconds = Schema.Int.check(
   Schema.isBetween({minimum: 1, maximum: CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS}),
@@ -1022,6 +1022,22 @@ const requireRemaining = Effect.fn('contextBrief.requireNativeRemaining')(functi
   return {deadline, remainingMilliseconds: Math.min(CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS, remainingMilliseconds)};
 });
 
+/**
+ * The outer worker deadline and, for a graph or navigate read, the base deadline the worker gets for status. The
+ * cleanup and decode reserve protects only the worker process lifetime, so it comes off the outer deadline only. The
+ * base is capped at the outer remaining time and is otherwise unchanged.
+ */
+export const nativeReadRemaining = Effect.fn('contextBrief.nativeReadRemaining')(function* (
+  deadline: ReadDeadline | undefined,
+  baseDeadline: ReadDeadline | undefined,
+) {
+  const remaining = yield* requireRemaining(deadline);
+  if (baseDeadline === undefined) return {...remaining, baseRemainingMilliseconds: undefined};
+  const baseMilliseconds = yield* readDeadlineRemaining(baseDeadline);
+  if (baseMilliseconds <= 0) return yield* ReadDeadlineExceeded.make({});
+  return {...remaining, baseRemainingMilliseconds: Math.min(baseMilliseconds, remaining.remainingMilliseconds)};
+});
+
 /** The normal compiler stays in the parent, preserving completed lexical memory on graph failure. */
 export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNativeReadSources')(function* <
   GraphR,
@@ -1052,8 +1068,8 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
     ...sources,
     graphEvidence: (plan, budget) =>
       Effect.gen(function* () {
-        const remaining = yield* requireRemaining(budget?.deadline);
-        const base = budget?.baseDeadline === undefined ? undefined : yield* requireRemaining(budget.baseDeadline);
+        const remaining = yield* nativeReadRemaining(budget?.deadline, budget?.baseDeadline);
+        const base = remaining.baseRemainingMilliseconds;
         const admittedCounters = {remaining: budget?.remaining ?? 2, primaryRemaining: budget?.primaryRemaining ?? 17};
         if (admittedCounters.primaryRemaining <= 0) return yield* ReadDeadlineExceeded.make({});
         const request: ContextBriefNativeReadRequest = {
@@ -1066,9 +1082,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
             ? {}
             : {semantic: {evidence: options.semantic.evidence, target: options.semantic.target}}),
           remainingMilliseconds: remaining.remainingMilliseconds,
-          ...(base === undefined
-            ? {}
-            : {baseRemainingMilliseconds: Math.min(base.remainingMilliseconds, remaining.remainingMilliseconds)}),
+          ...(base === undefined ? {} : {baseRemainingMilliseconds: base}),
         };
         // A lost response cannot prove which traversals completed. Reserve the
         // remaining count allowance until a joined worker returns its counters.
@@ -1221,8 +1235,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
           // The same executor serves the navigate lane, so take/spare/handoff and cleanup mapping are unchanged.
           navigationEvidence: (request, deadline, baseDeadline) =>
             Effect.gen(function* () {
-              const remaining = yield* requireRemaining(deadline);
-              const base = yield* requireRemaining(baseDeadline);
+              const remaining = yield* nativeReadRemaining(deadline, baseDeadline);
               const response = yield* execute(
                 {
                   protocol: 1,
@@ -1230,7 +1243,7 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
                   operation: 'navigation',
                   request,
                   remainingMilliseconds: remaining.remainingMilliseconds,
-                  baseRemainingMilliseconds: Math.min(base.remainingMilliseconds, remaining.remainingMilliseconds),
+                  baseRemainingMilliseconds: remaining.baseRemainingMilliseconds!,
                 },
                 remaining.deadline,
               );
