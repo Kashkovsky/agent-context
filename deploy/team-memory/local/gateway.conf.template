@@ -1,0 +1,34 @@
+# MCP Gateway stand-in. Like the portal, it is the MCP client of the server: it replaces the caller credentials with
+# the configured server bearer token, forwards the client name as X-Forwarded-User-Agent and a request ID, keeps no
+# session affinity, and gives up on a tool call after 60 seconds.
+map $http_x_request_id $replica_request_id {
+  ''      $request_id;
+  default $http_x_request_id;
+}
+
+# The upstream names resolve again through the Docker DNS, so a restarted pod with a new address is found.
+upstream threadnote {
+  zone threadnote 64k;
+  resolver 127.0.0.11 valid=2s;
+  ${GATEWAY_UPSTREAMS}
+}
+
+server {
+  listen 8080;
+  location = /mcp {
+    proxy_pass http://threadnote;
+    proxy_http_version 1.1;
+    proxy_set_header Authorization "Bearer ${GATEWAY_BEARER_TOKEN}";
+    proxy_set_header X-Forwarded-User-Agent $http_user_agent;
+    proxy_set_header X-Request-Id $replica_request_id;
+    proxy_set_header Connection '';
+    proxy_buffering off;
+    proxy_connect_timeout 5s;
+    proxy_send_timeout 60s;
+    proxy_read_timeout 60s;
+    proxy_next_upstream off;
+  }
+  location / {
+    return 404;
+  }
+}

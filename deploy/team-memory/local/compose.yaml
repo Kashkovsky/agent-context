@@ -1,0 +1,178 @@
+# Local replica of the team memory server deployment. See "Local replica" in docs/team-memory-server.md.
+#
+#   bun deploy/team-memory/local/build-release.ts   # the Linux release archive of HEAD
+#   bun deploy/team-memory/local/smoke.ts           # builds the image, runs both phases, removes what it made
+#
+# Profiles: `phase1` runs one `all` pod (the writer) behind the gateway; `phase2` adds two readers and routes the
+# gateway to the readers. The writer always runs `--role all`, as in the guide.
+name: threadnote-team-memory-replica
+
+x-threadnote: &threadnote
+  image: threadnote-team-memory:replica
+  # The pod security context of the guide: user 10001, read-only root file system, /tmp as an emptyDir.
+  user: '10001:10001'
+  read_only: true
+  tmpfs: ['/tmp:uid=10001,gid=10001,mode=1777']
+  cap_drop: [ALL]
+  security_opt: ['no-new-privileges:true']
+  # A loopback host port, like `kubectl port-forward`, so the smoke can reach one pod directly.
+  ports: ['127.0.0.1::8080']
+  environment:
+    # Test values of the local object store only.
+    AWS_ACCESS_KEY_ID: replica-access-key
+    AWS_SECRET_ACCESS_KEY: replica-secret-key
+    AWS_REGION: us-east-1
+  depends_on:
+    init: {condition: service_completed_successfully}
+    bucket: {condition: service_completed_successfully}
+
+services:
+  init:
+    image: threadnote-team-memory-gitserver:replica
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM alpine:3.17.10
+        RUN apk add --no-cache git openssh-server openssh-keygen \
+          && adduser -D -u 2000 -s /usr/bin/git-shell git \
+          && echo 'git:*' | chpasswd -e
+        COPY --chmod=0755 init.sh /usr/local/bin/replica-init
+    command: ['/usr/local/bin/replica-init']
+    volumes:
+      - bearer:/run/replica/bearer
+      - git-token:/run/replica/git-token
+      - ssh:/run/replica/ssh
+      - config:/run/replica/config
+      - gitkeys:/run/replica/gitkeys
+      - repositories:/srv/git
+
+  gitserver:
+    image: threadnote-team-memory-gitserver:replica
+    command:
+      - /usr/sbin/sshd
+      - -D
+      - -e
+      - -o
+      - HostKey=/run/replica/gitkeys/ssh_host_ed25519_key
+      - -o
+      - AuthorizedKeysFile=/run/replica/gitkeys/authorized_keys
+      - -o
+      - PasswordAuthentication=no
+      # Only public keys, like GitHub: a refused key then reads `Permission denied (publickey)`.
+      - -o
+      - KbdInteractiveAuthentication=no
+      - -o
+      - StrictModes=no
+    volumes:
+      - gitkeys:/run/replica/gitkeys
+      - repositories:/srv/git
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+  # An S3-compatible object store. The public MinIO images are no longer published, so the replica uses SeaweedFS
+  # with one S3 identity that may only use the bucket (test values).
+  s3:
+    image: chrislusf/seaweedfs:3.97
+    command: [server, -dir=/data, -s3, -s3.port=8333, -s3.config=/etc/seaweedfs/s3.json, -ip=s3, -ip.bind=0.0.0.0]
+    ports: ['127.0.0.1::8333']
+    volumes:
+      - objects:/data
+      - ./s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'echo cluster.check | weed shell -master=s3:9333 >/dev/null 2>&1 && wget -q -O /dev/null http://127.0.0.1:8333/status',
+        ]
+      interval: 2s
+      retries: 60
+
+  bucket:
+    image: chrislusf/seaweedfs:3.97
+    entrypoint: ['/bin/sh', '-ec']
+    command:
+      - echo 's3.bucket.create -name threadnote-team-memory' | weed shell -master=s3:9333
+    depends_on:
+      s3: {condition: service_healthy}
+
+  writer:
+    <<: *threadnote
+    profiles: [phase1, phase2]
+    volumes:
+      - config:/etc/threadnote/team-memory:ro
+      - bearer:/var/run/secrets/threadnote/bearer:ro
+      - git-token:/var/run/secrets/threadnote/git-token:ro
+      - ssh:/var/run/secrets/threadnote/ssh:ro
+      - ./ssh_config:/etc/ssh/ssh_config.d/replica.conf:ro
+      - writer-data:/var/lib/threadnote
+    depends_on:
+      init: {condition: service_completed_successfully}
+      bucket: {condition: service_completed_successfully}
+      gitserver: {condition: service_started}
+
+  reader-a: &reader
+    <<: *threadnote
+    profiles: [phase2]
+    command:
+      [
+        serve,
+        --http,
+        --role,
+        reader,
+        --config,
+        /etc/threadnote/team-memory/reader.json,
+        --host,
+        0.0.0.0,
+        --port,
+        '8080',
+      ]
+    # A reader needs no Git access and no Git token; its data home is an emptyDir.
+    volumes:
+      - config:/etc/threadnote/team-memory:ro
+      - bearer:/var/run/secrets/threadnote/bearer:ro
+      - type: tmpfs
+        target: /var/lib/threadnote
+        tmpfs: {size: 1073741824, mode: 0o1777}
+
+  reader-b: *reader
+
+  # A reader that the smoke starts late, to prove that a new reader becomes ready from the newest snapshot.
+  reader-c:
+    <<: *reader
+    profiles: [phase2-late]
+
+  gateway:
+    image: nginx:1.27-alpine
+    profiles: [phase1, phase2]
+    entrypoint: ['/bin/sh', '-ec']
+    command:
+      - GATEWAY_BEARER_TOKEN="$$(cat /var/run/secrets/threadnote/bearer/token)"; export GATEWAY_BEARER_TOKEN; exec /docker-entrypoint.sh nginx -g 'daemon off;'
+    environment:
+      GATEWAY_UPSTREAMS: ${GATEWAY_UPSTREAMS:-server writer:8080 resolve;}
+      NGINX_ENVSUBST_FILTER: ^GATEWAY_
+    depends_on:
+      init: {condition: service_completed_successfully}
+    volumes:
+      - ./gateway.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - bearer:/var/run/secrets/threadnote/bearer:ro
+    ports: ['127.0.0.1:${REPLICA_GATEWAY_PORT:-18080}:8080']
+
+  prometheus:
+    image: prom/prometheus:v3.4.1
+    profiles: [phase1, phase2]
+    command: [--config.file=/etc/prometheus/prometheus.yml, --web.listen-address=:9090]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../alerts.yaml:/etc/prometheus/alerts.yaml:ro
+      - bearer:/var/run/secrets/threadnote/bearer:ro
+    ports: ['127.0.0.1:${REPLICA_PROMETHEUS_PORT:-19090}:9090']
+
+volumes:
+  bearer:
+  git-token:
+  ssh:
+  config:
+  gitkeys:
+  repositories:
+  objects:
+  writer-data:

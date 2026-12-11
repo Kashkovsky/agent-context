@@ -12,6 +12,13 @@
 #     --build-arg THREADNOTE_GIT_APP_ID=<bot user ID of the App> .
 #
 # This image is not part of the laptop release payload.
+#
+# The local replica (deploy/team-memory/local) builds the release archive from source and passes its directory as the
+# `local-release` build context (`--build-context local-release=<dir>`). The build then takes the archive from there
+# instead of the GitHub release; the checksum, release metadata and model checks are the same. Without that context,
+# the stage below is empty and the build downloads the release.
+
+FROM scratch AS local-release
 
 FROM debian:bookworm-slim AS release
 ARG TARGETARCH
@@ -25,7 +32,7 @@ ARG THREADNOTE_MODEL_SHA256=f046db1dc724cf4f6f0a0c5917e922823b73eb1d27b8f9a9c279
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl \
   && rm -rf /var/lib/apt/lists/*
-RUN set -eu; \
+RUN --mount=type=bind,from=local-release,target=/local-release set -eu; \
   printf '%s' "${THREADNOTE_VERSION:-}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
     || { echo 'Set --build-arg THREADNOTE_VERSION to a published release version.' >&2; exit 1; }; \
   printf '%s' "${THREADNOTE_RELEASE_SHA256:-}" | grep -Eq '^[0-9a-f]{64}$' \
@@ -38,8 +45,12 @@ RUN set -eu; \
     *) echo "Unsupported architecture ${TARGETARCH}." >&2; exit 1 ;; \
   esac; \
   artifact="threadnote-linux-${arch}.tar.gz"; \
-  curl -fsSL --proto '=https' --tlsv1.2 -o "/tmp/${artifact}" \
-    "https://github.com/threadnote/threadnote/releases/download/v${THREADNOTE_VERSION}/${artifact}"; \
+  if [ -f "/local-release/${artifact}" ]; then \
+    cp "/local-release/${artifact}" "/tmp/${artifact}"; \
+  else \
+    curl -fsSL --proto '=https' --tlsv1.2 -o "/tmp/${artifact}" \
+      "https://github.com/threadnote/threadnote/releases/download/v${THREADNOTE_VERSION}/${artifact}"; \
+  fi; \
   echo "${THREADNOTE_RELEASE_SHA256}  /tmp/${artifact}" | sha256sum -c -; \
   mkdir -p /opt/threadnote; \
   tar -xzf "/tmp/${artifact}" -C /opt/threadnote --no-same-owner; \

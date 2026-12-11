@@ -221,6 +221,8 @@ read capacity: the writer serves reads in the `all` role as before.
   example `threadnote-writer`, and set that URL as `writerUrl` in the config of the readers.
 - The readers are a Deployment behind the Service that the catalog entry names. Scale it for read load. A reader keeps
   no state that a restart loses: it starts from the newest snapshot in the object store and follows the change feed.
+  The writer publishes its first snapshot only after its first write. A reader that starts before it has only the
+  memories of the feed; its first snapshot then adds the memories that the writer had from the clone of each share.
   It needs read access to the bucket prefix, no Git access, and no Git token.
 - A reader serves only the stateless MCP protocol `2026-07-28`. A 2025 handshake gets `400`. Make sure that MCP Gateway
   uses the stateless protocol upstream before you route agents to the readers.
@@ -232,7 +234,8 @@ read capacity: the writer serves reads in the `all` role as before.
 - A reader forwards `remember_context` and `memory_write_status` to the writer. It forwards only the headers
   `authorization`, `content-type`, `accept`, `mcp-protocol-version`, `mcp-method`, `mcp-name`,
   `x-forwarded-user-agent`, and `x-request-id`, and it passes on a writer answer of at most 32 MiB. A forwarded call
-  waits 10 seconds longer than the tool deadline of the writer, so a slow write gets the answer of the writer. A read
+  waits 5 seconds longer than the tool deadline of the writer, so a slow write gets the answer of the writer, but at
+  most 58 seconds, so the agent gets `writer-answer-lost` before the 60-second gateway limit. A read
   with a `minSequence` that the reader has not reached in 2 seconds goes to the writer too, so an agent reads its own
   writes.
 - A memory whose newest change came in the change feed without its body (a very large Git change) is stale on the
@@ -282,3 +285,48 @@ The writer cleans up server handoffs a minute after the start and then once a da
 volume, never a durable memory. It archives an active handoff by the retention rules (and a pending or blocked one at 45
 days), and deletes an archived handoff 30 days after its archive. Each change goes through the journal and the change
 feed, so a volume recovery never brings a removed handoff back. A pass that fails runs again the next day.
+
+## Local replica
+
+`deploy/team-memory/local/` runs the deployment on one machine with Docker Compose, for checks before the pilot and
+after server changes. It uses the real image and the real server; only the platform parts are stand-ins.
+
+```sh
+bun deploy/team-memory/local/build-release.ts   # Linux release archive of the committed HEAD
+bun deploy/team-memory/local/smoke.ts           # image, phase 1, phase 2, then removes its containers and volumes
+```
+
+- `build-release.ts` runs the CI release build (`bun run build:release` and `bun run archive:release`) in the pinned
+  manylinux2014 container of `scripts/assemble-native-inference.ts`, from a clean clone of HEAD. Uncommitted edits do
+  not reach the archive. A first build takes about 5 minutes.
+- The image builds from `deploy/team-memory/Dockerfile` with `--build-context local-release=<directory>`: the
+  archive comes from that directory instead of the GitHub release. The checksum, release metadata, model, bot
+  identity and non-root user checks are the same as in production.
+- The pods run as user `10001` with a read-only root file system, `/tmp` as tmpfs, and no capabilities. The writer
+  has a named volume; the readers have a tmpfs data home and no Git credentials.
+- Stand-ins: an SSH Git server for the share remotes, SeaweedFS as the S3 object store (the public MinIO images are
+  no longer published), nginx as MCP Gateway (it replaces the caller credentials with the bearer token, sets
+  `X-Forwarded-User-Agent` and `X-Request-Id`, has no session affinity, and stops a call after 60 seconds), and
+  Prometheus with `alerts.yaml`.
+- The smoke records PASS, FAIL, or GAP (a known product gap) for each scenario in
+  `$THREADNOTE_REPLICA_WORK/smoke-results.json`. Use `--keep` to keep the containers, `--skip-build` to reuse the
+  image, and `--only phase1` or `--only phase2`.
+
+What it proves: the image build path, the stateless protocol through a gateway, the tool contract, routing, content
+hash conflicts, retries without duplicates, the bot author, the change feed and snapshots in an S3 API, push retry,
+rebase, conflicts, a stuck share and `retry-share`, crash and volume recovery, phase 2 read-your-writes, write
+forwarding, a writer that is down or hung, a new reader from a snapshot, the metrics, and the alert rules.
+
+What it cannot prove:
+
+- MCP Gateway itself: which protocol revision the portal uses upstream, its real timeout behavior, and its headers.
+  nginx applies its 60 seconds to each read, not to the full call, so the smoke measures the call time itself.
+- GitHub: the App installation token, its expiry and a `401` on push, `403` and protected-branch replies, and the
+  webhook delivery. The image gives the token only to `https://github.com`, so the replica uses SSH remotes and checks
+  the credential helper and the token file rotation without a push.
+- AWS: S3 behavior beyond the S3 API of SeaweedFS, IRSA, and EBS snapshots. Kubernetes: secret volume updates by the
+  kubelet (the smoke replaces the file with one rename), `fsGroup`, probes, and the `Recreate` and rolling updates.
+- Cursor Cloud agents, the plugin, and load at company scale.
+
+Known gap: the server data home has no `layout.json`, so the structured production log writes nothing and the
+`X-Request-Id` correlation is not logged. The smoke reports this as GAP.
