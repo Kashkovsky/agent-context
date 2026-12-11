@@ -6,7 +6,6 @@ import {WorkflowAutomationError, type WorkflowArtifact} from '@threadnote/workfl
 import {renderNativeDocument, type NativeDocumentEnvelope} from '@threadnote/workflow-automations/documents';
 import {
   canonicalAuthoringJson,
-  decodeNativeAuthoringDocument,
   type NativeAuthoringDocument,
   type NativeAuthoringPlanDocumentSchema,
 } from '@threadnote/workflow-automations/authoring';
@@ -301,43 +300,29 @@ export const compactDraftSave = (
   request.confirmation === undefined &&
   request.review === undefined;
 
+/** The digest of a plan without its source snapshot. */
+const compactPlanHash = (document: NativeAuthoringDocument) => {
+  const {source: _source, ...plan} = document;
+  return sha256HexSync(canonicalAuthoringJson(plan));
+};
+
+/** Only a compact draft reservation records the plan digest that lets a source-only change replace that save. */
+export const compactPlanField = (document: NativeAuthoringDocument, request: Parameters<typeof compactDraftSave>[1]) =>
+  compactDraftSave(document, request) ? {compactPlanHash: compactPlanHash(document)} : {};
+
 /**
- * True when a compact draft save differs from the plan of the run's unfinished initial save only in its source
- * snapshot. That plan is read from the last contiguous data pages; partial or malformed pages, or a root write, return
- * false.
+ * True when a compact draft save differs from the run's unfinished initial compact draft save only in its source
+ * snapshot. That save recorded its plan digest without source; a save that wrote a root is never replaced.
  */
 export const sourceOnlyCompactChange = (
   state: NativeWorkflowState,
   document: NativeAuthoringDocument,
   request: Parameters<typeof compactDraftSave>[1],
-) => {
-  const operations = state.operations;
-  if (
-    !compactDraftSave(document, request) ||
-    !initialAuthoringSave(state) ||
-    EffectArray.some(operations, operation => operation.intent.role === 'authoring-root')
-  )
-    return false;
-  let end = operations.length;
-  while (end > 0 && operations[end - 1].intent.nameHint !== 'source') end--;
-  let start = end;
-  while (start > 0 && operations[start - 1].intent.nameHint === 'source') start--;
-  try {
-    const pages = EffectArray.map(operations.slice(start, end), operation => {
-      const page = decodeAuthoringArtifact(operation.intent.body, dataPage);
-      const text = fromBase64(page.content);
-      if (sha256HexSync(text) !== page.contentHash) throw failure('An authoring data page changed.');
-      return text;
-    });
-    const {source: _admittedSource, ...admitted} = decodeNativeAuthoringDocument(
-      JSON.parse(EffectArray.join(pages, '')),
-    );
-    const {source: _source, ...current} = document;
-    return canonicalAuthoringJson(admitted) === canonicalAuthoringJson(current);
-  } catch {
-    return false;
-  }
-};
+) =>
+  compactDraftSave(document, request) &&
+  initialAuthoringSave(state) &&
+  state.authoringSave?.compactPlanHash === compactPlanHash(document) &&
+  !EffectArray.some(state.operations, operation => operation.intent.role === 'authoring-root');
 
 export const authoringRelations = (
   context: readonly AuthoringReference[],

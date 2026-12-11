@@ -72,6 +72,7 @@ import {
   encodeAuthoringArtifact,
   encodeAuthoringDocument,
   compactDraftSave,
+  compactPlanField,
   initialAuthoringSave,
   makeAuthoringArtifacts,
   nativePlanPhaseDefinitionHash,
@@ -1709,7 +1710,8 @@ const saveAuthoring = <R>(
                 'state-conflict',
                 'This native run changed before authoring admission. Retry from its current receipt.',
               );
-            yield* writeNativeWorkflowState(config, {...current.state, authoringSave: reservation}, current.revision);
+            const authoringSave = {...reservation, ...compactPlanField(document, request)};
+            yield* writeNativeWorkflowState(config, {...current.state, authoringSave}, current.revision);
           }),
         );
       yield* verifySource(repo, document);
