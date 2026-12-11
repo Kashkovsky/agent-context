@@ -3,12 +3,14 @@ import {Command} from 'effect/cli';
 import type {CliRuntimeRunner} from './cli.js';
 import {
   boolean,
-  optionalString,
-  requiredString,
-  repeatedString,
-  optionalChoice,
   defaultChoice,
   defaultString,
+  optionalChoice,
+  optionalPath,
+  optionalString,
+  repeatedString,
+  requiredPath,
+  requiredString,
 } from './cli/flags.js';
 import {
   codexCloudRuntimeConfig,
@@ -23,8 +25,7 @@ export function makeCodexCloudCommand(withRuntime: CliRuntimeRunner) {
   const json = () => boolean('json', 'Print machine-readable output; diagnostics use stderr');
   const team = () =>
     optionalString('team', 'Configured memory share; required for new durable writes with multiple shares');
-  const cwd = () =>
-    optionalString('cwd', 'Absolute source checkout path for structural graph preparation or verification');
+  const cwd = () => optionalPath('cwd', 'Source checkout path for structural graph preparation or verification');
   const bootstrap = Command.make(
     'bootstrap',
     {
@@ -47,7 +48,7 @@ export function makeCodexCloudCommand(withRuntime: CliRuntimeRunner) {
   const recall = Command.make(
     'recall',
     {
-      callerCwd: requiredString('cwd', 'Absolute current checkout path'),
+      callerCwd: requiredPath('cwd', 'Current checkout path'),
       json: json(),
       memoryRefs: repeatedString('reference', 'Explicit memory URI seed; repeat to navigate several'),
       project: optionalString('project', 'Project namespace'),
@@ -62,7 +63,7 @@ export function makeCodexCloudCommand(withRuntime: CliRuntimeRunner) {
     {
       budgetTokens: optionalString('budget-tokens', 'Context Brief budget from 800 to 1500 tokens'),
       codeRefs: repeatedString('code-ref', 'Repository-relative graph path or local cgs_ handle; max 8'),
-      cwd: requiredString('cwd', 'Absolute current checkout path'),
+      cwd: requiredPath('cwd', 'Current checkout path'),
       detail: optionalChoice('detail', ['compact', 'source'], 'Compact cards or exact-current source excerpts'),
       json: json(),
       mode: optionalChoice('mode', ['brief', 'locate', 'explain', 'trace', 'impact', 'resume'], 'Context Brief mode'),
@@ -112,7 +113,7 @@ export function makeCodexCloudCommand(withRuntime: CliRuntimeRunner) {
   const remember = Command.make(
     'remember',
     {
-      callerCwd: optionalString('cwd', 'Absolute current checkout path'),
+      callerCwd: optionalPath('cwd', 'Current checkout path'),
       codeRefs: repeatedString('code-ref', 'Current source path or graph handle; repeat for up to 8 citations'),
       json: json(),
       kind: defaultChoice('kind', ['durable', 'handoff'], 'Memory kind', 'durable'),
