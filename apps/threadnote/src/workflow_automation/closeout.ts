@@ -46,13 +46,13 @@ import {
   nativeWorkflowPolicyOf,
   type NativeWorkflowPolicy,
 } from '@threadnote/workflow-automations/gates';
-import {
-  decodeJournal,
-  nativeCloseoutRequestSchema,
-  observeNativeCloseoutSource,
-  type Journal,
-} from './closeout_request_schema.js';
+import {decodeJournal, nativeCloseoutRequestSchema, type Journal} from './closeout_request_schema.js';
 export {nativeCloseoutRequestSchema} from './closeout_request_schema.js';
+import {
+  captureNativeCloseoutCommit,
+  nativeCloseoutDeliveredHead,
+  observeNativeCloseoutSource,
+} from './closeout_source.js';
 import {assertNativeJobLiveSource, CurrentNativeJobBoundary, CurrentNativeJobSourceView} from './native_jobs.js';
 import {encodeAuthoringDocument, nativeSpecArtifacts, type NativeAuthoringCall} from './authoring_artifacts.js';
 import {nativeWorkflowError} from './memory.js';
@@ -838,7 +838,12 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
             hash(current.state.cycle.state) !== hash(journal.cycle)
           )
             return yield* fail('closeout-drift', 'Cycle acceptance or binding changed; keep remaining drafts.');
-          yield* verifyNativeCloseoutSource(journal.source.repo, journal.source.head);
+          if (!nativeCloseoutDeliveredHead(journal.cycle))
+            return yield* verifyNativeCloseoutSource(journal.source.repo, journal.source.head);
+          // An anchored source is a commit, so the live checkout may have moved on.
+          const anchored = yield* captureNativeCloseoutCommit(journal.source.repo, journal.source.head);
+          if (anchored.tree !== journal.source.tree)
+            return yield* fail('closeout-source-drift', 'Source changed during closeout; keep remaining drafts.');
         });
         for (const item of journal.owned) {
           if (retainedSpecUris.has(item.uri)) continue;

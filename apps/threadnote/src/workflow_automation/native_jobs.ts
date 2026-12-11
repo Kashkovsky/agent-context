@@ -42,12 +42,15 @@ import {readNativeCycleTreeEntry, nativeCycleRelativePath} from './cycle_git.js'
 import {readNativeWorkflowState} from './store.js';
 import {nativeAuthoringRequestSchema} from './authoring_request_schema.js';
 import {
-  captureNativeCloseoutSource,
-  nativeCloseoutPinnedHead,
   nativeCloseoutRequestSchema,
   readNativeCloseoutJobBasis,
   readNativeCloseoutJobEpoch,
 } from './closeout_request_schema.js';
+import {
+  captureNativeCloseoutSource,
+  nativeCloseoutAcceptsSource,
+  nativeCloseoutDeliveredHead,
+} from './closeout_source.js';
 import type {NativeWorkflowState} from '@threadnote/workflow-automations/native';
 import * as EffectString from 'effect/String';
 import * as EffectRecord from 'effect/Record';
@@ -120,8 +123,8 @@ export interface NativeJobSourceView {
   readonly cycleDigest?: string;
   readonly closeoutTransactionId?: string;
   readonly closeoutAdmissionEpoch?: string;
-  /** The source is the delivered commit of a merged PR, not the live checkout. */
-  readonly pinned?: true;
+  /** The source is an anchored commit of a merged-PR closeout, not the live checkout. */
+  readonly anchored?: true;
   readonly targetRoot?: {readonly kind: 'spec' | 'plan'; readonly uri: string | null; readonly revision: string | null};
 }
 const RetainedObjectSchema = Schema.Struct({
@@ -182,7 +185,7 @@ const NativeJobSourceViewSchema = Schema.Struct({
   cycleDigest: Schema.optionalKey(Schema.String),
   closeoutTransactionId: Schema.optionalKey(Schema.String),
   closeoutAdmissionEpoch: Schema.optionalKey(Schema.String),
-  pinned: Schema.optionalKey(Schema.Literal(true)),
+  anchored: Schema.optionalKey(Schema.Literal(true)),
   targetRoot: Schema.optionalKey(
     Schema.Struct({
       kind: Schema.Literals(['spec', 'plan']),
@@ -1009,13 +1012,15 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const root = yield* fs.realPath(repo);
-  const pinned = work.action === 'closeout' && state.cycle ? nativeCloseoutPinnedHead(state.cycle.state) : undefined;
+  const cycle = work.action === 'closeout' ? state.cycle?.state : undefined;
+  const delivered = cycle ? nativeCloseoutDeliveredHead(cycle) : undefined;
   // A merged-PR closeout anchors on a commit: finish keeps the prepared source, prepare selects it like closeout does.
-  const anchored = !pinned
-    ? undefined
-    : work.action === 'closeout' && work.command === 'finish'
-      ? (yield* readNativeCloseoutJobBasis(config, work.runId, work.generation)).source.head
-      : (yield* captureNativeCloseoutSource(root, pinned)).head;
+  const anchored =
+    !cycle || !delivered
+      ? undefined
+      : work.action === 'closeout' && work.command === 'finish'
+        ? (yield* readNativeCloseoutJobBasis(config, work.runId, work.generation)).source.head
+        : (yield* captureNativeCloseoutSource(root, delivered, nativeCloseoutAcceptsSource(cycle))).head;
   const firstHead = yield* gitText(root, [
     'rev-parse',
     '--verify',
@@ -1025,8 +1030,8 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
   const tree = yield* gitText(root, ['rev-parse', '--verify', '--end-of-options', `${firstHead}^{tree}`]);
   const objectFormat = yield* gitText(root, ['rev-parse', '--show-object-format']);
   const gitDir = yield* gitText(root, ['rev-parse', '--absolute-git-dir']);
-  // A pinned closeout reads only committed objects, so the live worktree may have moved on.
-  const dirty = pinned ? '' : yield* gitText(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none']);
+  // An anchored closeout reads only committed objects, so the live worktree may have moved on.
+  const dirty = anchored ? '' : yield* gitText(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none']);
   if (
     dirty.length ||
     !objectId.test(firstHead) ||
@@ -1100,8 +1105,8 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
   )
     return yield* fail(
       'job-capability',
-      pinned && pinned !== (yield* gitText(root, ['rev-parse', '--verify', 'HEAD']))
-        ? `Closeout code citations need the delivered commit ${pinned} checked out. Run git -C ${root} switch --detach ${pinned} and \`threadnote graph index --no-vectors\`, then retry the same request; the checkout can move on after the job is accepted. No job was accepted.`
+      anchored && anchored !== (yield* gitText(root, ['rev-parse', '--verify', 'HEAD']))
+        ? `Closeout code citations need source commit ${anchored} checked out. Run git switch --detach ${anchored} and \`threadnote graph index --no-vectors\`, then retry the same request; the checkout can move on after the job is accepted. No job was accepted.`
         : `Exact current citation evidence is unavailable. Run \`threadnote graph index --no-vectors${state.graphProject === undefined ? '' : ` --project ${shellQuote(state.graphProject)}`}\` from the original checkout, then retry the same save unchanged. No job was accepted.`,
     );
   if (!captured.ok)
@@ -1171,7 +1176,7 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
     ...(state.cycle ? {cycleDigest: sha256HexSync(stableJson(state.cycle.state))} : {}),
     ...(closeout ? {closeoutTransactionId: closeout.transactionId} : {}),
     ...(admissionEpoch ? {closeoutAdmissionEpoch: admissionEpoch} : {}),
-    ...(pinned ? {pinned: true as const} : {}),
+    ...(anchored ? {anchored: true as const} : {}),
     ...(document
       ? {
           targetRoot: (() => {
@@ -1196,19 +1201,21 @@ export const assertNativeJobLiveSource = Effect.fn('nativeJobs.assertLiveSource'
   const fs = yield* FileSystem.FileSystem;
   const root = yield* fs.realPath(view.repo);
   const gitDir = yield* gitText(root, ['rev-parse', '--absolute-git-dir']);
-  // A pinned view checks only that its commit still resolves; a live view checks the checkout HEAD and worktree.
-  const head = view.pinned
+  // An anchored view checks only that its commit still resolves; a live view checks the checkout HEAD and worktree.
+  const head = view.anchored
     ? yield* gitText(root, ['rev-parse', '--verify', '--end-of-options', `${view.head}^{commit}`]).pipe(
         Effect.orElseSucceed(() => ''),
       )
     : yield* gitText(root, ['rev-parse', '--verify', 'HEAD']);
   const tree = head ? yield* gitText(root, ['rev-parse', '--verify', '--end-of-options', `${head}^{tree}`]) : '';
-  const dirty = view.pinned ? '' : yield* gitText(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none']);
+  const dirty = view.anchored
+    ? ''
+    : yield* gitText(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none']);
   const drifted = EffectArray.filter(
     [
       root !== view.repo ? 'repository' : '',
       gitDir !== view.gitDir ? 'git dir' : '',
-      head !== view.head ? (view.pinned ? 'source commit missing' : 'HEAD') : '',
+      head !== view.head ? (view.anchored ? 'source commit missing' : 'HEAD') : '',
       head && tree !== view.tree ? 'tree' : '',
       dirty.length ? 'uncommitted changes' : '',
     ],
@@ -1218,7 +1225,7 @@ export const assertNativeJobLiveSource = Effect.fn('nativeJobs.assertLiveSource'
     return yield* fail(
       'job-source-drift',
       `Job source drifted: ${EffectArray.join(drifted, ', ')}. ${
-        view.pinned
+        view.anchored
           ? `Fetch commit ${view.head}, then retry.`
           : `Check out ${view.head} with no uncommitted changes, then retry.`
       }`,
@@ -1335,12 +1342,12 @@ export const runNativeJobWorker = Effect.fn('nativeJobs.worker')(function* <R>(
       }
       const input = loaded.success;
       const admitted = yield* Schema.decodeUnknownEffect(NativeJobSourceViewSchema)(input.witness);
-      // A merged-PR closeout job admitted before source anchoring still anchors on its admitted commit.
+      // Upgrade for merged-PR closeout jobs admitted before source anchoring; remove once those jobs have drained.
       const run =
-        admitted.pinned || !closeoutWork(input.work) ? undefined : yield* readNativeWorkflowState(config, runId);
+        admitted.anchored || !closeoutWork(input.work) ? undefined : yield* readNativeWorkflowState(config, runId);
       const view =
-        run?.state.cycle && nativeCloseoutPinnedHead(run.state.cycle.state)
-          ? {...admitted, pinned: true as const}
+        run?.state.cycle && nativeCloseoutDeliveredHead(run.state.cycle.state)
+          ? {...admitted, anchored: true as const}
           : admitted;
       const firstStart = !current.state.started;
       current = yield* transition(config, runId, jobId, state => {

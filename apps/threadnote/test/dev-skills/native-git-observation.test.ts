@@ -1,14 +1,13 @@
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
 import {it as effectIt} from '@effect/vitest';
-import {Effect, Result} from 'effect';
-import * as Effect2 from 'effect';
+import {Effect, pipe, Result} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {CommandExecutor, CommandTimedOut, runCommandEffect} from '@threadnote/platform/command';
 import {captureNativeCycleSource} from '../../src/workflow_automation/cycle_git.js';
 import {verifyNativeCloseoutSource} from '../../src/workflow_automation/closeout.js';
-import {captureNativeCloseoutSource} from '../../src/workflow_automation/closeout_request_schema.js';
+import {captureNativeCloseoutSource} from '../../src/workflow_automation/closeout_source.js';
 import {assertNativeJobLiveSource} from '../../src/workflow_automation/native_jobs.js';
 import {nativeFixture, provideNative} from './native-automation-fixture.js';
 const run = <A, E, R>(program: Effect.Effect<A, E, R>) => program.pipe(TestClock.withLive, provideNative);
@@ -343,7 +342,7 @@ describe('native Git observations', () => {
       expect(yield* f.fs.readFile(index)).toEqual(before);
     }).pipe(run),
   );
-  effectIt.effect('pins a merged closeout to its delivered commit after the checkout moves on', () =>
+  effectIt.effect('anchors a merged closeout on an accepted clean checkout or the delivered commit', () =>
     Effect.gen(function* () {
       const f = yield* nativeFixture();
       const repo = yield* f.fs.realPath(f.repo);
@@ -351,49 +350,53 @@ describe('native Git observations', () => {
       yield* commit(repo, '--allow-empty');
       const delivered = EffectString.trim(yield* git(repo, 'rev-parse', 'HEAD'));
       const tree = EffectString.trim(yield* git(repo, 'rev-parse', 'HEAD^{tree}'));
-      const gitDir = EffectString.trim(yield* git(repo, 'rev-parse', '--absolute-git-dir'));
-      // The agent starts the next task: another branch, a new commit and uncommitted work.
+      // The agent starts the next task on another branch.
       yield* git(repo, 'checkout', '-b', 'next-task');
       yield* f.fs.writeFileString(f.path.join(repo, 'next.ts'), 'next\n');
       yield* git(repo, 'add', '.');
       yield* commit(repo);
-      // A clean checkout that descends from the delivered head stays the closeout source.
-      const descendant = EffectString.trim(yield* git(repo, 'rev-parse', 'HEAD'));
-      expect(yield* captureNativeCloseoutSource(repo, delivered)).toMatchObject({head: descendant, pinned: true});
+      const next = EffectString.trim(yield* git(repo, 'rev-parse', 'HEAD'));
+      const accept = (value: boolean) => () => Effect.succeed(value);
+      expect(yield* captureNativeCloseoutSource(repo, delivered, accept(true))).toMatchObject({head: next});
+      const anchored = {repo, head: delivered, tree, clean: true};
+      expect(yield* captureNativeCloseoutSource(repo, delivered, accept(false))).toEqual(anchored);
       yield* f.fs.writeFileString(f.path.join(repo, 'next.ts'), 'next, uncommitted\n');
-
-      expect(yield* captureNativeCloseoutSource(repo, delivered)).toEqual({
-        repo,
-        head: delivered,
-        tree,
-        pinned: true,
-        clean: true,
-      });
-      const missing = Effect2.pipe('0', EffectString.repeat(delivered.length));
-      const unavailable = yield* Effect.result(captureNativeCloseoutSource(repo, missing));
-      refused(unavailable, 'closeout-source-drift');
-
-      const object = {id: delivered, type: 'commit' as const, sha256: '', bytes: ''};
+      expect(yield* captureNativeCloseoutSource(repo, delivered, accept(true))).toEqual(anchored);
+      const missing = pipe('0', EffectString.repeat(delivered.length));
+      refused(yield* Effect.result(captureNativeCloseoutSource(repo, missing, accept(true))), 'closeout-source-drift');
+    }).pipe(run),
+  );
+  effectIt.effect('checks an anchored job source by commit and a live job source by checkout', () =>
+    Effect.gen(function* () {
+      const f = yield* nativeFixture();
+      const repo = yield* f.fs.realPath(f.repo);
+      yield* git(repo, 'add', '.');
+      yield* commit(repo, '--allow-empty');
+      const head = EffectString.trim(yield* git(repo, 'rev-parse', 'HEAD'));
+      const tree = EffectString.trim(yield* git(repo, 'rev-parse', 'HEAD^{tree}'));
+      const gitDir = EffectString.trim(yield* git(repo, 'rev-parse', '--absolute-git-dir'));
+      yield* f.fs.writeFileString(f.path.join(repo, 'next.ts'), 'uncommitted\n');
+      const object = {id: head, type: 'commit' as const, sha256: '', bytes: ''};
       const view = {
         bindingId: 'binding',
         repo,
         gitDir,
-        head: delivered,
+        head,
         tree,
-        objectFormat: delivered.length === 64 ? ('sha256' as const) : ('sha1' as const),
+        objectFormat: head.length === 64 ? ('sha256' as const) : ('sha1' as const),
         commitObject: object,
         treeObject: object,
         files: [],
         citations: [],
         citationRefs: [],
       };
-      yield* assertNativeJobLiveSource({...view, pinned: true});
+      yield* assertNativeJobLiveSource({...view, anchored: true});
       const live = yield* Effect.result(assertNativeJobLiveSource(view));
       refused(live, 'job-source-drift');
       if (Result.isFailure(live)) expect(live.failure.message).toContain('uncommitted changes');
-      const gone = yield* Effect.result(assertNativeJobLiveSource({...view, head: missing, pinned: true}));
+      const missing = pipe('0', EffectString.repeat(head.length));
+      const gone = yield* Effect.result(assertNativeJobLiveSource({...view, head: missing, anchored: true}));
       refused(gone, 'job-source-drift');
-      if (Result.isFailure(gone)) expect(gone.failure.message).toContain(`Fetch commit ${missing}`);
     }).pipe(run),
   );
 });
