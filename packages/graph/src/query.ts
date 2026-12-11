@@ -17,6 +17,7 @@ import {codeGraphLayout, type CodeGraphLayout} from './layout.js';
 import {CODE_GRAPH_GATE_LOCK_OPTIONS, withCodeGraphTargetWorktreeLock} from './maintenance/gate.js';
 import {purgeCodeGraphRepositoryRoot} from './maintenance.js';
 import {
+  recordCodeGraphLocalAssociationUse,
   recordVerifiedCodeGraphLocalAssociation,
   resolveAndRecordCodeGraphLocalAssociation,
 } from './local_provenance.js';
@@ -960,6 +961,7 @@ export class CodeGraphQueryService extends Context.Service<
                 }),
               );
               const identity = observation.identity;
+              yield* recordCodeGraphLocalAssociationUse(threadnoteHome, identity);
               const changed = options?.afterIdentityObserved === undefined ? observation.worktreeChanged : undefined;
               const status = yield* statusForIdentity(threadnoteHome, identity, options, true, changed, cwd);
               if (options?.requestMaintenance !== false) yield* requestMaintenance(threadnoteHome, identity);
@@ -975,6 +977,7 @@ export class CodeGraphQueryService extends Context.Service<
                   worktreeChanged: changed,
                   observeTogether,
                 } = yield* observeCodeGraphStatusSessionIdentity(threadnoteHome, cwd, expected, options);
+                yield* recordCodeGraphLocalAssociationUse(threadnoteHome, identity);
                 const layout = codeGraphLayout(path, threadnoteHome, identity.checkoutId, identity.worktreeId);
                 const observe = observeTogether(
                   statusForIdentity(threadnoteHome, identity, options, true, changed, cwd),

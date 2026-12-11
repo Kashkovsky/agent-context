@@ -377,6 +377,25 @@ describe('code graph private local provenance', () => {
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
+  effectIt.effect('records a fresh usedAt for a published-identity status read', () =>
+    Effect.gen(function* () {
+      const fixture = yield* effectProvenanceFixture();
+      const query = yield* CodeGraphQueryService;
+      const start = Date.parse('2026-12-11T00:00:00.000Z');
+      yield* TestClock.setTime(start);
+
+      yield* query.statusForPublishedIdentity(fixture.home, fixture.root, fixture.identity, {
+        observeWorktree: false,
+        requestMaintenance: false,
+      });
+
+      const record = readRecord(fixture.sidecar);
+      expect(record.schemaVersion === 2 ? record.usedAt : undefined).toBe(
+        DateTime.formatIso(DateTime.makeUnsafe(start)),
+      );
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
   effectIt.effect('uses one complete Git resolution per concurrent cadence-hit status observation', () =>
     Effect.gen(function* () {
       const fixture = yield* effectProvenanceFixture();
