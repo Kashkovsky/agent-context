@@ -18,6 +18,7 @@ import type {ShareRuntime} from '../types.js';
 import {runCommand} from '../utils.js';
 import type {TeamMemoryConflictStore} from './conflicts.js';
 import type {TeamMemoryMetrics, TeamMemoryPushResult} from './metrics.js';
+import type {SharePermanentFailure} from './share_health.js';
 import type {TeamMemoryWriteJournal} from './write_journal.js';
 
 /** Runs Git for the share pipeline. Tests script it; production runs `git` with Git fsync. */
@@ -80,15 +81,22 @@ export interface PendingCommit {
  * store followed Git; while it is set, the share accepts no durable write (see `storeFollowsGit`).
  */
 export interface StoreSyncMarker {
-  /** HEAD before the first rebase that the store has not followed yet. */
-  readonly from: string;
-  /** The remote commit that the last rebase brought in. */
-  readonly onto: string;
-  /** The merge base of `from` and `onto`, when Git has one. */
-  readonly base?: string;
-  /** In memory only: the lost local versions of `from..HEAD` are recorded. A marker read at start records them again. */
-  captured: boolean;
+  /**
+   * HEAD before the first rebase that the store has not followed yet. `undefined` when the marker file did not
+   * parse: the store then follows every owned memory path of HEAD.
+   */
+  readonly from: string | undefined;
+  /**
+   * The rebases whose lost local versions are not recorded yet: HEAD before the first of them and the remote commit
+   * of the last one. `undefined` once the capture is durable, so the next rebase starts its capture at its own HEAD.
+   */
+  capture: {readonly from: string; readonly onto: string} | undefined;
+  /** When the marker was first set, in epoch milliseconds; a marker older than the stuck age makes the share `stuck`. */
+  readonly since: number;
 }
+
+/** Why the store cannot load a remote file. These refusals do not change when the apply is tried again. */
+export type UnresolvedRemoteReason = 'identity-changed' | 'unparseable';
 
 export interface Lane {
   readonly share: string;
@@ -104,7 +112,7 @@ export interface Lane {
   pending: PendingCommit[];
   retrying: boolean;
   recovering: boolean;
-  permanentFailure: 'git-unavailable' | 'permanent-error' | undefined;
+  permanentFailure: SharePermanentFailure | undefined;
   backoffMilliseconds: number;
   /** When the backoff wait of a failed push ends, in epoch milliseconds; `undefined` outside a backoff. */
   retryAt: number | undefined;
@@ -115,6 +123,11 @@ export interface Lane {
   unresolvedFiles: readonly string[] | undefined;
   /** The count of all such files; the list is capped. */
   unresolvedTotal: number;
+  /**
+   * Remote files in HEAD that the store refuses for good, by worktree path. The store keeps its last good copy, reads
+   * serve it, and writes to such a memory fail; the share follows Git for every other file.
+   */
+  unresolvedRemote: Map<string, UnresolvedRemoteReason>;
 }
 
 /** The services that the lane modules provide to their store and worktree steps. */

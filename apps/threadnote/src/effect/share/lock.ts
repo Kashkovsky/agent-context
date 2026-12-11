@@ -104,6 +104,11 @@ export type ShareServerWriteLock = <A, E, R>(
 export interface SharedMemoryServerMode {
   /** The share lock; it can refuse the write before its critical section runs, for example while the share refreshes. */
   readonly lock: ShareServerWriteLock;
+  /**
+   * Runs in the share lock once the target memory URI is known, before anything is written; it can refuse a write
+   * to that memory, for example one whose Git version the server store cannot load.
+   */
+  readonly refuseTarget?: (memoryUri: string) => Effect.Effect<void, ShareWriteRefused>;
   /** Commits the file without a push, makes it durable, and returns the receipt lines. */
   readonly commit: (
     worktree: string,

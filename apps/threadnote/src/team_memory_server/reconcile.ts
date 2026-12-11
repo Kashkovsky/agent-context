@@ -14,6 +14,7 @@ import {parseMemoryDocument} from '@threadnote/memory/document';
 import {syncDirectoryBestEffort, syncWritableFile} from '@threadnote/platform/file/durability';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {cursorCloudMemoryRoot} from '../cursor/cloud.js';
+import {prepareSharedInboundContentEffect, sharedMemoryIdentityConflict} from '../share/core.js';
 import {applySharedWorktreeFilesToCanonicalStore} from '../share/sync.js';
 import {
   classifyPushFailure,
@@ -29,6 +30,7 @@ import {
   parseGitSha,
   sameContent,
   type StoreSyncMarker,
+  type UnresolvedRemoteReason,
 } from './lane.js';
 
 /** Why an operator retry failed, as a bounded code. */
@@ -37,12 +39,26 @@ export type TeamMemoryRetryFailureCause = 'git-unavailable' | 'journal-unavailab
 /** The store sync markers in the writer data home, one file per share. They are never in Git. */
 export const TEAM_MEMORY_STORE_SYNC_PATH = ['threadnote', 'team-memory', 'store-sync'] as const;
 
+/** The remote files that the store refuses for good, one file per share; see `Lane.unresolvedRemote`. */
+export const TEAM_MEMORY_UNRESOLVED_REMOTE_PATH = ['threadnote', 'team-memory', 'unresolved-remote'] as const;
+
 const StoreSyncFile = Schema.Struct({
-  from: Schema.String,
-  onto: Schema.String,
-  base: Schema.optionalKey(Schema.String),
+  from: Schema.optionalKey(Schema.String),
+  capture: Schema.optionalKey(Schema.Struct({from: Schema.String, onto: Schema.String})),
+  since: Schema.optionalKey(Schema.Finite),
 });
 const decodeStoreSyncFile = Schema.decodeUnknownOption(Schema.fromJsonString(StoreSyncFile));
+
+const UnresolvedRemoteFile = Schema.Array(
+  Schema.Struct({path: Schema.String, reason: Schema.Literals(['identity-changed', 'unparseable'])}),
+);
+const decodeUnresolvedRemoteFile = Schema.decodeUnknownOption(Schema.fromJsonString(UnresolvedRemoteFile));
+
+/** The Git messages of `git show <revision>:<path>` for a path that the commit does not have. */
+const MISSING_AT_REVISION = /^fatal: path '.*' (?:does not exist in|exists on disk, but not in) '/mu;
+
+/** The share worktree may be in the middle of a rebase that could not be aborted. */
+const isRebaseStuck = (lane: Lane) => lane.permanentFailure === 'rebase-stuck';
 
 export const wakeLane = (lane: Lane) => Effect.asVoid(Queue.offer(lane.wake, undefined));
 
@@ -106,6 +122,8 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
   const storeLocation = {account: runtime.account, home: runtime.agentContextHome, user: runtime.user};
   const markerDirectory = path.join(runtime.agentContextHome, ...TEAM_MEMORY_STORE_SYNC_PATH);
   const markerFile = (lane: Lane) => path.join(markerDirectory, `${encodeURIComponent(lane.share)}.json`);
+  const unresolvedDirectory = path.join(runtime.agentContextHome, ...TEAM_MEMORY_UNRESOLVED_REMOTE_PATH);
+  const unresolvedFile = (lane: Lane) => path.join(unresolvedDirectory, `${encodeURIComponent(lane.share)}.json`);
 
   /** The native store copy of a memory, or `undefined` when the store has none. */
   const readStored = (uri: string) =>
@@ -117,11 +135,17 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
       Effect.provideContext(services),
     );
 
-  /** The content of a file at a commit, or `undefined` when the commit has no such file. */
+  /**
+   * The content of a file at a commit, or `undefined` when the commit has no such file. Any other Git failure
+   * fails, so a caller never takes a failed read for a missing file.
+   */
   const showAt = (lane: Lane, revision: string, relativePath: string) =>
-    Effect.map(git.run(lane.worktree, ['show', `${revision}:${relativePath}`]), shown =>
-      shown.exitCode === 0 ? shown.stdout : undefined,
-    );
+    Effect.gen(function* () {
+      const shown = yield* git.run(lane.worktree, ['show', `${revision}:${relativePath}`]);
+      if (shown.exitCode === 0) return shown.stdout;
+      if (MISSING_AT_REVISION.test(shown.stderr)) return undefined;
+      return yield* Effect.fail('git-show-failed' as const);
+    });
 
   /** The content of `revision:path` objects, with one `git cat-file --batch`; one read per object as a fallback. */
   const showMany = (lane: Lane, specs: readonly (readonly [revision: string, relativePath: string])[]) =>
@@ -149,19 +173,30 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
       return each;
     });
 
-  /** The marker of a share on disk, or `undefined`. A marker that does not parse is logged and ignored. */
+  /**
+   * The marker of a share on disk, or `undefined`. A marker that does not parse still says that the store may lag
+   * HEAD, so it becomes a full follow: the store follows every owned memory path of HEAD, and the marker clears.
+   */
   const readMarker = (lane: Lane) =>
     Effect.gen(function* () {
       const text = yield* fs.readFileString(markerFile(lane)).pipe(Effect.option);
       if (Option.isNone(text)) return undefined;
       const decoded = decodeStoreSyncFile(text.value);
-      if (Option.isSome(decoded)) return {...decoded.value, captured: false} satisfies StoreSyncMarker;
-      yield* Effect.logError(`Team memory share ${lane.share}: the store sync marker does not parse; it is ignored.`);
-      return undefined;
+      const now = yield* Clock.currentTimeMillis;
+      if (Option.isSome(decoded))
+        return {
+          capture: decoded.value.capture,
+          from: decoded.value.from,
+          since: decoded.value.since ?? now,
+        } satisfies StoreSyncMarker;
+      yield* Effect.logError(
+        `Team memory share ${lane.share}: the store sync marker does not parse; the store follows all of HEAD.`,
+      );
+      return {capture: undefined, from: undefined, since: now} satisfies StoreSyncMarker;
     });
 
-  /** Makes the marker durable before Git changes HEAD, then sets it in memory. */
-  const setMarker = (lane: Lane, marker: StoreSyncMarker) =>
+  /** Writes a durable copy of a marker; the file is replaced in one rename. */
+  const writeMarker = (lane: Lane, marker: StoreSyncMarker) =>
     Effect.gen(function* () {
       const file = markerFile(lane);
       const temporary = `${file}.tmp`;
@@ -169,17 +204,57 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
       yield* fs.writeFileString(
         temporary,
         JSON.stringify({
-          from: marker.from,
-          onto: marker.onto,
-          ...(marker.base === undefined ? {} : {base: marker.base}),
+          since: marker.since,
+          ...(marker.from === undefined ? {} : {from: marker.from}),
+          ...(marker.capture === undefined ? {} : {capture: marker.capture}),
         }),
         {mode: 0o600},
       );
       yield* syncWritableFile(fs, temporary);
       yield* fs.rename(temporary, file);
       yield* syncDirectoryBestEffort(fs, markerDirectory);
+    });
+
+  /** Makes the marker durable before Git changes HEAD, then sets it in memory. */
+  const setMarker = (lane: Lane, marker: StoreSyncMarker) =>
+    Effect.gen(function* () {
+      yield* writeMarker(lane, marker);
       lane.storeSync = marker;
     });
+
+  /** The remote files that the store refused for good, as the last run left them. A file that does not parse is empty. */
+  const readUnresolvedRemote = (lane: Lane) =>
+    Effect.gen(function* () {
+      const text = yield* fs.readFileString(unresolvedFile(lane)).pipe(Effect.option);
+      const decoded = Option.isNone(text) ? Option.none() : decodeUnresolvedRemoteFile(text.value);
+      return new Map<string, UnresolvedRemoteReason>(
+        Option.isNone(decoded) ? [] : EffectArray.map(decoded.value, entry => [entry.path, entry.reason] as const),
+      );
+    });
+
+  /** Makes the unresolved remote files of a lane durable, in the share lock. */
+  const writeUnresolvedRemote = (lane: Lane) =>
+    lane.lock(
+      Effect.gen(function* () {
+        const file = unresolvedFile(lane);
+        if (lane.unresolvedRemote.size === 0) {
+          yield* fs.remove(file, {force: true});
+          return;
+        }
+        const temporary = `${file}.tmp`;
+        yield* fs.makeDirectory(unresolvedDirectory, {recursive: true, mode: 0o700});
+        yield* fs.writeFileString(
+          temporary,
+          JSON.stringify(
+            EffectArray.map([...lane.unresolvedRemote], ([relativePath, reason]) => ({path: relativePath, reason})),
+          ),
+          {mode: 0o600},
+        );
+        yield* syncWritableFile(fs, temporary);
+        yield* fs.rename(temporary, file);
+        yield* syncDirectoryBestEffort(fs, unresolvedDirectory);
+      }),
+    );
 
   const clearMarker = (lane: Lane) =>
     Effect.gen(function* () {
@@ -272,43 +347,110 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
       yield* journal.markConflict(lane.share, sequences);
     });
 
-  /** The owned memory files that differ between two commits; it fails when Git cannot tell. */
+  /**
+   * The owned memory files that differ between two commits; it fails when Git cannot tell. Rename detection is off,
+   * so a renamed memory lists both its old and its new path.
+   */
   const changedFiles = (lane: Lane, from: string, to: string) =>
     Effect.gen(function* () {
       if (from === to) return [];
-      const diff = yield* git.run(lane.worktree, ['diff', '--name-only', '-z', from, to, '--', OWNED_MEMORY_DIRECTORY]);
+      const diff = yield* git.run(lane.worktree, [
+        'diff',
+        '--no-renames',
+        '--name-only',
+        '-z',
+        from,
+        to,
+        '--',
+        OWNED_MEMORY_DIRECTORY,
+      ]);
       if (diff.exitCode !== 0) return yield* Effect.fail('git-diff-failed' as const);
       return EffectArray.filter(EffectString.split('\0')(diff.stdout), file => OWNED_MEMORY_PATH.test(file));
     });
 
   /**
-   * Records the local versions that the rebases since `marker.from` lost, from Git alone: a file whose local commits
-   * changed it (`from` differs from the merge base) and that HEAD now holds exactly as the remote (`onto`) holds it
-   * lost its local version. That covers a conflict that kept the remote version and a remote delete that won. A
-   * clean merge holds both changes, so it is no loss: the write stays `pending` until its push, and the store
-   * follows the merged version. Runs in the share lock; recording again is a no-op.
+   * Every owned memory path that HEAD or the native store has, for a full follow: the store then follows HEAD for
+   * each of them, so a file that HEAD removed leaves the store too. It fails when Git or the store cannot tell.
    */
-  const captureLostVersions = (lane: Lane, marker: StoreSyncMarker, head: string, changed: readonly string[]) =>
+  const allOwnedFiles = (lane: Lane) =>
     Effect.gen(function* () {
-      const revisions = [marker.from, marker.onto, head, ...(marker.base === undefined ? [] : [marker.base])];
+      const listed = yield* git.run(lane.worktree, ['ls-files', '-z', '--', OWNED_MEMORY_DIRECTORY]);
+      if (listed.exitCode !== 0) return yield* Effect.fail('git-ls-files-failed' as const);
+      const store = yield* ResourceStore;
+      const stored = yield* store
+        .list(storeLocation, `${lane.root}/${OWNED_MEMORY_DIRECTORY}`, {recursive: true})
+        .pipe(Effect.catchTag('ResourceNotFound', () => Effect.succeed([])));
+      const files = new Set(EffectString.split('\0')(listed.stdout));
+      for (const entry of stored)
+        if (entry.type === 'file' && EffectString.startsWith(`${lane.root}/`)(entry.uri))
+          files.add(EffectString.slice(lane.root.length + 1)(entry.uri));
+      return EffectArray.filter([...files], file => OWNED_MEMORY_PATH.test(file));
+    }).pipe(Effect.provideContext(services));
+
+  /** The merge base of two commits, or `undefined` when they have none; it fails when Git cannot tell. */
+  const mergeBase = (lane: Lane, left: string, right: string) =>
+    Effect.gen(function* () {
+      const result = yield* git.run(lane.worktree, ['merge-base', left, right]);
+      if (result.exitCode === 1 && EffectString.trim(result.stdout).length === 0) return undefined;
+      const sha = parseGitSha(result);
+      return sha === undefined ? yield* Effect.fail('git-merge-base-failed' as const) : sha;
+    });
+
+  /**
+   * Records the local versions that the rebases of a capture lost, from Git alone: a file whose local commits
+   * changed it (`capture.from` differs from the merge base with `capture.onto`) and that HEAD now holds exactly as
+   * the remote (`capture.onto`) holds it lost its local version. That covers a conflict that kept the remote version
+   * and a remote delete that won. A clean merge holds both changes, so it is no loss: the write stays `pending` until
+   * its push, and the store follows the merged version. Then the marker file drops the capture, so the next rebase
+   * starts its own capture at its HEAD. Runs in the share lock; recording again is a no-op.
+   */
+  const captureLostVersions = (lane: Lane, marker: StoreSyncMarker, head: string) =>
+    Effect.gen(function* () {
+      const capture = marker.capture;
+      if (capture === undefined) return;
+      const changed = yield* changedFiles(lane, capture.from, head);
+      const base = changed.length === 0 ? undefined : yield* mergeBase(lane, capture.from, capture.onto);
+      const revisions = [capture.from, capture.onto, head, ...(base === undefined ? [] : [base])];
       const blobs = yield* showMany(
         lane,
         EffectArray.flatMap(changed, file => EffectArray.map(revisions, revision => [revision, file] as const)),
       );
       for (const file of changed) {
-        const local = blobs.get(`${marker.from}:${file}`);
+        const local = blobs.get(`${capture.from}:${file}`);
         const now = blobs.get(`${head}:${file}`);
-        const base = marker.base === undefined ? undefined : blobs.get(`${marker.base}:${file}`);
-        if (local === undefined || local === base) continue;
-        if (now === blobs.get(`${marker.onto}:${file}`) && local !== now)
-          yield* recordLostVersion(lane, file, local, now, marker.base);
+        const atBase = base === undefined ? undefined : blobs.get(`${base}:${file}`);
+        if (local === undefined || local === atBase) continue;
+        if (now === blobs.get(`${capture.onto}:${file}`) && local !== now)
+          yield* recordLostVersion(lane, file, local, now, base);
       }
-      marker.captured = true;
+      yield* writeMarker(lane, {...marker, capture: undefined});
+      marker.capture = undefined;
+    });
+
+  /**
+   * The reason why the store refuses a remote file for good, or `undefined` when the refusal may pass on a later
+   * try, such as an I/O error. Content that does not parse and a changed memory identity never pass.
+   */
+  const permanentRefusal = (lane: Lane, relativePath: string) =>
+    Effect.gen(function* () {
+      const uri = `${lane.root}/${relativePath}`;
+      const raw = yield* fs.readFileString(path.join(lane.worktree, relativePath)).pipe(Effect.option);
+      if (Option.isNone(raw)) return undefined;
+      const prepared = yield* prepareSharedInboundContentEffect(uri, raw.value).pipe(Effect.option);
+      if (Option.isNone(prepared) || parseMemoryDocument(uri, prepared.value) === undefined)
+        return 'unparseable' as const;
+      const stored = yield* readStored(uri);
+      return stored !== undefined && sharedMemoryIdentityConflict(uri, stored, prepared.value) !== undefined
+        ? ('identity-changed' as const)
+        : undefined;
     });
 
   /**
    * Makes the native store copy and the recall index of files follow the worktree, as a share sync does. Each
-   * file's presence is checked again under its memory URI lock. Returns false when any file still differs.
+   * file's presence is checked again under its memory URI lock. A file that the store refuses for good becomes an
+   * unresolved remote file of the lane (see `Lane.unresolvedRemote`), and a file that follows leaves that list.
+   * Returns false when any other file still differs, or the list could not be made durable. Call it outside the
+   * share lock.
    */
   const refreshStore = (lane: Lane, relativePaths: readonly string[]) =>
     relativePaths.length === 0
@@ -321,10 +463,32 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
               status: present ? ('modified' as const) : ('removed' as const),
             })),
           );
-          const failed = yield* applySharedWorktreeFilesToCanonicalStore(runtime, lane.share, changes);
-          if (failed.length === 0) return true;
+          const failed = new Set(
+            EffectArray.map(
+              yield* applySharedWorktreeFilesToCanonicalStore(runtime, lane.share, changes),
+              change => change.relativePath,
+            ),
+          );
+          const before = JSON.stringify([...lane.unresolvedRemote]);
+          let transient = 0;
+          for (const relativePath of relativePaths) {
+            if (!failed.has(relativePath)) {
+              lane.unresolvedRemote.delete(relativePath);
+              continue;
+            }
+            const reason = yield* permanentRefusal(lane, relativePath);
+            if (reason === undefined) transient += 1;
+            else {
+              lane.unresolvedRemote.set(relativePath, reason);
+              yield* Effect.logError(
+                `Team memory share ${lane.share}: the store cannot load ${relativePath} from Git (${reason}); it keeps its last good copy.`,
+              );
+            }
+          }
+          if (JSON.stringify([...lane.unresolvedRemote]) !== before) yield* writeUnresolvedRemote(lane);
+          if (transient === 0) return true;
           yield* Effect.logError(
-            `Team memory share ${lane.share}: ${failed.length} memory files still differ from Git in the native store.`,
+            `Team memory share ${lane.share}: ${transient} memory files still differ from Git in the native store.`,
           );
           return false;
         }).pipe(
@@ -341,10 +505,15 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
 
   /**
    * Store follows Git: completes the store sync marker of a lane. In the share lock it records the lost local
-   * versions if that is not done yet and lists the memory files of `from..HEAD`; outside the lock the native store
-   * and the recall index follow them; in the lock again the marker is cleared. When a newer rebase replaced the
-   * marker meanwhile, it starts again with that one. Returns true when the share has no marker any more. A failure
-   * is logged and keeps the marker. The P4 refresh reuses it.
+   * versions if that is not done yet and lists the memory files of `from..HEAD`, or every owned path for a full
+   * follow; outside the lock the native store and the recall index follow them; in the lock again the marker is
+   * cleared. A file that the store refuses for good does not keep the marker (see `refreshStore`). When a newer
+   * rebase replaced the marker meanwhile, it starts again with that one. Returns true when the share has no marker
+   * any more. A failure is logged and keeps the marker. It never runs on a worktree whose rebase could not be
+   * aborted.
+   *
+   * It takes the share lock (`lane.lock`) itself, which is not reentrant: never call it inside that lock, for
+   * example from a section that the writer `lockFor` runs. The P4 refresh reuses it.
    */
   const storeFollowsGit = (lane: Lane): Effect.Effect<boolean> =>
     Effect.gen(function* () {
@@ -353,11 +522,11 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
       const changed = yield* lane.lock(
         Effect.gen(function* () {
           if (lane.storeSync !== marker) return undefined;
+          if (lane.permanentFailure === 'rebase-stuck') return yield* Effect.fail('rebase-stuck' as const);
           const head = parseGitSha(yield* git.run(lane.worktree, ['rev-parse', 'HEAD']));
           if (head === undefined) return yield* Effect.fail('git-head-unknown' as const);
-          const files = yield* changedFiles(lane, marker.from, head);
-          if (!marker.captured) yield* captureLostVersions(lane, marker, head, files);
-          return files;
+          yield* captureLostVersions(lane, marker, head);
+          return marker.from === undefined ? yield* allOwnedFiles(lane) : yield* changedFiles(lane, marker.from, head);
         }),
       );
       if (changed !== undefined && !(yield* refreshStore(lane, changed))) return false;
@@ -381,6 +550,8 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
    * Rebases the local commits on `upstream`. A conflicted file keeps the upstream version: `checkout --ours` where
    * the upstream has it, and `git rm` where the upstream removed it, so a remote delete wins. Every Git step is
    * checked; a failed step aborts the rebase, and HEAD stays where it was. Returns true when the rebase finished.
+   * When the abort fails too, HEAD may be in the middle of the rebase: the share becomes `stuck` with
+   * `rebase-stuck`, and nothing pushes or follows that HEAD until the operator retry finds the branch again.
    */
   const rebaseOnto = (lane: Lane, upstream: string) =>
     Effect.gen(function* () {
@@ -417,18 +588,28 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
         );
       }
       if (result.exitCode === 0) return true;
-      yield* git.run(lane.worktree, ['rebase', '--abort']);
+      const aborted = yield* git.run(lane.worktree, ['rebase', '--abort']).pipe(
+        Effect.map(abort => abort.exitCode === 0),
+        Effect.orElseSucceed(() => false),
+      );
+      if (!aborted) {
+        lane.permanentFailure = 'rebase-stuck';
+        yield* Effect.logError(`Team memory share ${lane.share}: the failed rebase could not be aborted.`);
+      }
       return false;
     });
 
   /**
    * Integrates the remote branch: the fetch runs outside the share lock, so writes go on while it waits on the
    * network. In the lock, the store sync marker becomes durable before the rebase moves HEAD; then the rebase, the
-   * backlog count and the capture of lost local versions run. A capture failure keeps the marker uncaptured, so no
-   * write becomes `pushed` before a later capture. The store follows Git later (`storeFollowsGit`): writes stay
+   * backlog count and the capture of lost local versions run. A capture failure keeps the capture in the marker, so
+   * no write becomes `pushed` before a later capture. The store follows Git later (`storeFollowsGit`): writes stay
    * refused until then, so the caller may push first. Both the push lane, after a non-fast-forward, and the P4
    * refresh call it. Returns `ok`, or the failure class of the fetch; a failed rebase or Git output that does not
-   * parse is transient and keeps the backlog.
+   * parse is transient and keeps the backlog, and a rebase that could not be aborted is `permanent`.
+   *
+   * It takes the share lock (`lane.lock`) itself, which is not reentrant: never call it inside that lock, for
+   * example from a section that the writer `lockFor` runs.
    */
   const integrateRemote = (lane: Lane, branch: string) =>
     Effect.gen(function* () {
@@ -443,11 +624,17 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           const localHead = parseGitSha(yield* git.run(lane.worktree, ['rev-parse', 'HEAD']));
           const onto = parseGitSha(yield* git.run(lane.worktree, ['rev-parse', upstream]));
           if (localHead === undefined || onto === undefined) return 'transient' as const;
-          // A marker that the store has not followed yet keeps its start: the store lags since then.
-          const from = lane.storeSync?.from ?? localHead;
-          const base = parseGitSha(yield* git.run(lane.worktree, ['merge-base', from, onto]));
-          yield* setMarker(lane, {captured: false, from, onto, ...(base === undefined ? {} : {base})});
-          if (!(yield* rebaseOnto(lane, upstream))) return 'transient' as const;
+          if (isRebaseStuck(lane)) return 'permanent' as const;
+          // A marker that the store has not followed yet keeps its start: the store lags since then. A capture that
+          // is recorded starts again at this HEAD; one that is not keeps its start, as its lost versions still count.
+          const existing = lane.storeSync;
+          yield* setMarker(lane, {
+            capture: {from: existing?.capture?.from ?? localHead, onto},
+            from: existing === undefined ? localHead : existing.from,
+            since: existing?.since ?? (yield* Clock.currentTimeMillis),
+          });
+          if (!(yield* rebaseOnto(lane, upstream)))
+            return isRebaseStuck(lane) ? ('permanent' as const) : ('transient' as const);
           // The backlog shrinks by the commits that the rebase dropped. An unknown count keeps the whole backlog;
           // the next push settles it.
           const ahead = parseGitCount(yield* git.run(lane.worktree, ['rev-list', '--count', `${upstream}..HEAD`]));
@@ -455,8 +642,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           const marker = lane.storeSync;
           const head = parseGitSha(yield* git.run(lane.worktree, ['rev-parse', 'HEAD']));
           if (marker !== undefined && head !== undefined)
-            yield* changedFiles(lane, marker.from, head).pipe(
-              Effect.flatMap(files => captureLostVersions(lane, marker, head, files)),
+            yield* captureLostVersions(lane, marker, head).pipe(
               Effect.catchCauseIf(
                 cause => !Cause.hasInterrupts(cause),
                 cause => Effect.logError(`Team memory share ${lane.share}: conflict capture failed.`, cause),
@@ -501,7 +687,10 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           const readBranch = Effect.map(git.run(lane.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']), head =>
             head.exitCode === 0 ? EffectString.trim(head.stdout) : '',
           );
-          if (start) lane.storeSync = yield* readMarker(lane);
+          if (start) {
+            lane.storeSync = yield* readMarker(lane);
+            lane.unresolvedRemote = yield* readUnresolvedRemote(lane);
+          }
           let branch = yield* readBranch;
           if (branch === 'HEAD') {
             yield* git.run(lane.worktree, ['rebase', '--abort']);
@@ -527,6 +716,9 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
       );
       if (lane.permanentFailure !== undefined) return;
       yield* storeFollowsGit(lane);
+      // The files that the store refused for good are tried again, for example after a fix in Git.
+      if (lane.unresolvedRemote.size > 0 && lane.storeSync === undefined)
+        yield* refreshStore(lane, [...lane.unresolvedRemote.keys()]);
       if (!reread) return;
       lane.recovering = lane.pending.length > 0;
       if (lane.pending.length > 0 || lane.storeSync !== undefined) return yield* wakeLane(lane);
@@ -546,7 +738,6 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
     integrateRemote,
     prepareLane,
     readStored,
-    recordLostVersion,
     refreshStore,
     showAt,
     storeFollowsGit,
@@ -579,6 +770,7 @@ export const makeLane = Effect.fnUntraced(function* (
     share: share.id,
     storeSync: undefined,
     unresolvedFiles: undefined,
+    unresolvedRemote: new Map(),
     unresolvedTotal: 0,
     wake: yield* Queue.sliding<void>(1),
     worktree: share.worktree,

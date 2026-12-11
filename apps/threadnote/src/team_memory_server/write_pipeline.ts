@@ -37,8 +37,10 @@ import {
   type Lane,
   makeDefaultShareGitRunner,
   sameContent,
+  MAX_UNRESOLVED_FILES,
   type ShareGitRunner,
   teamMemoryContentDigest,
+  type UnresolvedRemoteReason,
 } from './lane.js';
 import type {TeamMemoryMetrics, TeamMemoryPushResult, TeamMemoryShareGauge} from './metrics.js';
 import {
@@ -75,6 +77,9 @@ export {
   type PushFailureClass,
 } from './push_lane.js';
 export type {TeamMemoryRetryFailureCause} from './reconcile.js';
+
+/** The retry hint of a `share-refreshing` refusal: the store follow is local work. */
+const SHARE_REFRESHING_RETRY_AFTER_MILLISECONDS = 2000;
 
 /** `settled` is an older write whose record left memory: a durable write in Git, or a stored or replaced handoff. */
 export type TeamMemoryOperationState = 'conflict' | 'pending' | 'pushed' | 'settled' | 'stored' | 'stuck';
@@ -114,6 +119,13 @@ export interface TeamMemoryShareStatus {
   readonly unresolvedFiles?: readonly string[];
   /** The count of all such files. */
   readonly unresolvedFilesTotal?: number;
+  /**
+   * Files in Git that the server store cannot load, at most 20, with a bounded reason. Reads serve the last good
+   * store copy of each, and writes to them fail with `remote-file-unresolved`.
+   */
+  readonly unresolvedRemoteFiles?: readonly {readonly path: string; readonly reason: UnresolvedRemoteReason}[];
+  /** The count of all such files. */
+  readonly unresolvedRemoteFilesTotal?: number;
   /** What the operator does next, for an unhealthy share that needs the operator. */
   readonly operatorHint?: string;
 }
@@ -144,6 +156,8 @@ interface WriteCall {
   settleFailed: boolean;
   /** The share refused the write while its store follows Git; nothing was written. */
   refreshing: boolean;
+  /** The share refused the write because Git holds a version of its memory that the store cannot load. */
+  unresolvedRemote?: {readonly memoryUri: string; readonly reason: UnresolvedRemoteReason};
 }
 
 const structuredOf = (result: CallToolResult): Readonly<Record<string, unknown>> =>
@@ -214,8 +228,10 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         permanentFailure: lane.permanentFailure,
         recovering: lane.recovering,
         retrying: lane.retrying,
+        storeSync: lane.storeSync === undefined ? undefined : {since: lane.storeSync.since},
         uncheckedFiles: lane.unresolvedFiles === undefined,
         unresolvedFiles: lane.unresolvedFiles !== undefined && lane.unresolvedFiles.length > 0,
+        unresolvedRemoteFiles: lane.unresolvedRemote.size > 0,
       },
       now,
       limits,
@@ -278,9 +294,10 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
    * Settles an unchanged write in the same share lock section as its write decision. When the worktree holds the
    * stored content, the commit proves it: it commits nothing when Git has it, and commits a write that a crash left
    * uncommitted. When the worktree differs, Git wins, and the stored content is never written to Git: the store sync
-   * marker refuses writes until the store followed every change that Git brought in, so a store copy that differs
-   * from the worktree here is not a newer local write. A lost unpushed write becomes a recorded `conflict`, the write
-   * gets a `memory-conflict` with the Git hash (or `memory-deleted`), and the store follows Git after the lock.
+   * marker refuses writes until the store followed every change that Git brought in, and the capture before it
+   * recorded every lost local version, so a store copy that differs from the worktree here is not a newer local
+   * write. The write gets a `memory-conflict` with the Git hash (or `memory-deleted`), and the store follows Git
+   * after the lock.
    */
   const settleUnchanged = (lane: Lane, call: WriteCall, memoryUri: string) =>
     Effect.gen(function* () {
@@ -301,8 +318,6 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         return;
       }
       const last = journal.lastWriteForUri(memoryUri);
-      if (last?.committed === true && last.digest === teamMemoryContentDigest(stored) && !journal.isPushed(last))
-        yield* reconciler.recordLostVersion(lane, relativePath, stored, head, undefined);
       const record = head === undefined ? undefined : parseMemoryDocument(memoryUri, head);
       call.conflict = {
         deleted: head === undefined,
@@ -327,6 +342,17 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
 
   const modeFor = (lane: Lane, call: WriteCall): SharedMemoryServerMode => ({
     commit: commitInLane(lane, call),
+    // A memory whose Git version the store cannot load keeps its last good store copy; a write to it is refused.
+    refuseTarget: memoryUri =>
+      Effect.suspend(() => {
+        const relativePath = relativePathOf(lane, memoryUri);
+        const reason = relativePath === undefined ? undefined : lane.unresolvedRemote.get(relativePath);
+        if (reason === undefined) return Effect.void;
+        call.unresolvedRemote = {memoryUri, reason};
+        return Effect.fail(
+          ShareWriteRefused.make({message: `Git holds a version of ${memoryUri} that the store cannot load.`}),
+        );
+      }),
     impliedExpectedHash: (expected, existing) =>
       expected ?? (existing === undefined ? undefined : memoryRecordCallerContentHash(existing)),
     // An unchanged write settles before the share lock is released, so no other write can come between. A write that
@@ -377,13 +403,27 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
 
   /**
    * The write was refused, not applied: Git brought in remote content, and the server store has not followed it yet.
-   * It fails at once instead of waiting; the follow is local work, so a retry after a few seconds succeeds.
+   * It fails at once instead of waiting, with the `failed` state of the write-status contract and a retry hint.
    */
   const shareRefreshing = (lane: Lane) =>
     teamMemoryWriteFailure(
       'share-refreshing',
-      `share-refreshing: share ${lane.share} is bringing the server store in line with changes that reached Git. Nothing was written. Send the same write again in a few seconds; it is safe to retry.`,
-      {retrySafe: true, share: lane.share},
+      `Share ${lane.share} is bringing the server store in line with changes that reached Git. Nothing was written. It is safe to send the same write again after retryAfterMs.`,
+      {retryAfterMs: SHARE_REFRESHING_RETRY_AFTER_MILLISECONDS, retrySafe: true, share: lane.share, state: 'failed'},
+    );
+
+  /** The write was refused, not applied: Git holds a version of this memory that the server store cannot load. */
+  const remoteFileUnresolved = (lane: Lane, unresolved: NonNullable<WriteCall['unresolvedRemote']>) =>
+    teamMemoryWriteFailure(
+      'remote-file-unresolved',
+      `Git holds a version of ${unresolved.memoryUri} that the server cannot load (${unresolved.reason}). Nothing was written. Reads return the last good server copy. Writes to this memory fail until the file is fixed in Git; other memories of share ${lane.share} accept writes.`,
+      {
+        memoryUri: unresolved.memoryUri,
+        reason: unresolved.reason,
+        retrySafe: false,
+        share: lane.share,
+        state: 'failed',
+      },
     );
 
   const receiptFields = (lane: Lane, record: TeamMemoryWriteRecord, now: number) => {
@@ -439,6 +479,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       const structured = structuredOf(result);
       const memoryUri = typeof structured.memoryUri === 'string' ? structured.memoryUri : undefined;
       if (call.refreshing) return shareRefreshing(lane);
+      if (call.unresolvedRemote !== undefined) return remoteFileUnresolved(lane, call.unresolvedRemote);
       if (call.diverged && call.record === undefined) return worktreeDiverged(lane);
       if (result.isError === true) {
         if (call.committedWithoutRecord) return journalUnavailable;
@@ -636,6 +677,12 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       case 'permanent-error':
       case 'git-unavailable':
         return `Restore Git access for the share, then run: threadnote serve admin retry-share ${lane.share}`;
+      case 'rebase-stuck':
+        return `A rebase in the share worktree could not be aborted. Abort it in the worktree, then run: threadnote serve admin retry-share ${lane.share}`;
+      case 'store-sync-age':
+        return `The server store does not follow Git. Check the writer log for the files that fail, fix them, then run: threadnote serve admin retry-share ${lane.share}`;
+      case 'unresolved-remote-files':
+        return `Fix or remove the listed files in Git, which the server cannot load, then run: threadnote serve admin retry-share ${lane.share}`;
       default:
         return undefined;
     }
@@ -658,6 +705,15 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         ...(lane.unresolvedFiles === undefined || lane.unresolvedFiles.length > 0
           ? {unresolvedFiles: lane.unresolvedFiles ?? [], unresolvedFilesTotal: lane.unresolvedTotal}
           : {}),
+        ...(lane.unresolvedRemote.size === 0
+          ? {}
+          : {
+              unresolvedRemoteFiles: EffectArray.map(
+                [...lane.unresolvedRemote].slice(0, MAX_UNRESOLVED_FILES),
+                ([file, reason]) => ({path: file, reason}),
+              ),
+              unresolvedRemoteFilesTotal: lane.unresolvedRemote.size,
+            }),
         ...(hint === undefined ? {} : {operatorHint: hint}),
       };
     });

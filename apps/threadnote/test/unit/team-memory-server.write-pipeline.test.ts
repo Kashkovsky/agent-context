@@ -404,7 +404,6 @@ describe('push retry by class', () => {
         'status',
         'push',
         'fetch',
-        'merge-base',
         'rebase',
         'rev-list',
         'push',

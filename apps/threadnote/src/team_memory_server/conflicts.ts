@@ -86,19 +86,17 @@ export const makeTeamMemoryConflictStore = Effect.fn('teamMemory.conflictStore')
     });
 
   /**
-   * Records a conflict durably; returns false when the same conflict is already recorded. When the same lost
-   * version comes back with new write sequences, the record gains them.
+   * Records a conflict durably; returns false when the same conflict is already recorded, open or resolved. When
+   * the same lost version comes back with new write sequences, the record gains them. A resolved record keeps its
+   * resolve time, so a capture again, for example after a restart, never opens it again.
    */
   const record = (input: TeamMemoryConflictInput, at: number) =>
     Effect.gen(function* () {
       const id = teamMemoryConflictId(input.share, input.relativePath, input.localContent);
-      if (summaries.has(id)) {
-        const existing = yield* readRecord(id);
-        if (
-          existing === undefined ||
-          EffectArray.every(input.sequences, sequence => existing.sequences.includes(sequence))
-        )
-          return false;
+      const existing = yield* readRecord(id);
+      if (existing === undefined && summaries.has(id)) return false;
+      if (existing?.id === id) {
+        if (EffectArray.every(input.sequences, sequence => existing.sequences.includes(sequence))) return false;
         yield* writeRecord({...existing, sequences: EffectArray.union(existing.sequences, input.sequences)});
         return false;
       }

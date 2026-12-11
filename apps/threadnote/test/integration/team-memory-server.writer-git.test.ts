@@ -836,4 +836,118 @@ describe('team memory writer over a local bare Git remote', () => {
       }).pipe(provideTestLayer(ApplicationLayer)),
     180_000,
   );
+
+  effectIt.live(
+    'a laptop rename of a memory moves it in the server store: the old URI is gone and the new one reads',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* makeWriterHome();
+        const {tool, writer} = yield* startWriter(fixture, {batchWindowMilliseconds: 600_000});
+        const remoteBefore = yield* remoteCommits(fixture.bare);
+        const first = yield* tool('remember_context', remember('cache', 'The cache evicts entries after ten minutes.'));
+        yield* writer.retryShare(SHARE);
+        yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 1, 'the first push');
+        const laptop = `${fixture.root}/laptop-rename`;
+        yield* runCommand('git', ['clone', fixture.bare, laptop]);
+        yield* identity(laptop);
+        yield* git(laptop, 'mv', 'durable/projects/demo/cache.md', 'durable/projects/demo/cache-policy.md');
+        yield* git(laptop, 'commit', '-m', 'laptop rename');
+        yield* git(laptop, 'push', 'origin', 'HEAD:main');
+        // An unpushed server commit makes the next push integrate the rename.
+        yield* tool('remember_context', remember('runbook', 'Page the on-call engineer first.'));
+        yield* writer.retryShare(SHARE);
+        yield* eventually(
+          remoteCommits(fixture.bare),
+          count => count === remoteBefore + 3,
+          'the push after the rename',
+        );
+        yield* storeSynced(fixture);
+        const oldUri = String(structured(first).memoryUri);
+        const newUri = EffectString.replace('/cache.md', '/cache-policy.md')(oldUri);
+        expect(yield* fs.exists(storeFileOf(fixture))).toBe(false);
+        expect(yield* tool('read_context', {uri: oldUri})).toMatchObject({isError: true});
+        const read = yield* tool('read_context', {uri: newUri});
+        expect(read.isError, JSON.stringify(read.content)).not.toBe(true);
+        expect(JSON.stringify(read)).toContain('The cache evicts entries after ten minutes.');
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
+
+  effectIt.live(
+    'a remote file that the store cannot load does not block the share: other writes succeed and health names it',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* makeWriterHome();
+        const {tool, writer} = yield* startWriter(fixture, {batchWindowMilliseconds: 600_000});
+        const remoteBefore = yield* remoteCommits(fixture.bare);
+        const runbook = yield* tool('remember_context', remember('runbook', 'Page the on-call engineer first.'));
+        yield* writer.retryShare(SHARE);
+        yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 1, 'the first push');
+        const laptop = `${fixture.root}/laptop-broken`;
+        yield* runCommand('git', ['clone', fixture.bare, laptop]);
+        yield* identity(laptop);
+        yield* fs.writeFileString(`${laptop}/durable/projects/demo/runbook.md`, 'This is not a memory document.\n');
+        yield* git(laptop, 'commit', '-am', 'laptop breaks the runbook');
+        yield* git(laptop, 'push', 'origin', 'HEAD:main');
+        yield* tool('remember_context', remember('cache', 'The cache evicts entries after ten minutes.'));
+        yield* writer.retryShare(SHARE);
+        yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 3, 'the integrated push');
+        yield* storeSynced(fixture);
+        expect((yield* writer.shareStatuses)[0]).toMatchObject({
+          operatorHint: expect.stringContaining(`threadnote serve admin retry-share ${SHARE}`),
+          reason: 'unresolved-remote-files',
+          state: 'degraded',
+          unresolvedRemoteFiles: [{path: 'durable/projects/demo/runbook.md', reason: 'unparseable'}],
+          unresolvedRemoteFilesTotal: 1,
+        });
+        // Another memory of the share accepts writes.
+        const other = yield* tool('remember_context', remember('other', 'Another note.'));
+        expect(other.isError, JSON.stringify(other.content)).not.toBe(true);
+        // Reads of the unloadable memory serve the last good store copy; writes to it fail with a per-URI code.
+        const uri = String(structured(runbook).memoryUri);
+        expect(JSON.stringify(yield* tool('read_context', {uri}))).toContain('Page the on-call engineer first.');
+        expect(yield* tool('remember_context', remember('runbook', 'Page the incident lead first.'))).toMatchObject({
+          isError: true,
+          structuredContent: {failureCode: 'remote-file-unresolved', memoryUri: uri, reason: 'unparseable'},
+        });
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
+
+  effectIt.live(
+    'a store sync marker that does not parse makes the store follow all of HEAD before the share accepts writes',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* makeWriterHome();
+        const first = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const {tool, writer} = yield* startWriter(fixture);
+            const written = yield* tool(
+              'remember_context',
+              remember('cache', 'The cache evicts entries after ten minutes.'),
+            );
+            yield* writer.retryShare(SHARE);
+            yield* eventually(
+              tool('memory_write_status', {operationId: String(structured(written).operationId)}),
+              result => structured(result).state === 'pushed',
+              'the first push',
+            );
+            return written;
+          }),
+        );
+        // Git has a memory that the store lost, and the marker file is torn.
+        yield* fs.remove(storeFileOf(fixture));
+        yield* fs.makeDirectory(`${fixture.home}/threadnote/team-memory/store-sync`, {recursive: true});
+        yield* fs.writeFileString(storeSyncMarkerOf(fixture), '{"from":');
+        const {tool} = yield* startWriter(fixture);
+        expect(yield* fs.exists(storeSyncMarkerOf(fixture))).toBe(false);
+        expect(JSON.stringify(yield* tool('read_context', {uri: String(structured(first).memoryUri)}))).toContain(
+          'The cache evicts entries after ten minutes.',
+        );
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
 });

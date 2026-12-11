@@ -156,16 +156,17 @@ export function makeTeamMemoryAdminHandler(target: TeamMemoryAdminTarget, tokenD
     const signature = request.headers[TEAM_MEMORY_ADMIN_SIGNATURE_HEADER] ?? '';
     const signedPort = request.headers[TEAM_MEMORY_ADMIN_PORT_HEADER];
     if (!NONCE.test(nonce) || !TIMESTAMP.test(timestampText)) return 'bad-signature';
-    if (signedPort !== undefined && signedPort !== String(boundPort)) return 'wrong-port';
     const timestamp = Number(timestampText);
-    const expected = teamMemoryAdminSignature(tokenDigest, {
-      method: request.method,
-      nonce,
-      path: pathname,
-      port: boundPort,
-      timestamp,
-    });
-    if (!constantTimeHexEqual(signature, expected)) return 'bad-signature';
+    const signedFor = (port: number) =>
+      constantTimeHexEqual(
+        signature,
+        teamMemoryAdminSignature(tokenDigest, {method: request.method, nonce, path: pathname, port, timestamp}),
+      );
+    if (!signedFor(boundPort)) {
+      // Only a request that the token signed for another port is `wrong-port`; anything else is `bad-signature`.
+      const otherPort = signedPort !== undefined && /^\d{1,5}$/u.test(signedPort) ? Number(signedPort) : boundPort;
+      return otherPort !== boundPort && signedFor(otherPort) ? 'wrong-port' : 'bad-signature';
+    }
     if (Math.abs(now - timestamp) > ADMIN_REQUEST_WINDOW_MILLISECONDS) return 'stale-timestamp';
     if (seen.has(nonce)) return 'replayed-nonce';
     if (seen.size >= MAX_ADMIN_NONCES) return 'nonce-capacity';

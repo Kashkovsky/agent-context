@@ -29,8 +29,8 @@ const WriteRecord = Schema.Struct({
   /**
    * The content key that lets a retry of the same content find this record. It has one meaning per kind: for a
    * durable write, the versioned SHA-256 of the canonical memory document content that Git committed (see
-   * `teamMemoryContentDigest`; an older record without the version never proves a local write); for a handoff, the caller `contentHash` of the stored handoff. The two are never
-   * compared with each other.
+   * `teamMemoryContentDigest`); for a handoff, the caller `contentHash` of the stored handoff. The two are never
+   * compared with each other. A digest only finds a retry; lost local versions come from Git, never from it.
    */
   digest: Schema.optionalKey(Schema.String),
   at: Schema.Finite,

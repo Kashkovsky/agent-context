@@ -79,7 +79,11 @@ export function makePushLane(dependencies: LaneDependencies, reconciler: LaneRec
     Effect.gen(function* () {
       const target = yield* lane.lock(
         Effect.gen(function* () {
-          const sha = parseGitSha(yield* git.run(lane.worktree, ['rev-parse', 'HEAD']));
+          // A HEAD in the middle of a rebase that could not be aborted is never pushed.
+          const sha =
+            lane.permanentFailure === 'rebase-stuck'
+              ? undefined
+              : parseGitSha(yield* git.run(lane.worktree, ['rev-parse', 'HEAD']));
           return {covered: new Set(lane.pending), sha, through: journal.lastSequence(lane.share)};
         }),
       );
@@ -87,7 +91,7 @@ export function makePushLane(dependencies: LaneDependencies, reconciler: LaneRec
       const pushed = yield* git.run(lane.worktree, ['push', 'origin', `${target.sha}:refs/heads/${branch}`]);
       if (pushed.exitCode !== 0) return classifyPushFailure(`${pushed.stderr}\n${pushed.stdout}`);
       // A lost local version that is not recorded yet must not become `pushed`; the store sync records it first.
-      if (lane.storeSync?.captured !== false) yield* markPushedLogged(lane, target.through);
+      if (lane.storeSync?.capture === undefined) yield* markPushedLogged(lane, target.through);
       // By identity: an operator retry or a rebase may change the backlog while the push runs.
       lane.pending = EffectArray.filter(lane.pending, commit => !target.covered.has(commit));
       lane.retrying = false;
@@ -146,7 +150,7 @@ export function makePushLane(dependencies: LaneDependencies, reconciler: LaneRec
           outcome = integrated;
         }
         if (outcome === 'permanent') {
-          lane.permanentFailure = 'permanent-error';
+          lane.permanentFailure ??= 'permanent-error';
           lane.retrying = false;
           return;
         }

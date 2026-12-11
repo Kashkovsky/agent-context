@@ -106,6 +106,16 @@ describe('share health', () => {
         reason: 'unresolved-files',
         state: 'degraded',
       });
+      expect(evaluateShareHealth({...idle, unresolvedRemoteFiles: true}, 0)).toEqual({
+        reason: 'unresolved-remote-files',
+        state: 'degraded',
+      });
+      // A store sync marker is normal for a short time; one older than the age limit makes the share stuck.
+      expect(evaluateShareHealth({...idle, storeSync: {since: 0}}, 30 * MINUTE)).toEqual({state: 'healthy'});
+      expect(evaluateShareHealth({...idle, storeSync: {since: 0}}, 30 * MINUTE + 1)).toEqual({
+        reason: 'store-sync-age',
+        state: 'stuck',
+      });
       expect(DEFAULT_SHARE_HEALTH_LIMITS).toEqual({stuckAgeMilliseconds: 30 * MINUTE, stuckPendingCommits: 500});
     }),
   );
@@ -206,6 +216,10 @@ describe('share health', () => {
       expect(
         yield* reasonOf({...(yield* signed(nonce('1'), {port: 9999})), [TEAM_MEMORY_ADMIN_PORT_HEADER]: '9999'}),
       ).toBe('wrong-port');
+      // A port header without a valid signature for that port is not `wrong-port`.
+      expect(
+        yield* reasonOf({...(yield* signed(nonce('1'), {port: 9998})), [TEAM_MEMORY_ADMIN_PORT_HEADER]: '9999'}),
+      ).toBe('bad-signature');
       expect(yield* call(yield* signed(nonce('2'), {timestamp: (yield* Clock.currentTimeMillis) - 61_000}))).toBe(401);
       expect(yield* reasonOf(yield* signed(nonce('2'), {timestamp: (yield* Clock.currentTimeMillis) - 61_000}))).toBe(
         'stale-timestamp',

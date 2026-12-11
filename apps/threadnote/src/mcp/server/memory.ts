@@ -912,9 +912,9 @@ export function writeCursorCloudSharedMemory(
       const publication = params.sharedPublication;
       const prepared = publication?.prepared ?? (yield* prepareCursorCloudSharedMemory(config, scope, params));
       const targetUri = prepared.memoryUri;
-      if (!resourceIdIsWithin(targetUri, scope.root)) {
+      if (!resourceIdIsWithin(targetUri, scope.root))
         return argumentError(`Cursor Cloud durable memory writes must stay within ${scope.root}.`);
-      }
+      if (server?.refuseTarget !== undefined) yield* server.refuseTarget(targetUri);
       const resolved = yield* resolveTeam(config, scope.team);
       assertShareTeamWritable(resolved, 'write Cursor Cloud memories');
       if (publication && resolved.config.remote !== publication.expectedRemote)
