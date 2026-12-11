@@ -1,4 +1,4 @@
-import {Array as EffectArray} from 'effect';
+import {Array as EffectArray, Option} from 'effect';
 import {
   NAVIGATION_INPUT_LIMITS,
   NAVIGATION_ROLES,
@@ -136,7 +136,10 @@ export function assembleNavigationAnswer(input: NavigationInput): NavigationAnsw
       if (!taskSeed || compareTaskNodes(candidate, taskSeed) < 0) taskSeed = candidate;
     }
   }
-  const seeds = input.target.kind === 'task' ? taskSeeds(taskSeed, input.taskSeedIds, aliases, nodes) : anchors;
+  const seeds =
+    input.target.kind === 'task'
+      ? taskSeeds(taskSeed, input.taskSeedIds, input.taskLocalizedIds, aliases, nodes)
+      : anchors;
   const selected = new Set(seeds);
   const routes = new Map(EffectArray.map(seeds, (id, index) => [id, index] as const));
   const links = new Map<string, NavigationLink>();
@@ -370,11 +373,13 @@ function roleResult(
 /**
  * The best task node starts the first route. The best evidenced production candidate that task discovery matched in
  * each further file starts another route, best first, up to `NAVIGATION_TASK_SEED_FILES` files. Tests join a route
- * through their links, never start one.
+ * through their links, never start one. When no route is in the file of the best task-localized (body-found) seed,
+ * that seed takes the last route instead, in place of the lowest route when every route file is used.
  */
 function taskSeeds(
   best: NavigationNode | undefined,
   taskSeedIds: readonly string[] | undefined,
+  taskLocalizedIds: readonly string[] | undefined,
   aliases: ReadonlyMap<string, string>,
   nodes: ReadonlyMap<string, NavigationNode>,
 ): readonly string[] {
@@ -396,6 +401,12 @@ function taskSeeds(
     files.add(node.sourceId);
     seeds.push(node.id);
   }
+  const localized = new Set(EffectArray.map(taskLocalizedIds ?? [], id => aliases.get(id) ?? ''));
+  const reserved = Option.getOrUndefined(EffectArray.findFirst(ranked, node => localized.has(node.id)));
+  if (reserved !== undefined && !EffectArray.some(seeds, id => localized.has(id)) && !files.has(reserved.sourceId)) {
+    if (seeds.length >= NAVIGATION_TASK_SEED_FILES) seeds.pop();
+    seeds.push(reserved.id);
+  }
   return seeds;
 }
 
@@ -403,6 +414,7 @@ function admit(input: NavigationInput): void {
   const limits = NAVIGATION_INPUT_LIMITS;
   if (
     (input.taskSeedIds?.length ?? 0) > limits.candidates ||
+    (input.taskLocalizedIds?.length ?? 0) > limits.candidates ||
     input.candidates.length > limits.candidates ||
     input.links.length > limits.links ||
     input.sources.length > limits.sources ||
@@ -430,7 +442,7 @@ function admit(input: NavigationInput): void {
   };
   scope(input.scope);
   text(input.coverage.description);
-  for (const id of input.taskSeedIds ?? []) text(id);
+  for (const id of [...(input.taskSeedIds ?? []), ...(input.taskLocalizedIds ?? [])]) text(id);
   const semanticSources = new Set<string>();
   for (const source of input.sources) {
     scope(source);
