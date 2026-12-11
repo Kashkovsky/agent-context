@@ -1,6 +1,7 @@
 import fc from 'fast-check';
 import {describe, expect, it} from 'vitest';
 import {
+  optionalReplaceUri,
   optionalResourceUri,
   optionalResourceUriList,
   requiredResourceUri,
@@ -78,5 +79,15 @@ describe('MCP required resource URI validation', () => {
       value: [`threadnote://user/tester/${compact}`],
     });
     expect(optionalResourceUriList([compact], 'remember_context').ok).toBe(false);
+  });
+
+  it('expands a compact replaceUri for the configured personal user and names the field on refusal', () => {
+    expect(optionalReplaceUri(compact, 'apply_memory_candidates', 'tester')).toEqual({
+      ok: true,
+      value: `threadnote://user/tester/${compact}`,
+    });
+    const refused = optionalReplaceUri('https://example.invalid/memory', 'apply_memory_candidates', 'tester');
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(JSON.stringify(refused.error.content)).toContain('replaceUri');
   });
 });

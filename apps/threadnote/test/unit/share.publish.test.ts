@@ -130,7 +130,10 @@ describe('runSharePublish transaction ordering', () => {
     await Promise.all(EffectArray.map(homes.splice(0), home => rm(home, {force: true, recursive: true})));
   });
 
-  it('pushes the shared memory before removing the personal source', async () => {
+  it.each([
+    ['a threadnote:// URI', 'threadnote://user/test-user/memories/durable/projects/foo/bar.md'],
+    ['a compact memories/ pointer', 'memories/durable/projects/foo/bar.md'],
+  ])('pushes the shared memory before removing the personal source, given %s', async (_form, sourceReference) => {
     const config = await makeRuntime();
     homes.push(config.agentContextHome);
     const sourceUri = 'threadnote://user/test-user/memories/durable/projects/foo/bar.md';
@@ -172,7 +175,7 @@ describe('runSharePublish transaction ordering', () => {
     const sourcePresentAtPush: boolean[] = [];
     mockPublishCommands(sourcePath, ok('pushed'), sourcePresentAtPush);
 
-    await runSharePublish(config, sourceUri, {});
+    await runSharePublish(config, sourceReference, {});
 
     expect(sourcePresentAtPush).toEqual([true]);
     const gitCommands = EffectArray.filter(

@@ -10,6 +10,7 @@ import {exactMemoryScopeUris, exactRecallScopeIntents} from '@threadnote/recall/
 import {activeInstalledVersion} from '../../installations.js';
 import {parseResourceId} from '@threadnote/store/resource-id';
 import {uriSegment} from '@threadnote/store/resource-segment';
+import {expandPersonalMemoryReference} from '../../memory/personal_reference.js';
 import {attachAnonymousTelemetryDiagnostic, attachAnonymousTelemetryError} from '../../telemetry/diagnostic.js';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
@@ -237,6 +238,11 @@ export function requiredResourceUri(
   }
 }
 
+/** An optional reviewed replacement target, as a threadnote:// URI or a compact personal `memories/` pointer. */
+export function optionalReplaceUri(value: string | undefined, toolName: string, personalMemoryUser: string) {
+  return optionalResourceUri(value, toolName, 'replaceUri', {personalMemoryUser});
+}
+
 export function optionalResourceUri(
   value: string | undefined,
   toolName: string,
@@ -385,12 +391,6 @@ function compactPersonalMemoryReference(candidate: string, user: string): string
 
 function isCompactReferenceTrailingPunctuation(value: string | undefined): boolean {
   return value === '.' || value === ',' || value === ';' || value === ':';
-}
-
-function expandPersonalMemoryReference(value: string, user: string | undefined): string {
-  return user !== undefined && Effect2.pipe(value, EffectString.startsWith('memories/'))
-    ? `threadnote://user/${uriSegment(user)}/${value}`
-    : value;
 }
 
 export function argumentError(text: string): CallToolResult {
