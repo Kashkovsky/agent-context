@@ -226,7 +226,7 @@ function navigationCuts(gaps: Iterable<string>): readonly NavigationCut[] {
 }
 
 function renderCut(cut: NavigationCut): string {
-  const next = cut.nextStep === undefined ? '' : `; next: ${cut.nextStep.instruction}`;
+  const next = cut.nextStep === undefined ? '' : ` Next: ${cut.nextStep.instruction}`;
   return `cut: ${cut.family} — ${cut.reason}${next}`;
 }
 
