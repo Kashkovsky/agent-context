@@ -1,8 +1,7 @@
 import {defineConfig, devices} from '@playwright/test';
 import {removeGitRepositoryEnvironment} from '@threadnote/testing/git-environment';
 
-// Test fixtures run git in temporary repositories. An inherited GIT_DIR or GIT_WORK_TREE (from a git hook or a bisect
-// script) would point those commands at the outer checkout, so remove them before any test worker starts.
+// Keep test git commands out of a repository that an inherited GIT_DIR names; see git-environment.ts.
 removeGitRepositoryEnvironment();
 
 const ci = process.env.CI === 'true' || process.env.CI === '1';

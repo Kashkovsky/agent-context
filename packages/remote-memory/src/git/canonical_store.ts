@@ -1,6 +1,7 @@
 import {pipe as EffectArrayPipe} from 'effect';
 import {Array as EffectArray} from 'effect';
 import type {GitWorktreeLock} from './worktree_lock.js';
+import {withoutGitEnvironment} from '@threadnote/platform/command';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {assertSafeRelativePath} from '@threadnote/platform/paths';
 import {validatePortableSegment} from '@threadnote/store/resource-id';
@@ -742,6 +743,8 @@ async function runProcess(
             ...command,
           ]
         : [...command],
+      // An inherited GIT_DIR or GIT_WORK_TREE overrides `-C <worktree>`; options.environment is applied after this.
+      env: withoutGitEnvironment(process.env),
       stderr: 'pipe',
       stdin: options?.stdin === undefined ? 'ignore' : new TextEncoder().encode(options.stdin),
       stdout: 'pipe',
