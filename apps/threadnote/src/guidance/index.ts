@@ -1,6 +1,7 @@
 import {Array as EffectArray, Option as EffectOption} from 'effect';
 import {DateTime, Effect, FileSystem, Path, Predicate, Schema} from 'effect';
 import {resolveRepositoryIdentity} from '@threadnote/graph/repository';
+import {isCodeGraphGitTimeout} from '@threadnote/graph/types';
 import {readBoundedContainedStableRegularFile} from '@threadnote/graph/inventory/contained_file';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {
@@ -507,7 +508,9 @@ export const guidanceHealthEvidence = Effect.fn('guidance.healthEvidence')(funct
   const root = yield* projectRoot(cwd);
   const repository = yield* resolveRepositoryIdentity(root).pipe(
     Effect.catchTag('CodeGraphRepositoryError', error =>
-      Effect2.pipe(error.message, EffectString.startsWith('Not a Git repository')) ? Effect.void : Effect.fail(error),
+      Effect2.pipe(error.message, EffectString.startsWith('Not a Git repository')) || isCodeGraphGitTimeout(error)
+        ? Effect.void
+        : Effect.fail(error),
     ),
   );
   if (repository === undefined) return [];
@@ -550,7 +553,9 @@ export const guidanceHealthObservationPaths = Effect.fn('guidance.healthObservat
   const root = yield* projectRoot(cwd);
   const repository = yield* resolveRepositoryIdentity(root).pipe(
     Effect.catchTag('CodeGraphRepositoryError', error =>
-      Effect2.pipe(error.message, EffectString.startsWith('Not a Git repository')) ? Effect.void : Effect.fail(error),
+      Effect2.pipe(error.message, EffectString.startsWith('Not a Git repository')) || isCodeGraphGitTimeout(error)
+        ? Effect.void
+        : Effect.fail(error),
     ),
   );
   if (repository === undefined)

@@ -771,7 +771,7 @@ export const withForegroundBestEffort = <A, E, R>(
           (error): error is BackgroundInferenceAdmissionUnavailable =>
             !started && Schema.is(BackgroundInferenceAdmissionUnavailable)(error),
           () =>
-            Effect.logWarning(
+            Effect.logDebug(
               'Background inference admission is unavailable; running foreground work without a lease.',
             ).pipe(Effect.andThen(program)),
         ),
