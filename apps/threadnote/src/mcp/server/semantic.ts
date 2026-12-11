@@ -6,8 +6,7 @@ import {formatSemanticAgentQuery, formatSemanticAgentView, formatSemanticReadine
 import {runSemanticReadiness} from '../../semantic/readiness.js';
 import {EffectMcpServerRegistry, McpInput} from '../../effect/ai/mcp.js';
 import {formatSemanticCapabilities, semanticCapabilities} from '../../effect/semantic_cli.js';
-import {SemanticAgentQuery, SemanticAgentReadOperation} from '../../semantic/agent_query_protocol.js';
-import {Position} from '@threadnote/semantic/contracts';
+import {SemanticAgentReadOperation} from '../../semantic/agent_query_protocol.js';
 
 export function registerSemanticTool(server: EffectMcpServerRegistry): void {
   server.registerTool(
@@ -26,23 +25,28 @@ export function registerSemanticTool(server: EffectMcpServerRegistry): void {
 }
 
 const responseFormat = McpInput.literals(['agent', 'dual'], 'Default agent; dual adds structured content.');
-// The advertised request: the handler still decodes it, so its refusals and limits stay the single authority.
-const SemanticQueryToolRequest = SemanticAgentQuery.mapFields(fields => ({
-  ...fields,
-  file: fields.file.annotate({
-    description: 'Source file: absolute, or relative to project when given, else to callerCwd',
-  }),
-  language: fields.language.annotate({description: 'Language id, for example typescript; see semantic_capabilities'}),
+// The advertised request stays compact: the handler decodes the full SemanticAgentQuery, so its refusals and
+// limits stay the single authority. Opaque view and cursor values pass through unchanged.
+const PositionIndex = Schema.Finite.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0));
+const SemanticQueryToolRequest = Schema.Struct({
+  callerCwd: McpInput.requiredString(),
+  file: McpInput.requiredString('Absolute, or relative to project, else to callerCwd'),
+  language: McpInput.requiredString('For example typescript'),
   operation: McpInput.requiredLiterals(
     [...SemanticAgentReadOperation.literals, 'context'],
-    'Read operation; rename and code-action edits use semantic_change_prepare',
+    'Edits use semantic_change_prepare',
   ),
-  position: Schema.optionalKey(
-    Position.annotate({
-      description: 'Zero-based LSP position (UTF-16 character); text output cites one-based line:column',
-    }),
-  ),
-}));
+  position: Schema.optionalKey(Schema.Struct({line: PositionIndex, character: PositionIndex})),
+  project: McpInput.string(),
+  environment: McpInput.string(),
+  view: Schema.optionalKey(Schema.Json),
+  task: McpInput.string(),
+  budgetTokens: McpInput.integer(undefined, {minimum: 800, maximum: 1500}),
+  maxItems: McpInput.integer(undefined, {minimum: 1, maximum: 1000}),
+  maxBytes: McpInput.integer(undefined, {minimum: 1024, maximum: 8388608}),
+  milliseconds: McpInput.integer(undefined, {minimum: 1, maximum: 45000}),
+  cursor: Schema.optionalKey(Schema.Json),
+});
 
 export function registerSemanticQueryTool(
   server: EffectMcpServerRegistry,
@@ -139,7 +143,7 @@ export function registerSemanticQueryTool(
     {
       annotations: {readOnlyHint: true, destructiveHint: false, idempotentHint: true},
       description:
-        'Read semantic evidence; disk is the default. Buffer view: {kind:"buffer",handle:{id,capability},documentVersion}. position is zero-based LSP {line,character} (UTF-16); text output cites one-based line:column. context also requires task and position; optional budgetTokens 800-1500. Knowledge links are document-scoped. Requires an opt-in host profile; no setup or edits.',
+        'Read semantic evidence; disk is the default. Buffer view: {kind:"buffer",handle:{id,capability},documentVersion}. position is zero-based LSP {line,character} (UTF-16); text output cites one-based line:column. context also requires task and position. Knowledge links are document-scoped. Requires an opt-in host profile; no setup or edits.',
       inputSchema: {request: SemanticQueryToolRequest, responseFormat},
       strictInput: true,
     },
