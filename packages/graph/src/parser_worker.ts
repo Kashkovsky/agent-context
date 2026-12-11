@@ -85,6 +85,8 @@ const DEFAULT_IDLE_TIMEOUT_MILLISECONDS = 60_000;
 const MAX_PROTOCOL_LINE_BYTES = 256 * 1_048_576;
 const STDERR_BYTES_LIMIT = 32 * 1_024;
 const WORKER_SHUTDOWN_TIMEOUT_MILLISECONDS = 500;
+/** After a missed graceful close, the kill and its completion proof get their own budget: a loaded host is slow. */
+const WORKER_KILL_COMPLETION_TIMEOUT_MILLISECONDS = 2_000;
 const SLOT_RETRY_MILLISECONDS = 25;
 const SLOT_STALE_MILLISECONDS = 30_000;
 const PARSER_WORKER_PREWARM_CONCURRENCY = 4;
@@ -642,6 +644,8 @@ function withGlobalParserSlot<A, E, R>(
 
 class ParserWorkerSlot {
   private closed = false;
+  /** A close that failed leaves an unproven worker; this slot then cannot start another one. */
+  private retired = false;
   private connection = Option.none<ParserWorkerConnection>();
   private connectionHome = Option.none<string>();
   private warmedConnection = Option.none<ParserWorkerConnection>();
@@ -764,7 +768,7 @@ class ParserWorkerSlot {
   ): Effect.Effect<A, Error> {
     return fromPromiseInterruptibleAwaiting(
       async signal => {
-        if (this.closed) throw ParserWorkerError.of('exit');
+        if (this.closed) throw this.closedError();
         this.cancelIdleEviction();
         try {
           refuse?.();
@@ -817,7 +821,7 @@ class ParserWorkerSlot {
   }
 
   async warm(threadnoteHome: string, signal: AbortSignal, nativeTypeScript = false): Promise<void> {
-    if (this.closed) throw ParserWorkerError.of('exit');
+    if (this.closed) throw this.closedError();
     this.cancelIdleEviction();
     let connection = Option.none<ParserWorkerConnection>();
     try {
@@ -861,12 +865,12 @@ class ParserWorkerSlot {
     deadline: number,
     signal: AbortSignal,
   ): Promise<ParserWorkerConnection> {
-    if (this.closed) throw ParserWorkerError.of('exit');
+    if (this.closed) throw this.closedError();
     // Routing keeps native TypeScript off general slots; this keeps the invariant explicit.
     if (nativeTypeScript && this.role === 'general') throw ParserWorkerError.of('operation');
     const eviction = this.evictingConnection;
     if (eviction) await eviction.catch(() => undefined);
-    if (this.closed) throw ParserWorkerError.of('exit');
+    if (this.closed) throw this.closedError();
     if (
       Option.isSome(this.connection) &&
       Option.contains(this.connectionHome, threadnoteHome) &&
@@ -912,6 +916,7 @@ class ParserWorkerSlot {
       await connection.close();
     } catch (cause) {
       this.closed = true;
+      this.retired = true;
       this.connection = Option.some(connection);
       throw cause;
     }
@@ -920,6 +925,14 @@ class ParserWorkerSlot {
       this.connectionHome = Option.none();
       this.warmedConnection = Option.none();
     }
+  }
+
+  /**
+   * A retired slot reports a worker that cannot start, not a worker crash, so later files do not count as crashing
+   * files and the build stops with an infrastructure error.
+   */
+  private closedError(): ParserWorkerError {
+    return ParserWorkerError.of(this.retired ? 'spawn' : 'exit');
   }
 
   private cancelIdleEviction(): void {
@@ -1055,18 +1068,16 @@ class ParserWorkerConnection {
 
   private async finish(): Promise<void> {
     this.isClosed = true;
-    const deadline = performance.now() + WORKER_SHUTDOWN_TIMEOUT_MILLISECONDS;
     const input = Promise.resolve().then(() => this.worker.closeInput());
     const graceful = input.then(() => this.worker.exited);
-    // Reserve part of the existing close budget for original-owner kill and its completion proof.
-    const closedGracefully = await completesBeforeDeadline(graceful, Math.max(0, deadline - performance.now() - 100));
+    const closedGracefully = await completesBeforeDeadline(graceful, WORKER_SHUTDOWN_TIMEOUT_MILLISECONDS);
     if (!closedGracefully) this.kill();
     const completion = Promise.all([
       this.worker.exited,
       this.stderrDone,
       Promise.resolve().then(() => this.reader.return?.()),
     ]);
-    if (!(await completesBeforeDeadline(completion, Math.max(0, deadline - performance.now())))) {
+    if (!(await completesBeforeDeadline(completion, WORKER_KILL_COMPLETION_TIMEOUT_MILLISECONDS))) {
       nativeParserWorkerUnknown.get(this.worker)?.();
       throw ParserWorkerError.of('exit');
     }

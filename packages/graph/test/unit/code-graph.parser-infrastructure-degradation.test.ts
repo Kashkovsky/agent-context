@@ -168,18 +168,18 @@ describe('parser infrastructure degradation', () => {
       {
         name: 'parser workers cannot start',
         files: 3,
-        outcome: 'spawn' as const,
+        script: () => 'spawn' as const,
         error: /could not start.*Retry the index/su,
       },
       {
-        name: 'more distinct files than the bound crash their workers after a retry',
+        name: 'more distinct files than the bound crash a worker that a fresh worker then parses',
         files: CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT + 1,
-        outcome: 'exit' as const,
-        error: /exited unexpectedly for 17 distinct files.*Retry the index/su,
+        script: (_path: string, attempt: number) => (attempt === 0 ? ('exit' as const) : ('ok' as const)),
+        error: /exited unexpectedly for 17 distinct files that a fresh worker then parsed.*Retry the index/su,
       },
-    ])('fails the build retryably instead of publishing a degraded graph when $name', ({files, outcome, error}) =>
+    ])('fails the build retryably instead of publishing a degraded graph when $name', ({files, script, error}) =>
       Effect.gen(function* () {
-        const result = yield* index(files, () => outcome);
+        const result = yield* index(files, script);
         expect(result).toMatchObject({_tag: 'Failed', error: expect.stringMatching(error)});
       }).pipe(TestClock.withLive),
     );
@@ -195,10 +195,11 @@ describe('parser infrastructure degradation', () => {
       }).pipe(TestClock.withLive),
     );
 
-    it.effect('keeps one file that always crashes its worker as a per-file degradation', () =>
+    it.effect('keeps files that crash a fresh worker again as recorded per-file degradations', () =>
       Effect.gen(function* () {
-        const result = yield* index(3, path => (path === 'module_1.py' ? 'exit' : 'ok'));
-        expect(result).toMatchObject({_tag: 'Published', degraded: 1});
+        const files = CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT + 1;
+        const result = yield* index(files + 1, path => (path === `module_${files}.py` ? 'ok' : 'exit'));
+        expect(result).toMatchObject({_tag: 'Published', degraded: files});
       }).pipe(TestClock.withLive),
     );
   });

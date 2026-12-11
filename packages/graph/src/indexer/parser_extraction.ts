@@ -39,8 +39,8 @@ export function extractParserFacts(
 }
 
 /**
- * A few files can crash a parser worker on their own; more than this many in one build point at the parser
- * infrastructure, not at the files.
+ * A worker crash that a fresh worker clears does not come from the file. More than this many in one build point at
+ * unstable parser infrastructure, not at the files.
  */
 export const CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT = 16;
 
@@ -55,14 +55,14 @@ export function serializeParserResult(parsed: CodeGraphParserResult): CodeGraphS
 
 /**
  * Retries the build's worker-failure degradations once each, after the parser slots of their window are free.
- * A worker failure ('spawn' or 'exit') does not come from the file content, so a fresh worker can succeed. A worker
- * that still cannot start, or more distinct crashing files than the bound, fail the build: a ready snapshot must not
- * hold files that only the parser infrastructure degraded. Progress events keep the first attempt; the caller
- * corrects its degraded count through `onRecovered`.
+ * A file whose worker crashes again on a fresh worker keeps its recorded per-file degradation; the build continues.
+ * A worker that still cannot start, or more distinct crashes that the retry clears than the bound, fail the build:
+ * a ready snapshot must not hold files that only the parser infrastructure degraded. Progress events keep the first
+ * attempt; the caller corrects its degraded count through `onRecovered`.
  */
 export function parserInfrastructureRetry(options: CodeGraphParserExtractionOptions, onRecovered: () => void) {
   // Distinct content (or path), so a sparse attempt that falls back, or one blob at many paths, counts once.
-  const exitDegraded = new Set<string>();
+  const clearedExits = new Set<string>();
   return <
     Observed extends {
       readonly file: CodeGraphInventoryFile;
@@ -82,19 +82,17 @@ export function parserInfrastructureRetry(options: CodeGraphParserExtractionOpti
         requestMilliseconds: observed.requestMilliseconds + performance.now() - startedAt,
         result,
       };
-      if (!result.degraded) {
-        onRecovered();
-        return retried;
-      }
-      if (result.degradationReason === 'spawn')
+      if (result.degraded && result.degradationReason === 'spawn')
         return yield* CodeGraphIndexOperationError.make({
           message: `Code graph parser workers could not start for ${observed.file.path}. ${RETRY_HINT}`,
         });
-      if (result.degradationReason !== 'exit') return retried;
-      exitDegraded.add(observed.file.contentHash || observed.file.path);
-      if (exitDegraded.size <= CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT) return retried;
+      if (result.degraded) return retried;
+      onRecovered();
+      if (reason !== 'exit') return retried;
+      clearedExits.add(observed.file.contentHash || observed.file.path);
+      if (clearedExits.size <= CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT) return retried;
       return yield* CodeGraphIndexOperationError.make({
-        message: `Code graph parser workers exited unexpectedly for ${exitDegraded.size} distinct files, also after a retry (latest: ${observed.file.path}). ${RETRY_HINT}`,
+        message: `Code graph parser workers exited unexpectedly for ${clearedExits.size} distinct files that a fresh worker then parsed (latest: ${observed.file.path}). ${RETRY_HINT}`,
       });
     });
   };
