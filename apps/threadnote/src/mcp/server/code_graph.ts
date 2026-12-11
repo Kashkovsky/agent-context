@@ -92,6 +92,7 @@ import {
   anonymousTelemetryDiagnosticFromCodeGraphRefreshFailure,
   attachAnonymousTelemetryDiagnostic,
   attachAnonymousTelemetryReportedOutcome,
+  copyAnonymousTelemetryMetadata,
 } from '../../telemetry/diagnostic.js';
 import {
   codeGraphMcpRequestDefaults,
@@ -933,6 +934,15 @@ export function registerCodeGraphTool(
                     : mcpErrorResult(error),
                 ),
               ),
+        ),
+        // Clients show structuredContent in place of text, so agent-format state results stay text-only.
+        Effect.map(result =>
+          selectedResponseFormat === 'agent' && 'structuredContent' in result && result.structuredContent !== undefined
+            ? copyAnonymousTelemetryMetadata(
+                {content: result.content, ...('isError' in result && result.isError ? {isError: true} : {})},
+                result,
+              )
+            : result,
         ),
       );
     },
