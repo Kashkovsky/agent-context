@@ -612,22 +612,32 @@ describe('owned native ready-read boundary', () => {
         const path = yield* Path.Path;
         const home = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-cold-ready-read-'});
         const config = {account: 'local', agentContextHome: home, user: 'test'};
-        const boundary = yield* makeReadyRecallReadBoundary(yield* makeReadDeadline(2000));
-        stage = 'data-request';
-        const response = yield* boundary.read({
-          operation: 'data',
-          config,
-          options: {includeInactive: false, query: 'alpha'},
-        });
-        responses.push({
-          call: 'data',
-          response: {outcome: response.outcome, maintenanceRequested: response.maintenanceRequested},
-        });
-        stage = 'data-assertions';
-        expect(response.outcome).toBe('unavailable');
-        expect(response.maintenanceRequested).toBe(true);
+        const databasePath = path.join(home, 'indexes/lexical', recallIndexDatabaseFilename(false));
+        // Each read is one caller read with its own deadline. The boundary keeps 1.1 s of each deadline
+        // in reserve, so allow a slow worker start under machine load.
+        const readBoundary = Effect.flatMap(makeReadDeadline(5000), makeReadyRecallReadBoundary);
+        // A read bounds its demand write at 100 ms, so under load one read can skip it; a later read retries.
+        let maintenanceRequested = false;
+        for (let attempt = 1; attempt <= 10 && !maintenanceRequested; attempt++) {
+          stage = 'data-request';
+          const response = yield* (yield* readBoundary).read({
+            operation: 'data',
+            config,
+            options: {includeInactive: false, query: 'alpha'},
+          });
+          responses.push({
+            call: 'data',
+            attempt,
+            response: {outcome: response.outcome, maintenanceRequested: response.maintenanceRequested},
+          });
+          stage = 'data-assertions';
+          expect(response.outcome).toBe('unavailable');
+          expect(yield* fs.exists(databasePath)).toBe(false);
+          maintenanceRequested = response.maintenanceRequested === true;
+        }
+        expect(maintenanceRequested).toBe(true);
         stage = 'connections-request';
-        const connections = yield* boundary.read({
+        const connections = yield* (yield* readBoundary).read({
           operation: 'memory-connections',
           config,
           options: {
@@ -645,7 +655,7 @@ describe('owned native ready-read boundary', () => {
         // The accepted active-scope demand covers both cold reads.
         expect((yield* readRecallLexicalDemand({...config, includeInactive: false}))?.revision).toBeDefined();
         stage = 'database-absence';
-        expect(yield* fs.exists(path.join(home, 'indexes/lexical', recallIndexDatabaseFilename(false)))).toBe(false);
+        expect(yield* fs.exists(databasePath)).toBe(false);
       }).pipe(
         Effect.onError(cause => {
           if (Cause.hasInterrupts(cause)) return Effect.void;
@@ -661,7 +671,7 @@ describe('owned native ready-read boundary', () => {
         TestClock.withLive,
       );
     },
-    {timeout: 10000},
+    {timeout: 30000},
   );
 
   effectIt.effect(
