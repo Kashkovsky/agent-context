@@ -4,6 +4,7 @@ import {
   lexicalViewBindingFor,
   lexicalSnapshotLayoutMode,
 } from '../store/lexical_projection.js';
+import * as EffectString from 'effect/String';
 import {withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {CodeGraphProcessActivity} from '../runtime_ports.js';
 import type {CodeGraphBuildResourceCoordinator} from '../build/resources.js';
@@ -307,6 +308,10 @@ export function retiredSnapshotCleanupReporter(onProgress: CodeGraphIndexOptions
         pagesCompleted: progress.pagesCompleted,
         phase: 'reclaiming',
         rowsDeleted: progress.rowsDeleted,
+        // The status codec bounds a subphase to 64 characters; the table name is only a hint.
+        ...(progress.table === undefined
+          ? {}
+          : {subphase: EffectString.slice(0, 64)(`superseded-snapshots/${progress.table}`)}),
         total: progress.snapshotsTotal,
         unit: 'snapshots',
       }) ?? Effect.void

@@ -409,6 +409,8 @@ export interface CodeGraphRetiredSnapshotCleanupProgress {
   readonly rowsDeleted: number;
   readonly snapshotsCompleted: number;
   readonly snapshotsTotal: number;
+  /** The table the last page drained and its place in the cleanup order, for example `edges (6 of 36)`. */
+  readonly table?: string;
 }
 
 export type CodeGraphRetiredSnapshotCleanupProgressCallback = (

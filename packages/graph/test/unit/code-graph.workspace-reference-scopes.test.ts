@@ -70,6 +70,11 @@ describe('workspace reference scopes', () => {
     expect(attribute(projects, [[local]]).flat()).toEqual([
       Effect.pipe(local, EffectString.replace('typescript:', 'typescript:app:')),
     ]);
+    // A same-file `this.value()` member key belongs to its own file's project only.
+    const member = pathKey('app/local.ts', 'member:instance:value');
+    expect(attribute(projects, [[member]]).flat()).toEqual([
+      Effect.pipe(member, EffectString.replace('typescript:', 'typescript:app:')),
+    ]);
   });
 
   it('uses symbol ownership for nested source roots, modules, and encoded paths', () => {

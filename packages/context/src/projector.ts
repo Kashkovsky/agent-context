@@ -1442,7 +1442,9 @@ function projectionItems(
             : 0,
     })),
     ...contextBriefSourceProjectionItems(logical),
-    ...contextBriefLexicalProjectionItems(logical),
+    // Text matches supplement the graph. When code-linked memory leads, they rank with the other supplementary items,
+    // so optional matches do not push out the recovery follow-up. Only the best match is required.
+    ...contextBriefLexicalProjectionItems(logical, !sourceFirst && hasCodeLinkedMemory ? 2 : 0),
     ...EffectArray.map(logical.stalenessAndConflicts, issue => ({
       id: issue.id,
       lane: 'issue' as const,

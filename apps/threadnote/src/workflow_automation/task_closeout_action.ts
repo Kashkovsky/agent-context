@@ -262,6 +262,22 @@ export const runNativeTaskFinish = (
   Effect.gen(function* () {
     let stored = initialStored;
     let state = initialState;
+    // A stale reference cannot be continued. Its next repeats the finish with the stored (or sent) proposal, which
+    // replays the active closeout and returns its current reference.
+    const staleRef = (message: string) =>
+      Effect.gen(function* () {
+        const journal = yield* readNativeCloseoutJournal(config, request.runId, decodeJournal).pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
+        const proposal = journal?.state.proposal ?? request.proposal;
+        return yield* WorkflowAutomationError.make({
+          code: 'stale-closeout-ref',
+          message: `${message} ${proposal === undefined ? 'Send the closeout proposal again.' : 'Call next: it sends the closeout proposal again and returns the current reference.'}`,
+          ...(proposal === undefined
+            ? {}
+            : {next: finishRetryNext({runId: request.runId, callerCwd: request.callerCwd, proposal})}),
+        });
+      });
     if (request.prepareRef && request.finishRef)
       return yield* fail('invalid-request', 'Continue one closeout reference at a time.');
     if (request.resume && !request.prepareRef && !request.finishRef)
@@ -279,7 +295,7 @@ export const runNativeTaskFinish = (
         !decodedFinishRef.transactionId ||
         !decodedFinishRef.payloadDigest)
     )
-      return yield* fail('stale-closeout-ref', 'The finish reference does not match the active canonical closeout.');
+      return yield* staleRef('The finish reference does not match the active canonical closeout.');
     if (
       request.prepareRef !== undefined &&
       (!prepareRef ||
@@ -637,7 +653,7 @@ export const runNativeTaskFinish = (
         journal.state.status === 'superseded' ||
         sha256HexSync(stableJson(journal.state.proposal)) !== ref.payloadDigest
       )
-        return yield* fail('stale-closeout-ref', 'The finish reference does not match the active canonical closeout.');
+        return yield* staleRef('The finish reference does not match the active canonical closeout.');
       const result = yield* inCheckout(jobRequest('result', ref.jobId), checkout);
       const status = Predicate.isObject(result) && typeof result.status === 'string' ? result.status : 'unknown';
       if (status !== 'completed') {
@@ -847,8 +863,7 @@ export const runNativeTaskFinish = (
         prepared.state.status !== 'prepared' ||
         sha256HexSync(stableJson(prepared.state.proposal)) !== proposalDigest
       )
-        return yield* fail(
-          'stale-closeout-ref',
+        return yield* staleRef(
           'This preparation reference no longer identifies the current canonical closeout admission.',
         );
       expectedPreparedRevision = preparedRevision;

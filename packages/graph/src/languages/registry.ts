@@ -1,5 +1,6 @@
 import {Array as EffectArray} from 'effect';
 import {BODY_DISCOVERY_POLICY, captureBodyDiscovery} from './body_discovery.js';
+import {CODE_GRAPH_LEXICAL_LOGICAL_VERSION} from '../store/lexical_projection.js';
 import {Context, Effect, Layer, Option} from 'effect';
 import {createCachedCodeGraphContractHash} from '../cached_contract_hash.js';
 import {CODE_GRAPH_PARSER_FACTS_VERSION} from '../fact/budget.js';
@@ -250,6 +251,8 @@ export function packDerivationIdentity(pack: CodeGraphLanguagePack): string {
         'code-graph-language-pack-derivation-v1',
         `postprocessors:${CODE_GRAPH_RATIONALE_EXTRACTOR_VERSION}`,
         `body-discovery:${BODY_DISCOVERY_POLICY}`,
+        // Stored lexical terms and weights derive from the facts, so a reused base must not keep an older projection.
+        `lexical-logical:${CODE_GRAPH_LEXICAL_LOGICAL_VERSION}`,
         `id:${pack.id}`,
         `version:${pack.version}`,
         `resolver:${pack.resolutionStrategy.domain}:${pack.resolutionStrategy.version}`,

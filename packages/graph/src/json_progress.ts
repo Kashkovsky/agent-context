@@ -95,7 +95,7 @@ function codeGraphJsonProgressSubstage(progress: CodeGraphProgress): string {
     case 'registering':
       return `${progress.phase}/${progress.activity?.stage ?? 'registration'}`;
     case 'reclaiming':
-      return `${progress.phase}/superseded-snapshots`;
+      return `${progress.phase}/${progress.subphase ?? 'superseded-snapshots'}`;
     case 'scanning':
       return `${progress.phase}/${progress.activity?.stage ?? 'inventory'}`;
     case 'waiting':
