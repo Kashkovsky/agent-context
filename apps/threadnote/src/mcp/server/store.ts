@@ -54,7 +54,7 @@ import {
 import {readMemoryRecordsByUri, writeCursorCloudSharedMemory, writeDurableMemory} from './memory.js';
 import {memoryScopeWriter, resolveMemoryScope, type MemoryScopeSource} from './cursor_cloud_memory.js';
 import type {TeamMemoryWriter} from '../../team_memory_server/write_pipeline.js';
-import {readScopedServerHandoff} from '../../team_memory_server/read_consistency.js';
+import {readScopedServerHandoff} from '../../team_memory_server/handoffs.js';
 import type {SharedMemoryServerMode} from '../../effect/share/lock.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
@@ -431,7 +431,7 @@ export function registerStoreTool(
               server,
             );
           const result = writer
-            ? yield* writer.writeDurable(selectedShare!.team, expectedContentHash, writeShared)
+            ? yield* writer.writeDurable(selectedShare!.team, expectedContentHash, writeShared, replaceUri)
             : yield* writeShared();
           return withClearedKeywordReceipt(
             withClearedMemoryRelationReceipt(
@@ -474,6 +474,7 @@ export function registerStoreTool(
           expectedSourceContent: authoredRelations.targets,
           metadata: enrichedMetadata,
           replaceUri,
+          serverHandoff: writer !== undefined && memoryKind === 'handoff',
         });
         // A server handoff gets a journal sequence and stays on the writer volume; it is never committed to Git.
         const result = writer && memoryKind === 'handoff' ? yield* writer.journalHandoff(written, replaceUri) : written;

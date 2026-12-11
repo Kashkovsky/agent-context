@@ -58,6 +58,7 @@ import {
   type PushBackoff,
   type PushBackoffSleep,
 } from './push_lane.js';
+import {makeTeamMemoryHandoffJournal} from './handoffs.js';
 import {makeTeamMemoryReadConsistency} from './read_consistency.js';
 import {makeLane, makeLaneReconciler, pendingCommit, type TeamMemoryRetryFailureCause, wakeLane} from './reconcile.js';
 import {makeShareRefreshQueue} from './refresh_queue.js';
@@ -72,6 +73,7 @@ import {
 import {
   makeTeamMemoryWriteJournal,
   teamMemoryOperationSequence,
+  type TeamMemoryWriteAppend,
   type TeamMemoryWriteJournal,
   type TeamMemoryWriteRecord,
 } from './write_journal.js';
@@ -249,7 +251,8 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
   });
   const locks = makeShareWriteLocks();
   const lanes = new Map<string, Lane>();
-  const readConsistency = makeTeamMemoryReadConsistency({lastSequence: () => journal.lastSequence()});
+  const readConsistency = makeTeamMemoryReadConsistency(() => journal.lastSequence());
+  const handoffJournal = yield* makeTeamMemoryHandoffJournal(options.runtime.agentContextHome, journal);
   const indexUpdate =
     options.indexUpdate ??
     ((uris: readonly string[]) =>
@@ -257,23 +260,40 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
 
   /**
    * The index update of one journaled batch, after its store change and outside the share lock. Server writes defer
-   * their own refresh to it, so the read consistency tracker knows when recall includes the batch. A blocked update
-   * adds the same warning as a laptop write; the write itself succeeded.
+   * their own refresh to it, so the read consistency tracker knows when recall includes the batch.
    */
-  const indexAfter = (result: CallToolResult, sequence: number, uris: readonly string[]) =>
-    Effect.map(readConsistency.track(sequence, indexUpdate(uris)), (outcome): CallToolResult => {
-      if (outcome?.state !== 'blocked') return result;
-      return {
-        ...result,
-        content: [
-          ...result.content,
-          {
-            type: 'text' as const,
-            text: `Memory committed at ${uris[0] ?? 'the server'}; lexical recall is pending. Run threadnote repair. Read the existing record instead of creating it again.`,
-          },
-        ],
-        structuredContent: {...structuredOf(result), recallReadiness: 'lexical-pending'},
-      };
+  const indexBatch = (sequence: number, uris: readonly string[]) =>
+    readConsistency.track(sequence, indexUpdate(EffectArray.dedupe(uris)));
+
+  /** A blocked index update adds the same warning as a laptop write; the write itself succeeded. */
+  const withIndexWarning = (
+    result: CallToolResult,
+    outcome: DerivedIndexRefreshOutcome | undefined,
+    uri: string,
+  ): CallToolResult =>
+    outcome?.state !== 'blocked'
+      ? result
+      : {
+          ...result,
+          content: [
+            ...result.content,
+            {
+              type: 'text' as const,
+              text: `Memory committed at ${uri}; lexical recall is pending. Run threadnote repair. Read the existing record instead of creating it again.`,
+            },
+          ],
+          structuredContent: {...structuredOf(result), recallReadiness: 'lexical-pending'},
+        };
+
+  /**
+   * Journals the handoff records of one batch, after their store change, with the handoff URIs that an earlier batch
+   * left pending, then runs its index update; `undefined` when there was nothing to journal.
+   */
+  const journalBatch = (entries: readonly (TeamMemoryWriteAppend & {readonly kind: 'handoff'})[]) =>
+    Effect.gen(function* () {
+      const batch = yield* handoffJournal.append(entries);
+      if (batch === undefined) return undefined;
+      return {outcome: yield* indexBatch(batch.sequence, batch.uris), sequence: batch.sequence};
     });
   const scope = yield* Effect.scope;
 
@@ -588,6 +608,8 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
     share: string,
     expectedContentHash: string | undefined,
     run: (mode: SharedMemoryServerMode) => Effect.Effect<CallToolResult, never, R>,
+    /** The URI that the write replaced, when it moved a memory; the index update covers it too. */
+    replacedUri?: string,
   ): Effect.Effect<CallToolResult, never, R> =>
     Effect.gen(function* () {
       const lane = lanes.get(share);
@@ -618,9 +640,12 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       yield* reconciler.refreshStore(lane, call.refresh);
       const answer = yield* receipt(lane, call, expectedContentHash, result);
       const memoryUri = structuredOf(answer).memoryUri;
-      return answer.isError === true || call.record === undefined || typeof memoryUri !== 'string'
-        ? answer
-        : yield* indexAfter(answer, call.record.sequence, [memoryUri]);
+      if (answer.isError === true || call.record === undefined || typeof memoryUri !== 'string') return answer;
+      const outcome = yield* indexBatch(call.record.sequence, [
+        memoryUri,
+        ...(replacedUri === undefined ? [] : [replacedUri]),
+      ]);
+      return withIndexWarning(answer, outcome, memoryUri);
     });
 
   /**
@@ -638,27 +663,26 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       const digest = typeof structured.contentHash === 'string' ? structured.contentHash : undefined;
       const last = journal.lastWriteForUri(memoryUri);
       const replaced = replacedUri === undefined || replacedUri === memoryUri ? [] : [replacedUri];
-      const records =
+      const batch =
         digest !== undefined && last?.kind === 'handoff' && last.digest === digest
-          ? [last]
-          : yield* journal.appendMany([
+          ? {outcome: yield* indexBatch(last.sequence, [memoryUri, ...replaced]), sequence: last.sequence}
+          : yield* journalBatch([
               ...EffectArray.map(replaced, uri => ({committed: false, kind: 'handoff' as const, uri})),
               {committed: false, kind: 'handoff' as const, uri: memoryUri, ...(digest === undefined ? {} : {digest})},
             ]);
-      const sequence = records[0]?.sequence;
-      if (sequence === undefined) return result;
-      const operationId = journal.operationId(sequence);
-      return yield* indexAfter(
+      if (batch === undefined) return result;
+      const operationId = journal.operationId(batch.sequence);
+      return withIndexWarning(
         {
           ...result,
           content: [
             ...result.content,
-            {type: 'text' as const, text: `Receipt: handoff sequence ${sequence}, operationId ${operationId}.`},
+            {type: 'text' as const, text: `Receipt: handoff sequence ${batch.sequence}, operationId ${operationId}.`},
           ],
-          structuredContent: {...structured, operationId, pushState: 'local', sequence},
+          structuredContent: {...structured, operationId, pushState: 'local', sequence: batch.sequence},
         },
-        sequence,
-        [memoryUri, ...replaced],
+        batch.outcome,
+        memoryUri,
       );
     }).pipe(
       Effect.orElseSucceed(() =>
@@ -1121,18 +1145,14 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
     journal,
     journalHandoff,
     /**
-     * Journals one handoff change of the server itself, such as a cleanup step, as one batch, then updates the index.
-     * The store change comes first, so the change feed reads it.
+     * Journals one handoff change of the server itself, such as a cleanup step, as one batch with the pending handoff
+     * URIs, then updates the index. The store change comes first, so the change feed reads it. With no URI, it
+     * journals only the pending ones.
      */
-    journalHandoffChanges: (uris: EffectArray.NonEmptyReadonlyArray<string>) =>
-      Effect.gen(function* () {
-        const records = yield* journal.appendMany(
-          EffectArray.map(uris, uri => ({committed: false, kind: 'handoff' as const, uri})),
-        );
-        const sequence = records[0]?.sequence;
-        if (sequence !== undefined) yield* readConsistency.track(sequence, indexUpdate(uris));
-        return sequence;
-      }),
+    journalHandoffChanges: (uris: readonly string[]) =>
+      Effect.asVoid(journalBatch(EffectArray.map(uris, uri => ({committed: false, kind: 'handoff' as const, uri})))),
+    /** Makes handoff URIs pending before a store change, so a failure before their journal batch loses no change. */
+    markHandoffsPending: handoffJournal.markPending,
     readConsistency,
     /**
      * The write lock of a share, for other share work such as the P4 refresh queue. It is the lock that durable

@@ -207,27 +207,9 @@ export function buildCompactPlan(records: readonly MemoryRecord[], options: Comp
     if (record.metadata.kind !== 'handoff') {
       continue;
     }
-    const age = memoryAgeMilliseconds(record, now);
-    if (age === undefined) {
-      continue;
-    }
-    const pending = hasExplicitPendingHandoffState(record.body);
-    const terminal = hasExplicitTerminalHandoffState(record.body);
-    if (age >= HANDOFF_MAXIMUM_ACTIVE_AGE_MS) {
-      if (pending) {
-        addManualReview(item, '30-day handoff retention deferred by explicit pending/open/blocker language');
-      } else {
-        addArchive(item, 'active handoff reached the 30-day recoverable retention boundary');
-      }
-      continue;
-    }
-    if (age >= HANDOFF_TERMINAL_RETENTION_MS && terminal && !pending) {
-      addArchive(item, 'terminal handoff reached the 7-day recoverable retention boundary');
-      continue;
-    }
-    if (age >= HANDOFF_REVIEW_AGE_MS) {
-      addManualReview(item, 'nonterminal active handoff is between 14 and 30 days old');
-    }
+    const decision = handoffRetentionDecision(record, now, memoryAgeMilliseconds(record, now));
+    if (decision?.action === 'archive') addArchive(item, decision.reason);
+    else if (decision?.action === 'review') addManualReview(item, decision.reason);
   }
 
   const groups = new Map<string, GroupedRecord[]>();
@@ -371,39 +353,91 @@ const SERVER_HANDOFF_PENDING_ARCHIVE_AGE_MS = 45 * DAY_MS;
 /** The server deletes an archived handoff this long after its archive. */
 const SERVER_HANDOFF_ARCHIVED_RETENTION_MS = 30 * DAY_MS;
 
+/** The retention rule of one active handoff, shared by the laptop compact plan and the server cleanup. */
+type HandoffRetentionDecision =
+  | {readonly action: 'archive'; readonly reason: string}
+  | {readonly action: 'review'; readonly age: number; readonly pending: boolean; readonly reason: string};
+
+/**
+ * The retention ladder of an active handoff at `age`: archive when its validity expired, at 30 days without pending
+ * or blocker language, and at 7 days when it is terminal; review at 30 days with pending language, and between 14
+ * and 30 days otherwise. A handoff without a readable age gets no decision.
+ */
+function handoffRetentionDecision(
+  record: MemoryRecord,
+  now: Date,
+  age: number | undefined,
+): HandoffRetentionDecision | undefined {
+  if (hasExpiredValidity(record, now))
+    return {action: 'archive', reason: `valid_to expired at ${record.metadata.validTo}`};
+  if (age === undefined) return undefined;
+  const pending = hasExplicitPendingHandoffState(record.body);
+  if (age >= HANDOFF_MAXIMUM_ACTIVE_AGE_MS)
+    return pending
+      ? {
+          action: 'review',
+          age,
+          pending,
+          reason: '30-day handoff retention deferred by explicit pending/open/blocker language',
+        }
+      : {action: 'archive', reason: 'active handoff reached the 30-day recoverable retention boundary'};
+  if (age >= HANDOFF_TERMINAL_RETENTION_MS && !pending && hasExplicitTerminalHandoffState(record.body))
+    return {action: 'archive', reason: 'terminal handoff reached the 7-day recoverable retention boundary'};
+  if (age >= HANDOFF_REVIEW_AGE_MS)
+    return {action: 'review', age, pending, reason: 'nonterminal active handoff is between 14 and 30 days old'};
+  return undefined;
+}
+
 /** What the daily team memory server cleanup does with one handoff. */
 export type ServerHandoffCleanupAction =
   {readonly action: 'archive'; readonly reason: string} | {readonly action: 'delete'; readonly reason: string};
 
+/** A server handoff time more than this far in the future is not valid. */
+const SERVER_HANDOFF_FUTURE_TOLERANCE_MS = DAY_MS;
+
 /**
- * The daily handoff rule of the team memory server. An active handoff follows the laptop retention rules: it is
- * archived when its validity expired, at 7 days when it is terminal, and at 30 days when it has no pending or blocker
- * language. Where the laptop only asks for a review of a pending or blocked handoff, the server archives it at 45
- * days. An archived handoff is deleted 30 days after its archive (its timestamp). Any other memory, and a handoff
- * without a readable age, gets no action.
+ * The age of a server handoff. Unlike the laptop, a time in the future does not make the handoff ageless: a time up
+ * to 1 day ahead counts as now, a later one is not valid, and the newest valid time wins. Without a valid time,
+ * `writtenAt` (the journal time of its last write) gives the age.
  */
-export function serverHandoffCleanupAction(record: MemoryRecord, now: Date): ServerHandoffCleanupAction | undefined {
+function serverHandoffAgeMilliseconds(record: MemoryRecord, now: Date, writtenAt: number | undefined) {
+  const nowMilliseconds = now.getTime();
+  if (!Number.isFinite(nowMilliseconds)) return undefined;
+  const valid = EffectArray.filter(
+    [
+      parseTimestamp(record.metadata.timestamp),
+      parseTimestamp(record.metadata.updatedAt),
+      parseTimestamp(record.metadata.lastReviewed),
+    ],
+    (value): value is number => value !== undefined && value <= nowMilliseconds + SERVER_HANDOFF_FUTURE_TOLERANCE_MS,
+  );
+  const observedAt = valid.length > 0 ? Math.min(Math.max(...valid), nowMilliseconds) : writtenAt;
+  return observedAt === undefined ? undefined : Math.max(0, nowMilliseconds - observedAt);
+}
+
+/**
+ * The daily handoff rule of the team memory server. An active handoff follows the laptop retention ladder
+ * (`handoffRetentionDecision`). Where the laptop only asks for a review of a pending or blocked handoff, the server
+ * archives it at 45 days; any other review gets no action. An archived handoff is deleted 30 days after its archive
+ * (its timestamp). Any other memory, and a handoff without a readable age, gets no action.
+ */
+export function serverHandoffCleanupAction(
+  record: MemoryRecord,
+  now: Date,
+  writtenAt?: number,
+): ServerHandoffCleanupAction | undefined {
   if (record.metadata.kind !== 'handoff') return undefined;
-  if (record.metadata.status === 'archived') {
-    const age = memoryAgeMilliseconds(record, now);
+  const age = serverHandoffAgeMilliseconds(record, now, writtenAt);
+  if (record.metadata.status === 'archived')
     return age !== undefined && age >= SERVER_HANDOFF_ARCHIVED_RETENTION_MS
       ? {action: 'delete', reason: 'archived handoff reached the 30-day server deletion boundary'}
       : undefined;
-  }
   if (record.metadata.status !== 'active') return undefined;
-  if (hasExpiredValidity(record, now))
-    return {action: 'archive', reason: `valid_to expired at ${record.metadata.validTo}`};
-  const age = memoryAgeMilliseconds(record, now);
-  if (age === undefined) return undefined;
-  if (hasExplicitPendingHandoffState(record.body))
-    return age >= SERVER_HANDOFF_PENDING_ARCHIVE_AGE_MS
-      ? {action: 'archive', reason: 'pending or blocked handoff reached the 45-day server retention boundary'}
-      : undefined;
-  if (age >= HANDOFF_MAXIMUM_ACTIVE_AGE_MS)
-    return {action: 'archive', reason: 'active handoff reached the 30-day recoverable retention boundary'};
-  if (age >= HANDOFF_TERMINAL_RETENTION_MS && hasExplicitTerminalHandoffState(record.body))
-    return {action: 'archive', reason: 'terminal handoff reached the 7-day recoverable retention boundary'};
-  return undefined;
+  const decision = handoffRetentionDecision(record, now, age);
+  if (decision?.action === 'archive') return decision;
+  return decision?.action === 'review' && decision.pending && decision.age >= SERVER_HANDOFF_PENDING_ARCHIVE_AGE_MS
+    ? {action: 'archive', reason: 'pending or blocked handoff reached the 45-day server retention boundary'}
+    : undefined;
 }
 
 export function memoryContentWithHygieneSources(record: MemoryRecord, sourceUris: readonly string[]): string {

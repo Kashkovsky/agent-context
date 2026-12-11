@@ -6,7 +6,6 @@ import {
   Path,
   Predicate,
   Queue,
-  Schedule,
   Schema,
   Semaphore,
   String as EffectString,
@@ -15,11 +14,7 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {cursorCloudMemoryRoot} from '../cursor/cloud.js';
 import {foldChangeFeedAfter, makeTeamMemoryChangeFeed, type TeamMemoryChangeFeedRecord} from './change_feed.js';
-import {
-  runTeamMemoryHandoffCleanup,
-  TEAM_MEMORY_HANDOFF_CLEANUP_INTERVAL_MILLISECONDS,
-  TEAM_MEMORY_HANDOFF_CLEANUP_START_DELAY_MILLISECONDS,
-} from './handoff_cleanup.js';
+import {runTeamMemoryHandoffCleanup, scheduleTeamMemoryHandoffCleanup} from './handoff_cleanup.js';
 import {catchLogged, OWNED_MEMORY_PATH, writeJsonFileDurably} from './lane.js';
 import type {TeamMemoryMetrics} from './metrics.js';
 import type {TeamMemoryObjectStore} from './object_store.js';
@@ -525,18 +520,13 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
         );
     });
   for (const share of options.shares ?? []) yield* addShare(share);
-  // The daily handoff cleanup, first a minute after the start and then once a day. It changes only handoffs on this
-  // volume, through the journal and the change feed.
+  // Handoff changes that the last run left out of the journal.
+  yield* writer
+    .journalHandoffChanges([])
+    .pipe(catchLogged('Team memory: the pending handoff journal batch failed at start.', undefined));
+  // The daily handoff cleanup. It changes only handoffs on this volume, through the journal and the change feed.
   yield* Effect.forkIn(
-    Effect.andThen(
-      Effect.sleep(TEAM_MEMORY_HANDOFF_CLEANUP_START_DELAY_MILLISECONDS),
-      Effect.repeat(
-        runTeamMemoryHandoffCleanup(runtime, writer).pipe(
-          catchLogged('Team memory handoff cleanup failed.', undefined),
-        ),
-        Schedule.spaced(TEAM_MEMORY_HANDOFF_CLEANUP_INTERVAL_MILLISECONDS),
-      ),
-    ),
+    scheduleTeamMemoryHandoffCleanup(runtime.agentContextHome, runTeamMemoryHandoffCleanup(runtime, writer)),
     scope,
   );
 

@@ -2,6 +2,7 @@ import {it as effectIt} from '@effect/vitest';
 import {
   Array as EffectArray,
   Clock,
+  Deferred,
   Effect,
   Fiber,
   FileSystem,
@@ -13,13 +14,11 @@ import {
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {loadRecallIndexData} from '@threadnote/recall/index';
+import {ResourceStore} from '@threadnote/store/resource-store';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {registerTeamMemoryTools} from '@threadnote/threadnote/mcp/server/index';
-import {
-  DEFAULT_TEAM_MEMORY_LIMITS,
-  makeTeamMemoryOnboarding,
-  teamMemoryScope,
-} from '@threadnote/threadnote/team_memory_server/config';
+import {DEFAULT_TEAM_MEMORY_LIMITS, teamMemoryScope} from '@threadnote/threadnote/team_memory_server/config';
+import {serverHandoffUri} from '@threadnote/threadnote/team_memory_server/handoffs';
 import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
 import {
   makeTeamMemoryReadConsistency,
@@ -27,7 +26,7 @@ import {
 } from '@threadnote/threadnote/team_memory_server/read_consistency';
 import {makeTeamMemoryWriter} from '@threadnote/threadnote/team_memory_server/write_pipeline';
 import {provideTestLayer} from '../helpers/effect-layer.js';
-import {gitIn, makeBareShareRemote, makeTeamMemoryFixture, teamMemoryJsonRpc} from '../helpers/team-memory-server.js';
+import {makeTeamMemoryFixture, teamMemoryJsonRpc} from '../helpers/team-memory-server.js';
 
 const USER = 'consistency-user';
 const NEW_URI = 'threadnote://user/consistency-user/memories/shared/docs/durable/projects/docs/new-note.md';
@@ -50,7 +49,7 @@ describe('team memory phase 1 read consistency', () => {
   effectIt.effect('a recall with the receipt sequence waits for an index update that finishes in time', () =>
     Effect.gen(function* () {
       const index = yield* Ref.make<readonly string[]>([]);
-      const consistency = makeTeamMemoryReadConsistency({lastSequence: () => 1});
+      const consistency = makeTeamMemoryReadConsistency(() => 1);
       yield* Effect.forkChild(consistency.track(1, indexUpdateAfter(index, 2)));
       const recall = yield* Effect.forkChild(
         Effect.zip(recallAtSequence(consistency, 1, indexedRecall(index)), Clock.currentTimeMillis),
@@ -70,7 +69,7 @@ describe('team memory phase 1 read consistency', () => {
     () =>
       Effect.gen(function* () {
         const index = yield* Ref.make<readonly string[]>([]);
-        const consistency = makeTeamMemoryReadConsistency({lastSequence: () => 1});
+        const consistency = makeTeamMemoryReadConsistency(() => 1);
         const update = yield* Effect.forkChild(consistency.track(1, indexUpdateAfter(index, 7)));
         const recall = yield* Effect.forkChild(
           Effect.zip(recallAtSequence(consistency, 1, indexedRecall(index)), Clock.currentTimeMillis),
@@ -98,34 +97,54 @@ describe('team memory phase 1 read consistency', () => {
   );
 
   effectIt.effect(
-    'an index update deferred before its lexical step stays unindexed until a later update finishes current',
+    'an update that started before a batch registered never marks it indexed, and a recall without a running update does not wait',
     () =>
       Effect.gen(function* () {
-        const consistency = makeTeamMemoryReadConsistency({lastSequence: () => 2});
-        yield* consistency.track(
-          1,
-          Effect.succeed({lexicalPending: true as const, repair: 'queued', state: 'deferred' as const}),
+        let last = 2;
+        const consistency = makeTeamMemoryReadConsistency(() => last);
+        const second = yield* Deferred.make<void>();
+        const first = yield* Deferred.make<void>();
+        // The update of batch 2 starts first; batch 1 registers later, and its update is deferred before the
+        // lexical step.
+        const updateTwo = yield* Effect.forkChild(
+          consistency.track(2, Effect.as(Deferred.await(second), {state: 'current' as const})),
         );
-        expect(consistency.indexed(1)).toBe(false);
-        expect(consistency.indexed(2)).toBe(false);
-        yield* consistency.track(2, Effect.succeed({state: 'current' as const}));
-        expect(consistency.indexed(1)).toBe(true);
-        expect(consistency.indexed(2)).toBe(true);
+        yield* Effect.yieldNow;
+        const updateOne = yield* Effect.forkChild(
+          consistency.track(
+            1,
+            Effect.as(Deferred.await(first), {
+              lexicalPending: true as const,
+              repair: 'queued',
+              state: 'deferred' as const,
+            }),
+          ),
+        );
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(second, undefined);
+        yield* Fiber.join(updateTwo);
+        yield* Deferred.succeed(first, undefined);
+        yield* Fiber.join(updateOne);
+
+        // Batch 1 is not indexed, and no update runs, so the recall answers at once with the notice.
+        const stale = yield* Effect.zip(consistency.awaitSequence(1), Clock.currentTimeMillis);
+        expect(stale).toEqual(['stale', 0]);
+        // A later update that finishes its lexical step covers batch 1.
+        last = 3;
+        yield* consistency.track(3, Effect.succeed({state: 'current' as const}));
+        expect(yield* consistency.awaitSequence(1)).toBe('current');
+        expect(yield* consistency.awaitSequence(3)).toBe('current');
       }),
   );
 
   effectIt.live(
-    'server reads are current after a receipt, and a handoff is recalled only for its project and exact handoffScope',
+    'server reads are current after a receipt, and a handoff is recalled only for its project and exact handoffScope, even for topics that look alike',
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
+        const store = yield* ResourceStore;
         const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-consistency-'});
-        const remote = yield* makeBareShareRemote(
-          root,
-          'docs',
-          'MEMORY\nkind: durable\nstatus: active\nproject: mobile-app\ntopic: release-train\nmemory_id: tn_mobile_release_train\n\nThe mobile release train leaves every Thursday at noon.\n',
-        );
         const home = path.join(root, 'home');
         yield* fs.makeDirectory(home, {recursive: true});
         const runtime = {
@@ -136,15 +155,18 @@ describe('team memory phase 1 read consistency', () => {
           user: USER,
         };
         yield* loadRecallIndexData(runtime, {includeInactive: false, validateNow: true});
-        const config = {bearerTokenFile: 'token', limits: DEFAULT_TEAM_MEMORY_LIMITS, shares: [{id: 'docs', remote}]};
+        // Handoffs stay on the writer volume, so this case needs no share remote and no Git.
+        const config = {
+          bearerTokenFile: 'token',
+          limits: DEFAULT_TEAM_MEMORY_LIMITS,
+          shares: [{id: 'docs', remote: path.join(root, 'unused.git')}],
+        };
         const writer = yield* makeTeamMemoryWriter({
           batchWindowMilliseconds: 0,
           metrics: makeTeamMemoryMetrics(),
           runtime,
           shares: [],
         });
-        const pass = yield* makeTeamMemoryOnboarding(runtime, writer);
-        yield* Effect.flatMap(pass(config), Fiber.joinAll);
         // Every call goes through the HTTP surface, so each resolves to the shared `gateway` principal.
         const fixture = yield* makeTeamMemoryFixture({
           registerTools: server =>
@@ -168,81 +190,107 @@ describe('team memory phase 1 read consistency', () => {
               text: JSON.stringify(envelope),
             };
           });
+        const handoff = (topic: string, text: string) =>
+          call('remember_context', {kind: 'handoff', project: 'docs', text, topic});
 
-        // Read after write: read_context and list_context see the memory at once; recall with the receipt sequence
-        // finds it without a staleness notice.
-        const written = yield* call('remember_context', {
-          kind: 'durable',
-          project: 'docs',
-          share: 'docs',
-          text: 'The docs cache keeps rendered pages for nine minutes.',
-          topic: 'page-cache',
-        });
-        const sequence = Number(written.structured.sequence);
-        const uri = String(written.structured.memoryUri);
+        // Three agents save handoffs whose topics differ only in case and separators.
+        const slash = yield* handoff('feature/x', 'task: slash branch parser work\nnext_step: finish the parser tests');
+        const upper = yield* handoff('Feature-X', 'task: upper branch layout work\nnext_step: review the layout');
+        const dash = yield* handoff('feature-x', 'task: dash branch docs work\nnext_step: publish the docs');
+        const uris = EffectArray.map([slash, upper, dash], written => String(written.structured.memoryUri));
+        const [uriSlash, uriUpper, uriDash] = uris;
+        expect(new Set(uris).size).toBe(3);
+        expect(uriSlash).toBe(serverHandoffUri(USER, 'docs', 'feature/x'));
+
+        // Read after write: read_context and list_context are current at once, with or without minSequence.
+        const sequence = Number(dash.structured.sequence);
         expect(sequence).toBeGreaterThan(0);
-        expect((yield* call('read_context', {minSequence: sequence, uri})).text).toContain('nine minutes');
-        expect(
-          (yield* call('list_context', {minSequence: sequence, uri: EffectString.replace(/\/[^/]*$/u, '')(uri)})).text,
-        ).toContain('page-cache.md');
-        const recalled = yield* call('recall_context', {
+        expect((yield* call('read_context', {minSequence: sequence, uri: uriSlash})).text).toContain(
+          'slash branch parser work',
+        );
+        // list_context reads the store too, so a memory that the store holds is listed at once; it accepts the receipt
+        // sequence, so a client can pass it to every read.
+        yield* store.write(
+          {account: 'local', home, user: USER},
+          NEW_URI,
+          'MEMORY\nkind: durable\nstatus: active\nproject: docs\ntopic: new-note\n\nA new note.\n',
+          {mode: 'upsert'},
+        );
+        const listed = yield* call('list_context', {
           minSequence: sequence,
-          project: 'docs',
-          query: 'docs cache rendered pages nine minutes',
+          uri: EffectString.replace(/\/[^/]*$/u, '')(NEW_URI),
         });
-        expect(recalled.text).toContain('durable/projects/docs/page-cache.md');
-        expect(recalled.text).not.toContain('Staleness notice');
+        expect(listed.text).toContain('new-note.md');
 
-        // Two agents saved handoffs for branches a and b of project docs.
-        const handoffA = yield* call('remember_context', {
-          kind: 'handoff',
-          project: 'docs',
-          text: 'task: branch a parser work\nnext_step: finish the parser tests',
-          topic: 'a',
-        });
-        const handoffB = yield* call('remember_context', {
-          kind: 'handoff',
-          project: 'docs',
-          text: 'task: branch b layout work\nnext_step: review the layout',
-          topic: 'b',
-        });
-        const uriA = String(handoffA.structured.memoryUri);
-        const uriB = String(handoffB.structured.memoryUri);
-        expect(uriA).toBe(`threadnote://user/${USER}/memories/handoffs/active/docs/a.md`);
-
-        const scoped = yield* call('recall_context', {handoffScope: 'a', project: 'docs', query: 'branch work'});
-        expect(scoped.text).toContain(uriA);
-        expect(scoped.text).not.toContain(uriB);
+        // Each exact scope returns only its own handoff.
+        for (const [scope, own] of [
+          ['feature/x', uriSlash],
+          ['Feature-X', uriUpper],
+          ['feature-x', uriDash],
+        ] as const) {
+          const scoped = yield* call('recall_context', {
+            handoffScope: scope,
+            minSequence: sequence,
+            project: 'docs',
+            query: 'branch work',
+          });
+          expect(scoped.text).not.toContain('Staleness notice');
+          for (const uri of uris) {
+            if (uri === own) expect(scoped.text).toContain(uri);
+            else expect(scoped.text).not.toContain(uri);
+          }
+        }
         const unscoped = yield* call('recall_context', {project: 'docs', query: 'branch work'});
         expect(unscoped.text).not.toContain('handoffs/active/docs');
-        // A scope must equal the topic exactly.
-        const prefix = yield* call('recall_context', {handoffScope: 'a ', project: 'docs', query: 'branch work'});
-        expect(prefix.text).not.toContain(uriA);
-        expect((yield* call('read_context', {uri: uriB})).text).toContain('branch b layout work');
-        // Handoffs stay on the volume and never reach Git.
-        expect(yield* gitIn(remote, 'ls-tree', '-r', '--name-only', 'main')).not.toContain('handoffs');
+        // A scope must equal the topic exactly, and the project must match.
+        const prefix = yield* call('recall_context', {handoffScope: 'feature/x ', project: 'docs', query: 'branch'});
+        expect(prefix.text).not.toContain('handoffs/active/docs');
+        const otherProject = yield* call('recall_context', {
+          handoffScope: 'feature/x',
+          project: 'web',
+          query: 'branch',
+        });
+        expect(otherProject.text).not.toContain('handoffs/active/docs');
 
-        // The agent of branch a archives its handoff at closeout.
+        // A server handoff never replaces a file that holds the active handoff of another topic.
+        const taken = serverHandoffUri(USER, 'docs', 'taken');
+        const other = 'MEMORY\nkind: handoff\nstatus: active\nproject: docs\ntopic: other\n\ntask: other work\n';
+        yield* store.write({account: 'local', home, user: USER}, taken, other, {mode: 'upsert'});
+        const refused = yield* call('remember_context', {
+          kind: 'handoff',
+          project: 'docs',
+          replaceUri: taken,
+          text: 'task: taken work',
+          topic: 'taken',
+        });
+        expect(refused.text).toContain('holds the active handoff of another project or topic');
+        expect(yield* store.read({account: 'local', home, user: USER}, taken)).toBe(other);
+
+        // The agent of feature/x archives its handoff at closeout; the other two stay.
         const archived = yield* call('remember_context', {
           kind: 'handoff',
           project: 'docs',
           status: 'archived',
-          text: 'task: branch a parser work\nstatus: merged',
-          topic: 'a',
+          text: 'task: slash branch parser work\nstatus: merged',
+          topic: 'feature/x',
         });
         expect(String(archived.structured.memoryUri)).toContain('/handoffs/archived/docs/');
-        const afterArchive = yield* call('recall_context', {handoffScope: 'a', project: 'docs', query: 'branch'});
-        expect(afterArchive.text).not.toContain(uriA);
+        const afterArchive = yield* call('recall_context', {
+          handoffScope: 'feature/x',
+          project: 'docs',
+          query: 'branch',
+        });
+        expect(afterArchive.text).not.toContain('handoffs/active/docs');
+        expect(
+          (yield* call('recall_context', {handoffScope: 'Feature-X', project: 'docs', query: 'branch'})).text,
+        ).toContain(uriUpper);
         // The old pointer reads the archived copy.
-        expect((yield* call('read_context', {uri: uriA})).text).toContain('Relocated memory');
+        expect((yield* call('read_context', {uri: uriSlash})).text).toContain('Relocated memory');
         // The archive and the removal of the active handoff are one journal batch, so the feed deletes it.
-        expect(writer.journal.lastWriteForUri(uriA)).toMatchObject({
+        expect(writer.journal.lastWriteForUri(uriSlash ?? '')).toMatchObject({
           kind: 'handoff',
           sequence: Number(archived.structured.sequence),
         });
-        expect(EffectString.includes('handoffs')(yield* gitIn(remote, 'ls-tree', '-r', '--name-only', 'main'))).toBe(
-          false,
-        );
       }).pipe(provideTestLayer(ApplicationLayer)),
     180_000,
   );

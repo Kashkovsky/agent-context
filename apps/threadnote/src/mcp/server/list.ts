@@ -17,6 +17,7 @@ import {
   type MemoryScopeSource,
 } from './cursor_cloud_memory.js';
 import {runNativeListTool} from './memory.js';
+import {storeReadMinSequenceInput} from '../../team_memory_server/read_consistency.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
@@ -44,10 +45,7 @@ export function registerListTool(
         nodeLimit: McpInput.integer('Maximum node count', {minimum: 1, maximum: 1000}),
         node_limit: McpInput.integer('Maximum node count', {minimum: 1, maximum: 1000}),
         ...(scopeSource ? {team: McpInput.string(`Configured ${profileLabel} share`)} : {}),
-        // Listings read the store, which is current at once after a write receipt; the server needs no wait.
-        ...(memoryScopeWriter(scopeSource)
-          ? {minSequence: McpInput.integer('Last write receipt sequence; listings are current', {minimum: 0})}
-          : {}),
+        ...storeReadMinSequenceInput(memoryScopeWriter(scopeSource) !== undefined),
       },
     },
     Effect.fn('mcp_server.callback')(function* ({all, nodeLimit, node_limit, recursive, simple, team, uri}) {

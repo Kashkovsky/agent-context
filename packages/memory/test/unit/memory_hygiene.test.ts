@@ -685,6 +685,25 @@ describe('serverHandoffCleanupAction', () => {
     });
     expect(serverHandoffCleanupAction(durable, now)).toBeUndefined();
   });
+
+  it('does not keep a handoff forever because of a time in the future', () => {
+    const future = (days: number, updatedAt?: string) =>
+      record({
+        body: 'task: keep going',
+        metadata: {status: 'active', timestamp: daysAgo(-days), ...(updatedAt === undefined ? {} : {updatedAt})},
+        uri: 'threadnote://user/me/memories/handoffs/active/mobile-native/mobile-auth.md',
+      });
+    // A time more than a day ahead is not valid: another valid time, or the journal time of the write, gives the age.
+    expect(serverHandoffCleanupAction(future(400, daysAgo(31)), now)).toMatchObject({action: 'archive'});
+    expect(serverHandoffCleanupAction(future(400), now, now.getTime() - 31 * 24 * 60 * 60 * 1000)).toMatchObject({
+      action: 'archive',
+    });
+    expect(serverHandoffCleanupAction(future(400), now)).toBeUndefined();
+    // A time up to a day ahead counts as now.
+    expect(serverHandoffCleanupAction(future(0.5, daysAgo(31)), now)).toBeUndefined();
+    // The laptop keeps its rule: a future time gives no age.
+    expect(buildCompactPlan([future(400, daysAgo(31))], {now, project: 'mobile-native'}).archives).toEqual([]);
+  });
 });
 
 describe('memoryContentWithHygieneSources', () => {

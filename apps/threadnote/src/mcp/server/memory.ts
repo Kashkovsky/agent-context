@@ -31,7 +31,7 @@ import {
   writeMemoryFileChecked,
   writeSharedWorktreeFile,
 } from '../../share/index.js';
-import {currentPackageVersion, safeTimestamp, sha256} from '../../utils.js';
+import {currentPackageVersion} from '../../utils.js';
 import {errorMessage} from '@threadnote/platform/errors';
 import {
   assertShareGitPublicationImages,
@@ -107,6 +107,7 @@ import {
   uriSegment,
 } from './common.js';
 import {memoryReadErrorResult} from './memory_read_recovery.js';
+import {inactiveMemoryDirectoryUris, memoryDirectoryUri, memoryUriFor, shouldUseStableMemoryUri} from './memory_uri.js';
 import {resolveMemoryIdentityAliases, verifyResolvedMemoryIdentity} from '@threadnote/recall/memory/identity';
 import {refreshRecallDerivedIndexesAfterCanonicalMutation} from '@threadnote/recall/mcp/refresh';
 import * as EffectString from 'effect/String';
@@ -537,6 +538,8 @@ export interface WriteDurableMemoryParams {
   readonly operation?: 'create' | 'replace' | 'upsert';
   readonly prepared?: PreparedPersonalMemoryWrite;
   readonly replaceUri?: string;
+  /** A team memory server handoff: its active file name is unique for the exact project and topic. */
+  readonly serverHandoff?: boolean;
   readonly skipMemoryIdentityLock?: boolean;
   readonly sharedPublication?: {
     readonly prepared: PreparedSharedMemoryWrite;
@@ -775,6 +778,18 @@ function writeDurableMemoryResolved(config: RuntimeConfig, params: WriteDurableM
       if (destinationRecord) {
         const schemaRewriteError = memorySchemaRewriteError(destinationRecord.content);
         if (schemaRewriteError) return argumentError(schemaRewriteError.message);
+      }
+      // Defense for D-HANDOFF-TOPIC: a server handoff never replaces the active handoff of another project or topic.
+      if (
+        params.serverHandoff === true &&
+        destinationRecord?.metadata.kind === 'handoff' &&
+        destinationRecord.metadata.status === 'active' &&
+        (destinationRecord.metadata.project !== finalMetadata.project ||
+          destinationRecord.metadata.topic !== finalMetadata.topic)
+      ) {
+        return argumentError(
+          `Handoff file ${memoryUri} holds the active handoff of another project or topic. Nothing was written.`,
+        );
       }
       const hashEarlyResult = yield* expectedContentHashOutcome(
         config,
@@ -1141,6 +1156,7 @@ export function preparePersonalMemoryWrite(
     | 'expectedSourceContent'
     | 'metadata'
     | 'replaceUri'
+    | 'serverHandoff'
   >,
 ) {
   return Effect.gen(function* () {
@@ -1178,7 +1194,10 @@ export function preparePersonalMemoryWrite(
 
 const preparePersonalMemoryWriteResolved = Effect.fn('mcpServer.preparePersonalMemoryWrite')(function* (
   config: RuntimeConfig,
-  params: Pick<WriteDurableMemoryParams, 'bodyText' | 'expectedReplaceContent' | 'metadata' | 'replaceUri'>,
+  params: Pick<
+    WriteDurableMemoryParams,
+    'bodyText' | 'expectedReplaceContent' | 'metadata' | 'replaceUri' | 'serverHandoff'
+  >,
 ) {
   const [replaced] = params.replaceUri ? yield* readMemoryRecordsByUri(config, [params.replaceUri]) : [];
   if (replaced) {
@@ -1235,7 +1254,7 @@ const preparePersonalMemoryWriteResolved = Effect.fn('mcpServer.preparePersonalM
   const candidateMetadata: MemoryMetadata =
     params.replaceUri === undefined ? metadata : {...metadata, supersedes: params.replaceUri};
   const candidateMemory = formatMemoryDocument('MEMORY', candidateMetadata, params.bodyText);
-  const memoryUri = yield* memoryUriFor(config, candidateMemory, candidateMetadata);
+  const memoryUri = yield* memoryUriFor(config, candidateMemory, candidateMetadata, params.serverHandoff === true);
   const isInPlaceUpdate = params.replaceUri !== undefined && params.replaceUri === memoryUri;
   const finalMetadata: MemoryMetadata = isInPlaceUpdate
     ? {...metadata, supersedes: replacementLifecycle?.metadata.supersedes}
@@ -1399,48 +1418,6 @@ const ensureMemoryDirectory = Effect.fn('mcp_server.ensureMemoryDirectory')(func
   const store = yield* ResourceStore;
   yield* store.makeDirectory(resourceStoreLocation(config), directoryUri);
 });
-
-const memoryUriFor = Effect.fn('mcpServer.memoryUriFor')(function* (
-  config: RuntimeConfig,
-  memory: string,
-  metadata: MemoryMetadata,
-) {
-  const filename = shouldUseStableMemoryUri(metadata)
-    ? `${uriSegment(metadata.topic ?? 'current')}.md`
-    : `threadnote-${safeTimestamp()}-${Effect2.pipe(yield* sha256(memory), EffectString.slice(0, 12))}.md`;
-  return `${memoryDirectoryUri(config, metadata)}/${filename}`;
-});
-
-function inactiveMemoryDirectoryUris(config: RuntimeConfig, metadata: MemoryMetadata): readonly string[] {
-  return EffectArray.map(['archived', 'expired', 'superseded'] as const, status =>
-    memoryDirectoryUri(config, {...metadata, status}),
-  );
-}
-
-function memoryDirectoryUri(config: RuntimeConfig, metadata: MemoryMetadata): string {
-  const baseUri = `threadnote://user/${uriSegment(config.user)}/memories`;
-  const projectSegment = uriSegment(metadata.project ?? 'general');
-  switch (metadata.kind) {
-    case 'preference':
-      return metadata.status === 'active'
-        ? `${baseUri}/preferences`
-        : `${baseUri}/preferences/${uriSegment(metadata.status)}`;
-    case 'handoff':
-      return `${baseUri}/handoffs/${uriSegment(metadata.status)}/${projectSegment}`;
-    case 'incident':
-      return `${baseUri}/incidents/${uriSegment(metadata.status)}/${projectSegment}`;
-    case 'smoke':
-      return `${baseUri}/smoke/${uriSegment(metadata.status)}`;
-    case 'durable':
-      return metadata.status === 'active'
-        ? `${baseUri}/durable/projects/${projectSegment}`
-        : `${baseUri}/durable/${uriSegment(metadata.status)}/${projectSegment}`;
-  }
-}
-
-function shouldUseStableMemoryUri(metadata: MemoryMetadata): boolean {
-  return metadata.status === 'active' && metadata.topic !== undefined && metadata.kind !== 'smoke';
-}
 
 const memoryWriteMode = Effect.fn('mcp_server.memoryWriteMode')(function* (
   ov: string,

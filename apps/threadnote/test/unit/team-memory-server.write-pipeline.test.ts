@@ -190,6 +190,29 @@ describe('team memory write pipeline', () => {
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
+  effectIt.effect('the index update of a write that moved a memory covers the replaced URI too', () =>
+    Effect.gen(function* () {
+      const {home, worktrees} = yield* makeHome();
+      const updates: (readonly string[])[] = [];
+      const writer = yield* makeTeamMemoryWriter({
+        batchWindowMilliseconds: 0,
+        git: makeScriptedShareGit(() => ok).runner,
+        indexUpdate: uris => Effect.sync(() => updates.push(uris)).pipe(Effect.as({state: 'current' as const})),
+        metrics: makeTeamMemoryMetrics(),
+        runtime: runtimeFor(home),
+        shares: EffectArray.map(SHARES, id => ({id, worktree: worktrees[id]})),
+      });
+      const replaced = `${rootOf('docs')}/durable/projects/demo/old-cache.md`;
+      const result = yield* writer.writeDurable(
+        'docs',
+        undefined,
+        fakeSharedWrite(worktrees.docs, 'cache', rootOf('docs')),
+        replaced,
+      );
+      expect(updates).toEqual([[structured(result).memoryUri, replaced]]);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
   effectIt.effect('a write to a configured share that is still starting gets the retryable share-starting', () =>
     Effect.gen(function* () {
       const {writer, worktrees} = yield* startWriter(makeScriptedShareGit(() => ok).runner);

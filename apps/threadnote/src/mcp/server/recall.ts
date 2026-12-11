@@ -179,10 +179,11 @@ import {
   type MemoryScopeSource,
 } from './cursor_cloud_memory.js';
 import {
-  readScopedServerHandoff,
+  RECALL_MIN_SEQUENCE_DESCRIPTION,
   recallAtSequence,
-  withScopedHandoff,
+  storeReadMinSequenceInput,
 } from '../../team_memory_server/read_consistency.js';
+import {readScopedServerHandoff, withScopedHandoff} from '../../team_memory_server/handoffs.js';
 import {teamMemoryHandoffsRoot} from '../../team_memory_server/snapshots.js';
 import {resolveRecallWorkspaceContext} from './recall_workspace_context.js';
 import {resourceIdIsWithin} from '@threadnote/store/resource-id';
@@ -935,9 +936,7 @@ export function registerSearchTool(
         ...(scopeSource ? {team: McpInput.string(`Configured ${profileLabel} share`)} : {}),
         ...(writer
           ? {
-              minSequence: McpInput.integer('Last write receipt sequence; waits up to 5 s for its index update', {
-                minimum: 0,
-              }),
+              minSequence: McpInput.integer(RECALL_MIN_SEQUENCE_DESCRIPTION, {minimum: 0}),
               handoffScope: McpInput.string('Branch name or run ID; returns the active handoff of project with it'),
             }
           : {}),
@@ -1620,10 +1619,7 @@ export function registerReadTool(
         sourceHash: McpInput.string('SHA-256 from the first page; required when offsetBytes > 0'),
         uri: McpInput.string('Memory pointer'),
         uris: McpInput.stringOrStrings('Memory pointers'),
-        // Reads are current at once after a write receipt; the server accepts the sequence and needs no wait.
-        ...(writer
-          ? {minSequence: McpInput.integer('Last write receipt sequence; reads are current', {minimum: 0})}
-          : {}),
+        ...storeReadMinSequenceInput(writer !== undefined),
       },
     },
     ({mode, offsetBytes, responseFormat, section, sourceHash, uri, uris}) => {
