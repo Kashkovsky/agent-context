@@ -53,6 +53,7 @@ import {
 } from './common.js';
 import {readMemoryRecordsByUri, writeCursorCloudSharedMemory, writeDurableMemory} from './memory.js';
 import {
+  memoryScopeForwardsWrites,
   memoryScopeServerReads,
   memoryScopeWriter,
   resolveMemoryScope,
@@ -72,21 +73,21 @@ export function registerMemoryWriteStatusTool(
   config: RuntimeConfig,
   writer?: TeamMemoryWriter,
   /** A phase 2 reader: the reader routes the call to the writer, so the tool here only refuses it. */
-  reader = false,
+  forwardsWrites = false,
 ): void {
   server.registerTool(
     'memory_write_status',
     {
       nativeFree: true,
       annotations: {readOnlyHint: false},
-      description: `${writer || reader ? 'Write status: pending, pushed, conflict, stuck, settled (finished, record compacted) or stored (server handoff); or owned handoff status. ' : 'Owned handoff status. '}Resubmit only when state=failed and retrySafe=true; never for pending/unknown.`,
+      description: `${writer || forwardsWrites ? 'Write status: pending, pushed, conflict, stuck, settled (finished, record compacted) or stored (server handoff); or owned handoff status. ' : 'Owned handoff status. '}Resubmit only when state=failed and retrySafe=true; never for pending/unknown.`,
       inputSchema: {
         operationId: Schema.String,
         cancel: McpInput.boolean('Cancel before authorization'),
       },
     },
     ({operationId, cancel}) =>
-      reader && !writer
+      forwardsWrites
         ? Effect.succeed(teamMemoryWriterUnavailableResult())
         : writer
           ? Effect.filterOrElse(writer.writeStatus(operationId), Predicate.isNotUndefined, () =>
@@ -108,6 +109,7 @@ export function registerStoreTool(
   const writer = memoryScopeWriter(scopeSource);
   // A phase 2 reader has the writer tool schema; its writes go to the writer and never reach this handler.
   const serverWrites = memoryScopeServerReads(scopeSource) !== undefined;
+  const forwardsWrites = memoryScopeForwardsWrites(scopeSource);
   const handoffDescription =
     name === 'remember_context'
       ? ' Handoff: task; decisions/invariants; verification; blockers/risks; next_step. CodeRefs enable compact resume. Skip Knowledge Delta review.'
@@ -177,7 +179,7 @@ export function registerStoreTool(
       },
       context: McpToolCallContext,
     ) {
-      if (serverWrites && !writer) return teamMemoryWriterUnavailableResult();
+      if (forwardsWrites) return teamMemoryWriterUnavailableResult();
       // Accept the same compact memories/ pointers that recall returns and read_context resolves.
       const checkedReplaceUri = optionalReplaceUri(replaceUri, name, config.user);
       if (!checkedReplaceUri.ok) {

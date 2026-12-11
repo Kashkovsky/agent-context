@@ -1,21 +1,9 @@
-import {
-  Array as EffectArray,
-  Effect,
-  FileSystem,
-  Option,
-  Path,
-  Predicate,
-  Queue,
-  Schema,
-  Semaphore,
-  String as EffectString,
-} from 'effect';
-import {sha256HexSync} from '@threadnote/platform/sha256';
+import {Array as EffectArray, Effect, FileSystem, Option, Path, Predicate, Queue, Schema, Semaphore} from 'effect';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {cursorCloudMemoryRoot} from '../cursor/cloud.js';
 import {foldChangeFeedAfter, makeTeamMemoryChangeFeed, type TeamMemoryChangeFeedRecord} from './change_feed.js';
 import {runTeamMemoryHandoffCleanup, scheduleTeamMemoryHandoffCleanup} from './handoff_cleanup.js';
-import {catchLogged, OWNED_MEMORY_PATH, writeJsonFileDurably} from './lane.js';
+import {catchLogged, writeJsonFileDurably} from './lane.js';
 import type {TeamMemoryMetrics} from './metrics.js';
 import type {TeamMemoryObjectStore} from './object_store.js';
 import {
@@ -25,8 +13,11 @@ import {
   makeTeamMemorySnapshots,
   readSnapshotManifest,
   readWorktreeMemoryFile,
-  snapshotPartKey,
-  teamMemoryHandoffsRoot,
+  isSnapshotArchivePart,
+  isTeamMemoryDurableUri,
+  isTeamMemoryHandoffUri,
+  readSnapshotParts,
+  snapshotPartShare,
   type TeamMemoryFeedUpload,
   type TeamMemorySnapshotArchiveEntry,
 } from './snapshots.js';
@@ -109,7 +100,6 @@ const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
   const home = runtime.agentContextHome;
   const recoveryFile = path.join(home, ...TEAM_MEMORY_RECOVERY_PATH);
   const location = {account: runtime.account, home, user: runtime.user};
-  const handoffsRoot = `${teamMemoryHandoffsRoot(runtime.user)}/`;
 
   const persistLock = yield* Semaphore.make(1);
   /**
@@ -133,9 +123,9 @@ const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
       ),
     );
 
-  const isHandoff = (uri: string) => EffectString.startsWith(handoffsRoot)(uri) && !/(?:^|\/)\.\.?(?:\/|$)/u.test(uri);
+  const isHandoff = (uri: string) => isTeamMemoryHandoffUri(runtime.user, uri);
   const isDurable = (share: string, relativePath: string, uri: string) =>
-    OWNED_MEMORY_PATH.test(relativePath) && uri === `${cursorCloudMemoryRoot(runtime.user, share)}/${relativePath}`;
+    isTeamMemoryDurableUri(runtime.user, share, relativePath, uri);
 
   const addVersion = (
     replay: Replay,
@@ -168,8 +158,8 @@ const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
       else replay.rejected += 1;
       return;
     }
-    const share = EffectString.slice('share/'.length)(partName);
-    if (entry.path === undefined || !isDurable(share, entry.path, entry.uri)) {
+    const share = snapshotPartShare(partName);
+    if (share === undefined || entry.path === undefined || !isDurable(share, entry.path, entry.uri)) {
       replay.rejected += 1;
       return;
     }
@@ -209,12 +199,8 @@ const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
       const manifest = yield* readSnapshotManifest(objectStore, key);
       if (manifest === undefined) return yield* Effect.fail('the manifest is missing or does not parse');
       const replay: Replay = {durables: new Map(), handoffs: new Map(), rejected: 0};
-      for (const part of manifest.parts) {
-        if (part.name !== 'handoffs' && !EffectString.startsWith('share/')(part.name)) continue;
-        const bytes = yield* objectStore.get(snapshotPartKey(part.hash));
-        if (bytes === undefined || bytes.length !== part.size || sha256HexSync(bytes) !== part.hash)
-          return yield* Effect.fail(`part ${part.name} is missing or damaged`);
-        const entries = decodeSnapshotArchive(bytes);
+      for (const part of yield* readSnapshotParts(objectStore, manifest, isSnapshotArchivePart)) {
+        const entries = decodeSnapshotArchive(part.bytes);
         if (entries === undefined) return yield* Effect.fail(`part ${part.name} does not decode`);
         for (const entry of entries) applyArchiveEntry(replay, part.name, entry);
       }

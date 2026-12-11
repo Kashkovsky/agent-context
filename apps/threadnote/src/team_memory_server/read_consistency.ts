@@ -70,30 +70,42 @@ export const makeTeamMemoryReadConsistency = (lastSequence: () => number) => {
    * deferred before the lexical step, leaves them unindexed until a later update finishes.
    */
   const track = <E, R>(sequence: number, update: Effect.Effect<DerivedIndexRefreshOutcome, E, R>) =>
-    Effect.suspend(() => {
-      unindexed.add(sequence);
-      const covered = [...unindexed];
-      running += 1;
-      return update.pipe(
-        Effect.map((value): DerivedIndexRefreshOutcome | undefined => value),
-        Effect.catchCauseIf(
-          cause => !Cause.hasInterrupts(cause),
-          cause =>
-            Effect.as(Effect.logWarning(`Team memory index update of sequence ${sequence} failed.`, cause), undefined),
-        ),
-        Effect.tap(outcome =>
-          Effect.sync(() => {
-            if (outcome !== undefined && lexicalIndexed(outcome)) for (const done of covered) unindexed.delete(done);
-          }),
-        ),
-        Effect.ensuring(
-          Effect.suspend(() => {
-            running -= 1;
-            return wake;
-          }),
-        ),
-      );
-    });
+    Effect.suspend(() => register(sequence)(update));
+
+  /**
+   * Registers one batch at once and returns its index update, for a caller that changes the store in a lock and runs
+   * the update after it. The batch counts as an update that runs until the returned effect ends, so it must run.
+   */
+  const register = (sequence: number) => {
+    unindexed.add(sequence);
+    running += 1;
+    return <E, R>(update: Effect.Effect<DerivedIndexRefreshOutcome, E, R>) =>
+      Effect.suspend(() => {
+        const covered = [...unindexed];
+        return update.pipe(
+          Effect.map((value): DerivedIndexRefreshOutcome | undefined => value),
+          Effect.catchCauseIf(
+            cause => !Cause.hasInterrupts(cause),
+            cause =>
+              Effect.as(
+                Effect.logWarning(`Team memory index update of sequence ${sequence} failed.`, cause),
+                undefined,
+              ),
+          ),
+          Effect.tap(outcome =>
+            Effect.sync(() => {
+              if (outcome !== undefined && lexicalIndexed(outcome)) for (const done of covered) unindexed.delete(done);
+            }),
+          ),
+          Effect.ensuring(
+            Effect.suspend(() => {
+              running -= 1;
+              return wake;
+            }),
+          ),
+        );
+      });
+  };
 
   /** `current` when the index includes `minSequence` within the wait, otherwise `stale`; it never fails. */
   const awaitSequence = (minSequence: number | undefined) =>
@@ -110,7 +122,13 @@ export const makeTeamMemoryReadConsistency = (lastSequence: () => number) => {
       return Option.getOrElse(reached, (): Freshness => 'stale');
     });
 
-  return {awaitSequence, track};
+  return {
+    awaitSequence,
+    register,
+    /** Answers the waiters again, for a caller whose `lastSequence` moved without a batch to track. */
+    recheck: wake,
+    track,
+  };
 };
 
 export type TeamMemoryReadConsistency = ReturnType<typeof makeTeamMemoryReadConsistency>;

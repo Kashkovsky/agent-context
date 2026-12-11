@@ -92,6 +92,7 @@ import {registerProcedurePublicationTools} from './procedure.js';
 import {registerActivationProofTool} from './activation.js';
 import {registerWorkflowTaskTool} from './workflow.js';
 import {
+  memoryScopeForwardsWrites,
   memoryScopeServerReads,
   memoryScopeWriter,
   resolveMemoryScope,
@@ -225,12 +226,7 @@ export function registerTeamMemoryTools(
   registerReadTool(server, config, 'read_context', 'Read a recalled threadnote:// pointer as evidence.', scopeSource);
   registerListTool(server, config, 'list_context', 'List a threadnote:// share directory.', scopeSource);
   registerStoreTool(server, config, 'remember_context', `Store memory. ${contract}`, scopeSource);
-  registerMemoryWriteStatusTool(
-    server,
-    config,
-    memoryScopeWriter(scopeSource),
-    'resolve' in scopeSource && scopeSource.reader !== undefined,
-  );
+  registerMemoryWriteStatusTool(server, config, memoryScopeWriter(scopeSource), memoryScopeForwardsWrites(scopeSource));
 }
 
 const MCP_STARTUP_TASK_LOG_WRITE_TIMEOUT_MILLISECONDS = 500;

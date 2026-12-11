@@ -65,9 +65,13 @@ const TeamMemoryServerConfigFile = Schema.Struct({
   githubWebhookSecretFile: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1))),
   /**
    * The internal URL of the writer service, for example `http://threadnote-writer:8080`. The reader role needs it: it
-   * forwards writes, and reads that its copy cannot serve yet, to the writer.
+   * forwards writes, and reads that its copy cannot serve yet, to the writer. Plain `http` is allowed for an
+   * in-cluster Service; a user name, a password, a path, a query and a fragment are refused, so the caller bearer
+   * token goes only to the writer origin.
    */
-  writerUrl: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^https?:\/\/[^/]+/u))),
+  writerUrl: Schema.optionalKey(
+    Schema.String.check(Schema.isPattern(/^https?:\/\/(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?\/?$/u)),
+  ),
   shares: Schema.Array(TeamMemoryShareConfig).check(Schema.isMinLength(1)),
   limits: Schema.optionalKey(TeamMemoryLimitsConfig),
   objectStore: Schema.optionalKey(TeamMemoryObjectStoreConfig),

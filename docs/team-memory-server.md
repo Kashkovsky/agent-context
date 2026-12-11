@@ -105,7 +105,8 @@ config resolve from the directory of the config file.
   token from it, and the writer exports its age.
 - `objectStore`: the S3 bucket for the change feed and the snapshots. The server does not start without it.
 - `writerUrl`: only for the phase 2 reader role, the internal URL of the writer Service, for example
-  `http://threadnote-writer:8080`.
+  `http://threadnote-writer:8080`. Give only the origin: a user name, a password, a path, a query, or a fragment is
+  refused. Plain `http` is allowed for a Service in the cluster.
 - `limits` is optional. A change of `limits` applies only after a restart. Other config changes apply without a
   restart.
 
@@ -225,11 +226,24 @@ read capacity: the writer serves reads in the `all` role as before.
   uses the stateless protocol upstream before you route agents to the readers.
 - A reader serves `recall_context`, `read_context`, and `list_context` from its copy. Each result has the snapshot and
   overlay sequences in `_meta`.
-- A reader forwards `remember_context` and `memory_write_status` to the writer with the caller headers. A read with a
-  `minSequence` that the reader has not reached in 2 seconds goes to the writer too, so an agent reads its own writes.
+- A reader applies a snapshot or a change-feed record atomically at sequence granularity, not as one file swap: the
+  files of the set change one by one, and the served overlay sequence moves only after the full set. A read without
+  `minSequence` can see part of a set in progress; a read with `minSequence` sees the full set.
+- A reader forwards `remember_context` and `memory_write_status` to the writer. It forwards only the headers
+  `authorization`, `content-type`, `accept`, `mcp-protocol-version`, `mcp-method`, `mcp-name`,
+  `x-forwarded-user-agent`, and `x-request-id`, and it passes on a writer answer of at most 32 MiB. A forwarded call
+  waits 10 seconds longer than the tool deadline of the writer, so a slow write gets the answer of the writer. A read
+  with a `minSequence` that the reader has not reached in 2 seconds goes to the writer too, so an agent reads its own
+  writes.
+- A memory whose newest change came in the change feed without its body (a very large Git change) is stale on the
+  reader until the next snapshot. `read_context` of it, in any accepted URI form, goes to the writer. A recall or a
+  list over it gets a staleness notice that names it.
 - While the writer restarts, a write through a reader returns `busy` with `retryAfterMs`, and nothing is written. A
   read that needs the writer returns the reader copy with a staleness notice.
-- `/readyz` of a reader answers 503 with `reader-starting` until it has loaded the snapshot and the change feed.
+- `/readyz` of a reader answers 503 with `reader-starting` until it has loaded a snapshot and followed the change feed
+  to its head. A start that cannot do this, for example because no kept snapshot loads or the feed has a gap, fails
+  and tries again. After the start, a reader that cannot follow the feed serves an older sequence, logs an error, and
+  counts `threadnote_reader_follow_failures_total`; the alert `ThreadnoteTeamMemoryReaderBehind` opens a ticket.
 
 ### Phase 2 rollout order
 

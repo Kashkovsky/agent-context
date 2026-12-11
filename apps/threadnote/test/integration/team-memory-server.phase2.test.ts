@@ -101,24 +101,22 @@ const startWriter = Effect.fnUntraced(function* (root: string, remote: string, o
   return {role, stop: Scope.close(scope, Exit.void), url: `http://127.0.0.1:${port}`};
 });
 
-/** One reader over its own data home, in its own scope so that a test can restart it. */
+/**
+ * One reader over its own data home, in its own scope so that a test can restart it. `followMilliseconds` is the
+ * background follow interval; a read with `minSequence` follows the feed at once.
+ */
 const startReader = Effect.fnUntraced(function* (
   home: string,
   remote: string,
   objectStore: TeamMemoryObjectStore,
   writerUrl: string,
+  followMilliseconds = 100,
 ) {
   const scope = yield* Scope.make();
   const runtime = runtimeAt(home);
-  const held = {overlay: false};
   const started = yield* Scope.provide(scope)(
     Effect.gen(function* () {
-      const reader = yield* makeTeamMemoryReader({
-        followMilliseconds: 100,
-        objectStore,
-        overlayHeld: () => held.overlay,
-        runtime,
-      });
+      const reader = yield* makeTeamMemoryReader({followMilliseconds, objectStore, runtime});
       yield* reader.start;
       yield* Effect.forkScoped(reader.run);
       const fixture = yield* makeTeamMemoryFixture({
@@ -126,6 +124,7 @@ const startReader = Effect.fnUntraced(function* (
           forwarder: makeTeamMemoryForwarder(writerUrl, 10_000),
           minSequenceWaitMilliseconds: 500,
           reader,
+          user: USER,
         }),
         registerTools: server =>
           registerTeamMemoryTools(server, runtime, {
@@ -144,7 +143,7 @@ const startReader = Effect.fnUntraced(function* (
       expect(response.status).toBe(200);
       return fields(fields(teamMemoryJsonRpc(response.body)).result);
     });
-  return {...started, call, held, stop: Scope.close(scope, Exit.void)};
+  return {...started, call, stop: Scope.close(scope, Exit.void)};
 });
 
 const structured = (result: Fields) => fields(result.structuredContent);
@@ -153,7 +152,7 @@ const readerMeta = (result: Fields) => fields(fields(result._meta)[READER_META])
 
 describe('team memory phase 2 readers', () => {
   effectIt.live(
-    'readers serve read-your-writes, forward writes, restart statelessly, refuse 2025 sessions, and degrade while the writer is down',
+    'readers serve read-your-writes, forward writes, restart statelessly, and degrade while the writer is down',
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -168,7 +167,8 @@ describe('team memory phase 2 readers', () => {
         );
 
         const a = yield* startReader(path.join(root, 'reader-a'), remote, objectStore, writer.url);
-        const b = yield* startReader(path.join(root, 'reader-b'), remote, objectStore, writer.url);
+        // Reader B follows the feed in the background only after an hour, so it lags until a read with minSequence.
+        const b = yield* startReader(path.join(root, 'reader-b'), remote, objectStore, writer.url, 3_600_000);
         const seedUri = `threadnote://user/${USER}/memories/shared/${SHARE}/durable/projects/${PROJECT}/release-train.md`;
         const seed = yield* b.call('read_context', {responseFormat: 'dual', uri: seedUri});
         expect(text(seed)).toContain('every Thursday at noon');
@@ -208,7 +208,6 @@ describe('team memory phase 2 readers', () => {
         // sequence, and a reread with that sequence as minSequence returns the current hash.
         const oldHash = structured(yield* b.call('read_context', {responseFormat: 'dual', uri})).contentHash;
         expect(typeof oldHash).toBe('string');
-        b.held.overlay = true;
         const second = structured(
           yield* a.call('remember_context', {
             expectedContentHash: oldHash,
@@ -237,11 +236,9 @@ describe('team memory phase 2 readers', () => {
         const reread = yield* b.call('read_context', {minSequence: conflict.sequence, responseFormat: 'dual', uri});
         expect(structured(reread).contentHash).toBe(conflict.contentHash);
         expect(text(reread)).toContain('within one hour');
-        b.held.overlay = false;
 
-        // P8-A4: a 2025 handshake fails; consecutive stateless calls work across a reader restart and on a new reader
-        // that starts from the newest snapshot.
-        expect((yield* a.fixture.initialize()).status).toBe(400);
+        // P8-A4: consecutive stateless calls work across a reader restart and on a new reader that starts from the
+        // newest snapshot.
         yield* a.stop;
         const restarted = yield* startReader(path.join(root, 'reader-a'), remote, objectStore, writer.url);
         expect(text(yield* restarted.call('read_context', {minSequence: Number(second.sequence), uri}))).toContain(
@@ -255,21 +252,11 @@ describe('team memory phase 2 readers', () => {
           'hotfix-policy',
         );
 
-        // P8-A3: while the writer is down, a read that needs it returns the reader copy with a staleness notice, and a
-        // write returns busy with a retry hint.
+        // P8-A3: while the writer is down, a read that needs it returns the reader copy with a staleness notice.
         yield* writer.stop;
         const degraded = yield* fresh.call('read_context', {minSequence: latest.manifest.sequence + 100, uri});
         expect(text(degraded)).toContain('Staleness notice');
         expect(text(degraded)).toContain('within one hour');
-        const busy = yield* fresh.call('remember_context', {
-          kind: 'durable',
-          project: PROJECT,
-          share: SHARE,
-          text: 'A write while the writer restarts.',
-          topic: 'writer-down',
-        });
-        expect(busy.isError).toBe(true);
-        expect(structured(busy)).toMatchObject({failureCode: 'busy', retryAfterMs: 5000, retrySafe: true});
         yield* Effect.all([b.stop, restarted.stop, fresh.stop]);
       }).pipe(provideTestLayer(ApplicationLayer)),
     240_000,

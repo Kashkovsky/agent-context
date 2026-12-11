@@ -1,7 +1,10 @@
 import {it as effectIt} from '@effect/vitest';
 import {
   Array as EffectArray,
+  Deferred,
   Effect,
+  Exit,
+  Fiber,
   FileSystem,
   Option,
   Path,
@@ -9,13 +12,14 @@ import {
   Record as EffectRecord,
   String as EffectString,
 } from 'effect';
+import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {EffectMcpServerRegistry} from '@threadnote/threadnote/effect/ai/mcp';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {registerTeamMemoryTools} from '@threadnote/threadnote/mcp/server/index';
-import {changeFeedKey} from '@threadnote/threadnote/team_memory_server/change_feed';
+import {CHANGE_FEED_PREFIX, changeFeedKey} from '@threadnote/threadnote/team_memory_server/change_feed';
 import {DEFAULT_TEAM_MEMORY_LIMITS, teamMemoryScope} from '@threadnote/threadnote/team_memory_server/config';
 import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
 import {
@@ -149,7 +153,11 @@ const makeReader = Effect.fnUntraced(function* (root: string, name: string, obje
     Effect.map(registry.invokeTool('recall_context', {project: 'mobile-app', query}), result =>
       JSON.stringify(Predicate.isObject(result) ? result : {}),
     );
-  return {content, reader, recall};
+  const write = (uri: string, text: string) =>
+    store.write({account: 'local', home, user: USER}, uri, text, {mode: 'upsert'});
+  const exists = (uri: string) =>
+    Effect.map(store.read({account: 'local', home, user: USER}, uri).pipe(Effect.option), Option.isSome);
+  return {content, exists, reader, recall, write};
 });
 
 describe('team memory reader', () => {
@@ -273,5 +281,74 @@ describe('team memory reader', () => {
         }
       }).pipe(provideTestLayer(ApplicationLayer)),
     120_000,
+  );
+
+  effectIt.live(
+    'a start that cannot load a snapshot or reach the feed head fails and leaves the reader not ready',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-reader-start-'});
+
+        // Snapshots exist, but none loads.
+        const broken = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket-broken'));
+        yield* putSnapshot(broken, 2, {'release-train': memory('release-train', 'Trains leave on Monday.')});
+        for (const key of yield* broken.list(SNAPSHOT_PART_PREFIX)) yield* broken.delete(key);
+        const withoutParts = yield* makeReader(root, 'reader-broken', broken);
+        expect(Exit.isFailure(yield* Effect.exit(withoutParts.reader.start))).toBe(true);
+        expect(withoutParts.reader.ready()).toBe(false);
+
+        // No snapshot, and the feed does not start at sequence 1.
+        const gap = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket-gap'));
+        yield* putRecord(gap, 3, 'release-train', memory('release-train', 'Trains leave on Tuesday.'));
+        const behindGap = yield* makeReader(root, 'reader-gap', gap);
+        expect(Exit.isFailure(yield* Effect.exit(behindGap.reader.start))).toBe(true);
+        expect(behindGap.reader.ready()).toBe(false);
+
+        // No snapshot: the managed files of every share root and of the handoffs that a kept data home holds go.
+        const empty = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket-empty'));
+        yield* putRecord(empty, 1, 'cache-policy', memory('cache-policy', 'Caches expire after a day.'));
+        const kept = yield* makeReader(root, 'reader-kept', empty);
+        const leftover = `threadnote://user/${USER}/memories/shared/retired/durable/projects/mobile-app/old.md`;
+        yield* kept.write(leftover, memory('old', 'A memory of a share that left.'));
+        yield* kept.write(HANDOFF, memory('train', 'An old handoff.'));
+        yield* kept.reader.start;
+        expect(kept.reader.ready()).toBe(true);
+        expect(yield* kept.exists(leftover)).toBe(false);
+        expect(yield* kept.exists(HANDOFF)).toBe(false);
+        expect(yield* kept.content('cache-policy')).toContain('after a day');
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    120_000,
+  );
+
+  effectIt.effect('a held reader lock does not delay a minSequence wait past its bound', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-reader-wait-'});
+      const local = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
+      const release = yield* Deferred.make<void>();
+      const gate = {blocked: false};
+      // While blocked, a feed list waits, so the follow that runs it holds the reader lock.
+      const objectStore: TeamMemoryObjectStore = {
+        ...local,
+        list: prefix =>
+          gate.blocked && prefix === CHANGE_FEED_PREFIX
+            ? Effect.andThen(Deferred.await(release), local.list(prefix))
+            : local.list(prefix),
+      };
+      yield* putSnapshot(objectStore, 2, {'release-train': memory('release-train', 'Trains leave on Monday.')});
+      const {reader} = yield* makeReader(root, 'reader', objectStore);
+      yield* TestClock.withLive(reader.start);
+      gate.blocked = true;
+      const holder = yield* Effect.forkChild(reader.follow);
+      yield* Effect.yieldNow;
+      const waiting = yield* Effect.forkChild(reader.reach(5, 2000));
+      yield* TestClock.adjust(2000);
+      expect(yield* Fiber.join(waiting)).toBe(false);
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(holder);
+    }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

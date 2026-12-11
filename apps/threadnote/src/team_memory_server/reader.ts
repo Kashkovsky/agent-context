@@ -1,23 +1,36 @@
-import {Array as EffectArray, Clock, Effect, FileSystem, Option, Path, Semaphore, String as EffectString} from 'effect';
-import {sha256HexSync} from '@threadnote/platform/sha256';
 import {
-  type DerivedIndexRefreshOutcome,
-  refreshRecallDerivedIndexesAfterCanonicalMutation,
-} from '@threadnote/recall/mcp/refresh';
+  Array as EffectArray,
+  Clock,
+  Effect,
+  Fiber,
+  FileSystem,
+  Option,
+  Path,
+  Semaphore,
+  String as EffectString,
+} from 'effect';
+import {refreshRecallDerivedIndexesAfterCanonicalMutation} from '@threadnote/recall/mcp/refresh';
+import {canonicalResourceUri} from '@threadnote/store/resource-id';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
-import {cursorCloudMemoryRoot} from '../cursor/cloud.js';
+import {uriSegment} from '@threadnote/workspace/manifest';
 import {foldChangeFeedAfter, type TeamMemoryChangeFeedRecord} from './change_feed.js';
 import {catchLogged, OWNED_MEMORY_PATH} from './lane.js';
+import type {TeamMemoryMetrics} from './metrics.js';
 import type {TeamMemoryObjectStore} from './object_store.js';
 import {makeTeamMemoryReadConsistency} from './read_consistency.js';
 import {
   decodeSnapshotArchive,
+  isSnapshotArchivePart,
+  isTeamMemoryDurableUri,
+  isTeamMemoryHandoffUri,
   listSnapshotKeys,
   readSnapshotManifest,
-  snapshotPartKey,
+  readSnapshotParts,
+  snapshotPartShare,
   teamMemoryHandoffsRoot,
   type TeamMemorySnapshotManifest,
+  type TeamMemorySnapshotPartBytes,
 } from './snapshots.js';
 
 /** The reader polls the change feed this often; the feed lags a write by 1 to 2 seconds. */
@@ -28,8 +41,9 @@ const READER_SNAPSHOT_CHECK_MILLISECONDS = 60_000;
 const READER_WAIT_POLL_MILLISECONDS = 200;
 
 const UNSAFE_SEGMENTS: ReadonlySet<string> = new Set(['', '.', '..']);
+const INDEX_PART = /^index\/(?<index>lexical|vectors)\/(?<file>.+)$/u;
 
-/** The content-addressed snapshot parts that the reader downloaded, in its data home. */
+/** The content-addressed memory archive parts that the reader downloaded, in its data home. */
 const READER_PARTS_PATH = ['threadnote', 'team-memory', 'reader-parts'] as const;
 
 export interface TeamMemoryReaderOptions {
@@ -37,11 +51,8 @@ export interface TeamMemoryReaderOptions {
   readonly runtime: RuntimeConfig;
   readonly objectStore: TeamMemoryObjectStore;
   readonly followMilliseconds?: number;
-  readonly snapshotCheckMilliseconds?: number;
-  /** The recall index update after the reader changes its store; tests can control it. */
-  readonly indexUpdate?: (uris: readonly string[]) => Effect.Effect<DerivedIndexRefreshOutcome>;
-  /** Test hook: while it returns true, the reader does not follow the change feed. */
-  readonly overlayHeld?: () => boolean;
+  /** Counts the follows of the change feed that fail. */
+  readonly metrics?: Pick<TeamMemoryMetrics, 'readerFollowFailure'>;
 }
 
 /** The sequences that a reader serves: the snapshot it started from and its change-feed overlay. */
@@ -54,13 +65,16 @@ export interface TeamMemoryReaderSequences {
  * A phase 2 reader. It keeps no state that a restart loses: it starts from the newest snapshot in the object store
  * and follows the change feed after it as an overlay on its own data home.
  *
- * - A snapshot is adopted only when it is newer than the current one. Its content-addressed parts download first, and
- *   only the parts that the reader does not have yet; each is checked against its hash. A failed or interrupted
- *   download changes nothing, so the reader keeps the old set. Then the snapshot replaces the store content only when
- *   it is ahead of the overlay; when the overlay is ahead, the snapshot gives only the bodies that the feed left out.
- *   So the served sequence never moves backward.
- * - A feed record applies whole, then the overlay sequence moves to it, and the recall index update of the record is
- *   tracked like a writer batch (see `makeTeamMemoryReadConsistency`).
+ * - A snapshot is adopted only when it is newer than the current one. Its memory archive parts are checked against
+ *   their hashes, and only the parts that the reader does not have yet download. A failed or interrupted download
+ *   changes nothing, so the reader keeps the old set. Then the snapshot replaces the store content only when it is
+ *   ahead of the overlay; when the overlay is ahead, the snapshot gives only the bodies that the feed left out. So the
+ *   served sequence never moves backward.
+ * - Application is atomic at sequence granularity, not one file swap: the store files of a snapshot or a feed record
+ *   change one by one in the reader lock, and the overlay sequence moves only after the full set. A read without
+ *   `minSequence` can see some files of a set in progress; a read with `minSequence` sees the full set.
+ * - The recall index update of each step registers in the lock and runs after it (see
+ *   `makeTeamMemoryReadConsistency`), so the lock is never held for an index update.
  * - A `remote` upsert without a body (see `CHANGE_FEED_MAX_RECORD_BYTES`) means that the memory changed and the feed
  *   does not carry the body. The reader marks the URI stale until a snapshot or a later record brings the body; a read
  *   of a stale URI goes to the writer.
@@ -73,6 +87,7 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const store = yield* ResourceStore;
+  const scope = yield* Effect.scope;
   const runtime = options.runtime;
   const refreshIndexes = (uris: readonly string[]) => refreshRecallDerivedIndexesAfterCanonicalMutation(runtime, uris);
   const services = yield* Effect.context<Effect.Services<ReturnType<typeof refreshIndexes>>>();
@@ -80,46 +95,88 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
   const location = {account: runtime.account, home, user: runtime.user};
   const partsDirectory = path.join(home, ...READER_PARTS_PATH);
   const handoffsRoot = teamMemoryHandoffsRoot(runtime.user);
-  const indexUpdate =
-    options.indexUpdate ?? ((uris: readonly string[]) => refreshIndexes(uris).pipe(Effect.provideContext(services)));
+  const sharedRoot = canonicalResourceUri('user', [uriSegment(runtime.user), 'memories', 'shared']);
 
-  /** `snapshot` is `undefined` until the reader adopts one; a snapshot before any write has sequence 0. */
-  const state: {overlay: number; ready: boolean; snapshot: number | undefined} = {
+  /**
+   * `snapshot` is `undefined` until the reader adopts one; a snapshot before any write has sequence 0. `visible` is
+   * the overlay sequence whose index update is registered: recall waits for the sequences after it.
+   */
+  const state: {overlay: number; ready: boolean; snapshot: number | undefined; visible: number} = {
     overlay: 0,
     ready: false,
     snapshot: undefined,
+    visible: 0,
   };
   /** Memories whose newest change came without its body, by URI, with the sequence of that change. */
   const stale = new Map<string, number>();
   /** The part hashes in the reader parts directory. */
   const cached = new Set<string>();
-  const consistency = makeTeamMemoryReadConsistency(() => state.overlay);
+  /** The store changes of the step in the lock, for its index update. */
+  let changed: string[] = [];
+  const consistency = makeTeamMemoryReadConsistency(() => state.visible);
   const lock = yield* Semaphore.make(1);
 
-  const isHandoff = (uri: string) =>
-    EffectString.startsWith(`${handoffsRoot}/`)(uri) && !/(?:^|\/)\.\.?(?:\/|$)/u.test(uri);
+  const isHandoff = (uri: string) => isTeamMemoryHandoffUri(runtime.user, uri);
   const isDurable = (share: string, relativePath: string, uri: string) =>
-    OWNED_MEMORY_PATH.test(relativePath) && uri === `${cursorCloudMemoryRoot(runtime.user, share)}/${relativePath}`;
-  /** A store file that the reader manages: an owned memory of a share root, or a handoff. */
-  const isManaged = (uri: string, shares: readonly string[]) =>
-    isHandoff(uri) ||
-    EffectArray.some(shares, share => {
-      const root = `${cursorCloudMemoryRoot(runtime.user, share)}/`;
-      return EffectString.startsWith(root)(uri) && OWNED_MEMORY_PATH.test(EffectString.slice(root.length)(uri));
-    });
+    isTeamMemoryDurableUri(runtime.user, share, relativePath, uri);
+  /** A store file that the reader manages: an owned memory under any share root, or a handoff. */
+  const isManaged = (uri: string) => {
+    if (isHandoff(uri)) return true;
+    if (!EffectString.startsWith(`${sharedRoot}/`)(uri)) return false;
+    // `<share>/<path>` under the shared root: the path in the share must be an owned memory path.
+    const [share, ...rest] = EffectString.split('/')(EffectString.slice(sharedRoot.length + 1)(uri));
+    return share !== undefined && share !== '' && OWNED_MEMORY_PATH.test(EffectArray.join(rest, '/'));
+  };
 
   const writeStore = (uri: string, content: string | undefined) =>
-    content === undefined
-      ? Effect.ignore(store.remove(location, uri))
-      : Effect.asVoid(store.write(location, uri, content, {mode: 'upsert'}));
+    Effect.andThen(
+      content === undefined
+        ? Effect.ignore(store.remove(location, uri))
+        : Effect.asVoid(store.write(location, uri, content, {mode: 'upsert'})),
+      Effect.sync(() => changed.push(uri)),
+    );
 
-  const trackIndex = (sequence: number, uris: readonly string[]) =>
-    uris.length === 0 ? Effect.void : Effect.asVoid(consistency.track(sequence, indexUpdate(EffectArray.dedupe(uris))));
+  /**
+   * Runs one step in the reader lock. The step cannot be cut in the middle, but the wait for the lock can. At the end,
+   * the index update of the changed store files registers and starts in the reader scope, and recall sees the new
+   * overlay sequence. Returns the exit of the step and the fiber of its index update.
+   */
+  const locked = <A, E, R>(step: Effect.Effect<A, E, R>) =>
+    Semaphore.withPermits(
+      lock,
+      1,
+    )(
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          changed = [];
+          const result = yield* Effect.exit(step);
+          const uris = EffectArray.dedupe(changed);
+          changed = [];
+          const update =
+            uris.length === 0
+              ? undefined
+              : yield* Effect.forkIn(
+                  consistency.register(state.overlay)(refreshIndexes(uris).pipe(Effect.provideContext(services))),
+                  scope,
+                );
+          state.visible = state.overlay;
+          yield* consistency.recheck;
+          return {result, update};
+        }),
+      ),
+    );
+
+  /** Runs a step in the lock, then waits for its index update outside the lock. */
+  const lockedIndexed = <A, E, R>(step: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      const {result, update} = yield* locked(step);
+      if (update !== undefined) yield* Fiber.await(update);
+      return yield* result;
+    });
 
   /** Applies one feed record whole, then moves the overlay to it. */
   const applyRecord = (record: TeamMemoryChangeFeedRecord) =>
     Effect.gen(function* () {
-      const uris: string[] = [];
       for (const change of record.changes) {
         const allowed =
           record.kind === 'handoff'
@@ -139,42 +196,43 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
         }
         yield* writeStore(change.uri, change.op === 'delete' ? undefined : change.body);
         stale.delete(change.uri);
-        uris.push(change.uri);
       }
       state.overlay = record.sequence;
-      yield* trackIndex(record.sequence, uris);
     });
 
   const partFile = (hash: string) => path.join(partsDirectory, hash);
 
-  /** Downloads the parts of a manifest that the reader does not have; any missing or damaged part fails it. */
-  const download = (manifest: TeamMemorySnapshotManifest) =>
+  /**
+   * The checked parts of a manifest: the memory archives, from the parts directory when the reader has them, and the
+   * index files on a fresh data home. New archive parts go to the parts directory.
+   */
+  const download = (manifest: TeamMemorySnapshotManifest, withIndexes: boolean) =>
     Effect.gen(function* () {
+      const parts = yield* readSnapshotParts(
+        options.objectStore,
+        manifest,
+        name => isSnapshotArchivePart(name) || (withIndexes && INDEX_PART.test(name)),
+        hash => (cached.has(hash) ? Effect.option(fs.readFile(partFile(hash))) : Effect.succeedNone),
+      );
       yield* fs.makeDirectory(partsDirectory, {recursive: true, mode: 0o700});
-      for (const part of manifest.parts) {
-        if (cached.has(part.hash)) continue;
-        const bytes = yield* options.objectStore.get(snapshotPartKey(part.hash));
-        if (bytes === undefined || bytes.length !== part.size || sha256HexSync(bytes) !== part.hash)
-          return yield* Effect.fail(`part ${part.name} is missing or damaged`);
+      for (const part of parts) {
+        if (!part.downloaded || !isSnapshotArchivePart(part.name)) continue;
         const temporary = `${partFile(part.hash)}.tmp`;
-        yield* fs.writeFile(temporary, bytes);
+        yield* fs.writeFile(temporary, part.bytes);
         yield* fs.rename(temporary, partFile(part.hash));
         cached.add(part.hash);
       }
+      return parts;
     });
 
-  /** The memory files of a downloaded snapshot by URI; an entry outside its root fails it. */
-  const snapshotEntries = (manifest: TeamMemorySnapshotManifest) =>
+  /** The memory files of the archive parts by URI; an entry outside its root fails it. */
+  const snapshotEntries = (parts: readonly TeamMemorySnapshotPartBytes[]) =>
     Effect.gen(function* () {
       const entries = new Map<string, string>();
-      const shares: string[] = [];
-      for (const part of manifest.parts) {
-        const share = EffectString.startsWith('share/')(part.name)
-          ? EffectString.slice('share/'.length)(part.name)
-          : undefined;
-        if (share === undefined && part.name !== 'handoffs') continue;
-        if (share !== undefined) shares.push(share);
-        const decoded = decodeSnapshotArchive(yield* fs.readFile(partFile(part.hash)));
+      for (const part of parts) {
+        if (!isSnapshotArchivePart(part.name)) continue;
+        const share = snapshotPartShare(part.name);
+        const decoded = decodeSnapshotArchive(part.bytes);
         if (decoded === undefined) return yield* Effect.fail(`part ${part.name} does not decode`);
         for (const entry of decoded) {
           const allowed =
@@ -185,19 +243,19 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
           entries.set(entry.uri, entry.content);
         }
       }
-      return {entries, shares};
+      return entries;
     });
 
   /**
    * A fresh data home takes the index files of the snapshot, so the reader does not embed every memory again. A home
    * that has an index keeps it; the index refresh brings it up to date.
    */
-  const installIndexes = (manifest: TeamMemorySnapshotManifest) =>
+  const installIndexes = (parts: readonly TeamMemorySnapshotPartBytes[]) =>
     Effect.gen(function* () {
       const indexes = path.join(home, 'indexes');
       if (yield* fs.exists(indexes)) return;
-      for (const part of manifest.parts) {
-        const match = /^index\/(?<index>lexical|vectors)\/(?<file>.+)$/u.exec(part.name);
+      for (const part of parts) {
+        const match = INDEX_PART.exec(part.name);
         const file = match?.groups?.file;
         const index = match?.groups?.index;
         if (file === undefined || index === undefined) continue;
@@ -205,32 +263,26 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
         if (EffectArray.filter(segments, segment => UNSAFE_SEGMENTS.has(segment)).length > 0) continue;
         const target = path.join(indexes, index, ...segments);
         yield* fs.makeDirectory(path.dirname(target), {recursive: true, mode: 0o700});
-        yield* fs.copyFile(partFile(part.hash), target);
+        yield* fs.writeFile(target, part.bytes);
       }
     });
 
-  /** Makes the managed store files equal to `entries`; returns the changed URIs. */
-  const replaceStore = (entries: ReadonlyMap<string, string>, shares: readonly string[]) =>
+  /** Makes the managed store files under every share root and the handoff root equal to `entries`. */
+  const replaceStore = (entries: ReadonlyMap<string, string>) =>
     Effect.gen(function* () {
-      const changed: string[] = [];
-      const roots = [handoffsRoot, ...EffectArray.map(shares, share => cursorCloudMemoryRoot(runtime.user, share))];
-      for (const root of roots) {
+      for (const root of [handoffsRoot, sharedRoot]) {
         const files = yield* store
           .list(location, root, {recursive: true})
           .pipe(Effect.catchTag('ResourceNotFound', () => Effect.succeed([])));
         for (const file of files)
-          if (file.type === 'file' && isManaged(file.uri, shares) && !entries.has(file.uri)) {
+          if (file.type === 'file' && isManaged(file.uri) && !entries.has(file.uri))
             yield* writeStore(file.uri, undefined);
-            changed.push(file.uri);
-          }
       }
       for (const [uri, content] of entries) {
         const current = yield* store.read(location, uri).pipe(Effect.option);
         if (Option.isSome(current) && current.value === content) continue;
         yield* writeStore(uri, content);
-        changed.push(uri);
       }
-      return changed;
     });
 
   /**
@@ -239,25 +291,21 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
    */
   const adopt = (manifest: TeamMemorySnapshotManifest) =>
     Effect.gen(function* () {
-      yield* download(manifest);
-      const {entries, shares} = yield* snapshotEntries(manifest);
       const first = state.snapshot === undefined;
-      if (first) yield* installIndexes(manifest);
+      const parts = yield* download(manifest, first);
+      const entries = yield* snapshotEntries(parts);
+      if (first) yield* installIndexes(parts);
       if (first || manifest.sequence > state.overlay) {
-        const changed = yield* replaceStore(entries, shares);
+        yield* replaceStore(entries);
         stale.clear();
         state.overlay = manifest.sequence;
-        yield* trackIndex(manifest.sequence, changed);
       } else {
         // The overlay is ahead: the snapshot only brings the bodies that the feed left out before its sequence.
-        const changed: string[] = [];
         for (const [uri, sequence] of stale) {
           if (sequence > manifest.sequence) continue;
           yield* writeStore(uri, entries.get(uri));
           stale.delete(uri);
-          changed.push(uri);
         }
-        yield* trackIndex(state.overlay, changed);
       }
       state.snapshot = manifest.sequence;
       const kept = new Set(EffectArray.map(manifest.parts, part => part.hash));
@@ -270,17 +318,19 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
 
   /**
    * Adopts the newest snapshot that is newer than the current one and loads whole; an older kept one is tried when a
-   * newer one fails. Returns true when one was adopted. Runs in the reader lock.
+   * newer one fails. Returns `adopted`, `none` when no snapshot exists, or `kept` when the reader keeps its set. Runs
+   * in the reader lock.
    */
   const adoptNewest = Effect.gen(function* () {
     const keys = yield* listSnapshotKeys(options.objectStore);
+    if (keys.length === 0) return 'none' as const;
     for (const key of EffectArray.reverse(keys)) {
       const manifest = yield* readSnapshotManifest(options.objectStore, key);
       if (manifest === undefined) {
         yield* Effect.logWarning(`Team memory reader: snapshot ${key} does not parse or has an unknown format.`);
         continue;
       }
-      if (manifest.sequence <= (state.snapshot ?? -1)) return false;
+      if (manifest.sequence <= (state.snapshot ?? -1)) return 'kept' as const;
       const adopted = yield* adopt(manifest).pipe(
         Effect.as(true),
         Effect.catch(reason =>
@@ -292,53 +342,66 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
           ),
         ),
       );
-      if (adopted) return true;
+      if (adopted) return 'adopted' as const;
     }
-    return false;
+    return 'kept' as const;
   });
 
-  /** Applies the feed records after the overlay; a gap adopts the newest snapshot and follows again. */
+  /**
+   * Applies the feed records after the overlay up to the feed head; a gap adopts the newest snapshot and follows
+   * again. Fails when the reader cannot reach the head, for example after a gap that no snapshot covers, or a record
+   * of an unknown format.
+   */
   const followLocked = Effect.gen(function* () {
-    if (options.overlayHeld?.() === true) return;
     const first = yield* Effect.result(foldChangeFeedAfter(options.objectStore, state.overlay, applyRecord));
     if (first._tag === 'Success') return;
-    if (!(yield* adoptNewest))
-      return yield* Effect.logWarning(
-        `Team memory reader: the change feed cannot be followed after sequence ${state.overlay} (${String(first.failure)}), and no newer snapshot covers it.`,
+    if ((yield* adoptNewest) !== 'adopted')
+      return yield* Effect.fail(
+        `the change feed cannot be followed after sequence ${state.overlay} (${String(first.failure)}), and no newer snapshot covers it`,
       );
     yield* foldChangeFeedAfter(options.objectStore, state.overlay, applyRecord);
   });
 
-  const locked = <A, E, R>(effect: Effect.Effect<A, E, R>) => Semaphore.withPermits(lock, 1)(effect);
-  const follow = locked(followLocked).pipe(
-    catchLogged('Team memory reader: following the change feed failed.', undefined),
+  const follow = lockedIndexed(followLocked).pipe(
+    Effect.tapError(() => options.metrics?.readerFollowFailure ?? Effect.void),
+    catchLogged(
+      'Team memory reader: following the change feed failed; the reader serves an older sequence.',
+      undefined,
+    ),
   );
-  const checkSnapshot = locked(adoptNewest).pipe(catchLogged('Team memory reader: the snapshot check failed.', false));
+  const checkSnapshot = Effect.map(
+    lockedIndexed(adoptNewest).pipe(catchLogged('Team memory reader: the snapshot check failed.', 'kept' as const)),
+    result => result === 'adopted',
+  );
 
   /**
-   * Starts from the newest snapshot and the feed after it. Without any snapshot, the managed store files are cleared
-   * first, so a data home that a restart kept cannot serve files that the feed no longer names.
+   * Starts from the newest snapshot and follows the feed to its head, or fails, so the caller tries again and the
+   * reader never becomes ready without its data. Without any snapshot in the object store, the managed store files are
+   * cleared first, so a data home that a restart kept cannot serve files that the feed no longer names, and the feed
+   * must start at sequence 1. When snapshots exist but none loads, the start fails.
    */
-  const start = locked(
+  const start = lockedIndexed(
     Effect.gen(function* () {
-      // A start that failed after it adopted a snapshot keeps it and follows on.
-      if (!(yield* adoptNewest) && state.snapshot === undefined) {
-        yield* replaceStore(new Map(), []);
-        state.overlay = 0;
+      if (state.snapshot === undefined) {
+        const adopted = yield* adoptNewest;
+        if (adopted === 'kept') return yield* Effect.fail('no kept snapshot can be loaded');
+        if (adopted === 'none') {
+          yield* replaceStore(new Map());
+          stale.clear();
+          state.overlay = 0;
+        }
       }
       yield* followLocked;
-      state.ready = true;
     }),
-  );
+  ).pipe(Effect.tap(() => Effect.sync(() => (state.ready = true))));
 
   /** The background follow loop: the feed on a short interval, a newer snapshot on a long one. */
   const run = Effect.gen(function* () {
     const followEvery = options.followMilliseconds ?? READER_FOLLOW_MILLISECONDS;
-    const snapshotEvery = options.snapshotCheckMilliseconds ?? READER_SNAPSHOT_CHECK_MILLISECONDS;
     let lastCheck = yield* Clock.currentTimeMillis;
     for (;;) {
       yield* Effect.sleep(followEvery);
-      if ((yield* Clock.currentTimeMillis) - lastCheck >= snapshotEvery) {
+      if ((yield* Clock.currentTimeMillis) - lastCheck >= READER_SNAPSHOT_CHECK_MILLISECONDS) {
         yield* checkSnapshot;
         lastCheck = yield* Clock.currentTimeMillis;
       }
@@ -346,18 +409,23 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
     }
   });
 
-  /** True when the overlay reaches `minimum` within `waitMilliseconds`; it polls the feed while it waits. */
+  /**
+   * True when the overlay reaches `minimum` within `waitMilliseconds`. The feed polls in a detached fiber that ends
+   * after the wait, so a lock that a snapshot adoption holds never makes the caller wait longer.
+   */
   const reach = (minimum: number, waitMilliseconds: number) =>
     Effect.gen(function* () {
-      const deadline = (yield* Clock.currentTimeMillis) + waitMilliseconds;
-      for (;;) {
-        if (state.overlay >= minimum) return true;
-        yield* follow;
-        if (state.overlay >= minimum) return true;
-        const left = deadline - (yield* Clock.currentTimeMillis);
-        if (left <= 0) return false;
-        yield* Effect.sleep(Math.min(READER_WAIT_POLL_MILLISECONDS, left));
-      }
+      if (state.overlay >= minimum) return true;
+      const poll = Effect.gen(function* () {
+        for (;;) {
+          yield* follow;
+          if (state.overlay >= minimum) return true;
+          yield* Effect.sleep(READER_WAIT_POLL_MILLISECONDS);
+        }
+      }).pipe(Effect.timeoutOption(waitMilliseconds));
+      const fiber = yield* Effect.forkIn(poll, scope);
+      const reached = yield* Fiber.join(fiber).pipe(Effect.timeoutOption(waitMilliseconds));
+      return Option.isSome(reached) && Option.isSome(reached.value);
     });
 
   return {
@@ -365,6 +433,8 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
     follow,
     /** True when the newest change of the URI came without its body: reads of it go to the writer. */
     isStale: (uri: string) => stale.has(uri),
+    /** The URIs whose newest change came without its body. */
+    staleUris: (): readonly string[] => [...stale.keys()],
     readConsistency: consistency,
     reach,
     ready: () => state.ready,

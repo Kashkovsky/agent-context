@@ -42,7 +42,7 @@ const BEARER_PREFIX = 'bearer ';
 const MCP_SESSION_ID_HEADER = 'mcp-session-id';
 const MCP_PROTOCOL_VERSION_HEADER = 'mcp-protocol-version';
 /** The stateless revision: no session, so no initialize admission and no need to parse the body here. */
-export const MCP_STATELESS_PROTOCOL_VERSION = '2026-07-28';
+const MCP_STATELESS_PROTOCOL_VERSION = '2026-07-28';
 
 /**
  * The phase 2 routing of one stateless MCP call on a reader: it serves the call through `local`, or forwards it to the

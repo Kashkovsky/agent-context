@@ -150,6 +150,7 @@ describe('team memory server metrics', () => {
       yield* metrics.shareRebaseConflict('docs');
       yield* metrics.changeFeedUpload('ok');
       yield* metrics.snapshotPublish('ok');
+      yield* metrics.readerFollowFailure;
       const scrape = yield* metrics.scrape({
         gitTokenFileAgeSeconds: 0,
         recallQueued: 0,

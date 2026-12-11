@@ -17,6 +17,7 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import {canonicalResourceUri} from '@threadnote/store/resource-id';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {uriSegment} from '@threadnote/workspace/manifest';
+import {cursorCloudMemoryRoot} from '../cursor/cloud.js';
 import type {ShareWriteLock} from '../effect/share/lock.js';
 import type {ShareRuntime} from '../types.js';
 import {CHANGE_FEED_PREFIX, changeFeedKeySequence} from './change_feed.js';
@@ -28,8 +29,8 @@ import type {TeamMemoryObjectStore} from './object_store.js';
  * next one, so they deploy before a writer that changes the format. The next format may only add fields: a reader
  * reads it with the fields of this format.
  */
-export const SNAPSHOT_FORMAT = 1;
-export const SNAPSHOT_NEXT_FORMAT = 2;
+const SNAPSHOT_FORMAT = 1;
+const SNAPSHOT_NEXT_FORMAT = 2;
 const SnapshotReadFormat = Schema.Literals([SNAPSHOT_FORMAT, SNAPSHOT_NEXT_FORMAT]);
 export const SNAPSHOT_PREFIX = 'snapshots/';
 export const SNAPSHOT_PART_PREFIX = 'parts/';
@@ -135,6 +136,21 @@ export interface TeamMemorySnapshotPart {
 /** The root URI of the handoffs in the writer store. */
 export const teamMemoryHandoffsRoot = (user: string) =>
   canonicalResourceUri('user', [uriSegment(user), 'memories', 'handoffs']);
+
+/** True for a handoff URI under the handoff root of the user, without a dot segment. */
+export const isTeamMemoryHandoffUri = (user: string, uri: string) =>
+  EffectString.startsWith(`${teamMemoryHandoffsRoot(user)}/`)(uri) && !/(?:^|\/)\.\.?(?:\/|$)/u.test(uri);
+
+/** True for a durable memory URI: the share root of the user and an owned memory path of the share. */
+export const isTeamMemoryDurableUri = (user: string, share: string, relativePath: string, uri: string) =>
+  OWNED_MEMORY_PATH.test(relativePath) && uri === `${cursorCloudMemoryRoot(user, share)}/${relativePath}`;
+
+/** The share of an archive part name `share/<id>`, or `undefined` for another part. */
+export const snapshotPartShare = (name: string) =>
+  EffectString.startsWith('share/')(name) ? EffectString.slice('share/'.length)(name) : undefined;
+
+/** True for a memory archive part: a share or the handoffs. */
+export const isSnapshotArchivePart = (name: string) => name === 'handoffs' || snapshotPartShare(name) !== undefined;
 
 /** What the remote branch holds of an unpushed memory file; see `TeamMemoryWriter.unpushedBases`. */
 export interface TeamMemoryUnpushedBase {
@@ -331,6 +347,38 @@ const partHash = (key: string) => EffectString.slice(SNAPSHOT_PART_PREFIX.length
 /** The snapshot manifest at a key, or `undefined` when it is missing or does not parse. */
 export const readSnapshotManifest = (objectStore: TeamMemoryObjectStore, key: string) =>
   Effect.map(objectStore.get(key), bytes => (bytes === undefined ? undefined : decodeSnapshotManifest(bytes)));
+
+/** One part of a manifest with its checked bytes. */
+export interface TeamMemorySnapshotPartBytes {
+  readonly name: string;
+  readonly hash: string;
+  readonly bytes: Uint8Array;
+  /** False when `held` gave the bytes. */
+  readonly downloaded: boolean;
+}
+
+/**
+ * The parts of a manifest that `wanted` selects, each checked against its size and hash. `held` gives the bytes of a
+ * part that the caller has already, else the part downloads. A missing or damaged part fails it.
+ */
+export const readSnapshotParts = <R = never>(
+  objectStore: TeamMemoryObjectStore,
+  manifest: TeamMemorySnapshotManifest,
+  wanted: (name: string) => boolean,
+  held: (hash: string) => Effect.Effect<Option.Option<Uint8Array>, never, R> = () => Effect.succeedNone,
+) =>
+  Effect.gen(function* () {
+    const parts: TeamMemorySnapshotPartBytes[] = [];
+    for (const part of manifest.parts) {
+      if (!wanted(part.name)) continue;
+      const local = Option.getOrUndefined(yield* held(part.hash));
+      const bytes = local ?? (yield* objectStore.get(snapshotPartKey(part.hash)));
+      if (bytes === undefined || bytes.length !== part.size || sha256HexSync(bytes) !== part.hash)
+        return yield* Effect.fail(`part ${part.name} is missing or damaged`);
+      parts.push({bytes, downloaded: local === undefined, hash: part.hash, name: part.name});
+    }
+    return parts;
+  });
 
 /** The snapshot manifest keys, oldest first. */
 export const listSnapshotKeys = (objectStore: TeamMemoryObjectStore) =>

@@ -65,3 +65,13 @@ groups:
         annotations:
           summary: 'New share conflict in {{ $labels.share }}.'
           description: 'A rebase kept the remote version of a memory file. Run threadnote serve admin conflicts in the writer pod.'
+
+      - alert: ThreadnoteTeamMemoryReaderBehind
+        expr: sum by (instance) (increase(threadnote_reader_follow_failures_total[10m])) > 60
+        for: 5m
+        labels:
+          severity: ticket
+          team: threadnote-maintainers
+        annotations:
+          summary: 'Team memory reader {{ $labels.instance }} cannot follow the change feed.'
+          description: 'The reader serves an older sequence. Read its log: a feed gap that no snapshot covers, a record of an unknown format (roll out readers before the writer), or object store access.'

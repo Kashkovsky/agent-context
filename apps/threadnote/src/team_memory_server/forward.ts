@@ -6,39 +6,52 @@ import {
   Option,
   Predicate,
   Record as EffectRecord,
+  Stream,
   String as EffectString,
 } from 'effect';
 import * as FetchHttpClient from 'effect/http/FetchHttpClient';
 import * as HttpClient from 'effect/http/HttpClient';
 import * as HttpClientRequest from 'effect/http/HttpClientRequest';
 import * as HttpServerResponse from 'effect/http/HttpServerResponse';
+import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
+import {resourceIdIsWithin} from '@threadnote/store/resource-id';
+import {optionalResourceUri, requiredResourceUriList} from '../mcp/server/common.js';
 import {TEAM_MEMORY_MCP_PATH} from './http.js';
+import {withNotice} from './read_consistency.js';
 import type {TeamMemoryReader, TeamMemoryReaderSequences} from './reader.js';
 
 /** A write that reaches a reader while the writer restarts gets this retry hint. */
 export const TEAM_MEMORY_WRITER_UNAVAILABLE_RETRY_AFTER_MILLISECONDS = 5000;
-/** A forwarded call that the writer does not answer in this time counts as a writer that is down. */
-const FORWARD_TIMEOUT_MILLISECONDS = 25_000;
+/**
+ * A forwarded call that the writer does not answer in this time counts as a writer that is down. It is longer than the
+ * tool deadline of the writer (50 seconds by default), so a slow write gets the writer answer, never `busy`.
+ */
+export const forwardTimeoutMilliseconds = (writerDeadlineSeconds: number) => (writerDeadlineSeconds + 10) * 1000;
 /** A read with `minSequence` waits this long for the overlay of the reader before it goes to the writer. */
 export const TEAM_MEMORY_READER_MIN_SEQUENCE_WAIT_MILLISECONDS = 2000;
+/** A writer answer larger than this is not passed on; the caller gets an error. */
+const MAX_FORWARDED_RESPONSE_BYTES = 32 * 1024 * 1024;
+/** A staleness notice of recall or list names at most this many URIs. */
+const MAX_NOTICE_URIS = 20;
 
 /** The tools that only the writer serves: a reader forwards them. */
 const WRITER_TOOLS: ReadonlySet<string> = new Set(['memory_write_status', 'remember_context']);
 /** The tools that a reader serves from its own copy. */
 const READ_TOOLS: ReadonlySet<string> = new Set(['list_context', 'read_context', 'recall_context']);
 
-/** Headers that belong to one connection and are never forwarded. */
-const HOP_BY_HOP = new Set([
-  'connection',
-  'content-length',
-  'host',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
+/**
+ * The only caller headers that go to the writer: the bearer token, the MCP content negotiation and protocol, the client
+ * name that MCP Gateway adds (`source_agent_client`), and the correlation ID.
+ */
+const FORWARDED_HEADERS: ReadonlySet<string> = new Set([
+  'accept',
+  'authorization',
+  'content-type',
+  'mcp-method',
+  'mcp-name',
+  'mcp-protocol-version',
+  'x-forwarded-user-agent',
+  'x-request-id',
 ]);
 
 /** The writer answer of a forwarded call. */
@@ -50,8 +63,8 @@ export interface TeamMemoryForwardedResponse {
 
 export interface TeamMemoryForwarder {
   /**
-   * Sends one stateless MCP request to the writer with the caller headers, the bearer token included. `undefined`
-   * when the writer does not answer, or answers that it is not available (`502`, `503`, `504`).
+   * Sends one stateless MCP request to the writer with the allowed caller headers, the bearer token included.
+   * `undefined` when the writer does not answer, or answers that it is not available (`502`, `503`, `504`).
    */
   readonly forward: (request: {
     readonly headers: Readonly<Record<string, string | undefined>>;
@@ -59,18 +72,34 @@ export interface TeamMemoryForwarder {
   }) => Effect.Effect<TeamMemoryForwardedResponse | undefined>;
 }
 
-/** The forwarder to the writer service at `writerUrl`, for example `http://threadnote-writer:8080`. */
-export const makeTeamMemoryForwarder = (
-  writerUrl: string,
-  timeoutMilliseconds = FORWARD_TIMEOUT_MILLISECONDS,
-): TeamMemoryForwarder => {
+class ForwardedResponseTooLarge {
+  readonly _tag = 'ForwardedResponseTooLarge';
+}
+
+const tooLargeResponse: TeamMemoryForwardedResponse = {
+  body: JSON.stringify({
+    error: {
+      code: -32603,
+      data: {failureCode: 'writer-response-too-large'},
+      message: `The writer answer is larger than ${MAX_FORWARDED_RESPONSE_BYTES} bytes, so the reader does not pass it on. The call ran on the writer; for a write, check memory_write_status before you send it again.`,
+    },
+    id: null,
+    jsonrpc: '2.0',
+  }),
+  contentType: 'application/json',
+  status: 502,
+};
+
+/** The forwarder to the writer service at `writerUrl` (see the config `writerUrl`), for example `http://threadnote-writer:8080`. */
+export const makeTeamMemoryForwarder = (writerUrl: string, timeoutMilliseconds: number): TeamMemoryForwarder => {
   const url = `${EffectString.replace(/\/+$/u, '')(writerUrl)}${TEAM_MEMORY_MCP_PATH}`;
   return {
     forward: request =>
       Effect.gen(function* () {
         const headers = EffectRecord.filter(
           request.headers,
-          (value, name): value is string => value !== undefined && !HOP_BY_HOP.has(name),
+          (value, name): value is string =>
+            value !== undefined && FORWARDED_HEADERS.has(EffectString.toLowerCase(name)),
         );
         const response = yield* HttpClient.execute(
           HttpClientRequest.post(url).pipe(
@@ -78,7 +107,17 @@ export const makeTeamMemoryForwarder = (
             HttpClientRequest.bodyText(request.body, headers['content-type'] ?? 'application/json'),
           ),
         );
-        const body = yield* response.text;
+        if (Number(response.headers['content-length'] ?? 0) > MAX_FORWARDED_RESPONSE_BYTES)
+          return yield* Effect.fail(new ForwardedResponseTooLarge());
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+        yield* Stream.runForEach(response.stream, chunk => {
+          size += chunk.length;
+          if (size > MAX_FORWARDED_RESPONSE_BYTES) return Effect.fail(new ForwardedResponseTooLarge());
+          chunks.push(chunk);
+          return Effect.void;
+        });
+        const body = new TextDecoder().decode(Buffer.concat(chunks));
         return {body, contentType: response.headers['content-type'], status: response.status};
       }).pipe(
         Effect.timeout(Duration.millis(timeoutMilliseconds)),
@@ -86,6 +125,10 @@ export const makeTeamMemoryForwarder = (
         Effect.provide(FetchHttpClient.layer),
         Effect.map((response): TeamMemoryForwardedResponse | undefined =>
           response.status === 502 || response.status === 503 || response.status === 504 ? undefined : response,
+        ),
+        Effect.catchIf(
+          (error): error is ForwardedResponseTooLarge => error instanceof ForwardedResponseTooLarge,
+          () => Effect.succeed(tooLargeResponse),
         ),
         Effect.catchCause(cause =>
           Effect.as(
@@ -142,21 +185,19 @@ const withSequences = (result: Readonly<Record<string, unknown>>, sequences: Tea
     : {}),
 });
 
-/** Adds a staleness notice to a tool result that is not an error. */
+/** Adds a staleness notice to a tool result that is not an error (see `withNotice`). */
 const withStaleNotice = (
   result: Readonly<Record<string, unknown>>,
   text: string,
   structured: Readonly<Record<string, unknown>>,
-) =>
-  result.isError === true || !EffectArray.isArray(result.content)
-    ? result
-    : {
-        ...result,
-        content: [...result.content, {type: 'text', text}],
-        ...(Predicate.isObject(result.structuredContent)
-          ? {structuredContent: {...result.structuredContent, ...structured}}
-          : {}),
-      };
+): Readonly<Record<string, unknown>> =>
+  EffectArray.isArray(result.content) ? withNotice({...result, content: result.content}, text, structured) : result;
+
+/** The URIs of a notice, at most `MAX_NOTICE_URIS`. */
+const noticeUris = (uris: readonly string[]) =>
+  uris.length <= MAX_NOTICE_URIS
+    ? EffectArray.join(uris, ', ')
+    : `${EffectArray.join(uris.slice(0, MAX_NOTICE_URIS), ', ')} and ${uris.length - MAX_NOTICE_URIS} more`;
 
 /** Changes the tool result in a local JSON-RPC response; any other response is returned as it is. */
 const annotateLocal = <E, R>(
@@ -177,10 +218,49 @@ const annotateLocal = <E, R>(
   });
 
 export interface TeamMemoryReaderRouteOptions {
-  readonly reader: Pick<TeamMemoryReader, 'isStale' | 'reach' | 'sequences'>;
+  readonly reader: Pick<TeamMemoryReader, 'reach' | 'sequences' | 'staleUris'>;
   readonly forwarder: TeamMemoryForwarder;
+  /** The user of the reader data home, for compact `memories/` paths. */
+  readonly user: string;
   readonly minSequenceWaitMilliseconds?: number;
 }
+
+/**
+ * The stale URIs among the URIs of a read, in the forms that `read_context` accepts: a URI, a compact `memories/`
+ * path, or a `threadnote://memory/<id>` alias. The reader cannot tell which memory an alias names, so an alias counts
+ * as stale while any URI is stale. Arguments that do not parse are left to the read handler.
+ */
+const staleReadUris = (input: Readonly<Record<string, unknown>>, stale: readonly string[], user: string) => {
+  if (stale.length === 0) return [];
+  const raw = input.uris ?? input.uri;
+  const requested = requiredResourceUriList(
+    typeof raw === 'string' || (EffectArray.isArray(raw) && EffectArray.every(raw, Predicate.isString))
+      ? raw
+      : undefined,
+    'read_context',
+    '',
+    {personalMemoryUser: user},
+  );
+  if (!requested.ok) return [];
+  const staleSet = new Set(stale);
+  return EffectArray.filter(requested.value, uri => staleSet.has(uri) || memoryIdFromIdentityAlias(uri) !== undefined);
+};
+
+/** The stale URIs that a list or a recall can show: under the listed URI, or all for a recall. */
+const staleListedUris = (
+  name: string,
+  input: Readonly<Record<string, unknown>>,
+  stale: readonly string[],
+  user: string,
+) => {
+  if (stale.length === 0 || name === 'recall_context') return stale;
+  const listed = optionalResourceUri(typeof input.uri === 'string' ? input.uri : undefined, name, 'uri', {
+    personalMemoryUser: user,
+  });
+  if (!listed.ok) return [];
+  const root = listed.value;
+  return root === undefined ? stale : EffectArray.filter(stale, uri => resourceIdIsWithin(uri, root));
+};
 
 /**
  * The phase 2 routing of one stateless MCP call on a reader:
@@ -189,8 +269,9 @@ export interface TeamMemoryReaderRouteOptions {
  *   retry hint, and nothing is written.
  * - A read with `minSequence` waits a short time for the overlay to reach it, then goes to the writer. A read of a URI
  *   whose newest change came without its body goes to the writer too.
- * - Every other read is served from the reader copy, with its snapshot and overlay sequences. A read that should go
- *   to the writer while the writer is down is served from the reader copy with a staleness notice.
+ * - Every other read is served from the reader copy, with its snapshot and overlay sequences. A recall or a list
+ *   over memories whose newest change came without its body gets a staleness notice that names them. A read that
+ *   should go to the writer while the writer is down is served from the reader copy with a staleness notice.
  * - Every other call (`tools/list`, `ping`) is served by the reader.
  */
 export const makeTeamMemoryReaderRoute = (options: TeamMemoryReaderRouteOptions) => {
@@ -213,13 +294,22 @@ export const makeTeamMemoryReaderRoute = (options: TeamMemoryReaderRouteOptions)
       if (!READ_TOOLS.has(name)) return yield* local;
       const input = Predicate.isObject(params?.arguments) ? params.arguments : {};
       const minSequence = typeof input.minSequence === 'number' ? input.minSequence : undefined;
-      const uris = [
-        ...(typeof input.uri === 'string' ? [input.uri] : []),
-        ...(typeof input.uris === 'string' ? [input.uris] : []),
-        ...(EffectArray.isArray(input.uris) ? EffectArray.filter(input.uris, Predicate.isString) : []),
-      ];
       const behind = minSequence !== undefined && !(yield* options.reader.reach(minSequence, wait));
-      const staleUris = EffectArray.filter(uris, uri => options.reader.isStale(uri));
+      const stale = options.reader.staleUris();
+      if (name !== 'read_context' && !behind) {
+        const listed = staleListedUris(name, input, stale, options.user);
+        return yield* annotateLocal(local, result => {
+          const served = withSequences(result, options.reader.sequences());
+          return listed.length === 0
+            ? served
+            : withStaleNotice(
+                served,
+                `Staleness notice: this reader does not have the newest version of ${noticeUris(listed)}. read_context of these URIs returns the newest version.`,
+                {readerFreshness: 'stale', staleUris: listed.slice(0, MAX_NOTICE_URIS)},
+              );
+        });
+      }
+      const staleUris = name === 'read_context' ? staleReadUris(input, stale, options.user) : [];
       if (!behind && staleUris.length === 0)
         return yield* annotateLocal(local, result => withSequences(result, options.reader.sequences()));
       const forwarded = yield* options.forwarder.forward(request);
@@ -229,7 +319,7 @@ export const makeTeamMemoryReaderRoute = (options: TeamMemoryReaderRouteOptions)
         const reason =
           minSequence !== undefined && behind
             ? `this reader has sequence ${sequences.overlaySequence}, older than minSequence ${minSequence}`
-            : `this reader does not have the newest version of ${EffectArray.join(staleUris, ', ')}`;
+            : `this reader does not have the newest version of ${noticeUris(staleUris)}`;
         return withSequences(
           withStaleNotice(
             result,

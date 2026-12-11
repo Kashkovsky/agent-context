@@ -73,7 +73,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     admin,
     {provisionCoreEmbedding},
     {makeTeamMemoryReader},
-    {makeTeamMemoryForwarder, makeTeamMemoryReaderRoute},
+    {forwardTimeoutMilliseconds, makeTeamMemoryForwarder, makeTeamMemoryReaderRoute},
   ] = yield* Effect.promise(() =>
     Promise.all([
       import('./config.js'),
@@ -145,7 +145,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
         message: 'The reader role needs writerUrl in the team memory config: writes are forwarded to the writer.',
       });
     // A phase 2 reader: it keeps no state that a restart loses, so its data home can be an empty volume.
-    const reader = yield* makeTeamMemoryReader({objectStore, runtime});
+    const reader = yield* makeTeamMemoryReader({metrics, objectStore, runtime});
     yield* Effect.forkScoped(
       Effect.andThen(
         reader.start.pipe(
@@ -162,7 +162,11 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
       metrics,
       name: 'threadnote',
       productionLogHome: runtime.agentContextHome,
-      readerRoute: makeTeamMemoryReaderRoute({reader, forwarder: makeTeamMemoryForwarder(writerUrl)}),
+      readerRoute: makeTeamMemoryReaderRoute({
+        forwarder: makeTeamMemoryForwarder(writerUrl, forwardTimeoutMilliseconds(initial.limits.toolDeadlineSeconds)),
+        reader,
+        user: runtime.user,
+      }),
       readiness: Effect.sync(() =>
         reader.ready()
           ? embedding

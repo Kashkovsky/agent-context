@@ -95,6 +95,10 @@ const snapshotPublishes = Metric.counter('threadnote_snapshots_total', {
   description: 'Snapshot publishes by result.',
   incremental: true,
 });
+const readerFollowFailures = Metric.counter('threadnote_reader_follow_failures_total', {
+  description: 'Reader follows of the change feed that failed, for example a gap or a record of an unknown format.',
+  incremental: true,
+});
 const shareStuck = Metric.gauge('threadnote_share_stuck', {description: '1 when the share is stuck, else 0.'});
 const shareDegraded = Metric.gauge('threadnote_share_degraded', {description: '1 when the share is degraded, else 0.'});
 const shareUnpushed = Metric.gauge('threadnote_share_unpushed_commits', {
@@ -134,6 +138,8 @@ export interface TeamMemoryMetrics {
   readonly shareRebaseConflict: (share: string) => Effect.Effect<void>;
   readonly changeFeedUpload: (result: 'error' | 'ok') => Effect.Effect<void>;
   readonly snapshotPublish: (result: 'error' | 'ok') => Effect.Effect<void>;
+  /** A phase 2 reader could not follow the change feed to its head. */
+  readonly readerFollowFailure: Effect.Effect<void>;
   /** Updates the gauges from live state and returns the Prometheus exposition text. */
   readonly scrape: (gauges: TeamMemoryGaugeSnapshot) => Effect.Effect<string, never, SystemInfo>;
 }
@@ -165,6 +171,7 @@ export function makeTeamMemoryMetrics(): TeamMemoryMetrics {
     shareRebaseConflict: share => inRegistry(Metric.update(Metric.withAttributes(shareRebaseConflicts, {share}), 1)),
     changeFeedUpload: result => inRegistry(Metric.update(Metric.withAttributes(changeFeedUploads, {result}), 1)),
     snapshotPublish: result => inRegistry(Metric.update(Metric.withAttributes(snapshotPublishes, {result}), 1)),
+    readerFollowFailure: inRegistry(Metric.update(readerFollowFailures, 1)),
     scrape: gauges =>
       Effect.gen(function* () {
         const usage = (yield* SystemInfo).memoryUsage();
