@@ -327,9 +327,16 @@ export const recordVerifiedCodeGraphLocalAssociation = Effect.fn('codeGraph.reco
   );
 });
 
-/** Best-effort real-use record for an identity the caller already resolved; throttled by the freshness window. */
-export const recordCodeGraphLocalAssociationUse = (threadnoteHome: string, identity: RepositoryIdentity) =>
-  recordResolvedCodeGraphLocalAssociation(threadnoteHome, identity, {use: true});
+/**
+ * Run a read while it records best-effort real use for an identity the caller already resolved. The record runs
+ * alongside the read, is throttled by the freshness window, and never fails the read.
+ */
+export const withCodeGraphLocalAssociationUse =
+  (threadnoteHome: string, identity: RepositoryIdentity) =>
+  <A, E, R>(read: Effect.Effect<A, E, R>) =>
+    Effect.all([recordResolvedCodeGraphLocalAssociation(threadnoteHome, identity, {use: true}), read], {
+      concurrency: 2,
+    }).pipe(Effect.map(([, value]) => value));
 
 /** Resolve and observe in one effect so cadence hits execute only one complete Git identity resolution. */
 export const resolveAndRecordCodeGraphLocalAssociation = Effect.fn('codeGraph.resolveAndRecordLocalAssociation')(

@@ -7,7 +7,7 @@ export const CODE_GRAPH_ORPHAN_SPOOL_SWEEP_LIMIT = 8;
 export const CODE_GRAPH_ORPHAN_SPOOL_GRACE_MILLISECONDS = 10 * 60 * 1000;
 
 // The captured id is the exact id of the building snapshot row, including any -direct, -full-<hex> or -lx2 suffix.
-const SPOOL_FILE_PATTERN =
+export const CODE_GRAPH_MATERIALIZATION_SPOOL_FILE_PATTERN =
   /^materialization-spool-v(?:1|2|3)-(cgsn_[0-9a-f]{40}(?:-direct|-full-[0-9a-f]{16}|-lx2)?)\.sqlite(?:-(?:journal|shm|wal))?$/u;
 
 /**
@@ -22,7 +22,9 @@ export const sweepOrphanMaterializationSpools = Effect.fn('codeGraph.sweepOrphan
     const sql = yield* SqlClient.SqlClient;
     const directory = path.dirname(databasePath);
     const names = EffectArray.sort(
-      EffectArray.filter(yield* fs.readDirectory(directory), name => SPOOL_FILE_PATTERN.test(name)),
+      EffectArray.filter(yield* fs.readDirectory(directory), name =>
+        CODE_GRAPH_MATERIALIZATION_SPOOL_FILE_PATTERN.test(name),
+      ),
       Order.String,
     );
     const now = yield* Clock.currentTimeMillis;
@@ -36,7 +38,7 @@ export const sweepOrphanMaterializationSpools = Effect.fn('codeGraph.sweepOrphan
       if (Option.isNone(info) || info.value.type !== 'File') continue;
       const mtime = Option.getOrUndefined(info.value.mtime)?.getTime();
       if (mtime === undefined || now - mtime < CODE_GRAPH_ORPHAN_SPOOL_GRACE_MILLISECONDS) continue;
-      const snapshotId = SPOOL_FILE_PATTERN.exec(name)![1];
+      const snapshotId = CODE_GRAPH_MATERIALIZATION_SPOOL_FILE_PATTERN.exec(name)![1];
       if (!states.has(snapshotId)) {
         const rows = yield* sql.unsafe<{readonly state: string}>('SELECT state FROM snapshots WHERE id = ? LIMIT 1', [
           snapshotId,

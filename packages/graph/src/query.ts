@@ -17,9 +17,9 @@ import {codeGraphLayout, type CodeGraphLayout} from './layout.js';
 import {CODE_GRAPH_GATE_LOCK_OPTIONS, withCodeGraphTargetWorktreeLock} from './maintenance/gate.js';
 import {purgeCodeGraphRepositoryRoot} from './maintenance.js';
 import {
-  recordCodeGraphLocalAssociationUse,
   recordVerifiedCodeGraphLocalAssociation,
   resolveAndRecordCodeGraphLocalAssociation,
+  withCodeGraphLocalAssociationUse,
 } from './local_provenance.js';
 import {compareCodeUnits} from './ordering.js';
 import {sanitizeCodeGraphPresentationText as sanitizeText} from './presentation_text.js';
@@ -952,7 +952,7 @@ export class CodeGraphQueryService extends Context.Service<
         statusForPublishedIdentity: (threadnoteHome, cwd, expected, options) =>
           withRepositoryServices(
             Effect.gen(function* () {
-              const observation = yield* withCodeGraphQueryTelemetryStage(
+              const {identity, worktreeChanged} = yield* withCodeGraphQueryTelemetryStage(
                 options?.telemetry,
                 'graph.query.status',
                 'query-repository-identity',
@@ -960,10 +960,10 @@ export class CodeGraphQueryService extends Context.Service<
                   threadnoteHome,
                 }),
               );
-              const identity = observation.identity;
-              yield* recordCodeGraphLocalAssociationUse(threadnoteHome, identity);
-              const changed = options?.afterIdentityObserved === undefined ? observation.worktreeChanged : undefined;
-              const status = yield* statusForIdentity(threadnoteHome, identity, options, true, changed, cwd);
+              const changed = options?.afterIdentityObserved === undefined ? worktreeChanged : undefined;
+              const status = yield* statusForIdentity(threadnoteHome, identity, options, true, changed, cwd).pipe(
+                withCodeGraphLocalAssociationUse(threadnoteHome, identity),
+              );
               if (options?.requestMaintenance !== false) yield* requestMaintenance(threadnoteHome, identity);
               return status;
             }),
@@ -977,7 +977,6 @@ export class CodeGraphQueryService extends Context.Service<
                   worktreeChanged: changed,
                   observeTogether,
                 } = yield* observeCodeGraphStatusSessionIdentity(threadnoteHome, cwd, expected, options);
-                yield* recordCodeGraphLocalAssociationUse(threadnoteHome, identity);
                 const layout = codeGraphLayout(path, threadnoteHome, identity.checkoutId, identity.worktreeId);
                 const observe = observeTogether(
                   statusForIdentity(threadnoteHome, identity, options, true, changed, cwd),

@@ -3,7 +3,7 @@ import {Deferred, Effect, Option, type Path} from 'effect';
 import {runCommandEffect} from '@threadnote/platform/command';
 import type {CodeGraphUntrackedStatusCacheOptions} from '../git/status_cache.js';
 import {worktreeOverlayState} from '../inventory.js';
-import {prepareCodeGraphLocalAssociationObservation} from '../local_provenance.js';
+import {prepareCodeGraphLocalAssociationObservation, withCodeGraphLocalAssociationUse} from '../local_provenance.js';
 import {
   attachCodeGraphStatusObservation,
   withCodeGraphQueryTelemetryStage,
@@ -159,7 +159,9 @@ export const observeCodeGraphStatusSessionIdentity = Effect.fn('codeGraph.observ
     identity,
     worktreeChanged: changed,
     observeTogether:
-      'observeTogether' in observation ? observation.observeTogether : <A, E, R>(read: Effect.Effect<A, E, R>) => read,
+      'observeTogether' in observation
+        ? observation.observeTogether
+        : <A, E, R>(read: Effect.Effect<A, E, R>) => withCodeGraphLocalAssociationUse(threadnoteHome, identity)(read),
   };
 });
 
