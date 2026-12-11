@@ -331,10 +331,12 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
   const append = (entry: TeamMemoryWriteAppend) => Effect.map(appendBatch([entry]), EffectArray.headNonEmpty);
 
   /**
-   * Appends the `remote` records of one store follow as one batch with one sequence and one fsync. Only `remote`
-   * records share a sequence: a server write is one batch of its own, so its sequence names its operation.
+   * Appends the records of one batch with one sequence and one fsync: the `remote` records of one store follow, or
+   * the `handoff` records of one handoff change that touches more than one URI (an archive that removes the active
+   * handoff, or a cleanup step). A durable server write is one batch of its own, so its sequence names its
+   * operation.
    */
-  const appendMany = (entries: readonly (TeamMemoryWriteAppend & {readonly kind: 'remote'})[]) =>
+  const appendMany = (entries: readonly (TeamMemoryWriteAppend & {readonly kind: 'handoff' | 'remote'})[]) =>
     EffectArray.isReadonlyArrayNonEmpty(entries)
       ? appendBatch(entries)
       : Effect.succeed<readonly TeamMemoryWriteRecord[]>([]);

@@ -70,6 +70,8 @@ const startWriter = Effect.fnUntraced(function* (
     ...(backoffSleep === undefined ? {} : {backoffSleep}),
     batchWindowMilliseconds: 0,
     git,
+    // The fake writes never touch the store, so the recall index has nothing to follow.
+    indexUpdate: () => Effect.succeed({state: 'current' as const}),
     metrics,
     runtime: runtimeFor(home),
     shares: EffectArray.map(SHARES, id => ({id, worktree: worktrees[id]})),

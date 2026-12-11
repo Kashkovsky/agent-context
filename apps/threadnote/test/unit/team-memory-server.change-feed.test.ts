@@ -24,19 +24,12 @@ import {
   TEAM_MEMORY_ALLOW_LOCAL_OBJECT_STORE_ENV,
 } from '@threadnote/threadnote/team_memory_server/cli';
 import type {TeamMemoryObjectStore} from '@threadnote/threadnote/team_memory_server/object_store';
-import {
-  TEAM_MEMORY_RECOVERY_DROPPED_PATH,
-  TEAM_MEMORY_RECOVERY_PATH,
-} from '@threadnote/threadnote/team_memory_server/recovery';
 import {encodeSnapshotArchive, snapshotKey, snapshotPartKey} from '@threadnote/threadnote/team_memory_server/snapshots';
 import {makeTeamMemoryWriteJournal} from '@threadnote/threadnote/team_memory_server/write_journal';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {
   fakeSharedWrite,
-  gitResult,
-  makeScriptedShareGit,
-  makeTeamMemoryFixture,
   makeWriterRoleHome,
   settleFibers,
   startScriptedWriterRole,
@@ -104,6 +97,7 @@ describe('team memory change feed', () => {
           structuredContent: {contentHash: 'handoff-hash', memoryUri: HANDOFF},
         });
         expect(handoff.structuredContent).toMatchObject({sequence: 2});
+        yield* settleFibers;
         yield* TestClock.adjust(Duration.millis(1100));
         yield* untilTrue('the handoff record', () => uploaded(home.objectStore, 2));
         expect(yield* recordAt(home.objectStore, 2)).toMatchObject({
@@ -131,6 +125,8 @@ describe('team memory change feed', () => {
             uri: `${ROOT}/durable/projects/demo/gone.md`,
           },
         ]);
+        // The upload fiber starts its delay before the clock moves.
+        yield* settleFibers;
         yield* TestClock.adjust(Duration.millis(1100));
         yield* untilTrue('the refresh record', () => uploaded(home.objectStore, 3));
         expect(yield* recordAt(home.objectStore, 3)).toMatchObject({
@@ -399,84 +395,6 @@ describe('team memory change feed', () => {
         const journal = yield* makeTeamMemoryWriteJournal(legacy.home);
         expect(journal.epoch()).toBeUndefined();
         expect(journal.operationId(1)).toBe('tm-1');
-      }).pipe(provideTestLayer(ApplicationLayer)),
-  );
-
-  effectIt.effect(
-    'volume recovery keeps retrying a failed recovery file write, reports its pending memories, and gives up the memories of a share that left the config',
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const home = yield* makeHome();
-        const otherRoot = `threadnote://user/${USER}/memories/shared/other`;
-        const entry = (root: string) => ({
-          content: 'MEMORY\ntopic: restored\n',
-          path: 'durable/projects/demo/restored.md',
-          unpushed: true,
-          uri: `${root}/durable/projects/demo/restored.md`,
-        });
-        const parts = [
-          {entries: [entry(ROOT)], name: 'share/docs'},
-          {entries: [entry(otherRoot)], name: 'share/other'},
-        ];
-        const manifestParts = [];
-        for (const part of parts) {
-          const archive = encodeSnapshotArchive(part.entries);
-          const hash = sha256HexSync(archive);
-          yield* home.objectStore.put(snapshotPartKey(hash), archive);
-          manifestParts.push({hash, name: part.name, size: archive.length});
-        }
-        yield* home.objectStore.put(
-          snapshotKey(1),
-          new TextEncoder().encode(JSON.stringify({createdAt: 0, format: 1, parts: manifestParts, sequence: 1})),
-        );
-        // The first restore of share docs cannot read Git, so it waits and retries.
-        let logFailures = 1;
-        const git = makeScriptedShareGit(
-          () => Effect.succeed(gitResult()),
-          call => {
-            if (call.args[0] !== 'log' || logFailures === 0) return undefined;
-            logFailures -= 1;
-            return Effect.succeed(gitResult('', 128, 'fatal: cannot read the log'));
-          },
-        );
-        const role = yield* startRole(home, {git: git.runner});
-        const recoveryFile = path.join(home.home, ...TEAM_MEMORY_RECOVERY_PATH);
-        const durablesInFile = Effect.map(fs.readFileString(recoveryFile), text => JSON.parse(text).durables.length);
-        yield* untilTrue('the first restore try', () => logFailures === 0);
-        expect(role.recovery.pendingCount()).toBe(2);
-        const http = yield* makeTeamMemoryFixture({pendingRestores: role.recovery.pendingCount, shares: ['docs']});
-        expect(JSON.parse((yield* http.request({path: '/healthz/shares'})).body)).toMatchObject({pendingRestores: 2});
-
-        // The recovery file cannot be replaced while the restore settles share docs; the restore keeps retrying.
-        yield* fs.remove(recoveryFile);
-        yield* fs.makeDirectory(path.join(recoveryFile, 'blocked'), {recursive: true});
-        // The retry waits on the test clock; the clock moves until the step happened, however late the fiber sleeps.
-        const advanceUntil = (what: string, check: Effect.Effect<boolean>) =>
-          untilTrue(what, () => Effect.andThen(TestClock.adjust(Duration.seconds(5)), check));
-        yield* advanceUntil(
-          'the settled restore of share docs',
-          Effect.sync(() => role.recovery.pendingCount() === 1),
-        );
-        yield* settleFibers;
-        yield* fs.remove(recoveryFile, {recursive: true});
-        yield* advanceUntil(
-          'the recovery file',
-          Effect.map(
-            Effect.orElseSucceed(durablesInFile, () => 0),
-            count => count === 1,
-          ),
-        );
-
-        // Share other left the config: its memory is given up and kept for the operator.
-        yield* role.onboarding.retainRefreshes(new Set(['docs']));
-        expect(role.recovery.pendingCount()).toBe(0);
-        expect(role.recovery.pending()).toBe(false);
-        expect(yield* fs.exists(recoveryFile)).toBe(false);
-        const dropped = yield* fs.readFileString(path.join(home.home, ...TEAM_MEMORY_RECOVERY_DROPPED_PATH));
-        expect(JSON.parse(dropped)).toMatchObject([{share: 'other', uri: entry(otherRoot).uri}]);
-        expect(JSON.parse((yield* http.request({path: '/healthz/shares'})).body)).toMatchObject({pendingRestores: 0});
       }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

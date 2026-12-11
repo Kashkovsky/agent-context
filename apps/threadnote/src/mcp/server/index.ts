@@ -67,12 +67,8 @@ import {
   type CodeGraphDiagramResources,
 } from '../code_graph_diagram_resource.js';
 import {registerArchiveTool} from './archive.js';
-import {
-  registerCandidateMemoryTools,
-  registerReadTool,
-  registerRecallFeedbackTool,
-  registerSearchTool,
-} from './recall.js';
+import {registerCandidateMemoryTools, registerReadTool, registerSearchTool} from './recall.js';
+import {registerRecallFeedbackTool} from './recall_feedback.js';
 import {registerListTool} from './list.js';
 import {registerFinalizeCodeRefsTool, registerMemoryWriteStatusTool, registerStoreTool} from './store.js';
 import {registerSourceEvidenceTools} from './source_evidence.js';

@@ -54,6 +54,7 @@ import {
 import {readMemoryRecordsByUri, writeCursorCloudSharedMemory, writeDurableMemory} from './memory.js';
 import {memoryScopeWriter, resolveMemoryScope, type MemoryScopeSource} from './cursor_cloud_memory.js';
 import type {TeamMemoryWriter} from '../../team_memory_server/write_pipeline.js';
+import {readScopedServerHandoff} from '../../team_memory_server/read_consistency.js';
 import type {SharedMemoryServerMode} from '../../effect/share/lock.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
@@ -310,7 +311,17 @@ export function registerStoreTool(
           memoryScope === undefined && checkedReplaceUri.value
             ? yield* resolveLocalMemoryReplacementTarget(config, checkedReplaceUri.value, {prepare: true})
             : undefined;
-        const replaceUri = replacement?.canonicalUri ?? checkedReplaceUri.value;
+        // On the server, a handoff written with status archived replaces the active handoff of its project and topic.
+        const archivedServerHandoff =
+          writer &&
+          memoryKind === 'handoff' &&
+          metadata.status === 'archived' &&
+          checkedReplaceUri.value === undefined &&
+          metadata.project !== undefined &&
+          metadata.topic !== undefined
+            ? yield* readScopedServerHandoff(config, metadata.project, metadata.topic)
+            : undefined;
+        const replaceUri = replacement?.canonicalUri ?? checkedReplaceUri.value ?? archivedServerHandoff;
         const sharedTarget =
           (memoryScope !== undefined && memoryKind === 'durable') ||
           (replaceUri !== undefined && isInSharedNamespace(config, replaceUri));
@@ -409,6 +420,8 @@ export function registerStoreTool(
               selectedShare!,
               {
                 bodyText: checkedText.value,
+                // The server writer updates the index after the journal append; see `TeamMemoryWriter.readConsistency`.
+                deferRecallIndexRefresh: writer !== undefined,
                 expectedContentHash,
                 expectedSourceContent: authoredRelations.targets,
                 keywordArguments,
@@ -452,6 +465,7 @@ export function registerStoreTool(
               );
         const written = yield* writeDurableMemory(config, {
           bodyText: checkedText.value,
+          deferRecallIndexRefresh: writer !== undefined,
           deferredCodeAnchor,
           expectedContentHash,
           keywordArguments,
@@ -462,7 +476,7 @@ export function registerStoreTool(
           replaceUri,
         });
         // A server handoff gets a journal sequence and stays on the writer volume; it is never committed to Git.
-        const result = writer && memoryKind === 'handoff' ? yield* writer.journalHandoff(written) : written;
+        const result = writer && memoryKind === 'handoff' ? yield* writer.journalHandoff(written, replaceUri) : written;
         const projectedResult =
           memoryScope && memoryKind === 'handoff'
             ? {

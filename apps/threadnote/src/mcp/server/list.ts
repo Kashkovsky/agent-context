@@ -10,7 +10,12 @@ import {
 import {EffectMcpServerRegistry, McpInput} from '../../effect/ai/mcp.js';
 import {errorMessage} from '@threadnote/platform/errors';
 import {argumentError, optionalResourceUri, type RuntimeConfig} from './common.js';
-import {resolveMemoryScope, syncCursorCloudMemoryShares, type MemoryScopeSource} from './cursor_cloud_memory.js';
+import {
+  memoryScopeWriter,
+  resolveMemoryScope,
+  syncCursorCloudMemoryShares,
+  type MemoryScopeSource,
+} from './cursor_cloud_memory.js';
 import {runNativeListTool} from './memory.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
@@ -39,6 +44,10 @@ export function registerListTool(
         nodeLimit: McpInput.integer('Maximum node count', {minimum: 1, maximum: 1000}),
         node_limit: McpInput.integer('Maximum node count', {minimum: 1, maximum: 1000}),
         ...(scopeSource ? {team: McpInput.string(`Configured ${profileLabel} share`)} : {}),
+        // Listings read the store, which is current at once after a write receipt; the server needs no wait.
+        ...(memoryScopeWriter(scopeSource)
+          ? {minSequence: McpInput.integer('Last write receipt sequence; listings are current', {minimum: 0})}
+          : {}),
       },
     },
     Effect.fn('mcp_server.callback')(function* ({all, nodeLimit, node_limit, recursive, simple, team, uri}) {

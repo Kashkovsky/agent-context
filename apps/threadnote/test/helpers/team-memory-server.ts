@@ -242,6 +242,9 @@ export function makeScriptedShareGit(
   };
 }
 
+/** The index update of a scripted writer: its fake writes never touch the store, so the index has nothing to follow. */
+const scriptedIndexUpdate = () => Effect.succeed({state: 'current' as const});
+
 /**
  * A writer over a data home with one empty share worktree `docs`; Git is scripted. `prepare` runs on the data home
  * before the writer starts.
@@ -260,6 +263,7 @@ export const startScriptedWriter = Effect.fnUntraced(function* (
   return yield* makeTeamMemoryWriter({
     batchWindowMilliseconds: 0,
     git: git.runner,
+    indexUpdate: scriptedIndexUpdate,
     metrics: makeTeamMemoryMetrics(),
     runtime: {account: 'local', agentContextHome: home, agentId: 'threadnote', user},
     shares: [{id: 'docs', worktree}],
@@ -286,6 +290,7 @@ export const startScriptedWriterRole = (home: WriterRoleHome, overrides: Partial
   startTeamMemoryWriterRole({
     batchWindowMilliseconds: 0,
     git: makeScriptedShareGit(() => Effect.succeed(gitResult())).runner,
+    indexUpdate: scriptedIndexUpdate,
     metrics: makeTeamMemoryMetrics(),
     objectStore: home.objectStore,
     runtime: home.runtime,

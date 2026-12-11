@@ -5,22 +5,29 @@ import {
   Effect,
   Fiber,
   FileSystem,
+  Option,
   Path,
   Predicate,
   String as EffectString,
 } from 'effect';
+import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {loadRecallIndexData} from '@threadnote/recall/index';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {EffectMcpServerRegistry} from '@threadnote/threadnote/effect/ai/mcp';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {registerTeamMemoryTools} from '@threadnote/threadnote/mcp/server/index';
-import {CHANGE_FEED_PREFIX, decodeChangeFeedRecord} from '@threadnote/threadnote/team_memory_server/change_feed';
+import {
+  CHANGE_FEED_PREFIX,
+  changeFeedKey,
+  decodeChangeFeedRecord,
+} from '@threadnote/threadnote/team_memory_server/change_feed';
 import {
   DEFAULT_TEAM_MEMORY_LIMITS,
   makeTeamMemoryOnboarding,
   teamMemoryScope,
 } from '@threadnote/threadnote/team_memory_server/config';
+import {runTeamMemoryHandoffCleanup} from '@threadnote/threadnote/team_memory_server/handoff_cleanup';
 import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
 import {
   makeLocalDirectoryObjectStore,
@@ -36,7 +43,13 @@ import {
   type TeamMemoryWriterRole,
   type TeamMemoryWriterRoleOptions,
 } from '@threadnote/threadnote/team_memory_server/recovery';
-import {SNAPSHOT_PREFIX} from '@threadnote/threadnote/team_memory_server/snapshots';
+import {
+  encodeSnapshotArchive,
+  SNAPSHOT_PREFIX,
+  snapshotKey,
+  snapshotPartKey,
+} from '@threadnote/threadnote/team_memory_server/snapshots';
+import {sha256HexSync} from '@threadnote/platform/sha256';
 import {TEAM_MEMORY_PUBLISH_NOTIFICATION_PATH} from '@threadnote/threadnote/team_memory_server/webhook';
 import {makeDefaultShareGitRunner, type ShareGitRunner} from '@threadnote/threadnote/team_memory_server/write_pipeline';
 import {runCommand} from '@threadnote/threadnote/utils';
@@ -46,10 +59,16 @@ import {
   gitIn,
   gitResult,
   makeBareShareRemote,
+  makeScriptedShareGit,
   makeTeamMemoryFixture,
+  makeWriterRoleHome,
+  settleFibers,
+  startScriptedWriterRole,
+  untilTrue,
 } from '../helpers/team-memory-server.js';
 
 const USER = 'recovery-user';
+const ROOT = `threadnote://user/${USER}/memories/shared/docs`;
 const SHARE = 'docs';
 const PROJECT = 'mobile-app';
 const SEED =
@@ -238,11 +257,9 @@ describe('team memory volume recovery', () => {
           'the recovery file to settle',
           Effect.map(fs.exists(path.join(second.home, ...TEAM_MEMORY_RECOVERY_PATH)), exists => !exists),
         );
-        // Server tools do not read handoffs by URI yet; the store of the new volume holds both.
-        const store = yield* ResourceStore;
-        const location = {account: 'local', home: second.home, user: USER};
-        expect(yield* store.read(location, handoffs.before)).toContain('Handoff written before the snapshot.');
-        expect(yield* store.read(location, handoffs.after)).toContain('Handoff written after the snapshot.');
+        // Any caller reads a restored handoff by URI.
+        expect(yield* second.read(handoffs.before)).toContain('Handoff written before the snapshot.');
+        expect(yield* second.read(handoffs.after)).toContain('Handoff written after the snapshot.');
         expect(
           yield* second.read(`threadnote://user/${USER}/memories/shared/${SHARE}/${durablePath('missing-note')}`),
         ).toContain('This note waited for its push');
@@ -489,5 +506,202 @@ describe('team memory volume recovery', () => {
         );
       }).pipe(provideTestLayer(ApplicationLayer)),
     180_000,
+  );
+
+  effectIt.effect(
+    'volume recovery keeps retrying a failed recovery file write, reports its pending memories, and gives up the memories of a share that left the config',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* makeWriterRoleHome(USER);
+        const otherRoot = `threadnote://user/${USER}/memories/shared/other`;
+        const entry = (root: string) => ({
+          content: 'MEMORY\ntopic: restored\n',
+          path: 'durable/projects/demo/restored.md',
+          unpushed: true,
+          uri: `${root}/durable/projects/demo/restored.md`,
+        });
+        // The write of share other has sequence 1 on the lost volume, whose operation IDs had no epoch.
+        const parts = [
+          {entries: [entry(ROOT)], name: 'share/docs'},
+          {entries: [{...entry(otherRoot), sequence: 1}], name: 'share/other'},
+        ];
+        const manifestParts = [];
+        for (const part of parts) {
+          const archive = encodeSnapshotArchive(part.entries);
+          const hash = sha256HexSync(archive);
+          yield* home.objectStore.put(snapshotPartKey(hash), archive);
+          manifestParts.push({hash, name: part.name, size: archive.length});
+        }
+        yield* home.objectStore.put(
+          snapshotKey(1),
+          new TextEncoder().encode(JSON.stringify({createdAt: 0, format: 1, parts: manifestParts, sequence: 1})),
+        );
+        // The first restore of share docs cannot read Git, so it waits and retries.
+        let logFailures = 1;
+        const git = makeScriptedShareGit(
+          () => Effect.succeed(gitResult()),
+          call => {
+            if (call.args[0] !== 'log' || logFailures === 0) return undefined;
+            logFailures -= 1;
+            return Effect.succeed(gitResult('', 128, 'fatal: cannot read the log'));
+          },
+        );
+        const role = yield* startScriptedWriterRole(home, {git: git.runner});
+        const recoveryFile = path.join(home.home, ...TEAM_MEMORY_RECOVERY_PATH);
+        const durablesInFile = Effect.map(fs.readFileString(recoveryFile), text => JSON.parse(text).durables.length);
+        yield* untilTrue('the first restore try', () => logFailures === 0);
+        expect(role.recovery.pendingCount()).toBe(2);
+        expect(structured(yield* role.writer.writeStatus('tm-1'))).toMatchObject({state: 'pending'});
+        const http = yield* makeTeamMemoryFixture({pendingRestores: role.recovery.pendingCount, shares: ['docs']});
+        expect(JSON.parse((yield* http.request({path: '/healthz/shares'})).body)).toMatchObject({pendingRestores: 2});
+
+        // The recovery file cannot be replaced while the restore settles share docs; the restore keeps retrying.
+        yield* fs.remove(recoveryFile);
+        yield* fs.makeDirectory(path.join(recoveryFile, 'blocked'), {recursive: true});
+        // The retry waits on the test clock; the clock moves until the step happened, however late the fiber sleeps.
+        const advanceUntil = (what: string, check: Effect.Effect<boolean>) =>
+          untilTrue(what, () => Effect.andThen(TestClock.adjust(Duration.seconds(5)), check));
+        yield* advanceUntil(
+          'the settled restore of share docs',
+          Effect.sync(() => role.recovery.pendingCount() === 1),
+        );
+        yield* settleFibers;
+        yield* fs.remove(recoveryFile, {recursive: true});
+        yield* advanceUntil(
+          'the recovery file',
+          Effect.map(
+            Effect.orElseSucceed(durablesInFile, () => 0),
+            count => count === 1,
+          ),
+        );
+
+        // Share other left the config: its memory is given up and kept for the operator.
+        yield* role.onboarding.retainRefreshes(new Set(['docs']));
+        expect(role.recovery.pendingCount()).toBe(0);
+        expect(yield* fs.exists(recoveryFile)).toBe(false);
+        // The given-up write is lost, never settled.
+        expect(structured(yield* role.writer.writeStatus('tm-1'))).toMatchObject({state: 'lost'});
+        const dropped = yield* fs.readFileString(
+          path.join(home.home, 'threadnote', 'team-memory', 'recovery-dropped.json'),
+        );
+        expect(JSON.parse(dropped)).toMatchObject([{share: 'other', uri: entry(otherRoot).uri}]);
+        expect(JSON.parse((yield* http.request({path: '/healthz/shares'})).body)).toMatchObject({pendingRestores: 0});
+      }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.live(
+    'the daily handoff cleanup journals its archive and delete, and a restored volume does not bring a removed handoff back',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const store = yield* ResourceStore;
+        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-recovery-cleanup-'});
+        const remote = yield* makeBareShareRemote(root, SHARE, SEED);
+        const objectStore = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
+        const handoffs = `threadnote://user/${USER}/memories/handoffs`;
+        const dated = (status: 'active' | 'archived', topic: string, days: number, body: string) =>
+          `MEMORY\nkind: handoff\nstatus: ${status}\nproject: ${PROJECT}\ntopic: ${topic}\nsource_agent_client: cursor\ntimestamp: ${new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()}\n\n${body}\n`;
+        const blocked = `${handoffs}/active/${PROJECT}/blocked-branch.md`;
+        const expired = `${handoffs}/archived/${PROJECT}/threadnote-expired.md`;
+        const kept = `${handoffs}/active/${PROJECT}/kept-branch.md`;
+
+        const archive = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const first = yield* startWriter(root, 'volume-1', remote, objectStore, (yield* makeControlledGit).runner);
+            const location = {account: 'local', home: first.home, user: USER};
+            yield* store.write(location, blocked, dated('active', 'blocked-branch', 46, 'blockers: waiting for QA'), {
+              mode: 'upsert',
+            });
+            yield* store.write(location, expired, dated('archived', 'expired', 31, 'task: done'), {mode: 'upsert'});
+            yield* store.write(location, kept, dated('active', 'kept-branch', 1, 'task: still going'), {
+              mode: 'upsert',
+            });
+            // The snapshot holds all three handoffs; the cleanup comes after it, in the change feed only.
+            yield* first.role.snapshots.publish;
+            const result = yield* runTeamMemoryHandoffCleanup(
+              {account: 'local', agentContextHome: first.home, user: USER},
+              first.role.writer,
+            );
+            expect(result).toEqual({archived: [blocked], deleted: [expired]});
+            yield* uploadedThrough(first.role, first.role.writer.journal.lastSequence());
+            const records = yield* feedRecords(objectStore);
+            const changes = EffectArray.flatMap(records, record =>
+              record.kind === 'handoff' ? EffectArray.map(record.changes, change => [change.uri, change.op]) : [],
+            );
+            expect(changes).toContainEqual([blocked, 'delete']);
+            expect(changes).toContainEqual([expired, 'delete']);
+            const upserts = EffectArray.filter(changes, ([uri, op]) => op === 'upsert' && uri !== kept);
+            expect(upserts).toHaveLength(1);
+            return String(upserts[0]?.[0]);
+          }),
+        );
+        expect(archive).toContain(`/handoffs/archived/${PROJECT}/`);
+
+        const second = yield* startWriter(root, 'volume-2', remote, objectStore, (yield* makeControlledGit).runner);
+        const location = {account: 'local', home: second.home, user: USER};
+        const read = (uri: string) => Effect.map(store.read(location, uri).pipe(Effect.option), Option.getOrUndefined);
+        expect(yield* read(blocked)).toBeUndefined();
+        expect(yield* read(expired)).toBeUndefined();
+        expect(yield* read(archive)).toContain('blockers: waiting for QA');
+        expect(yield* read(kept)).toContain('task: still going');
+        // Any caller reads a restored handoff by URI.
+        expect(yield* second.read(kept)).toContain('task: still going');
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    240_000,
+  );
+
+  effectIt.effect(
+    'a remote feed record with the content of an unpushed restored write keeps that write restorable',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* makeWriterRoleHome(USER);
+        const relativePath = 'durable/projects/demo/restored.md';
+        const content = 'MEMORY\ntopic: restored\n';
+        const archive = encodeSnapshotArchive([
+          {content, path: relativePath, sequence: 1, unpushed: true, uri: `${ROOT}/${relativePath}`},
+        ]);
+        const hash = sha256HexSync(archive);
+        yield* home.objectStore.put(snapshotPartKey(hash), archive);
+        yield* home.objectStore.put(
+          snapshotKey(1),
+          new TextEncoder().encode(
+            JSON.stringify({
+              createdAt: 0,
+              format: 1,
+              parts: [{hash, name: 'share/docs', size: archive.length}],
+              sequence: 1,
+            }),
+          ),
+        );
+        // The writer lost its own store-follow marker and journaled the restored file as a remote change.
+        yield* home.objectStore.put(
+          changeFeedKey(2),
+          new TextEncoder().encode(
+            JSON.stringify({
+              at: 0,
+              changes: [
+                {body: content, op: 'upsert', path: relativePath, share: 'docs', uri: `${ROOT}/${relativePath}`},
+              ],
+              format: 1,
+              kind: 'remote',
+              sequence: 2,
+            }),
+          ),
+        );
+        // Git cannot read the log, so the restore waits and the recovery file keeps the entry.
+        const git = makeScriptedShareGit(
+          () => Effect.succeed(gitResult()),
+          call => (call.args[0] === 'log' ? Effect.succeed(gitResult('', 128, 'fatal: no log')) : undefined),
+        );
+        const role = yield* startScriptedWriterRole(home, {git: git.runner});
+        expect(role.recovery.pendingSequence(1)).toBe(true);
+        const file = JSON.parse(yield* fs.readFileString(path.join(home.home, ...TEAM_MEMORY_RECOVERY_PATH)));
+        expect(file.durables).toMatchObject([{path: relativePath, sequence: 1}]);
+      }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

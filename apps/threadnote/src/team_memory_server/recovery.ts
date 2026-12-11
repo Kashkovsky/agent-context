@@ -6,6 +6,7 @@ import {
   Path,
   Predicate,
   Queue,
+  Schedule,
   Schema,
   Semaphore,
   String as EffectString,
@@ -14,6 +15,11 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {cursorCloudMemoryRoot} from '../cursor/cloud.js';
 import {foldChangeFeedAfter, makeTeamMemoryChangeFeed, type TeamMemoryChangeFeedRecord} from './change_feed.js';
+import {
+  runTeamMemoryHandoffCleanup,
+  TEAM_MEMORY_HANDOFF_CLEANUP_INTERVAL_MILLISECONDS,
+  TEAM_MEMORY_HANDOFF_CLEANUP_START_DELAY_MILLISECONDS,
+} from './handoff_cleanup.js';
 import {catchLogged, OWNED_MEMORY_PATH, writeJsonFileDurably} from './lane.js';
 import type {TeamMemoryMetrics} from './metrics.js';
 import type {TeamMemoryObjectStore} from './object_store.js';
@@ -42,7 +48,7 @@ export const TEAM_MEMORY_RECOVERY_PATH = ['threadnote', 'team-memory', 'recovery
  * The restored durable memories that recovery gave up because their share left the config, kept for the operator.
  * Each drop adds its entries.
  */
-export const TEAM_MEMORY_RECOVERY_DROPPED_PATH = ['threadnote', 'team-memory', 'recovery-dropped.json'] as const;
+const TEAM_MEMORY_RECOVERY_DROPPED_PATH = ['threadnote', 'team-memory', 'recovery-dropped.json'] as const;
 
 /** The replay keeps at most this many recent versions of one memory; the newest one that Git has is the base. */
 const MAX_RESTORED_VERSIONS = 20;
@@ -112,11 +118,11 @@ const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
 
   const persistLock = yield* Semaphore.make(1);
   /**
-   * Writes the restored memories that still wait (`durables`) to the recovery file. Shares restore in their own
-   * fibers; one write runs at a time, and each writes the list as it is when the write starts, so a slower write
-   * never puts back an entry that another one removed.
+   * Writes the restored memories that still wait (`durables`) to the recovery file, with the floor and the epoch of
+   * the recovery. Shares restore in their own fibers; one write runs at a time, and each writes the list as it is when
+   * the write starts, so a slower write never puts back an entry that another one removed.
    */
-  const persist = (base: RecoveryState) =>
+  const persist = (recovery: Pick<RecoveryState, 'floor' | 'previousEpoch'>) =>
     Semaphore.withPermits(
       persistLock,
       1,
@@ -124,7 +130,11 @@ const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
       Effect.suspend(() =>
         durables.length === 0
           ? fs.remove(recoveryFile, {force: true})
-          : writeJsonFileDurably(fs, path.dirname(recoveryFile), recoveryFile, {...base, durables}),
+          : writeJsonFileDurably(fs, path.dirname(recoveryFile), recoveryFile, {
+              durables,
+              floor: recovery.floor,
+              ...(recovery.previousEpoch === undefined ? {} : {previousEpoch: recovery.previousEpoch}),
+            }),
       ),
     );
 
@@ -140,8 +150,16 @@ const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
     sequence: number | undefined,
   ) => {
     const entry = replay.durables.get(change.uri) ?? {path: change.path, restore, share: change.share, versions: []};
+    // A `remote` version with the content of the restore-eligible version before it is that write seen again, for
+    // example an unpushed restored file that a store follow journaled as remote after the writer lost its `own`
+    // marker: it keeps the restore and the sequence of the write.
+    const sameWrite = !restore && entry.restore && body !== null && body === entry.versions.at(-1);
     entry.versions.push(body);
     if (entry.versions.length > MAX_RESTORED_VERSIONS) entry.versions.shift();
+    if (sameWrite) {
+      replay.durables.set(change.uri, entry);
+      return;
+    }
     entry.restore = restore;
     if (sequence === undefined) delete entry.sequence;
     else entry.sequence = sequence;
@@ -298,6 +316,14 @@ const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
   }
   const restored = state;
   let durables: readonly RestoredDurableEntry[] = state?.durables ?? [];
+  const droppedFile = path.join(home, ...TEAM_MEMORY_RECOVERY_DROPPED_PATH);
+  const readDropped = Effect.map(fs.readFileString(droppedFile).pipe(Effect.option), text =>
+    Option.getOrElse(Option.flatMap(text, decodeDroppedFile), () => [] as readonly RestoredDurableEntry[]),
+  );
+  /** The writes of the lost volume that recovery gave up; their status is `lost`. */
+  const droppedSequences = new Set(
+    EffectArray.flatMap(yield* readDropped, entry => (entry.sequence === undefined ? [] : [entry.sequence])),
+  );
   /** Shares whose restore fiber runs; a second onboarding of one of them starts no second fiber. */
   const restoring = new Set<string>();
 
@@ -366,12 +392,8 @@ const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
       if (restored === undefined) return;
       const dropped = EffectArray.filter(durables, entry => !configured.has(entry.share));
       if (dropped.length === 0) return;
-      const droppedFile = path.join(home, ...TEAM_MEMORY_RECOVERY_DROPPED_PATH);
-      const earlier = Option.getOrElse(
-        Option.flatMap(yield* fs.readFileString(droppedFile).pipe(Effect.option), decodeDroppedFile),
-        () => [] as readonly RestoredDurableEntry[],
-      );
-      yield* writeJsonFileDurably(fs, path.dirname(droppedFile), droppedFile, [...earlier, ...dropped]);
+      yield* writeJsonFileDurably(fs, path.dirname(droppedFile), droppedFile, [...(yield* readDropped), ...dropped]);
+      for (const entry of dropped) if (entry.sequence !== undefined) droppedSequences.add(entry.sequence);
       durables = EffectArray.filter(durables, entry => configured.has(entry.share));
       yield* persist(restored);
       yield* Effect.logError(
@@ -384,8 +406,8 @@ const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
 
   return {
     dropUnconfigured,
-    /** True while restored durable memories wait for a share. */
-    pending: () => durables.length > 0,
+    /** True when recovery gave up this write of the lost volume because its share left the config. */
+    droppedSequence: (sequence: number) => droppedSequences.has(sequence),
     /** The number of restored durable memories that wait for their share. */
     pendingCount: () => durables.length,
     /** True while the write of the lost volume with this sequence waits to be restored. */
@@ -421,7 +443,12 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
   const runtime = options.runtime;
   const tuning = options.tuning ?? {};
   const recovery = yield* restoreTeamMemoryVolume(runtime, options.objectStore);
-  const writer = yield* makeTeamMemoryWriter({...options, restoredPending: recovery.pendingSequence, shares: []});
+  const writer = yield* makeTeamMemoryWriter({
+    ...options,
+    restoredDropped: recovery.droppedSequence,
+    restoredPending: recovery.pendingSequence,
+    shares: [],
+  });
   const location = {account: runtime.account, home: runtime.agentContextHome, user: runtime.user};
   const scope = yield* Effect.scope;
   const services = yield* Effect.context<Effect.Services<ReturnType<typeof collectTeamMemorySnapshotParts>>>();
@@ -476,7 +503,7 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
     flush: feed.flush,
     objectStore: options.objectStore,
     onResult: options.metrics.snapshotPublish,
-    paused: recovery.pending,
+    paused: () => recovery.pendingCount() > 0,
     uploads,
     ...(epoch === undefined ? {} : {epoch}),
     ...(tuning.snapshotIntervalMilliseconds === undefined
@@ -489,7 +516,7 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
   const addShare = (share: {readonly id: string; readonly worktree: string}) =>
     Effect.gen(function* () {
       yield* writer.addShare(share);
-      if (recovery.pending() && writer.hasShare(share.id))
+      if (recovery.pendingCount() > 0 && writer.hasShare(share.id))
         yield* Effect.forkIn(
           recovery
             .restoreShare(writer, share.id)
@@ -498,6 +525,20 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
         );
     });
   for (const share of options.shares ?? []) yield* addShare(share);
+  // The daily handoff cleanup, first a minute after the start and then once a day. It changes only handoffs on this
+  // volume, through the journal and the change feed.
+  yield* Effect.forkIn(
+    Effect.andThen(
+      Effect.sleep(TEAM_MEMORY_HANDOFF_CLEANUP_START_DELAY_MILLISECONDS),
+      Effect.repeat(
+        runTeamMemoryHandoffCleanup(runtime, writer).pipe(
+          catchLogged('Team memory handoff cleanup failed.', undefined),
+        ),
+        Schedule.spaced(TEAM_MEMORY_HANDOFF_CLEANUP_INTERVAL_MILLISECONDS),
+      ),
+    ),
+    scope,
+  );
 
   return {
     feed,

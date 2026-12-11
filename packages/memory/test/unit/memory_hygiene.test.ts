@@ -13,6 +13,7 @@ import {
   recallHygieneNudges,
   formatReferencedContextPointers,
   referencedUrisFromRecords,
+  serverHandoffCleanupAction,
 } from '@threadnote/memory/hygiene';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
@@ -647,6 +648,42 @@ describe('buildCompactPlan', () => {
       }),
       {numRuns: 50},
     );
+  });
+});
+
+describe('serverHandoffCleanupAction', () => {
+  const now = new Date('2026-12-01T00:00:00.000Z');
+  const daysAgo = (days: number) => new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
+  const handoff = (days: number, body: string, status: 'active' | 'archived' = 'active') =>
+    record({
+      body,
+      metadata: {status, timestamp: daysAgo(days)},
+      uri: `threadnote://user/me/memories/handoffs/${status}/mobile-native/mobile-auth.md`,
+    });
+
+  it('archives a pending or blocked handoff at 45 days, where the laptop only asks for a review', () => {
+    const blocked = 'task: release\nblockers: waiting for the store review';
+    expect(serverHandoffCleanupAction(handoff(44, blocked), now)).toBeUndefined();
+    expect(serverHandoffCleanupAction(handoff(45, blocked), now)).toMatchObject({action: 'archive'});
+    expect(buildCompactPlan([handoff(45, blocked)], {now, project: 'mobile-native'}).archives).toEqual([]);
+  });
+
+  it('applies the laptop rules to other active handoffs', () => {
+    expect(serverHandoffCleanupAction(handoff(30, 'task: keep going'), now)).toMatchObject({action: 'archive'});
+    expect(serverHandoffCleanupAction(handoff(29, 'task: keep going'), now)).toBeUndefined();
+    expect(serverHandoffCleanupAction(handoff(7, 'status: done\nnext_step: none'), now)).toMatchObject({
+      action: 'archive',
+    });
+  });
+
+  it('deletes a handoff 30 days after its archive and never acts on a durable memory', () => {
+    expect(serverHandoffCleanupAction(handoff(30, 'task: x', 'archived'), now)).toMatchObject({action: 'delete'});
+    expect(serverHandoffCleanupAction(handoff(29, 'task: x', 'archived'), now)).toBeUndefined();
+    const durable = record({
+      metadata: {kind: 'durable', timestamp: daysAgo(400)},
+      uri: 'threadnote://user/me/memories/durable/projects/mobile-native/mobile-auth.md',
+    });
+    expect(serverHandoffCleanupAction(durable, now)).toBeUndefined();
   });
 });
 

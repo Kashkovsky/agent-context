@@ -13,6 +13,10 @@ import {
 } from 'effect';
 import {memoryRecordCallerContentHash} from '@threadnote/memory/content-hash';
 import {parseMemoryDocument} from '@threadnote/memory/document';
+import {
+  type DerivedIndexRefreshOutcome,
+  refreshRecallDerivedIndexesAfterCanonicalMutation,
+} from '@threadnote/recall/mcp/refresh';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {
   makeShareWriteLocks,
@@ -54,6 +58,7 @@ import {
   type PushBackoff,
   type PushBackoffSleep,
 } from './push_lane.js';
+import {makeTeamMemoryReadConsistency} from './read_consistency.js';
 import {makeLane, makeLaneReconciler, pendingCommit, type TeamMemoryRetryFailureCause, wakeLane} from './reconcile.js';
 import {makeShareRefreshQueue} from './refresh_queue.js';
 import {routeDurableWrite, shareProjects, type DurableWriteRouteInput} from './routing.js';
@@ -125,6 +130,13 @@ export interface TeamMemoryWriterOptions {
   readonly refreshDebounceMilliseconds?: number;
   /** True when volume recovery still waits to bring this write of the lost volume into Git. */
   readonly restoredPending?: (sequence: number) => boolean;
+  /** True when volume recovery gave up this restored write of the lost volume because its share left the config. */
+  readonly restoredDropped?: (sequence: number) => boolean;
+  /**
+   * The recall index update after a server write. Production refreshes the derived recall indexes for the changed
+   * URIs; tests can control it.
+   */
+  readonly indexUpdate?: (uris: readonly string[]) => Effect.Effect<DerivedIndexRefreshOutcome>;
 }
 
 export interface TeamMemoryShareStatus {
@@ -237,6 +249,32 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
   });
   const locks = makeShareWriteLocks();
   const lanes = new Map<string, Lane>();
+  const readConsistency = makeTeamMemoryReadConsistency({lastSequence: () => journal.lastSequence()});
+  const indexUpdate =
+    options.indexUpdate ??
+    ((uris: readonly string[]) =>
+      refreshRecallDerivedIndexesAfterCanonicalMutation(options.runtime, uris).pipe(Effect.provideContext(services)));
+
+  /**
+   * The index update of one journaled batch, after its store change and outside the share lock. Server writes defer
+   * their own refresh to it, so the read consistency tracker knows when recall includes the batch. A blocked update
+   * adds the same warning as a laptop write; the write itself succeeded.
+   */
+  const indexAfter = (result: CallToolResult, sequence: number, uris: readonly string[]) =>
+    Effect.map(readConsistency.track(sequence, indexUpdate(uris)), (outcome): CallToolResult => {
+      if (outcome?.state !== 'blocked') return result;
+      return {
+        ...result,
+        content: [
+          ...result.content,
+          {
+            type: 'text' as const,
+            text: `Memory committed at ${uris[0] ?? 'the server'}; lexical recall is pending. Run threadnote repair. Read the existing record instead of creating it again.`,
+          },
+        ],
+        structuredContent: {...structuredOf(result), recallReadiness: 'lexical-pending'},
+      };
+    });
   const scope = yield* Effect.scope;
 
   const healthOf = (lane: Lane, now: number) =>
@@ -578,38 +616,50 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       );
       // After the share lock: the store copy of a file that Git replaced follows Git.
       yield* reconciler.refreshStore(lane, call.refresh);
-      return yield* receipt(lane, call, expectedContentHash, result);
+      const answer = yield* receipt(lane, call, expectedContentHash, result);
+      const memoryUri = structuredOf(answer).memoryUri;
+      return answer.isError === true || call.record === undefined || typeof memoryUri !== 'string'
+        ? answer
+        : yield* indexAfter(answer, call.record.sequence, [memoryUri]);
     });
 
   /**
    * Journals a server handoff. It stays on the writer volume and is never committed to Git. A retry of the same
-   * handoff content returns the sequence of the first write.
+   * handoff content returns the sequence of the first write. When the write replaced another handoff, for example an
+   * archive that removes the active one, both URIs are one batch, the replaced one first, so the change feed deletes
+   * it and volume recovery never brings it back. The index update follows the journal append.
    */
-  const journalHandoff = (result: CallToolResult) =>
+  const journalHandoff = (result: CallToolResult, replacedUri?: string) =>
     Effect.gen(function* () {
       if (result.isError === true) return withFailureCode(result, 'write-rejected');
       const structured = structuredOf(result);
-      if (typeof structured.memoryUri !== 'string') return result;
+      const memoryUri = structured.memoryUri;
+      if (typeof memoryUri !== 'string') return result;
       const digest = typeof structured.contentHash === 'string' ? structured.contentHash : undefined;
-      const last = journal.lastWriteForUri(structured.memoryUri);
-      const record =
+      const last = journal.lastWriteForUri(memoryUri);
+      const replaced = replacedUri === undefined || replacedUri === memoryUri ? [] : [replacedUri];
+      const records =
         digest !== undefined && last?.kind === 'handoff' && last.digest === digest
-          ? last
-          : yield* journal.append({
-              committed: false,
-              kind: 'handoff',
-              uri: structured.memoryUri,
-              ...(digest === undefined ? {} : {digest}),
-            });
-      const operationId = journal.operationId(record.sequence);
-      return {
-        ...result,
-        content: [
-          ...result.content,
-          {type: 'text' as const, text: `Receipt: handoff sequence ${record.sequence}, operationId ${operationId}.`},
-        ],
-        structuredContent: {...structured, operationId, pushState: 'local', sequence: record.sequence},
-      } satisfies CallToolResult;
+          ? [last]
+          : yield* journal.appendMany([
+              ...EffectArray.map(replaced, uri => ({committed: false, kind: 'handoff' as const, uri})),
+              {committed: false, kind: 'handoff' as const, uri: memoryUri, ...(digest === undefined ? {} : {digest})},
+            ]);
+      const sequence = records[0]?.sequence;
+      if (sequence === undefined) return result;
+      const operationId = journal.operationId(sequence);
+      return yield* indexAfter(
+        {
+          ...result,
+          content: [
+            ...result.content,
+            {type: 'text' as const, text: `Receipt: handoff sequence ${sequence}, operationId ${operationId}.`},
+          ],
+          structuredContent: {...structured, operationId, pushState: 'local', sequence},
+        },
+        sequence,
+        [memoryUri, ...replaced],
+      );
     }).pipe(
       Effect.orElseSucceed(() =>
         teamMemoryWriteFailure(
@@ -640,7 +690,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
     }).pipe(Effect.provideContext(services));
 
   const statusText: Readonly<Record<TeamMemoryOperationState, string>> = {
-    lost: 'The writer volume was lost before this write reached the change feed, so the server could not restore it. If it was pushed before the loss, Git has it. Read the memory, and write it again when it is missing.',
+    lost: 'The writer volume was lost, and the server could not restore this write: it never reached the change feed, or its share left the server config. If it was pushed before the loss, Git has it. Read the memory, and write it again when it is missing.',
     conflict:
       'A newer change to the same memory reached Git first. Git and the server now hold that version; the operator can recover yours from the share conflicts. Read the memory, merge, and write again with its contentHash.',
     pending: 'The write is durable on the server and waits for its push. Do not resubmit it.',
@@ -659,7 +709,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
 
   /**
    * The state of a write of the volume that the last recovery replaced. A sequence above the recovery floor never
-   * reached the feed and is `lost`; one at or below it was restored, so it is `conflict` when recovery kept it as a
+   * reached the feed and is `lost`, as is a restored write that recovery gave up because its share left the config; one at or below it was restored, so it is `conflict` when recovery kept it as a
    * share conflict, `pending` while recovery still waits to bring it into Git, and `settled` otherwise. A write of an
    * older volume is unknown.
    */
@@ -667,7 +717,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
     const recovered = journal.recovered();
     if (recovered === undefined || epoch !== recovered.previousEpoch) return unknownOperation(operationId);
     const state: TeamMemoryOperationState =
-      sequence > recovered.floor
+      sequence > recovered.floor || options.restoredDropped?.(sequence) === true
         ? 'lost'
         : journal.isRestoredConflict(sequence)
           ? 'conflict'
@@ -940,13 +990,9 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
           ),
         )
         .pipe(
-          // Also after a failed commit. A store that did not follow keeps the marker: writes stay refused, and the push
-          // lane or the next start completes it.
-          Effect.ensuring(
-            Effect.suspend(() =>
-              lane.storeSync?.own === true ? Effect.asVoid(reconciler.storeFollowsGit(lane)) : Effect.void,
-            ),
-          ),
+          // Also after a failed commit; without a marker it does nothing. A store that did not follow keeps the marker:
+          // writes stay refused, and the push lane or the next start completes it.
+          Effect.ensuring(Effect.asVoid(reconciler.storeFollowsGit(lane))),
         );
       return outcome;
     });
@@ -1074,6 +1120,20 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
     hasShare: (share: string) => lanes.has(share),
     journal,
     journalHandoff,
+    /**
+     * Journals one handoff change of the server itself, such as a cleanup step, as one batch, then updates the index.
+     * The store change comes first, so the change feed reads it.
+     */
+    journalHandoffChanges: (uris: EffectArray.NonEmptyReadonlyArray<string>) =>
+      Effect.gen(function* () {
+        const records = yield* journal.appendMany(
+          EffectArray.map(uris, uri => ({committed: false, kind: 'handoff' as const, uri})),
+        );
+        const sequence = records[0]?.sequence;
+        if (sequence !== undefined) yield* readConsistency.track(sequence, indexUpdate(uris));
+        return sequence;
+      }),
+    readConsistency,
     /**
      * The write lock of a share, for other share work such as the P4 refresh queue. It is the lock that durable
      * writes, the rebase and the push snapshot take; `undefined` when the writer does not serve the share. It is not
