@@ -13,7 +13,11 @@ import {
   type NavigationProofEdge,
   type NavigationProofSymbol,
 } from '@threadnote/graph/navigation_facts';
-import type {TaskDiscoveryBudget} from '@threadnote/graph/query/task_discovery';
+import {
+  repositoryIdentityWords,
+  taskSearchQuery,
+  type TaskDiscoveryBudget,
+} from '@threadnote/graph/query/task_discovery';
 import type {
   CodeGraphEdge,
   CodeGraphQueryNode,
@@ -248,6 +252,8 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     remainingEdges: NAVIGATION_INPUT_LIMITS.links,
     deadline,
   };
+  const namedSeedIds =
+    anchoredResult === undefined && paths.length === 0 ? yield* readNamedSeeds(request, status, ready) : [];
   const answer = yield* retrieveTaskNavigationAnswer({
     databasePath: status.databasePath,
     observation,
@@ -259,6 +265,7 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     maximumEstimatedTokens: request.maximumEstimatedTokens,
     ...(anchoredResult === undefined ? {} : {anchoredResult, anchorIds: nodeIds}),
     ...(anchoredResult === undefined && paths.length > 0 ? {paths} : {}),
+    ...(namedSeedIds.length > 0 ? {namedSeedIds} : {}),
   });
   const result = anchoredResult ?? answer.discovery!.result;
   const {input, proofLocators} = answer.structural;
@@ -289,6 +296,32 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     },
     anchors: semanticAnchors(input, result),
   } satisfies NavigationReadResultV1;
+});
+
+/** Named symbol seeds that one navigate read asks for: half of the 8 seeds that discovery admits at depth 1. */
+const NAMED_SEED_LIMIT = 4;
+
+/**
+ * The brief's ranked symbol search for the task: symbol names, qualified names and file stems, best first. Navigate
+ * seeds task discovery with these ids, so both modes start from the same named code. The read is lexical only and
+ * uses the leased ready snapshot, so it does no semantic search. A failed read gives no seeds; co-occurrence
+ * discovery still runs.
+ */
+const readNamedSeeds = Effect.fn('navigation.readNamedSeeds')(function* (
+  request: NavigationReadRequestV1,
+  status: CodeGraphStatus,
+  ready: NonNullable<CodeGraphStatus['readySnapshot']>,
+) {
+  const store = yield* CodeGraphStore;
+  const nodes = yield* store
+    .searchSymbols(
+      status.databasePath,
+      ready.id,
+      taskSearchQuery(EffectString.slice(0, 4_096)(request.task), repositoryIdentityWords(status.identity)),
+      NAMED_SEED_LIMIT,
+    )
+    .pipe(Effect.option);
+  return Option.isNone(nodes) ? [] : EffectArray.map(nodes.value, node => node.id);
 });
 
 /** Read each anchor's neighbourhood. Every anchor node is kept; neighbours fill the remaining limits. */
