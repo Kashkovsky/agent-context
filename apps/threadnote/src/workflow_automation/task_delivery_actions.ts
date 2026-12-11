@@ -246,6 +246,8 @@ export const runNativeTaskPrDelivery = (
     let deliveryHead = proof.head;
     let deliveredTree = proof.tree;
     let deliveredSnapshot = snapshots[0].snapshot;
+    // A first merged receipt can bind a later validated head that adds only base changes to the frozen PR head.
+    let expectedPrHead = proof.delivery?.pr?.headSha;
     // A merged PR head is frozen, so its first receipt binds the reviewed source that head carries, not live source.
     const firstMerge = !proof.delivery && request.pr.state === 'merged';
     if (firstMerge) {
@@ -259,6 +261,7 @@ export const runNativeTaskPrDelivery = (
       deliveryHead = merged.head;
       deliveredTree = merged.tree;
       deliveredSnapshot = merged.snapshot;
+      expectedPrHead = merged.prHead;
     } else if (!proof.delivery) {
       const sourceReady = unwrapCycle(
         yield* inCheckout(
@@ -280,7 +283,7 @@ export const runNativeTaskPrDelivery = (
         );
       deliveryHead = sourceReady.head;
     }
-    if (request.pr.headSha !== deliveryHead)
+    if (request.pr.headSha !== (expectedPrHead ?? deliveryHead))
       return yield* fail('pr-source-mismatch', 'The supplied PR head must match the validated phase head.');
     const supplied = {
       phaseId: ref.phaseId,
@@ -294,7 +297,7 @@ export const runNativeTaskPrDelivery = (
     };
     const providerIdentity = proof.delivery
       ? proof.delivery.providerIdentity
-      : yield* verifyNativeCyclePrDeliveryIdentity(checkout, supplied);
+      : yield* verifyNativeCyclePrDeliveryIdentity(checkout, {...supplied, headSha: request.pr.headSha});
     const receipt = yield* Schema.decodeEffect(NativeCycleDeliverySchema, {onExcessProperty: 'error'})({
       ...(userAuthority ? {userAuthority} : {}),
       ...(providerIdentity ? {providerIdentity} : {}),
@@ -346,10 +349,7 @@ export const runNativeTaskPrDelivery = (
     }
     if (ref.kind === 'delivery')
       return yield* fail('stale-delivery-ref', 'This delivery reference has no matching canonical receipt.');
-    // The live task card judges current source against the live base, which a merged PR no longer follows.
-    const task = firstMerge
-      ? {status: 'ready', next: nextNativeCycle(state)}
-      : yield* readNativeTaskView(config, {runId: request.runId, callerCwd: checkout, role: 'delivery'});
+    const task = yield* readNativeTaskView(config, {runId: request.runId, callerCwd: checkout, role: 'delivery'});
     if (task.status !== 'ready' || task.next.action !== 'deliver' || task.next.phaseId !== ref.phaseId)
       return yield* fail('task-not-ready', 'Follow the current delivery task card before publishing this phase.');
     const deliveryRef = encodeNativeTaskActionRef({

@@ -259,6 +259,15 @@ export const NativeCycleDeliverySchema = Schema.Struct({
 export type NativeCycleDelivery = typeof NativeCycleDeliverySchema.Type;
 const deliverySchema = NativeCycleDeliverySchema;
 
+/**
+ * A PR receipt binds its head, except that a first receipt of an already merged PR can bind a later validated head
+ * whose provider-verified merge source is the frozen PR head.
+ */
+function prHeadMatches(d: typeof deliverySchema.Type): boolean {
+  return (
+    d.pr?.headSha === d.headSha || (d.pr?.state === 'merged' && !d.watch && d.mergedSource?.headSha === d.pr.headSha)
+  );
+}
 function matchesPRBase(base: string, pr: typeof prSchema.Type): boolean {
   const proof = pr.baseRefBinding;
   return proof
@@ -541,7 +550,7 @@ export function decodeNativeCycleState(value: unknown): NativeCycleState {
         )
       )
         err('PR delivery lacks commit evidence.');
-      if (!pr || !/^https:\/\//u.test(pr.url) || pr.headSha !== r.delivery.headSha || !matchesPRBase(p.baseBranch, pr))
+      if (!pr || !/^https:\/\//u.test(pr.url) || !prHeadMatches(r.delivery) || !matchesPRBase(p.baseBranch, pr))
         err('PR receipt does not match plan metadata.');
       if (
         pr.state === 'open' &&
@@ -880,7 +889,7 @@ export function recordNativeCycleDelivery(value: NativeCycleState, idValue: stri
       )
     )
       err('PR delivery requires verified commit evidence.');
-    if (!pr || !/^https:\/\//u.test(pr.url) || pr.headSha !== d.headSha || !matchesPRBase(p.baseBranch, pr))
+    if (!pr || !/^https:\/\//u.test(pr.url) || !prHeadMatches(d) || !matchesPRBase(p.baseBranch, pr))
       err('PR receipt does not match delivery metadata.');
     if (pr.state === 'open') {
       const w = d.watch;
@@ -900,7 +909,7 @@ export function recordNativeCycleDelivery(value: NativeCycleState, idValue: stri
       if (d.mergedSource && prior && (prior.pr?.state !== 'open' || canonical(prior.watch) !== canonical(d.watch)))
         err('Provider-verified merge must preserve the published PR watch receipt.');
       // A first receipt of an already merged PR has no watch, and its provider head is the delivered head.
-      if (d.mergedSource && !prior && (r.status !== 'validated' || d.watch || d.mergedSource.headSha !== d.headSha))
+      if (d.mergedSource && !prior && (r.status !== 'validated' || d.watch || d.mergedSource.headSha !== pr.headSha))
         err('A first merged PR receipt must bind the exact validated head without a watch.');
       if (d.watch && (d.watch.prUrl !== pr.url || (d.watch.state !== 'terminal' && !d.mergedSource)))
         err('Merged PR watch evidence does not match the receipt.');

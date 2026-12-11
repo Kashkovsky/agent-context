@@ -5773,14 +5773,14 @@ describe('first delivery of an already merged PR', () => {
   type Fixture = Effect.Success<ReturnType<typeof fixture>>;
   const rev = (f: Fixture, name: string) =>
     f.git(['rev-parse', name]).pipe(Effect.map(r => EffectString.trim(r.stdout)));
-  const validate = (f: Fixture, reason?: string) =>
+  const identity = (f: Fixture) => ({runId: 'native-run', callerCwd: f.repo});
+  const reviewSource = (f: Fixture, reason?: string, findings: readonly object[] = []) =>
     Effect.gen(function* () {
-      const identity = {runId: 'native-run', callerCwd: f.repo};
-      const work = object(yield* runNativeTaskAction(f.config, {command: 'work', ...identity, packet}));
+      const work = object(yield* runNativeTaskAction(f.config, {command: 'work', ...identity(f), packet}));
       const snapshot = object(
         yield* runNativeTaskAction(f.config, {
           command: 'record-snapshot',
-          ...identity,
+          ...identity(f),
           workRef: String(work.workRef),
           ...(reason ? {reason} : {}),
         }),
@@ -5789,25 +5789,53 @@ describe('first delivery of an already merged PR', () => {
       const review = object(
         yield* runNativeTaskAction(f.config, {
           command: 'record-review',
-          ...identity,
+          ...identity(f),
           snapshotRef,
-          report: reason ? {...report, mode: 'incremental'} : report,
+          report: {...report, ...(reason ? {mode: 'incremental'} : {}), findings},
         }),
       );
       expect(review.status).toBe('recorded');
-      const validation = object(
-        yield* runNativeTaskAction(f.config, {
-          command: 'record-validation',
-          ...identity,
-          snapshotRef,
-          validation: {
-            checks: [{command: 'merged PR check', result: 'passed', evidence: 'The private fixture passed.'}],
-            acceptance: [{criterion: 'one works', result: 'passed', evidence: 'The reviewed source works.'}],
-          },
-        }),
-      );
-      return String(validation.validationRef);
+      return snapshotRef;
     });
+  const recordValidation = (f: Fixture, snapshotRef: string) =>
+    runNativeTaskAction(f.config, {
+      command: 'record-validation',
+      ...identity(f),
+      snapshotRef,
+      validation: {
+        checks: [{command: 'merged PR check', result: 'passed', evidence: 'The private fixture passed.'}],
+        acceptance: [{criterion: 'one works', result: 'passed', evidence: 'The reviewed source works.'}],
+      },
+    });
+  const validate = (f: Fixture, reason?: string) =>
+    Effect.gen(function* () {
+      const snapshotRef = yield* reviewSource(f, reason);
+      return String(object(yield* recordValidation(f, snapshotRef)).validationRef);
+    });
+  const reopen = (f: Fixture) =>
+    Effect.gen(function* () {
+      yield* f.mutate('invalidate', {phaseId: 'one', reason: 'The base moved after the PR merged.'});
+      const blocked = yield* readNativeTaskView(f.config, identity(f));
+      yield* runNativeTaskAction(f.config, {
+        command: 'resume',
+        ...identity(f),
+        taskRef: String(blocked.taskRef),
+        reason: 'Integrate the merged base into the phase branch.',
+      });
+    });
+  const finding = {
+    id: 'merged-head-later-blocker',
+    file: 'source.ts',
+    line: 1,
+    body: 'A later review of the merged tree found a blocker.',
+    trigger: 'The merged source is reviewed again.',
+    impact: 'An older clean review must not answer for the merged tree.',
+    evidence: 'Private fixture finding.',
+    severity: 'important',
+    category: 'correctness',
+    confidence: 90,
+    state: 'new',
+  };
   // The PR appends a line to the reviewed file. The base then adds a header to that file and squash-merges the PR.
   const squashMerged = Effect.gen(function* () {
     const f = yield* fixture(['one'], 'pr');
@@ -5920,15 +5948,7 @@ describe('first delivery of an already merged PR', () => {
     () =>
       Effect.gen(function* () {
         const {f, head, squash} = yield* squashMerged;
-        yield* f.mutate('invalidate', {phaseId: 'one', reason: 'The base moved after the PR merged.'});
-        const blocked = yield* readNativeTaskView(f.config, {runId: 'native-run', callerCwd: f.repo});
-        yield* runNativeTaskAction(f.config, {
-          command: 'resume',
-          runId: 'native-run',
-          callerCwd: f.repo,
-          taskRef: String(blocked.taskRef),
-          reason: 'Integrate the merged base into the phase branch.',
-        });
+        yield* reopen(f);
         yield* f.git(['merge', '-q', '--no-edit', 'main']);
         const integrated = yield* rev(f, 'HEAD');
         const validationRef = yield* validate(f, 'Integrate the merged base after the PR merged.');
@@ -5947,6 +5967,102 @@ describe('first delivery of an already merged PR', () => {
           },
         });
         const replay = yield* deliver(f, String(delivered.deliveryRef), head, {head, merge: squash});
+        expect(replay).toMatchObject({status: 'delivered', replayed: true, receipt: delivered.receipt});
+      }).pipe(run),
+    windowsRealGitFixtureTimeout,
+  );
+
+  effectIt.effect(
+    'refuses a first merged delivery while the plan drifted',
+    () =>
+      Effect.gen(function* () {
+        const {f, validationRef, head, squash} = yield* squashMerged;
+        yield* f.revise({
+          phases: EffectArray.map(f.document.phases, phase => ({...phase, outcome: 'An approved later amendment.'})),
+        });
+        const before = yield* f.fs.readFileString(f.statePath());
+        expect(yield* deliver(f, validationRef, head, {head, merge: squash}).pipe(Effect.result)).toMatchObject({
+          failure: {code: 'task-not-ready'},
+        });
+        expect(yield* f.fs.readFileString(f.statePath())).toBe(before);
+      }).pipe(run),
+    windowsRealGitFixtureTimeout,
+  );
+
+  effectIt.effect(
+    'refuses a merged head whose newest review blocks, even after an older clean review',
+    () =>
+      Effect.gen(function* () {
+        const {f, head, squash} = yield* squashMerged;
+        yield* reopen(f);
+        yield* reviewSource(f, 'Review the merged head again.', [finding]);
+        yield* f.git(['merge', '-q', '--no-edit', 'main']);
+        const snapshotRef = yield* reviewSource(f, 'Integrate the merged base.', [{...finding, state: 'resolved'}]);
+        const validationRef = String(object(yield* recordValidation(f, snapshotRef)).validationRef);
+        expect(yield* deliver(f, validationRef, head, {head, merge: squash}).pipe(Effect.result)).toMatchObject({
+          failure: {code: 'merged-source-unreviewed'},
+        });
+      }).pipe(run),
+    windowsRealGitFixtureTimeout,
+  );
+
+  effectIt.effect(
+    'refuses a reopened phase whose new validation holds phase changes that the PR did not merge',
+    () =>
+      Effect.gen(function* () {
+        const {f, head, squash} = yield* squashMerged;
+        yield* reopen(f);
+        yield* f.git(['merge', '-q', '--no-edit', 'main']);
+        const source = f.path.join(f.repo, 'source.ts');
+        yield* f.fs.writeFileString(source, (yield* f.fs.readFileString(source)) + 'export const later = 1;\n');
+        yield* f.git(['commit', '-qam', 'A phase change after the merge']);
+        const validationRef = yield* validate(f, 'Integrate the merged base and continue the phase.');
+        expect(yield* deliver(f, validationRef, head, {head, merge: squash}).pipe(Effect.result)).toMatchObject({
+          failure: {code: 'merged-source-incomplete', message: expect.stringContaining('source.ts')},
+        });
+      }).pipe(run),
+    windowsRealGitFixtureTimeout,
+  );
+
+  // A merged head that was reviewed but never validated, because the base moved over a reviewed file first.
+  effectIt.effect(
+    'records a reviewed merged head through a later validated head that adds only base changes',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture(['one'], 'pr');
+        yield* f.mutate('begin-phase', {phaseId: 'one'});
+        const source = f.path.join(f.repo, 'source.ts');
+        yield* f.fs.writeFileString(source, (yield* f.fs.readFileString(source)) + 'export const pr = "merged";\n');
+        yield* f.git(['commit', '-qam', 'PR change']);
+        const merged = yield* rev(f, 'HEAD');
+        const reviewed = yield* reviewSource(f);
+        yield* advanceMain(f, (git, dir) =>
+          Effect.gen(function* () {
+            const file = f.path.join(dir, 'source.ts');
+            yield* f.fs.writeFileString(file, '// base header\n' + (yield* f.fs.readFileString(file)));
+            yield* git(['commit', '-qam', 'Base change to the reviewed file']);
+            yield* git(['cherry-pick', merged]);
+          }),
+        );
+        const squash = yield* rev(f, 'main');
+        expect(yield* recordValidation(f, reviewed).pipe(Effect.result)).toMatchObject({_tag: 'Failure'});
+        yield* f.git(['merge', '-q', '--no-edit', 'main']);
+        const later = yield* rev(f, 'HEAD');
+        const validationRef = yield* validate(f, 'Integrate the merged base.');
+        expect(
+          yield* deliver(f, validationRef, later, {head: merged, merge: squash}).pipe(Effect.result),
+        ).toMatchObject({failure: {code: 'pr-source-mismatch'}});
+        const delivered = yield* deliver(f, validationRef, merged, {head: merged, merge: squash});
+        expect(delivered).toMatchObject({
+          status: 'delivered',
+          receipt: {
+            headSha: later,
+            validatedTree: yield* rev(f, `${later}^{tree}`),
+            pr: {headSha: merged, state: 'merged'},
+            mergedSource: {headSha: merged, mergeCommit: squash},
+          },
+        });
+        const replay = yield* deliver(f, String(delivered.deliveryRef), merged, {head: merged, merge: squash});
         expect(replay).toMatchObject({status: 'delivered', replayed: true, receipt: delivered.receipt});
       }).pipe(run),
     windowsRealGitFixtureTimeout,
