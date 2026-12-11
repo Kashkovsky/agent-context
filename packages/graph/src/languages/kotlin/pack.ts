@@ -46,10 +46,10 @@ const definition: TreeSitterLanguageDefinition = {
   asset: KOTLIN_GRAMMAR,
   declarationKind: (capture, node) => {
     if (capture !== 'definition.class') return Effect.pipe(capture, EffectString.replace(/^definition\./, ''));
-    const declaration = header(node);
-    if (/\bannotation\s+class\b/.test(declaration)) return 'annotation';
-    if (/\benum\s+class\b/.test(declaration)) return 'enum';
-    if (/\binterface\b/.test(declaration)) return 'interface';
+    if (/\bannotation\b/.test(declarationModifierText(node))) return 'annotation';
+    const keyword = (type: string) => EffectArray.some(node.children, child => child?.type === type);
+    if (keyword('enum')) return 'enum';
+    if (keyword('interface')) return 'interface';
     return 'class';
   },
   declarationName: (capture, declaration, name) => {
@@ -138,9 +138,4 @@ function callTarget(node: Node): string {
       // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The native split limit truncates results; Effect String split has no limit parameter.
     ) ?? Effect.pipe(node.text.split('(', 1)[0], EffectString.trim)
   );
-}
-
-function header(node: Node): string {
-  // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The native split limit truncates results; Effect String split has no limit parameter.
-  return node.text.split(/[={\n]/, 1)[0] ?? '';
 }

@@ -186,6 +186,12 @@ effectIt.layer(TreeSitterRuntime.layer.pipe(Layer.provideMerge(citationPlatformL
       ]);
       const kotlin = yield* extract('src/com/acme/Service.kt', 'kotlin', [
         'package com.acme',
+        '@Target(AnnotationTarget.CLASS)',
+        'annotation class Marker',
+        '@Suppress("unused")',
+        'enum class Color { RED }',
+        '@Suppress("unused")',
+        'interface Api',
         'class Service {',
         '  @Suppress("unused")',
         '  private fun hidden() {}',
@@ -211,6 +217,16 @@ effectIt.layer(TreeSitterRuntime.layer.pipe(Layer.provideMerge(citationPlatformL
         ['shown', true],
         ['hiddenInline', false],
         ['label', true],
+      ]);
+      expect(
+        EffectArray.flatMap(kotlin.symbols, symbol =>
+          ['Marker', 'Color', 'Api', 'Service'].includes(symbol.name) ? [[symbol.name, symbol.kind]] : [],
+        ),
+      ).toEqual([
+        ['Marker', 'annotation'],
+        ['Color', 'enum'],
+        ['Api', 'interface'],
+        ['Service', 'class'],
       ]);
       expect(exported(kotlin.symbols)).toEqual([
         ['hidden', false],
