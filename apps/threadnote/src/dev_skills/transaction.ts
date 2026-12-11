@@ -1,7 +1,8 @@
 import * as EffectString from 'effect/String';
 import {Array as EffectArray} from 'effect';
-import {Effect, FileSystem, Path} from 'effect';
-import type {DevSkillsBundle, DevSkillsConsumer} from './contract.js';
+import {Effect, FileSystem, Path, PlatformError} from 'effect';
+import {runtimeNativeDescriptorOperations} from '@threadnote/platform/system';
+import type {DevSkillsBundle, DevSkillsConsumer, DevSkillsManifest} from './contract.js';
 import {
   assertSafePath,
   compareWrite,
@@ -19,6 +20,7 @@ import {
   generationRoot,
   isOwnedRendering,
   ownedRenderings,
+  retainGenerations,
   verifyGeneration,
   verifyHistoricalProjection,
 } from './inspection.js';
@@ -47,6 +49,8 @@ interface Journal {
   readonly changes: readonly FileChange[];
   readonly enabled: boolean;
   readonly createdBy?: string;
+  /** Generations the receipt stops owning; absent in journals written before pruning existed. */
+  readonly pruned: readonly string[];
 }
 function parseBundle(value: unknown): DevSkillsBundle | null {
   if (value === null) return null;
@@ -91,17 +95,21 @@ function assertTransition(journal: Journal, path: Path.Path) {
     'A transaction cannot change another consumer.',
   );
   if (generation) {
+    // Receipt key order is install order, so retention compares ordered keys, not only sorted content.
+    const retained = retainGenerations(before?.generations, before?.manifest.digest, generation.manifest);
     requireValue(
       stableJson(after.consumers[id]) === stableJson(consumer) &&
         stableJson(after.manifest) === stableJson(generation.manifest) &&
         isOwnedRendering(path, target, generation, after.entrypoints) &&
-        stableJson(after.generations) ===
-          stableJson({...before?.generations, [generation.manifest.digest]: generation.manifest}),
-      'Installed postimage differs from its captured generation or consumer.',
+        stableJson(after.generations) === stableJson(retained.generations) &&
+        stableJson(EffectRecord.keys(after.generations)) === stableJson(EffectRecord.keys(retained.generations)) &&
+        stableJson(journal.pruned) === stableJson(retained.pruned),
+      'Installed postimage differs from its captured generation, consumer or retained generations.',
     );
   } else {
     requireValue(
-      before?.consumers[id] &&
+      journal.pruned.length === 0 &&
+        before?.consumers[id] &&
         !(id in after.consumers) &&
         stableJson(before.manifest) === stableJson(after.manifest) &&
         stableJson(before.generations) === stableJson(after.generations) &&
@@ -244,6 +252,14 @@ function parseJournal(value: unknown, path: Path.Path): Journal {
     'Duplicate transaction destination.',
   );
   requireValue(value.enabled === undefined || typeof value.enabled === 'boolean', 'Invalid transaction enablement.');
+  const pruned = value.pruned === undefined ? [] : value.pruned;
+  requireValue(
+    EffectArray.isArray(pruned) &&
+      pruned.length <= 1024 &&
+      EffectArray.every(pruned, item => typeof item === 'string' && /^[a-f0-9]{64}$/u.test(item)) &&
+      new Set(pruned).size === pruned.length,
+    'Invalid pruned generations.',
+  );
   const enabled = value.enabled === undefined ? generation !== null : value.enabled;
   requireValue(generation !== null || !enabled, 'Removed ownership cannot be enabled.');
   requireValue(
@@ -259,6 +275,7 @@ function parseJournal(value: unknown, path: Path.Path): Journal {
     changes,
     enabled,
     ...(value.createdBy ? {createdBy: value.createdBy} : {}),
+    pruned: EffectArray.map(pruned, String),
   };
   assertTransition(journal, path);
   return journal;
@@ -332,6 +349,57 @@ const stageGeneration = Effect.fn('devSkills.stageGeneration')(function* (journa
   yield* fs.rename(staging, root);
   yield* verifyGeneration(root, manifest);
 });
+const missing = (error: unknown) => PlatformError.isPlatformError(error) && error.reason._tag === 'NotFound';
+/**
+ * Deletes an unowned generation's files only when their bytes still match its manifest, then removes only empty
+ * directories with a non-recursive rmdir. Edited, unknown or linked entries stay. Repeating it is harmless.
+ */
+const removePrunedGeneration = Effect.fn('devSkills.removePrunedGeneration')(function* (
+  root: string,
+  manifest: DevSkillsManifest,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  yield* assertSafePath(root);
+  const lstat = (file: string) => fs.lstat(file).pipe(Effect.catchIf(missing, () => Effect.void));
+  if ((yield* lstat(root))?.type !== 'Directory') return;
+  const directories = new Map<string, boolean>([[root, true]]);
+  const isDirectory = Effect.fn('devSkills.prunedDirectory')(function* (
+    directory: string,
+  ): Effect.fn.Return<boolean, PlatformError.PlatformError> {
+    const known = directories.get(directory);
+    if (known !== undefined) return known;
+    const result = (yield* isDirectory(path.dirname(directory))) && (yield* lstat(directory))?.type === 'Directory';
+    directories.set(directory, result);
+    return result;
+  });
+  for (const [relative, digest] of EffectRecord.toEntries(manifest.hashes)) {
+    const file = path.join(root, relative);
+    if (!(yield* isDirectory(path.dirname(file))) || (yield* lstat(file))?.type !== 'File') continue;
+    if (hash(yield* fs.readFile(file)) === digest) yield* fs.remove(file);
+  }
+  const native = runtimeNativeDescriptorOperations();
+  for (const [directory, present] of [...directories].sort(([a], [b]) => b.length - a.length)) {
+    if (!present || (yield* fs.readDirectory(directory)).length) continue;
+    // A racing entry makes rmdir fail; the directory then stays, like any other unowned content.
+    yield* Effect.try({
+      try: () => native.rmdirSync(directory),
+      catch: () => fail('generation-conflict', `Kept a nonempty pruned generation directory: ${directory}`),
+    }).pipe(Effect.ignore);
+  }
+});
+const removePrunedGenerations = Effect.fn('devSkills.removePrunedGenerations')(function* (journal: Journal) {
+  if (!journal.pruned.length) return;
+  const path = yield* Path.Path;
+  const target = journal.consumer.target;
+  const transition = EffectOption.getOrUndefined(
+    EffectArray.findFirst(journal.changes, change => change.path === receiptPath(path, target.skillRoot)),
+  )!;
+  // Pruned identities come from the journal's own captured preimage, never from current disk state.
+  const before = yield* decode(transition.before!, parseReceipt);
+  for (const digest of journal.pruned)
+    yield* removePrunedGeneration(generationRoot(path, target.skillRoot, digest), before.generations[digest]);
+});
 const executeJournal = Effect.fn('devSkills.executeJournal')(function* (journal: Journal, content: string) {
   const path = yield* Path.Path;
   // Validate the entire recovery image before progressing any one file.
@@ -350,6 +418,7 @@ const executeJournal = Effect.fn('devSkills.executeJournal')(function* (journal:
     if ((yield* readOptional(change.path)) !== change.after)
       return yield* fail('readback-conflict', `Transaction readback differs: ${change.path}`);
   yield* assertJournalCoverage(journal);
+  yield* removePrunedGenerations(journal);
   yield* compareWrite(journalPath(path, journal.consumer.target.skillRoot), content, null);
   // Keep empty native directories: FileSystem.remove may recursively erase a racing
   // unowned file. Only the exact owned entrypoint is removed.
@@ -382,6 +451,7 @@ export const commitMutation = Effect.fn('devSkills.commitMutation')(function* (m
     changes: mutation.changes,
     enabled: mutation.enabled ?? mutation.generation !== null,
     ...(mutation.createdBy ? {createdBy: mutation.createdBy} : {}),
+    pruned: mutation.pruned,
   };
   const content = json(journal);
   if (Buffer.byteLength(content) > 8_000_000)

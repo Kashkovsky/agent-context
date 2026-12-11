@@ -28,7 +28,7 @@ import {
 import {restoreJournalPath} from './maintenance.js';
 import {enablementJournalPath} from './enablement.js';
 import {hash, json, readOptional, statOptional, stableJson} from './files.js';
-import {generationRoot, inspectDuplicates, inspectOwned, renderEntrypoints} from './inspection.js';
+import {generationRoot, inspectDuplicates, inspectOwned, renderEntrypoints, retainGenerations} from './inspection.js';
 import {devSkillsCompatibility, devSkillsRuntimeVersion} from './manifest.js';
 import {knownStoreEnrollments, missingStoreIsEmpty} from './missing_store.js';
 import * as EffectRecord from 'effect/Record';
@@ -72,6 +72,8 @@ export interface PlannedMutation {
   readonly changes: readonly FileChange[];
   readonly generation: DevSkillsBundle | null;
   readonly retainedPaths: readonly string[];
+  /** Generations this transaction stops owning; their unchanged files are deleted after the commit. */
+  readonly pruned: readonly string[];
   readonly enabled?: boolean;
   readonly createdBy?: string;
   readonly missingStoreAttempt: boolean;
@@ -208,6 +210,7 @@ export const planMutation = Effect.fn('devSkills.planMutation')(function* (
   const changes: FileChange[] = [];
   const retainedPaths: string[] = [];
   let generation: DevSkillsBundle | null = null;
+  let pruned: readonly string[] = [];
   const nextConsumers = {...receipt?.consumers};
   if (action === 'remove') delete nextConsumers[id];
   else nextConsumers[id] = consumer;
@@ -256,15 +259,17 @@ export const planMutation = Effect.fn('devSkills.planMutation')(function* (
             after: content,
           });
     if (receipt || action !== 'remove') {
+      const retention =
+        action === 'remove'
+          ? {generations: {...receipt!.generations}, pruned: []}
+          : retainGenerations(receipt?.generations, receipt?.manifest.digest, bundle.manifest);
+      pruned = retention.pruned;
       const updated: PhysicalReceipt = {
         schemaVersion: 1,
         skillRoot: target.skillRoot,
         layout: target.layout,
         manifest: action === 'remove' ? receipt!.manifest : bundle.manifest,
-        generations: {
-          ...receipt?.generations,
-          ...(action === 'remove' ? {} : {[bundle.manifest.digest]: bundle.manifest}),
-        },
+        generations: retention.generations,
         entrypoints,
         consumers: EffectRecord.fromEntries(
           EffectRecord.toEntries(nextConsumers).sort(([a], [b]) => Effect2.pipe(a, EffectString.localeCompare(b))),
@@ -342,6 +347,7 @@ export const planMutation = Effect.fn('devSkills.planMutation')(function* (
     changes: effective,
     generation,
     retainedPaths: [...new Set(retainedPaths)],
+    pruned,
     enabled: action === 'install' || (action === 'update' && context.homeIndex.targets[id]?.enabled === true),
     createdBy,
     missingStoreAttempt,
