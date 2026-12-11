@@ -1,6 +1,7 @@
 import {
   Array as EffectArray,
   Clock,
+  Deferred,
   Effect,
   Fiber,
   FileSystem,
@@ -115,6 +116,8 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
   let changed: string[] = [];
   const consistency = makeTeamMemoryReadConsistency(() => state.visible);
   const lock = yield* Semaphore.make(1);
+  /** Completes when a step in the lock ends, and is then replaced: a caller that waits for a sequence checks again. */
+  let stepped = yield* Deferred.make<void>();
 
   const isHandoff = (uri: string) => isTeamMemoryHandoffUri(runtime.user, uri);
   const isDurable = (share: string, relativePath: string, uri: string) =>
@@ -139,7 +142,8 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
   /**
    * Runs one step in the reader lock. The step cannot be cut in the middle, but the wait for the lock can. At the end,
    * the index update of the changed store files registers and starts in the reader scope, and recall sees the new
-   * overlay sequence. Returns the exit of the step and the fiber of its index update.
+   * overlay sequence. One step can apply many sequences, so the update registers all of them from the first sequence
+   * after the visible one. Returns the exit of the step and the fiber of its index update.
    */
   const locked = <A, E, R>(step: Effect.Effect<A, E, R>) =>
     Semaphore.withPermits(
@@ -156,11 +160,17 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
             uris.length === 0
               ? undefined
               : yield* Effect.forkIn(
-                  consistency.register(state.overlay)(refreshIndexes(uris).pipe(Effect.provideContext(services))),
+                  consistency.register(
+                    state.overlay,
+                    state.visible + 1,
+                  )(refreshIndexes(uris).pipe(Effect.provideContext(services))),
                   scope,
                 );
           state.visible = state.overlay;
           yield* consistency.recheck;
+          const done = stepped;
+          stepped = yield* Deferred.make<void>();
+          yield* Deferred.succeed(done, undefined);
           return {result, update};
         }),
       ),
@@ -308,12 +318,11 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
         }
       }
       state.snapshot = manifest.sequence;
+      // The parts directory keeps only the parts of this manifest, also the ones that a restart or a failed download left.
       const kept = new Set(EffectArray.map(manifest.parts, part => part.hash));
-      for (const hash of [...cached])
-        if (!kept.has(hash)) {
-          cached.delete(hash);
-          yield* Effect.ignore(fs.remove(partFile(hash), {force: true}));
-        }
+      for (const hash of [...cached]) if (!kept.has(hash)) cached.delete(hash);
+      for (const file of yield* Effect.orElseSucceed(fs.readDirectory(partsDirectory), () => []))
+        if (!cached.has(file)) yield* Effect.ignore(fs.remove(partFile(file), {force: true}));
     });
 
   /**
@@ -362,13 +371,16 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
     yield* foldChangeFeedAfter(options.objectStore, state.overlay, applyRecord);
   });
 
-  const follow = lockedIndexed(followLocked).pipe(
-    Effect.tapError(() => options.metrics?.readerFollowFailure ?? Effect.void),
-    catchLogged(
-      'Team memory reader: following the change feed failed; the reader serves an older sequence.',
-      undefined,
-    ),
-  );
+  const followCounted = (counted: boolean) =>
+    lockedIndexed(followLocked).pipe(
+      Effect.tapError(() => (counted ? (options.metrics?.readerFollowFailure ?? Effect.void) : Effect.void)),
+      catchLogged(
+        'Team memory reader: following the change feed failed; the reader serves an older sequence.',
+        undefined,
+      ),
+    );
+  /** One follow of the background loop; its failures count in `threadnote_reader_follow_failures_total`. */
+  const follow = followCounted(true);
   const checkSnapshot = Effect.map(
     lockedIndexed(adoptNewest).pipe(catchLogged('Team memory reader: the snapshot check failed.', 'kept' as const)),
     result => result === 'adopted',
@@ -409,30 +421,46 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
     }
   });
 
+  /** The callers that wait for a sequence now, and whether the shared wait poll runs for them. */
+  const waits = {polling: false, waiting: 0};
   /**
-   * True when the overlay reaches `minimum` within `waitMilliseconds`. The feed polls in a detached fiber that ends
-   * after the wait, so a lock that a snapshot adoption holds never makes the caller wait longer.
+   * The wait poll: one fiber in the reader scope follows the feed for every waiting caller, until none waits. Its
+   * failures do not count as follow failures: the background loop counts those.
+   */
+  const poll = Effect.gen(function* () {
+    while (waits.waiting > 0) {
+      yield* followCounted(false);
+      yield* Effect.sleep(READER_WAIT_POLL_MILLISECONDS);
+    }
+    waits.polling = false;
+  }).pipe(Effect.onError(() => Effect.sync(() => (waits.polling = false))));
+
+  /**
+   * True when the overlay reaches `minimum` within `waitMilliseconds`. The caller waits only for the steps of the
+   * reader, never for the lock, so a lock that a snapshot adoption holds never makes it wait longer.
    */
   const reach = (minimum: number, waitMilliseconds: number) =>
     Effect.gen(function* () {
       if (state.overlay >= minimum) return true;
-      const poll = Effect.gen(function* () {
-        for (;;) {
-          yield* follow;
-          if (state.overlay >= minimum) return true;
-          yield* Effect.sleep(READER_WAIT_POLL_MILLISECONDS);
-        }
-      }).pipe(Effect.timeoutOption(waitMilliseconds));
-      const fiber = yield* Effect.forkIn(poll, scope);
-      const reached = yield* Fiber.join(fiber).pipe(Effect.timeoutOption(waitMilliseconds));
-      return Option.isSome(reached) && Option.isSome(reached.value);
+      const reached = yield* Effect.acquireUseRelease(
+        Effect.gen(function* () {
+          waits.waiting += 1;
+          if (waits.polling) return;
+          waits.polling = true;
+          yield* Effect.forkIn(poll, scope);
+        }),
+        () =>
+          Effect.gen(function* () {
+            while (state.overlay < minimum) yield* Deferred.await(stepped);
+          }).pipe(Effect.timeoutOption(waitMilliseconds)),
+        () => Effect.sync(() => (waits.waiting -= 1)),
+      );
+      return Option.isSome(reached);
     });
 
   return {
     checkSnapshot,
     follow,
-    /** True when the newest change of the URI came without its body: reads of it go to the writer. */
-    isStale: (uri: string) => stale.has(uri),
     /** The URIs whose newest change came without its body. */
     staleUris: (): readonly string[] => [...stale.keys()],
     readConsistency: consistency,

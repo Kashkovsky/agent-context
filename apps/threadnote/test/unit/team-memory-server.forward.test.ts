@@ -5,7 +5,9 @@ import {describe, expect} from 'vitest';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {parseTeamMemoryServerConfig} from '@threadnote/threadnote/team_memory_server/config';
 import {
+  makeTeamMemoryForwarder,
   makeTeamMemoryReaderRoute,
+  TEAM_MEMORY_WRITER_ANSWER_LOST,
   type TeamMemoryForwardedResponse,
 } from '@threadnote/threadnote/team_memory_server/forward';
 import {provideTestLayer} from '../helpers/effect-layer.js';
@@ -22,7 +24,7 @@ const fields = (value: unknown): Fields => (Predicate.isObject(value) ? value : 
 const makeRoute = (options: {
   readonly reached?: boolean;
   readonly stale?: readonly string[];
-  readonly writer?: TeamMemoryForwardedResponse;
+  readonly writer?: TeamMemoryForwardedResponse | typeof TEAM_MEMORY_WRITER_ANSWER_LOST;
 }) => {
   const forwarded: string[] = [];
   const route = makeTeamMemoryReaderRoute({
@@ -92,21 +94,24 @@ describe('team memory reader route', () => {
   effectIt.effect('a stale URI in any accepted form goes to the writer, and recall and list name it', () =>
     Effect.gen(function* () {
       const route = makeRoute({stale: [STALE], writer: writerAnswer});
-      // The compact path, with whitespace, and the identity alias both reach the writer.
+      // The compact path, with whitespace, the identity alias, and both with an anchor reach the writer.
       const compact = ' memories/shared/docs/durable/projects/mobile-app/release-train.md ';
-      expect(text(yield* route.call('read_context', {uri: compact}))).toContain('writer copy');
-      expect(text(yield* route.call('read_context', {uris: ['threadnote://memory/tn_release_train']}))).toContain(
-        'writer copy',
-      );
-      expect(text(yield* route.call('read_context', {uri: FRESH}))).toContain('local copy');
-      expect(route.forwarded).toHaveLength(2);
+      for (const uri of [
+        compact,
+        'threadnote://memory/tn_release_train',
+        `${STALE}#rollout`,
+        'threadnote://memory/tn_release_train#rollout',
+      ])
+        expect(text(yield* route.call('read_context', {uris: [uri]})), uri).toContain('writer copy');
+      expect(text(yield* route.call('read_context', {uri: `${FRESH}#rollout`}))).toContain('local copy');
+      expect(route.forwarded).toHaveLength(4);
 
       const recall = yield* route.call('recall_context', {query: 'release'});
       expect(text(recall)).toContain(STALE);
       expect(fields(recall.structuredContent)).toMatchObject({readerFreshness: 'stale', staleUris: [STALE]});
       expect(text(yield* route.call('list_context', {uri: 'memories/shared/docs'}))).toContain(STALE);
       expect(text(yield* route.call('list_context', {uri: 'memories/shared/mobile'}))).not.toContain(STALE);
-      expect(route.forwarded).toHaveLength(2);
+      expect(route.forwarded).toHaveLength(4);
 
       const writerDown = makeRoute({stale: [STALE]});
       const degraded = yield* writerDown.call('read_context', {uri: compact});
@@ -115,13 +120,40 @@ describe('team memory reader route', () => {
     }),
   );
 
-  effectIt.effect('a write while the writer is down returns busy, and nothing is served locally', () =>
+  effectIt.effect('a write while the writer is down returns busy, a lost answer says it may be written', () =>
     Effect.gen(function* () {
       const route = makeRoute({});
       const busy = yield* route.call('remember_context', {kind: 'durable', text: 'A write.'});
       expect(busy.isError).toBe(true);
       expect(fields(busy.structuredContent)).toMatchObject({failureCode: 'busy', retryAfterMs: 5000, retrySafe: true});
       expect(route.forwarded).toHaveLength(1);
+
+      // A write whose answer is lost after it was sent can have been written.
+      const lost = yield* makeRoute({writer: TEAM_MEMORY_WRITER_ANSWER_LOST}).call('remember_context', {
+        kind: 'durable',
+        text: 'A write.',
+      });
+      expect(lost.isError).toBe(true);
+      expect(text(lost)).toContain('memory_write_status');
+      expect(text(lost)).not.toContain('Nothing was written');
+      expect(fields(lost.structuredContent)).toMatchObject({failureCode: 'writer-answer-lost', retrySafe: true});
+    }),
+  );
+
+  effectIt.live('the forwarder tells a writer that it did not reach from an answer that it lost', () =>
+    Effect.gen(function* () {
+      const request = {body: '{}', headers: {'content-type': 'application/json'}};
+      const silent = yield* Effect.acquireRelease(
+        Effect.sync(() => Bun.serve({fetch: () => new Promise<Response>(() => undefined), port: 0})),
+        server => Effect.promise(() => server.stop(true)),
+      );
+      expect(yield* makeTeamMemoryForwarder(`http://127.0.0.1:${silent.port}`, 200).forward(request)).toBe(
+        TEAM_MEMORY_WRITER_ANSWER_LOST,
+      );
+      const closed = Bun.serve({fetch: () => new Response(''), port: 0});
+      const port = closed.port;
+      yield* Effect.promise(() => closed.stop(true));
+      expect(yield* makeTeamMemoryForwarder(`http://127.0.0.1:${port}`, 5000).forward(request)).toBeUndefined();
     }),
   );
 

@@ -137,6 +137,27 @@ describe('team memory phase 1 read consistency', () => {
       }),
   );
 
+  effectIt.effect(
+    'a step that applies a range of sequences keeps every sequence in it unindexed until its update ends',
+    () =>
+      Effect.gen(function* () {
+        let last = 5;
+        const consistency = makeTeamMemoryReadConsistency(() => last);
+        const indexed = yield* Deferred.make<void>();
+        // A reader step applies sequences 6 to 10 at once and registers one index update for them.
+        const update = consistency.register(10, 6)(Effect.as(Deferred.await(indexed), {state: 'current' as const}));
+        last = 10;
+        const running = yield* Effect.forkChild(update);
+        const inside = yield* Effect.forkChild(consistency.awaitSequence(7));
+        yield* Effect.yieldNow;
+        expect(inside.pollUnsafe()).toBeUndefined();
+        expect(yield* consistency.awaitSequence(5)).toBe('current');
+        yield* Deferred.succeed(indexed, undefined);
+        yield* Fiber.join(running);
+        expect(yield* Fiber.join(inside)).toBe('current');
+      }),
+  );
+
   effectIt.live(
     'server reads are current after a receipt, and a handoff is recalled only for its project and exact handoffScope, even for topics that look alike',
     () =>

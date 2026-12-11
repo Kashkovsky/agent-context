@@ -1,6 +1,7 @@
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {
   Array as EffectArray,
+  Cause,
   Duration,
   Effect,
   Option,
@@ -14,7 +15,7 @@ import * as HttpClient from 'effect/http/HttpClient';
 import * as HttpClientRequest from 'effect/http/HttpClientRequest';
 import * as HttpServerResponse from 'effect/http/HttpServerResponse';
 import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
-import {resourceIdIsWithin} from '@threadnote/store/resource-id';
+import {parseResourceId, resourceIdIsWithin, resourceIdWithoutAnchor} from '@threadnote/store/resource-id';
 import {optionalResourceUri, requiredResourceUriList} from '../mcp/server/common.js';
 import {TEAM_MEMORY_MCP_PATH} from './http.js';
 import {withNotice} from './read_consistency.js';
@@ -28,7 +29,7 @@ export const TEAM_MEMORY_WRITER_UNAVAILABLE_RETRY_AFTER_MILLISECONDS = 5000;
  */
 export const forwardTimeoutMilliseconds = (writerDeadlineSeconds: number) => (writerDeadlineSeconds + 10) * 1000;
 /** A read with `minSequence` waits this long for the overlay of the reader before it goes to the writer. */
-export const TEAM_MEMORY_READER_MIN_SEQUENCE_WAIT_MILLISECONDS = 2000;
+const TEAM_MEMORY_READER_MIN_SEQUENCE_WAIT_MILLISECONDS = 2000;
 /** A writer answer larger than this is not passed on; the caller gets an error. */
 const MAX_FORWARDED_RESPONSE_BYTES = 32 * 1024 * 1024;
 /** A staleness notice of recall or list names at most this many URIs. */
@@ -61,19 +62,27 @@ export interface TeamMemoryForwardedResponse {
   readonly body: string;
 }
 
+/** The writer can have received a forwarded call that it did not answer: a timeout, or a failure of the answer stream. */
+export const TEAM_MEMORY_WRITER_ANSWER_LOST = 'answer-lost' as const;
+
 export interface TeamMemoryForwarder {
   /**
    * Sends one stateless MCP request to the writer with the allowed caller headers, the bearer token included.
-   * `undefined` when the writer does not answer, or answers that it is not available (`502`, `503`, `504`).
+   * `undefined` when the request did not reach the writer, or the writer answers that it is not available (`502`,
+   * `503`, `504`); `TEAM_MEMORY_WRITER_ANSWER_LOST` when the writer can have run the call.
    */
   readonly forward: (request: {
     readonly headers: Readonly<Record<string, string | undefined>>;
     readonly body: string;
-  }) => Effect.Effect<TeamMemoryForwardedResponse | undefined>;
+  }) => Effect.Effect<TeamMemoryForwardedResponse | typeof TEAM_MEMORY_WRITER_ANSWER_LOST | undefined>;
 }
 
 class ForwardedResponseTooLarge {
   readonly _tag = 'ForwardedResponseTooLarge';
+}
+
+class WriterNotReached {
+  readonly _tag = 'WriterNotReached';
 }
 
 const tooLargeResponse: TeamMemoryForwardedResponse = {
@@ -106,7 +115,7 @@ export const makeTeamMemoryForwarder = (writerUrl: string, timeoutMilliseconds: 
             HttpClientRequest.setHeaders(headers),
             HttpClientRequest.bodyText(request.body, headers['content-type'] ?? 'application/json'),
           ),
-        );
+        ).pipe(Effect.mapError(() => new WriterNotReached()));
         if (Number(response.headers['content-length'] ?? 0) > MAX_FORWARDED_RESPONSE_BYTES)
           return yield* Effect.fail(new ForwardedResponseTooLarge());
         const chunks: Uint8Array[] = [];
@@ -123,7 +132,7 @@ export const makeTeamMemoryForwarder = (writerUrl: string, timeoutMilliseconds: 
         Effect.timeout(Duration.millis(timeoutMilliseconds)),
         // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Each forwarded call is a self-contained request to the writer; the forwarder owns its HTTP client.
         Effect.provide(FetchHttpClient.layer),
-        Effect.map((response): TeamMemoryForwardedResponse | undefined =>
+        Effect.map((response): TeamMemoryForwardedResponse | typeof TEAM_MEMORY_WRITER_ANSWER_LOST | undefined =>
           response.status === 502 || response.status === 503 || response.status === 504 ? undefined : response,
         ),
         Effect.catchIf(
@@ -133,7 +142,9 @@ export const makeTeamMemoryForwarder = (writerUrl: string, timeoutMilliseconds: 
         Effect.catchCause(cause =>
           Effect.as(
             Effect.logWarning('Team memory reader: the writer did not answer a forwarded call.', cause),
-            undefined,
+            Option.exists(Cause.findErrorOption(cause), error => error instanceof WriterNotReached)
+              ? undefined
+              : TEAM_MEMORY_WRITER_ANSWER_LOST,
           ),
         ),
       ),
@@ -156,6 +167,21 @@ export const teamMemoryWriterUnavailableResult = (): CallToolResult => ({
     retrySafe: true,
     state: 'failed',
   },
+});
+
+/**
+ * The result of a write that the writer can have received but did not answer. Same-content writes are idempotent, so
+ * the same call is safe again.
+ */
+const teamMemoryWriterAnswerLostResult = (): CallToolResult => ({
+  content: [
+    {
+      type: 'text',
+      text: 'The team memory writer did not answer in time, but it can have received the call. The write may have been written; check memory_write_status before you send it again. The same call is safe to send again.',
+    },
+  ],
+  isError: true,
+  structuredContent: {failureCode: 'writer-answer-lost', retrySafe: true},
 });
 
 /** The JSON-RPC payload of a JSON or a single-event SSE body; `undefined` when it does not parse. */
@@ -227,8 +253,9 @@ export interface TeamMemoryReaderRouteOptions {
 
 /**
  * The stale URIs among the URIs of a read, in the forms that `read_context` accepts: a URI, a compact `memories/`
- * path, or a `threadnote://memory/<id>` alias. The reader cannot tell which memory an alias names, so an alias counts
- * as stale while any URI is stale. Arguments that do not parse are left to the read handler.
+ * path, or a `threadnote://memory/<id>` alias, each with or without an anchor. The reader cannot tell which memory an
+ * alias names, so an alias counts as stale while any URI is stale. Arguments that do not parse are left to the read
+ * handler.
  */
 const staleReadUris = (input: Readonly<Record<string, unknown>>, stale: readonly string[], user: string) => {
   if (stale.length === 0) return [];
@@ -243,7 +270,10 @@ const staleReadUris = (input: Readonly<Record<string, unknown>>, stale: readonly
   );
   if (!requested.ok) return [];
   const staleSet = new Set(stale);
-  return EffectArray.filter(requested.value, uri => staleSet.has(uri) || memoryIdFromIdentityAlias(uri) !== undefined);
+  return EffectArray.filter(requested.value, uri => {
+    const whole = resourceIdWithoutAnchor(parseResourceId(uri)).canonicalUri;
+    return staleSet.has(whole) || memoryIdFromIdentityAlias(whole) !== undefined;
+  });
 };
 
 /** The stale URIs that a list or a recall can show: under the listed URI, or all for a recall. */
@@ -288,8 +318,16 @@ export const makeTeamMemoryReaderRoute = (options: TeamMemoryReaderRouteOptions)
       if (name === undefined) return yield* local;
       if (WRITER_TOOLS.has(name)) {
         const forwarded = yield* options.forwarder.forward(request);
-        if (forwarded !== undefined) return forwardedResponse(forwarded);
-        return jsonRpcResponse({id: payload?.id ?? null, jsonrpc: '2.0', result: teamMemoryWriterUnavailableResult()});
+        if (forwarded !== undefined && forwarded !== TEAM_MEMORY_WRITER_ANSWER_LOST)
+          return forwardedResponse(forwarded);
+        return jsonRpcResponse({
+          id: payload?.id ?? null,
+          jsonrpc: '2.0',
+          result:
+            forwarded === TEAM_MEMORY_WRITER_ANSWER_LOST
+              ? teamMemoryWriterAnswerLostResult()
+              : teamMemoryWriterUnavailableResult(),
+        });
       }
       if (!READ_TOOLS.has(name)) return yield* local;
       const input = Predicate.isObject(params?.arguments) ? params.arguments : {};
@@ -313,7 +351,8 @@ export const makeTeamMemoryReaderRoute = (options: TeamMemoryReaderRouteOptions)
       if (!behind && staleUris.length === 0)
         return yield* annotateLocal(local, result => withSequences(result, options.reader.sequences()));
       const forwarded = yield* options.forwarder.forward(request);
-      if (forwarded !== undefined) return forwardedResponse(forwarded);
+      // A read changes nothing on the writer, so a lost answer is served like a writer that is down.
+      if (forwarded !== undefined && forwarded !== TEAM_MEMORY_WRITER_ANSWER_LOST) return forwardedResponse(forwarded);
       return yield* annotateLocal(local, result => {
         const sequences = options.reader.sequences();
         const reason =

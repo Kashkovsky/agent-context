@@ -21,7 +21,7 @@ import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {registerTeamMemoryTools} from '@threadnote/threadnote/mcp/server/index';
 import {CHANGE_FEED_PREFIX, changeFeedKey} from '@threadnote/threadnote/team_memory_server/change_feed';
 import {DEFAULT_TEAM_MEMORY_LIMITS, teamMemoryScope} from '@threadnote/threadnote/team_memory_server/config';
-import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
+import {makeTeamMemoryMetrics, type TeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
 import {
   makeLocalDirectoryObjectStore,
   type TeamMemoryObjectStore,
@@ -119,7 +119,12 @@ const putRecord = (
   );
 
 /** A reader over its own data home, with the team memory tools over the reader. */
-const makeReader = Effect.fnUntraced(function* (root: string, name: string, objectStore: TeamMemoryObjectStore) {
+const makeReader = Effect.fnUntraced(function* (
+  root: string,
+  name: string,
+  objectStore: TeamMemoryObjectStore,
+  metrics?: Pick<TeamMemoryMetrics, 'readerFollowFailure'>,
+) {
   const path = yield* Path.Path;
   const home = path.join(root, name);
   const runtime = {
@@ -129,7 +134,7 @@ const makeReader = Effect.fnUntraced(function* (root: string, name: string, obje
     manifestPath: path.join(home, 'seed-manifest.yaml'),
     user: USER,
   };
-  const reader = yield* makeTeamMemoryReader({objectStore, runtime});
+  const reader = yield* makeTeamMemoryReader({objectStore, runtime, ...(metrics === undefined ? {} : {metrics})});
   const registry = new EffectMcpServerRegistry(
     teamMemoryToolHandlerWrapper({
       deadlineSeconds: 50,
@@ -188,14 +193,14 @@ describe('team memory reader', () => {
         yield* putRecord(objectStore, 5, 'release-train', undefined, 'remote');
         yield* reader.follow;
         expect(reader.sequences().overlaySequence).toBe(5);
-        expect(reader.isStale(durable('release-train').uri)).toBe(true);
+        expect(reader.staleUris()).toEqual([durable('release-train').uri]);
         expect(yield* content('release-train')).toContain('Tuesday');
         yield* putSnapshot(objectStore, 5, {
           'cache-policy': memory('cache-policy', 'Caches expire after a day.'),
           'release-train': memory('release-train', 'Trains leave on Friday.'),
         });
         yield* reader.checkSnapshot;
-        expect(reader.isStale(durable('release-train').uri)).toBe(false);
+        expect(reader.staleUris()).toEqual([]);
         expect(yield* content('release-train')).toContain('Friday');
         expect(reader.sequences()).toEqual({overlaySequence: 5, snapshotSequence: 5});
 
@@ -235,8 +240,14 @@ describe('team memory reader', () => {
         };
         yield* putSnapshot(objectStore, 2, {'release-train': memory('release-train', 'Trains leave on Monday.')});
         const {content, reader} = yield* makeReader(root, 'reader', objectStore);
+        // A part file that an earlier run left goes when the reader adopts its first snapshot.
+        const parts = path.join(root, 'reader', 'threadnote', 'team-memory', 'reader-parts');
+        yield* fs.makeDirectory(parts, {recursive: true});
+        yield* fs.writeFileString(path.join(parts, 'left-by-an-earlier-run.tmp'), 'old');
         yield* reader.start;
         expect(state.partGets).toBe(2);
+        expect(yield* fs.exists(path.join(parts, 'left-by-an-earlier-run.tmp'))).toBe(false);
+        expect(yield* fs.readDirectory(parts)).toHaveLength(2);
 
         yield* putSnapshot(objectStore, 6, {'release-train': memory('release-train', 'Trains leave on Friday.')});
         state.failing = true;
@@ -349,6 +360,51 @@ describe('team memory reader', () => {
       expect(yield* Fiber.join(waiting)).toBe(false);
       yield* Deferred.succeed(release, undefined);
       yield* Fiber.join(holder);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('concurrent minSequence waits share one feed poll and do not count its failures', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-reader-poll-'});
+      const local = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
+      const release = yield* Deferred.make<void>();
+      const counts = {failures: 0, failing: false, lists: 0};
+      // While failing, a feed list waits for the release and then fails.
+      const objectStore: TeamMemoryObjectStore = {
+        ...local,
+        list: prefix =>
+          counts.failing && prefix === CHANGE_FEED_PREFIX
+            ? Effect.andThen(
+                Effect.andThen(
+                  Effect.sync(() => (counts.lists += 1)),
+                  Deferred.await(release),
+                ),
+                Effect.fail(
+                  TeamMemoryObjectStoreError.make({key: prefix, message: 'connection reset', operation: 'list'}),
+                ),
+              )
+            : local.list(prefix),
+      };
+      yield* putSnapshot(objectStore, 2, {'release-train': memory('release-train', 'Trains leave on Monday.')});
+      const {reader} = yield* makeReader(root, 'reader', objectStore, {
+        readerFollowFailure: Effect.sync(() => (counts.failures += 1)),
+      });
+      yield* TestClock.withLive(reader.start);
+      counts.failing = true;
+      const waits = yield* Effect.forEach(EffectArray.range(1, 3), () => Effect.forkChild(reader.reach(5, 2000)));
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(release, undefined);
+      // The shared poll fails once, then sleeps on the test clock; separate polls would list once per wait.
+      yield* TestClock.withLive(Effect.sleep('300 millis'));
+      expect(counts.lists).toBe(1);
+      yield* TestClock.adjust(2000);
+      for (const wait of waits) expect(yield* Fiber.join(wait)).toBe(false);
+      expect(counts.failures).toBe(0);
+      // The background loop counts its failures.
+      yield* reader.follow;
+      expect(counts.failures).toBe(1);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

@@ -74,10 +74,12 @@ export const makeTeamMemoryReadConsistency = (lastSequence: () => number) => {
 
   /**
    * Registers one batch at once and returns its index update, for a caller that changes the store in a lock and runs
-   * the update after it. The batch counts as an update that runs until the returned effect ends, so it must run.
+   * the update after it. The batch counts as an update that runs until the returned effect ends, so it must run. A
+   * step that applies the sequences `first` to `sequence` together gives `first`: every sequence in the range is then
+   * unindexed until the update finishes.
    */
-  const register = (sequence: number) => {
-    unindexed.add(sequence);
+  const register = (sequence: number, first = sequence) => {
+    unindexed.add(Math.min(first, sequence));
     running += 1;
     return <E, R>(update: Effect.Effect<DerivedIndexRefreshOutcome, E, R>) =>
       Effect.suspend(() => {

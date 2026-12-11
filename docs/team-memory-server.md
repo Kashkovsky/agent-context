@@ -239,11 +239,14 @@ read capacity: the writer serves reads in the `all` role as before.
   reader until the next snapshot. `read_context` of it, in any accepted URI form, goes to the writer. A recall or a
   list over it gets a staleness notice that names it.
 - While the writer restarts, a write through a reader returns `busy` with `retryAfterMs`, and nothing is written. A
-  read that needs the writer returns the reader copy with a staleness notice.
+  write that reached the writer but lost its answer (a timeout, or a failure of the answer stream) returns
+  `writer-answer-lost`: it may have been written, so check `memory_write_status`; the same write is safe to send
+  again. A read that needs the writer returns the reader copy with a staleness notice.
 - `/readyz` of a reader answers 503 with `reader-starting` until it has loaded a snapshot and followed the change feed
   to its head. A start that cannot do this, for example because no kept snapshot loads or the feed has a gap, fails
   and tries again. After the start, a reader that cannot follow the feed serves an older sequence, logs an error, and
-  counts `threadnote_reader_follow_failures_total`; the alert `ThreadnoteTeamMemoryReaderBehind` opens a ticket.
+  counts `threadnote_reader_follow_failures_total` (only the background follow counts; the extra polls of reads that
+  wait for a `minSequence` do not); the alert `ThreadnoteTeamMemoryReaderBehind` opens a ticket.
 
 ### Phase 2 rollout order
 
