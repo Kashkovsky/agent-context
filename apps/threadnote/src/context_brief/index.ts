@@ -506,7 +506,8 @@ export const compileContextBriefNavigation = Effect.fn('contextBrief.compileNavi
         graphEvidence: (graphPlan, readBudget) =>
           retrieveContextBriefGraphEvidence(config, graphPlan, retrieveContextBriefSourceEvidence, readBudget),
         memoryEvidence: memoryPlan => retrieveContextBriefMemoryEvidence(config, memoryPlan),
-        navigationEvidence: (request, deadline) => readNavigationEvidenceWithMemory(config, request, deadline),
+        navigationEvidence: (request, deadline, baseDeadline) =>
+          readNavigationEvidenceWithMemory(config, request, deadline, baseDeadline),
         projection: (logical, maximumEstimatedTokens, responseFormat) =>
           Effect.sync(() => projectContextBrief(logical, maximumEstimatedTokens, responseFormat)),
       },
@@ -516,8 +517,8 @@ export const compileContextBriefNavigation = Effect.fn('contextBrief.compileNavi
     return yield* compileContextBriefNavigationWith(
       {
         // A failed worker read keeps a truthful answer. Deadline, cleanup and routing failures keep their meaning.
-        navigationEvidence: (request, deadline) =>
-          read(request, deadline).pipe(
+        navigationEvidence: (request, deadline, baseDeadline) =>
+          read(request, deadline, baseDeadline).pipe(
             Effect.catchIf(
               error => Schema.is(ContextBriefNativeReadFailed)(error) && error.reason !== 'cleanup-unconfirmed',
               () => Effect.succeed({status: 'unavailable', gaps: ['navigation-read-unavailable']} as const),

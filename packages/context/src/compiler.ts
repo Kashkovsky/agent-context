@@ -156,7 +156,7 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
   let graphExpired = false;
   const readGraph = (graphPlan: ContextBriefPlanV1['graph']) =>
     withinReadDeadline(
-      graphDeadline,
+      readBudget.deadline!,
       Effect.suspend(() => dependencies.graphEvidence(graphPlan, readBudget)),
     ).pipe(
       Effect.catchIf(Schema.is(ReadDeadlineExceeded), () =>
@@ -265,6 +265,11 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
     eagerGraph ??
     (yield* readGraph(withResumeMemoryGraphAnchors(plan.graph, lexicalMemory, plan.codeAnchors.candidateLimit)));
   if (scaledGraph && !graphExpired) afterGraphDeadline = yield* deadlineAfterGraph(readDeadline, maximumDeadline);
+  if (scaledGraph) {
+    // A follow-up read only adds detail to evidence the brief already has, so it never waits for size-scaled time.
+    readBudget.deadline = readDeadline;
+    delete readBudget.baseDeadline;
+  }
   // A scaled source ends status at the shared deadline, so a later graph read can only expire: keep the first read.
   const followUpGraphRead = Effect.map(readDeadlineRemaining(readDeadline), remaining => !scaledGraph || remaining > 0);
   const fallbackMemory = () =>

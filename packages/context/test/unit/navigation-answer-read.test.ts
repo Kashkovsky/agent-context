@@ -140,6 +140,7 @@ const prepared = (files: Readonly<Record<string, string>>) =>
     ) =>
       Effect.gen(function* () {
         const deadline = yield* makeReadDeadline(30_000);
+        const baseDeadline = yield* makeReadDeadline(30_000);
         return yield* readNavigationEvidence(
           config,
           {
@@ -150,6 +151,7 @@ const prepared = (files: Readonly<Record<string, string>>) =>
             ...(followUp === undefined ? {} : {followUp}),
           },
           deadline,
+          baseDeadline,
         ).pipe(Effect.provideService(CodeGraphQueryService, query));
       });
     return {cwd, home, query, read};

@@ -546,7 +546,7 @@ describe('task-aligned ordinary Context Brief anchors', () => {
       expect(evidence?.cards.length).toBeGreaterThan(0);
       expect(evidence?.gaps).toContain('graph-worktree-unverified');
       expect(evidence?.resolvedSnapshots[0]?.freshness).not.toBe('fresh');
-      const small = yield* read(900_000);
+      const small = yield* read(90_000);
       expect(small.result._tag === 'Failure' && Schema.is(ReadDeadlineExceeded)(small.result.failure)).toBe(true);
     }),
   );
