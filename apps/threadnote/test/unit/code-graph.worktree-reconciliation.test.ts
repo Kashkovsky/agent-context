@@ -360,6 +360,132 @@ describe('automatic missing-worktree reconciliation', () => {
     }),
   );
 
+  const idleNow = Date.parse('2026-12-11T00:00:00.000Z');
+  const idleDay = 24 * 60 * 60 * 1000;
+  const idleAuthority = {...absentBatch, pathStates: ['present'], registryStates: ['present']} as const;
+  const idleEvidence = (ageMilliseconds: number) => ({
+    ...linkedEvidence,
+    usedAt: new Date(idleNow - ageMilliseconds).toISOString(),
+  });
+
+  const idleTick = (overrides: Partial<CodeGraphWorktreeReconciliationDependencies>) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(idleNow);
+      const dependencies = successfulDependencies({
+        observeAuthority: () => Effect.succeed(idleAuthority),
+        ...overrides,
+      });
+      return yield* (yield* makeCodeGraphWorktreeReconciler(dependencies)).tick(tick());
+    });
+
+  effectIt.effect('releases a registered worktree view after the idle age with an exact idle cutoff', () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(idleNow);
+      const calls = yield* Ref.make<unknown[]>([]);
+      const dependencies = successfulDependencies({
+        observeAuthority: () => Effect.succeed(idleAuthority),
+        readEvidenceCandidate: () => Effect.succeed(idleEvidence(4 * idleDay)),
+        removeView: (_input, _candidate, _evidence, options) =>
+          Ref.update(calls, values => [...values, options]).pipe(Effect.as(removedResult())),
+      });
+
+      const result = yield* (yield* makeCodeGraphWorktreeReconciler(dependencies)).tick(tick());
+
+      expect(result).toMatchObject({reason: 'idle', state: 'removed'});
+      expect(yield* Ref.get(calls)).toEqual([{idleBeforeMilliseconds: idleNow - 3 * idleDay}]);
+    }),
+  );
+
+  effectIt.effect('keeps a recently used registered worktree view', () =>
+    Effect.gen(function* () {
+      const calls = yield* Ref.make(0);
+      const result = yield* idleTick({
+        readEvidenceCandidate: () => Effect.succeed(idleEvidence(60 * 60 * 1000)),
+        removeView: () => Ref.update(calls, count => count + 1).pipe(Effect.as(removedResult())),
+      });
+
+      expect(result.state).toBe('preserved');
+      expect(yield* Ref.get(calls)).toBe(0);
+    }),
+  );
+
+  effectIt.effect('never idle-releases evidence without a recorded use', () =>
+    Effect.gen(function* () {
+      const calls = yield* Ref.make(0);
+      const result = yield* idleTick({
+        removeView: () => Ref.update(calls, count => count + 1).pipe(Effect.as(removedResult())),
+      });
+
+      expect(result.state).toBe('preserved');
+      expect(yield* Ref.get(calls)).toBe(0);
+    }),
+  );
+
+  effectIt.effect('preserves an idle candidate whose use is refreshed before the final read', () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(idleNow);
+      const reads = yield* Ref.make(0);
+      const calls = yield* Ref.make(0);
+      const dependencies = successfulDependencies({
+        observeAuthority: () => Effect.succeed(idleAuthority),
+        readEvidenceCandidate: () =>
+          Ref.updateAndGet(reads, count => count + 1).pipe(
+            Effect.map(count => (count === 1 ? idleEvidence(4 * idleDay) : idleEvidence(1000))),
+          ),
+        removeView: () => Ref.update(calls, count => count + 1).pipe(Effect.as(removedResult())),
+      });
+
+      const result = yield* (yield* makeCodeGraphWorktreeReconciler(dependencies)).tick(tick());
+
+      expect(result).toMatchObject({reason: 'evidence-changed', state: 'preserved'});
+      expect(yield* Ref.get(calls)).toBe(0);
+    }),
+  );
+
+  effectIt.effect('preserves an idle candidate when the store reports the view in use', () =>
+    Effect.gen(function* () {
+      const result = yield* idleTick({
+        readEvidenceCandidate: () => Effect.succeed(idleEvidence(4 * idleDay)),
+        removeView: () => Effect.succeed({expectedSnapshotId, state: 'in-use'}),
+      });
+
+      expect(result).toMatchObject({reason: 'idle-in-use', state: 'preserved'});
+    }),
+  );
+
+  effectIt.effect('tries the next idle candidate when an earlier one is in use', () =>
+    Effect.gen(function* () {
+      const second: CodeGraphWorktreeReconciliationCandidate = {
+        ...candidate,
+        snapshotId: `cgsn_${Effect2.pipe('9', EffectString.repeat(40))}`,
+        worktreeId: Effect2.pipe('8', EffectString.repeat(64)),
+      };
+      const attempted = yield* Ref.make<string[]>([]);
+      const result = yield* idleTick({
+        listCandidates: () => Effect.succeed([candidate, second]),
+        observeAuthority: () =>
+          Effect.succeed({
+            ...idleAuthority,
+            pathStates: ['present', 'present'],
+            registryStates: ['present', 'present'],
+          }),
+        readEvidenceCandidate: (_home, target) =>
+          Effect.succeed({...idleEvidence(4 * idleDay), worktreeId: target.worktreeId}),
+        removeView: (_input, target) =>
+          Ref.update(attempted, values => [...values, target.worktreeId]).pipe(
+            Effect.as(
+              target.worktreeId === candidate.worktreeId
+                ? ({expectedSnapshotId, state: 'in-use'} as const)
+                : removedResult(),
+            ),
+          ),
+      });
+
+      expect(result).toMatchObject({reason: 'idle', state: 'removed'});
+      expect(yield* Ref.get(attempted)).toEqual([candidate.worktreeId, second.worktreeId]);
+    }),
+  );
+
   effectIt.effect('runs bounded scope-intent maintenance even when the active-view page is empty', () =>
     Effect.gen(function* () {
       const retirementCalls = yield* Ref.make(0);
@@ -1124,6 +1250,52 @@ describe('automatic missing-worktree reconciliation', () => {
             {id: childAfterRemoval, state: 'ready'},
           ],
         );
+      }).pipe(provideTestLayer(storeLayer)),
+    ),
+  );
+
+  effectIt.effect('idle removal keeps recently activated or leased views and removes old unleased ones', () =>
+    TestClock.withLive(
+      Effect.gen(function* () {
+        const root = mkdtempSync(join(tmpdir(), 'threadnote-reconciliation-idle-removal-'));
+        temporaryRoots.push(root);
+        const databasePath = join(root, 'indexes', 'code-graph', 'repositories', checkoutId, 'graph-v3.sqlite');
+        const store = yield* CodeGraphStore;
+        yield* store.initialize(databasePath);
+        const snapshotId = `cgsn_${Effect2.pipe('0', EffectString.repeat(40))}`;
+        // seedCandidateViews activates view 0 at epoch + 100 ms.
+        const seededActivatedAtMilliseconds = 100;
+        yield* Effect.sync(() => seedCandidateViews(databasePath, [targetWorktreeId], false));
+        const remove = (idleBeforeMilliseconds: number) =>
+          store.removeView(databasePath, targetWorktreeId, snapshotId, {
+            idleBeforeMilliseconds,
+            requireReconciliationSchema: true,
+            waitTimeoutMilliseconds: 0,
+          });
+        const activeRows = () =>
+          Effect.sync(() => {
+            const database = new Database(databasePath, {readonly: true, strict: true});
+            try {
+              return database.query('SELECT 1 FROM active_snapshots WHERE worktree_id = ?').all(targetWorktreeId)
+                .length;
+            } finally {
+              database.close(false);
+            }
+          });
+
+        expect(yield* remove(seededActivatedAtMilliseconds - 50)).toEqual({
+          expectedSnapshotId: snapshotId,
+          state: 'in-use',
+        });
+        expect(yield* activeRows()).toBe(1);
+
+        const leaseToken = yield* store.acquireSnapshotLease(databasePath, snapshotId, 60_000);
+        expect(yield* remove(1_000)).toEqual({expectedSnapshotId: snapshotId, state: 'in-use'});
+        expect(yield* activeRows()).toBe(1);
+        yield* store.releaseSnapshotLease(databasePath, leaseToken);
+
+        expect(yield* remove(1_000)).toMatchObject({state: 'removed'});
+        expect(yield* activeRows()).toBe(0);
       }).pipe(provideTestLayer(storeLayer)),
     ),
   );

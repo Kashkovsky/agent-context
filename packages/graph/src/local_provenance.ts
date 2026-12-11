@@ -77,6 +77,8 @@ export interface CodeGraphLocalProvenanceRecordV1 extends CodeGraphLocalProvenan
 export interface CodeGraphLocalProvenanceRecordV2 extends CodeGraphLocalProvenanceRecordBase {
   readonly registration: CodeGraphGitWorktreeRegistration;
   readonly schemaVersion: typeof LOCAL_PROVENANCE_SCHEMA_VERSION;
+  /** Last real graph use of this worktree (query, status or index). */
+  readonly usedAt?: string;
 }
 
 export type CodeGraphLocalProvenanceRecord = CodeGraphLocalProvenanceRecordV1 | CodeGraphLocalProvenanceRecordV2;
@@ -118,12 +120,16 @@ export type CodeGraphWorktreeReconciliationEvidenceCandidate =
       readonly registration: Extract<CodeGraphGitWorktreeRegistration, {readonly kind: 'linked'}>;
       readonly repositoryId: string;
       readonly state: 'candidate';
+      /** Last real graph use of this worktree (query, status or index). */
+      readonly usedAt?: string;
       readonly worktreeId: string;
     };
 
 export interface CodeGraphLocalProvenanceObservationOptions {
   /** @internal Deterministic race seam used to verify the final pre-publication identity check. */
   readonly beforePublishValidation?: () => Effect.Effect<void, unknown>;
+  /** Mark this observation as a real graph use (query, status or index) rather than a passive refresh. */
+  readonly use?: boolean;
 }
 
 export interface ResolveCodeGraphLocalAssociationOptions extends CodeGraphLocalProvenanceObservationOptions {
@@ -347,7 +353,7 @@ export const prepareCodeGraphLocalAssociationObservation = Effect.fn('codeGraph.
   function* (threadnoteHome: string, cwd: string, observeMetadata?: RepositoryIdentityMetadataObserver) {
     const resolved = yield* resolveRepositoryIdentityDetail(cwd, observeMetadata);
     const association = yield* Effect.cached(
-      recordResolvedCodeGraphLocalAssociation(threadnoteHome, resolved.identity, {}, resolved.gitDirectory),
+      recordResolvedCodeGraphLocalAssociation(threadnoteHome, resolved.identity, {use: true}, resolved.gitDirectory),
     );
     return {
       identity: resolved.identity,
@@ -427,20 +433,34 @@ const recordResolvedCodeGraphLocalAssociationUnlocked = Effect.fn('codeGraph.rec
       existing.schemaVersion === LOCAL_PROVENANCE_SCHEMA_VERSION &&
       sameCodeGraphGitWorktreeRegistration(existing.registration, registration.value) &&
       now - Date.parse(existing.observedAt) >= 0 &&
-      now - Date.parse(existing.observedAt) < LOCAL_PROVENANCE_REFRESH_MILLISECONDS
+      now - Date.parse(existing.observedAt) < LOCAL_PROVENANCE_REFRESH_MILLISECONDS &&
+      (options.use !== true ||
+        (existing.usedAt !== undefined &&
+          now - Date.parse(existing.usedAt) >= 0 &&
+          now - Date.parse(existing.usedAt) < LOCAL_PROVENANCE_REFRESH_MILLISECONDS))
     ) {
       return yield* associationForRecord(path, existing, 'verified');
     }
 
+    const observedAt = DateTime.formatIso(DateTime.makeUnsafe(now));
+    // A passive refresh never makes a view look newly used: carry the prior use, seeding it from the prior observation.
+    const usedAt =
+      options.use === true
+        ? observedAt
+        : existing === undefined
+          ? undefined
+          : ((existing.schemaVersion === LOCAL_PROVENANCE_SCHEMA_VERSION ? existing.usedAt : undefined) ??
+            existing.observedAt);
     const record = {
       ...(identity.branch === undefined ? {} : {branch: identity.branch}),
       canonicalWorktreePath: identity.repoRoot,
       checkoutId: identity.checkoutId,
       headCommit: identity.headCommit,
-      observedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+      observedAt,
       registration: registration.value,
       repositoryId: identity.repositoryId,
       schemaVersion: LOCAL_PROVENANCE_SCHEMA_VERSION,
+      ...(usedAt === undefined ? {} : {usedAt}),
       worktreeId: identity.worktreeId,
     } satisfies CodeGraphLocalProvenanceRecord;
     const content = `${JSON.stringify(record)}\n`;
@@ -617,6 +637,9 @@ export const readCodeGraphWorktreeReconciliationEvidenceCandidate = Effect.fn(
         registration: evidence.registration,
         repositoryId: evidence.repositoryId,
         state: 'candidate',
+        ...(final.record.schemaVersion === LOCAL_PROVENANCE_SCHEMA_VERSION && final.record.usedAt !== undefined
+          ? {usedAt: final.record.usedAt}
+          : {}),
         worktreeId: evidence.worktreeId,
       } satisfies CodeGraphWorktreeReconciliationEvidenceCandidate;
     }),
@@ -638,6 +661,7 @@ export function sameCodeGraphWorktreeReconciliationEvidenceCandidate(
     left.recordDigest === right.recordDigest &&
     left.recordIdentity === right.recordIdentity &&
     left.repositoryId === right.repositoryId &&
+    left.usedAt === right.usedAt &&
     left.worktreeId === right.worktreeId &&
     sameCodeGraphGitWorktreeRegistration(left.registration, right.registration)
   );
@@ -1138,6 +1162,13 @@ export function parseCodeGraphLocalProvenanceRecord(
       : undefined;
   if (value.schemaVersion === LOCAL_PROVENANCE_SCHEMA_VERSION && registration === undefined) return undefined;
   if (
+    value.schemaVersion === LOCAL_PROVENANCE_SCHEMA_VERSION &&
+    value.usedAt !== undefined &&
+    !isCanonicalTimestamp(value.usedAt)
+  ) {
+    return undefined;
+  }
+  if (
     target !== undefined &&
     (value.checkoutId !== target.checkoutId ||
       value.worktreeId !== target.worktreeId ||
@@ -1155,7 +1186,12 @@ export function parseCodeGraphLocalProvenanceRecord(
     worktreeId: value.worktreeId,
   };
   return value.schemaVersion === LOCAL_PROVENANCE_SCHEMA_VERSION
-    ? {...base, registration: registration!, schemaVersion: LOCAL_PROVENANCE_SCHEMA_VERSION}
+    ? {
+        ...base,
+        registration: registration!,
+        schemaVersion: LOCAL_PROVENANCE_SCHEMA_VERSION,
+        ...(typeof value.usedAt === 'string' ? {usedAt: value.usedAt} : {}),
+      }
     : {...base, schemaVersion: LOCAL_PROVENANCE_LEGACY_SCHEMA_VERSION};
 }
 

@@ -32,6 +32,7 @@ const CodeGraphDatabaseHealthSchema = Schema.Struct({
   ]),
   persistentExtensionSchemaRevision: Schema.optionalKey(Schema.Int),
   readySnapshots: NonNegativeInteger,
+  retiredSnapshots: NonNegativeInteger,
   schemaVersion: Schema.optionalKey(Schema.Int),
   snapshotFileCitationBaseIndexes: Schema.Union([
     Schema.Literal('current'),

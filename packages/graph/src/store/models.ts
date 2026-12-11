@@ -340,6 +340,7 @@ export interface CodeGraphDatabaseHealth {
   readonly snapshotFileCitationBaseIndexes: CodeGraphSnapshotFileCitationBaseIndexState;
   readonly snapshotFileCitationSchema: CodeGraphSnapshotFileCitationSchemaState;
   readonly readySnapshots: number;
+  readonly retiredSnapshots: number;
   readonly schemaVersion?: number;
 }
 
@@ -753,6 +754,11 @@ export interface CodeGraphViewRemovalStoreOptions extends CodeGraphSnapshotLease
   readonly cleanupEvidence?: CodeGraphRemovedViewCleanupEvidence;
   /** @internal Require the exact automatic-reconciliation schema again inside the final writer transaction. */
   readonly requireReconciliationSchema?: true;
+  /**
+   * Idle-release CAS: removal proceeds only when the active pointer was activated at or before this instant
+   * (epoch milliseconds) and no unexpired snapshot lease protects the snapshot.
+   */
+  readonly idleBeforeMilliseconds?: number;
 }
 
 export interface CodeGraphWorktreeReconciliationClaimOptions extends CodeGraphSnapshotLeaseWriterOptions {
@@ -876,6 +882,10 @@ export type CodeGraphViewRemovalResult =
   | {
       readonly expectedSnapshotId: string;
       readonly state: 'not-found';
+    }
+  | {
+      readonly expectedSnapshotId: string;
+      readonly state: 'in-use';
     };
 
 export type CodeGraphViewObservationResult =

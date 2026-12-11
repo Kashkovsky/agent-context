@@ -241,7 +241,8 @@ export class CodeGraphQueryService extends Context.Service<
         callerCwd = identity.repoRoot,
       ) =>
         Effect.gen(function* () {
-          if (!identityAlreadyObserved) yield* recordVerifiedCodeGraphLocalAssociation(threadnoteHome, identity);
+          if (!identityAlreadyObserved)
+            yield* recordVerifiedCodeGraphLocalAssociation(threadnoteHome, identity, {use: true});
           const projectScope = yield* observeCodeGraphQueryScope(threadnoteHome, callerCwd, identity, languagePacks, {
             ...options,
             onScopedRoute:
@@ -727,7 +728,7 @@ export class CodeGraphQueryService extends Context.Service<
                   options.telemetry,
                   'graph.query.execute',
                   'query-repository-identity',
-                  resolveAndRecordCodeGraphLocalAssociation(options.threadnoteHome, options.cwd),
+                  resolveAndRecordCodeGraphLocalAssociation(options.threadnoteHome, options.cwd, {use: true}),
                   'fallback',
                 )).identity;
               const projectScope =
