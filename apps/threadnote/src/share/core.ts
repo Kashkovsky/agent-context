@@ -56,6 +56,8 @@ class ShareOperationError extends Schema.TaggedError<ShareOperationError, {reado
   {
     cause: Schema.optionalKey(Schema.Defect()),
     message: Schema.String,
+    /** A bounded failure code for callers that branch on the failure, such as the team memory writer. */
+    reason: Schema.optionalKey(Schema.Literal('worktree-diverged')),
   },
 ) {}
 

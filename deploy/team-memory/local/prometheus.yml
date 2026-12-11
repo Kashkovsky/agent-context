@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+rule_files:
+  - /etc/prometheus/alerts.yaml
+scrape_configs:
+  - job_name: threadnote-team-memory-writer
+    authorization:
+      credentials_file: /var/run/secrets/threadnote/bearer/token
+    static_configs:
+      - targets: ['writer:8080']
+  - job_name: threadnote-team-memory-readers
+    authorization:
+      credentials_file: /var/run/secrets/threadnote/bearer/token
+    static_configs:
+      - targets: ['reader-a:8080', 'reader-b:8080', 'reader-c:8080']

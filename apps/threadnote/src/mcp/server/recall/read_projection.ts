@@ -1,7 +1,35 @@
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {Array as EffectArray, pipe as EffectArrayPipe, Predicate} from 'effect';
 import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
+import {parseMemoryDocument} from '@threadnote/memory/document';
 import type {MemoryReadResource} from '@threadnote/memory/read/projection';
+import {memoryRecordCallerContentHash} from '@threadnote/memory/content-hash';
+
+export interface MemoryReadContentHash {
+  readonly contentHash: string;
+  readonly uri: string;
+}
+
+/** Text clients get one trailing `contentHash:` line; dual clients get `contentHash(es)` in the structured content. */
+export function memoryReadContentHashes(resources: readonly MemoryReadResource[], dual: boolean) {
+  const hashes: readonly MemoryReadContentHash[] = EffectArray.flatMap(resources, resource => {
+    const record = parseMemoryDocument(resource.uri, resource.text);
+    return record === undefined ? [] : [{contentHash: memoryRecordCallerContentHash(record), uri: resource.uri}];
+  });
+  const values = EffectArray.map(hashes, item =>
+    hashes.length === 1 ? item.contentHash : `${item.uri} ${item.contentHash}`,
+  );
+  return {
+    fields: {
+      ...(hashes.length === 1 ? {contentHash: hashes[0].contentHash} : {}),
+      ...(hashes.length > 0 ? {contentHashes: hashes} : {}),
+    },
+    notices:
+      dual || hashes.length === 0
+        ? []
+        : [{type: 'text' as const, text: `contentHash: ${EffectArray.join(values, '; ')}`}],
+  };
+}
 
 export function memoryReadResourcesFromNativeResult(
   result: CallToolResult,

@@ -31,7 +31,7 @@ import {
   writeMemoryFileChecked,
   writeSharedWorktreeFile,
 } from '../../share/index.js';
-import {currentPackageVersion, safeTimestamp, sha256} from '../../utils.js';
+import {currentPackageVersion} from '../../utils.js';
 import {errorMessage} from '@threadnote/platform/errors';
 import {
   assertShareGitPublicationImages,
@@ -45,7 +45,7 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import {withMemoryUriLocks} from '@threadnote/memory/lock';
 import {loadRecallMemoryIdentities, withRecallIdentityPreparation} from '@threadnote/recall/index';
 import {syncSharedReposBeforeAgentRead} from '../../effect/share.js';
-import {withSharedRepositoryLock} from '../../effect/share/lock.js';
+import {type SharedMemoryServerMode, withShareWriteLock, withSharedRepositoryLock} from '../../effect/share/lock.js';
 import {ResourceStore, type ResourceStoreMutation} from '@threadnote/store/resource-store';
 import {
   assertMemoryDocumentSchemaWritable,
@@ -82,6 +82,7 @@ import {
   readMemoryWithRelocations,
   recordMemoryRelocation,
 } from '@threadnote/memory/relocation';
+import {documentCallerContentHash, expectedContentHashOutcome} from './memory_content_hash.js';
 import {resolveLocalMemoryReplacementTarget} from '../../memory/replacement_target.js';
 import {topicMaintenanceReplacementError, type TopicMaintenanceManifestV1} from '@threadnote/memory/topic-maintenance';
 import {validateApprovedTopicMaintenanceSourceWrite} from '@threadnote/memory/topic-maintenance-acceptance';
@@ -106,6 +107,7 @@ import {
   uriSegment,
 } from './common.js';
 import {memoryReadErrorResult} from './memory_read_recovery.js';
+import {inactiveMemoryDirectoryUris, memoryDirectoryUri, memoryUriFor, shouldUseStableMemoryUri} from './memory_uri.js';
 import {resolveMemoryIdentityAliases, verifyResolvedMemoryIdentity} from '@threadnote/recall/memory/identity';
 import {refreshRecallDerivedIndexesAfterCanonicalMutation} from '@threadnote/recall/mcp/refresh';
 import * as EffectString from 'effect/String';
@@ -517,6 +519,10 @@ export interface WriteDurableMemoryParams {
   readonly deferredCodeAnchor?: DeferredCodeAnchorWriteRequest;
   /** Composite mutations refresh once from their final state after every enclosing lock is released. */
   readonly deferRecallIndexRefresh?: boolean;
+  /** A caller content hash, or `absent`; checked inside the memory URI lock. */
+  readonly expectedContentHash?: string;
+  /** Keywords, clearKeywords or regenerateKeywords were passed; the unchanged-content shortcut must not apply. */
+  readonly keywordArguments?: boolean;
   readonly expectedReplaceContent?: string;
   readonly expectedReplaceContentHash?: string;
   readonly expectedReplaceMemoryId?: string;
@@ -532,6 +538,13 @@ export interface WriteDurableMemoryParams {
   readonly operation?: 'create' | 'replace' | 'upsert';
   readonly prepared?: PreparedPersonalMemoryWrite;
   readonly replaceUri?: string;
+  /** A team memory server handoff: its active file name is unique for the exact project and topic. */
+  readonly serverHandoff?: boolean;
+  /**
+   * Runs on the result while the memory URI locks are still held, for example the journal append of a server handoff,
+   * so that a cleanup step of the same URI cannot run between the store change and the journal.
+   */
+  readonly inUriLocks?: (result: CallToolResult) => Effect.Effect<CallToolResult>;
   readonly skipMemoryIdentityLock?: boolean;
   readonly sharedPublication?: {
     readonly prepared: PreparedSharedMemoryWrite;
@@ -771,6 +784,30 @@ function writeDurableMemoryResolved(config: RuntimeConfig, params: WriteDurableM
         const schemaRewriteError = memorySchemaRewriteError(destinationRecord.content);
         if (schemaRewriteError) return argumentError(schemaRewriteError.message);
       }
+      // Defense for D-HANDOFF-TOPIC: a server handoff never replaces the active handoff of another project or topic.
+      if (
+        params.serverHandoff === true &&
+        destinationRecord?.metadata.kind === 'handoff' &&
+        destinationRecord.metadata.status === 'active' &&
+        (destinationRecord.metadata.project !== finalMetadata.project ||
+          destinationRecord.metadata.topic !== finalMetadata.topic)
+      ) {
+        return argumentError(
+          `Handoff file ${memoryUri} holds the active handoff of another project or topic. Nothing was written.`,
+        );
+      }
+      const hashEarlyResult = yield* expectedContentHashOutcome(
+        config,
+        params.expectedContentHash,
+        {memory, metadata: finalMetadata, targetUri: params.replaceUri ?? memoryUri, uri: memoryUri},
+        params.replaceUri ? currentReplaceTarget : destinationRecord,
+        {
+          destination: destinationRecord,
+          inactiveDirectoryUris: () => inactiveMemoryDirectoryUris(config, finalMetadata),
+          keywordArguments: params.keywordArguments === true,
+        },
+      );
+      if (hashEarlyResult !== undefined) return hashEarlyResult;
       if (destinationExists && !params.replaceUri) {
         return argumentError(
           `Memory ${memoryUri} already exists. Pass replaceUri: "${memoryUri}" to update it explicitly.`,
@@ -839,6 +876,7 @@ function writeDurableMemoryResolved(config: RuntimeConfig, params: WriteDurableM
           yield* discardDeferredCodeAnchorIntent(config, params.replaceUri);
         }
       }
+      const callerHash = documentCallerContentHash(memoryUri, memory);
       const messages = [`Stored memory: ${memoryUri}`];
       let replacementCleanupPending = false;
       if (params.replaceUri && !isInPlaceUpdate) {
@@ -854,15 +892,20 @@ function writeDurableMemoryResolved(config: RuntimeConfig, params: WriteDurableM
       }
       const result: CallToolResult = {
         content: [{type: 'text', text: EffectArray.join(messages, '\n')}],
-        structuredContent: {memoryUri, replacementCleanupPending},
+        structuredContent: {
+          memoryUri,
+          replacementCleanupPending,
+          ...(callerHash === undefined ? {} : {contentHash: callerHash}),
+        },
       };
       return result;
     });
     const observer = yield* CurrentHandoffSaveObserver;
     if (observer) yield* observer.stage('canonical-wait');
+    const locked = params.inUriLocks === undefined ? mutation : Effect.flatMap(mutation, params.inUriLocks);
     return yield* params.deferredCodeAnchor
-      ? withDeferredCodeAnchorMutationLocks(fs, config, uris, mutation)
-      : withMemoryUriLocks(fs, config.agentContextHome, uris, mutation);
+      ? withDeferredCodeAnchorMutationLocks(fs, config, uris, locked)
+      : withMemoryUriLocks(fs, config.agentContextHome, uris, locked);
   });
   const serializedWrite =
     params.replaceUri && isInSharedNamespace(config, params.replaceUri)
@@ -875,9 +918,11 @@ export function writeCursorCloudSharedMemory(
   config: RuntimeConfig,
   scope: CursorCloudShareScope,
   params: WriteDurableMemoryParams,
+  server?: SharedMemoryServerMode,
 ) {
-  const write = withSharedRepositoryLock(
+  const write = withShareWriteLock(
     config,
+    server?.lock,
     Effect.gen(function* () {
       if (params.metadata.kind !== 'durable') {
         return argumentError('Cursor Cloud shared memory writes support durable memories only.');
@@ -888,9 +933,9 @@ export function writeCursorCloudSharedMemory(
       const publication = params.sharedPublication;
       const prepared = publication?.prepared ?? (yield* prepareCursorCloudSharedMemory(config, scope, params));
       const targetUri = prepared.memoryUri;
-      if (!resourceIdIsWithin(targetUri, scope.root)) {
+      if (!resourceIdIsWithin(targetUri, scope.root))
         return argumentError(`Cursor Cloud durable memory writes must stay within ${scope.root}.`);
-      }
+      if (server?.refuseTarget !== undefined) yield* server.refuseTarget(targetUri);
       const resolved = yield* resolveTeam(config, scope.team);
       assertShareTeamWritable(resolved, 'write Cursor Cloud memories');
       if (publication && resolved.config.remote !== publication.expectedRemote)
@@ -926,6 +971,18 @@ export function writeCursorCloudSharedMemory(
           yield* verifyAuthoredMemoryRelationTargetIdentities(config, params.expectedSourceContent ?? []);
           const existingTarget = yield* readSharedPublicationMemory(config, targetUri);
           const resumed = publication?.resume === true && existingTarget?.content === prepared.memory;
+          if (!resumed) {
+            const hashEarlyResult = yield* expectedContentHashOutcome(
+              config,
+              server?.impliedExpectedHash(params.expectedContentHash, existingTarget) ?? params.expectedContentHash,
+              {memory: prepared.memory, metadata: prepared.finalMetadata, targetUri, uri: targetUri},
+              existingTarget,
+              // Shared teams only hold active durable/projects memories (`sharedUriFor` refuses any other
+              // path), so no archived copy can exist there and the inactive scan is skipped.
+              {inactiveDirectoryUris: () => [], keywordArguments: params.keywordArguments === true},
+            );
+            if (hashEarlyResult !== undefined) return hashEarlyResult;
+          }
           if (params.operation === 'create' && existingTarget && !resumed)
             return argumentError(`Shared memory ${targetUri} already exists.`);
           if (
@@ -1026,9 +1083,10 @@ export function writeCursorCloudSharedMemory(
                 expectedContent: prepared.expectedReplaceContent,
               })
             : undefined;
+          const sharedCallerHash = documentCallerContentHash(targetUri, scrub.cleaned);
           const gitMessages = verified
             ? [`Verified shared Git publication: ${verified.commit}`]
-            : yield* publishShareGitChange(resolved.config.worktree, relativePath, commitMessage);
+            : yield* (server?.commit ?? publishShareGitChange)(resolved.config.worktree, relativePath, commitMessage);
           const messages = [`${existingTarget ? 'Updated' : 'Stored'} shared memory: ${targetUri}`, ...gitMessages];
           return {
             _meta: {
@@ -1044,7 +1102,8 @@ export function writeCursorCloudSharedMemory(
             content: [{type: 'text' as const, text: EffectArray.join(messages, '\n')}],
             structuredContent: {
               memoryUri: targetUri,
-              persistence: 'shared-git-pushed',
+              persistence: server ? 'shared-git-committed' : 'shared-git-pushed',
+              ...(sharedCallerHash === undefined ? {} : {contentHash: sharedCallerHash}),
               ...(verified
                 ? {publication: verified, memoryId: projected.metadata.memoryId, content: prepared.memory}
                 : {}),
@@ -1103,6 +1162,7 @@ export function preparePersonalMemoryWrite(
     | 'expectedSourceContent'
     | 'metadata'
     | 'replaceUri'
+    | 'serverHandoff'
   >,
 ) {
   return Effect.gen(function* () {
@@ -1140,7 +1200,10 @@ export function preparePersonalMemoryWrite(
 
 const preparePersonalMemoryWriteResolved = Effect.fn('mcpServer.preparePersonalMemoryWrite')(function* (
   config: RuntimeConfig,
-  params: Pick<WriteDurableMemoryParams, 'bodyText' | 'expectedReplaceContent' | 'metadata' | 'replaceUri'>,
+  params: Pick<
+    WriteDurableMemoryParams,
+    'bodyText' | 'expectedReplaceContent' | 'metadata' | 'replaceUri' | 'serverHandoff'
+  >,
 ) {
   const [replaced] = params.replaceUri ? yield* readMemoryRecordsByUri(config, [params.replaceUri]) : [];
   if (replaced) {
@@ -1197,7 +1260,7 @@ const preparePersonalMemoryWriteResolved = Effect.fn('mcpServer.preparePersonalM
   const candidateMetadata: MemoryMetadata =
     params.replaceUri === undefined ? metadata : {...metadata, supersedes: params.replaceUri};
   const candidateMemory = formatMemoryDocument('MEMORY', candidateMetadata, params.bodyText);
-  const memoryUri = yield* memoryUriFor(config, candidateMemory, candidateMetadata);
+  const memoryUri = yield* memoryUriFor(config, candidateMemory, candidateMetadata, params.serverHandoff === true);
   const isInPlaceUpdate = params.replaceUri !== undefined && params.replaceUri === memoryUri;
   const finalMetadata: MemoryMetadata = isInPlaceUpdate
     ? {...metadata, supersedes: replacementLifecycle?.metadata.supersedes}
@@ -1263,6 +1326,14 @@ const writeSharedMemoryReplacement = Effect.fn('mcp_server.writeSharedMemoryRepl
   if (!existingTarget) {
     return argumentError(`Shared memory ${targetUri} no longer exists.`);
   }
+  const hashEarlyResult = yield* expectedContentHashOutcome(
+    config,
+    params.expectedContentHash,
+    {memory: scrub.cleaned, metadata, targetUri, uri: targetUri},
+    existingTarget,
+    {inactiveDirectoryUris: () => [], keywordArguments: params.keywordArguments === true},
+  );
+  if (hashEarlyResult !== undefined) return hashEarlyResult;
   const projected = parseMemoryDocument(targetUri, scrub.cleaned);
   if (!projected || projected.metadata.topicMaintenanceError)
     return argumentError('Topic maintenance shared projection is malformed or stale.');
@@ -1292,7 +1363,11 @@ const writeSharedMemoryReplacement = Effect.fn('mcp_server.writeSharedMemoryRepl
   messages.push(
     ...(yield* publishShareGitChange(resolved.config.worktree, relativePath, `share: update ${relativePath}`)),
   );
-  const result: CallToolResult = {content: [{type: 'text', text: EffectArray.join(messages, '\n')}]};
+  const callerHash = documentCallerContentHash(targetUri, scrub.cleaned);
+  const result: CallToolResult = {
+    content: [{type: 'text', text: EffectArray.join(messages, '\n')}],
+    ...(callerHash === undefined ? {} : {structuredContent: {contentHash: callerHash}}),
+  };
   return result;
 });
 
@@ -1349,42 +1424,6 @@ const ensureMemoryDirectory = Effect.fn('mcp_server.ensureMemoryDirectory')(func
   const store = yield* ResourceStore;
   yield* store.makeDirectory(resourceStoreLocation(config), directoryUri);
 });
-
-const memoryUriFor = Effect.fn('mcpServer.memoryUriFor')(function* (
-  config: RuntimeConfig,
-  memory: string,
-  metadata: MemoryMetadata,
-) {
-  const filename = shouldUseStableMemoryUri(metadata)
-    ? `${uriSegment(metadata.topic ?? 'current')}.md`
-    : `threadnote-${safeTimestamp()}-${Effect2.pipe(yield* sha256(memory), EffectString.slice(0, 12))}.md`;
-  return `${memoryDirectoryUri(config, metadata)}/${filename}`;
-});
-
-function memoryDirectoryUri(config: RuntimeConfig, metadata: MemoryMetadata): string {
-  const baseUri = `threadnote://user/${uriSegment(config.user)}/memories`;
-  const projectSegment = uriSegment(metadata.project ?? 'general');
-  switch (metadata.kind) {
-    case 'preference':
-      return metadata.status === 'active'
-        ? `${baseUri}/preferences`
-        : `${baseUri}/preferences/${uriSegment(metadata.status)}`;
-    case 'handoff':
-      return `${baseUri}/handoffs/${uriSegment(metadata.status)}/${projectSegment}`;
-    case 'incident':
-      return `${baseUri}/incidents/${uriSegment(metadata.status)}/${projectSegment}`;
-    case 'smoke':
-      return `${baseUri}/smoke/${uriSegment(metadata.status)}`;
-    case 'durable':
-      return metadata.status === 'active'
-        ? `${baseUri}/durable/projects/${projectSegment}`
-        : `${baseUri}/durable/${uriSegment(metadata.status)}/${projectSegment}`;
-  }
-}
-
-function shouldUseStableMemoryUri(metadata: MemoryMetadata): boolean {
-  return metadata.status === 'active' && metadata.topic !== undefined && metadata.kind !== 'smoke';
-}
 
 const memoryWriteMode = Effect.fn('mcp_server.memoryWriteMode')(function* (
   ov: string,

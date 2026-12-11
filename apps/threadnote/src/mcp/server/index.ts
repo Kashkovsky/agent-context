@@ -8,11 +8,14 @@ import {
   isCursorCloudPersonalToolset,
   mcpToolCapabilities,
   parseMcpToolset,
+  teamMemoryContractText,
 } from '../toolset.js';
 import {currentPackageVersion} from '../../utils.js';
 import {getRuntimeConfig as getApplicationRuntimeConfig} from '../../runtime.js';
 import {
   EffectMcpServerAdapter,
+  type EffectMcpServerRegistry,
+  MCP_PROGRESS_HEARTBEAT_MILLISECONDS,
   mcpResourceInvalidParamsError,
   McpInput,
   mcpProgressHeartbeatMilliseconds,
@@ -65,14 +68,10 @@ import {
   type CodeGraphDiagramResources,
 } from '../code_graph_diagram_resource.js';
 import {registerArchiveTool} from './archive.js';
-import {
-  registerCandidateMemoryTools,
-  registerReadTool,
-  registerRecallFeedbackTool,
-  registerSearchTool,
-} from './recall.js';
+import {registerCandidateMemoryTools, registerReadTool, registerSearchTool} from './recall.js';
+import {registerRecallFeedbackTool} from './recall_feedback.js';
 import {registerListTool} from './list.js';
-import {registerFinalizeCodeRefsTool, registerStoreTool} from './store.js';
+import {registerFinalizeCodeRefsTool, registerMemoryWriteStatusTool, registerStoreTool} from './store.js';
 import {registerSourceEvidenceTools} from './source_evidence.js';
 import {registerObsidianEvidenceTools} from './obsidian_evidence.js';
 import {
@@ -92,7 +91,13 @@ import {registerKnowledgeDeltaGitProposalTool, registerTopicMaintenanceGitPropos
 import {registerProcedurePublicationTools} from './procedure.js';
 import {registerActivationProofTool} from './activation.js';
 import {registerWorkflowTaskTool} from './workflow.js';
-import {resolveMemoryScope, type MemoryScopeSource} from './cursor_cloud_memory.js';
+import {
+  memoryScopeForwardsWrites,
+  memoryScopeServerReads,
+  memoryScopeWriter,
+  resolveMemoryScope,
+  type MemoryScopeSource,
+} from './cursor_cloud_memory.js';
 import {
   runInstallSharedSkillTool,
   runListSharedSkillsTool,
@@ -198,6 +203,31 @@ export const mcpServerEffect = (brokerChild: boolean) =>
       Effect.provideService(Logger.LogToStderr, true),
     ),
   );
+
+/**
+ * Registers exactly the team memory tools over a configured share scope. The team memory HTTP server composes this
+ * registration; the stdio toolsets do not use it.
+ */
+export function registerTeamMemoryTools(
+  server: EffectMcpServerRegistry,
+  config: RuntimeConfig,
+  scopeSource: MemoryScopeSource,
+): void {
+  const progressTiming: RecallProgressTiming = {heartbeatMilliseconds: MCP_PROGRESS_HEARTBEAT_MILLISECONDS};
+  const contract = teamMemoryContractText(memoryScopeServerReads(scopeSource) ? 'share' : 'team');
+  registerSearchTool(
+    server,
+    config,
+    'recall_context',
+    `Call at the start of a task with project. Ranks memories from every allowed team share together; each result URI names its share. Results are unread threadnote:// pointers; read useful ones with read_context. ${contract}`,
+    progressTiming,
+    scopeSource,
+  );
+  registerReadTool(server, config, 'read_context', 'Read a recalled threadnote:// pointer as evidence.', scopeSource);
+  registerListTool(server, config, 'list_context', 'List a threadnote:// share directory.', scopeSource);
+  registerStoreTool(server, config, 'remember_context', `Store memory. ${contract}`, scopeSource);
+  registerMemoryWriteStatusTool(server, config, memoryScopeWriter(scopeSource), memoryScopeForwardsWrites(scopeSource));
+}
 
 const MCP_STARTUP_TASK_LOG_WRITE_TIMEOUT_MILLISECONDS = 500;
 
@@ -514,11 +544,11 @@ function registerTools(
           allowUncitedPendingCodeRefs: McpInput.boolean(
             'Allow pending citations; discard private intent only after source removal.',
           ),
-          message: McpInput.string('Commit message override; defaults to "share: publish <path>"'),
+          message: McpInput.string('Commit message; default "share: publish <path>"'),
           preview: McpInput.boolean('Shared bytes without writing or committing.'),
-          push: McpInput.boolean('Push to remote after committing; defaults to true'),
+          push: McpInput.boolean('Push after commit; default true'),
           redact: McpInput.boolean('Replace soft-leak local paths with placeholders; credentials still block.'),
-          team: McpInput.string('Team name; defaults to the configured default team'),
+          team: McpInput.string('Team; default is the configured default team'),
           uri: McpInput.string('Required threadnote:// or compact memories/ memory URI to publish'),
         },
       },
@@ -774,15 +804,15 @@ function registerTools(
         ),
         force: McpInput.boolean('Replace an existing shared artifact with different content'),
         kind: McpInput.literals(['skill', 'command'], 'Artifact kind when path inference is ambiguous'),
-        message: McpInput.string('Commit message override; defaults to "share: publish <path>"'),
+        message: McpInput.string('Commit message; default "share: publish <path>"'),
         name: McpInput.string('Shared artifact name; defaults to skill directory or command file stem'),
         path: McpInput.string('Required local path to SKILL.md or a Claude command markdown file'),
         preview: McpInput.boolean('Return the bytes that would land in the shared git repo'),
-        push: McpInput.boolean('Push to remote after committing; defaults to true'),
+        push: McpInput.boolean('Push after commit; default true'),
         redact: McpInput.boolean(
           'Ignored for agent artifacts. The memory-share scrubber does not run on skills, commands, or packs.',
         ),
-        team: McpInput.string('Team name; defaults to the configured default team'),
+        team: McpInput.string('Team; default is the configured default team'),
       },
     },
     ({agent, allowBinary, force, kind, message, name, path, preview, push, redact, team}) => {
@@ -821,11 +851,11 @@ function registerTools(
         message: McpInput.string('Commit message override'),
         path: McpInput.string('Required local path to a threadnote-bundle.json manifest'),
         preview: McpInput.boolean('Return what would land in the shared git repo without writing'),
-        push: McpInput.boolean('Push to remote after committing; defaults to true'),
+        push: McpInput.boolean('Push after commit; default true'),
         redact: McpInput.boolean(
           'Ignored for agent artifacts. The memory-share scrubber does not run on skills, commands, or packs.',
         ),
-        team: McpInput.string('Team name; defaults to the configured default team'),
+        team: McpInput.string('Team; default is the configured default team'),
       },
     },
     ({allowBinary, force, message, path, preview, push, redact, team}) => {
@@ -849,7 +879,7 @@ function registerTools(
         agent: McpInput.literals(['codex', 'claude', 'cursor'], 'Optional agent filter'),
         kind: McpInput.literals(['skill', 'command', 'pack'], 'Optional kind filter'),
         name: McpInput.string('Optional shared artifact name filter'),
-        team: McpInput.string('Team name; defaults to the configured default team'),
+        team: McpInput.string('Team; default is the configured default team'),
       },
     },
     ({agent, kind, name, team}) => runListSharedSkillsTool(config, {agent, kind, name, team}),
@@ -867,7 +897,7 @@ function registerTools(
         force: McpInput.boolean('Replace an existing installed artifact with different content'),
         kind: McpInput.literals(['skill', 'command', 'pack'], 'Artifact kind; required when name is ambiguous'),
         name: McpInput.string('Required shared artifact name to install'),
-        team: McpInput.string('Team name; defaults to the configured default team'),
+        team: McpInput.string('Team; default is the configured default team'),
       },
     },
     ({agent, dryRun, force, kind, name, team}) => {

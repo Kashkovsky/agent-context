@@ -91,6 +91,7 @@ import {
 } from '../core.js';
 
 import {assertSharedWorktreeFileReady, publishShareGitChange, writeSharedWorktreeFile} from '../git.js';
+import {notifySharePublished} from '../publish_notification.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
@@ -263,6 +264,8 @@ export const runSharePublish = Effect.fn('share.runSharePublish')(function* (
     yield* Console.log(gitMessage);
   }
   yield* Console.log(`Published ${sourceUri} -> ${targetUri}`);
+  // After a successful push only; without a configured endpoint this does nothing.
+  if (!dryRun && options.push !== false) yield* notifySharePublished(team.name);
 });
 
 export const runSharePublishArtifact = Effect.fn('share.runSharePublishArtifact')(function* (

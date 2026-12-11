@@ -50,6 +50,17 @@ export interface ExclusiveFileLockOptions {
    * age gate.
    */
   readonly recoverReusedProcessIdImmediately?: boolean;
+  /**
+   * An identity of the host instance (for example one container) that the token records. A lock whose owner
+   * recorded the same instance identity and the PID of this process, as another process start, is recovered at
+   * once: its owner was an earlier process of this instance, so it is dead. A lock whose owner recorded another
+   * instance identity (or whose owner recorded one when this process has none) is recovered only by the stale age:
+   * the owner can run in another PID namespace, so a PID that is not running here does not prove it dead. Locks
+   * whose owner recorded no identity keep the PID checks and the age gate.
+   */
+  readonly instanceIdentity?: string;
+  /** Runs once when the heartbeat finds that the lock is no longer this holder's. */
+  readonly onLost?: (lockPath: string) => Effect.Effect<void, never>;
   readonly staleAfterMilliseconds: number;
   readonly waitTimeoutMilliseconds: number;
 }
@@ -126,6 +137,7 @@ export function fileLockBusyMessage(error: FileLockTimeout): string {
 }
 
 export interface FileLockOwner {
+  readonly instanceIdentity?: string;
   readonly processId: number;
   readonly processStartIdentity?: string;
   readonly token: string;
@@ -203,6 +215,7 @@ function withFileLock<A, E, R>(
       yield* fs.makeDirectory(pathService.dirname(lockPath), {recursive: true});
     const token = yield* fileLockToken(
       nativeDirectory !== undefined || options.useCanonicalProcessStartIdentity === true,
+      options.instanceIdentity,
     );
     const startedAt = yield* Clock.currentTimeMillis;
     const budget = yield* CurrentNativeWaitBudget;
@@ -320,7 +333,7 @@ function withFileLock<A, E, R>(
           nativeDirectory === undefined
             ? refreshFileLockLease(lockPath, token, heartbeatIntervalMilliseconds, () => {
                 lost = true;
-              })
+              }).pipe(Effect.andThen(options.onLost?.(lockPath) ?? Effect.void))
             : Effect.gen(function* () {
                 for (;;) {
                   yield* Effect.sleep(heartbeatIntervalMilliseconds);
@@ -330,7 +343,7 @@ function withFileLock<A, E, R>(
                   }).pipe(Effect.result);
                   if (refreshed._tag === 'Failure') {
                     lost = true;
-                    return;
+                    return yield* options.onLost?.(lockPath) ?? Effect.void;
                   }
                 }
               }),
@@ -443,11 +456,12 @@ function acquireRecoveryGuard(
   guardPath: string,
   options: Pick<
     ExclusiveFileLockOptions,
-    'allowUnverifiedStaleRecovery' | 'staleAfterMilliseconds' | 'useCanonicalProcessStartIdentity'
+    'allowUnverifiedStaleRecovery' | 'instanceIdentity' | 'staleAfterMilliseconds' | 'useCanonicalProcessStartIdentity'
   >,
 ): Effect.Effect<string | undefined, unknown, SecureRandom.SecureRandom | SystemInfo> {
   return Effect.gen(function* () {
-    const token = yield* fileLockToken(options.useCanonicalProcessStartIdentity === true);
+    // The guard records the instance identity too, so that a guard of another instance waits for the stale age.
+    const token = yield* fileLockToken(options.useCanonicalProcessStartIdentity === true, options.instanceIdentity);
     if (yield* tryWriteLockToken(fs, guardPath, token)) {
       return token;
     }
@@ -477,6 +491,7 @@ function staleDeadLockToken(
   options: Pick<
     ExclusiveFileLockOptions,
     | 'allowUnverifiedStaleRecovery'
+    | 'instanceIdentity'
     | 'recoverReusedProcessIdImmediately'
     | 'staleAfterMilliseconds'
     | 'useCanonicalProcessStartIdentity'
@@ -489,10 +504,30 @@ function staleDeadLockToken(
     const info = yield* fs.stat(path);
     if ((yield* readStableFileLockToken(path)) !== token) return undefined;
     const owner = fileLockOwner(token);
-    if (owner && !system.isProcessRunning(owner.processId)) {
+    // An owner of another instance (for example another container) can run in another PID namespace: this process
+    // cannot see its PID, so the PID checks prove nothing. Only the stale age recovers its lock. An owner token
+    // without an identity cannot be told apart from another container, so the PID checks below apply to it; a holder
+    // that must not lose its lock that way (the team memory writer on Linux) refuses to start without an identity.
+    const foreignOwner = owner?.instanceIdentity !== undefined && owner.instanceIdentity !== options.instanceIdentity;
+    if (owner && !foreignOwner && !system.isProcessRunning(owner.processId)) {
       return token;
     }
-    if (owner?.processStartIdentity && options.recoverReusedProcessIdImmediately) {
+    if (
+      owner?.processStartIdentity &&
+      owner.instanceIdentity !== undefined &&
+      owner.instanceIdentity === options.instanceIdentity &&
+      owner.processId === system.processId
+    ) {
+      const ownStartIdentity = yield* selectedProcessStartIdentity(
+        system,
+        system.processId,
+        options.useCanonicalProcessStartIdentity === true,
+      );
+      if (ownStartIdentity !== undefined && ownStartIdentity !== owner.processStartIdentity) {
+        return token;
+      }
+    }
+    if (owner?.processStartIdentity && !foreignOwner && options.recoverReusedProcessIdImmediately) {
       const currentStartIdentity = yield* selectedProcessStartIdentity(
         system,
         owner.processId,
@@ -507,6 +542,7 @@ function staleDeadLockToken(
     if (modifiedAt === undefined || now - modifiedAt <= options.staleAfterMilliseconds) {
       return undefined;
     }
+    if (foreignOwner) return token;
     if (owner?.processStartIdentity) {
       const currentStartIdentity = yield* selectedProcessStartIdentity(
         system,
@@ -588,10 +624,21 @@ function refreshFileLockLease(
   return Effect.gen(function* () {
     while (true) {
       yield* Effect.sleep(intervalMilliseconds);
-      const now = yield* DateTime.nowAsDate;
-      const refreshed = yield* fromPromise('fileLock.refreshStableLease', () =>
-        runtimeTouchBoundedStableRegularFile(lockPath, 4_096, new TextEncoder().encode(`${token}\n`), now),
-      ).pipe(Effect.orElseSucceed(() => false));
+      const refresh = Effect.gen(function* () {
+        const now = yield* DateTime.nowAsDate;
+        return yield* fromPromise('fileLock.refreshStableLease', () =>
+          runtimeTouchBoundedStableRegularFile(lockPath, 4_096, new TextEncoder().encode(`${token}\n`), now),
+        );
+      });
+      // A token mismatch is a loss at once. An I/O error is tried once more after a short delay before it is a loss.
+      const refreshed = yield* refresh.pipe(
+        Effect.catch(() =>
+          Effect.sleep(Math.min(1_000, intervalMilliseconds)).pipe(
+            Effect.andThen(refresh),
+            Effect.orElseSucceed(() => false),
+          ),
+        ),
+      );
       if (!refreshed) {
         onLost?.();
         return;
@@ -600,7 +647,10 @@ function refreshFileLockLease(
   }).pipe(Effect.ignore);
 }
 
-const fileLockToken = Effect.fn('fileLock.token')(function* (useCanonicalProcessStartIdentity: boolean) {
+const fileLockToken = Effect.fn('fileLock.token')(function* (
+  useCanonicalProcessStartIdentity: boolean,
+  instanceIdentity?: string,
+) {
   const crypto = yield* SecureRandom.SecureRandom;
   const system = yield* SystemInfo;
   const processStartIdentity = yield* selectedProcessStartIdentity(
@@ -609,6 +659,7 @@ const fileLockToken = Effect.fn('fileLock.token')(function* (useCanonicalProcess
     useCanonicalProcessStartIdentity,
   );
   return JSON.stringify({
+    ...(instanceIdentity ? {instanceIdentity} : {}),
     processId: system.processId,
     ...(processStartIdentity ? {processStartIdentity} : {}),
     token: yield* crypto.uuidV4(),
@@ -632,10 +683,13 @@ function fileLockOwner(token: string): FileLockOwner | undefined {
       parsed.processId > 0 &&
       (parsed.processStartIdentity === undefined ||
         (typeof parsed.processStartIdentity === 'string' && parsed.processStartIdentity.length > 0)) &&
+      (parsed.instanceIdentity === undefined ||
+        (typeof parsed.instanceIdentity === 'string' && parsed.instanceIdentity.length > 0)) &&
       typeof parsed.token === 'string' &&
       parsed.token.length > 0
     ) {
       return {
+        ...(parsed.instanceIdentity === undefined ? {} : {instanceIdentity: parsed.instanceIdentity}),
         ...(parsed.processStartIdentity === undefined ? {} : {processStartIdentity: parsed.processStartIdentity}),
         processId: parsed.processId,
         token: parsed.token,

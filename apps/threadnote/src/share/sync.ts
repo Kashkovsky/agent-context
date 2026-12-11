@@ -8,6 +8,7 @@ import {SystemInfo} from '@threadnote/platform/system';
 import {loadRecallMemoryIdentities} from '@threadnote/recall/index';
 import {refreshRecallDerivedIndexesAfterCanonicalMutation} from '@threadnote/recall/mcp/refresh';
 import {uriSegment} from '@threadnote/workspace/manifest';
+import {notifySharePublished} from './publish_notification.js';
 
 import type {ShareRuntime, ShareSyncOptions, ShareTeamConfig} from '../types.js';
 
@@ -559,7 +560,7 @@ const runShareSyncForTeam = Effect.fn('share.runShareSyncForTeam')(function* (
       throw ShareOperationError.make({
         message: `git push failed in ${worktree}: ${Effect2.pipe(pushResult.stderr, EffectString.trim) || Effect2.pipe(pushResult.stdout, EffectString.trim) || 'unknown error'}`,
       });
-    }
+    } else yield* notifySharePublished(team.name);
   }
 });
 
@@ -680,7 +681,7 @@ const applyChangesToCanonicalStore = Effect.fn('share.applyChangesToCanonicalSto
   config: ShareRuntime,
   team: ShareTeamConfig,
   changes: readonly ChangedFile[],
-  options: {readonly quiet?: boolean} = {},
+  options: {readonly quiet?: boolean; readonly verifyPresence?: boolean} = {},
 ) {
   const ov = NATIVE_RESOURCE_BACKEND;
   const failed: ChangedFile[] = [];
@@ -706,6 +707,13 @@ const applyChangesToCanonicalStore = Effect.fn('share.applyChangesToCanonicalSto
           config.agentContextHome,
           [uri, ...identityLockPlan.lockKeys],
           Effect.gen(function* () {
+            // Under the URI lock: a worktree file that appeared or went away since the change was listed fails the
+            // change, and the caller lists it again.
+            if (
+              options.verifyPresence === true &&
+              (yield* fs.exists(normalizedChange.path)) !== (normalizedChange.status !== 'removed')
+            )
+              return yield* ShareOperationError.make({message: `${uri} changed in the worktree during the apply.`});
             if (normalizedChange.status === 'removed') {
               const currentContent = yield* readExistingMemoryContent(config, ov, uri);
               if (currentContent === undefined) {
@@ -960,6 +968,25 @@ const readExistingMemoryContent = Effect.fn('share.readExistingMemoryContent')(f
   const store = yield* ResourceStore;
   return yield* store.read(resourceStoreLocation(config), uri);
 });
+
+/**
+ * Applies shared worktree files to the native canonical store, as a share sync does, and refreshes recall. The team
+ * memory writer uses it after Git brings in remote content, so server reads and the next update base follow Git. Under
+ * the URI lock of each file, a status that no longer matches the worktree fails that change. Returns the changes that
+ * could not be applied.
+ */
+export const applySharedWorktreeFilesToCanonicalStore = Effect.fn('share.applySharedWorktreeFilesToCanonicalStore')(
+  function* (config: ShareRuntime, teamName: string, changes: readonly ChangedFile[]) {
+    const team = yield* resolveTeam(config, teamName);
+    const result = yield* applyChangesToCanonicalStore(config, team.config, changes, {
+      quiet: true,
+      verifyPresence: true,
+    });
+    if (result.invalidatedUris.length > 0)
+      yield* refreshRecallDerivedIndexesAfterCanonicalMutation(config, result.invalidatedUris);
+    return result.failed;
+  },
+);
 
 const applyAndPersistChanges = Effect.fn('share.applyAndPersistChanges')(function* (
   config: ShareRuntime,

@@ -121,6 +121,8 @@ export interface RecallMcpResult {
   /** Ordering score from normalized body BM25 and dense evidence. Available with ranking details. */
   readonly blendScore?: number;
   readonly category: RecallHit['category'];
+  /** Caller content hash for `remember_context.expectedContentHash`; present for live memories. */
+  readonly contentHash?: string;
   readonly external?: {
     readonly provider: ExternalProvider;
     readonly authority: 'external';
@@ -387,6 +389,7 @@ export function renderRecallMcpAgentText(
     lines.push(
       `${rank}. ${category}, confidence ${result.confidence}, URI: ${oneLine(result.uri)} — ${oneLine(result.reason)}`,
     );
+    if (result.contentHash !== undefined) lines.push(`   contentHash: ${result.contentHash}`);
     if (result.external !== undefined) {
       const fetched =
         result.external.fetchedAt === undefined ? '' : `; fetched ${new Date(result.external.fetchedAt).toISOString()}`;
@@ -751,6 +754,7 @@ function renderResult(hit: RecallHit, explain: boolean): RecallMcpResult {
           },
         }
       : {}),
+    ...(hit.callerContentHash === undefined ? {} : {contentHash: hit.callerContentHash}),
     confidence: roundedConfidence(hit.finalScore ?? hit.score),
     readState: 'unread' as const,
     reason: compactReason(hit),

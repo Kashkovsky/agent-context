@@ -23,7 +23,7 @@ function parseJsonRecord(serialized: string): Readonly<Record<string, unknown>> 
 
 const root = process.cwd();
 const pluginRoot = join(root, 'cursor-plugin');
-const cursorPluginVersion = '1.1.0';
+const cursorPluginVersion = '1.2.0';
 
 describe('Cursor plugin package', () => {
   it('matches Cursor manifest anatomy and the canonical Threadnote instructions', async () => {
@@ -83,6 +83,7 @@ describe('Cursor plugin package', () => {
         'publisher',
         'repository',
         'rules',
+        'skills',
         'tags',
         'version',
       ].sort(),
@@ -93,6 +94,7 @@ describe('Cursor plugin package', () => {
       minClientVersions: {cursor: '2.5.0'},
       name: 'threadnote',
       rules: './rules/',
+      skills: './skills/',
       version: cursorPluginVersion,
     });
     expect(/^## (\S+)/m.exec(changelog)?.[1]).toBe(cursorPluginVersion);
@@ -196,6 +198,17 @@ describe('Cursor plugin package', () => {
       }),
     ).pipe(provideTestLayer(ApplicationLayer)),
   );
+});
+
+describe('Cursor plugin team memory skill', () => {
+  it('ships the threadnote-team-memory skill in the manifest skills directory', async () => {
+    const manifest = parseJsonRecord(await readFile(join(pluginRoot, '.cursor-plugin', 'plugin.json'), 'utf8'));
+    const skill = await readFile(
+      join(pluginRoot, String(manifest.skills), 'threadnote-team-memory', 'SKILL.md'),
+      'utf8',
+    );
+    expect(/^---\n[\s\S]*?^name: threadnote-team-memory$[\s\S]*?\n---\n/mu.test(skill)).toBe(true);
+  });
 });
 
 async function pathExists(path: string): Promise<boolean> {

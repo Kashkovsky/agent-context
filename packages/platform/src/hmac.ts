@@ -5,6 +5,15 @@ export function hmacSha256Hex(keyHex: string, message: string): string {
   return new Bun.CryptoHasher('sha256', fromHex(keyHex)).update(message).digest('hex');
 }
 
+/**
+ * The lowercase hex HMAC-SHA256 of a message with a text key, as GitHub signs a webhook body with its webhook secret.
+ * The message is hashed as bytes; a string is UTF-8 encoded.
+ */
+export function hmacSha256HexWithTextKey(key: string, message: string | Uint8Array): string {
+  if (key.length === 0) throw new Error('HMAC key must not be empty.');
+  return new Bun.CryptoHasher('sha256', key).update(message).digest('hex');
+}
+
 export function constantTimeHexEqual(left: string, right: string): boolean {
   if (!/^[0-9a-f]{64}$/u.test(left) || !/^[0-9a-f]{64}$/u.test(right)) return false;
   let difference = 0;
