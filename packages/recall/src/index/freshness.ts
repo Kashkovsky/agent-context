@@ -1,7 +1,6 @@
 export const RECALL_LOGICAL_SCOPE_CHANGED_REASON = 'logical scope changed; background lexical maintenance required';
 export const RECALL_INVENTORY_POLICY_CHANGED_REASON =
   'inventory policy changed; background lexical maintenance required';
-// Version 3: candidate text excludes native authoring trailers and retirement history records (text version 2).
 export const RECALL_INVENTORY_POLICY_VERSION = '3';
 export const recallInventoryPolicyIsCurrent = (metadata: ReadonlyMap<string, string>) =>
   metadata.get('inventory_policy_version') === RECALL_INVENTORY_POLICY_VERSION &&

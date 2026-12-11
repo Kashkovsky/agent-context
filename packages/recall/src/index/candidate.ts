@@ -22,8 +22,8 @@ import * as Effect from 'effect';
  * Version of the text that `indexCandidate` stores: redaction, external body parsing and memory text selection.
  * Change it with that derivation. A change drops the `candidate_text_derivation` record on the next publication
  * that does not derive every source, and full vector walks then read every body until a forced full lexical
- * publication writes the record again. So ship a change with a forced lexical refresh: the stale marker with
- * `forceRefresh`, which `expireRecallIndexValidation` writes when it gets no invalidated URIs.
+ * publication writes the record again. So ship a change with a forced full lexical refresh: increase
+ * `RECALL_INVENTORY_POLICY_VERSION`, which makes every existing index derive every source once.
  */
 export const RECALL_CANDIDATE_TEXT_VERSION: number = 2;
 /** The text version of every publication that does not record one; binaries before the record derive it so. */
@@ -58,7 +58,7 @@ export function indexCandidate(
   }
   const authored = memory === undefined ? undefined : authoredMemoryText(memory.body);
   // A workflow retirement history lists archive moves of a finished workflow. It stays readable by URI, but it
-  // carries no searchable text or fields, so it never competes with decisions in recall.
+  // carries no searchable text and no title; its scope fields serve eligibility only (see recallTermCandidate).
   const searchable = authored?.kind !== 'history';
   const text = searchable ? redactSensitiveText(authored?.text ?? memory?.body ?? content) : '';
   const project = memory?.metadata.project ?? resourceProject(uri);
@@ -102,6 +102,14 @@ function authoredMemoryText(body: string): {readonly text: string; readonly kind
     text: Effect.pipe(normalized, EffectString.slice(0, start)),
     kind: typeof payload === 'object' && payload !== null && 'kind' in payload ? payload.kind : undefined,
   };
+}
+
+/**
+ * The candidate whose text and fields give its index terms. A candidate without text and title, a retirement
+ * history, gives none: otherwise its scope fields alone would match project queries with a short-document boost.
+ */
+export function recallTermCandidate(candidate: RecallCandidate): RecallCandidate {
+  return candidate.text === '' && candidate.fields?.title === undefined ? {...candidate, fields: undefined} : candidate;
 }
 
 /** Exact search uses document text and discovery fields, excluding machine headers. */

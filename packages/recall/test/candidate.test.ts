@@ -1,6 +1,7 @@
 import fc from 'fast-check';
 import {describe, expect, it} from 'vitest';
-import {indexCandidate} from '@threadnote/recall/index/candidate';
+import {indexCandidate, recallExactSearchText, recallTermCandidate} from '@threadnote/recall/index/candidate';
+import {candidatePostings} from '@threadnote/recall/index/lexical';
 import {formatMemoryDocument} from '@threadnote/memory/document';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
@@ -79,5 +80,8 @@ describe('recall candidate native authoring memories', () => {
     expect(candidate.text).toBe('');
     expect(candidate.fields).toEqual({project: 'threadnote', workspaceScope: undefined});
     expect(candidate.memoryId).toBe('tn_workflow-x-history-0');
+    // Scope fields serve eligibility only: the record gives no postings or exact-search text.
+    expect(candidatePostings(recallTermCandidate(candidate)).size).toBe(0);
+    expect(recallExactSearchText(recallTermCandidate(candidate))).toBe('');
   });
 });
