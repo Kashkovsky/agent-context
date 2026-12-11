@@ -286,7 +286,7 @@ export const installLocalStandalone = Effect.fn('developmentInstall.run')(functi
     );
     if (result.preservedMcpSessionProcesses > 0) {
       yield* Console.log(
-        `${result.preservedMcpSessionProcesses} live session process(es) remain pinned to their prior release. MCP transports promote behind their stable transport; PR watch collectors keep their release until the watch ends.`,
+        `${result.preservedMcpSessionProcesses} live session process(es) from earlier releases stay alive by design. An MCP transport starts the active release on its next request; a PR watch collector keeps its release until the watch ends.`,
       );
     }
     const processStateUnknown = EffectArray.some(
