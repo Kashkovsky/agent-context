@@ -903,7 +903,7 @@ class ParserWorkerSlot {
     );
     if (this.closed) {
       await connection.close();
-      throw ParserWorkerError.of('exit');
+      throw this.closedError();
     }
     this.connection = Option.some(connection);
     this.connectionHome = Option.some(threadnoteHome);

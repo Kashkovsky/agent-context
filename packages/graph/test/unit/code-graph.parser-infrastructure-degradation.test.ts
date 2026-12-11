@@ -5,7 +5,10 @@ import * as FetchHttpClient from 'effect/http/FetchHttpClient';
 import {describe, expect} from 'vitest';
 import {CodeGraphEmbeddingIndex} from '@threadnote/graph/embedding';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
-import {CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT} from '@threadnote/graph/indexer/parser_extraction';
+import {
+  CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT,
+  CODE_GRAPH_PARSER_REPEATED_EXIT_LIMIT,
+} from '@threadnote/graph/indexer/parser_extraction';
 import {CodeGraphLanguagePackRegistry} from '@threadnote/graph/languages/registry';
 import {codeGraphLayout} from '@threadnote/graph/layout';
 import {CodeGraphMaintenanceCoordinator} from '@threadnote/graph/maintenance/coordinator';
@@ -177,6 +180,12 @@ describe('parser infrastructure degradation', () => {
         script: (_path: string, attempt: number) => (attempt === 0 ? ('exit' as const) : ('ok' as const)),
         error: /exited unexpectedly for 17 distinct files that a fresh worker then parsed.*Retry the index/su,
       },
+      {
+        name: 'more distinct files than the repeated-crash bound crash every fresh worker',
+        files: CODE_GRAPH_PARSER_REPEATED_EXIT_LIMIT + 1,
+        script: () => 'exit' as const,
+        error: /exited unexpectedly for 257 distinct files, also on a fresh worker.*Retry the index/su,
+      },
     ])('fails the build retryably instead of publishing a degraded graph when $name', ({files, script, error}) =>
       Effect.gen(function* () {
         const result = yield* index(files, script);
@@ -197,9 +206,9 @@ describe('parser infrastructure degradation', () => {
 
     it.effect('keeps files that crash a fresh worker again as recorded per-file degradations', () =>
       Effect.gen(function* () {
-        const files = CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT + 1;
-        const result = yield* index(files + 1, path => (path === `module_${files}.py` ? 'ok' : 'exit'));
-        expect(result).toMatchObject({_tag: 'Published', degraded: files});
+        const crashingFiles = CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT + 1;
+        const result = yield* index(crashingFiles, () => 'exit');
+        expect(result).toMatchObject({_tag: 'Published', degraded: crashingFiles});
       }).pipe(TestClock.withLive),
     );
   });

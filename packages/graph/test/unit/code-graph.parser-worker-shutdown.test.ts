@@ -100,7 +100,6 @@ describe('parser worker shutdown', () => {
             yield* pool.trimIdle;
             const result = yield* pool.extract(laterFile, home);
             expect(result.degraded).toBe(true);
-            // The slot cannot start a worker; later files must not count as files that crash their worker.
             expect(result.degradationReason).toBe('spawn');
             yield* pool.warm(home, 1);
             expect(spawned).toBe(1);
