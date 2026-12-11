@@ -813,6 +813,18 @@ describe('MCP code graph indexing progress', () => {
     expect(readyReadTimeoutText).toContain("this request's 55-second MCP budget");
     expect(readyReadTimeoutText).toContain('--freshness ready --read-timeout-ms 120000');
     expect(readAnonymousTelemetryReportedOutcome(readyReadTimedOut)).toBe('timed-out');
+    expect(readyReadTimedOut.structuredContent).toMatchObject({
+      nextAction: expect.stringContaining('--freshness ready'),
+    });
+    expect(timedOut.structuredContent).toMatchObject({nextAction: expect.stringContaining('threadnote graph status')});
+    const strictReadTimedOut = codeGraphQueryTimeoutResult('impact', indexingStatus(60_000), true);
+    expect(strictReadTimedOut.structuredContent).toMatchObject({
+      operation: 'impact',
+      staleReadyOperations: ['query', 'node', 'neighbors', 'explain'],
+      state: 'indexing',
+      type: 'code-graph-index-state',
+    });
+    expect(textContent(strictReadTimedOut.content[0])).not.toContain('--freshness ready');
 
     const indexing = codeGraphQueryTimeoutResult('query', indexingStatus(60_000));
     expect(indexing.isError).not.toBe(true);
@@ -823,6 +835,11 @@ describe('MCP code graph indexing progress', () => {
       version: 3,
     });
     expect(readAnonymousTelemetryReportedOutcome(indexing)).toBe('unavailable');
+    expect(textContent(indexing.content[0])).toContain('in about 15 seconds');
+    const {estimatedPhaseRemainingMilliseconds: _estimate, ...timingWithoutEstimate} = indexingStatus(60_000).timing;
+    const noEstimate = codeGraphQueryTimeoutResult('query', {state: 'indexing', timing: timingWithoutEstimate});
+    expect(textContent(noEstimate.content[0])).toContain('no time estimate yet');
+    expect(textContent(noEstimate.content[0])).not.toContain('in about');
 
     const writerWaiting = codeGraphQueryTimeoutResult('query', {
       ...indexingStatus(60_000),
