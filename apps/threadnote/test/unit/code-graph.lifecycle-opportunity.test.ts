@@ -3,10 +3,13 @@ import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {TestError} from '@threadnote/testing/test-error';
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {it as effectIt} from '@effect/vitest';
-import {Effect, FileSystem, Layer, Path, Ref} from 'effect';
+import {Effect, Fiber, FileSystem, Layer, Path, Ref} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {
+  CODE_GRAPH_INDEX_COMPLETION_DRAIN_GAP_MILLISECONDS,
+  CODE_GRAPH_INDEX_COMPLETION_DRAIN_MILLISECONDS,
+  drainCodeGraphAfterBuild,
   makeCodeGraphLifecycleOpportunityRunner,
   runCodeGraphLifecycleOpportunity,
   type CodeGraphLifecycleOpportunityTarget,
@@ -428,20 +431,19 @@ describe('code graph lifecycle opportunities', () => {
     );
 
     layerIt.effect(
-      'drains retired snapshot pages after a build until done, a writer needs the lock, or the budget ends',
+      'drains after a build until work runs out, a page defers, cache cleanup starts, or the budget ends',
       () =>
         Effect.gen(function* () {
-          const retiredPage = (remaining: boolean) =>
-            ({...emptyMaintenanceResult(), cleanup: 'retired-snapshot', remaining, rowsDeleted: 5_000}) as const;
-          const drain = (pages: readonly CodeGraphRoutineMaintenanceResult[], millisecondsPerPage: number) =>
+          const page = (cleanup: 'file-blob-cache' | 'none' | 'retired-snapshot', remaining = true) =>
+            ({...emptyMaintenanceResult(), cleanup, remaining, rowsDeleted: 1}) as const;
+          const drain = (pages: readonly CodeGraphRoutineMaintenanceResult[]) =>
             Effect.gen(function* () {
               const kicks = yield* Ref.make(0);
               const unexpected = () => Effect.die(TestError.make({message: 'unexpected maintenance lane'}));
-              const result = yield* makeCodeGraphLifecycleOpportunityRunner()({
-                maintenance: {
+              const fiber = yield* drainCodeGraphAfterBuild(
+                {
                   kickOrdinary: () =>
                     Ref.getAndUpdate(kicks, count => count + 1).pipe(
-                      Effect.tap(() => TestClock.adjust(`${millisecondsPerPage} millis`)),
                       Effect.map(count => pages[Math.min(count, pages.length - 1)] ?? emptyMaintenanceResult()),
                     ),
                   kickReconciliation: unexpected,
@@ -449,23 +451,24 @@ describe('code graph lifecycle opportunities', () => {
                   request: unexpected,
                   tick: unexpected,
                 },
-                opportunity: 'index-completion',
-                targets: [{checkoutId: Effect2.pipe('7', EffectString.repeat(64)), databasePath: '/database/drain'}],
-                threadnoteHome: '/home/drain',
-              });
-              return {kicks: yield* Ref.get(kicks), result};
+                {checkoutId: Effect2.pipe('7', EffectString.repeat(64)), databasePath: '/database/drain'},
+                '/home/drain',
+              ).pipe(Effect.forkChild);
+              yield* TestClock.adjust(`${CODE_GRAPH_INDEX_COMPLETION_DRAIN_MILLISECONDS * 2} millis`);
+              expect(yield* Fiber.join(fiber)).toBe(yield* Ref.get(kicks));
+              return yield* Ref.get(kicks);
             });
 
-          const done = yield* drain([retiredPage(true), retiredPage(true), retiredPage(false)], 0);
-          expect(done.kicks).toBe(3);
-          expect(done.result).toMatchObject({result: {remaining: false}, state: 'completed'});
-
-          const busy = yield* drain([retiredPage(true), {reason: 'writer-busy', state: 'deferred'}], 0);
-          expect(busy.kicks).toBe(2);
-          expect(busy.result).toMatchObject({result: {reason: 'writer-busy', state: 'deferred'}});
-
-          // Each page takes 1.5 s: the first page ends at 1.5 s, and the 30 s budget admits 20 more pages.
-          expect((yield* drain([retiredPage(true)], 1_500)).kicks).toBe(21);
+          // The first page runs at once and later pages wait for the gap, so the budget admits one page per gap plus one.
+          // A page that made no progress stops the drain.
+          expect(yield* drain([{...emptyMaintenanceResult(), remaining: true}])).toBe(1);
+          // A lease page reports no cleanup but more work; the drain continues through it to the retired rows.
+          expect(yield* drain([page('none'), page('retired-snapshot'), page('retired-snapshot', false)])).toBe(3);
+          expect(yield* drain([page('retired-snapshot'), {reason: 'writer-busy', state: 'deferred'}])).toBe(2);
+          expect(yield* drain([page('retired-snapshot'), page('file-blob-cache')])).toBe(2);
+          expect(yield* drain([page('retired-snapshot')])).toBe(
+            CODE_GRAPH_INDEX_COMPLETION_DRAIN_MILLISECONDS / CODE_GRAPH_INDEX_COMPLETION_DRAIN_GAP_MILLISECONDS + 1,
+          );
         }),
     );
   });
