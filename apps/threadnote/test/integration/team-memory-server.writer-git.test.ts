@@ -15,11 +15,15 @@ import {memoryRecordCallerContentHash} from '@threadnote/memory/content-hash';
 import {parseMemoryDocument} from '@threadnote/memory/document';
 import {CommandExecutor, isGitExecutable} from '@threadnote/platform/command';
 import {loadRecallIndexData} from '@threadnote/recall/index';
-import {EffectMcpServerRegistry} from '@threadnote/threadnote/effect/ai/mcp';
+import {EffectMcpServerRegistry, type McpRequestContext} from '@threadnote/threadnote/effect/ai/mcp';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {registerTeamMemoryTools} from '@threadnote/threadnote/mcp/server/index';
 import {listShareConflicts} from '@threadnote/threadnote/share/conflicts';
-import {DEFAULT_TEAM_MEMORY_LIMITS, teamMemoryScope} from '@threadnote/threadnote/team_memory_server/config';
+import {
+  DEFAULT_TEAM_MEMORY_LIMITS,
+  teamMemoryRequestIdentity,
+  teamMemoryScope,
+} from '@threadnote/threadnote/team_memory_server/config';
 import {makeTeamMemoryMetrics, type TeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
 import {
   makeTeamMemoryRecallGate,
@@ -158,7 +162,8 @@ const makeTools = Effect.fnUntraced(function* (
     resolve: () => Effect.succeed(teamMemoryScope(config, USER)),
     writer,
   });
-  return (name: string, args: Record<string, unknown>) => registry.invokeTool(name, args);
+  return (name: string, args: Record<string, unknown>, requestContext?: McpRequestContext) =>
+    registry.invokeTool(name, args, requestContext);
 });
 
 const startWriter = Effect.fnUntraced(function* (
@@ -984,6 +989,59 @@ describe('team memory writer over a local bare Git remote', () => {
         expect(JSON.stringify(yield* tool('read_context', {uri: String(structured(first).memoryUri)}))).toContain(
           'The cache evicts entries after ten minutes.',
         );
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
+
+  effectIt.live(
+    'with the image Git config, a server commit has the GitHub App bot author and an unverified client name, and a laptop publish keeps its author',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fixture = yield* makeWriterHome();
+        // The writer clone gets the image config instead of its own identity.
+        const imageConfig = path.resolve('deploy/team-memory/gitconfig');
+        yield* git(fixture.worktree, 'config', '--unset', 'user.name');
+        yield* git(fixture.worktree, 'config', '--unset', 'user.email');
+        yield* git(fixture.worktree, 'config', 'include.path', imageConfig);
+        const bot = `${yield* git(fixture.worktree, 'config', '--file', imageConfig, 'user.name')} <${yield* git(fixture.worktree, 'config', '--file', imageConfig, 'user.email')}>`;
+        expect(bot).toContain('[bot]');
+        const {tool} = yield* startWriter(fixture);
+        const remoteBefore = yield* remoteCommits(fixture.bare);
+        const gateway = {
+          identity: teamMemoryRequestIdentity(
+            {bearerTokenFile: 'token', limits: DEFAULT_TEAM_MEMORY_LIMITS, shares: [{id: SHARE}]},
+            {'x-forwarded-user-agent': 'cursor-cloud-agent/1.2'},
+          ),
+          transport: 'http' as const,
+        };
+        const authors = Effect.map(git(fixture.bare, 'log', '--format=%an <%ae>', 'main'), EffectString.split('\n'));
+
+        yield* tool('remember_context', remember('cache', 'The cache evicts entries after ten minutes.'), gateway);
+        yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 1, 'the server push');
+        const stored = parseMemoryDocument(
+          'threadnote://cache',
+          yield* git(fixture.bare, 'show', 'main:durable/projects/demo/cache.md'),
+        );
+        expect(stored?.metadata.sourceAgentClient).toBe('unverified:cursor-cloud-agent/1.2');
+
+        // A laptop publishes another memory with its own Git identity.
+        const laptop = path.join(fixture.root, 'laptop-author');
+        yield* runCommand('git', ['clone', fixture.bare, laptop]);
+        yield* identity(laptop);
+        yield* fs.writeFileString(
+          path.join(laptop, 'durable', 'projects', 'demo', 'laptop.md'),
+          'MEMORY\nkind: durable\nstatus: active\nproject: demo\ntopic: laptop\nsource_agent_client: codex\n\nThe laptop note.\n',
+        );
+        yield* git(laptop, 'add', '.');
+        yield* git(laptop, 'commit', '-m', 'laptop publish');
+        yield* git(laptop, 'push', 'origin', 'HEAD:main');
+
+        // The next server commit rebases onto the laptop commit and keeps its author.
+        yield* tool('remember_context', remember('runbook', 'Page the on-call engineer first.'), gateway);
+        yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 3, 'the second server push');
+        expect(EffectArray.take(yield* authors, 3)).toEqual([bot, 'Writer <writer@example.test>', bot]);
       }).pipe(provideTestLayer(ApplicationLayer)),
     180_000,
   );

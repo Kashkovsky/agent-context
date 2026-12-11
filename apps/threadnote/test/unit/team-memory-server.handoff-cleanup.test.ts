@@ -1,5 +1,15 @@
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Clock, Effect, Fiber, Option, Record, String as EffectString} from 'effect';
+import {
+  Array as EffectArray,
+  Clock,
+  Effect,
+  Fiber,
+  FileSystem,
+  Option,
+  Record,
+  Schema,
+  String as EffectString,
+} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {ResourceStore} from '@threadnote/store/resource-store';
@@ -9,6 +19,11 @@ import {
   runTeamMemoryHandoffCleanup,
   scheduleTeamMemoryHandoffCleanup,
 } from '@threadnote/threadnote/team_memory_server/handoff_cleanup';
+import {makeTeamMemoryHandoffJournal} from '@threadnote/threadnote/team_memory_server/handoffs';
+import {
+  makeTeamMemoryWriteJournal,
+  type TeamMemoryWriteJournal,
+} from '@threadnote/threadnote/team_memory_server/write_journal';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {
   makeWriterRoleHome,
@@ -160,15 +175,17 @@ describe('team memory daily handoff cleanup', () => {
         // The store change finishes; the journal append of the step fails.
         const failing = {
           ...role.writer,
-          journalHandoffChanges: (uris: readonly string[]) =>
-            uris.length === 0 ? role.writer.journalHandoffChanges(uris) : Effect.die(new Error('journal down')),
+          journalHandoffChanges: (uris: readonly string[], owner?: string) =>
+            uris.length === 0 ? role.writer.journalHandoffChanges(uris, owner) : Effect.die(new Error('journal down')),
         };
         expect(yield* runTeamMemoryHandoffCleanup(home.runtime, failing)).toEqual({archived: [], deleted: []});
         expect(role.writer.journal.lastSequence()).toBe(before);
         expect(yield* read(home, fixtures.blocked.uri)).toBeUndefined();
         expect(yield* archiveFiles(home)).toHaveLength(1);
 
-        // The next pass journals the pending URIs from the store as it is, and writes no second archive.
+        // The next handoff batch journals the pending URIs from the store as it is; the next pass writes no second
+        // archive.
+        yield* role.writer.journalHandoffChanges([]);
         yield* runTeamMemoryHandoffCleanup(home.runtime, role.writer);
         const archives = yield* archiveFiles(home);
         expect(archives).toHaveLength(1);
@@ -182,13 +199,33 @@ describe('team memory daily handoff cleanup', () => {
       }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
-  effectIt.effect('the schedule keeps the time of the last pass, so a restart does not move the next pass', () =>
+  effectIt.effect('does not archive an old handoff that is not directly in an active project directory', () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW);
       const home = yield* makeWriterRoleHome(USER);
+      const role = yield* startScriptedWriterRole(home);
+      const nested = `${HANDOFFS}/active/docs/nested/old-branch.md`;
+      const store = yield* ResourceStore;
+      yield* store.write(location(home), nested, fixtures.blocked.content, {mode: 'upsert'});
+
+      expect(yield* runTeamMemoryHandoffCleanup(home.runtime, role.writer)).toEqual({archived: [], deleted: []});
+      expect(yield* read(home, nested)).toBe(fixtures.blocked.content);
+      const files = yield* store.list(location(home), HANDOFFS, {recursive: true});
+      expect(
+        EffectArray.map(
+          EffectArray.filter(files, entry => entry.type === 'file'),
+          entry => entry.uri,
+        ),
+      ).toEqual([nested]);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('the schedule runs a pass a minute after the start, then a day after each pass', () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
       const passes: number[] = [];
       const pass = Effect.flatMap(Clock.currentTimeMillis, at => Effect.sync(() => passes.push(at)));
-      const run = Effect.forkChild(scheduleTeamMemoryHandoffCleanup(home.home, pass));
+      const fiber = yield* Effect.forkChild(scheduleTeamMemoryHandoffCleanup(pass));
       const advance = (milliseconds: number) =>
         Effect.gen(function* () {
           yield* settleFibers;
@@ -196,27 +233,80 @@ describe('team memory daily handoff cleanup', () => {
           yield* settleFibers;
         });
 
-      // A new volume: the first pass a minute after the start, then a day later.
-      let fiber = yield* run;
-      yield* advance(60_000);
+      yield* advance(60_000 - 1);
+      expect(passes).toEqual([]);
+      yield* advance(1);
       expect(passes).toEqual([NOW + 60_000]);
       yield* advance(DAY);
       expect(passes).toEqual([NOW + 60_000, NOW + 60_000 + DAY]);
-
-      // Restarts every 30 minutes: no pass a minute after each start, and the next pass a day after the last one.
-      for (let restart = 0; restart < 3; restart += 1) {
-        yield* Fiber.interrupt(fiber);
-        yield* advance(30 * 60_000);
-        fiber = yield* run;
-        yield* advance(60_000);
-      }
-      expect(passes).toHaveLength(2);
-      const due = NOW + 60_000 + 2 * DAY - (yield* Clock.currentTimeMillis);
-      yield* advance(due - 1);
-      expect(passes).toHaveLength(2);
-      yield* advance(1);
-      expect(passes).toEqual([NOW + 60_000, NOW + 60_000 + DAY, NOW + 60_000 + 2 * DAY]);
       yield* Fiber.interrupt(fiber);
-    }).pipe(provideTestLayer(ApplicationLayer)),
+    }),
+  );
+});
+
+describe('team memory pending handoff journal', () => {
+  const pendingFile = (home: string) => `${home}/threadnote/team-memory/handoff-journal-pending.json`;
+
+  effectIt.effect(
+    'a batch of another call keeps the URIs of a step that has not changed the store; the step clears its own',
+    () =>
+      Effect.gen(function* () {
+        const home = yield* makeWriterRoleHome(USER);
+        const batches: string[][] = [];
+        let failNext = false;
+        const writeJournal = yield* makeTeamMemoryWriteJournal(home.home);
+        const journal = {
+          appendMany: (entries: Parameters<TeamMemoryWriteJournal['appendMany']>[0]) =>
+            Effect.flatMap(
+              Effect.sync(() => failNext),
+              fail =>
+                fail
+                  ? Effect.die(new Error('journal down'))
+                  : Effect.andThen(
+                      Effect.sync(() => batches.push(EffectArray.map(entries, entry => entry.uri))),
+                      Effect.orDie(writeJournal.appendMany(entries)),
+                    ),
+            ),
+        };
+        const handoffJournal = yield* makeTeamMemoryHandoffJournal(home.home, journal);
+        const fs = yield* FileSystem.FileSystem;
+        const decodePending = Schema.decodeUnknownEffect(
+          Schema.fromJsonString(Schema.Array(Schema.Struct({uri: Schema.String}))),
+        );
+        const pendingUris = fs.readFileString(pendingFile(home.home)).pipe(
+          Effect.orElseSucceed(() => '[]'),
+          Effect.flatMap(decodePending),
+          Effect.orDie,
+          Effect.map(EffectArray.map(entry => entry.uri)),
+        );
+
+        // A cleanup step marks its URIs before its store change.
+        const owner = yield* handoffJournal.markPending(['step-active', 'step-archive']);
+        // A handoff write of another call journals its batch with the pending URIs, and keeps them pending.
+        yield* handoffJournal.append([{committed: false, kind: 'handoff', uri: 'write'}]);
+        expect(batches).toEqual([['step-active', 'step-archive', 'write']]);
+        expect(yield* pendingUris).toEqual(['step-active', 'step-archive']);
+
+        // The step changes the store; its own append fails, so its URIs stay pending after it ends.
+        failNext = true;
+        const own = [
+          {committed: false, kind: 'handoff' as const, uri: 'step-active'},
+          {committed: false, kind: 'handoff' as const, uri: 'step-archive'},
+        ];
+        yield* Effect.exit(handoffJournal.append(own, owner));
+        yield* handoffJournal.release(owner);
+        failNext = false;
+        expect(new Set(yield* pendingUris)).toEqual(new Set(['step-active', 'step-archive']));
+
+        // The next batch journals them and clears them.
+        yield* handoffJournal.append([]);
+        expect(batches[1]).toEqual(['step-active', 'step-archive']);
+        expect(yield* pendingUris).toEqual([]);
+
+        // A step whose own append succeeds clears its entries at once.
+        const second = yield* handoffJournal.markPending(['other']);
+        yield* handoffJournal.append([{committed: false, kind: 'handoff', uri: 'other'}], second);
+        expect(yield* pendingUris).toEqual([]);
+      }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

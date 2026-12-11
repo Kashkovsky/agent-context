@@ -7,6 +7,7 @@ import {
   FileSystem,
   Option,
   Path,
+  Predicate,
   Record as EffectRecord,
   Schema,
   String as EffectString,
@@ -60,6 +61,11 @@ const TeamMemoryServerConfigFile = Schema.Struct({
   bearerTokenFile: Schema.String.check(Schema.isMinLength(1)),
   /** The secret of the optional GitHub push webhook; without it, the webhook route does not exist. */
   githubWebhookSecretFile: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1))),
+  /**
+   * The mounted GitHub App installation token file that the Git credential helper reads. The writer exports its age;
+   * the helper finds it through `THREADNOTE_GIT_TOKEN_FILE`.
+   */
+  gitTokenFile: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1))),
   shares: Schema.Array(TeamMemoryShareConfig).check(Schema.isMinLength(1)),
   limits: Schema.optionalKey(TeamMemoryLimitsConfig),
   objectStore: Schema.optionalKey(TeamMemoryObjectStoreConfig),
@@ -95,6 +101,8 @@ export interface TeamMemoryShare {
 export interface TeamMemoryServerConfig {
   readonly bearerTokenFile: string;
   readonly githubWebhookSecretFile?: string;
+  /** The mounted Git token file, whose age the writer exports. */
+  readonly gitTokenFile?: string;
   readonly limits: TeamMemoryLimits;
   /** The S3 bucket, or a local directory (an absolute path) for local runs and tests. */
   readonly objectStore?: TeamMemoryS3Config | {readonly directory: string};
@@ -191,6 +199,7 @@ export const parseTeamMemoryServerConfig = (text: string, configDirectory: strin
         ...(file.githubWebhookSecretFile === undefined
           ? {}
           : {githubWebhookSecretFile: path.resolve(configDirectory, file.githubWebhookSecretFile)}),
+        ...(file.gitTokenFile === undefined ? {} : {gitTokenFile: path.resolve(configDirectory, file.gitTokenFile)}),
         limits: {...DEFAULT_TEAM_MEMORY_LIMITS, ...file.limits},
         ...(file.objectStore === undefined
           ? {}
@@ -355,6 +364,25 @@ export function teamMemoryRequestIdentity(
   };
 }
 
+/**
+ * The `source_agent_client` value of a server write in phase 1: the client name from `X-Forwarded-User-Agent`, else the
+ * name that the caller passed, else `mcp`, with the prefix `unverified:`. The gateway principal does not prove the
+ * name, and the prefix keeps the share format: it is the same header with a marked value.
+ */
+export function teamMemorySourceAgentClient(identity: unknown, passed: string | undefined): string {
+  const forwarded =
+    Predicate.isObject(identity) && Predicate.isObject(identity.client) && typeof identity.client.name === 'string'
+      ? identity.client.name
+      : undefined;
+  const name = EffectString.trim(
+    EffectString.replace(
+      /[^\x21-\x7e]+/gu,
+      '-',
+    )(EffectString.slice(0, CLIENT_NAME_MAX_CHARACTERS)(forwarded ?? passed ?? '')),
+  );
+  return `unverified:${name.length === 0 ? 'mcp' : name}`;
+}
+
 export function teamMemoryScope(
   config: TeamMemoryServerConfig,
   user: string,
@@ -373,10 +401,16 @@ export const TEAM_MEMORY_SHARE_ONBOARDING_INTERVAL_MILLISECONDS = 15_000;
 export const TEAM_MEMORY_SHARE_ONBOARDING_TIMEOUT_MILLISECONDS = 10 * 60 * 1000;
 
 /**
- * Git config of a server clone: a transfer slower than 1000 bytes per second for 60 seconds fails, so a stalled
- * remote cannot hold a share. It stays in the clone, so later fetches and pushes of the writer get it too.
+ * Git config of a server clone: an HTTPS transfer slower than 1000 bytes per second for 60 seconds fails, and an SSH
+ * connection fails when it does not connect in 30 seconds or the remote does not answer keepalives for 60 seconds, so
+ * a stalled remote cannot hold a share. SSH never prompts. It stays in the clone, so later fetches and pushes of the
+ * writer get it too. `GIT_SSH_COMMAND` in the environment still wins over it.
  */
-const SERVER_CLONE_CONFIG = ['http.lowSpeedLimit=1000', 'http.lowSpeedTime=60'] as const;
+const SERVER_CLONE_CONFIG = [
+  'http.lowSpeedLimit=1000',
+  'http.lowSpeedTime=60',
+  'core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4',
+] as const;
 
 /** What config onboarding needs from the writer. */
 export interface TeamMemoryOnboardingTarget {

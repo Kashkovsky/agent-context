@@ -1,4 +1,4 @@
-import {Array as EffectArray, Effect, Metric} from 'effect';
+import {Array as EffectArray, Clock, Effect, FileSystem, Metric, Option} from 'effect';
 import {PrometheusMetrics} from 'effect/observability';
 import {SystemInfo} from '@threadnote/platform/system';
 import {TEAM_MEMORY_TOOL_NAMES} from '../mcp/toolset.js';
@@ -101,6 +101,10 @@ const shareUnpushed = Metric.gauge('threadnote_share_unpushed_commits', {
   description: 'Local share commits that the remote does not have yet.',
 });
 
+const gitTokenFileAge = Metric.gauge('threadnote_git_token_file_age_seconds', {
+  description: 'Seconds since the mounted Git token file changed; -1 when the file is missing or unreadable.',
+});
+
 export interface TeamMemoryShareGauge {
   readonly share: string;
   readonly state: 'degraded' | 'healthy' | 'stuck';
@@ -112,6 +116,8 @@ export interface TeamMemoryGaugeSnapshot {
   readonly recallRunning: number;
   readonly sessions: number;
   readonly shares?: readonly TeamMemoryShareGauge[];
+  /** The writer only: the age of the configured Git token file, or -1 when it cannot be read. */
+  readonly gitTokenFileAgeSeconds?: number;
 }
 
 export interface TeamMemoryMetrics {
@@ -167,6 +173,8 @@ export function makeTeamMemoryMetrics(): TeamMemoryMetrics {
         yield* Metric.update(sessionsActive, gauges.sessions);
         yield* Metric.update(residentMemory, usage.rss);
         yield* Metric.update(heapUsed, usage.heapUsed);
+        if (gauges.gitTokenFileAgeSeconds !== undefined)
+          yield* Metric.update(gitTokenFileAge, gauges.gitTokenFileAgeSeconds);
         for (const share of gauges.shares ?? []) {
           const attributes = {share: share.share};
           yield* Metric.update(Metric.withAttributes(shareStuck, attributes), share.state === 'stuck' ? 1 : 0);
@@ -177,3 +185,18 @@ export function makeTeamMemoryMetrics(): TeamMemoryMetrics {
       }).pipe(inRegistry),
   };
 }
+
+/**
+ * The age in seconds of the Git token file from its modification time, or -1 when the file is missing or has no
+ * modification time. External Secrets replaces the file every 30 minutes, so the age stays below 30 minutes when the
+ * rotation works.
+ */
+export const gitTokenFileAgeSeconds = (file: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const info = yield* Effect.option(fs.stat(file));
+    const modified = Option.flatMap(info, value => value.mtime);
+    if (Option.isNone(modified)) return -1;
+    const now = yield* Clock.currentTimeMillis;
+    return Math.max(0, Math.floor((now - modified.value.getTime()) / 1000));
+  });

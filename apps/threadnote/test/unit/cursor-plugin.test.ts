@@ -9,6 +9,7 @@ import {USER_INSTRUCTIONS_END_MARKER, USER_INSTRUCTIONS_START_MARKER} from '@thr
 import {cursorPluginDoctorChecks} from '@threadnote/threadnote/cursor/plugin';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {SystemInfo} from '@threadnote/platform/system';
+import * as EffectArray from 'effect/Array';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
@@ -23,7 +24,7 @@ function parseJsonRecord(serialized: string): Readonly<Record<string, unknown>> 
 
 const root = process.cwd();
 const pluginRoot = join(root, 'cursor-plugin');
-const cursorPluginVersion = '1.1.0';
+const cursorPluginVersion = '1.2.0';
 
 describe('Cursor plugin package', () => {
   it('matches Cursor manifest anatomy and the canonical Threadnote instructions', async () => {
@@ -83,6 +84,7 @@ describe('Cursor plugin package', () => {
         'publisher',
         'repository',
         'rules',
+        'skills',
         'tags',
         'version',
       ].sort(),
@@ -93,6 +95,7 @@ describe('Cursor plugin package', () => {
       minClientVersions: {cursor: '2.5.0'},
       name: 'threadnote',
       rules: './rules/',
+      skills: './skills/',
       version: cursorPluginVersion,
     });
     expect(/^## (\S+)/m.exec(changelog)?.[1]).toBe(cursorPluginVersion);
@@ -196,6 +199,23 @@ describe('Cursor plugin package', () => {
       }),
     ).pipe(provideTestLayer(ApplicationLayer)),
   );
+});
+
+describe('Cursor plugin team memory skill', () => {
+  it('ships the threadnote-team-memory skill in the manifest skills directory with valid frontmatter', async () => {
+    const manifest = parseJsonRecord(await readFile(join(pluginRoot, '.cursor-plugin', 'plugin.json'), 'utf8'));
+    const skillsRoot = join(pluginRoot, String(manifest.skills));
+    const skill = await readFile(join(skillsRoot, 'threadnote-team-memory', 'SKILL.md'), 'utf8');
+    const frontmatter = /^---\n(?<fields>[\s\S]*?)\n---\n/u.exec(skill)?.groups?.fields;
+    expect(frontmatter).toBeDefined();
+    const fields = EffectArray.map(
+      EffectString.split('\n')(frontmatter ?? ''),
+      line => /^(?<key>[a-z]+): (?<value>.+)$/u.exec(line)?.groups,
+    );
+    expect(EffectArray.map(fields, field => field?.key)).toEqual(['name', 'description']);
+    expect(fields[0]?.value).toBe('threadnote-team-memory');
+    expect(EffectString.isNonEmpty(EffectString.trim(fields[1]?.value ?? ''))).toBe(true);
+  });
 });
 
 async function pathExists(path: string): Promise<boolean> {

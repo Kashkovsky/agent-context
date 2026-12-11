@@ -351,17 +351,13 @@ export class EffectMcpServerRegistry {
   }
 
   /** Invoke the same validated application handler without starting an MCP transport. */
-  invokeTool(name: string, args: Record<string, unknown>) {
+  invokeTool(name: string, args: Record<string, unknown>, requestContext: McpRequestContext = {transport: 'stdio'}) {
     const registration = Option.getOrUndefined(EffectArray.findFirst(this.#tools, tool => tool.name === name));
     return Effect.gen(function* () {
       if (!registration) return yield* ToolInvocationError.make({message: `Unknown memory operation: ${name}`});
       const services = yield* Effect.context<ApplicationServices>();
       return yield* toolHandlerEffect(
-        () =>
-          registration.handle(args, {
-            progress: DISABLED_MCP_TOOL_PROGRESS,
-            requestContext: {transport: 'stdio'},
-          }),
+        () => registration.handle(args, {progress: DISABLED_MCP_TOOL_PROGRESS, requestContext}),
         services,
       ).pipe(Effect.map(mcpCallToolResultWithTelemetryMetadata));
     });

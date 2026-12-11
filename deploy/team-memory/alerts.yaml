@@ -1,0 +1,67 @@
+# Prometheus alert rules of the Threadnote team memory server.
+#
+# The rules use only metrics that the server exports on /metrics. The writer-down rule expects the scrape job of the
+# writer pod to have the name `threadnote-team-memory-writer`; change the job label if your scrape config uses another
+# name. Severity `page` pages the Threadnote maintainers, `ticket` opens a ticket, and `notice` posts a notice.
+groups:
+  - name: threadnote-team-memory
+    rules:
+      - alert: ThreadnoteTeamMemoryShareStuck
+        expr: max by (share) (threadnote_share_stuck) == 1
+        for: 1m
+        labels:
+          severity: page
+          team: threadnote-maintainers
+        annotations:
+          summary: 'Team memory share {{ $labels.share }} is stuck.'
+          description: 'The share refuses writes. Read /healthz/shares, fix the cause, then run threadnote serve admin retry-share in the writer pod (see docs/team-memory-server.md).'
+
+      - alert: ThreadnoteTeamMemoryWriterDown
+        expr: absent(threadnote_process_resident_memory_bytes{job="threadnote-team-memory-writer"})
+        for: 2m
+        labels:
+          severity: page
+          team: threadnote-maintainers
+        annotations:
+          summary: 'No scrape of the team memory writer for 2 minutes.'
+          description: 'The writer does not answer /metrics. All tools are unavailable in phase 1.'
+
+      - alert: ThreadnoteTeamMemoryTokenFailure
+        expr: sum by (share) (increase(threadnote_share_push_token_failures_total[15m])) > 0
+        for: 0m
+        labels:
+          severity: ticket
+          team: threadnote-maintainers
+        annotations:
+          summary: 'Team memory push to {{ $labels.share }} failed with 401 in the last 15 minutes.'
+          description: 'Check the GitHub App installation on the share repository and the token rotation.'
+
+      - alert: ThreadnoteTeamMemoryTokenFileOld
+        expr: max(threadnote_git_token_file_age_seconds) > 2700 or min(threadnote_git_token_file_age_seconds) < 0
+        for: 0m
+        labels:
+          severity: ticket
+          team: threadnote-maintainers
+        annotations:
+          summary: 'The mounted Git token file is older than 45 minutes or cannot be read.'
+          description: 'External Secrets did not replace the installation token. The token expires one hour after it was made.'
+
+      - alert: ThreadnoteTeamMemoryShareDegraded
+        expr: max by (share) (threadnote_share_degraded) == 1
+        for: 15m
+        labels:
+          severity: ticket
+          team: threadnote-maintainers
+        annotations:
+          summary: 'Team memory share {{ $labels.share }} is degraded for 15 minutes.'
+          description: 'Pushes are late. Read /healthz/shares for the cause.'
+
+      - alert: ThreadnoteTeamMemoryShareConflict
+        expr: sum by (share) (increase(threadnote_share_rebase_conflicts_total[5m])) > 0
+        for: 0m
+        labels:
+          severity: notice
+          team: threadnote-maintainers
+        annotations:
+          summary: 'New share conflict in {{ $labels.share }}.'
+          description: 'A rebase kept the remote version of a memory file. Run threadnote serve admin conflicts in the writer pod.'

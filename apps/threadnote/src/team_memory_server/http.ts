@@ -1,4 +1,4 @@
-import {ByteSize, Cause, Clock, Console, Effect, Option, type Scope, String as EffectString} from 'effect';
+import {ByteSize, Cause, Clock, Console, Effect, FileSystem, Option, type Scope, String as EffectString} from 'effect';
 import * as HttpIncomingMessage from 'effect/http/HttpIncomingMessage';
 import * as HttpRouter from 'effect/http/HttpRouter';
 import * as HttpServerError from 'effect/http/HttpServerError';
@@ -14,7 +14,12 @@ import {
   type TeamMemoryLimits,
   type TeamMemoryNotReady,
 } from './config.js';
-import {makeTeamMemoryMetrics, type TeamMemoryMetrics, type TeamMemoryRoute} from './metrics.js';
+import {
+  gitTokenFileAgeSeconds,
+  makeTeamMemoryMetrics,
+  type TeamMemoryMetrics,
+  type TeamMemoryRoute,
+} from './metrics.js';
 import {makeTeamMemoryRecallGate, teamMemoryToolHandlerWrapper, type TeamMemoryRecallGate} from './recall_gate.js';
 import {makeTeamMemorySessions, type TeamMemorySessions} from './sessions.js';
 import {
@@ -132,7 +137,7 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
         }),
     }),
   );
-  const services = yield* Effect.context<SystemInfo>();
+  const services = yield* Effect.context<FileSystem.FileSystem | SystemInfo>();
   const dispatch = (request: HttpServerRequest.HttpServerRequest) =>
     mcpHttp.pipe(
       Effect.provideService(HttpServerRequest.HttpServerRequest, request),
@@ -309,12 +314,20 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
         );
       if (pathname === '/metrics') {
         const gate = yield* recallGate.snapshot;
+        const tokenFile = options.writer === undefined ? undefined : (yield* options.configSource.current).gitTokenFile;
         const text = yield* metrics
           .scrape({
             recallQueued: gate.queued,
             recallRunning: gate.running,
             sessions: yield* sessions.count,
             ...(options.writer === undefined ? {} : {shares: yield* options.writer.shareGauges}),
+            ...(tokenFile === undefined
+              ? {}
+              : {
+                  gitTokenFileAgeSeconds: yield* gitTokenFileAgeSeconds(tokenFile).pipe(
+                    Effect.provideContext(services),
+                  ),
+                }),
           })
           .pipe(Effect.provideContext(services));
         return HttpServerResponse.text(text, {contentType: 'text/plain; version=0.0.4; charset=utf-8'});

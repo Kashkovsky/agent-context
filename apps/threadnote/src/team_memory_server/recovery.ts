@@ -525,10 +525,7 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
     .journalHandoffChanges([])
     .pipe(catchLogged('Team memory: the pending handoff journal batch failed at start.', undefined));
   // The daily handoff cleanup. It changes only handoffs on this volume, through the journal and the change feed.
-  yield* Effect.forkIn(
-    scheduleTeamMemoryHandoffCleanup(runtime.agentContextHome, runTeamMemoryHandoffCleanup(runtime, writer)),
-    scope,
-  );
+  yield* Effect.forkIn(scheduleTeamMemoryHandoffCleanup(runTeamMemoryHandoffCleanup(runtime, writer)), scope);
 
   return {
     feed,

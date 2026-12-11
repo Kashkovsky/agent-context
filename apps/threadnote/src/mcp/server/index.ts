@@ -8,6 +8,7 @@ import {
   isCursorCloudPersonalToolset,
   mcpToolCapabilities,
   parseMcpToolset,
+  teamMemoryContractText,
 } from '../toolset.js';
 import {currentPackageVersion} from '../../utils.js';
 import {getRuntimeConfig as getApplicationRuntimeConfig} from '../../runtime.js';
@@ -207,23 +208,18 @@ export function registerTeamMemoryTools(
   scopeSource: MemoryScopeSource,
 ): void {
   const progressTiming: RecallProgressTiming = {heartbeatMilliseconds: MCP_PROGRESS_HEARTBEAT_MILLISECONDS};
+  const contract = teamMemoryContractText(memoryScopeWriter(scopeSource) ? 'share' : 'team');
   registerSearchTool(
     server,
     config,
     'recall_context',
-    'Call at the start of a task with project. Ranks memories from every allowed team share together; each result URI names its share. Results are unread threadnote:// pointers; read useful ones with read_context.',
+    `Call at the start of a task with project. Ranks memories from every allowed team share together; each result URI names its share. Results are unread threadnote:// pointers; read useful ones with read_context. ${contract}`,
     progressTiming,
     scopeSource,
   );
   registerReadTool(server, config, 'read_context', 'Read a recalled threadnote:// pointer as evidence.', scopeSource);
   registerListTool(server, config, 'list_context', 'List a threadnote:// share directory.', scopeSource);
-  registerStoreTool(
-    server,
-    config,
-    'remember_context',
-    `Store memory. Write a handoff at the end of a task. Pass project, and pass ${memoryScopeWriter(scopeSource) ? 'share' : 'team'} for a new durable project.`,
-    scopeSource,
-  );
+  registerStoreTool(server, config, 'remember_context', `Store memory. ${contract}`, scopeSource);
   registerMemoryWriteStatusTool(server, config, memoryScopeWriter(scopeSource));
 }
 

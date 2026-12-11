@@ -356,7 +356,7 @@ const SERVER_HANDOFF_ARCHIVED_RETENTION_MS = 30 * DAY_MS;
 /** The retention rule of one active handoff, shared by the laptop compact plan and the server cleanup. */
 type HandoffRetentionDecision =
   | {readonly action: 'archive'; readonly reason: string}
-  | {readonly action: 'review'; readonly age: number; readonly pending: boolean; readonly reason: string};
+  | {readonly action: 'review'; readonly pending: boolean; readonly reason: string};
 
 /**
  * The retention ladder of an active handoff at `age`: archive when its validity expired, at 30 days without pending
@@ -376,7 +376,6 @@ function handoffRetentionDecision(
     return pending
       ? {
           action: 'review',
-          age,
           pending,
           reason: '30-day handoff retention deferred by explicit pending/open/blocker language',
         }
@@ -384,7 +383,7 @@ function handoffRetentionDecision(
   if (age >= HANDOFF_TERMINAL_RETENTION_MS && !pending && hasExplicitTerminalHandoffState(record.body))
     return {action: 'archive', reason: 'terminal handoff reached the 7-day recoverable retention boundary'};
   if (age >= HANDOFF_REVIEW_AGE_MS)
-    return {action: 'review', age, pending, reason: 'nonterminal active handoff is between 14 and 30 days old'};
+    return {action: 'review', pending, reason: 'nonterminal active handoff is between 14 and 30 days old'};
   return undefined;
 }
 
@@ -435,7 +434,10 @@ export function serverHandoffCleanupAction(
   if (record.metadata.status !== 'active') return undefined;
   const decision = handoffRetentionDecision(record, now, age);
   if (decision?.action === 'archive') return decision;
-  return decision?.action === 'review' && decision.pending && decision.age >= SERVER_HANDOFF_PENDING_ARCHIVE_AGE_MS
+  return decision?.action === 'review' &&
+    decision.pending &&
+    age !== undefined &&
+    age >= SERVER_HANDOFF_PENDING_ARCHIVE_AGE_MS
     ? {action: 'archive', reason: 'pending or blocked handoff reached the 45-day server retention boundary'}
     : undefined;
 }

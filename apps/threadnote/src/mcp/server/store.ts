@@ -54,6 +54,7 @@ import {
 import {readMemoryRecordsByUri, writeCursorCloudSharedMemory, writeDurableMemory} from './memory.js';
 import {memoryScopeWriter, resolveMemoryScope, type MemoryScopeSource} from './cursor_cloud_memory.js';
 import type {TeamMemoryWriter} from '../../team_memory_server/write_pipeline.js';
+import {teamMemorySourceAgentClient} from '../../team_memory_server/config.js';
 import {readScopedServerHandoff} from '../../team_memory_server/handoffs.js';
 import type {SharedMemoryServerMode} from '../../effect/share/lock.js';
 import * as EffectString from 'effect/String';
@@ -291,7 +292,10 @@ export function registerStoreTool(
         project: yield* resolveMemoryProject({callerCwd, kind: memoryKind, project}),
         references: checkedReferences.value,
         schemaVersion: MEMORY_SCHEMA_VERSION,
-        sourceAgentClient: sourceAgentClient ?? 'mcp',
+        // Phase 1 server writes mark the client name as unverified (R-PHASE1-IDENTITY).
+        sourceAgentClient: writer
+          ? teamMemorySourceAgentClient(context.requestContext.identity, sourceAgentClient)
+          : (sourceAgentClient ?? 'mcp'),
         status: status ?? 'active',
         timestamp: DateTime.formatIso(yield* DateTime.now),
         topic: normalizeOptionalMetadata(topic),

@@ -1,0 +1,17 @@
+# Global Git configuration of the team memory server image (/etc/gitconfig).
+#
+# Server commits use the GitHub App bot as author and committer. Set the App slug and the bot user ID of your
+# installation (GET https://api.github.com/users/<slug>%5Bbot%5D returns the ID) before you build the image.
+# Laptop publishes do not use this file, so they keep the real author of the person.
+[user]
+	name = threadnote-team-memory[bot]
+	email = threadnote-team-memory[bot]@users.noreply.github.com
+[credential]
+	# Clear inherited helpers, then read the mounted installation token on each Git call.
+	helper =
+	helper = /usr/local/bin/git-credential-token-file
+[http]
+	lowSpeedLimit = 1000
+	lowSpeedTime = 60
+[core]
+	sshCommand = ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4

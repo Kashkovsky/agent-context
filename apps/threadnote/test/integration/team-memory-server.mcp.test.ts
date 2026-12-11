@@ -1,5 +1,16 @@
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Duration, Effect, FileSystem, Layer, Option, Path, Schedule, Schema} from 'effect';
+import {
+  Array as EffectArray,
+  Duration,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Path,
+  Schedule,
+  Schema,
+  String as EffectString,
+} from 'effect';
 import {McpClient, McpProtocol, McpSchema} from 'effect/ai';
 import * as FetchHttpClient from 'effect/http/FetchHttpClient';
 import * as HttpClient from 'effect/http/HttpClient';
@@ -7,7 +18,7 @@ import * as HttpClientRequest from 'effect/http/HttpClientRequest';
 import {describe, expect} from 'vitest';
 import {loadRecallIndexData} from '@threadnote/recall/index';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
-import {TEAM_MEMORY_TOOL_NAMES} from '@threadnote/threadnote/mcp/toolset';
+import {TEAM_MEMORY_CONTRACT_MARKERS, TEAM_MEMORY_TOOL_NAMES} from '@threadnote/threadnote/mcp/toolset';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 
 const TOKEN = 'integration-gateway-token';
@@ -176,7 +187,7 @@ const resultUris = (result: McpSchema.CallToolResult): readonly string[] => {
 
 describe('team memory server over MCP Streamable HTTP', () => {
   effectIt.live(
-    'lists exactly the memory tools and recalls across two shares behind the bearer token',
+    'lists exactly the memory tools with the agent contract markers and recalls across two shares behind the bearer token',
     () =>
       Effect.gen(function* () {
         const fixture = yield* makeTwoShareHome();
@@ -197,6 +208,15 @@ describe('team memory server over MCP Streamable HTTP', () => {
           const tools = yield* client.listTools();
           expect(EffectArray.map(tools, tool => tool.name).sort()).toEqual([...TEAM_MEMORY_TOOL_NAMES].sort());
           const recall = Option.getOrThrow(EffectArray.findFirst(tools, tool => tool.name === 'recall_context'));
+          // The minimum agent contract: an agent without a skill reads it from the tool list.
+          for (const name of ['recall_context', 'remember_context']) {
+            const description = Option.getOrThrow(EffectArray.findFirst(tools, tool => tool.name === name)).description;
+            const markers = EffectArray.map(
+              EffectArray.fromIterable(EffectString.matchAll(/\[([a-z-]+)\]/gu)(description ?? '')),
+              match => match[1],
+            );
+            expect(markers, name).toEqual([...TEAM_MEMORY_CONTRACT_MARKERS]);
+          }
           // Background synchronization may still settle; retry until both shares rank. The fixture selects no model,
           // so the semantic step is skipped and each call answers quickly; there is no option to turn it off. A small
           // bound keeps a broken recall from using the whole test timeout, and the failure names the last answer.
