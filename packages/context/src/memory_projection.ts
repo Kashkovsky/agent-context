@@ -10,7 +10,7 @@ import type {
   ContextBriefResponseFormat,
   ContextBriefV1,
 } from './types.js';
-import {CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP} from './types.js';
+import {CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS} from './types.js';
 import {CONTEXT_BRIEF_SOURCE_EXCERPT_BUDGET_GAP} from './source_projection.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
@@ -57,9 +57,10 @@ export function deriveContextBriefEvidenceState(input: {
 }): ContextBriefEvidenceState {
   const retainedMemories = [...input.activeHandoffs, ...input.durableDecisions];
   const hasEvidence = input.cards.length > 0 || retainedMemories.length > 0;
-  // A Git timeout did not search the repository, so the absence of evidence is not a missing match.
   if (!hasEvidence)
-    return input.logical.coverage.gaps.includes(CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP) ? 'degraded' : 'no-match';
+    return EffectArray.some(input.logical.coverage.gaps, gap => CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap))
+      ? 'degraded'
+      : 'no-match';
   if (
     input.resumeFocusUri !== undefined &&
     input.gaps.length === 0 &&

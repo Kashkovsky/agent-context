@@ -211,6 +211,8 @@ describe('whole native Context Brief read boundary', () => {
         const graph = yield* native.graphEvidence(plan.graph, budget);
         expect(graph.cards.length).toBeGreaterThan(0);
         expect(budget.statusObserved).toBe(true);
+        // The worker reports a ready status, so a later deadline expiry keeps the scope known.
+        expect(budget.statusReady).toBe(true);
         expect(graph.resolvedSnapshots[0]?.dirty).toBe(false);
         expect(graph.citationValidationFence?.kind).toBe('repository');
         expect(graph.sourceExcerpts?.[0]?.content).toContain('boundedAnswer');

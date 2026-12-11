@@ -29,7 +29,7 @@ import {
 } from './memory-evidence.js';
 import {assembleContextBriefLogicalResult, planContextBrief} from './planner.js';
 import {projectContextBrief} from './projector.js';
-import {unavailableContextBriefGraphEvidence} from './graph/evidence.js';
+import {budgetExhaustedContextBriefGraphEvidence, unavailableContextBriefGraphEvidence} from './graph/evidence.js';
 import {contextBriefLexicalAnchorPaths, fuseContextBriefLexicalGraphCards} from './lexical_fusion.js';
 import type {
   ContextBriefGraphEvidenceV1,
@@ -166,10 +166,9 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
           Effect.as(
             plan.scope.kind !== 'repository'
               ? unavailableContextBriefGraphEvidence('graph-read-budget-exhausted', 0)
-              : unavailableContextBriefGraphEvidence(
-                  readBudget.statusObserved === true ? 'graph-read-budget-exhausted' : 'graph-status-deadline-exceeded',
-                  1,
-                ),
+              : readBudget.statusObserved === true
+                ? budgetExhaustedContextBriefGraphEvidence(readBudget.statusReady === true)
+                : unavailableContextBriefGraphEvidence('graph-status-deadline-exceeded', 1),
           ),
         ),
       ),

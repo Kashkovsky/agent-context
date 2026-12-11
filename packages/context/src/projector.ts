@@ -9,7 +9,7 @@ import {
   AgentResponseBudgetTooSmallError,
 } from '@threadnote/protocol/agent-response';
 import {
-  CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP,
+  CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS,
   CONTEXT_BRIEF_DEFAULT_ESTIMATED_TOKENS,
   CONTEXT_BRIEF_AGENT_VIEW_VERSION,
   CONTEXT_BRIEF_FOLLOW_UP_BUDGET_TOKENS,
@@ -1277,8 +1277,10 @@ function renderMinimumProjection(
       (followUp, __effectArrayIndex2) => __effectArrayIndex2 in __effectArrayValues && recoveryIds.has(followUp.id),
     ),
   );
-  const gitTimeout = logical.coverage.gaps.includes(CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP);
-  const gaps = gitTimeout ? [CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP] : logical.coverage.gaps.slice(0, 1);
+  const readIncomplete = EffectArray.findFirst(logical.coverage.gaps, gap =>
+    CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap),
+  );
+  const gaps = EffectOption.isSome(readIncomplete) ? [readIncomplete.value] : logical.coverage.gaps.slice(0, 1);
   const sourceExcerpts = contextBriefSourceExcerptOmissionCount(logical);
   const omissions = {
     activeHandoffs: logical.activeHandoffs.length,
@@ -1302,7 +1304,11 @@ function renderMinimumProjection(
       omissions,
     },
     durableDecisions: [],
-    evidenceState: gitTimeout ? 'degraded' : logical.graph.cards.length === 0 ? 'no-match' : 'partial',
+    evidenceState: EffectOption.isSome(readIncomplete)
+      ? 'degraded'
+      : logical.graph.cards.length === 0
+        ? 'no-match'
+        : 'partial',
     graph: {
       cards: [],
       ...(logical.graph.cards.length === 0
@@ -1357,11 +1363,11 @@ function projectionItems(
   // Reserve one linked memory, then the exact card, before admitting more stale handoffs.
   // A budget gap explains why evidence is missing, so it is the limitation that output trimming keeps first.
   // A missing project memory is also stated first: it tells the agent that no decisions exist, not that they were cut.
-  // A Git timeout is stated first too: the repository was not read, so a retry can help.
+  // A graph read that stopped early is stated first too: the repository was not searched, so a retry can help.
   const budgetGapRank = (gap: string, rank: number) =>
     EffectString.endsWith('-budget-exhausted')(gap) ||
     gap === CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP ||
-    gap === CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP
+    CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap)
       ? rank - logical.coverage.gaps.length
       : rank;
   const projected = [

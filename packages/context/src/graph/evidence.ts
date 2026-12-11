@@ -93,8 +93,10 @@ export interface ContextBriefGraphReadBudget {
   readonly baseDeadline?: ReadDeadline;
   /** Sticky: a repository read finished its status and attach phase before any deadline expiry. */
   statusObserved?: boolean;
+  /** Sticky: the finished status phase found a ready snapshot, so a later expiry still has a known scope. */
+  statusReady?: boolean;
   /** Native worker only: report the completed status phase to the parent before inspection starts. */
-  readonly onStatusObserved?: () => Effect.Effect<void>;
+  readonly onStatusObserved?: (ready: boolean) => Effect.Effect<void>;
   /** Native worker only: send separately bounded evidence while current applicability is pending. */
   readonly onScopedReadyEvidence?: (evidence: ContextBriefGraphEvidenceV1) => Effect.Effect<void>;
 }
@@ -188,7 +190,8 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
   }
   if (readBudget !== undefined) {
     readBudget.statusObserved = true;
-    if (readBudget.onStatusObserved !== undefined) yield* readBudget.onStatusObserved();
+    readBudget.statusReady = status.readySnapshot !== undefined;
+    if (readBudget.onStatusObserved !== undefined) yield* readBudget.onStatusObserved(readBudget.statusReady);
   }
   const read = retrieveReadyRepositoryGraphEvidence(query, config, plan, callerCwd, status, sourceEvidence, readBudget);
   const evidence = yield* baseDeadline === undefined
@@ -689,6 +692,17 @@ export function unavailableContextBriefGraphEvidence(
     trust: TRUST,
     warnings: [],
   };
+}
+
+/** The read deadline ended after graph status: a ready snapshot keeps its scope known, but no evidence was read. */
+export function budgetExhaustedContextBriefGraphEvidence(statusReady: boolean): ContextBriefGraphEvidenceV1 {
+  const evidence = unavailableContextBriefGraphEvidence('graph-read-budget-exhausted', 1);
+  return statusReady
+    ? {
+        ...evidence,
+        coverage: {...evidence.coverage, consideredRepositories: 1, readyRepositories: 1, states: {ready: 1}},
+      }
+    : evidence;
 }
 
 function unavailableReadyRepositoryGraphEvidence(
