@@ -1,7 +1,8 @@
 import * as EffectString from 'effect/String';
 import {Array as EffectArray} from 'effect';
 import {Effect, FileSystem, Path} from 'effect';
-import type {DevSkillsBundle, DevSkillsConsumer} from './contract.js';
+import {runtimeNativeDescriptorOperations} from '@threadnote/platform/system';
+import type {DevSkillsBundle, DevSkillsConsumer, DevSkillsManifest} from './contract.js';
 import {
   assertSafePath,
   compareWrite,
@@ -19,10 +20,12 @@ import {
   generationRoot,
   isOwnedRendering,
   ownedRenderings,
+  retainGenerations,
   verifyGeneration,
   verifyHistoricalProjection,
 } from './inspection.js';
 import {DEV_SKILLS_MAX_HISTORICAL_SUPPORT_MEMBERS, parseHistoricalDevSkillsManifest} from './manifest.js';
+import {digest} from './refresh_state.js';
 import {
   consumerId,
   homeIndexPath,
@@ -47,6 +50,11 @@ interface Journal {
   readonly changes: readonly FileChange[];
   readonly enabled: boolean;
   readonly createdBy?: string;
+  /**
+   * Generations the receipt stops owning. Undefined only in a journal written before pruning existed: that journal
+   * keeps every generation and prunes nothing.
+   */
+  readonly pruned: readonly string[] | undefined;
 }
 function parseBundle(value: unknown): DevSkillsBundle | null {
   if (value === null) return null;
@@ -91,17 +99,25 @@ function assertTransition(journal: Journal, path: Path.Path) {
     'A transaction cannot change another consumer.',
   );
   if (generation) {
+    // Receipt key order is install order, so retention compares ordered keys, not only sorted content.
+    const retained =
+      journal.pruned === undefined
+        ? {generations: {...before?.generations, [generation.manifest.digest]: generation.manifest}, pruned: undefined}
+        : retainGenerations(before?.generations, before?.manifest.digest, generation.manifest);
     requireValue(
       stableJson(after.consumers[id]) === stableJson(consumer) &&
         stableJson(after.manifest) === stableJson(generation.manifest) &&
         isOwnedRendering(path, target, generation, after.entrypoints) &&
-        stableJson(after.generations) ===
-          stableJson({...before?.generations, [generation.manifest.digest]: generation.manifest}),
-      'Installed postimage differs from its captured generation or consumer.',
+        stableJson(after.generations) === stableJson(retained.generations) &&
+        (journal.pruned === undefined ||
+          (stableJson(EffectRecord.keys(after.generations)) === stableJson(EffectRecord.keys(retained.generations)) &&
+            stableJson(journal.pruned) === stableJson(retained.pruned))),
+      'Installed postimage differs from its captured generation, consumer or retained generations.',
     );
   } else {
     requireValue(
-      before?.consumers[id] &&
+      !journal.pruned?.length &&
+        before?.consumers[id] &&
         !(id in after.consumers) &&
         stableJson(before.manifest) === stableJson(after.manifest) &&
         stableJson(before.generations) === stableJson(after.generations) &&
@@ -244,6 +260,15 @@ function parseJournal(value: unknown, path: Path.Path): Journal {
     'Duplicate transaction destination.',
   );
   requireValue(value.enabled === undefined || typeof value.enabled === 'boolean', 'Invalid transaction enablement.');
+  const pruned = value.pruned;
+  requireValue(
+    pruned === undefined ||
+      (EffectArray.isArray(pruned) &&
+        pruned.length <= 1024 &&
+        EffectArray.every(pruned, digest) &&
+        new Set(pruned).size === pruned.length),
+    'Invalid pruned generations.',
+  );
   const enabled = value.enabled === undefined ? generation !== null : value.enabled;
   requireValue(generation !== null || !enabled, 'Removed ownership cannot be enabled.');
   requireValue(
@@ -259,6 +284,7 @@ function parseJournal(value: unknown, path: Path.Path): Journal {
     changes,
     enabled,
     ...(value.createdBy ? {createdBy: value.createdBy} : {}),
+    pruned: pruned === undefined ? undefined : EffectArray.map(pruned, String),
   };
   assertTransition(journal, path);
   return journal;
@@ -332,6 +358,52 @@ const stageGeneration = Effect.fn('devSkills.stageGeneration')(function* (journa
   yield* fs.rename(staging, root);
   yield* verifyGeneration(root, manifest);
 });
+/**
+ * Best effort: deletes a no-longer-owned generation's files only when their bytes still match its manifest, then
+ * removes directories with a non-recursive rmdir, which fails and keeps any directory that is not empty. Edited,
+ * unknown, linked or unreadable entries stay, and no failure here can block the committed transaction.
+ */
+const removePrunedGeneration = Effect.fn('devSkills.removePrunedGeneration')(function* (
+  root: string,
+  manifest: DevSkillsManifest,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const kept = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.orElseSucceed(() => undefined));
+  const isDirectory = (file: string) => Effect.map(kept(fs.lstat(file)), info => info?.type === 'Directory');
+  if ((yield* kept(assertSafePath(root).pipe(Effect.as(true)))) !== true || !(yield* isDirectory(root))) return;
+  const directories = new Map<string, boolean>([[root, true]]);
+  const ownedDirectory = Effect.fn('devSkills.prunedDirectory')(function* (
+    directory: string,
+  ): Effect.fn.Return<boolean> {
+    const known = directories.get(directory);
+    if (known !== undefined) return known;
+    const result = (yield* ownedDirectory(path.dirname(directory))) && (yield* isDirectory(directory));
+    directories.set(directory, result);
+    return result;
+  });
+  for (const [relative, expected] of EffectRecord.toEntries(manifest.hashes)) {
+    const file = path.join(root, relative);
+    if (!(yield* ownedDirectory(path.dirname(file))) || (yield* kept(fs.lstat(file)))?.type !== 'File') continue;
+    const bytes = yield* kept(fs.readFile(file));
+    if (bytes !== undefined && hash(bytes) === expected) yield* kept(fs.remove(file));
+  }
+  const native = runtimeNativeDescriptorOperations();
+  for (const [directory, owned] of [...directories].sort(([a], [b]) => b.length - a.length))
+    if (owned) yield* kept(Effect.try({try: () => native.rmdirSync(directory), catch: () => undefined}));
+});
+const removePrunedGenerations = Effect.fn('devSkills.removePrunedGenerations')(function* (journal: Journal) {
+  if (!journal.pruned?.length) return;
+  const path = yield* Path.Path;
+  const target = journal.consumer.target;
+  const transition = EffectOption.getOrUndefined(
+    EffectArray.findFirst(journal.changes, change => change.path === receiptPath(path, target.skillRoot)),
+  )!;
+  // Pruned identities come from the journal's own captured preimage, never from current disk state.
+  const before = yield* decode(transition.before!, parseReceipt);
+  for (const generation of journal.pruned)
+    yield* removePrunedGeneration(generationRoot(path, target.skillRoot, generation), before.generations[generation]);
+});
 const executeJournal = Effect.fn('devSkills.executeJournal')(function* (journal: Journal, content: string) {
   const path = yield* Path.Path;
   // Validate the entire recovery image before progressing any one file.
@@ -350,6 +422,7 @@ const executeJournal = Effect.fn('devSkills.executeJournal')(function* (journal:
     if ((yield* readOptional(change.path)) !== change.after)
       return yield* fail('readback-conflict', `Transaction readback differs: ${change.path}`);
   yield* assertJournalCoverage(journal);
+  yield* removePrunedGenerations(journal);
   yield* compareWrite(journalPath(path, journal.consumer.target.skillRoot), content, null);
   // Keep empty native directories: FileSystem.remove may recursively erase a racing
   // unowned file. Only the exact owned entrypoint is removed.
@@ -382,6 +455,7 @@ export const commitMutation = Effect.fn('devSkills.commitMutation')(function* (m
     changes: mutation.changes,
     enabled: mutation.enabled ?? mutation.generation !== null,
     ...(mutation.createdBy ? {createdBy: mutation.createdBy} : {}),
+    pruned: mutation.pruned,
   };
   const content = json(journal);
   if (Buffer.byteLength(content) > 8_000_000)

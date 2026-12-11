@@ -29,7 +29,11 @@ import {
 } from './memory-evidence.js';
 import {assembleContextBriefLogicalResult, planContextBrief} from './planner.js';
 import {projectContextBrief} from './projector.js';
-import {budgetExhaustedContextBriefGraphEvidence, unavailableContextBriefGraphEvidence} from './graph/evidence.js';
+import {
+  budgetExhaustedContextBriefGraphEvidence,
+  CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS,
+  unavailableContextBriefGraphEvidence,
+} from './graph/evidence.js';
 import {contextBriefLexicalAnchorPaths, fuseContextBriefLexicalGraphCards} from './lexical_fusion.js';
 import type {
   ContextBriefGraphEvidenceV1,
@@ -264,7 +268,9 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
   const initialGraph =
     eagerGraph ??
     (yield* readGraph(withResumeMemoryGraphAnchors(plan.graph, lexicalMemory, plan.codeAnchors.candidateLimit)));
-  if (scaledGraph && !graphExpired) afterGraphDeadline = yield* deadlineAfterGraph(readDeadline, maximumDeadline);
+  // Only a graph large enough to earn size-scaled time may move the lanes after it past the shared deadline.
+  if (scaledGraph && !graphExpired && (readBudget.readySymbolCount ?? 0) > CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS)
+    afterGraphDeadline = yield* deadlineAfterGraph(readDeadline, maximumDeadline);
   if (scaledGraph) {
     // A follow-up read only adds detail to evidence the brief already has, so it never waits for size-scaled time.
     readBudget.deadline = readDeadline;

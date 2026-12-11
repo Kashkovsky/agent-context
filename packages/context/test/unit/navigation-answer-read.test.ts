@@ -203,6 +203,8 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
           // The fixture has no Git remote: the strict worker reply must not carry an undefined optional key.
           expect(taskOnly.identity).not.toHaveProperty('remoteIdentity');
           expect(taskOnly.repositoryIdentityKind).toBe('local');
+          // The lane derives the read's size-scaled deadline from the ready snapshot's symbol count.
+          expect(taskOnly.readySymbolCount).toBe(status.readySnapshot?.symbolCount);
           expect(admitNavigationRead(taskOnly)).toBe(taskOnly);
           const anchored = yield* read(task, [hub.id]);
           expect(anchored.status).toBe('ok');

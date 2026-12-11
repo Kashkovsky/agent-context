@@ -15,6 +15,7 @@ import {Array as EffectArray} from 'effect';
 import {memoryCodeCitationContentSharingBlocker} from '@threadnote/memory/code/citation-policy';
 import {assertImportedMemoryAssociation, validateImportedMemory} from './pack_validation.js';
 import {normalizeReferenceUris} from '@threadnote/memory/references';
+import {resolveMemoryProject} from './project_default.js';
 import {Console, DateTime, Effect, FileSystem, Option, Path, Result, Schema} from 'effect';
 import {
   expandWeakRecallQueryEffect,
@@ -231,10 +232,16 @@ export function parseMemoryKind(value: string): MemoryKind {
 const requireValue = <A>(value: A | undefined, message: string): Effect.Effect<A, Error> =>
   value === undefined ? Effect.fail(MemoryOperationError.make({message: message})) : Effect.succeed(value);
 
+/** CLI entry: the invocation directory is the caller workspace unless --caller-cwd names another one. */
+export const runRememberFromCli = (config: RuntimeConfig, options: RememberOptions) =>
+  Effect.flatMap(getInvocationCwd(), cwd => runRemember(config, {...options, callerCwd: options.callerCwd ?? cwd}));
+
 export const runRemember = Effect.fn('runRemember')(function* (config: RuntimeConfig, options: RememberOptions) {
   const text = yield* getInputText(options.text, options.stdin === true);
   if (!Effect2.pipe(text, EffectString.trim)) {
-    return yield* MemoryOperationError.make({message: 'Provide memory text with --text or --stdin.'});
+    return yield* MemoryOperationError.make({
+      message: 'Provide memory text as an argument, or with --text or --stdin.',
+    });
   }
   const timestamp = DateTime.formatIso(yield* DateTime.now);
   const memoryStatus = options.status ?? 'active';
@@ -248,7 +255,7 @@ export const runRemember = Effect.fn('runRemember')(function* (config: RuntimeCo
     : undefined;
   const {canonicalUri: replaceUri, record: replaced} = replacement ?? {};
   if (replaced) yield* attemptSync(() => assertMemoryDocumentSchemaWritable(replaced.content));
-  const callerCwd = yield* getInvocationCwd();
+  const callerCwd = options.callerCwd ?? (yield* getInvocationCwd());
   const sharedTarget = replaceUri !== undefined && isInSharedNamespace(config, replaceUri);
   const keywordPlan = yield* attemptSync(() => resolveReplaceKeywordPlan(options, replaced, sharedTarget));
   const citationCapture = yield* captureMemoryCodeCitationsForWrite(config, {
@@ -266,7 +273,7 @@ export const runRemember = Effect.fn('runRemember')(function* (config: RuntimeCo
   }
   const codeCitations = citationCapture.citations;
   const citationSourceCommit = commonMemoryCodeCitationCommit(codeCitations);
-  const workspaceComponent = yield* resolveWorkspaceComponentContext({includeProcessCwd: true});
+  const workspaceComponent = yield* resolveWorkspaceComponentContext({cwd: callerCwd, includeProcessCwd: false});
   const crypto = yield* SecureRandom.SecureRandom;
   const memoryId =
     replacement?.memoryId ?? `tn_${Effect2.pipe(yield* crypto.uuidV4(), EffectString.replaceAll('-', ''))}`;
@@ -290,7 +297,7 @@ export const runRemember = Effect.fn('runRemember')(function* (config: RuntimeCo
     kind: options.kind ?? 'durable',
     ...('keywords' in keywordPlan ? {keywords: keywordPlan.keywords} : {}),
     memoryId,
-    project: normalizeOptionalMetadata(options.project),
+    project: yield* resolveMemoryProject(options),
     relations: authoredRelations.relations,
     schemaVersion: MEMORY_SCHEMA_VERSION,
     sourceAgentClient: options.sourceAgentClient ?? 'codex',

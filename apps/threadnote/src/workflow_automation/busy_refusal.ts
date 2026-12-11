@@ -39,6 +39,27 @@ const movesToPreparation = (request: Readonly<Record<string, unknown>>, next: Wo
   next?.tool === 'workflow_task_finish' &&
   typeof next.arguments.prepareRef === 'string';
 
+const placeholderHintsOf = (next: WorkflowNextCommand) =>
+  EffectArray.filterMap(placeholderHints, ([token, hint]) =>
+    EffectString.includes(token)(next.cli) ? Result.succeed(hint) : Result.failVoid,
+  );
+
+/**
+ * An MCP server process that an update superseded cannot serve the request, and an agent cannot restart it. The CLI
+ * runs the active release, so a `next` that repeats the request is the recovery.
+ */
+export const withSupersededRetry = (error: WorkflowAutomationError, next: WorkflowNextCommand | undefined) =>
+  next === undefined
+    ? error
+    : WorkflowAutomationError.make({
+        code: error.code,
+        message: EffectArray.join(
+          [error.message, 'Run next.cli; it repeats this request.', ...placeholderHintsOf(next)],
+          ' ',
+        ),
+        next,
+      });
+
 /**
  * A busy refusal is retryable and names its wait, capped for each retry. A `next` that repeats the request replaces
  * the refusal's own next command; without one the message does not claim that `next` repeats it.
@@ -48,11 +69,7 @@ export const withBusyRetry = (error: WorkflowAutomationError, next?: WorkflowNex
   const wait = atOnce ? 0 : (error.retryAfterMilliseconds ?? defaultBusyRetryMilliseconds);
   const repeat = next ?? error.next;
   const base = next ? EffectString.replace(jobResumeHintPattern, '')(error.message) : error.message;
-  const hints = next
-    ? EffectArray.filterMap(placeholderHints, ([token, hint]) =>
-        EffectString.includes(token)(next.cli) ? Result.succeed(hint) : Result.failVoid,
-      )
-    : [];
+  const hints = next ? placeholderHintsOf(next) : [];
   return WorkflowAutomationError.make({
     code: error.code,
     message:

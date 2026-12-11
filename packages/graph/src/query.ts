@@ -1608,7 +1608,7 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
       });
     }
     const snapshot = {...storedSnapshot, worktreeId: identity.worktreeId};
-    const runtimeCurrent = yield* codeGraphSnapshotRuntimeCurrent(
+    const runtimeStaleReason = yield* codeGraphSnapshotRuntimeStaleReason(
       input.store,
       input.layout.databasePath,
       snapshot,
@@ -1792,16 +1792,17 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
           )
         : input.projectScope;
     const finalScopeReceipt = codeGraphQueryScopeReceipt(finalScope) ?? input.projectScopeReceipt;
-    const scopeCurrent =
-      finalScopeReceipt !== undefined &&
-      (yield* codeGraphQueryScopeCurrent(
-        finalScopeReceipt,
-        input.store,
-        input.layout,
-        snapshot,
-        finalIdentity,
-        input.languagePacks,
-      ));
+    const scopeStaleReason =
+      finalScopeReceipt === undefined
+        ? ('scope-changed' as const)
+        : yield* codeGraphQueryScopeStaleReason(
+            finalScopeReceipt,
+            input.store,
+            input.layout,
+            snapshot,
+            finalIdentity,
+            input.languagePacks,
+          );
     if (
       input.strictFreshness &&
       !(yield* codeGraphQueryScopeSnapshotCompatible(
@@ -1817,30 +1818,29 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
         message: 'The selected project definition or dependency closure changed during the graph read.',
       });
     }
+    // A project-scoped read takes its admission proof from the scope reason above.
     const admissionCurrent =
+      input.projectScopeReceipt !== undefined ||
+      !input.strictFreshness ||
+      (yield* codeGraphSnapshotAdmissionCurrentForIdentity(input.layout, snapshot, finalIdentity, input.languagePacks));
+    // Same order as graph status: the commit first, then the runtime or scope reason, then the worktree overlay.
+    const staleReason: CodeGraphStaleReason | undefined =
       input.projectScopeReceipt !== undefined
-        ? scopeCurrent
-        : !input.strictFreshness ||
-          (yield* codeGraphSnapshotAdmissionCurrentForIdentity(
-            input.layout,
-            snapshot,
-            finalIdentity,
-            input.languagePacks,
-          ));
+        ? scopeStaleReason
+        : snapshot.commit !== finalIdentity.headCommit
+          ? 'commit-changed'
+          : (runtimeStaleReason ??
+            (!admissionCurrent
+              ? 'admission-unverified'
+              : finalOverlay !== undefined && !snapshotMatches(snapshot, finalIdentity.headCommit, finalOverlay)
+                ? 'worktree-changed'
+                : undefined));
     const freshness =
-      input.projectScopeReceipt !== undefined
-        ? scopeCurrent
-          ? 'current'
-          : 'stale'
-        : !runtimeCurrent || !admissionCurrent
-          ? 'stale'
-          : finalOverlay === undefined
-            ? snapshot.commit === finalIdentity.headCommit
-              ? 'deferred'
-              : 'stale'
-            : snapshotMatches(snapshot, finalIdentity.headCommit, finalOverlay)
-              ? 'current'
-              : 'stale';
+      staleReason !== undefined
+        ? 'stale'
+        : input.projectScopeReceipt === undefined && finalOverlay === undefined
+          ? 'deferred'
+          : 'current';
     const source =
       input.projectScopeReceipt !== undefined
         ? undefined
@@ -1854,6 +1854,7 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
     const result = {
       edges: safeSelection.edges,
       freshness,
+      ...(staleReason === undefined ? {} : {staleReason}),
       nodes: safeSelection.nodes,
       operation: input.options.operation,
       repository: {
@@ -1946,7 +1947,12 @@ function relationTraversalScore(relation: CodeGraphEdge['relation']): number {
   }
 }
 
-export {renderCodeGraphResult, type CodeGraphRenderTarget} from './query/render.js';
+export {
+  codeGraphIndexCommand,
+  codeGraphScopedProject,
+  renderCodeGraphResult,
+  type CodeGraphRenderTarget,
+} from './query/render.js';
 
 /**
  * Shared-ready attachment has not changed the target view when either of

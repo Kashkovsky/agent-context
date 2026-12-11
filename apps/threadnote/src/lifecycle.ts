@@ -259,6 +259,12 @@ export function recallIndexRepairFailureDiagnostic(error: unknown) {
   }
 }
 
+/** The isolated local AI worker timed out during embedding after its own retry. */
+export const isLocalAiEmbeddingTimeout = (error: unknown): error is EmbeddingFailed =>
+  Schema.is(EmbeddingFailed)(error) &&
+  Schema.is(LocalModelWorkerTransportError)(error.cause) &&
+  error.cause.reason === 'timeout';
+
 const isConcurrentRecallCorpusChange = (error: unknown) =>
   Schema.is(VectorCorpusGenerationChanged)(error) || Schema.is(RecallIndexSourceChanged)(error);
 
@@ -323,37 +329,51 @@ export const verifyRecallIndexMaintenanceReadiness = Effect.fn('lifecycle.verify
   },
 );
 
+/**
+ * Repair reuses a lexical index that is ready or behind only canonical document changes: the incremental
+ * refresh re-indexes just the changed documents. A missing, policy-changed, or unsafe index is rebuilt in full.
+ */
+export function repairForcesLexicalRebuild(status: RecallIndexStatus): boolean {
+  return !(
+    lexicalRefreshDisposition(status) === 'current' ||
+    status.reason === 'canonical documents changed; run `threadnote repair`'
+  );
+}
+
 /** Foreground preparation shared by explicit repair and index rebuild. */
 export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(function* <E, R>(
   config: RuntimeConfig,
   manifest: LocalModelManifest,
   authorizationKey: string,
   verifyInputs: Effect.Effect<void, E, R>,
+  options: {readonly repair?: boolean} = {},
 ) {
   // A build of the selected model for this configuration settles demand that existed before it,
   // including a blocked one. Completion is fenced by revision, so a write during the build stays queued.
   const settled = Option.getOrUndefined(yield* readRecallEmbeddingDemand(config).pipe(Effect.option))?.desired;
   const covers = settled !== undefined && settled.manifestPath === config.manifestPath;
-  // Every pass forces a full lexical rebuild until one has published; later passes catch up incrementally.
-  let rebuilt = false;
+  // `index rebuild` always forces one full lexical pass. Repair reuses a reusable index and catches it up
+  // incrementally; an unreadable status counts as not reusable. Later passes always catch up incrementally.
+  const initialLexical = options.repair ? yield* recallIndexStatus(config, false).pipe(Effect.option) : Option.none();
+  let lexicalPublished = Option.exists(initialLexical, status => !repairForcesLexicalRebuild(status));
   for (let completedRetries = 0; ; completedRetries += 1) {
     const attempt = yield* Effect.gen(function* () {
       yield* Console.log(
-        !rebuilt
+        !lexicalPublished
           ? 'Preparing lexical recall from canonical documents.'
-          : 'Catching up lexical recall with concurrent memory changes.',
+          : 'Catching up lexical recall with changed canonical documents.',
       );
       const index = yield* Effect.acquireUseRelease(
         startProgress('Rebuilding lexical recall index from canonical documents.'),
         progress =>
           loadRecallIndexData(config, {
-            forceRefresh: !rebuilt,
+            forceRefresh: !lexicalPublished,
             includeInactive: false,
             onProgress: state => progress.update(recallProgressMessage(state)).pipe(Effect.ignore),
           }),
         progress => progress.stop,
       );
-      rebuilt = true;
+      lexicalPublished = true;
       yield* verifyInputs;
       yield* Console.log(`Lexical recall prepared: ${index.corpusStatistics.documentCount} canonical document(s).`);
       yield* Console.log(`Embedding ${index.candidates.length} canonical document(s) with ${manifest.id}.`);
@@ -402,11 +422,20 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
     }
     if (recallIndexMaintenanceShouldRetry(attempt.failure, completedRetries)) continue;
     if (
-      rebuilt &&
+      lexicalPublished &&
       isConcurrentRecallCorpusChange(attempt.failure) &&
       (yield* queueRecallCatchUpAfterConcurrentWrites(config))
     )
       return 'catching-up';
+    // Under load the isolated worker can time out after its retry. Embedded values stay stored by vector
+    // key, so background maintenance reuses them when it continues the embedding.
+    if (options.repair && lexicalPublished && isLocalAiEmbeddingTimeout(attempt.failure)) {
+      yield* requestRecallEmbeddings(config, true);
+      yield* Console.log(
+        `Recall embedding stopped: ${attempt.failure.message} Background maintenance continues the embedding.`,
+      );
+      return 'catching-up';
+    }
     return yield* Effect.fail(attempt.failure);
   }
 });
@@ -759,7 +788,7 @@ export const runRepair = Effect.fn('lifecycle.repair')(function* (config: Runtim
         });
       }
     });
-    recall = yield* prepareRecallIndexes(config, recallManifest, authorizationKey, verifyInputs).pipe(
+    recall = yield* prepareRecallIndexes(config, recallManifest, authorizationKey, verifyInputs, {repair: true}).pipe(
       Effect.tapError(cause =>
         Console.error(`Recall repair failure diagnostic: ${JSON.stringify(recallIndexRepairFailureDiagnostic(cause))}`),
       ),

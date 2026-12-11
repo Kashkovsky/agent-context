@@ -1,7 +1,8 @@
 import {Array as EffectArray} from 'effect';
-import type {CodeGraphQueryResult} from '../types.js';
+import type {CodeGraphQueryResult, CodeGraphStaleReason} from '../types.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
+import {shellQuote} from '@threadnote/platform/command';
 
 export type CodeGraphRenderTarget = 'mcp' | 'standalone';
 
@@ -13,8 +14,11 @@ export function renderCodeGraphResult(
   const renderedEdges = target === 'mcp' ? result.edges.slice(0, 24) : result.edges;
   const lines = [
     `Code graph: ${result.repository.displayName} @ ${shortCommit(result.snapshot.commit)}${result.snapshot.dirty ? ' + dirty overlay' : ''}`,
-    `Snapshot: ${result.snapshot.id} (${result.freshness})`,
+    `Snapshot: ${result.snapshot.id} (${result.freshness}${result.staleReason === undefined ? '' : `: ${result.staleReason}`})`,
   ];
+  // MCP results carry the reason structurally; the refresh-continuity warning names the step there.
+  if (target === 'standalone' && result.freshness === 'stale')
+    lines.push(`Next: ${codeGraphStaleNextStep(result.staleReason, codeGraphScopedProject(result))}`);
   if (result.projectCoverage) {
     const coverage = result.projectCoverage;
     lines.push(
@@ -62,6 +66,41 @@ export function renderCodeGraphResult(
     lines.push('', ...EffectArray.map(result.warnings, warning => `Warning: ${warning}`));
   }
   return `${EffectArray.join(lines, '\n')}\n`;
+}
+
+/** A stale result may rank unrelated symbols; name the step that makes the snapshot current evidence again. */
+function codeGraphStaleNextStep(reason: CodeGraphStaleReason | undefined, project?: string): string {
+  return `${staleCause(reason)}; results can be incomplete or unrelated. Run \`${codeGraphIndexCommand(project)}\` in the worktree of this repository to refresh it, then repeat the query.`;
+}
+
+/** The project a scoped result was read from; a full-repository result has no graph scope. */
+export function codeGraphScopedProject(result: CodeGraphQueryResult): string | undefined {
+  return result.projectCoverage?.kind === 'project' ? result.projectCoverage.project : undefined;
+}
+
+/** The index command for the same selection; a project-scoped result refreshes only that project. */
+export function codeGraphIndexCommand(project?: string): string {
+  if (project === undefined) return 'threadnote graph index';
+  return `threadnote graph index --project ${shellQuote(project)}`;
+}
+
+function staleCause(reason: CodeGraphStaleReason | undefined): string {
+  switch (reason) {
+    case 'worktree-changed':
+      return 'Uncommitted changes are newer than the snapshot';
+    case 'commit-changed':
+      return 'The snapshot was built at another commit';
+    case 'scope-changed':
+      return 'The project scope changed after the snapshot was built';
+    case 'extractor-changed':
+      return 'The snapshot was built by another extractor set';
+    case 'admission-unverified':
+      return 'The index environment of the snapshot is not verified for this checkout';
+    case 'no-ready-snapshot':
+      return 'No ready snapshot exists for this selection';
+    case undefined:
+      return 'The snapshot is not current evidence';
+  }
 }
 
 function shortCommit(value: string): string {

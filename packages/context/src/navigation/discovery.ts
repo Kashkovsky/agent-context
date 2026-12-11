@@ -127,10 +127,12 @@ export const retrieveTaskNavigationAnswer = Effect.fn('navigation.retrieveTaskAn
           },
   });
   if (discovery !== undefined) {
+    // A seed that body discovery found is task-localized, whichever origin admitted it first.
+    const bodyIds = new Set(EffectArray.map(discovery.evidence.origins.body.considered, candidate => candidate.id));
     const focus = new Set(
-      EffectArray.map(
-        EffectArray.filter(discovery.evidence.candidates, candidate => candidate.origin === 'body'),
-        candidate => candidate.id,
+      EffectArray.filter(
+        EffectArray.map(discovery.evidence.candidates, candidate => candidate.id),
+        id => bodyIds.has(id),
       ),
     );
     const candidates = EffectArray.map(normalized.input.candidates, candidate => {

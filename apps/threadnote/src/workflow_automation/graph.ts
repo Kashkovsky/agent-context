@@ -1,6 +1,6 @@
 import {Array as EffectArray, Clock, Effect, FileSystem, Option, Path, Schema} from 'effect';
-import {readCodeGraphBuildStatuses, type ObservedCodeGraphBuildStatus} from '@threadnote/graph/build_status';
-import {codeGraphLayout} from '@threadnote/graph/layout';
+import {readAllCodeGraphBuildStatuses, type ObservedCodeGraphBuildStatus} from '@threadnote/graph/build_status';
+import {CODE_GRAPH_BUILDER_ADMISSION_CLASS_ENV} from '@threadnote/graph/builder/admission';
 import {CommandExecutor, runDetachedCommandEffect} from '@threadnote/platform/command';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {SystemInfo} from '@threadnote/platform/system';
@@ -69,36 +69,47 @@ const buildWaitMilliseconds = (build: ObservedCodeGraphBuildStatus) =>
 const startedAtMilliseconds = (build: ObservedCodeGraphBuildStatus) => Date.parse(build.timestamps.startedAt) || 0;
 
 /**
- * Builds that decide when this checkout's graph can be ready: any live builder or waiter of this worktree, and any
- * live whole-repository build, because the graph writer lock is shared by the repository. It also names the newest
- * build of this worktree when that build failed or its owner exited. Unreadable status reads as no build.
+ * The summary a background builder records when builder admission refuses it because another background builder of
+ * the same repository is queued or running (`CodeGraphRefreshDemandSuperseded` in the graph builder admission). That
+ * builder did not fail: the other builder does the work. A background builder that exceeded its time bound is a real
+ * failure and stays one, so a build that cannot finish is not started again in a loop.
+ */
+const supersededBuildSummary = 'A background code graph builder for this repository is already queued or running.';
+
+const sameView = (build: ObservedCodeGraphBuildStatus, worktreeId: string, scopeId: string | undefined) =>
+  build.identity.worktreeId === worktreeId &&
+  (build.identity.scopeId === undefined || build.identity.scopeId === scopeId);
+
+/**
+ * Builds that decide when this checkout's graph can be ready. A live builder or waiter of this worktree view is reused.
+ * A live build of any other worktree or scope of the repository holds the shared graph writer lock, and builder
+ * admission refuses a second background builder of the repository, so a new build waits for it. It also names the
+ * newest build of this worktree view when that build failed or its owner exited. Unreadable status reads as no build.
  */
 const observeWorkflowGraphBuilds = Effect.fn('workflowAutomation.observeGraphBuilds')(
   function* (config: RuntimeConfig, status: CodeGraphStatus) {
-    const path = yield* Path.Path;
     const {checkoutId, worktreeId} = status.identity;
     const scopeId = observationFromCodeGraphStatus(status)?.projectScope?.scope?.scopeKey;
-    const layouts = [
-      codeGraphLayout(path, config.agentContextHome, checkoutId, worktreeId),
-      ...(scopeId === undefined
-        ? []
-        : [codeGraphLayout(path, config.agentContextHome, checkoutId, worktreeId, scopeId)]),
-    ];
-    const statuses = EffectArray.dedupeWith(
-      EffectArray.flatten(yield* Effect.forEach(layouts, readCodeGraphBuildStatuses)),
-      (left: ObservedCodeGraphBuildStatus, right: ObservedCodeGraphBuildStatus) => left.buildId === right.buildId,
+    // The checkout read only sees this worktree's scoped builds, so read every view and keep this repository.
+    const statuses = EffectArray.filter(
+      yield* readAllCodeGraphBuildStatuses(config.agentContextHome),
+      build => build.identity.checkoutId === checkoutId,
     );
     const live = EffectArray.filter(statuses, build => build.observation.liveness === 'active');
+    const own = EffectArray.filter(live, build => sameView(build, worktreeId, scopeId));
     const newest = EffectArray.reduce(
-      EffectArray.filter(statuses, build => build.identity.worktreeId === worktreeId),
+      EffectArray.filter(
+        statuses,
+        build => sameView(build, worktreeId, scopeId) && build.error?.summary !== supersededBuildSummary,
+      ),
       undefined as ObservedCodeGraphBuildStatus | undefined,
       (latest, build) => (latest && startedAtMilliseconds(latest) >= startedAtMilliseconds(build) ? latest : build),
     );
     const liveness = newest?.observation.liveness;
     return {
-      own: EffectArray.some(live, build => build.identity.worktreeId === worktreeId),
+      live: own.length ? ('own' as const) : live.length ? ('repository' as const) : undefined,
       retryAfterMilliseconds: live.length
-        ? Math.max(...EffectArray.map(live, buildWaitMilliseconds))
+        ? Math.max(...EffectArray.map(own.length ? own : live, buildWaitMilliseconds))
         : workflowGraphRetryMilliseconds,
       ...(newest && (liveness === 'failed' || liveness === 'abandoned')
         ? {
@@ -116,7 +127,7 @@ const observeWorkflowGraphBuilds = Effect.fn('workflowAutomation.observeGraphBui
   // An invalid layout identity is a defect there; it still only means no build is known.
   Effect.catchCause(() =>
     Effect.succeed({
-      own: false,
+      live: undefined as 'own' | 'repository' | undefined,
       retryAfterMilliseconds: workflowGraphRetryMilliseconds,
       failed: undefined as {readonly startedAt: number; readonly reason: string} | undefined,
     }),
@@ -149,7 +160,12 @@ const warmWorkflowGraph = Effect.fn('workflowAutomation.warmGraph')(
     const now = yield* Clock.currentTimeMillis;
     const started = yield* runDetachedCommandEffect(system.executablePath, args, {
       cwd: checkout,
-      env: {...system.environment(), THREADNOTE_HOME: config.agentContextHome},
+      // Background admission keeps one background builder per repository and bounds its wait and build.
+      env: {
+        ...system.environment(),
+        THREADNOTE_HOME: config.agentContextHome,
+        [CODE_GRAPH_BUILDER_ADMISSION_CLASS_ENV]: 'background',
+      },
     });
     // The marker only spaces out warm-ups; a failed write must not report a started index as not started.
     if (started)
@@ -162,13 +178,16 @@ const warmWorkflowGraph = Effect.fn('workflowAutomation.warmGraph')(
 );
 
 /**
- * What makes this checkout's graph ready: a live build of this worktree (reused), a background build started now, a
- * build requested in the last 30 seconds that is not live yet, a failed newest build, or nothing. A failed or exited
- * build newer than this runtime's last start is reported, never started again in a loop. A source build cannot start
- * one.
+ * What makes this checkout's graph ready: a live build of this worktree (reused), a live build of another worktree or
+ * scope of the repository (waited for, nothing starts), a background build started now, a build requested in the last
+ * 30 seconds that is not live yet, a failed newest build, or nothing. A failed or exited build newer than this
+ * runtime's last start is reported, never started again in a loop. A source build cannot start one.
  */
 type WorkflowGraphBuild =
-  | {readonly state: 'live' | 'started' | 'requested' | 'none'; readonly retryAfterMilliseconds: number}
+  | {
+      readonly state: 'live' | 'repository' | 'started' | 'requested' | 'none';
+      readonly retryAfterMilliseconds: number;
+    }
   | {readonly state: 'failed'; readonly reason: string; readonly retryAfterMilliseconds: number};
 
 const startWorkflowGraphBuild = Effect.fn('workflowAutomation.startGraphBuild')(function* (
@@ -179,7 +198,8 @@ const startWorkflowGraphBuild = Effect.fn('workflowAutomation.startGraphBuild')(
 ): Effect.fn.Return<WorkflowGraphBuild, never, CommandExecutor | FileSystem.FileSystem | Path.Path | SystemInfo> {
   const builds = status === undefined ? undefined : yield* observeWorkflowGraphBuilds(config, status);
   const wait = builds?.retryAfterMilliseconds ?? workflowGraphRetryMilliseconds;
-  if (builds?.own) return {state: 'live', retryAfterMilliseconds: wait};
+  if (builds?.live === 'own') return {state: 'live', retryAfterMilliseconds: wait};
+  if (builds?.live === 'repository') return {state: 'repository', retryAfterMilliseconds: wait};
   const last = Option.getOrUndefined(yield* lastWorkflowGraphWarm(config, checkout));
   if (builds?.failed && builds.failed.startedAt >= (last ?? 0))
     return {state: 'failed', reason: builds.failed.reason, retryAfterMilliseconds: workflowGraphRetryMilliseconds};
@@ -197,6 +217,8 @@ const graphBuildSentence = (build: WorkflowGraphBuild, command: string) => {
   switch (build.state) {
     case 'live':
       return 'A background graph build runs for this checkout.';
+    case 'repository':
+      return `A graph build of this repository runs in another worktree or project scope. This checkout's build waits for it: retry in about ${Math.ceil(build.retryAfterMilliseconds / 1_000)} seconds.`;
     case 'started':
       return 'A background graph build started for this checkout.';
     case 'requested':
@@ -320,7 +342,8 @@ export const requireWorkflowGraphScope = Effect.fn('workflowAutomation.requireGr
   }).pipe(Effect.orElseSucceed(() => ({status: undefined, ready: false})));
   if (observed.ready) return;
   const build = yield* startWorkflowGraphBuild(config, input.checkout, indexArgs, observed.status);
-  const warming = build.state === 'live' || build.state === 'started' || build.state === 'requested';
+  const warming =
+    build.state === 'live' || build.state === 'repository' || build.state === 'started' || build.state === 'requested';
   if (input.policy === 'strict')
     return yield* WorkflowAutomationError.make({
       code: 'evidence-unavailable',

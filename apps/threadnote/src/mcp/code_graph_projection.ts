@@ -198,6 +198,7 @@ function projectCodeGraphMcpResult(
     warningsPrefix.length < result.warnings.length;
   return {
     freshness: result.freshness,
+    ...(result.staleReason === undefined ? {} : {staleReason: result.staleReason}),
     operation: result.operation,
     repository: metadata.repository,
     snapshot: metadata.snapshot,
@@ -512,6 +513,7 @@ function fixedCodeGraphMcpReceipt(result: CodeGraphQueryResult, refresh?: CodeGr
   };
   const structuredContent = {
     freshness: result.freshness,
+    ...(result.staleReason === undefined ? {} : {staleReason: result.staleReason}),
     operation: result.operation,
     repository: {
       displayName: compactMcpText(result.repository.displayName, 8),

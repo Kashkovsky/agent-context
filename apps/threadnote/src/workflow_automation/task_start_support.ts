@@ -7,7 +7,8 @@ import {
 } from '@threadnote/workflow-automations/authoring';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {stableJson} from '../workflow_memory/protocol.js';
-import {busyRefusalCodes, startRetryNext, withBusyRetry} from './busy_refusal.js';
+import {busyRefusalCodes, startRetryNext, withBusyRetry, withSupersededRetry} from './busy_refusal.js';
+import {runtimeSupersededCode} from './task_admission.js';
 import {nativeNext, nativeNextCommand} from '@threadnote/workflow-automations/gates';
 import {NativeBranchBindingsSchema, NativeTaskStartRequestSchema} from '@threadnote/workflow-automations/task';
 
@@ -247,4 +248,6 @@ export const busyStartCodes = ['admission-busy', 'memory-busy'];
  * the original arguments.
  */
 export const withBusyStartGuidance = (input: unknown, error: WorkflowAutomationError) =>
-  withBusyRetry(error, busyRefusalCodes.has(error.code) ? startRetryNext(input) : undefined);
+  error.code === runtimeSupersededCode
+    ? withSupersededRetry(error, startRetryNext(input))
+    : withBusyRetry(error, busyRefusalCodes.has(error.code) ? startRetryNext(input) : undefined);
