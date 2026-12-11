@@ -58,7 +58,7 @@ import {
   parseMemoryStatus,
   runRead,
   runRecall,
-  runRemember,
+  runRememberFromCli,
 } from '../memory/index.js';
 import {runRecallFeedback} from '../recall/feedback_commands.js';
 import {makeCloseoutCommand} from './closeout_cli.js';
@@ -187,6 +187,7 @@ import {
 import {
   argument,
   boolean,
+  callerCwdFlag,
   defaultChoice,
   defaultString,
   describeFlag,
@@ -202,7 +203,7 @@ import {
   requiredString,
   withValueAlias,
   optionalPositional,
-  positionalOrFlag,
+  resolvePositionalOrFlag,
 } from './cli/flags.js';
 import {
   codeGraphCliBounds as graphBounds,
@@ -765,13 +766,9 @@ const graphImpact = Command.make(
     target: optionalPositional('target', 'Same as --query: a symbol, path or selector to trace'),
     workset: optionalString('workset', 'Trace reverse impact across a prepared workset generation'),
   },
-  ({target, ...options}) => {
-    // `graph impact <symbol>` reads like the other graph commands; --query stays the explicit form.
-    const query = options.query ?? target;
-    return withRuntimeEffect(config =>
-      runCodeGraphImpact(config, {...options, ...(query === undefined ? {} : {query})}),
-    );
-  },
+  // `graph impact <symbol>` reads like the other graph commands; --query stays the explicit form.
+  ({target, ...options}) =>
+    withRuntimeEffect(config => runCodeGraphImpact(config, {...options, query: options.query ?? target})),
 ).pipe(Command.withDescription('Trace reverse impact from a symbol, path, or Git diff'));
 
 const graphTopology = Command.make(
@@ -1241,6 +1238,7 @@ const codexResumeHook = hooksCli.makeCodexResumeHookCommand(options =>
 const remember = Command.make(
   'remember',
   {
+    callerCwd: callerCwdFlag('Caller workspace path; a handoff without --project defaults to its repository name'),
     codeRefs: repeatedString(
       'code-ref',
       'Graph-indexed repository-relative path, cgs_ symbol, or cgr_ qualified ref to cite; repeat for multiple',
@@ -1262,7 +1260,7 @@ const remember = Command.make(
       'Memory lifecycle kind',
       'durable',
     ),
-    project: optionalString('project', 'Project/repo/topic namespace for lifecycle-aware storage'),
+    project: optionalString('project', 'Project namespace; default for --kind handoff: the caller repository name'),
     regenerateKeywords: boolean(
       'regenerate-keywords',
       'Discard preserved keywords and regenerate them; personal memories only',
@@ -1290,15 +1288,17 @@ const remember = Command.make(
     topic: optionalString('topic', 'Stable topic name for an active project/topic memory'),
   },
   ({keyword, textArgument, ...rest}) =>
-    positionalOrFlag(
-      textArgument,
-      rest.text,
-      rest.text !== undefined || rest.stdin,
-      'Give the memory text either as an argument or with --text or --stdin, not both.',
-    ).pipe(
+    resolvePositionalOrFlag({
+      conflicts: rest.text !== undefined || rest.stdin,
+      flagNames: ['--text', '--stdin'],
+      flagValue: rest.text,
+      operation: 'remember',
+      positional: textArgument,
+      positionalName: 'memory text',
+    }).pipe(
       Effect.flatMap(text =>
         withMutationRuntimeEffect(config =>
-          runRemember(config, {...rest, text, ...(keyword.length > 0 ? {keywords: [...keyword]} : {})}),
+          runRememberFromCli(config, {...rest, text, ...(keyword.length > 0 ? {keywords: [...keyword]} : {})}),
         ),
       ),
     ),
@@ -1371,11 +1371,7 @@ const enrichMemories = Command.make(
 const recall = Command.make(
   'recall',
   {
-    callerCwd: withValueAlias(
-      optionalPath('caller-cwd', 'Caller workspace path for current repo/branch resolution'),
-      'cwd',
-      'string',
-    ),
+    callerCwd: callerCwdFlag('Caller workspace path for current repo/branch resolution'),
     dryRun: boolean('dry-run', 'Print the native query without searching'),
     includeArchived: boolean('include-archived', 'Include archived memories in recall results'),
     inferScope: negatedBoolean('infer-scope', 'Disable implicit project, repository, URI and workset scope selection'),
@@ -1408,12 +1404,14 @@ const recall = Command.make(
     workset: optionalString('workset', 'Recall across a named seed-manifest workset'),
   },
   ({queryArgument, ...options}) =>
-    positionalOrFlag(
-      queryArgument,
-      options.query,
-      options.query !== undefined,
-      'Give the recall query either as an argument or with --query, not both.',
-    ).pipe(Effect.flatMap(query => withMutationRuntimeEffect(config => runRecall(config, {...options, query})))),
+    resolvePositionalOrFlag({
+      conflicts: options.query !== undefined,
+      flagNames: ['--query'],
+      flagValue: options.query,
+      operation: 'recall',
+      positional: queryArgument,
+      positionalName: 'recall query',
+    }).pipe(Effect.flatMap(query => withMutationRuntimeEffect(config => runRecall(config, {...options, query})))),
 ).pipe(Command.withDescription('Search shared Threadnote context'));
 
 const recallFeedback = makeRecallFeedbackCommand(options =>

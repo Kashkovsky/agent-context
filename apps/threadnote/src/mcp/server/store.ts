@@ -35,7 +35,8 @@ import {
   type CursorCloudShareScope,
 } from '../../cursor/cloud.js';
 import {resourceIdIsWithin} from '@threadnote/store/resource-id';
-import {resolveWorkspaceComponentContext, resolveWorkspaceRepoName} from '../../utils.js';
+import {resolveWorkspaceComponentContext} from '../../utils.js';
+import {resolveMemoryProject} from '../../memory/project_default.js';
 import {withCodeAnchorFinalizationAnonymousTelemetry} from '../../telemetry/code_anchor_finalization.js';
 import {captureMemoryCodeCitationsForMcp} from '../memory_code_citation.js';
 import {
@@ -102,7 +103,7 @@ export function registerStoreTool(
         keywords: McpInput.stringOrStrings('Explicit search keywords; no smoke', {
           maximumItems: 32,
         }),
-        project: McpInput.string(),
+        project: McpInput.string('Namespace; handoff default: repo name from callerCwd'),
         references: McpInput.stringOrStrings('Memory URI(s)'),
         relations: Schema.optionalKey(
           Schema.Array(
@@ -258,14 +259,9 @@ export function registerStoreTool(
           return argumentError(`${name} local handoff replaceUri must stay within ${handoffRoot}.`);
         }
       }
-      // A handoff without a project defaults to the caller's repository so recall in that repository can see it.
-      const defaultHandoffProject =
-        normalizeOptionalMetadata(project) === undefined && memoryKind === 'handoff' && callerCwd
-          ? yield* resolveWorkspaceRepoName({cwd: callerCwd, includeProcessCwd: false})
-          : undefined;
       const metadata: MemoryMetadata = {
         kind: memoryKind,
-        project: normalizeOptionalMetadata(project) ?? defaultHandoffProject,
+        project: yield* resolveMemoryProject({callerCwd, kind: memoryKind, project}),
         references: checkedReferences.value,
         schemaVersion: MEMORY_SCHEMA_VERSION,
         sourceAgentClient: sourceAgentClient ?? 'mcp',

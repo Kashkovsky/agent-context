@@ -15,6 +15,7 @@ import {Array as EffectArray} from 'effect';
 import {memoryCodeCitationContentSharingBlocker} from '@threadnote/memory/code/citation-policy';
 import {assertImportedMemoryAssociation, validateImportedMemory} from './pack_validation.js';
 import {normalizeReferenceUris} from '@threadnote/memory/references';
+import {resolveMemoryProject} from './project_default.js';
 import {Console, DateTime, Effect, FileSystem, Option, Path, Result, Schema} from 'effect';
 import {
   expandWeakRecallQueryEffect,
@@ -163,7 +164,6 @@ import {
   parsePositiveInteger,
   recallQueryRequestsBranchContext,
   resolveRepoName,
-  resolveWorkspaceRepoName,
   resolveWorkspaceComponentContext,
   resolveWorkspaceBranch,
   safeTimestamp,
@@ -232,10 +232,16 @@ export function parseMemoryKind(value: string): MemoryKind {
 const requireValue = <A>(value: A | undefined, message: string): Effect.Effect<A, Error> =>
   value === undefined ? Effect.fail(MemoryOperationError.make({message: message})) : Effect.succeed(value);
 
+/** CLI entry: the invocation directory is the caller workspace unless --caller-cwd names another one. */
+export const runRememberFromCli = (config: RuntimeConfig, options: RememberOptions) =>
+  Effect.flatMap(getInvocationCwd(), cwd => runRemember(config, {...options, callerCwd: options.callerCwd ?? cwd}));
+
 export const runRemember = Effect.fn('runRemember')(function* (config: RuntimeConfig, options: RememberOptions) {
   const text = yield* getInputText(options.text, options.stdin === true);
   if (!Effect2.pipe(text, EffectString.trim)) {
-    return yield* MemoryOperationError.make({message: 'Provide memory text with --text or --stdin.'});
+    return yield* MemoryOperationError.make({
+      message: 'Provide memory text as an argument, or with --text or --stdin.',
+    });
   }
   const timestamp = DateTime.formatIso(yield* DateTime.now);
   const memoryStatus = options.status ?? 'active';
@@ -291,9 +297,7 @@ export const runRemember = Effect.fn('runRemember')(function* (config: RuntimeCo
     kind: options.kind ?? 'durable',
     ...('keywords' in keywordPlan ? {keywords: keywordPlan.keywords} : {}),
     memoryId,
-    project:
-      normalizeOptionalMetadata(options.project) ??
-      (options.kind === 'handoff' ? yield* resolveWorkspaceRepoName() : undefined),
+    project: yield* resolveMemoryProject(options),
     relations: authoredRelations.relations,
     schemaVersion: MEMORY_SCHEMA_VERSION,
     sourceAgentClient: options.sourceAgentClient ?? 'codex',
