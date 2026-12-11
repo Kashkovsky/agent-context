@@ -311,8 +311,14 @@ export const warmWorkflowDeliveredCommitGraph = Effect.fn('workflowAutomation.wa
       if (exit === '0') return deliveredJob({state: 'done', statusPath});
       const retries = Number((yield* read('admission-retries')) ?? '0');
       if (exit === '75' && retries < deliveredCommitAdmissionRetries) {
+        // Only the caller whose rename succeeds clears the claim; a concurrent caller reuses the outcome.
+        const consumed = yield* fs.rename(path.join(directory, 'exit'), path.join(directory, 'exit.consumed')).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+        if (!consumed) return live;
         yield* fs.writeFileString(path.join(directory, 'admission-retries'), String(retries + 1));
-        for (const name of ['exit', 'pid', 'requested']) yield* fs.remove(path.join(directory, name), {force: true});
+        for (const name of ['pid', 'requested']) yield* fs.remove(path.join(directory, name), {force: true});
         return live;
       }
       return deliveredJob({
