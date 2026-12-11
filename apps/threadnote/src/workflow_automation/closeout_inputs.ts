@@ -44,7 +44,6 @@ export interface NativeCloseoutOwnedArtifact {
   readonly revision: string;
 }
 const fail = (message: string) => WorkflowAutomationError.make({code: 'invalid-closeout-input', message});
-
 const readSchema = Schema.Struct({
   status: Schema.Literal('ok'),
   canonicalUri: Schema.String,
