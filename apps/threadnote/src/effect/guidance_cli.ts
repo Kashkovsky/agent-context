@@ -10,7 +10,7 @@ import {
   runGuidanceStatus,
 } from '../guidance/index.js';
 import type {CliRuntimeRunner} from './cli.js';
-import {boolean, optionalString, repeatedString, requiredString} from './cli/flags.js';
+import {boolean, optionalPath, repeatedString, requiredString} from './cli/flags.js';
 
 export const guidanceCommandMetadata = {
   productionLog: {
@@ -32,7 +32,7 @@ export function makeGuidanceCommand(withRuntime: CliRuntimeRunner) {
     'import',
     {
       apply: boolean('apply', 'Create or reuse a private candidate review'),
-      cwd: optionalString('cwd', 'Project root'),
+      cwd: optionalPath('cwd', 'Project root'),
       json: boolean('json', 'Emit JSON'),
       project: requiredString('project', 'Project namespace'),
       surface,
@@ -49,7 +49,7 @@ export function makeGuidanceCommand(withRuntime: CliRuntimeRunner) {
     'project',
     {
       apply: boolean('apply', 'Write the managed project-guidance block'),
-      cwd: optionalString('cwd', 'Project root'),
+      cwd: optionalPath('cwd', 'Project root'),
       force: boolean('force', 'Replace only a conflicting managed block'),
       json: boolean('json', 'Emit JSON'),
       memory: repeatedString('memory', 'Active durable memory URI; repeat'),
@@ -67,7 +67,7 @@ export function makeGuidanceCommand(withRuntime: CliRuntimeRunner) {
   const status = Command.make(
     'status',
     {
-      cwd: optionalString('cwd', 'Project root'),
+      cwd: optionalPath('cwd', 'Project root'),
       json: boolean('json', 'Emit JSON'),
       project: requiredString('project', 'Project namespace'),
       surface,
@@ -84,7 +84,7 @@ export function makeGuidanceCommand(withRuntime: CliRuntimeRunner) {
     'remove',
     {
       apply: boolean('apply', 'Remove only the receipt-proven managed block'),
-      cwd: optionalString('cwd', 'Project root'),
+      cwd: optionalPath('cwd', 'Project root'),
       force: boolean('force', 'Remove a changed or missing managed block while preserving unmanaged text'),
       json: boolean('json', 'Emit JSON'),
       project: requiredString('project', 'Project namespace'),

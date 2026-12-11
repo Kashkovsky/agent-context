@@ -104,6 +104,36 @@ describe('complete memory read projection', () => {
     expect(memoryReadMcpText(mixed)).toContain('Plain fallback.');
   });
 
+  it('omits a final authoring payload trailer from agent text only', () => {
+    const uri = 'threadnote://user/test/memories/durable/projects/threadnote/plan.md';
+    const read = (body: string) => {
+      const canonical = formatMemoryDocument(
+        'MEMORY',
+        {
+          kind: 'durable',
+          project: 'threadnote',
+          schemaVersion: 5,
+          sourceAgentClient: 'test',
+          status: 'active',
+          timestamp: '2026-10-02T00:00:00.000Z',
+          topic: 'plan',
+          visibility: 'personal',
+        },
+        body,
+      );
+      return {canonical, read: projectMemoryRead([{text: canonical, uri}])};
+    };
+    // A real payload repeats the whole document as JSON, so it is larger than the agent header rows.
+    const trailer = `<!-- threadnote-authoring:v1 {"kind":"plan","objective":"${Effect.pipe('x', EffectString.repeat(400))}"} -->`;
+    const withTrailer = read(`# Plan\n\nReadable body.\n${trailer}\n`);
+    expect(memoryReadMcpText(withTrailer.read)).toContain('Readable body.');
+    expect(memoryReadMcpText(withTrailer.read)).not.toContain('threadnote-authoring');
+    expect(memoryReadMcpText(withTrailer.read, 'text')).toBe(withTrailer.canonical);
+
+    const notFinal = read(`# Plan\n\n${trailer}\nMore prose after the marker line.\n`);
+    expect(memoryReadMcpText(notFinal.read)).toContain(trailer);
+  });
+
   it('moves complete text into one authoritative channel', () => {
     fc.assert(
       fc.property(fc.string({maxLength: 2_000}), text => {

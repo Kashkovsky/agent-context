@@ -7,7 +7,7 @@ import * as BunServices from '@effect/platform-bun/BunServices';
 import {citationSystemInfoLayer} from '../helpers/citation-platform.js';
 import {TestClock} from 'effect/testing';
 import fc from 'fast-check';
-import {CodeGraphStoreTransientIoError} from '@threadnote/graph/types';
+import {CodeGraphRepositoryError, CodeGraphStoreTransientIoError} from '@threadnote/graph/types';
 import {contextBriefTaskGraphAnchors} from '../../src/memory-evidence.js';
 import {fromRepositoryQuery} from '../../src/graph/evidence.js';
 import {planContextBrief} from '../../src/planner.js';
@@ -431,6 +431,35 @@ describe('task-aligned ordinary Context Brief anchors', () => {
       // The exhausted relationship read preserves the exact resolved module.
       expect(result.structuredContent.graph.cards[0]?.symbol.path).toBe(WORKFLOW);
       expect(attempts.get('neighbors')).toBe(1);
+    }),
+  );
+
+  effectIt.effect('reports a Git timeout during graph status as a retryable gap, not a missing repository', () =>
+    Effect.gen(function* () {
+      const statusFailure = (reason?: 'git-timeout') =>
+        CodeGraphQueryService.of({
+          attachSharedReadySnapshot: () => Effect.die('No attach'),
+          inspect: () => Effect.die('No inspect after a failed status'),
+          purge: () => Effect.die('No purge'),
+          status: () =>
+            Effect.fail(CodeGraphRepositoryError.make({message: 'fixture git failure', ...(reason ? {reason} : {})})),
+          statusForIdentity: () => Effect.die('No status'),
+          statusForPublishedIdentity: () => Effect.die('No status'),
+        });
+      const plan = planContextBrief({task: TASK, scope: {kind: 'repository', callerCwd: '/workspace/effect'}});
+      const evidence = yield* retrieveContextBriefGraphEvidence(CONFIG, plan.graph).pipe(
+        Effect.provideService(CodeGraphQueryService, statusFailure('git-timeout')),
+        provideFixtureServices,
+      );
+      expect(evidence.gaps).toEqual(['graph-git-timeout']);
+      expect(evidence.coverage).toMatchObject({complete: false, readyRepositories: 0, requestedRepositories: 1});
+      // Any other repository error keeps its failure for the caller.
+      const other = yield* retrieveContextBriefGraphEvidence(CONFIG, plan.graph).pipe(
+        Effect.provideService(CodeGraphQueryService, statusFailure()),
+        provideFixtureServices,
+        Effect.flip,
+      );
+      expect(other).toMatchObject({_tag: 'CodeGraphRepositoryError'});
     }),
   );
 

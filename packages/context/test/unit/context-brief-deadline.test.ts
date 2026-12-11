@@ -411,6 +411,33 @@ describe('Context Brief shared elapsed budgets', () => {
     }),
   );
 
+  effectIt.effect('keeps a ready scope and a retry step when the read budget ends after a ready status', () =>
+    Effect.gen(function* () {
+      const fiber = yield* compileContextBriefWith(
+        {
+          graphEvidence: (_plan, budget) =>
+            Effect.andThen(
+              Effect.sync(() => {
+                if (budget) {
+                  budget.statusObserved = true;
+                  budget.statusReady = true;
+                }
+              }),
+              Effect.never,
+            ),
+          memoryEvidence: () => Effect.succeed({...memory(), candidates: []}),
+        },
+        request,
+      ).pipe(Effect.forkScoped);
+      yield* TestClock.adjust(5000);
+      const brief = (yield* Fiber.join(fiber)).structuredContent;
+      expect(brief.coverage.gaps).toContain('graph-read-budget-exhausted');
+      expect(brief.evidenceState).toBe('degraded');
+      expect(brief.scope).toMatchObject({freshness: 'stale', readyRepositories: 1, requestedRepositories: 1});
+      expect(EffectArray.map(brief.recommendedFollowUps, followUp => followUp.operation)).toContain('graph-status');
+    }),
+  );
+
   effectIt.effect('a later resume graph read after a completed first read does not report the status gap', () =>
     Effect.gen(function* () {
       const commit = EffectString.repeat(40)('a');

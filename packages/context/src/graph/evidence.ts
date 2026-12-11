@@ -9,6 +9,7 @@ import {
 } from '@threadnote/platform/read_deadline';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
 import {
+  isCodeGraphGitTimeout,
   isCodeGraphStoreError,
   type CodeGraphEdge,
   type CodeGraphQueryResult,
@@ -25,6 +26,7 @@ import type {
   ContextBriefPlanV1,
   ContextBriefSnapshotV1,
 } from '../types.js';
+import {CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP} from '../types.js';
 import {
   contextBriefAnchoredRepositoryGraphResultMatches,
   contextBriefAnchoredRepositoryGraphRequests,
@@ -47,6 +49,8 @@ const CONTEXT_BRIEF_GRAPH_READ_FAILED_WARNING =
   'One or more exact anchored graph reads failed after bounded retry; results are partial.';
 const CONTEXT_BRIEF_GRAPH_QUERY_READ_FAILED_WARNING =
   'The ready graph query failed after bounded retry; results are partial.';
+const CONTEXT_BRIEF_GIT_TIMEOUT_WARNING =
+  'Git timed out while it read the repository identity; retry the graph status when the file system responds.';
 
 /** A brief skips the untracked-file scan of a checkout with more indexed files than this and says so. */
 export const CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT = 100_000;
@@ -89,8 +93,10 @@ export interface ContextBriefGraphReadBudget {
   readonly baseDeadline?: ReadDeadline;
   /** Sticky: a repository read finished its status and attach phase before any deadline expiry. */
   statusObserved?: boolean;
+  /** Sticky: the finished status phase found a ready snapshot, so a later expiry still has a known scope. */
+  statusReady?: boolean;
   /** Native worker only: report the completed status phase to the parent before inspection starts. */
-  readonly onStatusObserved?: () => Effect.Effect<void>;
+  readonly onStatusObserved?: (ready: boolean) => Effect.Effect<void>;
   /** Native worker only: send separately bounded evidence while current applicability is pending. */
   readonly onScopedReadyEvidence?: (evidence: ContextBriefGraphEvidenceV1) => Effect.Effect<void>;
 }
@@ -152,7 +158,7 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
   const baseDeadline = readBudget?.deadline === undefined ? undefined : readBudget.baseDeadline;
   const withinBase = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     baseDeadline === undefined ? effect : withinReadDeadline(baseDeadline, effect);
-  let status = yield* withinBase(
+  const observed = yield* withinBase(
     query.status(config.agentContextHome, callerCwd, {
       ...scopeOptions,
       requestMaintenance: false,
@@ -167,7 +173,14 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
               }).pipe(Effect.ignore),
           }),
     }),
-  );
+  ).pipe(Effect.catchIf(isCodeGraphGitTimeout, () => Effect.void));
+  if (observed === undefined) {
+    return {
+      ...unavailableContextBriefGraphEvidence(CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP, 1, {failed: 1}),
+      warnings: [CONTEXT_BRIEF_GIT_TIMEOUT_WARNING],
+    };
+  }
+  let status = observed;
   if (status.readySnapshot === undefined) {
     status = yield* withinBase(
       query.attachSharedReadySnapshot(config.agentContextHome, status.identity, status, {
@@ -178,7 +191,8 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
   }
   if (readBudget !== undefined) {
     readBudget.statusObserved = true;
-    if (readBudget.onStatusObserved !== undefined) yield* readBudget.onStatusObserved();
+    readBudget.statusReady = status.readySnapshot !== undefined;
+    if (readBudget.onStatusObserved !== undefined) yield* readBudget.onStatusObserved(readBudget.statusReady);
   }
   const read = retrieveReadyRepositoryGraphEvidence(query, config, plan, callerCwd, status, sourceEvidence, readBudget);
   const evidence = yield* baseDeadline === undefined
@@ -679,6 +693,17 @@ export function unavailableContextBriefGraphEvidence(
     trust: TRUST,
     warnings: [],
   };
+}
+
+/** The read deadline ended after graph status: a ready snapshot keeps its scope known, but no evidence was read. */
+export function budgetExhaustedContextBriefGraphEvidence(statusReady: boolean): ContextBriefGraphEvidenceV1 {
+  const evidence = unavailableContextBriefGraphEvidence('graph-read-budget-exhausted', 1);
+  return statusReady
+    ? {
+        ...evidence,
+        coverage: {...evidence.coverage, consideredRepositories: 1, readyRepositories: 1, states: {ready: 1}},
+      }
+    : evidence;
 }
 
 function unavailableReadyRepositoryGraphEvidence(

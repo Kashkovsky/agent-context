@@ -11,6 +11,8 @@ import type {
   ContextBriefV1,
 } from './types.js';
 import {
+  CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP,
+  CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS,
   CONTEXT_BRIEF_AGENT_VIEW_VERSION,
   CONTEXT_BRIEF_PROCEDURE_AGENT_VIEW_VERSION,
   CONTEXT_BRIEF_PROCEDURE_VERSION,
@@ -414,7 +416,14 @@ function projectAgentAnswer(
   }
   return contextBriefAnswerWithSourceReadSignal(
     brief,
-    projectMissingAgentAnswer(brief, 'No direct source evidence retained'),
+    projectMissingAgentAnswer(
+      brief,
+      brief.coverage.gaps.includes(CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP)
+        ? 'Git timed out before the graph read; retry'
+        : EffectArray.some(brief.coverage.gaps, gap => CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap))
+          ? 'The graph read ended before it found evidence; retry'
+          : 'No direct source evidence retained',
+    ),
   );
 }
 

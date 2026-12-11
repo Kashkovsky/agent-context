@@ -9,10 +9,12 @@ import {
   AgentResponseBudgetTooSmallError,
 } from '@threadnote/protocol/agent-response';
 import {
+  CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS,
   CONTEXT_BRIEF_DEFAULT_ESTIMATED_TOKENS,
   CONTEXT_BRIEF_AGENT_VIEW_VERSION,
   CONTEXT_BRIEF_FOLLOW_UP_BUDGET_TOKENS,
   CONTEXT_BRIEF_FOLLOW_UP_EDGE_LIMIT,
+  CONTEXT_BRIEF_GRAPH_STATUS_QUERY_MAXIMUM_BYTES,
   CONTEXT_BRIEF_FOLLOW_UP_NODE_LIMIT,
   CONTEXT_BRIEF_LEGACY_VERSION,
   CONTEXT_BRIEF_MAXIMUM_ESTIMATED_TOKENS,
@@ -683,7 +685,9 @@ function validateContextBriefFollowUp(value: unknown, label: string): void {
         value.tool !== 'inspect_code_graph' ||
         (value.scope !== 'repository' && value.scope !== 'workset') ||
         arguments_.operation !== 'query' ||
-        arguments_.query !== 'code graph readiness' ||
+        typeof arguments_.query !== 'string' ||
+        arguments_.query.length === 0 ||
+        new TextEncoder().encode(arguments_.query).byteLength > CONTEXT_BRIEF_GRAPH_STATUS_QUERY_MAXIMUM_BYTES ||
         arguments_.budgetTokens !== CONTEXT_BRIEF_FOLLOW_UP_BUDGET_TOKENS ||
         arguments_.nodeLimit !== CONTEXT_BRIEF_FOLLOW_UP_NODE_LIMIT ||
         arguments_.edgeLimit !== CONTEXT_BRIEF_FOLLOW_UP_EDGE_LIMIT
@@ -1273,7 +1277,10 @@ function renderMinimumProjection(
       (followUp, __effectArrayIndex2) => __effectArrayIndex2 in __effectArrayValues && recoveryIds.has(followUp.id),
     ),
   );
-  const gaps = logical.coverage.gaps.slice(0, 1);
+  const readIncomplete = EffectArray.findFirst(logical.coverage.gaps, gap =>
+    CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap),
+  );
+  const gaps = EffectOption.isSome(readIncomplete) ? [readIncomplete.value] : logical.coverage.gaps.slice(0, 1);
   const sourceExcerpts = contextBriefSourceExcerptOmissionCount(logical);
   const omissions = {
     activeHandoffs: logical.activeHandoffs.length,
@@ -1297,7 +1304,11 @@ function renderMinimumProjection(
       omissions,
     },
     durableDecisions: [],
-    evidenceState: logical.graph.cards.length === 0 ? 'no-match' : 'partial',
+    evidenceState: EffectOption.isSome(readIncomplete)
+      ? 'degraded'
+      : logical.graph.cards.length === 0
+        ? 'no-match'
+        : 'partial',
     graph: {
       cards: [],
       ...(logical.graph.cards.length === 0
@@ -1352,8 +1363,11 @@ function projectionItems(
   // Reserve one linked memory, then the exact card, before admitting more stale handoffs.
   // A budget gap explains why evidence is missing, so it is the limitation that output trimming keeps first.
   // A missing project memory is also stated first: it tells the agent that no decisions exist, not that they were cut.
+  // A graph read that stopped early is stated first too: the repository was not searched, so a retry can help.
   const budgetGapRank = (gap: string, rank: number) =>
-    EffectString.endsWith('-budget-exhausted')(gap) || gap === CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP
+    EffectString.endsWith('-budget-exhausted')(gap) ||
+    gap === CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP ||
+    CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap)
       ? rank - logical.coverage.gaps.length
       : rank;
   const projected = [
