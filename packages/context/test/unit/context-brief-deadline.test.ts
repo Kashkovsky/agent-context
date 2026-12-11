@@ -62,13 +62,13 @@ const cited = {
 };
 
 describe('Context Brief shared elapsed budgets', () => {
-  it('scales the graph query deadline with symbols above one million, within the maximum', () => {
+  it('scales the graph query deadline with symbols above one hundred thousand, within the maximum', () => {
     const base = {expiresAtNanos: 5_000_000_000n};
     const maximum = {expiresAtNanos: 12_900_000_000n};
     const at = (symbols: number) => contextBriefGraphQueryDeadline(base, maximum, symbols).expiresAtNanos;
     expect(at(0)).toBe(base.expiresAtNanos);
-    expect(at(1_000_000)).toBe(base.expiresAtNanos);
-    expect(at(2_000_000)).toBe(10_000_000_000n);
+    expect(at(100_000)).toBe(base.expiresAtNanos);
+    expect(at(1_100_000)).toBe(10_000_000_000n);
     expect(at(5_000_000)).toBe(maximum.expiresAtNanos);
   });
 
@@ -503,12 +503,18 @@ describe('Context Brief shared elapsed budgets', () => {
       const compile = (scaledGraphDeadline: boolean, firstReadMilliseconds: number) =>
         Effect.gen(function* () {
           const plans: Array<readonly string[]> = [];
+          const budgets: Array<{readonly deadline?: ReadDeadline; readonly baseDeadline?: ReadDeadline}> = [];
           let logical: ContextBriefLogicalResultV1 | undefined;
+          const start = yield* Clock.monotonicTimeNanos;
           const fiber = yield* compileContextBriefWith(
             {
               scaledGraphDeadline,
               graphEvidence: (plan, budget) => {
                 plans.push(plan.codeRefs);
+                budgets.push({
+                  ...(budget?.deadline === undefined ? {} : {deadline: budget.deadline}),
+                  ...(budget?.baseDeadline === undefined ? {} : {baseDeadline: budget.baseDeadline}),
+                });
                 return plans.length === 1
                   ? Effect.sleep(firstReadMilliseconds).pipe(
                       Effect.andThen(
@@ -550,7 +556,13 @@ describe('Context Brief shared elapsed budgets', () => {
           ).pipe(Effect.forkScoped);
           yield* TestClock.adjust(15_000);
           yield* Fiber.join(fiber);
-          return {gaps: logical?.coverage.gaps ?? [], plans};
+          const millis = (deadline: ReadDeadline | undefined) =>
+            deadline === undefined ? undefined : Number((deadline.expiresAtNanos - start) / 1_000_000n);
+          return {
+            gaps: logical?.coverage.gaps ?? [],
+            plans,
+            deadlines: EffectArray.map(budgets, budget => [millis(budget.baseDeadline), millis(budget.deadline)]),
+          };
         });
       const shared = yield* compile(false, 0);
       expect(shared.plans).toEqual([[], [citedPath]]);
@@ -561,6 +573,16 @@ describe('Context Brief shared elapsed budgets', () => {
       expect(large.plans).toEqual([[]]);
       expect(large.gaps).not.toContain('graph-read-budget-exhausted');
       expect(large.gaps).not.toContain('graph-status-deadline-exceeded');
+      // A follow-up read adds detail to evidence the brief already has, so it gets no size-scaled time.
+      const followUp = yield* compile(true, 1000);
+      expect(followUp.plans).toEqual([[], [citedPath]]);
+      expect(followUp.deadlines).toEqual([
+        [
+          CONTEXT_BRIEF_READ_MILLISECONDS,
+          CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS - CONTEXT_BRIEF_CITATION_VALIDATION_RESERVE_MILLISECONDS,
+        ],
+        [undefined, CONTEXT_BRIEF_READ_MILLISECONDS],
+      ]);
     }),
   );
 

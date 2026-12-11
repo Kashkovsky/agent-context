@@ -116,9 +116,14 @@ export const compareWrite = Effect.fn('devSkills.compareWrite')(function* (
     yield* fs.rename(temp, file);
   }).pipe(Effect.ensuring(fs.remove(temp, {force: true}).pipe(Effect.ignore)));
 });
+/**
+ * Check the root's ancestors once. Below the root, `lstat` each entry: a directory entry that is not a link
+ * cannot make a descendant path noncanonical, so a per-entry ancestor walk only repeats the same checks.
+ */
 export const enumerateFiles = Effect.fn('devSkills.enumerateFiles')(function* (root: string, limit = 2048) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  yield* assertSafePath(root);
   const pending = [''];
   const files: string[] = [];
   let visited = 0;
@@ -126,9 +131,10 @@ export const enumerateFiles = Effect.fn('devSkills.enumerateFiles')(function* (r
     const relative = pending.pop()!;
     if (++visited > limit) return yield* fail('inventory-limit', `Directory inventory exceeds its bound: ${root}`);
     const absolute = path.join(root, relative);
-    yield* assertSafePath(absolute);
-    const info = yield* statOptional(absolute);
+    const info = yield* fs.lstat(absolute).pipe(Effect.catchIf(missing, () => Effect.void));
     if (!info) continue;
+    if (info.type === 'SymbolicLink')
+      return yield* fail('unsafe-path', `Symbolic links are not owned destinations: ${absolute}`);
     if (info.type === 'Directory') {
       for (const child of yield* fs.readDirectory(absolute)) pending.push(relative ? `${relative}/${child}` : child);
     } else if (info.type === 'File') files.push(relative);

@@ -52,8 +52,17 @@ function displayPath(uri: string, worktree: string): string {
 function hoverText(contents: Json): string {
   if (typeof contents === 'string') return contents;
   if (EffectArray.isArray(contents)) return EffectArray.join(EffectArray.map(contents, hoverText), ' ');
-  if (isRecord(contents) && typeof contents.value === 'string') return contents.value;
+  if (isRecord(contents) && typeof contents.value === 'string')
+    return contents.kind === 'markdown' ? markdownHoverText(contents.value) : contents.value;
   return JSON.stringify(contents);
+}
+/** Markdown hover puts the signature in a code fence; keep it apart from the documentation that follows. */
+function markdownHoverText(value: string): string {
+  const parts = EffectArray.filter(
+    EffectArray.map(EffectString.split(/```[^\n]*\n?/u)(value), oneLine),
+    part => part !== '',
+  );
+  return EffectArray.join(parts, ' — ');
 }
 const SEVERITY = ['', 'error', 'warning', 'info', 'hint'] as const;
 
@@ -113,10 +122,32 @@ function isContextItem(value: Json): value is {
   );
 }
 
+/** What a context knowledge gap means for the agent, and the next step when one exists. */
+const KNOWLEDGE_GAP_HINTS: Readonly<Record<string, string>> = {
+  'semantic-graph-source-unbound':
+    'no ready code graph snapshot holds this file with its current content, so no graph or memory context is attached; run `threadnote graph index` in the worktree, then repeat the query',
+  'semantic-symbol-target-unavailable':
+    'no code graph symbol is joined to the definition at this position, so no symbol-linked memory is shown; the other gaps name the cause',
+  'semantic-symbol-target-unresolved':
+    'the code graph has no single symbol at the definition range; use inspect_code_graph for this file',
+  'semantic-symbol-definition-timeout':
+    'the definition lookup did not finish in time; retry with a larger request.milliseconds',
+  'knowledge-unavailable': 'the context brief could not be read; the compiler facts above are still valid',
+  'knowledge-not-authorized': 'this caller is not authorized to read memory; only compiler facts are shown',
+  'knowledge-output-budget-exhausted': 'the brief did not fit the output budget; retry with a larger budgetTokens',
+};
+const DEFINITION_GAP_HINT =
+  'the definition at this position did not resolve to one symbol in this document, so no symbol-linked memory is shown';
+
 function knowledgeLines(knowledge: SemanticContextKnowledgeV1): readonly string[] {
   return [
     ...(knowledge.brief === null ? [] : [renderContextBriefAgentViewText(knowledge.brief)]),
-    ...(knowledge.gaps.length === 0 ? [] : [`Knowledge gaps: ${EffectArray.join(knowledge.gaps, ', ')}`]),
+    ...EffectArray.map(knowledge.gaps, gap => {
+      const hint =
+        KNOWLEDGE_GAP_HINTS[gap] ??
+        (EffectString.startsWith('semantic-symbol-definition-')(gap) ? DEFINITION_GAP_HINT : undefined);
+      return `Knowledge gap: ${gap}${hint === undefined ? '' : ` (${hint})`}`;
+    }),
   ];
 }
 

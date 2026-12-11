@@ -21,6 +21,12 @@ describe('buildOnboardingGuide', () => {
       'recall_feedback(',
       'procedure_publish_preview(',
       'procedure_publish_apply(',
+      'threadnote graph index',
+      'analyze_code_graph(',
+      'threadnote semantic setup --yes',
+      'threadnote dev-skills list',
+      'workflow_task_start',
+      'installationTarget',
     ]) {
       expect(guide).toContain(call);
     }

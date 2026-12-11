@@ -311,7 +311,9 @@ const scannedResolutionCandidateClosure = Effect.fn('codeGraph.scannedResolution
  * holds it. Without file system services the scan keeps every record in memory
  * under the aggregate caps.
  */
-const resolutionCandidateSpill = Effect.fn('codeGraph.resolutionCandidateSpill')(function* (databasePath: string) {
+export const resolutionCandidateSpill = Effect.fn('codeGraph.resolutionCandidateSpill')(function* (
+  databasePath: string,
+) {
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const paths = yield* Effect.serviceOption(Path.Path);
   if (Option.isNone(fileSystem) || Option.isNone(paths)) return undefined;

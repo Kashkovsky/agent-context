@@ -201,6 +201,41 @@ describe('exact-head development runtime', () => {
       }),
     );
 
+    effectIt.effect.each([
+      {name: 'catch-up never finishes', results: [projection], expected: 'catching-up', doctorRuns: 6},
+      {
+        name: 'catch-up finishes during the wait',
+        results: [projection, projection, projection, pass],
+        expected: 'passed',
+        doctorRuns: 4,
+      },
+    ])('waits a bounded time for recall catch-up: $name', ({results, expected, doctorRuns}) =>
+      Effect.gen(function* () {
+        const run = scripted(results);
+        let waits = 0;
+        const outcome = yield* runDevelopmentDoctorVerification({
+          ...run.input,
+          catchUpWait: Effect.sync(() => void (waits += 1)),
+          catchUpPolls: 3,
+        });
+        expect(outcome).toBe(expected);
+        expect(run.counts.doctor).toBe(doctorRuns);
+        expect(waits).toBe(doctorRuns - 3);
+      }),
+    );
+
+    effectIt.effect('fails when an unrelated failure appears during the recall catch-up wait', () =>
+      Effect.gen(function* () {
+        const run = scripted([projection, projection, projection, unrelated]);
+        const error = yield* runDevelopmentDoctorVerification({
+          ...run.input,
+          catchUpWait: Effect.void,
+          catchUpPolls: 3,
+        }).pipe(Effect.flip);
+        expect(error.message).toContain('still has doctor failures after repair');
+      }),
+    );
+
     it('accepts only the legacy worker block plus bounded recall invalidation', () => {
       expect(developmentDoctorHasOnlySupersededRecallWorkerBlock(report([legacy]), 1)).toBe(true);
       expect(developmentDoctorHasOnlySupersededRecallWorkerBlock(report([legacy, lexical]), 2)).toBe(true);

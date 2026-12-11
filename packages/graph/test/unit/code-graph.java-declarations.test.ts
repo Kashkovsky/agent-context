@@ -158,4 +158,85 @@ effectIt.layer(TreeSitterRuntime.layer.pipe(Layer.provideMerge(citationPlatformL
       );
     }),
   );
+
+  it.effect('takes visibility from the modifiers, not from the first line of an annotated declaration', () =>
+    Effect.gen(function* () {
+      const extract = (path: string, language: string, lines: readonly string[]) =>
+        BUILTIN_LANGUAGE_PACK_REGISTRY.extractRawFile({...file(path, EffectArray.join(lines, '\n')), language});
+      const exported = (symbols: readonly CodeGraphSymbol[]) =>
+        EffectArray.flatMap(symbols, symbol =>
+          symbol.kind === 'method' ||
+          symbol.kind === 'function' ||
+          symbol.kind === 'field' ||
+          symbol.kind === 'property'
+            ? [[symbol.name, symbol.exported]]
+            : [],
+        );
+      const java = yield* extract('src/com/acme/Service.java', 'java', [
+        'package com.acme;',
+        'public class Service {',
+        '  @Override',
+        '  private void hidden() {}',
+        '  @Deprecated',
+        '  public void shown() {}',
+        '  private @Deprecated void hiddenInline() {}',
+        '  String label = "private";',
+        '}',
+        '',
+      ]);
+      const kotlin = yield* extract('src/com/acme/Service.kt', 'kotlin', [
+        'package com.acme',
+        '@Target(AnnotationTarget.CLASS)',
+        'annotation class Marker',
+        '@Suppress("unused")',
+        'enum class Color { RED }',
+        '@Suppress("unused")',
+        'interface Api',
+        'class Service {',
+        '  @Suppress("unused")',
+        '  private fun hidden() {}',
+        '  @Suppress("unused")',
+        '  fun shown() {}',
+        '}',
+        '',
+      ]);
+      const swift = yield* extract('Sources/Service.swift', 'swift', [
+        'class Service {',
+        '  @objc',
+        '  private func hidden() {}',
+        '  @discardableResult',
+        '  fileprivate func alsoHidden() -> Int { 1 }',
+        '  @objc',
+        '  public func shown() {}',
+        '}',
+        '',
+      ]);
+
+      expect(exported(java.symbols)).toEqual([
+        ['hidden', false],
+        ['shown', true],
+        ['hiddenInline', false],
+        ['label', true],
+      ]);
+      expect(
+        EffectArray.flatMap(kotlin.symbols, symbol =>
+          ['Marker', 'Color', 'Api', 'Service'].includes(symbol.name) ? [[symbol.name, symbol.kind]] : [],
+        ),
+      ).toEqual([
+        ['Marker', 'annotation'],
+        ['Color', 'enum'],
+        ['Api', 'interface'],
+        ['Service', 'class'],
+      ]);
+      expect(exported(kotlin.symbols)).toEqual([
+        ['hidden', false],
+        ['shown', true],
+      ]);
+      expect(exported(swift.symbols)).toEqual([
+        ['hidden', false],
+        ['alsoHidden', false],
+        ['shown', true],
+      ]);
+    }),
+  );
 });

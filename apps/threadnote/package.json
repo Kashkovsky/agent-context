@@ -352,6 +352,7 @@
     "./remote_memory/operator/main": "./src/remote_memory/operator/main.ts",
     "./remote_memory/server": "./src/remote_memory/server.ts",
     "./remote_memory/tools": "./src/remote_memory/tools.ts",
+    "./repair_status": "./src/repair_status.ts",
     "./report_issue": "./src/report_issue.ts",
     "./runtime": "./src/runtime.ts",
     "./search/commands": "./src/search/commands.ts",

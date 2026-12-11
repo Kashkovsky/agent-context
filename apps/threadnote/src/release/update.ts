@@ -1,4 +1,5 @@
 import {SecureRandom} from 'effect/crypto';
+import {RECALL_CATCHING_UP_EXIT_CODE} from '../repair_status.js';
 import {pipe as EffectArrayPipe} from 'effect';
 import {Array as EffectArray, Option as EffectOption} from 'effect';
 import {Clock, Console, DateTime, Effect, FileSystem, Path, Result, Schema} from 'effect';
@@ -427,19 +428,23 @@ const runReleaseRepair = Effect.fn('update.runReleaseRepair')(function* (
       registry._tag === 'Success'
         ? EffectArray.filter(repairableAgentClients(registry.success), client => client !== 'codex')
         : [];
-    yield* runStreamingSubcommand(dryRun, executable, [
-      'repair',
-      '--no-post-update',
-      '--mcp',
-      EffectArray.join(legacyClients, ',') || 'none',
-    ]);
+    yield* runStreamingSubcommand(
+      dryRun,
+      executable,
+      ['repair', '--no-post-update', '--mcp', EffectArray.join(legacyClients, ',') || 'none'],
+      true,
+      repairExitCodes,
+    );
     // An explicit legacy-client list bypasses the child’s registered adapter
     // pass. Keep that work here while the old child repairs core state.
     yield* repairRegisteredAgentAdapters(config, dryRun, {skipCodexMcp: true});
   } else {
-    yield* runStreamingSubcommand(dryRun, executable, ['repair', '--no-post-update']);
+    yield* runStreamingSubcommand(dryRun, executable, ['repair', '--no-post-update'], true, repairExitCodes);
   }
 });
+
+/** A repair that leaves recall catching up with concurrent writes has still repaired the release. */
+const repairExitCodes = [0, RECALL_CATCHING_UP_EXIT_CODE] as const;
 
 function updateDowngradeError(currentVersion: string, targetVersion: string): UpdateOperationError {
   return UpdateOperationError.make({
@@ -854,6 +859,7 @@ function runStreamingSubcommand(
   executable: string,
   args: readonly string[],
   announce: boolean = true,
+  acceptedExitCodes: readonly number[] = [0],
 ) {
   if (dryRun) {
     return maybeRunEffect(true, executable, args).pipe(
@@ -868,7 +874,7 @@ function runStreamingSubcommand(
       inheritOutput: system.stdoutIsTTY,
       inheritStdin: system.stdinIsTTY,
     });
-    if (result.exitCode !== 0) {
+    if (!acceptedExitCodes.includes(result.exitCode)) {
       return yield* applicationError(
         'run interactive subcommand',
         UpdateOperationError.make({message: streamingSubcommandFailureMessage(executable, args, result)}),

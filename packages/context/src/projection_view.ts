@@ -387,7 +387,11 @@ function projectAgentAnswer(
     if (contract === undefined) {
       return contextBriefAnswerWithSourceReadSignal(
         brief,
-        projectMissingAgentAnswer(brief, 'No direct relationship retained', cards[0]),
+        projectMissingAgentAnswer(
+          brief,
+          brief.mode === 'impact' ? 'No incoming dependent retained' : 'No direct relationship retained',
+          cards[0],
+        ),
       );
     }
     const label =

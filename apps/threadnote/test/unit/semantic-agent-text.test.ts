@@ -1,3 +1,4 @@
+import {Array as EffectArray, Option, String as EffectString} from 'effect';
 import {describe, expect, it} from 'vitest';
 import type {Observation} from '@threadnote/semantic/contracts';
 import {sha256HexSync} from '@threadnote/platform/sha256';
@@ -58,6 +59,38 @@ describe('semantic agent text', () => {
     expect(text).toContain('of 5');
     // The cursor is printed as exact JSON so the agent can pass it back as request.cursor.
     expect(text).toContain(JSON.stringify(next));
+  });
+
+  it('separates a markdown hover signature from its documentation and explains context gaps', () => {
+    const text = formatSemanticAgentQuery({
+      version: 1,
+      status: 'ok',
+      evidence: {basis: 'semantic', observation, scope: 'project', completeness: 'partial', limitations: []},
+      items: [
+        {
+          kind: 'context',
+          semantic: [{contents: {kind: 'markdown', value: '```typescript\nfunction f(): string\n```\nDoc text.'}}],
+          knowledge: {
+            scope: 'document',
+            binding: null,
+            brief: null,
+            gaps: ['semantic-graph-source-unbound', 'semantic-symbol-definition-ambiguous', 'future-gap'],
+          },
+        },
+      ],
+      offset: 0,
+      remaining: 0,
+      next: null,
+    });
+    const lines = EffectString.split('\n')(text);
+    const fact = Option.getOrUndefined(EffectArray.findFirst(lines, EffectString.startsWith('Fact: ')));
+    expect(fact).toMatch(/^Fact: function f\(\): string\W+Doc text\.$/u);
+    const gaps = EffectArray.filter(lines, EffectString.startsWith('Knowledge gap: '));
+    expect(gaps).toHaveLength(3);
+    // Known gaps carry a meaning; an unknown gap keeps its bare code.
+    expect(gaps[0]).toMatch(/^Knowledge gap: semantic-graph-source-unbound \(.+\)$/u);
+    expect(gaps[1]).toMatch(/^Knowledge gap: semantic-symbol-definition-ambiguous \(.+\)$/u);
+    expect(gaps[2]).toBe('Knowledge gap: future-gap');
   });
 
   it('keeps the readiness job, the failure code and the next step', () => {

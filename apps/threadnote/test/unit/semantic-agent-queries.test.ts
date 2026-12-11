@@ -388,12 +388,14 @@ type DiagnosticMode =
   | 'malformed-proof'
   | 'structural-proof'
   | 'timeout'
+  | 'loading'
   | 'closing-source-drift'
   | 'closing-sdk-drift';
 const diagnosticsFixture = Effect.fn('test.agentDiagnostics')(function* (messages: readonly string[]) {
   const f = yield* profileFixture;
   yield* f.write(f.profile);
   const started = yield* Deferred.make<void>();
+  const attaching = yield* Deferred.make<void>();
   const runtime = sha256HexSync('diagnostic-runtime');
   const items = EffectArray.map(messages, (message, code) => ({
     id: sha256HexSync(JSON.stringify([code, message])),
@@ -443,22 +445,28 @@ const diagnosticsFixture = Effect.fn('test.agentDiagnostics')(function* (message
   };
   const coordinator: Parameters<typeof makeSemanticAgentDiskQueries>[0] = {
     attach: seed =>
-      Effect.sync(() => {
-        current = {
-          ...seed,
-          configuration: sha256HexSync('diagnostic-config'),
-          toolchain: sha256HexSync('diagnostic-tools'),
-          provider: {...seed.provider, version: 'v0.24.0', generation: 1},
-          projectEpoch: 1,
-        };
-        return {
-          observation: current,
-          status: 'experimental' as const,
-          completeness: 'partial' as const,
-          edits: 'preparation-only' as const,
-          project: undefined,
-        };
-      }),
+      Effect.suspend(() =>
+        mode === 'loading' ? Deferred.succeed(attaching, undefined).pipe(Effect.andThen(Effect.never)) : Effect.void,
+      ).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            current = {
+              ...seed,
+              configuration: sha256HexSync('diagnostic-config'),
+              toolchain: sha256HexSync('diagnostic-tools'),
+              provider: {...seed.provider, version: 'v0.24.0', generation: 1},
+              projectEpoch: 1,
+            };
+            return {
+              observation: current,
+              status: 'experimental' as const,
+              completeness: 'partial' as const,
+              edits: 'preparation-only' as const,
+              project: undefined,
+            };
+          }),
+        ),
+      ),
     observe: () =>
       Effect.sync(() => {
         observations++;
@@ -501,6 +509,7 @@ const diagnosticsFixture = Effect.fn('test.agentDiagnostics')(function* (message
     ...f,
     host,
     started,
+    attaching,
     items,
     input: {callerCwd: f.root, file: 'source.ts', language: 'go', operation: 'diagnostics', maxBytes: 8192},
     calls: () => calls,
@@ -694,9 +703,47 @@ describe('host-bound public document diagnostics', () => {
         Effect.forkScoped,
       );
       yield* Deferred.await(f.started);
-      yield* TestClock.adjust(15);
-      expect((yield* Fiber.join(pending)).status).toBe('timeout');
+      // The coordinator deadline (15 ms less a 1 ms reply margin) ends before the client deadline.
+      yield* TestClock.adjust(14);
+      const unanswered = yield* Fiber.join(pending);
+      expect(unanswered.status).toBe('timeout');
+      // The provider was attached but did not answer: the next step is a larger deadline, not readiness.
+      if (unanswered.status === 'ok') throw new Error('Expected a timeout');
+      expect(unanswered.reason).toContain('request.milliseconds');
+      expect(unanswered.reason).not.toContain('semantic_readiness');
       expect(f.status()).toEqual({snapshots: 0, retainedBytes: 0});
+      f.mode('loading');
+      const loading = yield* runSemanticAgentQueryWith(f.host, f.config, {...f.input, milliseconds: 15}).pipe(
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(f.attaching);
+      yield* TestClock.adjust(14);
+      const notReady = yield* Fiber.join(loading);
+      // A deadline that expires while the provider loads the project names readiness as the next step.
+      if (notReady.status === 'ok') throw new Error('Expected a timeout');
+      expect(notReady.status).toBe('timeout');
+      expect(notReady.reason).toContain('semantic_readiness start');
+    }).pipe(provideTestLayer(queryIo)),
+  );
+
+  effectIt.effect('refuses a file that is not on disk with a reason, for reads and owned views', () =>
+    Effect.gen(function* () {
+      const f = yield* diagnosticsFixture([]);
+      const read = yield* runSemanticAgentQueryWith(f.host, f.config, {...f.input, file: 'not-saved.ts'});
+      if (read.status === 'ok') throw new Error('Expected a refusal');
+      expect(read.status).toBe('invalid-request');
+      expect(read.reason).toContain('does not exist');
+      const view = yield* runSemanticAgentViewWith(f.host, f.config, {
+        action: 'open',
+        callerCwd: f.root,
+        file: 'not-saved.ts',
+        language: 'go',
+        text: 'package main\n',
+      });
+      if (view.status === 'ok') throw new Error('Expected a refusal');
+      expect(view.status).toBe('invalid-request');
+      expect(view.reason).toContain('does not exist');
+      expect(f.calls()).toBe(0);
     }).pipe(provideTestLayer(queryIo)),
   );
 });
@@ -1342,7 +1389,8 @@ describe('document-linked semantic context', () => {
       yield* Deferred.await(started);
       yield* TestClock.adjust(5);
       expect((yield* Fiber.join(pending)).status).toBe('ok');
-      expect(EffectArray.map(f.calls, call => call.milliseconds)).toEqual([20, 20, 15]);
+      // Each coordinator call keeps a reply margin of one tenth of the request deadline.
+      expect(EffectArray.map(f.calls, call => call.milliseconds)).toEqual([18, 18, 13]);
       f.compose(() => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)));
       const timeout = yield* runSemanticAgentQueryWith(f.host, f.config, {...f.input, milliseconds: 10}).pipe(
         Effect.forkScoped,

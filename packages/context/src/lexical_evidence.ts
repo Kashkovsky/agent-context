@@ -1,6 +1,6 @@
 import {Array as EffectArray, Effect, FileSystem, Schema} from 'effect';
 import * as EffectString from 'effect/String';
-import {taskSearchQuery} from '@threadnote/graph/query/task_discovery';
+import {repositoryIdentityWords, taskSearchQuery} from '@threadnote/graph/query/task_discovery';
 import {
   CommandExecutor,
   CommandFailed,
@@ -89,8 +89,11 @@ interface PatternCandidate {
  * backticks) come first. Other patterns join nearby content words, so `editor popup menu` matches
  * `EditorPopupMenu` and `editor.popup`. A single common word alone is never a pattern.
  */
-export function contextBriefLexicalPatterns(task: string): readonly string[] {
-  const {explicit, words} = contextBriefLexicalTaskWords(task);
+export function contextBriefLexicalPatterns(
+  task: string,
+  identityWords: ReadonlySet<string> = new Set(),
+): readonly string[] {
+  const {explicit, words} = contextBriefLexicalTaskWords(task, identityWords);
   const weight = (word: string) => (GENERIC_WORDS.has(word) ? 0.5 : 1);
   const candidates: PatternCandidate[] = [];
   const add = (pattern: string, score: number) => {
@@ -135,13 +138,16 @@ export function contextBriefLexicalPatterns(task: string): readonly string[] {
  * The task's explicit identifiers (dotted, snake or camel case; lower case) and its content words (lower case,
  * singular, three letters or more), in task order. Request, question and function words are not content words.
  */
-export function contextBriefLexicalTaskWords(task: string): {
+export function contextBriefLexicalTaskWords(
+  task: string,
+  identityWords: ReadonlySet<string> = new Set(),
+): {
   readonly explicit: readonly string[];
   readonly words: readonly string[];
 } {
   const explicit: string[] = [];
   const words: string[] = [];
-  for (const raw of EffectString.split(/\s+/u)(taskSearchQuery(EffectString.slice(0, 4_096)(task)))) {
+  for (const raw of EffectString.split(/\s+/u)(taskSearchQuery(EffectString.slice(0, 4_096)(task), identityWords))) {
     const token = EffectString.replace(/^[`'"([{<]+|[`'")\]}>.,;:!?]+$/gu, '')(raw);
     if (/^\p{L}+(?:'s|’s)?$/u.test(token) && !/\p{Ll}\p{Lu}/u.test(token)) {
       const word = singular(EffectString.toLowerCase(EffectString.replace(/(?:'s|’s)$/u, '')(token)));
@@ -318,9 +324,9 @@ export const readContextBriefLexicalEvidence = Effect.fn('contextBrief.lexicalEv
   task: string,
   deadline: ReadDeadline,
 ) {
-  const patterns = contextBriefLexicalPatterns(task);
-  if (patterns.length === 0) return {gaps: [], hits: []} satisfies ContextBriefLexicalEvidenceV1;
-  const {explicit, words} = contextBriefLexicalTaskWords(task);
+  // Identity words only remove words, so a task without patterns here has none later: no Git process starts.
+  if (contextBriefLexicalPatterns(task).length === 0)
+    return {gaps: [], hits: []} satisfies ContextBriefLexicalEvidenceV1;
   const command = yield* CommandExecutor;
   const system = yield* SystemInfo;
   const fs = yield* FileSystem.FileSystem;
@@ -340,18 +346,38 @@ export const readContextBriefLexicalEvidence = Effect.fn('contextBrief.lexicalEv
   const index = yield* command
     .execute(
       'git',
-      ['--no-optional-locks', '-C', callerCwd, 'rev-parse', '--path-format=absolute', '--git-path', 'index'],
+      [
+        '--no-optional-locks',
+        '-C',
+        callerCwd,
+        'rev-parse',
+        '--path-format=absolute',
+        '--git-path',
+        'index',
+        '--git-common-dir',
+      ],
       // English messages, so the reason for a failure can be read from standard error.
       {env: {...environment, LC_ALL: 'C'}, maxOutputBytes: 8_192, timeoutMs: Math.min(remaining, 1_000)},
     )
     .pipe(
-      Effect.flatMap(result =>
+      Effect.flatMap(result => {
+        // Output lines: the index path, then the common Git directory of the main checkout.
+        const [indexPath = '', commonDirectory] = EffectArray.map(
+          EffectString.split(/\r?\n/u)(EffectString.trim(result.stdout)),
+          EffectString.trim,
+        );
+        const identityWords = repositoryIdentityWords({
+          ...(commonDirectory === undefined || commonDirectory.length === 0
+            ? {}
+            : {gitCommonDirectory: commonDirectory}),
+        });
         // A checkout without an index has no tracked files yet.
-        fs.stat(EffectString.trim(result.stdout)).pipe(
-          Effect.map(info => ({bytes: Number(info.size)}) as const),
-          Effect.orElseSucceed(() => ({bytes: 0}) as const),
-        ),
-      ),
+        return fs.stat(indexPath).pipe(
+          Effect.map(info => Number(info.size)),
+          Effect.orElseSucceed(() => 0),
+          Effect.map(bytes => ({bytes, identityWords}) as const),
+        );
+      }),
       Effect.catchIf(
         error => !isReadCleanupUnconfirmed(error),
         error =>
@@ -364,6 +390,9 @@ export const readContextBriefLexicalEvidence = Effect.fn('contextBrief.lexicalEv
     );
   if (index === 'not-a-checkout') return {gaps: [], hits: []} satisfies ContextBriefLexicalEvidenceV1;
   if (typeof index === 'string') return {gaps: [index], hits: []} satisfies ContextBriefLexicalEvidenceV1;
+  const patterns = contextBriefLexicalPatterns(task, index.identityWords);
+  if (patterns.length === 0) return {gaps: [], hits: []} satisfies ContextBriefLexicalEvidenceV1;
+  const {explicit, words} = contextBriefLexicalTaskWords(task, index.identityWords);
   const left = yield* readDeadlineRemaining(deadline, 100);
   const scan = (pathspecs: readonly string[], timeoutMs: number) =>
     timeoutMs <= 0

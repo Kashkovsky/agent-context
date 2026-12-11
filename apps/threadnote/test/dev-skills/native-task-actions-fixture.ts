@@ -18,7 +18,14 @@ import {runNativeJobWorker} from '../../src/workflow_automation/native_jobs.js';
 import {readNativeCloseoutJournal} from '../../src/workflow_automation/closeout_store.js';
 import {decodeJournal} from '../../src/workflow_automation/closeout_request_schema.js';
 import {stableJson} from '../../src/workflow_memory/protocol.js';
-import {fixture as sourceFixture, object, windowsCycleFixtureTimeout} from './native-cycle-lifecycle-fixture.js';
+import {
+  fixture as sourceFixture,
+  object,
+  readyGraphForFinish,
+  windowsCycleFixtureTimeout,
+} from './native-cycle-lifecycle-fixture.js';
+
+export {readyGraphForFinish};
 
 export const windowsRealGitFixtureTimeout = windowsCycleFixtureTimeout ?? {timeout: 60_000};
 
@@ -58,6 +65,7 @@ export const fixture = (...args: Parameters<typeof sourceFixture>) =>
 export const runNativeTaskAction = (...args: Parameters<typeof runNativeTaskActionCore>) =>
   Effect.gen(function* () {
     const [config, input] = args;
+    yield* readyGraphForFinish(config, input);
     const request = input !== null && typeof input === 'object' ? object(input) : undefined;
     const delivering = request?.command === 'deliver-pr';
     const completing = request?.command === 'watch-pr' && request.operation === 'complete';
