@@ -279,14 +279,28 @@ describe('standard-profile tree snapshots', () => {
             phaseHash: first.phaseHash,
             snapshotTree: first.tree,
             status: 'complete',
-            // A semantic mismatch is kept as an invalid attempt; malformed input is refused before recording.
-            mode: 'incremental',
+            mode: 'full',
             selected: ['correctness', 'simplicity'],
             lanes: [
               {name: 'correctness', status: 'complete'},
               {name: 'simplicity', status: 'complete'},
             ],
-            findings: [],
+            // A semantic mismatch is kept as an invalid attempt; malformed input is refused before recording.
+            findings: [
+              {
+                id: 'never-reported',
+                file: 'source.ts',
+                line: 1,
+                body: 'The helper is wrong.',
+                trigger: 'Always.',
+                impact: 'Breaks the phase.',
+                evidence: 'Read it.',
+                severity: 'important',
+                category: 'correctness',
+                confidence: 90,
+                state: 'carried',
+              },
+            ],
           },
         });
       expect(yield* view()).toMatchObject({status: 'blocked', next: {action: 'resolve-review-failure'}});
@@ -1566,7 +1580,10 @@ describe('incremental review by default', () => {
     ],
     findings: [],
   });
-  const setup = (initial: string | Uint8Array = 'export const fixture = 1;\n') =>
+  const setup = (
+    initial: string | Uint8Array = 'export const fixture = 1;\n',
+    options: {readonly findings?: readonly unknown[]; readonly extra?: Record<string, string>} = {},
+  ) =>
     Effect.gen(function* () {
       const f = yield* cycleFixture(
         ['one'],
@@ -1587,10 +1604,16 @@ describe('incremental review by default', () => {
       yield* typeof initial === 'string'
         ? f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), initial)
         : f.fs.writeFile(f.path.join(f.repo, 'source.ts'), initial);
-      yield* f.git(['add', 'source.ts']);
+      for (const [file, text] of EffectRecord.toEntries(options.extra ?? {}))
+        yield* f.fs.writeFileString(f.path.join(f.repo, file), text);
+      yield* f.git(['add', 'source.ts', ...EffectRecord.keys(options.extra ?? {})]);
       yield* f.git(['commit', '-m', 'phase one']);
       const reviewed = yield* record();
-      yield* f.mutate('validate-review', {snapshotId: reviewed.snapshotId, attemptId: 'a1', report: report(reviewed)});
+      yield* f.mutate('validate-review', {
+        snapshotId: reviewed.snapshotId,
+        attemptId: 'a1',
+        report: {...report(reviewed), findings: options.findings ?? []},
+      });
       // Move the base: a new upstream commit on main that does not touch the phase file.
       yield* f.git(['checkout', '-q', 'main']);
       yield* f.fs.writeFileString(f.path.join(f.repo, 'upstream.md'), 'Upstream work.\n');
@@ -1648,6 +1671,77 @@ describe('incremental review by default', () => {
       expect(changed.changeDigest).not.toBe(reviewed.changeDigest);
       expect(changed).not.toHaveProperty('reviewBasis');
       expect((yield* view()).next).toMatchObject({action: 'review', snapshotId: changed.snapshotId});
+    }).pipe(runCycle),
+  );
+
+  effectIt.effect('carries open findings into the full review after a base merge changed a reviewed file', () =>
+    Effect.gen(function* () {
+      const finding = (state: string, extra: Record<string, unknown> = {}) => ({
+        id: 'f1',
+        file: 'source.ts',
+        line: 1,
+        body: 'The helper is wrong.',
+        trigger: 'Always.',
+        impact: 'Breaks the phase.',
+        evidence: 'Read it.',
+        severity: 'important',
+        category: 'correctness',
+        confidence: 90,
+        state,
+        ...extra,
+      });
+      const {f, record, view, reviewed} = yield* setup(undefined, {
+        findings: [finding('new')],
+        extra: {'notes.md': 'Shared note.\n'},
+      });
+      // Main lands the same reviewed file, so the merge changes the phase change set.
+      yield* f.git(['checkout', '-q', 'main']);
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'notes.md'), 'Shared note.\n');
+      yield* f.git(['add', 'notes.md']);
+      yield* f.git(['commit', '-m', 'upstream note']);
+      yield* f.git(['checkout', '-q', 'feature/one']);
+      yield* f.git(['merge', '-q', '--no-edit', 'main']);
+      const merged = yield* record();
+      expect(merged.changeDigest).not.toBe(reviewed.changeDigest);
+      expect(merged).not.toHaveProperty('reviewBasis');
+      expect(merged).toMatchObject({findingBasis: {snapshotId: reviewed.snapshotId, tree: reviewed.tree}});
+      const card = yield* view();
+      expect(card.next).toMatchObject({action: 'review', snapshotId: merged.snapshotId});
+      // The card names the earlier review and the finding that this full review must still dispose of.
+      expect(card.phase?.snapshot).toMatchObject({
+        recordingMode: 'full',
+        earlierReview: {snapshotId: reviewed.snapshotId, openFindingIds: ['f1'], openFindingCount: 1},
+      });
+      const base = report(merged);
+      const submit = (attemptId: string, fields: Record<string, unknown>) =>
+        f.mutate('validate-review', {snapshotId: merged.snapshotId, attemptId, report: {...base, ...fields}});
+      // A wrong mode, or a clean report that drops the open finding, is malformed input and stores nothing.
+      const before = yield* f.fs.readFileString(f.statePath());
+      for (const attemptId of ['wrong-mode-1', 'wrong-mode-2'])
+        expect(
+          yield* submit(attemptId, {mode: 'incremental', findings: [finding('carried')]}).pipe(Effect.result),
+        ).toMatchObject({
+          failure: {
+            code: 'review-input-invalid',
+            message: expect.stringContaining('mode full. Carry, resolve or reject'),
+          },
+        });
+      for (const attemptId of ['undispositioned-1', 'undispositioned-2'])
+        expect(yield* submit(attemptId, {findings: []}).pipe(Effect.result)).toMatchObject({
+          failure: {code: 'review-input-invalid', message: expect.stringContaining('f1 have no disposition')},
+        });
+      expect(yield* f.fs.readFileString(f.statePath())).toBe(before);
+      // The review records for its immutable snapshot after the checkout moved, and the hint names the card mode.
+      const snapshotRef = (yield* view()).phase?.snapshot?.snapshotRef;
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = 9;\n');
+      const recorded = yield* runNativeTaskAction(f.config, {
+        command: 'record-review',
+        runId: 'native-run',
+        callerCwd: f.repo,
+        snapshotRef,
+        report: {mode: 'full', selected: base.selected, findings: [finding('carried')]},
+      }).pipe(Effect.map(object));
+      expect(recorded).toMatchObject({status: 'recorded', sourceMoved: expect.stringContaining('recordingMode')});
     }).pipe(runCycle),
   );
 

@@ -114,10 +114,10 @@ describe('native cycle lifecycle', () => {
         report: {
           snapshotId: first.snapshotId,
           phaseHash: first.phaseHash,
-          snapshotTree: first.tree,
+          // A review of another tree is a semantic mismatch, so it is kept as an invalid attempt.
+          snapshotTree: '0000000000000000000000000000000000000000',
           status: 'complete',
-          // A full snapshot recorded as incremental is a semantic mismatch, so it is kept as an invalid attempt.
-          mode: 'incremental',
+          mode: 'full',
           selected: ['correctness', 'simplicity'],
           lanes: [
             {name: 'correctness', status: 'complete'},
@@ -208,12 +208,15 @@ describe('native cycle lifecycle', () => {
       expect(supersededReview).toMatchObject({failure: {code: 'review-superseded'}});
       expect(yield* f.fs.readFileString(f.statePath())).toBe(afterRecovery);
 
-      const incremental = yield* f.mutate('validate-review', {
-        snapshotId: second.snapshotId,
-        attemptId: 'candidate-two-incremental-refused',
-        report: reviewReport(second, 'incremental'),
-      });
-      expect(incremental).toMatchObject({status: 'error', code: 'invalid-cycle-review'});
+      // A wrong recording mode is malformed input, so it is refused without an attempt.
+      const incremental = yield* f
+        .mutate('validate-review', {
+          snapshotId: second.snapshotId,
+          attemptId: 'candidate-two-incremental-refused',
+          report: reviewReport(second, 'incremental'),
+        })
+        .pipe(Effect.result);
+      expect(incremental).toMatchObject({failure: {code: 'review-input-invalid'}});
       const full = yield* f.mutate('validate-review', {
         snapshotId: second.snapshotId,
         attemptId: 'candidate-two-full-review',
@@ -228,10 +231,9 @@ describe('native cycle lifecycle', () => {
       expect(EffectArray.map(runtime.reviews, entry => entry.report.mode)).toEqual(['full']);
       expect(EffectArray.map(runtime.attempts, entry => entry.id)).toEqual([
         'first-unreviewed-invalid-attempt',
-        'candidate-two-incremental-refused',
         'candidate-two-full-review',
       ]);
-      expect(EffectArray.map(runtime.attempts, entry => entry.status)).toEqual(['invalid', 'invalid', 'accepted']);
+      expect(EffectArray.map(runtime.attempts, entry => entry.status)).toEqual(['invalid', 'accepted']);
     }).pipe(run),
   );
 
@@ -1020,7 +1022,11 @@ describe('native cycle lifecycle', () => {
         offsetBytes = yield* Schema.decodeUnknownEffect(Schema.Finite)(page.nextOffsetBytes);
       }
       expect(JSON.parse(content)).toEqual(report);
-      const invalidFields = {...fields, attemptId: 'large-invalid-attempt', report: {...report, mode: 'incremental'}};
+      const invalidFields = {
+        ...fields,
+        attemptId: 'large-invalid-attempt',
+        report: {...report, snapshotTree: '0000000000000000000000000000000000000000'},
+      };
       expect(yield* f.mutate('validate-review', invalidFields)).toMatchObject({
         status: 'error',
         code: 'invalid-cycle-review',
@@ -1414,7 +1420,7 @@ describe('native cycle lifecycle', () => {
         const invalid = yield* f.mutate('validate-review', {
           snapshotId: f.snapshot.snapshotId,
           attemptId: 'malformed-1',
-          report: {...f.report, mode: 'incremental'},
+          report: {...f.report, snapshotTree: '0000000000000000000000000000000000000000'},
         });
         expect(invalid).toMatchObject({status: 'error', code: 'invalid-cycle-review'});
         const afterInvalid = yield* f.fs.readFileString(f.statePath());

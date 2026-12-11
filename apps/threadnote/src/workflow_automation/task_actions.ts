@@ -61,7 +61,7 @@ import {
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import {gitValue, resolveRepoName} from '../utils.js';
-import {inspectWorkflowJournal, withWorkflowLock} from '../workflow_memory/journal.js';
+import {readWorkflowProgressBinding} from '../workflow_memory/journal.js';
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {validateWorkflowGraphProject} from '../workflow_memory/graph_scope.js';
 import {stableJson} from '../workflow_memory/protocol.js';
@@ -90,6 +90,7 @@ import {
   nativeTaskStartShapeMessage,
   withConfirmArguments,
   compactBindingsMessage,
+  missingCompactBaseBranch,
   phaseBindingsInput,
   nativeCompactAwaitingReview,
 } from './task_start_support.js';
@@ -800,11 +801,9 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
     const runId = request.runId;
     const stored = yield* readNativeWorkflowState(config, request.runId);
     if (!stored) return yield* fail('run-not-found', nativeRunNotFoundMessage);
-    const journal = yield* inCheckout(
-      withWorkflowLock(config, stored.state.bindingId, inspectWorkflowJournal(config, stored.state.bindingId)),
-      checkout,
-    );
-    if ((yield* fs.realPath(journal.state.binding.repo)) !== checkout)
+    // Read the bound checkout without the journal lock: a running closeout job holds it. Mutations lock downstream.
+    const binding = yield* inCheckout(readWorkflowProgressBinding(config, stored.state.bindingId), checkout);
+    if ((yield* fs.realPath(binding.repo)) !== checkout)
       return yield* fail('wrong-checkout', 'Use the checkout bound to this native run.');
     if (request.command === 'set-profile') return yield* runNativeTaskSetProfile(config, request, stored, checkout);
     // A standard run keeps one way to record source: the newest tree supersedes an unreviewed snapshot and a moved
@@ -1001,7 +1000,7 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
           ? decodeStoredBindings(storedConfirmation.bindings)
           : undefined;
       if (!existingCycle && !request.baseBranch && !request.bindings && !storedBindings)
-        return {status: 'missing-input', intentHash, missingInputs: ['baseBranch for the local cycle']};
+        return missingCompactBaseBranch({runId: request.runId, callerCwd: checkout}, intentHash, request);
       const priorBindings = new Map(
         EffectArray.map(
           existingCycle?.plan.phases ?? [],

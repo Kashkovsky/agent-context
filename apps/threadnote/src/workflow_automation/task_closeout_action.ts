@@ -22,6 +22,7 @@ import {
 } from './cycle_delivery.js';
 import {runWorkflowAutomation} from './index.js';
 import {nativeJobId, readNativeCloseoutJobProposal} from './native_jobs.js';
+import {nativeCloseoutDeliveredHead} from './closeout_source.js';
 import {
   readNativeTaskPhaseWatchIds,
   readNativeTaskPhaseWatch,
@@ -721,24 +722,29 @@ export const runNativeTaskFinish = (
         );
       expectedPreparedRevision = preparedRevision;
     } else {
-      const graphResult = yield* inCheckout(
-        runWorkflowAutomation(config, {
-          protocolVersion: 1,
-          executorVersion: 1,
-          action: 'graph-ready',
-          runId: request.runId,
-          generation: stored.state.generation,
-        }),
-        checkout,
-      ).pipe(Effect.catch(cause => nativeWorkflowError(cause).pipe(withAdmittedPrepareRef)));
-      const graphValue: unknown = graphResult;
-      if (
-        !Predicate.isObject(graphValue) ||
-        graphValue.status !== 'ok' ||
-        !Predicate.isObject(graphValue.graph) ||
-        graphValue.graph.state !== 'ready'
-      )
-        return yield* fail('graph-not-ready', 'Refresh or repair current graph evidence before starting closeout.');
+      // A delivered closeout takes its code evidence at the delivered commit in the preparation job, so the live
+      // worktree graph does not need to be current.
+      const delivered = stored.state.cycle && nativeCloseoutDeliveredHead(stored.state.cycle.state) !== undefined;
+      if (!delivered) {
+        const graphResult = yield* inCheckout(
+          runWorkflowAutomation(config, {
+            protocolVersion: 1,
+            executorVersion: 1,
+            action: 'graph-ready',
+            runId: request.runId,
+            generation: stored.state.generation,
+          }),
+          checkout,
+        ).pipe(Effect.catch(cause => nativeWorkflowError(cause).pipe(withAdmittedPrepareRef)));
+        const graphValue: unknown = graphResult;
+        if (
+          !Predicate.isObject(graphValue) ||
+          graphValue.status !== 'ok' ||
+          !Predicate.isObject(graphValue.graph) ||
+          graphValue.graph.state !== 'ready'
+        )
+          return yield* fail('graph-not-ready', 'Refresh or repair current graph evidence before starting closeout.');
+      }
       if (!intentValidated) yield* validateIntent(proposed!);
       const submitted = yield* inCheckout(jobRequest('submit', undefined, prepareWork), checkout);
       const submittedValue: unknown = submitted;

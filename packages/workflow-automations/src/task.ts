@@ -10,11 +10,12 @@ import {
   nativeCycleCoverage,
   nativeCycleCoverageAccepts,
   nativeCycleLatestSnapshot,
+  nativeCycleReviewContext,
 } from './cycle_runtime.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import type {NativeWorkflowState} from './native.js';
 import {NativeCompactIntentSchema} from './authoring.js';
-import {nativeCycleReviewRecordingMode} from './cycle_review.js';
+import {nativeCycleOpenFindingIds, nativeCycleReviewRecordingMode} from './cycle_review.js';
 
 /** Exact branch and base-branch binding for each plan phase. */
 export const NativeBranchBindingsSchema = Schema.Record(
@@ -112,6 +113,12 @@ export interface NativeTaskView {
       readonly snapshotRef: string;
       readonly reviewMode: 'full' | 'incremental';
       readonly previousAttempt?: {readonly status: 'invalid'; readonly message: string};
+      /** The earlier review whose blocking findings this review must carry, resolve or reject; at most 16 IDs. */
+      readonly earlierReview?: {
+        readonly snapshotId: string;
+        readonly openFindingIds: readonly string[];
+        readonly openFindingCount: number;
+      };
     };
   };
   readonly page: {
@@ -882,6 +889,20 @@ function projectNativeTaskCoreView(
                     ...(latestInvalidAttempt
                       ? {previousAttempt: {status: 'invalid' as const, message: latestInvalidAttempt.message}}
                       : {}),
+                    ...(() => {
+                      if (snapshot.version !== 4) return {};
+                      const context = nativeCycleReviewContext(runtime, snapshot);
+                      const ledger = context.findingBasis ?? context.previous;
+                      if (!ledger) return {};
+                      const open = nativeCycleOpenFindingIds(ledger.review);
+                      return {
+                        earlierReview: {
+                          snapshotId: ledger.snapshot.snapshotId,
+                          openFindingIds: open.slice(0, 16),
+                          openFindingCount: open.length,
+                        },
+                      };
+                    })(),
                   },
                 }
               : {}),
