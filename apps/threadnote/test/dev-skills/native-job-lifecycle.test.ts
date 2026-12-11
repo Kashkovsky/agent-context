@@ -50,6 +50,8 @@ import {
 } from '../../src/workflow_automation/native_jobs.js';
 import {nativeFixture, provideNative} from './native-automation-fixture.js';
 import {contentionBlockedJob} from '../../src/workflow_automation/busy_refusal.js';
+import {nativeWorkflowError} from '../../src/workflow_automation/memory.js';
+import {MemoryCodeCitationCaptureError} from '@threadnote/context/citation/capture';
 import {nativeCloseoutFixture} from './native-closeout-fixture.js';
 import {runCloseout} from './native-closeout-diagnostics.js';
 
@@ -679,13 +681,56 @@ describe('native private job lifecycle', () => {
         expectedRevision: null,
       };
       const jobId = requiredString(object(yield* submit(f, work)).jobId);
-      const missing = WorkflowAutomationError.make({code: 'evidence-unavailable', message: 'No exact evidence.'});
-      const blocked = object(yield* runNativeJobWorker(f.config, 'native-run', jobId, () => Effect.fail(missing)));
-      // A ready snapshot at HEAD already exists, so no background index can help: the block needs the user.
+      const root = yield* f.fs.realPath(f.repo);
+      const fail = (error: MemoryCodeCitationCaptureError) => () => Effect.fail(nativeWorkflowError(error));
+      // A foreign capture failure keeps its own cause: local paths stay runnable and credentials are redacted.
+      const token = 'ghp_' + Effect2.pipe('a', EffectString.repeat(36));
+      const foreign = object(
+        yield* runNativeJobWorker(
+          f.config,
+          'native-run',
+          jobId,
+          fail(MemoryCodeCitationCaptureError.of(`Cannot read ${root}/source.ts with ${token}.`)),
+        ),
+      );
+      expect(foreign).toMatchObject({status: 'blocked-with-progress', code: 'evidence-unavailable'});
+      const foreignAction = requiredString(foreign.nextAction);
+      expect(foreignAction).toContain(`Cannot read ${root}/source.ts with `);
+      expect(foreignAction).not.toContain(token);
+      yield* f.call({...f.base('job'), command: 'resume', jobId});
+      // A capture that needs the checkout graph gets the admission refusal. A ready snapshot at HEAD already exists,
+      // so no background index can help: the block needs the user and is not resumed by polls.
+      const recovery = {
+        type: 'memory-code-citation-capture-recovery',
+        version: 1,
+        code: 'exact-current-evidence-unavailable',
+        indexingStarted: false,
+        observedGraph: {freshness: 'stale', readySnapshot: 'available', stale: true},
+        preparation: {
+          action: 'index-current-graph',
+          arguments: [],
+          command: 'threadnote graph index --no-vectors',
+          target: 'callerCwd',
+        },
+        recovery: 'prepare-current-graph',
+        retryCondition: 'after-current-graph-ready',
+        retryable: true,
+      } as const;
+      const blocked = object(
+        yield* runNativeJobWorker(
+          f.config,
+          'native-run',
+          jobId,
+          fail(MemoryCodeCitationCaptureError.of('No exact evidence.', recovery)),
+        ),
+      );
       expect(blocked).toMatchObject({status: 'blocked-with-progress', code: 'job-capability'});
       expect(contentionBlockedJob(blocked)).toBe(false);
       const action = requiredString(blocked.nextAction);
       expect(action).toContain(`No ready graph snapshot has the cited source of admitted commit ${head}`);
+      // A live job is indexed in its own checkout, never in a temporary worktree.
+      expect(action).toContain(`run \`threadnote graph index --no-vectors\` in ${root}.`);
+      expect(action).not.toContain('worktree add');
       expect(action).toContain(`Then resume job ${jobId} in run native-run.`);
       const resumed = object(yield* f.call({...f.base('job'), command: 'resume', jobId}));
       expect(resumed).toMatchObject({status: 'accepted'});

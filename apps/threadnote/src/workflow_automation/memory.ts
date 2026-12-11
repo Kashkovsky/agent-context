@@ -12,7 +12,7 @@ import {
   type WorkflowArtifact,
   type WorkflowWriteIntent,
 } from '@threadnote/workflow-automations/contracts';
-import {CurrentNativeJobMemoryFailure} from './native_jobs.js';
+import {CurrentNativeJobMemoryFailure, markGraphPreparationRefusal} from './native_jobs.js';
 import {runWorkflowMemory} from '../workflow_memory/index.js';
 import {
   stableJson,
@@ -50,11 +50,14 @@ export const nativeWorkflowError = (error: unknown): WorkflowAutomationError => 
       ...(error.code === 'evidence-busy' ? {retryable: true} : {}),
     });
   if (Schema.is(MemoryCodeCitationCaptureError)(error))
-    return WorkflowAutomationError.make({
-      code: error.retryable ? 'evidence-busy' : 'evidence-unavailable',
-      message: error.message,
-      retryable: error.retryable,
-    });
+    return markGraphPreparationRefusal(
+      WorkflowAutomationError.make({
+        code: error.retryable ? 'evidence-busy' : 'evidence-unavailable',
+        message: error.message,
+        retryable: error.retryable,
+      }),
+      error,
+    );
   return WorkflowAutomationError.make({
     code: 'workflow-operation-failed',
     message: error instanceof Error ? error.message : 'Native workflow operation failed; no success is implied.',

@@ -141,6 +141,15 @@ export function redactSensitiveText(content: string): string {
   return redacted;
 }
 
+/** Redacts credentials only; local paths stay, for text that names local commands to run. */
+export function redactCredentialText(content: string): string {
+  let redacted = redactCredentialAssignments(content);
+  for (const pattern of SCRUBBER_PATTERNS)
+    if (pattern.placeholder === undefined)
+      redacted = Effect.pipe(redacted, EffectString.replace(globalize(pattern.regex), '<secret>'));
+  return redacted;
+}
+
 function redactCredentialAssignments(content: string): string {
   const output: string[] = [];
   let cursor = 0;

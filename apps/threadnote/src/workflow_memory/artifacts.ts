@@ -34,7 +34,6 @@ import {
   assertNativeJobLiveSource,
   CurrentNativeJobReadyPromotion,
   CurrentNativeJobSourceView,
-  verifiedNativeJobCitations,
 } from '../workflow_automation/native_jobs.js';
 import {MemoryCodeCitationCaptureError, withLocalMemoryCodeCitations} from '@threadnote/context/citation/capture';
 import type {MemoryCodeCitationV1} from '@threadnote/memory/code/citation';
@@ -650,9 +649,8 @@ const prepareWorkflowOperationWithCapture = Effect.fn('workflowMemory.prepareOpe
     const reuseAdmitted = admitted !== undefined && (!promotion || anchoredCloseout);
     if (reuseAdmitted && stableJson(request.codeRefs ?? []) !== stableJson(admitted.citationRefs))
       return yield* workflowError('citation-drift', 'Child code references differ from the admitted citation witness.');
-    const admittedCitations = reuseAdmitted ? verifiedNativeJobCitations(admitted) : undefined;
-    if (reuseAdmitted && admittedCitations === undefined)
-      return yield* workflowError('citation-drift', 'The retained source no longer proves the admitted citations.');
+    // The worker decoded the view only after validWitness proved each citation against its retained bytes.
+    const admittedCitations = reuseAdmitted ? admitted.citations : undefined;
     const foregroundReusable =
       foregroundAdmitted !== undefined &&
       role !== 'authoring-root' &&
