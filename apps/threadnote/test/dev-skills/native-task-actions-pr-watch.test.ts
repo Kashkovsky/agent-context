@@ -3502,9 +3502,11 @@ describe('native task actions', () => {
           stage: 'prepare',
           prepareRef,
         });
-        expect(object(yield* runNativeJobWorker(f.config, 'native-run', prepareJobId, f.call)).status).toBe(
-          'completed',
-        );
+        // The anchored job reuses the citations verified at admission, so the checkout may move off the delivery.
+        yield* f.git(['checkout', '--detach', base]);
+        const movedPrepare = object(yield* runNativeJobWorker(f.config, 'native-run', prepareJobId, f.call));
+        expect(movedPrepare.status, JSON.stringify(movedPrepare)).toBe('completed');
+        yield* f.git(['checkout', '--detach', advancedHead]);
         const journal = yield* readNativeCloseoutJournal(f.config, 'native-run', decodeJournal);
         expect(journal?.state.proposal.watchWorkIncomplete).toBe(true);
         expect(journal?.state.proposal.watchWork).toMatchObject([
