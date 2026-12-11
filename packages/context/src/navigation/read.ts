@@ -45,12 +45,6 @@ export interface NavigationReadRequestV1 {
   readonly maximumEstimatedTokens: number;
   /** Warm write-boundary follow-up: re-read only these effect nodes; task discovery does not run. */
   readonly followUp?: readonly NavigationEffectsLocator[];
-  /**
-   * Wall-clock epoch milliseconds at which the semantic step must start to keep its floor. When the application
-   * finds that semantic can run and this time is not past, the memory step ends before it; otherwise memory keeps
-   * only its own cap. Wall clock, because the worker's monotonic clock has a different origin.
-   */
-  readonly semanticFloorAt?: number;
 }
 
 export interface NavigationReadEvidenceV1 {
@@ -58,6 +52,11 @@ export interface NavigationReadEvidenceV1 {
   readonly identity: RepositoryIdentity;
   readonly observation: Pick<CodeGraphQueryResult, 'repository' | 'snapshot' | 'freshness'>;
   readonly repositoryIdentityKind: 'local' | 'remote';
+  /**
+   * Symbols in the ready snapshot the read used. The memory and semantic steps derive the same size-scaled deadline
+   * from it (`navigationGraphDeadline`); absent means the base deadline.
+   */
+  readonly readySymbolCount?: number;
   readonly input: NavigationInput;
   readonly proofLocators: readonly NavigationProofLocator[];
   /** Only the owner-symbol and call-edge fields the proofs are closed against, so the parent can re-validate them. */
@@ -138,9 +137,21 @@ export const readNavigationEvidence = Effect.fn('navigation.readEvidence')(funct
   const status = yield* withinReadDeadline(baseDeadline, readStatus);
   const ready = status.readySnapshot;
   if (ready === undefined) return unavailable('navigation-graph-ready-snapshot-missing');
-  const graphDeadline = contextBriefGraphQueryDeadline(baseDeadline, deadline, ready.symbolCount);
+  const graphDeadline = navigationGraphDeadline(baseDeadline, deadline, {readySymbolCount: ready.symbolCount});
   return yield* withinReadDeadline(graphDeadline, readReady(config, request, graphDeadline, status, ready));
 });
+
+/**
+ * The effective deadline of a navigate request: the size-scaled graph deadline the structural read used. The memory
+ * and semantic steps after the read end inside it, so a small graph's answer stays inside the base deadline.
+ */
+export function navigationGraphDeadline(
+  baseDeadline: ReadDeadline,
+  deadline: ReadDeadline,
+  evidence: Pick<NavigationReadEvidenceV1, 'readySymbolCount'>,
+): ReadDeadline {
+  return contextBriefGraphQueryDeadline(baseDeadline, deadline, evidence.readySymbolCount ?? 0);
+}
 
 /** Lease the ready snapshot and read it. The caller bounds the whole read by its graph deadline. */
 const readReady = Effect.fn('navigation.readReady')(function* (
@@ -258,6 +269,7 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     identity: replyIdentity(identity),
     observation: {repository: observation.repository, snapshot: observation.snapshot, freshness: observation.freshness},
     repositoryIdentityKind: identity.remoteIdentity === undefined ? 'local' : 'remote',
+    readySymbolCount: ready.symbolCount,
     input: withNavigationGaps(input, [...staleGaps, ...readGaps]),
     proofLocators,
     proofContext: {

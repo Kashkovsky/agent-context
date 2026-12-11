@@ -1,8 +1,14 @@
 import {describe, expect, it} from 'vitest';
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Effect, Option, String as EffectString} from 'effect';
+import {Array as EffectArray, Clock, Duration, Effect, Option, String as EffectString} from 'effect';
+import {TestClock} from 'effect/testing';
 import {observationKey, type Observation} from '@threadnote/semantic/contracts';
-import {makeReadDeadline} from '@threadnote/platform/read_deadline';
+import {makeReadDeadline, readDeadlineRemaining} from '@threadnote/platform/read_deadline';
+import {navigationGraphDeadline} from '@threadnote/context/navigation/read';
+import {
+  NAVIGATION_SEMANTIC_MILLISECONDS,
+  NAVIGATION_SEMANTIC_MINIMUM_MILLISECONDS,
+} from '@threadnote/context/navigation/lane';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {assembleNavigationAnswer} from '@threadnote/context/navigation/assemble';
 import {navigationSourceId, type NavigationInput, type NavigationScope} from '@threadnote/context/navigation/model';
@@ -12,6 +18,8 @@ import {
   type SemanticNavigationDocument,
   type SemanticNavigationQuery,
 } from '../../src/context_brief/navigation_evidence.js';
+import {navigationMemoryDeadline} from '../../src/context_brief/navigation_memory.js';
+import {nativeBaseRemaining, nativeReadRemaining} from '../../src/context_brief/native_read_boundary.js';
 
 const worktreeUri = 'file:///fixture/worktree';
 /**
@@ -454,6 +462,63 @@ describe('semantic navigation acquisition', () => {
         observationKey(operation.observation),
         observationKey(store),
       ]);
+    }),
+  );
+});
+
+describe('navigation read deadlines', () => {
+  /** The navigate lane's 5 s base and 15 s maximum, as the worker receives them. */
+  const deadlines = Effect.all([makeReadDeadline(5000), makeReadDeadline(15_000)]);
+
+  effectIt.effect('ends the memory step inside the effective graph deadline, not the 15 s maximum', () =>
+    Effect.gen(function* () {
+      const [base, maximum] = yield* deadlines;
+      const small = navigationGraphDeadline(base, maximum, {readySymbolCount: 90_000});
+      yield* TestClock.adjust('4600 millis');
+      const memory = yield* navigationMemoryDeadline(small, false);
+      // 400 ms remain before the base deadline; the worker keeps its 250 ms reply reserve.
+      expect(yield* readDeadlineRemaining(memory)).toBe(150);
+      expect(memory.expiresAtNanos <= base.expiresAtNanos).toBe(true);
+    }),
+  );
+
+  effectIt.effect('leaves a ready semantic step its share before the effective deadline', () =>
+    Effect.gen(function* () {
+      const [base, maximum] = yield* deadlines;
+      const large = navigationGraphDeadline(base, maximum, {readySymbolCount: 930_720});
+      expect(large.expiresAtNanos > base.expiresAtNanos).toBe(true);
+      /** Memory's own time when `left` milliseconds remain before the effective deadline. */
+      const at = (left: number, ready: boolean) =>
+        Clock.monotonicTimeNanos.pipe(
+          Effect.flatMap(now =>
+            TestClock.adjust(Duration.nanos(large.expiresAtNanos - now - BigInt(left) * 1_000_000n)),
+          ),
+          Effect.andThen(navigationMemoryDeadline(large, ready)),
+          Effect.flatMap(memory => readDeadlineRemaining(memory)),
+        );
+      const parentReserve = 150;
+      // Room for memory's 750 ms cap, the parent reserve and the full semantic share.
+      expect(yield* at(3000, true)).toBe(750);
+      // Less room: memory ends the parent reserve and the full semantic share before the deadline.
+      expect(yield* at(2000, true)).toBe(2000 - parentReserve - NAVIGATION_SEMANTIC_MILLISECONDS);
+      expect(yield* at(2000, false)).toBe(750);
+      // Less than the full share: memory yields all of it while the semantic minimum still fits.
+      expect(yield* at(NAVIGATION_SEMANTIC_MINIMUM_MILLISECONDS + parentReserve, true)).toBe(0);
+      // Too little for semantic at all: memory keeps its own cap inside the 250 ms reply reserve.
+      expect(yield* at(600, true)).toBe(350);
+    }),
+  );
+
+  effectIt.effect('takes the cleanup reserve only from the outer worker deadline, not from the base', () =>
+    Effect.gen(function* () {
+      const [base, maximum] = yield* deadlines;
+      const outer = yield* nativeReadRemaining(maximum);
+      expect(outer.remainingMilliseconds).toBe(13_900);
+      // Only the 250 ms reply reserve comes off the base, so a small-graph reply arrives before the parent's base.
+      expect(yield* nativeBaseRemaining(base, outer)).toBe(4750);
+      // The base never outlives the outer worker deadline.
+      const short = yield* nativeReadRemaining(yield* makeReadDeadline(5500));
+      expect(yield* nativeBaseRemaining(base, short)).toBe(4400);
     }),
   );
 });
