@@ -85,6 +85,14 @@ it('splits camelCase words and gives snake_case tokens with their parts', () => 
     'scroll',
     'sync',
   ]);
+  expect(discoveryTerms('self.save_note')).toEqual([
+    'self.save_note',
+    'self.save',
+    'note',
+    'self',
+    'save_note',
+    'save',
+  ]);
   expect(discoveryTerms('this.editor.revealLine')).toEqual(['this.editor.reveal', 'line', 'this', 'editor', 'reveal']);
 });
 

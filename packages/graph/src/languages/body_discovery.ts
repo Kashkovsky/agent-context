@@ -38,14 +38,18 @@ export function discoveryTerms(value: string): readonly string[] {
         ),
       ),
     ) ?? [];
-  const words = EffectArray.flatMap(tokens, token =>
+  const withSnakeParts = (token: string) =>
     EffectString.includes('_')(token)
       ? [token, ...EffectArray.filter(EffectString.split('_')(token), part => part.length >= 2)]
-      : [token],
-  );
+      : [token];
+  const words = EffectArray.flatMap(tokens, withSnakeParts);
   // The parts of a hyphenated or dotted token come after every whole token, so the term cap keeps the whole tokens.
+  // A snake_case part, such as `save_note` in `self.save_note`, also gives its own parts.
   const parts = EffectArray.flatMap(tokens, token =>
-    EffectArray.filter(EffectString.split(/[-.]/u)(token), part => part.length >= 3 && part !== token),
+    EffectArray.flatMap(
+      EffectArray.filter(EffectString.split(/[-.]/u)(token), part => part.length >= 3 && part !== token),
+      withSnakeParts,
+    ),
   );
   return [...new Set([...words, ...parts])].slice(0, 32);
 }
