@@ -100,7 +100,7 @@ export const runNamedNativeTaskStart = <A extends object, E, R>(
           while: error => busyStartCodes.includes(error.code),
         }),
         Effect.mapBoth({
-          onFailure: withBusyStartGuidance,
+          onFailure: error => withBusyStartGuidance(input, error),
           onSuccess: (result): A & {readonly featureName?: string} =>
             featureName === undefined ? result : {...result, featureName},
         }),

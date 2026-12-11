@@ -73,6 +73,7 @@ import {
 } from './authoring.js';
 import {makeWorkflowGitAdapter} from './cycle_git.js';
 import {requireWorkflowGraphScope} from './graph.js';
+import {busyTaskRefusal} from './busy_refusal.js';
 import {readNativeTaskInstalledTarget} from './task_admission.js';
 import {placeExistingNewPaths, runNamedNativeTaskStart} from './task_start_intent.js';
 import {runCompactOriginAuthoringSave, runWorkflowAutomation} from './index.js';
@@ -715,7 +716,7 @@ export const runNativeTaskAction = (config: RuntimeConfig, input: unknown) =>
  */
 const withTaskNext = (config: RuntimeConfig, input: unknown, cause: unknown) =>
   Effect.gen(function* () {
-    const error = watchRecovery(input, nativeWorkflowError(cause));
+    const error = busyTaskRefusal(input, watchRecovery(input, nativeWorkflowError(cause)));
     if (!Predicate.isObject(input) || typeof input.runId !== 'string' || typeof input.callerCwd !== 'string')
       return yield* error;
     const {runId, callerCwd} = input;
