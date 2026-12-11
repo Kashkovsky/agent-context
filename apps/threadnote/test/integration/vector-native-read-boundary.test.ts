@@ -634,7 +634,7 @@ describe.skipIf(!nativeVectorTestsEnabled)('model-free native vector reads', () 
         expect(staleCorpus.outcome).toBe('failed');
         expect(staleCorpus.value).toBeUndefined();
       }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
-    {timeout: 15000},
+    {timeout: slowPlatformTimeout(15_000)},
   );
 
   effectIt.effect(
@@ -752,7 +752,7 @@ describe.skipIf(!nativeVectorTestsEnabled)('model-free native vector reads', () 
           readMilliseconds,
         });
       }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
-    {timeout: 15000},
+    {timeout: slowPlatformTimeout(15_000)},
   );
 
   const scopePropertyRuns = 8;
@@ -910,7 +910,7 @@ describe.skipIf(!nativeVectorTestsEnabled)('model-free native vector reads', () 
         expect(yield* f.fs.exists(f.path.join(f.home, 'models'))).toBe(false);
         expect(yield* f.fs.exists(f.path.join(f.home, 'indexes/code-graph'))).toBe(false);
       }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
-    {timeout: 15000},
+    {timeout: slowPlatformTimeout(15_000)},
   );
 
   effectIt.effect(
@@ -928,7 +928,7 @@ describe.skipIf(!nativeVectorTestsEnabled)('model-free native vector reads', () 
         );
         expect(timeout).toEqual([{timeout: 50}]);
       }).pipe(provideTestLayer(ApplicationLayer)),
-    {timeout: 15000},
+    {timeout: slowPlatformTimeout(15_000)},
   );
   effectIt.effect(
     'exports only current canonical eligible URI scores and refuses logical-scope/source changes',
@@ -1042,7 +1042,7 @@ describe.skipIf(!nativeVectorTestsEnabled)('model-free native vector reads', () 
         expect(changed.value).toEqual([]);
         expect(JSON.stringify(changed)).not.toContain('PRIVATE_CHANGED_SOURCE');
       }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
-    {timeout: 15000},
+    {timeout: slowPlatformTimeout(15_000)},
   );
 
   effectIt.effect(
