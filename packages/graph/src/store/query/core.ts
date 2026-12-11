@@ -94,6 +94,48 @@ export function taskHeaderStatement(snapshotId: string): CodeGraphSqlQueryStatem
   );
 }
 
+/**
+ * The ids that the task posting `eligible` rule admits: the symbol is live in the snapshot overlay, and its path and
+ * content hash match a live file in the snapshot overlay. Named seeds from a symbol search pass this rule before
+ * discovery admits them.
+ */
+export function taskEligibleStatement(
+  snapshotId: string,
+  baseSnapshotId: string | undefined,
+  ids: readonly string[],
+): CodeGraphSqlQueryStatement {
+  const marks = EffectArray.join(
+    EffectArray.map(ids, () => '?'),
+    ', ',
+  );
+  return taskTransferBounded(
+    {
+      parameters: [
+        ...ids,
+        snapshotId,
+        baseSnapshotId ?? '',
+        snapshotId,
+        snapshotId,
+        snapshotId,
+        baseSnapshotId ?? '',
+        snapshotId,
+        snapshotId,
+      ],
+      text: `SELECT DISTINCT ${taskBoundedText('s.id', 128)} AS id FROM symbols AS s
+    WHERE s.id IN (${marks}) AND ${taskBoundedText('s.path', 4096)} IS NOT NULL AND ${taskBoundedText('s.content_hash', 64)} IS NOT NULL
+      AND (s.snapshot_id = ? OR (s.snapshot_id = ?
+        AND NOT EXISTS (SELECT 1 FROM symbols AS replacement WHERE replacement.snapshot_id = ? AND replacement.id = s.id)
+        AND NOT EXISTS (SELECT 1 FROM snapshot_symbol_deletions AS deletion WHERE deletion.snapshot_id = ? AND deletion.symbol_id = s.id)))
+      AND (EXISTS (SELECT 1 FROM snapshot_files AS file WHERE file.snapshot_id = ? AND file.path = s.path AND file.content_hash = s.content_hash)
+        OR EXISTS (SELECT 1 FROM snapshot_files AS file WHERE file.snapshot_id = ? AND file.path = s.path AND file.content_hash = s.content_hash
+          AND NOT EXISTS (SELECT 1 FROM snapshot_files AS replacement WHERE replacement.snapshot_id = ? AND replacement.path = file.path)
+          AND NOT EXISTS (SELECT 1 FROM snapshot_file_deletions AS deletion WHERE deletion.snapshot_id = ? AND deletion.path = file.path)))`,
+    },
+    ['id'],
+    ids.length * 256 + 1024,
+  );
+}
+
 export function taskNodeStatement(
   snapshotId: string,
   baseSnapshotId: string | undefined,

@@ -13,6 +13,7 @@ import {
   taskPostingStatement,
   taskPostingV2Statement,
   taskHeaderStatement,
+  taskEligibleStatement,
   taskNodeStatement,
 } from '../store/query/core.js';
 import {edgeFromRow, symbolFromRow} from '../store/rows.js';
@@ -567,7 +568,21 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
         gaps.add(`task-${origin}-posting-cap-reached`);
       origins[origin] = rankTaskPostings(postings, origin, input);
     }
-    const namedIds = EffectArray.filter(input.namedSeedIds ?? [], id => ID.test(id)).slice(0, Math.ceil(seedLimit / 2));
+    const requestedNamed = EffectArray.filter(input.namedSeedIds ?? [], id => ID.test(id)).slice(
+      0,
+      Math.ceil(seedLimit / 2),
+    );
+    // Named ids pass the same eligible rule as posting rows, in the order that the caller gave.
+    const eligibleNamed = new Set<string>();
+    if (requestedNamed.length > 0) {
+      const statement = taskEligibleStatement(snapshotId, base, requestedNamed);
+      const rows = yield* read(
+        sql.unsafe<{readonly id: string | null; readonly transfer_valid: number}>(statement.text, statement.parameters),
+        requestedNamed.length * 256 + 1024,
+      );
+      for (const row of rows) if (row.transfer_valid === 1 && row.id !== null) eligibleNamed.add(row.id);
+    }
+    const namedIds = EffectArray.filter(requestedNamed, id => eligibleNamed.has(id));
     const named = EffectArray.map(namedIds, (id, index): TaskCandidate => ({
       id,
       score: namedIds.length - index,

@@ -39,6 +39,7 @@ import {
   taskPostingStatement,
   taskPostingV2Statement,
   taskExpansionStatement,
+  taskEligibleStatement,
   taskNodeStatement,
   taskHeaderStatement,
 } from '@threadnote/graph/store/query/core';
@@ -1271,6 +1272,47 @@ plainIt('refuses oversized persisted scalars in native SQL before returning boun
   }
 });
 
+plainIt('admits named ids only when the posting eligible rule admits them, across the base overlay', () => {
+  const db = new Database(':memory:');
+  try {
+    db.exec(`CREATE TABLE symbols(snapshot_id TEXT,id TEXT,content_hash TEXT,path TEXT,PRIMARY KEY(snapshot_id,id));
+      CREATE TABLE snapshot_files(snapshot_id TEXT,path TEXT,content_hash TEXT,PRIMARY KEY(snapshot_id,path));
+      CREATE TABLE snapshot_file_deletions(snapshot_id TEXT,path TEXT,PRIMARY KEY(snapshot_id,path));
+      CREATE TABLE snapshot_symbol_deletions(snapshot_id TEXT,symbol_id TEXT,PRIMARY KEY(snapshot_id,symbol_id));`);
+    const id = (digit: string) => 'cgs_' + EffectString.repeat(32)(digit);
+    const hash = (digit: string) => EffectString.repeat(64)(digit);
+    const symbol = db.query('INSERT INTO symbols VALUES(?,?,?,?)');
+    const file = db.query('INSERT INTO snapshot_files VALUES(?,?,?)');
+    symbol.run('snap', id('1'), hash('a'), 'live.ts');
+    file.run('snap', 'live.ts', hash('a'));
+    // The symbol row names an old content hash of its file.
+    symbol.run('snap', id('2'), hash('b'), 'stale.ts');
+    file.run('snap', 'stale.ts', hash('c'));
+    symbol.run('base', id('3'), hash('d'), 'kept.ts');
+    file.run('base', 'kept.ts', hash('d'));
+    symbol.run('base', id('4'), hash('e'), 'deleted.ts');
+    file.run('base', 'deleted.ts', hash('e'));
+    db.query('INSERT INTO snapshot_symbol_deletions VALUES(?,?)').run('snap', id('4'));
+    symbol.run('base', id('5'), hash('f'), 'removed.ts');
+    file.run('base', 'removed.ts', hash('f'));
+    db.query('INSERT INTO snapshot_file_deletions VALUES(?,?)').run('snap', 'removed.ts');
+    // The current snapshot replaces a base symbol with a row whose file content is stale.
+    symbol.run('base', id('7'), hash('a'), 'live.ts');
+    symbol.run('snap', id('7'), hash('9'), 'live.ts');
+    const statement = taskEligibleStatement('snap', 'base', EffectArray.map(['1', '2', '3', '4', '5', '6', '7'], id));
+    const rows = db.query(statement.text).all(...statement.parameters);
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        {id: id('1'), transfer_valid: 1},
+        {id: id('3'), transfer_valid: 1},
+      ]),
+    );
+  } finally {
+    db.close();
+  }
+});
+
 plainIt('seeks a saturated V2 shared group and coalesces owner collisions before the raw128 cut', () => {
   const db = new Database(':memory:');
   try {
@@ -1597,10 +1639,14 @@ describe('ranked co-occurrence task read', () => {
       'Add a setting that limits the number of editor tabs per group',
       4,
     );
-    expect(ranked[0]).toMatch(/^(editorTabsLimit|tabsGroupLimit)$/u);
-    expect(EffectArray.some(postings, row => row.path !== null && EffectString.endsWith('/editor.ts')(row.path))).toBe(
-      false,
-    );
+    expect([...ranked.slice(0, 2)].sort()).toEqual(['editorTabsLimit', 'tabsGroupLimit']);
+    // An editor.ts owner enters only through the rare anchor `group`, never through frequent `editor` in path order.
+    expect(
+      EffectArray.every(
+        postings,
+        row => row.path === null || !EffectString.endsWith('/editor.ts')(row.path) || row.term === 'group',
+      ),
+    ).toBe(true);
   });
 
   plainIt('still reads the rarest anchor when the other anchor has more owners than its share', () => {
