@@ -1,4 +1,4 @@
-import {Effect, Schema} from 'effect';
+import {Deferred, Effect, Fiber, Schema} from 'effect';
 import {it as effectIt} from '@effect/vitest';
 import {CodeGraphQueryService} from '@threadnote/graph/query';
 import {describe, expect, it, vi} from 'vitest';
@@ -7,6 +7,8 @@ import {CommandExecutor} from '@threadnote/platform/command';
 import {busyTaskRefusal, jobResumeHint, withBusyRetry} from '../../src/workflow_automation/busy_refusal.js';
 import {CurrentNativeJobAutoLaunch} from '../../src/workflow_automation/native_jobs.js';
 import {runNativeTaskAction as runNativeTaskActionCore} from '../../src/workflow_automation/task_actions.js';
+import {readNativeWorkflowState} from '../../src/workflow_automation/store.js';
+import {withWorkflowLock} from '../../src/workflow_memory/journal.js';
 import {completeLocalPhase, object, run} from './native-cycle-lifecycle-fixture.js';
 import {fixture, proposal, runNativeTaskAction} from './native-task-actions-fixture.js';
 
@@ -136,6 +138,46 @@ describe('busy finish', () => {
         },
       });
       expect(admitted.next?.arguments).not.toHaveProperty('proposal');
+    }).pipe(run),
+  );
+
+  effectIt.effect('resumes a prepared finish while a closeout job holds the journal lock', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture(['one'], 'local');
+      yield* completeLocalPhase(f, 'one');
+      const prepared = object(
+        yield* runNativeTaskAction(f.config, {
+          command: 'finish',
+          runId: 'native-run',
+          callerCwd: f.repo,
+          proposal,
+        }).pipe(Effect.provideService(CurrentNativeJobAutoLaunch, false)),
+      );
+      expect(prepared).toMatchObject({status: 'pending', stage: 'prepare'});
+      const stored = yield* readNativeWorkflowState(f.config, 'native-run');
+      if (!stored) throw new Error('The native run is missing.');
+      const acquired = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      // Fork from the unlocked caller so the finish cannot inherit the holder's reentrant lock.
+      const holder = yield* withWorkflowLock(
+        f.config,
+        stored.state.bindingId,
+        Deferred.succeed(acquired, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(acquired).pipe(Effect.timeout('5 seconds'));
+      const resumed = yield* runNativeTaskAction(f.config, {
+        command: 'finish',
+        runId: 'native-run',
+        callerCwd: f.repo,
+        prepareRef: prepared.prepareRef,
+        resume: true,
+      }).pipe(
+        Effect.provideService(CurrentNativeJobAutoLaunch, false),
+        Effect.timeout('30 seconds'),
+        Effect.ensuring(Deferred.succeed(release, undefined)),
+      );
+      expect(object(resumed)).toMatchObject({status: 'pending', stage: 'prepare'});
+      yield* Fiber.join(holder);
     }).pipe(run),
   );
 });

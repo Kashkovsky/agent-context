@@ -106,8 +106,14 @@ export interface ContextBriefGraphReadBudget {
   readySymbolCount?: number;
   /** Native worker only: report the completed status phase to the parent before inspection starts. */
   readonly onStatusObserved?: (ready: boolean) => Effect.Effect<void>;
-  /** Native worker only: send separately bounded evidence while current applicability is pending. */
-  readonly onScopedReadyEvidence?: (evidence: ContextBriefGraphEvidenceV1) => Effect.Effect<void>;
+  /**
+   * Native worker only: send separately bounded evidence while current applicability is pending, with the symbol
+   * count of the ready snapshot it read, so a returned preview still tells the parent the graph size.
+   */
+  readonly onScopedReadyEvidence?: (
+    evidence: ContextBriefGraphEvidenceV1,
+    readySymbolCount: number,
+  ) => Effect.Effect<void>;
 }
 
 /** Read only ready graph state. This boundary may borrow compatible shared evidence, but never builds or requests maintenance. */
@@ -178,7 +184,8 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
             onScopedReadyStatus: ready =>
               Effect.gen(function* () {
                 const evidence = yield* retrieveScopedReadyPreview(query, config, plan, callerCwd, ready, readBudget);
-                if (evidence !== undefined) yield* emitScopedReady(evidence);
+                if (evidence !== undefined && ready.readySnapshot !== undefined)
+                  yield* emitScopedReady(evidence, ready.readySnapshot.symbolCount);
               }).pipe(Effect.ignore),
           }),
     }),

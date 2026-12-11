@@ -1090,6 +1090,8 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
       ...(state.graphProject === undefined
         ? {}
         : {expectedProjectScope: {kind: 'selected-project' as const, project: state.graphProject}}),
+      // A delivered closeout cites the delivered commit from any snapshot with the same cited content.
+      ...(anchored === undefined ? {} : {deliveredCommit: firstHead}),
       refs: codeRefs,
     },
     'workflow-job',
@@ -1105,7 +1107,7 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
     return yield* fail(
       'job-capability',
       anchored && anchored !== (yield* gitText(root, ['rev-parse', '--verify', 'HEAD']))
-        ? `Closeout code citations need source commit ${anchored} checked out. Run git switch --detach ${anchored} and \`threadnote graph index --no-vectors\`, then retry the same request; the checkout can move on after the job is accepted. No job was accepted.`
+        ? `No ready graph snapshot has the cited source of delivered commit ${anchored}. Index a checkout whose cited files match that commit, such as the base branch after the merge, or run git switch --detach ${anchored} and \`threadnote graph index --no-vectors\`, then retry the same request. No job was accepted.`
         : `Exact current citation evidence is unavailable. Run \`threadnote graph index --no-vectors${state.graphProject === undefined ? '' : ` --project ${shellQuote(state.graphProject)}`}\` from the original checkout, then retry the same save unchanged. No job was accepted.`,
     );
   if (!captured.ok)
@@ -1115,7 +1117,8 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
     EffectArray.some(
       citations,
       citation =>
-        citation.sourceCommit !== firstHead ||
+        // A delivered closeout may cite another commit's snapshot; the blob check below proves the same bytes.
+        (anchored === undefined && citation.sourceCommit !== firstHead) ||
         citation.sourceDirty ||
         citation.evidenceRetention !== 'capsule-retained',
     )

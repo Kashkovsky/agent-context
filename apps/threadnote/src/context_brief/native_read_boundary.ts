@@ -364,6 +364,8 @@ const graphEvidence = Schema.Struct({
 const scopedReadyProgress = Schema.Struct({
   binding: shortText,
   value: graphEvidence,
+  /** The previewed ready snapshot's symbol count: a returned preview still sizes the brief's later lanes. */
+  readySymbolCount: optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
 });
 const decodeScopedReadyProgress = Schema.decodeUnknownOption(Schema.fromJsonString(scopedReadyProgress), {
   onExcessProperty: 'error',
@@ -372,8 +374,9 @@ const decodeScopedReadyProgress = Schema.decodeUnknownOption(Schema.fromJsonStri
 export function encodeContextBriefScopedReadyProgress(
   request: ContextBriefNativeReadRequest,
   value: typeof graphEvidence.Type,
+  readySymbolCount?: number,
 ): Uint8Array | undefined {
-  const payload = JSON.stringify({binding: contextBriefNativeReadBinding(request), value});
+  const payload = JSON.stringify({binding: contextBriefNativeReadBinding(request), value, readySymbolCount});
   // The command observer only forwards complete, bounded lines. Split between code points.
   const chunks = Option.getOrElse(EffectString.match(/[\s\S]{1,1000}/gu)(payload), () => []);
   const output = new TextEncoder().encode(
@@ -434,7 +437,7 @@ function observeScopedReadyProgress(
         value.projectCoverage.negativeProof !== 'unavailable'
       )
         return undefined;
-      return value;
+      return {value, readySymbolCount: decoded.readySymbolCount};
     },
   };
 }
@@ -1124,7 +1127,10 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
             (yield* readDeadlineRemaining(remaining.deadline)) > 0
           ) {
             const ready = progress.evidence();
-            if (ready !== undefined) return ready;
+            if (ready !== undefined) {
+              if (budget && ready.readySymbolCount !== undefined) budget.readySymbolCount = ready.readySymbolCount;
+              return ready.value;
+            }
           }
           return yield* response.failure;
         }
