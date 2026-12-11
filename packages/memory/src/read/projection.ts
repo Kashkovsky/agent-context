@@ -1,5 +1,6 @@
 import {Array as EffectArray, Option as EffectOption} from 'effect';
 import {Schema} from 'effect';
+import {authoringTrailerStart} from '../authoring-trailer.js';
 import {parseMemoryDocument, type MemoryRecord} from '../document.js';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {parseMarkdownHeadingLine} from '@threadnote/platform/string-boundaries';
@@ -223,7 +224,7 @@ function memoryReadAgentResource(resource: MemoryReadResource): AgentMemoryReadR
   const record = parseMemoryDocument(resource.uri, resource.text);
   if (record === undefined) return memoryReadAgentFallbackResource(resource);
   const metadata = record.metadata;
-  const body = originalMemoryReadBody(resource.text);
+  const body = withoutAuthoringTrailer(originalMemoryReadBody(resource.text));
   const personalPrefix = memoryReadPersonalPrefix(record.uri);
   const identity = EffectArray.filter(
     [
@@ -288,6 +289,13 @@ function memoryReadAgentResource(resource: MemoryReadResource): AgentMemoryReadR
 function memoryReadAgentFallbackResource(resource: MemoryReadResource): AgentMemoryReadResource {
   const personalPrefix = memoryReadPersonalPrefix(resource.uri);
   return {source: compactMemoryReadReference(resource.uri, personalPrefix), text: resource.text};
+}
+
+/** Agent text drops the machine payload trailer of an authoring artifact; text and dual formats keep the canonical bytes. */
+function withoutAuthoringTrailer(body: string): string {
+  const normalized = Effect.pipe(body, EffectString.trimEnd) + '\n';
+  const start = authoringTrailerStart(normalized);
+  return start === undefined ? body : Effect.pipe(normalized, EffectString.slice(0, start + 1));
 }
 
 function originalMemoryReadBody(content: string): string {
