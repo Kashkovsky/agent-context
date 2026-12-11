@@ -1,4 +1,4 @@
-import {Array as EffectArray, Effect, Schema} from 'effect';
+import {Array as EffectArray, Effect, Record as EffectRecord, Schema} from 'effect';
 import {
   AGENT_RESPONSE_ESTIMATED_BYTES_PER_TOKEN,
   type measureAgentToolResponse,
@@ -84,7 +84,36 @@ export interface ContextBriefNavigationV1 {
   readonly continuation?: string;
   /** Only on an `unavailable` outcome: the one step that can still answer the task. */
   readonly nextStep?: NavigationNextStep;
+  /** Only on a `partial` outcome with a known gap: one entry per cut step, in a fixed family order. */
+  readonly cuts?: readonly NavigationCut[];
 }
+
+/** A step of the read that was cut or skipped, why that limits trust in the answer, and what can restore it. */
+export interface NavigationCut {
+  readonly family: NavigationCutFamily;
+  /** The gap codes present in this answer that belong to the family, sorted. */
+  readonly gaps: readonly string[];
+  readonly reason: string;
+  readonly nextStep?: NavigationCutStep;
+}
+
+export interface NavigationCutStep {
+  readonly action: 'graph-index' | 'inspect-node' | 'narrow-task' | 'recall-context' | 'semantic-readiness';
+  readonly instruction: string;
+}
+
+export type NavigationCutFamily =
+  | 'graph-stale'
+  | 'graph-freshness-unknown'
+  | 'graph-search'
+  | 'graph-read-limit'
+  | 'graph-expansion'
+  | 'source-facts'
+  | 'source-read-limit'
+  | 'semantic-unavailable'
+  | 'semantic-not-running'
+  | 'semantic-budget'
+  | 'memory-budget';
 
 export interface NavigationNextStep {
   readonly action: 'graph-status' | 'locate' | 'raise-budget';
@@ -106,6 +135,100 @@ const LOCATE_NEXT_STEP: NavigationNextStep = {
   action: 'locate',
   instruction: 'Retry with mode=locate and the same task.',
 };
+
+/** Known gap codes and their families. Other gaps stay listed as codes only. */
+const CUT_FAMILY_BY_GAP: Readonly<Record<string, NavigationCutFamily>> = {
+  'navigation-graph-stale': 'graph-stale',
+  'navigation-graph-deferred': 'graph-freshness-unknown',
+  'task-body-posting-cap-reached': 'graph-search',
+  'task-metadata-posting-cap-reached': 'graph-search',
+  'task-budget-exhausted': 'graph-read-limit',
+  'task-read-budget-exhausted': 'graph-read-limit',
+  'task-deadline-exhausted': 'graph-read-limit',
+  'task-critical-expansion-omitted': 'graph-expansion',
+  'task-frontier-cap-reached': 'graph-expansion',
+  'task-edge-cap-reached': 'graph-expansion',
+  'navigation-facts-unavailable': 'source-facts',
+  'navigation-read-budget-exhausted': 'source-read-limit',
+  'task-source-deadline-exhausted': 'source-read-limit',
+  'semantic-unavailable': 'semantic-unavailable',
+  'semantic-provider-not-running': 'semantic-not-running',
+  'semantic-enrichment-budget-exhausted': 'semantic-budget',
+  'semantic-deadline-exhausted': 'semantic-budget',
+  'navigation-memory-budget-exhausted': 'memory-budget',
+};
+
+const NARROW_TASK_STEP: NavigationCutStep = {
+  action: 'narrow-task',
+  instruction: 'Retry with codeRefs or a narrower task.',
+};
+const SEMANTIC_READINESS_INSTRUCTION = 'with semantic_readiness (`threadnote semantic readiness`), then retry.';
+
+/** One line per family; the key order is the output order. */
+const CUT_FAMILIES: Readonly<Record<NavigationCutFamily, Omit<NavigationCut, 'family' | 'gaps'>>> = {
+  'graph-stale': {
+    reason: 'The graph snapshot is older than the checkout; nodes and effects may miss recent edits.',
+    nextStep: {action: 'graph-index', instruction: 'Run `threadnote graph index` for this checkout, then retry.'},
+  },
+  'graph-freshness-unknown': {
+    reason: 'Graph freshness against the checkout was not verified; nodes and effects may miss recent edits.',
+  },
+  'graph-search': {
+    reason: 'Symbol search stopped at its posting cap; matching code outside the shown nodes may exist.',
+    nextStep: NARROW_TASK_STEP,
+  },
+  'graph-read-limit': {
+    reason: 'The graph read stopped at its read or time limit; matches or neighbors may be missing.',
+    nextStep: NARROW_TASK_STEP,
+  },
+  'graph-expansion': {
+    reason: 'Graph expansion stopped at its node, edge or read limit; neighbors of the shown nodes were not all read.',
+    nextStep: {action: 'inspect-node', instruction: 'Inspect a shown node with inspect_code_graph.'},
+  },
+  'source-facts': {
+    reason: 'Source facts were not computed for some files; effects in those files may be missing.',
+  },
+  'source-read-limit': {
+    reason: 'Source facts or excerpts were not read within the read or time limit; effects and proofs may be missing.',
+    nextStep: NARROW_TASK_STEP,
+  },
+  'semantic-unavailable': {
+    reason: 'Semantic analysis did not run or did not attach; semantic facts may be missing.',
+    nextStep: {action: 'semantic-readiness', instruction: `Check its setup ${SEMANTIC_READINESS_INSTRUCTION}`},
+  },
+  'semantic-not-running': {
+    reason: 'The semantic provider is not running; semantic facts may be missing.',
+    nextStep: {action: 'semantic-readiness', instruction: `Start it ${SEMANTIC_READINESS_INSTRUCTION}`},
+  },
+  'semantic-budget': {
+    reason: 'Semantic enrichment ran out of time; semantic facts may be missing.',
+  },
+  'memory-budget': {
+    reason: 'The memory step ran out of time; the answer has no memory.',
+    nextStep: {action: 'recall-context', instruction: 'Call recall_context with this task.'},
+  },
+};
+
+/** The cut steps behind the known gaps, one per family in a fixed order; empty when no gap is known. */
+function navigationCuts(gaps: Iterable<string>): readonly NavigationCut[] {
+  const byFamily = new Map<NavigationCutFamily, Set<string>>();
+  for (const gap of gaps) {
+    const family = CUT_FAMILY_BY_GAP[gap];
+    if (family === undefined) continue;
+    const known = byFamily.get(family) ?? new Set<string>();
+    known.add(gap);
+    byFamily.set(family, known);
+  }
+  return EffectArray.flatMap(EffectRecord.keys(CUT_FAMILIES), family => {
+    const known = byFamily.get(family);
+    return known === undefined ? [] : [{family, gaps: [...known].sort(), ...CUT_FAMILIES[family]}];
+  });
+}
+
+function renderCut(cut: NavigationCut): string {
+  const next = cut.nextStep === undefined ? '' : ` Next: ${cut.nextStep.instruction}`;
+  return `cut: ${cut.family} — ${cut.reason}${next}`;
+}
 
 export interface ProjectedContextBriefNavigationV1 {
   readonly maximumBytes: number;
@@ -232,7 +355,22 @@ function project(
   const token = encodeNavigationContinuation(answer);
   const memory = navigationMemory(request, answer, evidence);
   const routed = memory.selected?.answer ?? answer;
-  const attempt = (continuation: string | undefined, reserve: number) => {
+  // Partial reasons are dropped after the continuation and before the answer. Only a partial answer reserves their
+  // likely bytes up front; an ok answer that becomes partial by omission pays for them in the measured second pass,
+  // and every other outcome carries no reasons, so it projects exactly as without them.
+  const cuts =
+    routed.outcome === 'ok' || routed.outcome === 'partial' ? navigationCuts([...routed.gaps, ...memory.gaps]) : [];
+  const cutBytes =
+    routed.outcome !== 'partial' || cuts.length === 0
+      ? 0
+      : new TextEncoder().encode(
+          (request.responseFormat === 'dual' ? JSON.stringify(cuts) : '') +
+            EffectArray.join(
+              EffectArray.map(cuts, cut => `\n${renderCut(cut)}`),
+              '',
+            ),
+        ).byteLength;
+  const attempt = (continuation: string | undefined, reserve: number, explainCuts: boolean) => {
     try {
       const projected = projectNavigationAnswer(
         {answer: routed, proofLocators: evidence.proofLocators},
@@ -245,18 +383,39 @@ function project(
         continuation === undefined && token !== undefined
           ? [...memory.gaps, 'navigation-continuation-omitted']
           : memory.gaps;
-      const result = finish(request, {gaps, navigation: projected.structuredContent, continuation}, projected.text);
+      const result = finish(
+        request,
+        {gaps, navigation: projected.structuredContent, continuation, explainCuts},
+        projected.text,
+      );
       return {result, overflow: result.measurement.totalBytes - maximumBytes};
     } catch {
       return undefined;
     }
   };
-  for (const continuation of token === undefined ? [undefined] : [token, undefined]) {
-    const reserve = ENVELOPE_RESERVE_BYTES + (continuation?.length ?? 0);
-    const first = attempt(continuation, reserve);
-    if (first !== undefined && first.overflow <= 0) return first.result;
-    const second = first === undefined ? undefined : attempt(continuation, reserve + first.overflow);
-    if (second !== undefined && second.overflow <= 0) return second.result;
+  const variants = [
+    ...(token === undefined ? [] : [{continuation: token, explainCuts: true}]),
+    {continuation: undefined, explainCuts: true},
+    // When no variant can show its reasons, rows matter more than the continuation: the last variant keeps the most
+    // rows and reports `navigation-continuation-omitted`, so a larger budget returns the rest.
+    ...(cuts.length === 0 ? [] : [{continuation: undefined, explainCuts: false}]),
+  ];
+  for (const {continuation, explainCuts} of variants) {
+    // A partial answer whose projection omitted the known gaps has no reasons left to show, so the bytes reserved
+    // for them bought nothing; the next variant keeps those rows instead.
+    const explained = (result: ProjectedContextBriefNavigationV1) =>
+      !explainCuts ||
+      cuts.length === 0 ||
+      result.structuredContent.outcome !== 'partial' ||
+      result.structuredContent.cuts !== undefined;
+    const reserve = ENVELOPE_RESERVE_BYTES + (continuation?.length ?? 0) + (explainCuts ? cutBytes : 0);
+    const first = attempt(continuation, reserve, explainCuts);
+    if (first !== undefined && first.overflow <= 0) {
+      if (explained(first.result)) return first.result;
+      continue;
+    }
+    const second = first === undefined ? undefined : attempt(continuation, reserve + first.overflow, explainCuts);
+    if (second !== undefined && second.overflow <= 0 && explained(second.result)) return second.result;
   }
   return finish(request, {gaps: [...memory.gaps, 'navigation-budget-too-small']});
 }
@@ -291,12 +450,18 @@ function finish(
     readonly navigation?: NavigationProjection;
     readonly followUp?: NavigationEffectsDelta;
     readonly continuation?: string | undefined;
+    /** Defaults to true; the projection turns it off only when the reasons do not fit. */
+    readonly explainCuts?: boolean;
   },
   navigationText?: string,
 ): ProjectedContextBriefNavigationV1 {
   const followUp = parts.followUp === undefined ? undefined : renderFollowUp(parts.followUp);
   const outcome =
     followUp !== undefined ? 'follow-up' : parts.navigation === undefined ? 'unavailable' : parts.navigation.outcome;
+  const cuts =
+    outcome === 'partial' && parts.explainCuts !== false
+      ? navigationCuts([...parts.gaps, ...(parts.navigation?.gaps ?? [])])
+      : [];
   const value: ContextBriefNavigationV1 = {
     type: CONTEXT_BRIEF_NAVIGATION_TYPE,
     version: 1,
@@ -305,6 +470,7 @@ function finish(
     ...(parts.navigation === undefined ? {} : {navigation: parts.navigation}),
     ...(followUp === undefined ? {} : {followUp}),
     ...(parts.continuation === undefined ? {} : {continuation: parts.continuation}),
+    ...(cuts.length === 0 ? {} : {cuts}),
     ...(outcome === 'unavailable'
       ? {
           nextStep: parts.gaps.includes('navigation-graph-ready-snapshot-missing')
@@ -344,6 +510,7 @@ function renderFollowUp(delta: NavigationEffectsDelta): NonNullable<ContextBrief
 function renderText(value: ContextBriefNavigationV1, navigationText: string | undefined): string {
   const lines = [`NAVIGATE/1 ${value.outcome}`];
   if (value.gaps.length > 0) lines.push(`gaps: ${EffectArray.join(value.gaps, ', ')}`);
+  for (const cut of value.cuts ?? []) lines.push(renderCut(cut));
   if (navigationText !== undefined) lines.push(navigationText);
   if (value.followUp !== undefined) {
     lines.push(`follow-up: ${value.followUp.status} (${value.followUp.reason})`);
