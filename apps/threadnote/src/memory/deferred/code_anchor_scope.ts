@@ -226,3 +226,5 @@ function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): 
   const expected = [...keys].sort();
   return actual.length === expected.length && EffectArray.every(actual, (key, index) => key === expected[index]);
 }
+
+export const DEFERRED_CODE_ANCHOR_INTENT_VERSION = 1 as const;
