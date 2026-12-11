@@ -4,7 +4,7 @@ import {it as effectIt} from '@effect/vitest';
 import {Effect, FileSystem, Layer, Path, Schema} from 'effect';
 import {TestClock} from 'effect/testing';
 import fc from 'fast-check';
-import {describe, expect} from 'vitest';
+import {describe, expect, it} from 'vitest';
 import type {CodeGraphStoreShape} from '@threadnote/graph/store/shape';
 import {codeGraphCommittedFileContentHash} from '@threadnote/graph/content_identity';
 import {CodeGraphQueryService} from '@threadnote/graph/query';
@@ -39,6 +39,7 @@ import {
   MEMORY_CODE_CITATION_GRAPH_PREPARATION_COMMAND,
   MEMORY_CODE_CITATION_WORKSET_PREPARATION_COMMAND,
   MemoryCodeCitationCaptureError,
+  memoryCodeRefIsNeverIndexed,
 } from '@threadnote/context/citation/capture';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {provideTestLayer} from '../helpers/effect-layer.js';
@@ -1003,4 +1004,15 @@ describe('delivered-commit citation capture', () => {
       });
     }).pipe(provideTestLayer(StandaloneBrokerLayer)),
   );
+});
+
+describe('never-indexed code references', () => {
+  it('classifies only plain paths that no language pack reads or that inventory excludes at their size', () => {
+    expect(memoryCodeRefIsNeverIndexed('src/value.ts', 10)).toBe(false);
+    expect(memoryCodeRefIsNeverIndexed('data/baseline.json', 10)).toBe(false);
+    expect(memoryCodeRefIsNeverIndexed('data/baseline.json', 300_000)).toBe(true);
+    expect(memoryCodeRefIsNeverIndexed('evaluation/baseline.json', 10)).toBe(true);
+    expect(memoryCodeRefIsNeverIndexed('docs/diagram.svg', 10)).toBe(true);
+    expect(memoryCodeRefIsNeverIndexed(SYMBOL_ID, 300_000)).toBe(false);
+  });
 });

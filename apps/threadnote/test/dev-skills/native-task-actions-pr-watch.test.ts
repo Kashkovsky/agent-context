@@ -3650,6 +3650,90 @@ describe('native task actions', () => {
   );
 
   effectIt.effect(
+    'finishes a merged closeout that cites only a never-indexed file without a ready graph',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture(['one'], 'pr');
+        const published = yield* publishOpenHistoricalPhase(f, 'one', 'main', 78);
+        const receipt = (yield* readNativeWorkflowState(f.config, 'native-run'))?.state.cycle?.state.phases.one
+          .delivery;
+        if (!receipt) throw new Error('Expected the canonical open PR receipt.');
+        const gitValue = (args: string[]) => f.git(args).pipe(Effect.map(result => EffectString.trim(result.stdout)));
+        // The merged head changes the indexable source and adds a baseline that inventory always excludes.
+        const baseline = 'evaluation/baseline.json';
+        yield* f.git(['checkout', '--detach', receipt.headSha]);
+        yield* f.fs.makeDirectory(f.path.join(f.repo, 'evaluation'), {recursive: true});
+        yield* f.fs.writeFileString(f.path.join(f.repo, baseline), '{"score": 1}\n');
+        yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "Merged";\n');
+        yield* f.git(['add', baseline, 'source.ts']);
+        yield* f.git(['commit', '-qm', 'Merged maintenance with a baseline']);
+        const mergedHead = yield* gitValue(['rev-parse', 'HEAD']);
+        const mergeCommit = yield* gitValue([
+          'commit-tree',
+          mergedHead + '^{tree}',
+          '-p',
+          receipt.headSha + '^1',
+          '-m',
+          'Squash',
+        ]);
+        const commands = yield* CommandExecutor;
+        const spawned: (readonly string[])[] = [];
+        const provider = CommandExecutor.of({
+          ...commands,
+          spawnDetached: (_executable, spawnArgs) => Effect.sync(() => spawned.push(spawnArgs)).pipe(Effect.as(true)),
+          execute: (executable, args, options) =>
+            executable === 'gh' && args.includes('--jq')
+              ? Effect.succeed({
+                  exitCode: 0,
+                  stderr: '',
+                  stdout: JSON.stringify({
+                    number: 78,
+                    url: published.prUrl,
+                    baseRepository: 'example/repo',
+                    headRepository: 'example/repo',
+                    baseBranch: 'main',
+                    headBranch: 'feature/one',
+                    headSha: mergedHead,
+                    state: 'closed',
+                    merged: true,
+                    mergeCommit,
+                  }),
+                })
+              : commands.execute(executable, args, options),
+        });
+        // The core action skips the fixture's graph index, so no snapshot has the merged source.
+        const finish = (codeRefs: readonly string[], continuation?: {prepareRef: string} | {finishRef: string}) =>
+          runNativeTaskActionCore(f.config, {
+            command: 'finish',
+            runId: 'native-run',
+            callerCwd: f.repo,
+            ...(continuation ?? {proposal: {...proposal, architecture: {...proposal.architecture, codeRefs}}}),
+          }).pipe(
+            Effect.provideService(CurrentNativeJobAutoLaunch, false),
+            Effect.provideService(CommandExecutor, provider),
+          );
+        const mixed = yield* finish(['source.ts', baseline]).pipe(Effect.flip);
+        expect(mixed).toMatchObject({code: expect.stringMatching(/^(?:job-capability|evidence-not-ready)$/u)});
+        expect(mixed.message).toContain('No ready graph snapshot has the cited source of delivered commit');
+        const prepare = object(yield* finish([baseline]));
+        expect(prepare).toMatchObject({status: 'pending', stage: 'prepare'});
+        const prepareRef = String(prepare.prepareRef);
+        const prepareJobId = decodeNativeTaskActionRef(prepareRef)?.jobId;
+        if (!prepareJobId) throw new Error('Expected the closeout prepare job.');
+        const prepared = object(yield* runNativeJobWorker(f.config, 'native-run', prepareJobId, f.call));
+        expect(prepared.status, JSON.stringify(prepared)).toBe('completed');
+        const finishing = object(yield* finish([], {prepareRef}));
+        const finishRef = String(finishing.finishRef);
+        const finishJobId = decodeNativeTaskActionRef(finishRef)?.jobId;
+        if (!finishJobId) throw new Error('Expected the closeout finish job.');
+        const finished = object(yield* runNativeJobWorker(f.config, 'native-run', finishJobId, f.call));
+        expect(finished.status, JSON.stringify(finished)).toBe('completed');
+        expect(yield* finish([], {finishRef})).toMatchObject({status: 'complete'});
+      }).pipe(run),
+    windowsRealGitFixtureTimeout,
+  );
+
+  effectIt.effect(
     'completes and closes out a merged PR whose head descends from the delivered phase head',
     () =>
       Effect.gen(function* () {

@@ -36,7 +36,7 @@ import {
 } from '../workflow_memory/journal.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {captureMemoryCodeCitationsForMcp} from '../mcp/memory_code_citation.js';
-import {MemoryCodeCitationCaptureError} from '@threadnote/context/citation/capture';
+import {MemoryCodeCitationCaptureError, memoryCodeRefIsNeverIndexed} from '@threadnote/context/citation/capture';
 import {isMemoryCodeCitationRecovery} from '../memory/deferred/code_anchor_scope.js';
 import {shellQuote} from '../utils.js';
 import {workflowGraphProjectHint} from '../workflow_memory/graph_scope.js';
@@ -669,6 +669,8 @@ function validateStoredInput(input: StoredInput): readonly StoredObject[] {
   const objects = [witness.commitObject, witness.treeObject, ...EffectArray.map(witness.files, file => file.object)];
   const paths = new Set(EffectArray.map(witness.files, file => file.path));
   const citationPaths = new Set(EffectArray.map(witness.citations, citation => citation.path));
+  // An anchored witness also retains cited files that no graph indexes, with no graph citation.
+  const refPaths = new Set(witness.anchored ? witness.citationRefs : []);
   let expandedBytes = 0;
   let encodedBytes = 0;
   if (
@@ -693,7 +695,7 @@ function validateStoredInput(input: StoredInput): readonly StoredObject[] {
       file =>
         !nativeCycleRelativePath(file.path) ||
         file.object.type !== 'blob' ||
-        (!sourceFiles.has(file.path) && !citationPaths.has(file.path)) ||
+        (!sourceFiles.has(file.path) && !citationPaths.has(file.path) && !refPaths.has(file.path)) ||
         (sourceFiles.has(file.path) &&
           (file.object.size > sourceFileLimit || file.object.sha256 !== sourceFiles.get(file.path))),
     )
@@ -1217,6 +1219,21 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
       'job-capability',
       'Qualified or cross-repository citations are unsupported for background admission.',
     );
+  // A merged delivery may cite a file no graph indexes; its blob retained below at the delivered commit is the proof.
+  const unindexed = new Set<string>();
+  for (const ref of anchored ? codeRefs : []) {
+    const entry = nativeCycleRelativePath(ref) ? yield* readNativeCycleTreeEntry(root, tree, ref) : undefined;
+    if (!entry || !['100644', '100755'].includes(entry.mode)) continue;
+    const size = Number(yield* gitText(root, ['cat-file', '-s', entry.blob]));
+    if (!memoryCodeRefIsNeverIndexed(ref, size)) continue;
+    if (size > witnessLimit)
+      return yield* fail(
+        'job-capability',
+        `The cited file ${ref} has ${size} bytes at delivered commit ${firstHead}, but a background closeout retains at most ${witnessLimit} bytes per cited file. Remove it from codeRefs or cite a smaller file. No job was accepted.`,
+      );
+    unindexed.add(ref);
+  }
+  const graphRefs = EffectArray.filter(codeRefs, ref => !unindexed.has(ref));
   const captured = yield* captureMemoryCodeCitationsForMcp(
     config,
     {
@@ -1227,7 +1244,7 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
         : {expectedProjectScope: {kind: 'selected-project' as const, project: state.graphProject}}),
       // A delivered closeout cites the delivered commit from any snapshot with the same cited content.
       ...(anchored === undefined ? {} : {deliveredCommit: firstHead, deliveredMergeCommit: delivery?.mergeCommit}),
-      refs: codeRefs,
+      refs: graphRefs,
     },
     'workflow-job',
   );
@@ -1237,7 +1254,7 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
         'job-capability',
         `Exact current citation evidence is unavailable. Run \`${graphIndexCommand(state.graphProject)}\` from the original checkout, then retry the same save unchanged. No job was accepted.`,
       );
-    return yield* graphEvidenceRefusal(config, root, state.graphProject, anchored, delivery?.mergeCommit, codeRefs);
+    return yield* graphEvidenceRefusal(config, root, state.graphProject, anchored, delivery?.mergeCommit, graphRefs);
   }
   if (!captured.ok)
     return yield* fail('job-capability', 'Exact current citation evidence could not be retained before acceptance.');
@@ -1257,6 +1274,7 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
     ...new Set([
       ...(document?.source ? EffectArray.map(document.source.files, file => file.path) : []),
       ...EffectArray.map(citations, citation => citation.path),
+      ...unindexed,
     ]),
   ];
   if (
