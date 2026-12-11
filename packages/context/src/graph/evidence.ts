@@ -475,6 +475,12 @@ const retrieveReadyRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveRea
  * directions around its matches, so impact keeps only edges into the top match: its incoming dependents.
  * Anchored impact reads are already incoming-only traversals and do not pass through here.
  */
+function taskQueryImpactEdges(plan: ContextBriefPlanV1['graph'], result: CodeGraphQueryResult): CodeGraphQueryResult {
+  if (plan.mode !== 'impact') return result;
+  const target = result.nodes[0]?.id;
+  return {...result, edges: EffectArray.filter(result.edges, edge => edge.targetId === target)};
+}
+
 /** The workset search is task-only too: impact keeps only contracts into the rank-first card. */
 export function worksetImpactContracts(
   plan: Pick<ContextBriefPlanV1['graph'], 'mode'>,
@@ -483,12 +489,6 @@ export function worksetImpactContracts(
   if (plan.mode !== 'impact') return evidence;
   const target = evidence.cards[0]?.ref;
   return {...evidence, contracts: EffectArray.filter(evidence.contracts, contract => contract.targetRef === target)};
-}
-
-function taskQueryImpactEdges(plan: ContextBriefPlanV1['graph'], result: CodeGraphQueryResult): CodeGraphQueryResult {
-  if (plan.mode !== 'impact') return result;
-  const target = result.nodes[0]?.id;
-  return {...result, edges: EffectArray.filter(result.edges, edge => edge.targetId === target)};
 }
 
 const repositoryEvidenceWithSources = Effect.fn('contextBrief.repositoryEvidenceWithSources')(function* <R = never>(
