@@ -182,7 +182,7 @@ const CUT_FAMILIES: Readonly<Record<NavigationCutFamily, Omit<NavigationCut, 'fa
     nextStep: NARROW_TASK_STEP,
   },
   'graph-expansion': {
-    reason: 'Graph expansion stopped at its node or edge cap; neighbors of the shown nodes were not all read.',
+    reason: 'Graph expansion stopped at its node, edge or read limit; neighbors of the shown nodes were not all read.',
     nextStep: {action: 'inspect-node', instruction: 'Inspect a shown node with inspect_code_graph.'},
   },
   'source-facts': {
@@ -396,6 +396,8 @@ function project(
   const variants = [
     ...(token === undefined ? [] : [{continuation: token, explainCuts: true}]),
     {continuation: undefined, explainCuts: true},
+    // When no variant can show its reasons, rows matter more than the continuation: the last variant keeps the most
+    // rows and reports `navigation-continuation-omitted`, so a larger budget returns the rest.
     ...(cuts.length === 0 ? [] : [{continuation: undefined, explainCuts: false}]),
   ];
   for (const {continuation, explainCuts} of variants) {

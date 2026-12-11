@@ -1,6 +1,6 @@
 import {describe, expect, it} from '@effect/vitest';
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Effect, Fiber, Schema} from 'effect';
+import {Array as EffectArray, Effect, Fiber, Record as EffectRecord, Schema} from 'effect';
 import * as EffectString from 'effect/String';
 import {TestClock} from 'effect/testing';
 import type {RepositoryIdentity} from '@threadnote/graph/types';
@@ -481,7 +481,7 @@ describe('navigate lane', () => {
     Effect.gen(function* () {
       // Equal-length codes keep every byte count equal, so any cut reserve would show as a difference.
       const known = {answer: 'navigation-graph-stale', memory: 'navigation-memory-budget-exhausted'};
-      const unknown = {answer: 'fixture-graph-unknown1', memory: 'fixture-memory-budget-unknown-gap1'};
+      const unknown = {answer: 'navigation-graph-unkn1', memory: 'navigation-memory-fixture-unknown1'};
       const read = (codes: typeof known, answerGaps: readonly string[]): NavigationReadEvidenceV1 => {
         const base = evidence();
         return {
@@ -495,16 +495,26 @@ describe('navigate lane', () => {
           unknown.memory,
           known.memory,
         )(EffectString.replaceAll(unknown.answer, known.answer)(text));
-      for (const budgetTokens of [800, 1000, 1250])
+      // Filler gaps take most of the budget, so at some budgets the answer no longer fits whole and a reserve would
+      // cost rows there.
+      const filler = EffectArray.makeBy(20, index => `zz-filler-gap-${EffectString.padStart(3, '0')(String(index))}`);
+      let budgetBound = 0;
+      for (let budgetTokens = 800; budgetTokens <= 1250; budgetTokens += 25)
         for (const responseFormat of ['agent', 'dual'] as const) {
           const run = (evidence: NavigationReadEvidenceV1) =>
             compileContextBriefNavigationWith(
               deps({navigationEvidence: () => Effect.succeed(evidence)}),
               request({budgetTokens, responseFormat}),
             );
-          const withKnown = yield* run(read(known, ['source-view-conflict', known.answer]));
-          const withUnknown = yield* run(read(unknown, ['source-view-conflict', unknown.answer]));
-          expect(withKnown.structuredContent.outcome).toBe('conflict');
+          const withKnown = yield* run(read(known, ['source-view-conflict', ...filler, known.answer]));
+          const withUnknown = yield* run(read(unknown, ['source-view-conflict', ...filler, unknown.answer]));
+          const navigation = withUnknown.structuredContent.navigation;
+          if (
+            navigation === undefined ||
+            EffectArray.some(EffectRecord.values(navigation.omissions), count => count > 0)
+          )
+            budgetBound += 1;
+          else expect(withKnown.structuredContent.outcome).toBe('conflict');
           expect(withKnown.structuredContent.cuts).toBeUndefined();
           expect(withKnown.text).toBe(rename(withUnknown.text));
           expect(JSON.stringify(withKnown.structuredContent)).toBe(
@@ -516,6 +526,7 @@ describe('navigate lane', () => {
           expect(EffectArray.map(omitted.structuredContent.cuts ?? [], cut => cut.family)).toEqual(['memory-budget']);
           expect(omitted.measurement.totalBytes).toBeLessThanOrEqual(omitted.maximumBytes);
         }
+      expect(budgetBound).toBeGreaterThan(0);
     }),
   );
 
@@ -527,6 +538,8 @@ describe('navigate lane', () => {
         input: {...base.input, gaps: ['navigation-graph-stale', 'task-edge-cap-reached', 'semantic-unavailable']},
       };
       let unexplained = 0;
+      let explained = 0;
+      let continued = 0;
       for (let budgetTokens = 800; budgetTokens <= 1500; budgetTokens += 25) {
         const projected = yield* compileContextBriefNavigationWith(
           deps({navigationEvidence: () => Effect.succeed(partial)}),
@@ -538,8 +551,12 @@ describe('navigate lane', () => {
         if (continuation !== undefined) expect(cuts).toBeDefined();
         if (cuts !== undefined) expect(navigation).toBeDefined();
         if (navigation !== undefined && cuts === undefined) unexplained += 1;
+        if (cuts !== undefined) explained += 1;
+        if (continuation !== undefined) continued += 1;
       }
       expect(unexplained).toBeGreaterThan(0);
+      expect(explained).toBeGreaterThan(0);
+      expect(continued).toBeGreaterThan(0);
     }),
   );
 
