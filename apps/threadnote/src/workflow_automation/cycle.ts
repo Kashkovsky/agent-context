@@ -18,7 +18,6 @@ import {
   invalidateNativeCycle,
   reconcileNativeCyclePlan,
   type NativeCycleDelivery,
-  NativeCycleDeliverySchema,
   type NativeCyclePlan,
   nativeCycleDeliveryPendingMessage,
 } from '@threadnote/workflow-automations/cycle';
@@ -92,6 +91,7 @@ import {
   CurrentNativeCloseoutMerge,
   CurrentNativeMaintenanceProof,
   CurrentNativeTerminalDeliveryWatch,
+  decodeNativeHistoricalMergeReceipt,
   nativeCommitDescends,
   nativeMaintenanceProofError,
   requireNativeCloseoutSource,
@@ -99,6 +99,7 @@ import {
   verifyNativeCyclePrDeliveryIdentity,
   verifyNativeHistoricalDeliveryBase,
 } from './cycle_delivery.js';
+import {CurrentNativeFirstMergedDelivery, verifyNativeFirstMergedDelivery} from './cycle_first_merged_delivery.js';
 import {verifyNativeCycleSnapshotEvidence, verifyNativeCycleUnreviewedRebase} from './cycle_recovery.js';
 import {nativeLegacyPathOnlyPhases, type NativeAuthoringCall} from './authoring_artifacts.js';
 import {decodeNativeAuthoringDocument, type NativeAuthoringDocument} from '@threadnote/workflow-automations/authoring';
@@ -1678,6 +1679,11 @@ const runNativeCycleRequest = <R>(
             return yield* fail('delivery-conflict', 'Closeout requires the exact canonical PR delivery receipt.');
           const verifiedMerge =
             closeoutMerge && priorDelivery ? yield* verifyNativeCloseoutMerge(repo, state, priorDelivery) : undefined;
+          // The task route alone records the first receipt of a merged PR, from exact provider proof of its frozen head.
+          const firstMerge =
+            request.command === 'record-delivery' && !priorDelivery && (yield* CurrentNativeFirstMergedDelivery)
+              ? yield* verifyNativeFirstMergedDelivery(repo, runtime, selected, request.delivery)
+              : undefined;
           const historicalMergeCandidate =
             request.command === 'record-delivery' &&
             proof.status === 'published' &&
@@ -1701,47 +1707,14 @@ const runNativeCycleRequest = <R>(
               pr: {...priorDelivery.pr, state: 'merged'},
               mergedSource: verifiedMerge.source,
             };
+          } else if (firstMerge) {
+            currentHead = firstMerge.head;
+            currentTree = firstMerge.tree;
+            incomingDelivery = firstMerge.delivery;
           } else if (historicalMergeCandidate) {
-            if (priorDelivery?.delivery !== 'pr' || priorDelivery.pr?.state !== 'open' || !priorDelivery.pr)
-              return yield* fail(
-                'delivery-conflict',
-                'Historical PR completion needs its prior canonical open receipt.',
-              );
-            incomingDelivery = yield* Schema.decodeUnknownEffect(NativeCycleDeliverySchema, {
-              onExcessProperty: 'error',
-            })(request.delivery).pipe(
-              Effect.mapError(() => fail('invalid-cycle', 'Invalid historical PR completion receipt.')),
-            );
-            const priorPr = priorDelivery.pr;
-            const incomingPr = incomingDelivery.pr;
-            if (!incomingPr || incomingDelivery.delivery !== 'pr' || incomingPr.state !== 'merged')
-              return yield* fail('delivery-conflict', 'A published PR can only advance with its exact merged receipt.');
-            const priorIdentity = {
-              ...priorDelivery,
-              pr: {...priorPr, state: 'open' as const},
-              watch: undefined,
-            };
-            const incomingIdentity = {
-              ...incomingDelivery,
-              pr: {...incomingPr, state: 'open' as const},
-              watch: undefined,
-            };
-            if (
-              stableJson(priorIdentity) !== stableJson(incomingIdentity) ||
-              priorDelivery.watch?.state !== 'active' ||
-              incomingDelivery.watch?.state !== 'terminal' ||
-              priorDelivery.watch.prUrl !== priorPr.url ||
-              priorDelivery.watch.headSha !== proof.head ||
-              incomingDelivery.watch.prUrl !== priorPr.url ||
-              incomingDelivery.watch.consumerId !== priorDelivery.watch.consumerId ||
-              incomingDelivery.watch.stateDir !== priorDelivery.watch.stateDir ||
-              incomingDelivery.watch.consumerKind !== priorDelivery.watch.consumerKind
-            )
-              return yield* fail(
-                'delivery-conflict',
-                'Historical PR completion must preserve the exact published source, authority, and watch consumer.',
-              );
-            historicalMergedHead = incomingDelivery.watch.headSha;
+            const historical = yield* decodeNativeHistoricalMergeReceipt(priorDelivery, request.delivery, proof.head);
+            incomingDelivery = historical;
+            historicalMergedHead = historical.watch.headSha;
             currentHead = proof.head;
             currentTree = proof.tree;
           } else {
@@ -1823,11 +1796,16 @@ const runNativeCycleRequest = <R>(
             ...state,
             phases: {
               ...state.phases,
-              [selected.id]: {...proof, head: currentHead, validation: {...proof.validation, head: currentHead}},
+              [selected.id]: {
+                ...proof,
+                head: currentHead,
+                tree: currentTree,
+                validation: {...(firstMerge?.validation ?? proof.validation), head: currentHead},
+              },
             },
           };
           let delivery: NativeCycleDelivery;
-          if (historicalMergeCandidate || verifiedMerge) {
+          if (historicalMergeCandidate || verifiedMerge || firstMerge) {
             if (!incomingDelivery)
               return yield* fail('delivery-conflict', 'The historical PR completion receipt was not verified.');
             delivery = incomingDelivery;
@@ -1855,7 +1833,7 @@ const runNativeCycleRequest = <R>(
               'Terminal maintenance evidence requires the verified workflow task route.',
             );
           let retargeted = verifiedMerge?.retargeted ?? false;
-          if (delivery.delivery === 'pr' && !verifiedMerge) {
+          if (delivery.delivery === 'pr' && !verifiedMerge && !firstMerge) {
             const identity = yield* verifyNativeCyclePrDeliveryIdentity(repo, delivery, {
               requireEvidence: priorDelivery === undefined,
               allowMerged: delivery.pr?.state === 'merged',
@@ -1863,7 +1841,7 @@ const runNativeCycleRequest = <R>(
             });
             retargeted = identity.baseBranch !== delivery.pr?.baseBranch;
           }
-          if (historicalMergeCandidate || verifiedMerge)
+          if (historicalMergeCandidate || verifiedMerge || firstMerge)
             yield* verifyNativeHistoricalDeliveryBase(repo, selected.baseBranch, delivery, retargeted);
           if (historicalMergedHead !== undefined) {
             // After the merge, the local branch can stand at any commit from the reviewed head to the merged head.
@@ -1879,7 +1857,7 @@ const runNativeCycleRequest = <R>(
                 'source-drift',
                 `Branch ${selected.branch} is at ${branchHead}, outside the reviewed range from ${currentHead} to the merged PR head ${historicalMergedHead}. Point the branch at a commit in that range, then retry.`,
               );
-          } else if (delivery.delivery === 'pr' || delivery.pr?.baseRefBinding) {
+          } else if (!firstMerge && (delivery.delivery === 'pr' || delivery.pr?.baseRefBinding)) {
             const source = nativeCycleLatestSnapshot(runtime, selected.id, proof.phaseHash);
             if (!source) return yield* fail('review-pending', 'The current reviewed source is unavailable.');
             const after = yield* currentSnapshot(repo, source.snapshot, currentHead, selected);
