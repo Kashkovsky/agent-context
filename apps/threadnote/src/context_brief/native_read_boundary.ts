@@ -1,7 +1,6 @@
 import {
   Array as EffectArray,
   Cause,
-  Clock,
   Context,
   Deferred,
   Effect,
@@ -283,11 +282,6 @@ const sharedRequest = {
   remainingMilliseconds: Schema.Int.check(
     Schema.isBetween({minimum: 1, maximum: CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS}),
   ),
-  /**
-   * Wall-clock epoch milliseconds at which the parent measured the remaining allowances. The worker subtracts the time
-   * since then (its start and stdin read), so its deadlines end no later than the parent's.
-   */
-  dispatchedAt: optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
 };
 
 const span = Schema.Struct({column: count, endColumn: count, endLine: count, line: count});
@@ -1027,16 +1021,14 @@ export const prestartContextBriefNativeReadWorkers = Effect.fn('contextBrief.pre
 
 /**
  * The outer worker allowance, measured now. The cleanup and decode reserve protects the worker process lifetime, so
- * it comes off this outer deadline only. `dispatchedAt` lets the worker subtract its own start time.
+ * it comes off this outer deadline only.
  */
 export const nativeReadRemaining = Effect.fn('contextBrief.nativeReadRemaining')(function* (deadline?: ReadDeadline) {
   if (deadline === undefined) return yield* ReadDeadlineExceeded.make({});
-  const dispatchedAt = yield* Clock.currentTimeMillis;
   const remainingMilliseconds = yield* readDeadlineRemaining(deadline, CLEANUP_AND_DECODE_RESERVE_MILLISECONDS);
   if (remainingMilliseconds <= 0) return yield* ReadDeadlineExceeded.make({});
   return {
     deadline,
-    dispatchedAt,
     remainingMilliseconds: Math.min(CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS, remainingMilliseconds),
   };
 });
@@ -1097,7 +1089,6 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
             ? {}
             : {semantic: {evidence: options.semantic.evidence, target: options.semantic.target}}),
           remainingMilliseconds: remaining.remainingMilliseconds,
-          dispatchedAt: remaining.dispatchedAt,
           ...(budget?.baseDeadline === undefined
             ? {}
             : {baseRemainingMilliseconds: yield* nativeBaseRemaining(budget.baseDeadline, remaining)}),
@@ -1177,7 +1168,6 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
                   ...(options.allowedUriScopes === undefined ? {} : {allowedUriScopes: options.allowedUriScopes}),
                   ...(semantic === undefined ? {} : {semantic}),
                   remainingMilliseconds: remaining.remainingMilliseconds,
-                  dispatchedAt: remaining.dispatchedAt,
                 },
                 remaining.deadline,
               );
@@ -1201,7 +1191,6 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
             ...(options.allowedUriScopes === undefined ? {} : {allowedUriScopes: options.allowedUriScopes}),
             ...(options.semantic === undefined ? {} : {semantic: options.semantic.state}),
             remainingMilliseconds: remaining.remainingMilliseconds,
-            dispatchedAt: remaining.dispatchedAt,
           },
           remaining.deadline,
         );
@@ -1222,7 +1211,6 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
             candidates,
             ...(fence === undefined ? {} : {fence}),
             remainingMilliseconds: remaining.remainingMilliseconds,
-            dispatchedAt: remaining.dispatchedAt,
           },
           remaining.deadline,
         );
@@ -1244,7 +1232,6 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
                   task: plan.task,
                   ...(plan.surface === undefined ? {} : {surface: plan.surface}),
                   remainingMilliseconds: remaining.remainingMilliseconds,
-                  dispatchedAt: remaining.dispatchedAt,
                 },
                 remaining.deadline,
               );
@@ -1267,7 +1254,6 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
                   operation: 'navigation',
                   request,
                   remainingMilliseconds: remaining.remainingMilliseconds,
-                  dispatchedAt: remaining.dispatchedAt,
                   baseRemainingMilliseconds: yield* nativeBaseRemaining(baseDeadline, remaining),
                 },
                 remaining.deadline,

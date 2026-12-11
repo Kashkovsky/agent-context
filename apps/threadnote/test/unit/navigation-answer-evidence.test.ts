@@ -19,12 +19,7 @@ import {
   type SemanticNavigationQuery,
 } from '../../src/context_brief/navigation_evidence.js';
 import {navigationMemoryDeadline} from '../../src/context_brief/navigation_memory.js';
-import {
-  nativeBaseRemaining,
-  nativeReadRemaining,
-  type ContextBriefNativeReadRequest,
-} from '../../src/context_brief/native_read_boundary.js';
-import {nativeReadWorkerDeadlines} from '../../src/context_brief/native_read_worker.js';
+import {nativeBaseRemaining, nativeReadRemaining} from '../../src/context_brief/native_read_boundary.js';
 
 const worktreeUri = 'file:///fixture/worktree';
 /**
@@ -519,43 +514,11 @@ describe('navigation read deadlines', () => {
       const [base, maximum] = yield* deadlines;
       const outer = yield* nativeReadRemaining(maximum);
       expect(outer.remainingMilliseconds).toBe(13_900);
-      expect(outer.dispatchedAt).toBe(yield* Clock.currentTimeMillis);
       // Only the 250 ms reply reserve comes off the base, so a small-graph reply arrives before the parent's base.
       expect(yield* nativeBaseRemaining(base, outer)).toBe(4750);
       // The base never outlives the outer worker deadline.
       const short = yield* nativeReadRemaining(yield* makeReadDeadline(5500));
       expect(yield* nativeBaseRemaining(base, short)).toBe(4400);
-    }),
-  );
-
-  effectIt.effect('starts the worker deadlines at the parent dispatch, not at worker start', () =>
-    Effect.gen(function* () {
-      const request = (dispatchedAt: number): ContextBriefNativeReadRequest => ({
-        protocol: 1,
-        config: {account: 'local', agentContextHome: '/home', agentId: 'fixture', manifestPath: '/m.yaml', user: 'u'},
-        operation: 'navigation',
-        request: {
-          scope: {kind: 'repository', callerCwd: '/fixture'},
-          task: 'task',
-          codeRefs: [],
-          maximumEstimatedTokens: 1250,
-        },
-        remainingMilliseconds: 13_900,
-        baseRemainingMilliseconds: 4750,
-        dispatchedAt,
-      });
-      const remaining = (deadlines: Effect.Success<ReturnType<typeof nativeReadWorkerDeadlines>>) =>
-        Effect.all([
-          readDeadlineRemaining(deadlines.deadline),
-          readDeadlineRemaining(deadlines.baseDeadline ?? deadlines.deadline),
-        ]);
-      const dispatchedAt = yield* Clock.currentTimeMillis;
-      // A cold worker starts and reads its request 2 s after the parent dispatched it.
-      yield* TestClock.adjust('2 seconds');
-      expect(yield* remaining(yield* nativeReadWorkerDeadlines(request(dispatchedAt)))).toEqual([11_900, 2750]);
-      // A dispatch time later than the worker clock counts as no elapsed time.
-      const ahead = request((yield* Clock.currentTimeMillis) + 500);
-      expect(yield* remaining(yield* nativeReadWorkerDeadlines(ahead))).toEqual([13_900, 4750]);
     }),
   );
 });
