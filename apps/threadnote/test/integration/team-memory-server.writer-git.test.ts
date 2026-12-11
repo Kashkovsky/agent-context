@@ -1,5 +1,5 @@
 import {it as effectIt} from '@effect/vitest';
-import {Duration, Effect, FileSystem, Path, Predicate, Schema, String as EffectString} from 'effect';
+import {Deferred, Duration, Effect, FileSystem, Path, Predicate, Schema, String as EffectString} from 'effect';
 import {describe, expect} from 'vitest';
 import {memoryRecordCallerContentHash} from '@threadnote/memory/content-hash';
 import {parseMemoryDocument} from '@threadnote/memory/document';
@@ -92,10 +92,19 @@ class WriterStopped extends Schema.TaggedError<WriterStopped, {readonly brand: u
   message: Schema.String,
 }) {}
 
-/** Counts the pushes that the pipeline runs; `failCommits` makes the next commits fail, as a crash would. */
+/**
+ * Counts the pushes that the pipeline runs; `failCommits` makes the next commits fail, as a crash would. While
+ * `failChangedFiles` is set, Git cannot list changed files; once `pushes` reaches `holdChangedFiles.afterPushes`,
+ * listing them waits for its Deferred.
+ */
 const countingGit = Effect.gen(function* () {
   const base = yield* makeDefaultShareGitRunner();
-  const counter = {failCommits: 0, pushes: 0};
+  const counter: {
+    failCommits: number;
+    failChangedFiles: boolean;
+    holdChangedFiles: {readonly afterPushes: number; readonly release: Deferred.Deferred<void>} | undefined;
+    pushes: number;
+  } = {failChangedFiles: false, failCommits: 0, holdChangedFiles: undefined, pushes: 0};
   const runner: ShareGitRunner = {
     commit: (worktree, relativePath, message) =>
       Effect.suspend((): Effect.Effect<readonly string[], unknown> => {
@@ -106,8 +115,15 @@ const countingGit = Effect.gen(function* () {
     run: (worktree, args, input) =>
       Effect.suspend(() => {
         if (args[0] === 'push') counter.pushes += 1;
+        const listsChanges = args[0] === 'diff' && args.includes('--name-only');
+        if (listsChanges && counter.failChangedFiles)
+          return Effect.succeed({exitCode: 128, stderr: 'fatal: simulated failure', stdout: ''});
+        const hold = counter.holdChangedFiles;
+        if (listsChanges && hold !== undefined && counter.pushes >= hold.afterPushes)
+          return Effect.andThen(Deferred.await(hold.release), base.run(worktree, args, input));
         return base.run(worktree, args, input);
       }),
+    ...(base.runBytes === undefined ? {} : {runBytes: base.runBytes}),
   };
   return {counter, runner};
 });
@@ -196,6 +212,15 @@ const pushLaptopEdit = Effect.fnUntraced(function* (fixture: WriterHome, from: s
   yield* git(laptop, 'commit', '-am', 'laptop update');
   yield* git(laptop, 'push', 'origin', 'HEAD:main');
 });
+
+/** The store sync marker of the share; the share refuses writes while it exists. */
+const storeSyncMarkerOf = (fixture: WriterHome) => `${fixture.home}/threadnote/team-memory/store-sync/${SHARE}.json`;
+
+/** Waits until the store followed Git and the share accepts writes again. */
+const storeSynced = (fixture: WriterHome) =>
+  Effect.flatMap(FileSystem.FileSystem, fs =>
+    eventually(fs.exists(storeSyncMarkerOf(fixture)), exists => !exists, 'the cleared store sync marker'),
+  );
 
 /** The native store copy of the cache memory. */
 const storeFileOf = (fixture: WriterHome) =>
@@ -428,6 +453,7 @@ describe('team memory writer over a local bare Git remote', () => {
             EffectString.includes('The laptop says the cache evicts entries after an hour.')(JSON.stringify(read)),
           'the Git version in the store',
         );
+        yield* storeSynced(fixture);
         const listed = yield* writer.shareConflicts(SHARE);
         expect(listed).toMatchObject({conflicts: [{relativePath: 'durable/projects/demo/cache.md'}], total: 1});
         expect(yield* writer.shareConflict(SHARE, String(listed?.conflicts[0]?.id))).toMatchObject({
@@ -455,7 +481,12 @@ describe('team memory writer over a local bare Git remote', () => {
         const conflictId = String(listed?.conflicts[0]?.id);
         expect(yield* writer.resolveShareConflict(SHARE, conflictId)).toMatchObject({id: conflictId, share: SHARE});
         expect(yield* writer.shareConflicts(SHARE)).toMatchObject({conflicts: [], total: 0});
-        expect(yield* writer.resolveShareConflict(SHARE, conflictId)).toBeUndefined();
+        // A retry of the resolve succeeds with a note.
+        expect(yield* writer.resolveShareConflict(SHARE, conflictId)).toMatchObject({
+          id: conflictId,
+          note: expect.stringContaining('already resolved'),
+        });
+        expect(yield* writer.resolveShareConflict(SHARE, 'tc-000000000000000000000000')).toBeUndefined();
         expect(yield* tool('memory_write_status', {operationId})).toMatchObject({
           structuredContent: {state: 'settled'},
         });
@@ -543,6 +574,7 @@ describe('team memory writer over a local bare Git remote', () => {
           content => EffectString.includes('after an hour')(content),
           'the Git version in the store',
         );
+        yield* storeSynced(fixture);
         // A store refresh that the canonical apply refused keeps the local version in the store.
         const listed = yield* writer.shareConflicts(SHARE);
         const conflict = yield* writer.shareConflict(SHARE, String(listed?.conflicts[0]?.id));
@@ -568,14 +600,16 @@ describe('team memory writer over a local bare Git remote', () => {
   );
 
   effectIt.live(
-    'after a crash between the rebase and the conflict record, the restart records the conflict instead of pushed',
+    'a store sync marker survives a stop; the next start records the lost version and the store follows Git',
     () =>
       Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
         const fixture = yield* makeWriterHome();
         const remoteBefore = yield* remoteCommits(fixture.bare);
+        const marker = storeSyncMarkerOf(fixture);
         const operationId = yield* Effect.scoped(
           Effect.gen(function* () {
-            const {tool, writer} = yield* startWriter(fixture, {batchWindowMilliseconds: 600_000});
+            const {counter, tool, writer} = yield* startWriter(fixture, {batchWindowMilliseconds: 600_000});
             yield* tool('remember_context', remember('cache', 'The cache evicts entries after ten minutes.'));
             yield* writer.retryShare(SHARE);
             yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 1, 'the first push');
@@ -583,26 +617,134 @@ describe('team memory writer over a local bare Git remote', () => {
               'remember_context',
               remember('cache', 'The cache evicts entries after one minute.'),
             );
+            yield* pushLaptopEdit(fixture, 'after ten minutes', 'after an hour');
+            // Neither the conflict capture nor the store follow can list the changed files.
+            counter.failChangedFiles = true;
+            yield* writer.retryShare(SHARE);
+            // The conflict drops the local commit, so the rebase ends on the remote branch.
+            const remoteHead = yield* git(fixture.bare, 'rev-parse', 'main');
+            yield* eventually(git(fixture.worktree, 'rev-parse', 'HEAD'), head => head === remoteHead, 'the rebase');
+            expect(yield* fs.exists(marker)).toBe(true);
+            expect(
+              yield* tool('remember_context', remember('runbook', 'Page the on-call engineer first.')),
+            ).toMatchObject({isError: true, structuredContent: {failureCode: 'share-refreshing', retrySafe: true}});
+            // The lost version is not recorded yet, so the write is not marked pushed.
+            expect(
+              yield* tool('memory_write_status', {operationId: String(structured(update).operationId)}),
+            ).toMatchObject({structuredContent: {state: 'pending'}});
             return String(structured(update).operationId);
           }),
         );
-        yield* pushLaptopEdit(fixture, 'after ten minutes', 'after an hour');
-        // The rebase that the writer ran before the crash: the conflict keeps the remote version.
-        yield* git(fixture.worktree, 'fetch', 'origin', 'main');
-        yield* runCommand('git', ['-C', fixture.worktree, 'rebase', 'origin/main'], {allowFailure: true});
-        yield* git(fixture.worktree, 'checkout', '--ours', '--', 'durable/projects/demo/cache.md');
-        yield* git(fixture.worktree, 'add', '--', 'durable/projects/demo/cache.md');
-        yield* git(fixture.worktree, 'rebase', '--skip');
         const {tool, writer} = yield* startWriter(fixture);
+        expect(yield* fs.exists(marker)).toBe(false);
         expect(yield* tool('memory_write_status', {operationId})).toMatchObject({
           structuredContent: {state: 'conflict'},
         });
         expect((yield* writer.shareConflicts(SHARE))?.total).toBe(1);
+        expect(yield* fs.readFileString(storeFileOf(fixture))).toContain('after an hour');
+        const next = yield* tool('remember_context', remember('runbook', 'Page the on-call engineer first.'));
+        expect(structured(next)).toMatchObject({pushState: 'pending'});
         yield* eventually(writer.shareStatuses, statuses => statuses[0]?.state === 'healthy', 'a healthy share');
-        expect(yield* tool('memory_write_status', {operationId})).toMatchObject({
-          structuredContent: {state: 'conflict'},
-        });
         expect(yield* git(fixture.bare, 'show', 'main:durable/projects/demo/cache.md')).toContain('after an hour');
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
+
+  effectIt.live(
+    'after a clean merge rebase, a retry while the store follows Git gets share-refreshing, and Git keeps the merge',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* makeWriterHome();
+        const {counter, tool, writer} = yield* startWriter(fixture, {batchWindowMilliseconds: 600_000});
+        const remoteBefore = yield* remoteCommits(fixture.bare);
+        const body = (last: string) => `Line one.\n\nLine two.\n\nLine three.\n\nLine four.\n\n${last}`;
+        const first = yield* tool('remember_context', remember('cache', body('Line five.')));
+        yield* writer.retryShare(SHARE);
+        yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 1, 'the first push');
+        const update = remember('cache', body('Line five from the server.'), {
+          expectedContentHash: structured(first).contentHash,
+        });
+        const receipt = yield* tool('remember_context', update);
+        // The laptop changes another part of the file, so the rebase merges both changes.
+        yield* pushLaptopEdit(fixture, 'Line two.', 'Line two from the laptop.');
+        const release = yield* Deferred.make<void>();
+        counter.holdChangedFiles = {afterPushes: 3, release};
+        yield* writer.retryShare(SHARE);
+        // The merge is pushed before the store follows Git.
+        yield* eventually(
+          git(fixture.bare, 'show', 'main:durable/projects/demo/cache.md'),
+          content =>
+            EffectString.includes('Line two from the laptop.')(content) &&
+            EffectString.includes('Line five from the server.')(content),
+          'the merged push',
+        );
+        expect(yield* fs.readFileString(storeFileOf(fixture))).not.toContain('Line two from the laptop.');
+        const commits = yield* worktreeCommits(fixture.worktree);
+        expect(yield* tool('remember_context', update)).toMatchObject({
+          isError: true,
+          structuredContent: {failureCode: 'share-refreshing', retrySafe: true},
+        });
+        expect(yield* worktreeCommits(fixture.worktree)).toBe(commits);
+        yield* Deferred.succeed(release, undefined);
+        yield* eventually(
+          fs.readFileString(storeFileOf(fixture)),
+          content =>
+            EffectString.includes('Line two from the laptop.')(content) &&
+            EffectString.includes('Line five from the server.')(content),
+          'the merged version in the store',
+        );
+        // A clean merge is no conflict: the write is pushed with the merge.
+        yield* eventually(
+          tool('memory_write_status', {operationId: String(structured(receipt).operationId)}),
+          result => structured(result).state === 'pushed',
+          'the pushed merge',
+        );
+        expect((yield* writer.shareConflicts(SHARE))?.total).toBe(0);
+        yield* storeSynced(fixture);
+        // The retry with the old base hash cannot revert the merge.
+        expect(yield* tool('remember_context', update)).toMatchObject({
+          isError: true,
+          structuredContent: {failureCode: 'memory-conflict'},
+        });
+        const remote = yield* git(fixture.bare, 'show', 'main:durable/projects/demo/cache.md');
+        expect(remote).toContain('Line two from the laptop.');
+        expect(remote).toContain('Line five from the server.');
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
+
+  effectIt.live(
+    'a laptop delete wins over an unpushed server edit, and the server version stays recoverable',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* makeWriterHome();
+        const {tool, writer} = yield* startWriter(fixture, {batchWindowMilliseconds: 600_000});
+        const remoteBefore = yield* remoteCommits(fixture.bare);
+        yield* tool('remember_context', remember('cache', 'The cache evicts entries after ten minutes.'));
+        yield* writer.retryShare(SHARE);
+        yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 1, 'the first push');
+        const update = yield* tool('remember_context', remember('cache', 'The cache evicts entries after one minute.'));
+        const laptop = `${fixture.root}/laptop-delete`;
+        yield* runCommand('git', ['clone', fixture.bare, laptop]);
+        yield* identity(laptop);
+        yield* git(laptop, 'rm', '--quiet', 'durable/projects/demo/cache.md');
+        yield* git(laptop, 'commit', '-m', 'laptop delete');
+        yield* git(laptop, 'push', 'origin', 'HEAD:main');
+        yield* writer.retryShare(SHARE);
+        yield* eventually(
+          tool('memory_write_status', {operationId: String(structured(update).operationId)}),
+          result => structured(result).state === 'conflict',
+          'the conflict state',
+        );
+        yield* eventually(fs.exists(storeFileOf(fixture)), exists => !exists, 'the delete in the store');
+        expect(yield* git(fixture.bare, 'ls-tree', '-r', '--name-only', 'main')).not.toContain('cache.md');
+        expect(yield* fs.exists(`${fixture.worktree}/durable/projects/demo/cache.md`)).toBe(false);
+        const listed = yield* writer.shareConflicts(SHARE);
+        const conflict = yield* writer.shareConflict(SHARE, String(listed?.conflicts[0]?.id));
+        expect(conflict).toMatchObject({localContent: expect.stringContaining('after one minute')});
+        expect(conflict?.sharedContent).toBeUndefined();
       }).pipe(provideTestLayer(ApplicationLayer)),
     180_000,
   );
@@ -636,12 +778,13 @@ describe('team memory writer over a local bare Git remote', () => {
           result => structured(result).state === 'pushed',
           'the push after the rebase',
         );
-        // Store follows Git after the rebase.
+        // Store follows Git after the rebase, then the share accepts writes again.
         yield* eventually(
           fs.readFileString(storeFileOf(fixture)),
           content => EffectString.includes('after an hour')(content),
           'the laptop version in the store',
         );
+        yield* storeSynced(fixture);
         // A store copy that did not follow Git, and a client that resends it unchanged.
         yield* fs.writeFileString(storeFileOf(fixture), oldStore);
         const commits = yield* worktreeCommits(fixture.worktree);

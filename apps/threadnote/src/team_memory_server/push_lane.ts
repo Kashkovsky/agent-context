@@ -1,36 +1,9 @@
 import {Array as EffectArray, Cause, Clock, Effect, Queue} from 'effect';
 import type {TeamMemoryPushResult} from './metrics.js';
-import {type Lane, type LaneDependencies, lines, parseGitCount, parseGitSha} from './lane.js';
+import {classifyPushFailure, type Lane, type LaneDependencies, parseGitSha} from './lane.js';
 import {type LaneReconciler, wakeLane} from './reconcile.js';
 
-export type PushFailureClass = Exclude<TeamMemoryPushResult, 'ok'>;
-
-/** Only clearly permanent causes stop a share; a generic `[remote rejected]` such as a ref lock race retries. */
-const PERMANENT_PUSH_FAILURE =
-  /permission to \S+ denied|repository not found|does not appear to be a git repository|protected branch|permission denied \(publickey\)/iu;
-const AUTH_PUSH_FAILURE = /authentication failed|could not read username|invalid username or password|access denied/iu;
-const REJECTED_PUSH_FAILURE = /non-fast-forward|\(fetch first\)|\[rejected\]|updates were rejected/iu;
-const RATE_LIMITED_PUSH_FAILURE = /rate limit|too many requests|returned error: 429/iu;
-const HTTP_STATUS = /returned error: (?<status>\d{3})/u;
-
-/**
- * Classifies the output of a failed push or fetch. The HTTP status decides first where Git prints one: `401` is an
- * expired token that the credential helper reads again, `403` and `404` are lost access, and `5xx` is transient. A
- * rate limit is transient even with `403`. Without a status, a policy rejection and lost access are permanent, an
- * authentication message is `auth`, a non-fast-forward needs a fetch and rebase, and anything else, such as a
- * network error, is transient.
- */
-export function classifyPushFailure(output: string): PushFailureClass {
-  if (RATE_LIMITED_PUSH_FAILURE.test(output)) return 'transient';
-  const status = Number(HTTP_STATUS.exec(output)?.groups?.status ?? Number.NaN);
-  if (status === 401) return 'auth';
-  if (status === 403 || status === 404) return 'permanent';
-  if (status >= 500) return 'transient';
-  if (PERMANENT_PUSH_FAILURE.test(output)) return 'permanent';
-  if (AUTH_PUSH_FAILURE.test(output)) return 'auth';
-  if (REJECTED_PUSH_FAILURE.test(output)) return 'rejected';
-  return 'transient';
-}
+export {classifyPushFailure, type PushFailureClass} from './lane.js';
 
 export interface PushBackoff {
   readonly initialMilliseconds: number;
@@ -50,7 +23,6 @@ export type PushBackoffSleep = (share: string, milliseconds: number) => Effect.E
 
 const defaultBackoffSleep: PushBackoffSleep = (_share, milliseconds) => Effect.sleep(milliseconds);
 
-const MAX_REBASE_STEPS = 1000;
 const MAX_REBASES_IN_A_ROW = 3;
 
 export interface PushLaneOptions {
@@ -61,8 +33,9 @@ export interface PushLaneOptions {
 
 /**
  * The push lane of each share: one fiber that waits for the batch window, pushes everything committed so far, and
- * retries by failure class. A non-fast-forward fetches outside the share lock and rebases inside it; after every
- * successful rebase the native store follows Git.
+ * retries by failure class. A non-fast-forward integrates the remote (`integrateRemote`); the rebased HEAD is pushed
+ * at once, and the native store follows Git after that push, before any backoff wait. Writes stay refused until the
+ * store followed Git, so the push does not wait for the store.
  */
 export function makePushLane(dependencies: LaneDependencies, reconciler: LaneReconciler, options: PushLaneOptions) {
   const {git, journal, metrics} = dependencies;
@@ -91,72 +64,6 @@ export function makePushLane(dependencies: LaneDependencies, reconciler: LaneRec
       );
     });
 
-  /**
-   * Fetches, then rebases the unpushed commits on the remote branch. The fetch runs outside the share lock, so
-   * writes to the share go on while it waits on the network; only the local rebase, its ref update and the conflict
-   * records hold the lock. A file that conflicts keeps the remote version: its loss is recorded before the lock is
-   * released. After the lock, the store follows Git for every memory file that the rebase changed. A failed fetch
-   * returns its failure class; Git output that does not parse is transient and keeps the backlog.
-   */
-  const rebase = (lane: Lane, branch: string) =>
-    Effect.gen(function* () {
-      const upstream = `origin/${branch}`;
-      const fetched = yield* git.run(lane.worktree, ['fetch', 'origin', branch]);
-      if (fetched.exitCode !== 0) {
-        const failure = classifyPushFailure(`${fetched.stderr}\n${fetched.stdout}`);
-        return failure === 'rejected' ? ('transient' as const) : failure;
-      }
-      const rebased = yield* lane.lock(
-        Effect.gen(function* () {
-          const localHead = parseGitSha(yield* git.run(lane.worktree, ['rev-parse', 'HEAD']));
-          if (localHead === undefined) return {outcome: 'transient' as const, refresh: []};
-          const base = parseGitSha(yield* git.run(lane.worktree, ['merge-base', 'HEAD', upstream]));
-          let result = yield* git.run(lane.worktree, ['rebase', upstream]);
-          const conflicted = new Set<string>();
-          for (let step = 0; result.exitCode !== 0 && step < MAX_REBASE_STEPS; step += 1) {
-            const unmerged = yield* git.run(lane.worktree, ['diff', '--name-only', '--diff-filter=U']);
-            const files = unmerged.exitCode === 0 ? lines(unmerged.stdout) : [];
-            if (files.length === 0) break;
-            for (const file of files) conflicted.add(file);
-            // During a rebase, "ours" is the branch being rebased onto: the remote version.
-            yield* git.run(lane.worktree, ['checkout', '--ours', '--', ...files]);
-            yield* git.run(lane.worktree, ['add', '--', ...files]);
-            const staged = yield* git.run(lane.worktree, ['diff', '--cached', '--quiet', 'HEAD']);
-            result = yield* git.run(
-              lane.worktree,
-              staged.exitCode === 0 ? ['rebase', '--skip'] : ['-c', 'core.editor=true', 'rebase', '--continue'],
-            );
-          }
-          if (result.exitCode !== 0) {
-            yield* git.run(lane.worktree, ['rebase', '--abort']);
-            return {outcome: 'transient' as const, refresh: []};
-          }
-          const newHead = parseGitSha(yield* git.run(lane.worktree, ['rev-parse', 'HEAD']));
-          // Before the backlog shrinks: if the conflict records fail, the request stays, and no write is marked
-          // `pushed` until a later reconcile records them.
-          if (conflicted.size > 0)
-            reconciler.requestReconcile(lane, {
-              conflicted: [...conflicted],
-              localHead,
-              ...(base === undefined ? {} : {base}),
-            });
-          const ahead = parseGitCount(yield* git.run(lane.worktree, ['rev-list', '--count', `${upstream}..HEAD`]));
-          // An unknown count keeps the whole backlog; the next push settles it.
-          if (ahead !== undefined) lane.pending = lane.pending.slice(Math.max(0, lane.pending.length - ahead));
-          const refresh = lane.reconcile === undefined ? [] : yield* reconciler.reconcileInLock(lane, lane.reconcile);
-          lane.reconcile = undefined;
-          return {
-            from: localHead,
-            outcome: ahead === undefined || newHead === undefined ? ('transient' as const) : ('ok' as const),
-            refresh,
-            to: newHead,
-          };
-        }),
-      );
-      if ('from' in rebased) yield* reconciler.storeFollowsGit(lane, rebased.from, rebased.to, rebased.refresh);
-      return rebased.outcome;
-    });
-
   /** The push reached Git; a journal failure here only delays `pushed` until the next push marks it. */
   const markPushedLogged = (lane: Lane, through: number) =>
     journal
@@ -179,9 +86,8 @@ export function makePushLane(dependencies: LaneDependencies, reconciler: LaneRec
       if (target.sha === undefined) return 'transient' as const;
       const pushed = yield* git.run(lane.worktree, ['push', 'origin', `${target.sha}:refs/heads/${branch}`]);
       if (pushed.exitCode !== 0) return classifyPushFailure(`${pushed.stderr}\n${pushed.stdout}`);
-      // Before the share reads healthy: a conflict that is not recorded yet must not become `pushed`; the reconcile
-      // records it first.
-      if (lane.reconcile === undefined) yield* markPushedLogged(lane, target.through);
+      // A lost local version that is not recorded yet must not become `pushed`; the store sync records it first.
+      if (lane.storeSync?.captured !== false) yield* markPushedLogged(lane, target.through);
       // By identity: an operator retry or a rebase may change the backlog while the push runs.
       lane.pending = EffectArray.filter(lane.pending, commit => !target.covered.has(commit));
       lane.retrying = false;
@@ -202,27 +108,22 @@ export function makePushLane(dependencies: LaneDependencies, reconciler: LaneRec
     });
 
   /**
-   * Reconciles and pushes until the backlog is empty or a permanent failure stops the share. With an empty backlog,
-   * every write journaled so far is in Git, so a write journaled while the last push ran is marked `pushed` too.
+   * Pushes until the backlog is empty and the store follows Git, or a permanent failure stops the share. With an
+   * empty backlog, every write journaled so far is in Git, so a write journaled while the last push ran is marked
+   * `pushed` too.
    */
   const drain = (lane: Lane) =>
     Effect.gen(function* () {
       let rebases = 0;
-      while ((lane.pending.length > 0 || lane.reconcile !== undefined) && lane.permanentFailure === undefined) {
-        if (lane.reconcile !== undefined) {
-          const reconciled = yield* reconciler.reconcileLane(lane).pipe(
-            Effect.as(true),
-            Effect.catchCauseIf(
-              cause => !Cause.hasInterrupts(cause),
-              cause => Effect.as(Effect.logError(`Team memory share ${lane.share}: reconcile failed.`, cause), false),
-            ),
-          );
-          if (!reconciled) {
-            yield* waitAfterFailure(lane);
-            continue;
-          }
-          if (lane.pending.length === 0) break;
+      // After a rebase, the rebased HEAD is pushed before the store follows Git.
+      let pushFirst = false;
+      while ((lane.pending.length > 0 || lane.storeSync !== undefined) && lane.permanentFailure === undefined) {
+        if (lane.storeSync !== undefined && !pushFirst) {
+          if (!(yield* reconciler.storeFollowsGit(lane))) yield* waitAfterFailure(lane);
+          continue;
         }
+        pushFirst = false;
+        if (lane.pending.length === 0) continue;
         const branch = lane.branch;
         if (branch === undefined) return;
         let outcome: TeamMemoryPushResult = yield* pushOnce(lane, branch);
@@ -234,10 +135,15 @@ export function makePushLane(dependencies: LaneDependencies, reconciler: LaneRec
         }
         if (outcome === 'rejected' && rebases < MAX_REBASES_IN_A_ROW) {
           rebases += 1;
-          const rebased = yield* rebase(lane, branch).pipe(Effect.orElseSucceed(() => 'transient' as const));
-          if (rebased === 'ok') continue;
+          const integrated = yield* reconciler
+            .integrateRemote(lane, branch)
+            .pipe(Effect.orElseSucceed(() => 'transient' as const));
+          if (integrated === 'ok') {
+            pushFirst = true;
+            continue;
+          }
           // The fetch failure decides the retry, like a push failure.
-          outcome = rebased;
+          outcome = integrated;
         }
         if (outcome === 'permanent') {
           lane.permanentFailure = 'permanent-error';
@@ -251,9 +157,11 @@ export function makePushLane(dependencies: LaneDependencies, reconciler: LaneRec
         }
         if (outcome === 'auth') yield* metrics.shareTokenFailure(lane.share);
         else lane.authRetried = false;
+        // A backoff never keeps the store behind Git, which would refuse writes for the whole wait.
+        yield* reconciler.storeFollowsGit(lane);
         yield* waitAfterFailure(lane);
       }
-      if (lane.pending.length === 0 && lane.permanentFailure === undefined && lane.reconcile === undefined) {
+      if (lane.pending.length === 0 && lane.permanentFailure === undefined && lane.storeSync === undefined) {
         yield* markPushedLogged(lane, journal.lastSequence(lane.share));
         lane.retrying = false;
         lane.recovering = false;

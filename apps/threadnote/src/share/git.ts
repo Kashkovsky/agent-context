@@ -480,6 +480,15 @@ export const ShareWorktreeFileFsync = Context.Reference<boolean>('threadnote/Sha
   defaultValue: () => false,
 });
 
+/**
+ * True in the team memory writer: the write readiness check refuses a missing worktree file that HEAD tracks, as a
+ * worktree that diverged from Git. Laptop writes keep the default and recreate the file.
+ */
+export const ShareWorktreeRefuseMissingTracked = Context.Reference<boolean>(
+  'threadnote/ShareWorktreeRefuseMissingTracked',
+  {defaultValue: () => false},
+);
+
 export const writeSharedWorktreeFile = Effect.fn('share.writeSharedWorktreeFile')(function* (
   worktree: string,
   relativePath: string,
@@ -593,6 +602,16 @@ export function assertSharedWorktreeFileReady(
     }
     const targetPath = yield* pathJoin(worktree, ...Effect2.pipe(safeRelativePath, EffectString.split('/')));
     if (!(yield* fs.exists(targetPath))) {
+      if (yield* ShareWorktreeRefuseMissingTracked) {
+        const head = yield* runCommand(git, ['-C', worktree, 'cat-file', '-e', `HEAD:${safeRelativePath}`], {
+          allowFailure: true,
+        });
+        if (head.exitCode === 0)
+          return yield* ShareOperationError.make({
+            message: `Refusing to recreate shared worktree file ${safeRelativePath}: Git tracks it, but the worktree file is missing.`,
+            reason: 'worktree-diverged',
+          });
+      }
       if (options.allowCleanTrackedReplacement !== true || (!tracked && !dirty)) return;
       return yield* ShareOperationError.make({
         message: `Refusing to overwrite changed shared worktree file: ${safeRelativePath}. Sync or resolve the worktree conflict first.`,

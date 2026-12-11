@@ -8,7 +8,7 @@ import {
   String as EffectString,
 } from 'effect';
 import {canonicalMemoryDocumentContent} from '@threadnote/memory/document';
-import type {CommandResult} from '@threadnote/platform/command';
+import {type BinaryCommandResult, type CommandResult, runBinaryCommandEffect} from '@threadnote/platform/command';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import type {ResourceStore} from '@threadnote/store/resource-store';
 import type {ShareWriteLock} from '../effect/share/lock.js';
@@ -27,6 +27,15 @@ export interface ShareGitRunner {
    * sent on standard input.
    */
   readonly run: (worktree: string, args: readonly string[], input?: string) => Effect.Effect<CommandResult, unknown>;
+  /**
+   * Like `run`, with the standard output as bytes, for output that carries byte lengths such as `cat-file --batch`.
+   * A runner without it makes those reads fall back to one `run` per object.
+   */
+  readonly runBytes?: (
+    worktree: string,
+    args: readonly string[],
+    input?: string,
+  ) => Effect.Effect<BinaryCommandResult, unknown>;
   /** Stages and commits one path without a push. */
   readonly commit: (
     worktree: string,
@@ -37,7 +46,9 @@ export interface ShareGitRunner {
 
 export const makeDefaultShareGitRunner = Effect.fnUntraced(function* () {
   const services = yield* Effect.context<
-    Effect.Services<ReturnType<typeof runCommand>> | Effect.Services<ReturnType<typeof publishShareGitChange>>
+    | Effect.Services<ReturnType<typeof runCommand>>
+    | Effect.Services<ReturnType<typeof runBinaryCommandEffect>>
+    | Effect.Services<ReturnType<typeof publishShareGitChange>>
   >();
   return {
     commit: (worktree, relativePath, message) =>
@@ -47,6 +58,11 @@ export const makeDefaultShareGitRunner = Effect.fnUntraced(function* () {
     run: (worktree, args, input) =>
       runCommand('git', [...SHARE_GIT_FSYNC_CONFIG, '-C', worktree, ...args], {
         allowFailure: true,
+        ...(input === undefined ? {} : {input: new TextEncoder().encode(input)}),
+      }).pipe(Effect.provideContext(services)),
+    // A non-zero exit fails here; the callers fall back to `run`.
+    runBytes: (worktree, args, input) =>
+      runBinaryCommandEffect('git', [...SHARE_GIT_FSYNC_CONFIG, '-C', worktree, ...args], {
         ...(input === undefined ? {} : {input: new TextEncoder().encode(input)}),
       }).pipe(Effect.provideContext(services)),
   } satisfies ShareGitRunner;
@@ -59,13 +75,19 @@ export interface PendingCommit {
 }
 
 /**
- * A request to bring the native store and the journal in line with Git, under the share lock. `conflicted` names
- * the files that a rebase resolved to the remote version; the journal names the others.
+ * The store sync marker of a share: Git brought remote content into HEAD, so the native store and the recall index
+ * may lag HEAD since `from`. It is durable from before the rebase until the lost local versions are recorded and the
+ * store followed Git; while it is set, the share accepts no durable write (see `storeFollowsGit`).
  */
-export interface ReconcileRequest {
-  readonly conflicted: readonly string[];
+export interface StoreSyncMarker {
+  /** HEAD before the first rebase that the store has not followed yet. */
+  readonly from: string;
+  /** The remote commit that the last rebase brought in. */
+  readonly onto: string;
+  /** The merge base of `from` and `onto`, when Git has one. */
   readonly base?: string;
-  readonly localHead?: string;
+  /** In memory only: the lost local versions of `from..HEAD` are recorded. A marker read at start records them again. */
+  captured: boolean;
 }
 
 export interface Lane {
@@ -87,8 +109,8 @@ export interface Lane {
   /** When the backoff wait of a failed push ends, in epoch milliseconds; `undefined` outside a backoff. */
   retryAt: number | undefined;
   authRetried: boolean;
-  /** A reconcile that has not finished; no write of the share is marked `pushed` until it does. */
-  reconcile: ReconcileRequest | undefined;
+  /** Set while the store may lag HEAD; see `StoreSyncMarker`. */
+  storeSync: StoreSyncMarker | undefined;
   /** Memory files that a crash left uncommitted and that do not match the store; `undefined` when unchecked. */
   unresolvedFiles: readonly string[] | undefined;
   /** The count of all such files; the list is capped. */
@@ -113,7 +135,7 @@ export interface LaneDependencies {
   readonly services: Context.Context<LaneServices>;
 }
 
-/** The version prefix of the journal digest of durable content. A record without it never proves a local write. */
+/** The version prefix of the journal digest of durable content. */
 const DIGEST_VERSION = 'sha256c1:';
 
 /**
@@ -122,10 +144,6 @@ const DIGEST_VERSION = 'sha256c1:';
  */
 export const teamMemoryContentDigest = (content: string) =>
   `${DIGEST_VERSION}${sha256HexSync(canonicalMemoryDocumentContent(content))}`;
-
-/** True when a journal digest has the current version. */
-export const isCurrentDigest = (digest: string | undefined) =>
-  digest !== undefined && EffectString.startsWith(DIGEST_VERSION)(digest);
 
 export const sameContent = (left: string | undefined, right: string | undefined) =>
   left === undefined || right === undefined
@@ -156,3 +174,32 @@ export const parseGitSha = (result: CommandResult) => {
   const text = EffectString.trim(result.stdout);
   return result.exitCode === 0 && SHA.test(text) ? text : undefined;
 };
+
+export type PushFailureClass = Exclude<TeamMemoryPushResult, 'ok'>;
+
+/** Only clearly permanent causes stop a share; a generic `[remote rejected]` such as a ref lock race retries. */
+const PERMANENT_PUSH_FAILURE =
+  /permission to \S+ denied|repository not found|does not appear to be a git repository|protected branch|permission denied \(publickey\)/iu;
+const AUTH_PUSH_FAILURE = /authentication failed|could not read username|invalid username or password|access denied/iu;
+const REJECTED_PUSH_FAILURE = /non-fast-forward|\(fetch first\)|\[rejected\]|updates were rejected/iu;
+const RATE_LIMITED_PUSH_FAILURE = /rate limit|too many requests|returned error: 429/iu;
+const HTTP_STATUS = /returned error: (?<status>\d{3})/u;
+
+/**
+ * Classifies the output of a failed push or fetch. The HTTP status decides first where Git prints one: `401` is an
+ * expired token that the credential helper reads again, `403` and `404` are lost access, and `5xx` is transient. A
+ * rate limit is transient even with `403`. Without a status, a policy rejection and lost access are permanent, an
+ * authentication message is `auth`, a non-fast-forward needs a fetch and rebase, and anything else, such as a
+ * network error, is transient.
+ */
+export function classifyPushFailure(output: string): PushFailureClass {
+  if (RATE_LIMITED_PUSH_FAILURE.test(output)) return 'transient';
+  const status = Number(HTTP_STATUS.exec(output)?.groups?.status ?? Number.NaN);
+  if (status === 401) return 'auth';
+  if (status === 403 || status === 404) return 'permanent';
+  if (status >= 500) return 'transient';
+  if (PERMANENT_PUSH_FAILURE.test(output)) return 'permanent';
+  if (AUTH_PUSH_FAILURE.test(output)) return 'auth';
+  if (REJECTED_PUSH_FAILURE.test(output)) return 'rejected';
+  return 'transient';
+}

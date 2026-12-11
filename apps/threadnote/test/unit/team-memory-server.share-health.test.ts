@@ -9,6 +9,7 @@ import {
   issueTeamMemoryAdminToken,
   makeTeamMemoryAdminHandler,
   TEAM_MEMORY_ADMIN_NONCE_HEADER,
+  TEAM_MEMORY_ADMIN_PORT_HEADER,
   TEAM_MEMORY_ADMIN_SIGNATURE_HEADER,
   TEAM_MEMORY_ADMIN_TIMESTAMP_HEADER,
   TEAM_MEMORY_ADMIN_TOKEN_PATH,
@@ -181,29 +182,44 @@ describe('share health', () => {
             [TEAM_MEMORY_ADMIN_TIMESTAMP_HEADER]: String(timestamp),
           };
         });
-      const call = (headers: Readonly<Record<string, string>>) =>
-        Effect.map(
-          admin.pipe(
-            Effect.provideService(
-              HttpServerRequest.HttpServerRequest,
-              HttpServerRequest.fromWeb(new Request(`http://127.0.0.1${route}`, {headers, method: 'POST'})),
-            ),
+      const respond = (headers: Readonly<Record<string, string>>) =>
+        admin.pipe(
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            HttpServerRequest.fromWeb(new Request(`http://127.0.0.1${route}`, {headers, method: 'POST'})),
           ),
-          response => response.status,
+        );
+      const call = (headers: Readonly<Record<string, string>>) =>
+        Effect.map(respond(headers), response => response.status);
+      /** The bounded reason of a refused request. */
+      const reasonOf = (headers: Readonly<Record<string, string>>) =>
+        Effect.map(respond(headers), response =>
+          response.status === 401 && response.body._tag === 'Uint8Array'
+            ? /"reason":"(?<reason>[a-z-]+)"/u.exec(new TextDecoder().decode(response.body.body))?.groups?.reason
+            : undefined,
         );
       const nonce = (digit: string) => EffectString.repeat(32)(digit);
       expect(yield* call({})).toBe(401);
       expect(yield* call({authorization: `Bearer ${token}`})).toBe(401);
-      // A relay on another port, a stale timestamp and a wrong key do not verify.
+      // A relay on another port, a stale timestamp and a wrong key do not verify; each names a bounded reason.
       expect(yield* call(yield* signed(nonce('1'), {port: 9999}))).toBe(401);
-      expect(yield* call(yield* signed(nonce('2'), {timestamp: (yield* Clock.currentTimeMillis) - 61_000}))).toBe(401);
       expect(
-        yield* call({...(yield* signed(nonce('3'))), [TEAM_MEMORY_ADMIN_SIGNATURE_HEADER]: sha256HexSync('forged')}),
-      ).toBe(401);
+        yield* reasonOf({...(yield* signed(nonce('1'), {port: 9999})), [TEAM_MEMORY_ADMIN_PORT_HEADER]: '9999'}),
+      ).toBe('wrong-port');
+      expect(yield* call(yield* signed(nonce('2'), {timestamp: (yield* Clock.currentTimeMillis) - 61_000}))).toBe(401);
+      expect(yield* reasonOf(yield* signed(nonce('2'), {timestamp: (yield* Clock.currentTimeMillis) - 61_000}))).toBe(
+        'stale-timestamp',
+      );
+      expect(
+        yield* reasonOf({
+          ...(yield* signed(nonce('3'))),
+          [TEAM_MEMORY_ADMIN_SIGNATURE_HEADER]: sha256HexSync('forged'),
+        }),
+      ).toBe('bad-signature');
       const good = yield* signed(nonce('4'));
       expect(yield* call(good)).toBe(200);
       // The same nonce is accepted once.
-      expect(yield* call(good)).toBe(401);
+      expect(yield* reasonOf(good)).toBe('replayed-nonce');
       yield* settle;
       expect(git.pushes()).toBe(2);
       expect(yield* docs(writer)).toMatchObject({share: 'docs', state: 'healthy', unpushedCommits: 0});

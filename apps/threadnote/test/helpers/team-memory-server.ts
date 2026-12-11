@@ -193,6 +193,7 @@ export function makeScriptedShareGit(
         if (command === 'rev-parse HEAD') return Effect.succeed(gitResult(`${scriptedSha(commits.length)}\n`));
         if (args[0] === 'rev-list') return Effect.succeed(gitResult(`${unpushed}\n`));
         if (args[0] === 'merge-base') return Effect.succeed(gitResult(`${scriptedSha(0)}\n`));
+        if (args[0] === 'rev-parse' && args.length === 2) return Effect.succeed(gitResult(`${scriptedSha(0)}\n`));
         return Effect.succeed(gitResult());
       }),
   };

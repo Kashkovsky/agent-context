@@ -29,11 +29,36 @@ const TIMESTAMP = /^\d{1,15}$/u;
 export const TEAM_MEMORY_ADMIN_NONCE_HEADER = 'x-threadnote-admin-nonce';
 export const TEAM_MEMORY_ADMIN_TIMESTAMP_HEADER = 'x-threadnote-admin-timestamp';
 export const TEAM_MEMORY_ADMIN_SIGNATURE_HEADER = 'x-threadnote-admin-signature';
+/** The admin port that the caller signed for; it lets a request that a relay forwarded fail as `wrong-port`. */
+export const TEAM_MEMORY_ADMIN_PORT_HEADER = 'x-threadnote-admin-port';
 /** A signed request is accepted this long before or after its timestamp. */
 const ADMIN_REQUEST_WINDOW_MILLISECONDS = 60_000;
 /** The most nonces that the replay set keeps; a full set refuses new requests until old nonces expire. */
 const MAX_ADMIN_NONCES = 4096;
 const RETRY_FAILURE_CAUSES: readonly TeamMemoryRetryFailureCause[] = ['git-unavailable', 'journal-unavailable'];
+
+const ADMIN_AUTH_FAILURES = [
+  'bad-signature',
+  'nonce-capacity',
+  'replayed-nonce',
+  'stale-timestamp',
+  'wrong-port',
+] as const;
+/** Why the writer refused an admin request with 401, as a bounded code. */
+export type TeamMemoryAdminAuthFailure = (typeof ADMIN_AUTH_FAILURES)[number];
+
+/** What the operator does next for each admin 401 reason. */
+const ADMIN_AUTH_FAILURE_HINTS: Readonly<Record<TeamMemoryAdminAuthFailure, string>> = {
+  'bad-signature':
+    'The admin token or the port file does not belong to the running writer, for example after a writer restart. Run the command again in the writer pod.',
+  'nonce-capacity':
+    'The writer saw too many admin requests in the last minute. Wait one minute and run the command again.',
+  'replayed-nonce': 'The writer already accepted this request once. Run the command again.',
+  'stale-timestamp':
+    'The request time differs from the writer clock by more than 60 seconds. Check the clock of the pod and run the command again.',
+  'wrong-port':
+    'The request reached the writer on another port than it was signed for. Pass the bound admin port with --admin-port, without a relay.',
+};
 
 export class TeamMemoryAdminError extends Schema.TaggedError<TeamMemoryAdminError, {readonly brand: unique symbol}>()(
   'TeamMemoryAdminError',
@@ -119,14 +144,20 @@ export const readTeamMemoryAdminPort = Effect.fn('teamMemory.readAdminPort')(fun
 export function makeTeamMemoryAdminHandler(target: TeamMemoryAdminTarget, tokenDigest: string, boundPort: number) {
   /** Recent nonces and when they expire; a nonce is accepted once. */
   const seen = new Map<string, number>();
-  const verify = (request: HttpServerRequest.HttpServerRequest, pathname: string, now: number) => {
+  /** Verifies a signed request; returns why it fails, or `undefined` when it is accepted. */
+  const verify = (
+    request: HttpServerRequest.HttpServerRequest,
+    pathname: string,
+    now: number,
+  ): TeamMemoryAdminAuthFailure | undefined => {
     for (const [nonce, expiresAt] of seen) if (expiresAt < now) seen.delete(nonce);
     const nonce = request.headers[TEAM_MEMORY_ADMIN_NONCE_HEADER] ?? '';
     const timestampText = request.headers[TEAM_MEMORY_ADMIN_TIMESTAMP_HEADER] ?? '';
     const signature = request.headers[TEAM_MEMORY_ADMIN_SIGNATURE_HEADER] ?? '';
-    if (!NONCE.test(nonce) || !TIMESTAMP.test(timestampText)) return false;
+    const signedPort = request.headers[TEAM_MEMORY_ADMIN_PORT_HEADER];
+    if (!NONCE.test(nonce) || !TIMESTAMP.test(timestampText)) return 'bad-signature';
+    if (signedPort !== undefined && signedPort !== String(boundPort)) return 'wrong-port';
     const timestamp = Number(timestampText);
-    if (Math.abs(now - timestamp) > ADMIN_REQUEST_WINDOW_MILLISECONDS) return false;
     const expected = teamMemoryAdminSignature(tokenDigest, {
       method: request.method,
       nonce,
@@ -134,16 +165,19 @@ export function makeTeamMemoryAdminHandler(target: TeamMemoryAdminTarget, tokenD
       port: boundPort,
       timestamp,
     });
-    if (!constantTimeHexEqual(signature, expected)) return false;
-    if (seen.has(nonce) || seen.size >= MAX_ADMIN_NONCES) return false;
+    if (!constantTimeHexEqual(signature, expected)) return 'bad-signature';
+    if (Math.abs(now - timestamp) > ADMIN_REQUEST_WINDOW_MILLISECONDS) return 'stale-timestamp';
+    if (seen.has(nonce)) return 'replayed-nonce';
+    if (seen.size >= MAX_ADMIN_NONCES) return 'nonce-capacity';
     seen.set(nonce, timestamp + ADMIN_REQUEST_WINDOW_MILLISECONDS);
-    return true;
+    return undefined;
   };
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const [pathname = ''] = EffectString.split('?')(request.url);
-    if (!verify(request, pathname, yield* Clock.currentTimeMillis))
-      return HttpServerResponse.jsonUnsafe({error: 'unauthorized'}, {status: 401});
+    const refused = verify(request, pathname, yield* Clock.currentTimeMillis);
+    if (refused !== undefined)
+      return HttpServerResponse.jsonUnsafe({error: 'unauthorized', reason: refused}, {status: 401});
     const match = ADMIN_SHARE_ROUTE.exec(pathname);
     const share = match?.groups?.share;
     if (share === undefined) return HttpServerResponse.jsonUnsafe({error: 'not-found'}, {status: 404});
@@ -174,7 +208,7 @@ export function makeTeamMemoryAdminHandler(target: TeamMemoryAdminTarget, tokenD
             {
               ...listed.success,
               share,
-              hint: `Show one conflict: threadnote serve admin conflicts ${share} --id <id>. Mark it resolved: threadnote serve admin resolve-conflict ${share} --id <id>.`,
+              hint: `Show one conflict: threadnote serve admin conflicts ${share} --id <conflictId>. Mark it resolved: threadnote serve admin resolve-conflict ${share} --id <conflictId>.`,
             },
             {status: 200},
           );
@@ -197,6 +231,13 @@ export function makeTeamMemoryAdminHandler(target: TeamMemoryAdminTarget, tokenD
       : HttpServerResponse.jsonUnsafe(status, {status: 200});
   });
 }
+
+const AdminRefusal = Schema.Struct({reason: Schema.Literals(ADMIN_AUTH_FAILURES)});
+const decodeAdminRefusal = Schema.decodeUnknownOption(Schema.fromJsonString(AdminRefusal));
+
+/** The 401 reason code in an admin response body, or `undefined`. */
+const adminAuthFailureOf = (body: string) =>
+  Option.getOrUndefined(Option.map(decodeAdminRefusal(body), refusal => refusal.reason));
 
 /** Calls one admin route of the writer in this pod, signed with the admin token from the data home. */
 const requestTeamMemoryAdmin = Effect.fn('teamMemory.requestAdmin')(function* (
@@ -245,17 +286,20 @@ const requestTeamMemoryAdmin = Effect.fn('teamMemory.requestAdmin')(function* (
       HttpClientRequest.setHeader(TEAM_MEMORY_ADMIN_NONCE_HEADER, nonce),
       HttpClientRequest.setHeader(TEAM_MEMORY_ADMIN_TIMESTAMP_HEADER, String(timestamp)),
       HttpClientRequest.setHeader(TEAM_MEMORY_ADMIN_SIGNATURE_HEADER, signature),
+      HttpClientRequest.setHeader(TEAM_MEMORY_ADMIN_PORT_HEADER, String(target)),
     ),
   );
   const body = yield* response.text.pipe(Effect.orElseSucceed(() => ''));
-  if (response.status !== 200)
+  if (response.status !== 200) {
+    const reason = response.status === 401 ? adminAuthFailureOf(body) : undefined;
     return yield* TeamMemoryAdminError.make({
-      message: `The writer on ${origin} refused the request (${response.status}): ${body}`,
+      message: `The writer on ${origin} refused the request (${response.status}): ${body}${reason === undefined ? '' : `\n${ADMIN_AUTH_FAILURE_HINTS[reason]}`}`,
     });
+  }
   return body;
 });
 
-/** `threadnote serve admin retry-share <id>`: asks the writer in this pod to retry one share. */
+/** `threadnote serve admin retry-share <share>`: asks the writer in this pod to retry one share. */
 export const requestTeamMemoryShareRetry = (
   agentContextHome: string,
   share: string,
@@ -271,7 +315,7 @@ export const requestTeamMemoryShareRetry = (
   );
 
 /**
- * `threadnote serve admin conflicts <id> [--id <conflict>]`: lists the newest rebase conflicts of one share without
+ * `threadnote serve admin conflicts <share> [--id <conflictId>]`: lists the newest rebase conflicts of one share without
  * content, or shows one conflict with both versions.
  */
 export const requestTeamMemoryShareConflicts = (
@@ -289,7 +333,7 @@ export const requestTeamMemoryShareConflicts = (
     defaultPort,
   );
 
-/** `threadnote serve admin resolve-conflict <id> --id <conflict>`: marks one conflict of a share resolved. */
+/** `threadnote serve admin resolve-conflict <share> --id <conflictId>`: marks one conflict of a share resolved. */
 export const requestTeamMemoryConflictResolve = (
   agentContextHome: string,
   share: string,

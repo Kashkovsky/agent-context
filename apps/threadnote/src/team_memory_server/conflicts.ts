@@ -132,7 +132,14 @@ export const makeTeamMemoryConflictStore = Effect.fn('teamMemory.conflictStore')
       );
       return {conflicts: all.slice(0, Math.max(0, limit)), total: all.length};
     },
-    /** One conflict of a share with both versions, or `undefined`. */
+    /** One conflict of a share, open or resolved, or `undefined`. */
+    read: (share: string, id: string) =>
+      Effect.gen(function* () {
+        if (!CONFLICT_ID.test(id)) return undefined;
+        const record = yield* readRecord(id);
+        return record?.id === id && record.share === share ? record : undefined;
+      }).pipe(Effect.provideContext(services)),
+    /** One open conflict of a share with both versions, or `undefined`. */
     get: (share: string, id: string) =>
       Effect.gen(function* () {
         if (!CONFLICT_ID.test(id) || summaries.get(id)?.share !== share) return undefined;

@@ -1,4 +1,4 @@
-import {Clock, Context, Deferred, Effect, Fiber, FileSystem, Option, Path, Semaphore} from 'effect';
+import {Clock, Context, Deferred, Effect, Fiber, FileSystem, Option, Path, Schema, Semaphore} from 'effect';
 import type {MemoryRecord} from '@threadnote/memory/document';
 import type {ShareRuntime} from '../../types.js';
 import {readExclusiveFileLockOwner, withExclusiveFileLock} from '@threadnote/platform/file/lock';
@@ -86,12 +86,24 @@ function sharedRepositoryLockPath(pathService: Path.Path, agentContextHome: stri
 /** Runs an effect while it holds one share's write lock. */
 export type ShareWriteLock = <A, E, R>(criticalSection: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
 
+/** A server write that its share refused before the critical section ran; nothing was written. */
+export class ShareWriteRefused extends Schema.TaggedError<ShareWriteRefused, {readonly brand: unique symbol}>()(
+  'ShareWriteRefused',
+  {message: Schema.String},
+) {}
+
+/** The share lock of a server write: like `ShareWriteLock`, but it can refuse the write. */
+export type ShareServerWriteLock = <A, E, R>(
+  criticalSection: Effect.Effect<A, E, R>,
+) => Effect.Effect<A, E | ShareWriteRefused, R>;
+
 /**
  * The server mode of the shared durable write. The team memory writer owns the data home for its lifetime, so a
  * write takes only its share lock, commits without a push, and leaves the push to the share pipeline.
  */
 export interface SharedMemoryServerMode {
-  readonly lock: ShareWriteLock;
+  /** The share lock; it can refuse the write before its critical section runs, for example while the share refreshes. */
+  readonly lock: ShareServerWriteLock;
   /** Commits the file without a push, makes it durable, and returns the receipt lines. */
   readonly commit: (
     worktree: string,
@@ -111,7 +123,7 @@ export interface SharedMemoryServerMode {
 /** The share lock of a server write, or the data-home lock of every other shared write. */
 export function withShareWriteLock<A, E, R>(
   config: ShareRuntime,
-  shareLock: ShareWriteLock | undefined,
+  shareLock: ShareServerWriteLock | undefined,
   criticalSection: Effect.Effect<A, E, R>,
 ) {
   return shareLock === undefined ? withSharedRepositoryLock(config, criticalSection) : shareLock(criticalSection);
