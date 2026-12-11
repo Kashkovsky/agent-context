@@ -68,7 +68,15 @@ export function assertStage3StrictStateEnvelope(operation: 'path' | 'impact', va
         ])
       : state === 'deferred'
         ? new Set(['failure', 'operation', 'refresh', 'state', 'type', 'version'])
-        : new Set(['operation', 'retryAfterMilliseconds', 'state', 'type', 'version']);
+        : new Set([
+            'nextAction',
+            'operation',
+            'readySnapshotAvailable',
+            'retryAfterMilliseconds',
+            'state',
+            'type',
+            'version',
+          ]);
   assertStage3(
     EffectArray.every(EffectRecord.keys(response), key => allowed.has(key)),
     'strict-stale-leak',

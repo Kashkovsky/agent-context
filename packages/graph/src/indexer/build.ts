@@ -1119,7 +1119,8 @@ const buildAndActivateInternal = Effect.fn('codeGraph.buildAndActivate')(functio
       input.languagePacks,
     );
     if (cachedMetadata.files !== input.inventory.files.length) {
-      return yield* CodeGraphIndexOperationError.make({
+      // The service retries once with cached facts bypassed, so the build re-extracts instead of failing.
+      return yield* CachedCodeGraphFactUnavailableDuringIndex.make({
         message: 'Cached code graph facts are incomplete during materialization planning; retry with a full rebuild.',
       });
     }

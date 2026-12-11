@@ -1008,6 +1008,17 @@ describe('code graph cross-process build status', () => {
     };
     expect(selectCodeGraphBuildStatuses([abandoned, completed]).builds).toEqual([completed]);
 
+    const laterFailure = {
+      ...completed,
+      observation: {heartbeatAgeMilliseconds: 1_000, liveness: 'failed' as const},
+      state: 'failed' as const,
+      timestamps: {
+        ...completed.timestamps,
+        updatedAt: new Date(Date.parse(completed.timestamps.updatedAt) + 1_000).toISOString(),
+      },
+    };
+    expect(selectCodeGraphBuildStatuses([completed, laterFailure]).builds).toEqual([laterFailure]);
+
     const otherCheckout = {
       ...owner,
       buildId: `${Effect2.pipe(owner.buildId, EffectString.slice(0, -1))}0`,
