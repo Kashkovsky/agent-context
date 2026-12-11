@@ -66,6 +66,7 @@ import {loadRecallIndexData} from '@threadnote/recall/index';
 import {
   contextBriefNativeReadResponseSchema,
   CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS,
+  CONTEXT_BRIEF_NATIVE_READ_STATUS_READY_PROGRESS,
   prestartContextBriefNativeReadWorkers,
 } from '../../src/context_brief/native_read_boundary.js';
 import {CONTEXT_BRIEF_NATIVE_READ_WORKER_ARGUMENT} from '../../src/worker_protocol.js';
@@ -481,7 +482,11 @@ const memoryContextFixture = Effect.gen(function* () {
         : {
             ...options,
             onStdoutLine: (line: string) => {
-              if (line === CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS) graphStatusObserved = true;
+              if (
+                line === CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS ||
+                line === CONTEXT_BRIEF_NATIVE_READ_STATUS_READY_PROGRESS
+              )
+                graphStatusObserved = true;
               options?.onStdoutLine?.(line);
             },
           };

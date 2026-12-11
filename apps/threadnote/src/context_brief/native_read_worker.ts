@@ -32,6 +32,7 @@ import {
   CONTEXT_BRIEF_NATIVE_READ_INPUT_BYTES,
   CONTEXT_BRIEF_NATIVE_READ_OUTPUT_BYTES,
   CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS,
+  CONTEXT_BRIEF_NATIVE_READ_STATUS_READY_PROGRESS,
   contextBriefNativeReadBinding,
   contextBriefNativeReadRequestSchema,
   contextBriefNativeReadResponseSchema,
@@ -328,6 +329,7 @@ export const contextBriefNativeReadWorkerProgram = Effect.gen(function* () {
   const request = yield* readRequest;
   const stdout = (yield* Stdio.Stdio).stdout({endOnDone: false});
   const progress = new TextEncoder().encode(`${CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS}\n`);
+  const readyProgress = new TextEncoder().encode(`${CONTEXT_BRIEF_NATIVE_READ_STATUS_READY_PROGRESS}\n`);
   let progressBytes = 0;
   const writeProgress = (bytes: Uint8Array) =>
     Stream.run(Stream.make(bytes), stdout).pipe(
@@ -340,7 +342,7 @@ export const contextBriefNativeReadWorkerProgram = Effect.gen(function* () {
     );
   // The parent observes completed progress before the worker can stall in synchronous reads.
   const response = yield* serveContextBriefNativeRead(request, {
-    onStatusObserved: () => writeProgress(progress),
+    onStatusObserved: ready => writeProgress(ready ? readyProgress : progress),
     onScopedReadyEvidence: evidence =>
       Effect.suspend(() => {
         const bytes = encodeContextBriefScopedReadyProgress(request, evidence);

@@ -18,6 +18,7 @@ import {
   describeFlag,
   integerFlag,
   optional,
+  optionalPath,
   optionalString,
   repeatedString,
   requiredString,
@@ -29,7 +30,7 @@ const scopeFlags = {
   teams: repeatedString('team', 'Include an exact local team snapshot', 64),
   bodyTargetKiB: optional(integerFlag('body-target-kib')),
   activeFeatures: repeatedString('active-feature', 'Protect an active workflow by exact project/feature', 64),
-  sourceCwd: optionalString('source-cwd', 'Absolute source checkout for project evidence'),
+  sourceCwd: optionalPath('source-cwd', 'Source checkout for project evidence'),
 };
 const jsonFlag = boolean('json', 'Emit bounded JSON status');
 const runFlag = requiredString('run', 'Resume an existing local corpus run');

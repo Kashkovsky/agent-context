@@ -67,6 +67,11 @@ const CLEANUP_AND_DECODE_RESERVE_MILLISECONDS = 1_100;
 const PRESTARTED_WORKER_IDLE_MILLISECONDS = 30_000;
 /** The graph status and attach reads completed. */
 export const CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS = JSON.stringify({protocol: 1, progress: 'status-observed'});
+export const CONTEXT_BRIEF_NATIVE_READ_STATUS_READY_PROGRESS = JSON.stringify({
+  protocol: 1,
+  progress: 'status-observed',
+  ready: true,
+});
 const scopedReadyPrefix = 'scoped-ready:';
 const scopedReadyEnd = 'scoped-ready-complete';
 const scopedReadyOutputBytes = CONTEXT_BRIEF_NATIVE_READ_OUTPUT_BYTES / 2;
@@ -378,15 +383,21 @@ export function encodeContextBriefScopedReadyProgress(
   return output.byteLength <= scopedReadyOutputBytes ? output : undefined;
 }
 
-function observeScopedReadyProgress(request: ContextBriefNativeReadRequest, onStatusObserved: () => void) {
+function observeScopedReadyProgress(
+  request: ContextBriefNativeReadRequest,
+  onStatusObserved: (ready: boolean) => void,
+) {
   const chunks: string[] = [];
   let size = 0;
   let unavailable = false;
   let completed = false;
   return {
     line(line: string) {
-      if (line === CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS) {
-        onStatusObserved();
+      if (
+        line === CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS ||
+        line === CONTEXT_BRIEF_NATIVE_READ_STATUS_READY_PROGRESS
+      ) {
+        onStatusObserved(line === CONTEXT_BRIEF_NATIVE_READ_STATUS_READY_PROGRESS);
         unavailable = true;
       }
       if (unavailable) return;
@@ -1063,8 +1074,11 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
           options.semantic.state.repositoryIdentityKind = null;
           options.semantic.state.selection = {nodeId: null, gap: 'semantic-symbol-target-unavailable'};
         }
-        const progress = observeScopedReadyProgress(request, () => {
-          if (budget) budget.statusObserved = true;
+        const progress = observeScopedReadyProgress(request, ready => {
+          if (budget) {
+            budget.statusObserved = true;
+            budget.statusReady = ready;
+          }
         });
         let joinedDeadline = false;
         const response = yield* execute(request, remaining.deadline, {

@@ -58,23 +58,25 @@ const taskJobSummary = (value: unknown): Record<string, unknown> => {
           nextAction:
             'The closeout journal advanced after this job started. Retry with resume:true and the same reference; while the same closeout is still in progress, the runtime continues it in a new job on its current revision.',
         }
-      : value.code === 'invalid-closeout' && value.status === 'failed'
-        ? {
-            nextAction:
-              'This preparation proposal cannot be retried. Match its phase evidence, decisions, and scenarios to the pinned plan and spec, then submit a corrected new finish request.',
-          }
-        : value.status === 'blocked-with-progress' ||
-            value.status === 'stopped-with-progress' ||
-            value.status === 'failed'
+      : value.code === 'job-source-drift' && typeof value.nextAction === 'string'
+        ? {nextAction: `${value.nextAction} Retry with resume:true and the same reference.`}
+        : value.code === 'invalid-closeout' && value.status === 'failed'
           ? {
               nextAction:
-                'Resolve the reported issue, then explicitly retry this task action with resume:true and the same reference.',
+                'This preparation proposal cannot be retried. Match its phase evidence, decisions, and scenarios to the pinned plan and spec, then submit a corrected new finish request.',
             }
-          : value.status === 'accepted'
-            ? {nextAction: 'Wait for this accepted task action, then query again with the same reference.'}
-            : value.status === 'running'
-              ? {nextAction: 'Wait for this task action, then query again with the same reference.'}
-              : {}),
+          : value.status === 'blocked-with-progress' ||
+              value.status === 'stopped-with-progress' ||
+              value.status === 'failed'
+            ? {
+                nextAction:
+                  'Resolve the reported issue, then explicitly retry this task action with resume:true and the same reference.',
+              }
+            : value.status === 'accepted'
+              ? {nextAction: 'Wait for this accepted task action, then query again with the same reference.'}
+              : value.status === 'running'
+                ? {nextAction: 'Wait for this task action, then query again with the same reference.'}
+                : {}),
   };
 };
 

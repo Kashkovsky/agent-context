@@ -10,7 +10,7 @@ import {
   previewTopicEnrollment,
 } from '../memory/maintenance/topic_enrollment.js';
 import {MemoryOperationError} from '../memory/migrations.js';
-import {boolean, optionalString, requiredString} from './cli/flags.js';
+import {boolean, optionalPath, optionalString, requiredPath, requiredString} from './cli/flags.js';
 import {writeFinalCliOutput} from './cli/output.js';
 import type {CliRuntimeRunner} from './cli.js';
 import {
@@ -28,7 +28,7 @@ export function makeContextTopicCommand(withRuntimeEffect: CliRuntimeRunner) {
   };
   const enrollment = {
     ...target,
-    cwd: optionalString('cwd', 'Committed repository supporting this topic; defaults to current directory'),
+    cwd: optionalPath('cwd', 'Committed repository supporting this topic; defaults to current directory'),
     project: optionalString('project', 'Configured graph project name or root; otherwise infer from cwd'),
     input: requiredString('input', 'JSON paragraph support decisions and declared dependency citation IDs'),
   };
@@ -68,7 +68,7 @@ export function makeContextTopicCommand(withRuntimeEffect: CliRuntimeRunner) {
 function makeDependencyExpansionCommand(withRuntimeEffect: CliRuntimeRunner) {
   const target = {
     uri: requiredString('uri', 'Private enrolled code topic'),
-    cwd: requiredString('cwd', 'Clean committed repository checkout'),
+    cwd: requiredPath('cwd', 'Clean committed repository checkout'),
     project: requiredString('project', 'Exact configured graph project'),
     json: boolean('json', 'Emit the complete typed result'),
   };

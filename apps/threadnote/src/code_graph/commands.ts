@@ -70,6 +70,7 @@ import {
 } from '@threadnote/graph/workset_catalog/workset';
 import {makeCodeGraphWorksetJsonProgressReporter} from '@threadnote/graph/workset/progress';
 import {CODE_GRAPH_MANAGER_WORKSET_ORCHESTRATOR_ENV} from '@threadnote/graph/workset_catalog/isolated_prepare';
+import {CODE_GRAPH_BOUNDED_TOPOLOGY_BUDGET} from '@threadnote/graph/analysis/configuration';
 import {analyzeCodeGraphReadIsolated, CodeGraphAnalysisReadTimedOut} from '@threadnote/graph/isolated/analysis';
 import {
   renderCodeGraphAnalysis,
@@ -1077,6 +1078,7 @@ export const runCodeGraphAnalysis = Effect.fn('codeGraph.command.analysis')(func
     memberLimit: options.memberLimit,
     includeHeuristic: options.includeHeuristic,
     includeModelAssociations: options.includeModelAssociations,
+    budget: CODE_GRAPH_BOUNDED_TOPOLOGY_BUDGET,
     deadlineMilliseconds: deadline,
   }).pipe(Effect.catchIf(Schema.is(CodeGraphAnalysisReadTimedOut), () => Effect.void));
   if (resolution === undefined || resolution.state !== 'ready') {
@@ -1157,6 +1159,7 @@ export const runCodeGraphReport = Effect.fn('codeGraph.command.report')(function
     operation: 'full',
     includeHeuristic: options.includeHeuristic,
     includeModelAssociations: options.includeModelAssociations,
+    budget: CODE_GRAPH_BOUNDED_TOPOLOGY_BUDGET,
     deadlineMilliseconds: deadline,
   }).pipe(
     Effect.mapError(() =>

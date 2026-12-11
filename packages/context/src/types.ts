@@ -33,6 +33,14 @@ export const CONTEXT_BRIEF_MAXIMUM_ESTIMATED_TOKENS = 1_500 as const;
 export const CONTEXT_BRIEF_FOLLOW_UP_BUDGET_TOKENS = 800 as const;
 export const CONTEXT_BRIEF_FOLLOW_UP_NODE_LIMIT = 8 as const;
 export const CONTEXT_BRIEF_FOLLOW_UP_EDGE_LIMIT = 12 as const;
+export const CONTEXT_BRIEF_GRAPH_STATUS_QUERY_MAXIMUM_BYTES = 160 as const;
+export const CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP = 'graph-git-timeout';
+/** The graph read stopped before it could search: missing evidence is then not a missing match, and a retry can help. */
+export const CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS: readonly string[] = [
+  CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP,
+  'graph-read-budget-exhausted',
+  'graph-status-deadline-exceeded',
+];
 export const CONTEXT_BRIEF_MODES = ['brief', 'locate', 'explain', 'trace', 'impact', 'resume'] as const;
 export const CONTEXT_BRIEF_DETAILS = ['compact', 'source'] as const;
 
