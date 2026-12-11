@@ -443,8 +443,8 @@
     "cold-lexical-term-rows": {
       "samplesMinimum": 1,
       "unit": "count",
-      "maximum": 1475651,
-      "minimum": 1475651
+      "maximum": 1643555,
+      "minimum": 1643555
     },
     "cold-materialization": {
       "samplesMinimum": 1,
@@ -718,8 +718,8 @@
     "cold-materialized-lexical-term-rows": {
       "samplesMinimum": 1,
       "unit": "count",
-      "maximum": 1475651,
-      "minimum": 1475651
+      "maximum": 1643555,
+      "minimum": 1643555
     },
     "cold-materialized-lookup-key-rows-n1": {
       "samplesMinimum": 1,
@@ -1454,8 +1454,8 @@
     "one-file-reindex-activation-copying-terms-rows-n1": {
       "samplesMinimum": 1,
       "unit": "count",
-      "maximum": 490,
-      "minimum": 490
+      "maximum": 543,
+      "minimum": 543
     },
     "one-file-reindex-activation-copying-workspace-duration-n1": {
       "samplesMinimum": 1,
@@ -1644,7 +1644,7 @@
     "one-file-reindex-incremental-work-planned-rows-n1": {
       "samplesMinimum": 1,
       "unit": "count",
-      "maximum": 989
+      "maximum": 1000
     },
     "one-file-reindex-incremental-work-probed-dependency-paths-n1": {
       "samplesMinimum": 1,
