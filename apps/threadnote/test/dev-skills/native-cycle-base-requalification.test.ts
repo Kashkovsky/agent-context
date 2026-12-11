@@ -151,7 +151,26 @@ describe('native cycle approved base requalification', () => {
           })).snapshot,
         ).snapshot,
       );
-      yield* f.mutate('validate-review', {snapshotId: prior.snapshotId, attemptId: 'invalid', report: {}});
+      // A well-formed review of another tree is recorded as an invalid attempt; malformed input would store nothing.
+      expect(
+        yield* f.mutate('validate-review', {
+          snapshotId: prior.snapshotId,
+          attemptId: 'invalid',
+          report: {
+            snapshotId: prior.snapshotId,
+            phaseHash: prior.phaseHash,
+            snapshotTree: '0000000000000000000000000000000000000000',
+            status: 'complete',
+            mode: 'full',
+            selected: ['correctness', 'simplicity'],
+            lanes: [
+              {name: 'correctness', status: 'complete'},
+              {name: 'simplicity', status: 'complete'},
+            ],
+            findings: [],
+          },
+        }),
+      ).toMatchObject({status: 'error', code: 'invalid-cycle-review'});
       const before = decodeNativeCycleRuntime(JSON.parse(yield* f.fs.readFileString(f.statePath())).cycle);
       yield* f.git(['checkout', 'main']);
       yield* f.fs.writeFileString(f.path.join(f.repo, 'incoming.ts'), 'export const incoming = true;\n');
