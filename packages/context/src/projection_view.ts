@@ -18,7 +18,7 @@ import {
   CONTEXT_BRIEF_TOPIC_VERSION,
 } from './types.js';
 import {contextBriefAnswerWithSourceReadSignal} from './source_projection.js';
-import {contextBriefImpactContract, isContextBriefExactCurrentContinuation} from './memory_projection.js';
+import {isContextBriefExactCurrentContinuation} from './memory_projection.js';
 import {CONTEXT_BRIEF_PATH_BYTES, jsonStringPrefix, utf8Prefix} from './projection_text.js';
 
 type AgentViewFieldDisposition = 'agent-view' | 'audit-only' | 'represented';
@@ -381,10 +381,7 @@ function projectAgentAnswer(
     );
   }
   if (brief.mode === 'trace' || brief.mode === 'impact') {
-    const contract =
-      brief.mode === 'impact'
-        ? contextBriefImpactContract(brief.graph.cards, brief.graph.contracts)
-        : brief.graph.contracts[0];
+    const contract = brief.graph.contracts[0];
     if (contract === undefined) {
       return contextBriefAnswerWithSourceReadSignal(
         brief,

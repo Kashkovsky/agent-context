@@ -262,6 +262,47 @@ describe('Context Brief exact-anchor graph evidence', () => {
     }),
   );
 
+  effectIt.effect('keeps only edges into the top task match for impact; trace keeps both directions', () =>
+    Effect.gen(function* () {
+      // A task-only search returns edges in both directions. An outgoing call of the target is not a dependent.
+      const [target, callee, caller] = [stableId(1), stableId(2), stableId(3)];
+      const query = queryService([], () =>
+        queryResult({
+          edges: [
+            relationshipEdge('outgoing', 'calls', 'src/Validator.java', target, callee),
+            relationshipEdge('incoming', 'calls', 'src/Dialog.java', caller, target),
+            relationshipEdge('elsewhere', 'calls', 'src/Dialog.java', caller, callee),
+          ],
+          nodes: [
+            sourceNode(target, 'cleanUpBranchName', 'src/Validator.java', 'method'),
+            sourceNode(callee, 'replaceAll', 'src/Validator.java', 'method'),
+            sourceNode(caller, 'validateName', 'src/Dialog.java', 'method'),
+          ],
+          operation: 'query',
+        }),
+      );
+      const contracts = (mode: 'impact' | 'trace') =>
+        retrieveContextBriefGraphEvidence(
+          CONFIG,
+          planContextBrief({
+            budgetTokens: 1_500,
+            mode,
+            scope: {callerCwd: '/workspace/effect', kind: 'repository'},
+            task: 'What breaks if I change cleanUpBranchName?',
+          }).graph,
+        ).pipe(
+          Effect.map(evidence =>
+            EffectArray.map(evidence.contracts, contract => [contract.sourceRef, contract.targetRef]),
+          ),
+          Effect.provideService(CodeGraphQueryService, query),
+          provideTestLayer(Layer.mergeAll(BunServices.layer, TestSystemInfoLayer)),
+        );
+
+      expect(yield* contracts('impact')).toEqual([[caller, target]]);
+      expect(yield* contracts('trace')).toHaveLength(3);
+    }),
+  );
+
   effectIt.effect('keeps five exact source anchors ahead of task-matched metadata in locate mode', () =>
     Effect.gen(function* () {
       const calls: CodeGraphInspectOptions[] = [];

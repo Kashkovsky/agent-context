@@ -467,8 +467,19 @@ const retrieveReadyRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveRea
       plan,
     );
   }
-  return yield* repositoryEvidenceWithSources(result.success, status, plan, sourceEvidence);
+  return yield* repositoryEvidenceWithSources(taskQueryImpactEdges(plan, result.success), status, plan, sourceEvidence);
 });
+
+/**
+ * Impact asks what breaks when the matched target changes. A task-only search returns edges in both
+ * directions around its matches, so impact keeps only edges into the top match: its incoming dependents.
+ * Anchored impact reads are already incoming-only traversals and do not pass through here.
+ */
+function taskQueryImpactEdges(plan: ContextBriefPlanV1['graph'], result: CodeGraphQueryResult): CodeGraphQueryResult {
+  if (plan.mode !== 'impact') return result;
+  const target = result.nodes[0]?.id;
+  return {...result, edges: EffectArray.filter(result.edges, edge => edge.targetId === target)};
+}
 
 const repositoryEvidenceWithSources = Effect.fn('contextBrief.repositoryEvidenceWithSources')(function* <R = never>(
   result: CodeGraphQueryResult,
