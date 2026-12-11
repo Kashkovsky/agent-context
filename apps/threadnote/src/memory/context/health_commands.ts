@@ -388,7 +388,7 @@ export function renderContextHealth(
               ...(finding.semanticEvidence === undefined
                 ? []
                 : [
-                    `  comparison: ${finding.semanticEvidence.reason}; ${finding.semanticEvidence.classification}${finding.semanticEvidence.uncertainty.length === 0 ? '' : `; needs context: ${EffectArray.join(finding.semanticEvidence.uncertainty, ', ')}`}`,
+                    `  comparison: ${finding.semanticEvidence.reason}; ${finding.semanticEvidence.classification}; contradictionId=${finding.semanticEvidence.contradictionId}${finding.semanticEvidence.uncertainty.length === 0 ? '' : `; needs context: ${EffectArray.join(finding.semanticEvidence.uncertainty, ', ')}`}`,
                     ...EffectArray.map(
                       [finding.semanticEvidence.left, finding.semanticEvidence.right],
                       claim =>
