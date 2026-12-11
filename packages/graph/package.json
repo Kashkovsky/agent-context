@@ -86,6 +86,7 @@
     "./indexer/input/observation": "./src/indexer/input/observation.ts",
     "./indexer/input/verification": "./src/indexer/input/verification.ts",
     "./indexer/materialization": "./src/indexer/materialization.ts",
+    "./indexer/parser_extraction": "./src/indexer/parser_extraction.ts",
     "./indexer/materialization_batch": "./src/indexer/materialization_batch.ts",
     "./indexer/materialized_shard_writes": "./src/indexer/materialized_shard_writes.ts",
     "./indexer/request/gate": "./src/indexer/request/gate.ts",

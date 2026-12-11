@@ -37,6 +37,7 @@ import {
 } from '../fact/budget.js';
 import {codeGraphContentIdentity, codeGraphExtractorSetIdentityFromPackProvenance} from '../graph_identity.js';
 import {CodeGraphIndexOperationError} from './shared.js';
+import {extractParserFacts, parserInfrastructureRetry} from './parser_extraction.js';
 import {codeGraphFileProgressDimensions, emitContentProgress, type CodeGraphPendingCacheGroup} from './cache_flush.js';
 import type {CodeGraphIndexResourceGate} from './types.js';
 import type {DirectPersistentCapacityProtection, IncrementalOverlayAssessment} from './types.js';
@@ -47,7 +48,7 @@ import {relocateStructuredSchemaFacts} from '../languages/schemas/extractor.js';
 import {codeGraphDiskReservationLockPath, codeGraphDiskReservationRoot, type CodeGraphLayout} from '../layout.js';
 import {compareCodeUnits} from '../ordering.js';
 import {codeGraphScopeIdentitySuffix, type CodeGraphScopeIdentity} from '../scope/identity.js';
-import {budgetParserWorkerFacts, type CodeGraphParserPoolShape, type CodeGraphParserResult} from '../parser_worker.js';
+import {type CodeGraphParserPoolShape, type CodeGraphParserResult} from '../parser_worker.js';
 import {windowGeneralParserLanes} from '../parser_worker_capacity.js';
 import {isNativeTypeScriptSource} from '../typescript_runtime.js';
 import {
@@ -63,7 +64,7 @@ import {
   type CodeGraphStoreShape,
 } from '../store.js';
 import {inspectCodeGraphStorage} from '../storage.js';
-import {TreeSitterRuntime, type TreeSitterRuntimeShape} from '../tree_sitter/runtime.js';
+import {type TreeSitterRuntimeShape} from '../tree_sitter/runtime.js';
 import {
   CODE_GRAPH_EXTRACTOR_SET_VERSION,
   type CodeGraphEdge,
@@ -235,6 +236,7 @@ export function cacheContentBatch(options: {
   let extractionMilliseconds = 0;
   let extractionFactsBytesCompleted = 0;
   let extractionDegradedFiles = 0;
+  const retryWorkerFailure = parserInfrastructureRetry(options, () => (extractionDegradedFiles -= 1));
   let extractionSourceBytesCompleted = 0;
   let extractionWorkUnitsCompleted = 0;
   let extractionPlan = undefined as CodeGraphContentBatchContext['extractionPlan'];
@@ -636,7 +638,11 @@ export function cacheContentBatch(options: {
                 ),
               {concurrency: 'unbounded'},
             )).flat();
-            const results = groupedResults.flat();
+            const results = yield* Effect.forEach(
+              groupedResults.flat(),
+              observed => (observed.reused ? Effect.succeed(observed) : retryWorkerFailure(observed)),
+              {concurrency: parserCapacity},
+            );
             for (const observed of [...results].sort((left, right) =>
               compareCodeUnits(left.file.path, right.file.path),
             )) {
@@ -751,34 +757,6 @@ function relocateSerializedParserResult(
     result: {cacheFact, degraded: false, facts: cacheFact.facts, parseMilliseconds: 0},
     serializationMilliseconds: Math.max(0, performance.now() - serializationStartedAt),
   };
-}
-
-function extractParserFacts(
-  file: CodeGraphInventoryFile,
-  options: {
-    readonly languagePacks: CodeGraphLanguagePackRegistryShape;
-    readonly parserPool: CodeGraphParserPoolShape;
-    readonly threadnoteHome: string;
-    readonly treeSitter: TreeSitterRuntimeShape;
-  },
-  parserExtract: CodeGraphParserPoolShape['extract'] = options.parserPool.extract,
-): Effect.Effect<CodeGraphParserResult, unknown> {
-  const match = options.languagePacks.match(file.path);
-  const boundedManifestExtraction =
-    file.size <= 1_048_576 && Option.isSome(match) && match.value.pack.id === 'manifests';
-  if (file.bytes === undefined && !boundedManifestExtraction) return parserExtract(file, options.threadnoteHome);
-  return Effect.gen(function* () {
-    const startedAt = performance.now();
-    const facts = yield* options.languagePacks
-      .extractRawFile(file)
-      .pipe(Effect.provideService(TreeSitterRuntime, options.treeSitter));
-    const bounded = budgetParserWorkerFacts(file, facts);
-    return {
-      degraded: bounded.degraded,
-      facts: bounded.facts,
-      parseMilliseconds: Math.max(0, performance.now() - startedAt),
-    };
-  });
 }
 
 /** Cache generations that can satisfy inventory content admission for active parser packs. */
