@@ -571,7 +571,7 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
         expect(yield* coordinator.status).toMatchObject({providers: 0, queued: 0, quarantined: 0});
       }).pipe(TestClock.withLive),
     );
-    layerIt.effect('an attach-only read that times out keeps the provider session', () =>
+    layerIt.effect('a read that times out keeps the provider session and the restart quarantine empty', () =>
       Effect.gen(function* () {
         const f = yield* javaCoordinatorFixture();
         const coordinator = yield* f.make();
@@ -589,19 +589,22 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
             api.query('symbols', attached.observation, undefined, 1000),
           ),
         ).toMatchObject({status: 'ok'});
-        // Any other timeout still retires the session, but an expired deadline is not a provider fault: two of
-        // them leave the restart quarantine empty, so the next attach (readiness included) starts a provider.
-        let current = attached;
-        for (let retired = 1; retired <= 2; retired++) {
-          expect(yield* Effect.flip(coordinator.use(current.observation, 1000, timeout))).toMatchObject({
+        // A read past its caller's deadline was cancelled on the wire: the warm session stays and nothing counts
+        // toward the restart quarantine, so a later attach (readiness included) reuses it.
+        for (let attempt = 0; attempt < 2; attempt++)
+          expect(yield* Effect.flip(coordinator.use(attached.observation, 1000, timeout))).toMatchObject({
             code: 'timeout',
           });
-          for (let attempt = 0; attempt < 100 && f.finishes() < retired; attempt++) yield* Effect.sleep(10);
-          expect(f.finishes()).toBe(retired);
-          expect(yield* coordinator.status).toMatchObject({quarantined: 0, failures: []});
-          current = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main');
-        }
-        yield* coordinator.closeView(current.observation);
+        expect(yield* coordinator.status).toMatchObject({providers: 1, quarantined: 0, failures: []});
+        expect(f.finishes()).toBe(0);
+        const again = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main');
+        expect(again.observation.provider.generation).toBe(attached.observation.provider.generation);
+        // A timeout for any other purpose still retires the session.
+        expect(yield* Effect.flip(coordinator.use(again.observation, 1000, timeout, 'prepare'))).toMatchObject({
+          code: 'timeout',
+        });
+        for (let attempt = 0; attempt < 100 && f.finishes() === 0; attempt++) yield* Effect.sleep(10);
+        expect(f.finishes()).toBe(1);
       }).pipe(TestClock.withLive),
     );
     layerIt.effect('a client that ends its attach request keeps the provider session', () =>

@@ -103,7 +103,7 @@ const endpointFailure = (cause: string, nextAction?: string) =>
 
 const compiledRuntimeIdentity = semanticCompiledRuntimeIdentity;
 const CLIENT_DEADLINE_EXPIRED =
-  'Semantic query deadline expired before the semantic provider answered; run semantic_readiness start for this file, wait until it reports ready, then retry with a larger request.milliseconds (at most 45000)';
+  'Semantic query deadline expired before a reply; if semantic_readiness for this file is not ready, start it and wait for ready, otherwise retry with a larger request.milliseconds (at most 45000)';
 /** The coordinator deadline ends this much before the client deadline, so its reply that names the slow stage arrives. */
 const coordinatorReplyMargin = (milliseconds: number) => Math.min(500, Math.floor(milliseconds / 10));
 const MISSING_FILE =
@@ -219,10 +219,10 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
   if (resolvedFile._tag === 'Failure')
     return fail('invalid-request', 'File must identify a valid local file URI or project path');
   const filePath = resolvedFile.success;
+  if (!contained(worktreePath, projectPath) || !contained(projectPath, filePath))
+    return fail('invalid-request', 'The file and project must remain inside the selected canonical worktree');
   if (!(yield* fs.exists(filePath))) return fail('invalid-request', MISSING_FILE);
   if (
-    !contained(worktreePath, projectPath) ||
-    !contained(projectPath, filePath) ||
     filePath === projectPath ||
     (yield* fs.realPath(filePath)) !== filePath ||
     (yield* fs.stat(filePath)).type !== 'File'
@@ -636,10 +636,12 @@ export const runSemanticAgentViewWith = <ContextR = never>(
             Effect.flatMap(url => path.fromFileUrl(url)),
           )
         : path.resolve(relativeFileBase(cwd, project, parsed.project), parsed.file);
-      if (!(yield* fs.exists(file))) return fail('invalid-request', MISSING_FILE);
+      const inside =
+        (project === root || EffectString.startsWith(root + path.sep)(project)) &&
+        EffectString.startsWith(project + path.sep)(file);
+      if (inside && !(yield* fs.exists(file))) return fail('invalid-request', MISSING_FILE);
       if (
-        !(project === root || EffectString.startsWith(root + path.sep)(project)) ||
-        !EffectString.startsWith(project + path.sep)(file) ||
+        !inside ||
         EffectString.split(path.sep)(file).includes('.git') ||
         (yield* fs.realPath(project)) !== project ||
         (yield* fs.realPath(file)) !== file ||

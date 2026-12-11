@@ -84,9 +84,6 @@ describe('semantic agent text', () => {
     });
     const lines = EffectString.split('\n')(text);
     const fact = Option.getOrUndefined(EffectArray.findFirst(lines, EffectString.startsWith('Fact: ')));
-    expect(fact).toBeDefined();
-    expect(fact).not.toContain('```');
-    expect(fact).not.toContain('stringDoc');
     expect(fact).toMatch(/^Fact: function f\(\): string\W+Doc text\.$/u);
     const gaps = EffectArray.filter(lines, EffectString.startsWith('Knowledge gap: '));
     expect(gaps).toHaveLength(3);

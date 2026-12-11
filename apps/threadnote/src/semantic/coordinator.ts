@@ -903,10 +903,11 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               recordFailure(id, `setup-${error.value.component}-${error.value.reason}`);
               return yield* error.value;
             }
-            if (!(Option.isSome(error) && Schema.is(LspFault)(error.value) && error.value.code === 'timeout'))
-              recordFailure(id, 'startup');
+            // A start that outlived the caller's deadline is slow, not faulty: report the timeout, do not quarantine.
+            const timedOut = Option.isSome(error) && Schema.is(LspFault)(error.value) && error.value.code === 'timeout';
+            if (!timedOut) recordFailure(id, 'startup');
             if (hasReadCleanupUnconfirmed(created.cause)) return yield* Effect.failCause(created.cause);
-            return yield* LspFault.make({code: 'prerequisite'});
+            return yield* LspFault.make({code: timedOut && !control ? 'timeout' : 'prerequisite'});
           }
           session = created.value;
           sessions.set(id, session);
@@ -1068,8 +1069,9 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           ),
           Effect.tapError(error => {
             if (!Schema.is(LspFault)(error) || !isLspRetirementCode(error.code, purpose)) return Effect.void;
-            // An expired caller deadline retires the session but is not a provider fault for the restart quarantine.
-            if (error.code !== 'timeout') recordFailure(id, error.code, session);
+            // A read past its caller's deadline was cancelled on the wire; the warm session stays usable.
+            if (error.code === 'timeout' && purpose === undefined) return Effect.void;
+            recordFailure(id, error.code, session);
             return retire(id, session).pipe(Effect.ignore, Effect.forkIn(scope), Effect.asVoid);
           }),
           Effect.ensuring(

@@ -38,12 +38,12 @@ interface AgentQueryAttachment {
 }
 
 /** Name the slow stage and the next step: a provider that was still loading needs readiness, not a retry. */
-const semanticQueryTimeout = (answering: boolean) => ({
+const semanticQueryTimeout = (loading: boolean) => ({
   version: 1 as const,
   status: 'timeout' as const,
-  reason: answering
-    ? 'The semantic provider did not answer within the query deadline; retry with a larger request.milliseconds (at most 45000)'
-    : 'The semantic provider did not finish loading the project for this file within the query deadline; run semantic_readiness start for this file, wait until it reports ready, then retry the query',
+  reason: loading
+    ? 'The semantic provider did not finish loading the project for this file within the query deadline; run semantic_readiness start for this file, wait until it reports ready, then retry the query'
+    : 'The semantic provider did not answer within the query deadline; retry with a larger request.milliseconds (at most 45000)',
   evidence: null,
 });
 
@@ -126,7 +126,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
     request: SemanticAgentEndpointQuery,
     existing?: AgentQueryAttachment,
     queryRemaining?: Effect.Effect<number, LspFault>,
-    stage?: {answering: boolean},
+    stage?: {loading: boolean},
   ) {
     if (
       request.worktree !== worktree ||
@@ -180,6 +180,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
         reason: 'Source is outside this canonical project or uses an unsupported link',
         evidence: null,
       };
+    if (stage && !existing) stage.loading = true;
     const attached =
       existing ??
       (yield* attachDisk(
@@ -195,7 +196,7 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
             (request.language === 'rust' && request.operation === 'definition')),
       ).pipe(Effect.catchIf(Schema.is(SemanticProviderNotRunning), () => Effect.succeed(null))));
     if (attached === null) return structuredClone(semanticProviderNotRunning);
-    if (stage) stage.answering = true;
+    if (stage) stage.loading = false;
     const operationBudget = queryRemaining ?? Effect.succeed(request.milliseconds);
     const outcome = yield* coordinator.use(
       attached.observation,
@@ -353,8 +354,8 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
       }),
     query: (request: SemanticAgentEndpointQuery, existing?: AgentQueryAttachment) =>
       Effect.suspend(() => {
-        // A deadline that expires before the attach completes means the provider was still loading the project.
-        const stage = {answering: existing !== undefined || request.cursor !== undefined};
+        // A deadline that expires during the attach means the provider was still loading the project.
+        const stage = {loading: false};
         return Effect.gen(function* () {
           if (
             request.language !== 'java' ||
@@ -377,11 +378,12 @@ export const makeSemanticAgentDiskQueries = Effect.fn('semantic.agentDiskQueries
             Effect.catchIf(Schema.is(ReadDeadlineExceeded), () => Effect.succeedNone),
           );
         }).pipe(
+          // A reused-observation definition keeps its timeout fault: the context query fails as a whole.
           Effect.catchIf(
-            error => Schema.is(LspFault)(error) && error.code === 'timeout',
+            error => existing?.kind !== 'reuse-disk' && Schema.is(LspFault)(error) && error.code === 'timeout',
             () => Effect.succeedNone,
           ),
-          Effect.map(result => (result._tag === 'Some' ? result.value : semanticQueryTimeout(stage.answering))),
+          Effect.map(result => (result._tag === 'Some' ? result.value : semanticQueryTimeout(stage.loading))),
         );
       }),
     prune: store.prune,
