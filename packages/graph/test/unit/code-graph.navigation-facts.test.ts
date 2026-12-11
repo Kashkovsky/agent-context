@@ -146,6 +146,18 @@ for (const declaration of importEqualsDeclarations) {
 native(it)('retains canonical proof beside an export-only alias', async () => {
   expect((await facts(source + 'export {pure as persistFile} from "pure";')).navigationFacts?.proofs).toHaveLength(1);
 });
+const noWriteImport = 'export function f(a: number) { return g(a); }\nfunction g(x: number) { return x; }\n';
+const emptyFacts = {version: 1, omitted: false, proofs: []};
+native(it)('records empty facts for a native parse with no write import', async () => {
+  const file = await facts(noWriteImport);
+  expect(file.navigationFacts).toEqual(emptyFacts);
+  expect(file.diagnostics ?? []).toEqual([]);
+});
+it('records empty facts for a bundled parse with no write import', () => {
+  const file = extractFileFacts(proofSource(noWriteImport, 'operation.ts'));
+  expect(file.navigationFacts).toEqual(emptyFacts);
+  expect(file.diagnostics ?? []).toEqual([]);
+});
 it('retains finite TypeScript and JavaScript proofs with bundled parsing and refuses the same unsafe inputs', () => {
   const bundled = (text: string, path = 'operation.ts') => extractFileFacts(proofSource(text, path)).navigationFacts;
   expect(bundled(source)).toMatchObject(cleanProof);

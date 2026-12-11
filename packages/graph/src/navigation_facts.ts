@@ -47,7 +47,16 @@ export function createNavigationFactCollector(
       }
   }
   const imports = canonical;
-  if (!imports) return undefined;
+  if (!imports) {
+    // A file with no write import still records empty facts, so readers do not treat it as an old capability.
+    return {
+      observe() {},
+      call() {},
+      finish(): CodeGraphNavigationFacts | undefined {
+        return {version: CODE_GRAPH_NAVIGATION_FACT_VERSION, omitted: false, proofs: []};
+      },
+    };
+  }
   const bindings = new Map<string, number>();
   const invalid = new Set<string>();
   const proofs: CodeGraphNavigationProof[] = [];

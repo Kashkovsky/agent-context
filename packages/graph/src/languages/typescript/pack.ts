@@ -13,9 +13,9 @@ import {nativeTypeScriptAssetPins} from '../../typescript_native_asset_pins.js';
 import {CodeGraphLanguagePackError, type CodeGraphLanguagePack} from '../types.js';
 
 const EXTRACTOR_POLICY_VERSION =
-  'typescript-native-7.1-v6-full-utf16-finite-navigation-proofs-sync-writes-namespace-names-this-members-decorator-free-signatures';
+  'typescript-native-7.1-v6-full-utf16-finite-navigation-proofs-sync-writes-namespace-names-this-members-decorator-free-signatures-empty-navigation-facts';
 const BUNDLED_POLICY_VERSION =
-  'typescript-bundled-v5-full-utf16-finite-navigation-proofs-sync-writes-namespace-names-this-members-decorator-free-signatures';
+  'typescript-bundled-v5-full-utf16-finite-navigation-proofs-sync-writes-namespace-names-this-members-decorator-free-signatures-empty-navigation-facts';
 
 const nativeExtractor: CodeGraphLanguagePack['extractor'] = {
   extract: file =>
