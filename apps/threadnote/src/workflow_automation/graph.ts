@@ -266,6 +266,9 @@ echo "$code" > "$state/exit.tmp" && mv "$state/exit.tmp" "$state/exit"
 /** The time a requested job may take to record its process id before a retry treats it as gone. */
 const deliveredCommitJobStartMilliseconds = 30_000;
 
+/** The number of times a job refused by builder admission (exit status 75) is started again. */
+const deliveredCommitAdmissionRetries = 3;
+
 export type DeliveredCommitGraphJob =
   | {readonly state: 'started' | 'live'; readonly statusPath: string; readonly retryAfterMilliseconds: number}
   | {readonly state: 'done'; readonly statusPath: string}
@@ -301,13 +304,15 @@ export const warmWorkflowDeliveredCommitGraph = Effect.fn('workflowAutomation.wa
         Effect.orElseSucceed(() => undefined),
       );
     const live = deliveredJob({state: 'live', statusPath, retryAfterMilliseconds: workflowGraphRetryMilliseconds});
-    // Exit status 75 means builder admission gave the work to another builder of this repository: clear this job so a
-    // later retry starts a new one. Status 130 is an interrupted job.
+    // Exit status 75 means builder admission gave the work to another builder of this repository. The job's own trap
+    // removed its worktree; clear its claim so a later retry starts a new job, at most `deliveredCommitAdmissionRetries`
+    // times, because 75 also reports a demand lock that will not become available.
     const ended = Effect.fn('workflowAutomation.deliveredCommitJobEnded')(function* (exit: string) {
       if (exit === '0') return deliveredJob({state: 'done', statusPath});
-      if (exit === '75') {
-        yield* removeDeliveredCommitWorktree(repo, worktree);
-        yield* fs.remove(directory, {recursive: true, force: true});
+      const retries = Number((yield* read('admission-retries')) ?? '0');
+      if (exit === '75' && retries < deliveredCommitAdmissionRetries) {
+        yield* fs.writeFileString(path.join(directory, 'admission-retries'), String(retries + 1));
+        for (const name of ['exit', 'pid', 'requested']) yield* fs.remove(path.join(directory, name), {force: true});
         return live;
       }
       return deliveredJob({
@@ -315,7 +320,9 @@ export const warmWorkflowDeliveredCommitGraph = Effect.fn('workflowAutomation.wa
         reason:
           exit === '130'
             ? 'the background index stopped before it finished'
-            : `the background index exited with status ${exit}`,
+            : exit === '75'
+              ? 'another index of this repository held builder admission on each attempt'
+              : `the background index exited with status ${exit}`,
         statusPath,
       });
     });
