@@ -970,7 +970,7 @@ export const runDevelopmentDoctorVerification = Effect.fn('developmentInstall.ru
   }
   if (passed(initial)) return 'passed' as const;
 
-  const legacyBlockError = (unresolved: readonly number[]) =>
+  const legacyBlockError = (unresolved: readonly number[] = []) =>
     LegacyRecallWorkerBlockError.make({
       message:
         'The recall embedding worker block remains after identity-verified superseded process cleanup' +
@@ -989,7 +989,7 @@ export const runDevelopmentDoctorVerification = Effect.fn('developmentInstall.ru
   yield* repair();
   let current = yield* runDoctor();
   if (passed(current)) return 'passed' as const;
-  if (persistentBlock(current)) return yield* legacyBlockError(retiredUnresolved ?? []);
+  if (persistentBlock(current)) return yield* legacyBlockError(retiredUnresolved);
   if (!hasOnly(current, developmentDoctorHasOnlyConcurrentRecallProjectionFailures)) return yield* stillFailing;
 
   yield* repair();
@@ -997,7 +997,7 @@ export const runDevelopmentDoctorVerification = Effect.fn('developmentInstall.ru
   // Other sessions keep writing memories: background maintenance owns the rest, so wait a bounded time for it.
   for (let poll = 0; ; poll += 1) {
     if (passed(current)) return 'passed' as const;
-    if (persistentBlock(current)) return yield* legacyBlockError(retiredUnresolved ?? []);
+    if (persistentBlock(current)) return yield* legacyBlockError(retiredUnresolved);
     if (!hasOnly(current, developmentDoctorHasOnlyConcurrentRecallProjectionFailures)) return yield* stillFailing;
     if (poll === catchUpPolls) return 'catching-up' as const;
     yield* catchUpWait;
