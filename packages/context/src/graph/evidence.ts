@@ -55,8 +55,11 @@ const CONTEXT_BRIEF_GIT_TIMEOUT_WARNING =
 /** A brief skips the untracked-file scan of a checkout with more indexed files than this and says so. */
 export const CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT = 100_000;
 /** Graphs up to this many symbols keep the base brief deadline. */
-export const CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS = 1_000_000;
-/** Extra graph query time for each symbol above the base size: 5 s for each further million symbols. */
+export const CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS = 100_000;
+/**
+ * Extra graph query time for each symbol above the base size: 5 s for each further million symbols. A graph of about
+ * 930k symbols (vscode) needs about 9 s for status plus task discovery; the base size lets it earn that time.
+ */
 const CONTEXT_BRIEF_GRAPH_EXTENSION_NANOS_PER_SYMBOL = 5_000n;
 const CONTEXT_BRIEF_WORKTREE_UNVERIFIED_WARNING =
   'Uncommitted and untracked changes were not checked in this large checkout; graph results describe the indexed snapshot.';

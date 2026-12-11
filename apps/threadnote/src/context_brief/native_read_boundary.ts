@@ -714,6 +714,9 @@ const navigationRequest = Schema.Struct({
   ),
   semanticFloorAt: optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
 });
+const baseRemainingMilliseconds = optional(
+  Schema.Int.check(Schema.isBetween({minimum: 1, maximum: CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS})),
+);
 export const contextBriefNativeReadRequestSchema = Schema.Union([
   Schema.Struct({
     ...sharedRequest,
@@ -721,9 +724,7 @@ export const contextBriefNativeReadRequestSchema = Schema.Union([
     plan: graphPlan,
     counters,
     /** Status must finish within this; only a large ready graph may use `remainingMilliseconds` beyond it. */
-    baseRemainingMilliseconds: optional(
-      Schema.Int.check(Schema.isBetween({minimum: 1, maximum: CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS})),
-    ),
+    baseRemainingMilliseconds,
     semantic: optional(Schema.Struct({evidence: Evidence, target: Schema.NullOr(semanticTarget)})),
   }),
   Schema.Struct({
@@ -745,7 +746,13 @@ export const contextBriefNativeReadRequestSchema = Schema.Union([
   }),
   Schema.Struct({...sharedRequest, operation: Schema.Literal('citations'), scope, candidates, fence: optional(fence)}),
   Schema.Struct({...sharedRequest, operation: Schema.Literal('procedures'), task: text, surface: optional(shortText)}),
-  Schema.Struct({...sharedRequest, operation: Schema.Literal('navigation'), request: navigationRequest}),
+  Schema.Struct({
+    ...sharedRequest,
+    operation: Schema.Literal('navigation'),
+    request: navigationRequest,
+    /** As for a graph read: status ends here, and only a large ready graph reads beyond it. */
+    baseRemainingMilliseconds,
+  }),
 ]);
 export type ContextBriefNativeReadRequest = typeof contextBriefNativeReadRequestSchema.Type;
 
@@ -1212,9 +1219,10 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
       ? {}
       : {
           // The same executor serves the navigate lane, so take/spare/handoff and cleanup mapping are unchanged.
-          navigationEvidence: (request, deadline) =>
+          navigationEvidence: (request, deadline, baseDeadline) =>
             Effect.gen(function* () {
               const remaining = yield* requireRemaining(deadline);
+              const base = baseDeadline === undefined ? undefined : yield* requireRemaining(baseDeadline);
               const response = yield* execute(
                 {
                   protocol: 1,
@@ -1222,6 +1230,14 @@ export const withNativeContextBriefReadSources = Effect.fn('contextBrief.withNat
                   operation: 'navigation',
                   request,
                   remainingMilliseconds: remaining.remainingMilliseconds,
+                  ...(base === undefined
+                    ? {}
+                    : {
+                        baseRemainingMilliseconds: Math.min(
+                          base.remainingMilliseconds,
+                          remaining.remainingMilliseconds,
+                        ),
+                      }),
                 },
                 remaining.deadline,
               );

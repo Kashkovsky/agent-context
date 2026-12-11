@@ -62,13 +62,13 @@ const cited = {
 };
 
 describe('Context Brief shared elapsed budgets', () => {
-  it('scales the graph query deadline with symbols above one million, within the maximum', () => {
+  it('scales the graph query deadline with symbols above one hundred thousand, within the maximum', () => {
     const base = {expiresAtNanos: 5_000_000_000n};
     const maximum = {expiresAtNanos: 12_900_000_000n};
     const at = (symbols: number) => contextBriefGraphQueryDeadline(base, maximum, symbols).expiresAtNanos;
     expect(at(0)).toBe(base.expiresAtNanos);
-    expect(at(1_000_000)).toBe(base.expiresAtNanos);
-    expect(at(2_000_000)).toBe(10_000_000_000n);
+    expect(at(100_000)).toBe(base.expiresAtNanos);
+    expect(at(1_100_000)).toBe(10_000_000_000n);
     expect(at(5_000_000)).toBe(maximum.expiresAtNanos);
   });
 

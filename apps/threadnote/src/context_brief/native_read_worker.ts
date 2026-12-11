@@ -124,7 +124,8 @@ export const serveContextBriefNativeRead = Effect.fn('contextBrief.serveNativeRe
 ) {
   const deadline = yield* makeReadDeadline(request.remainingMilliseconds);
   const baseDeadline =
-    request.operation === 'graph' && request.baseRemainingMilliseconds !== undefined
+    (request.operation === 'graph' || request.operation === 'navigation') &&
+    request.baseRemainingMilliseconds !== undefined
       ? yield* makeReadDeadline(request.baseRemainingMilliseconds)
       : undefined;
   const budget = {
@@ -270,7 +271,7 @@ export const serveContextBriefNativeRead = Effect.fn('contextBrief.serveNativeRe
           ...fields,
           ok: true as const,
           operation: request.operation,
-          value: yield* readNavigationEvidenceWithMemory(request.config, request.request, deadline),
+          value: yield* readNavigationEvidenceWithMemory(request.config, request.request, deadline, baseDeadline),
         };
     }
   }).pipe(
