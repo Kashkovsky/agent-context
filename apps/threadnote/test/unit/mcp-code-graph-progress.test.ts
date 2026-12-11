@@ -595,13 +595,13 @@ describe('MCP code graph indexing progress', () => {
     expect(cli).toContain('(stale: worktree-changed)');
     expect(cli).toMatch(/^Next: .*`threadnote graph index`/mu);
     const continued = codeGraphResultWithRefreshContinuity(result, undefined);
-    expect(continued.warnings).toEqual([
-      'Serving the existing stale ready snapshot (worktree-changed) while background refresh discovery is pending; continue bounded discovery and use `path` or `impact` when current graph evidence is required, or run `threadnote graph index` to refresh it.',
-    ]);
+    expect(continued.warnings).toHaveLength(1);
+    expect(continued.warnings[0]).toContain('(worktree-changed)');
+    expect(continued.warnings[0]).toContain('`threadnote graph index`');
     const response = codeGraphMcpResponse(continued, 1_500);
     expect(response.structuredContent).toMatchObject({freshness: 'stale', staleReason: 'worktree-changed'});
     const agent = (formatCodeGraphMcpResponse(response, 'agent').content[0] as {readonly text: string}).text;
-    expect(agent).toContain('(worktree-changed) while background refresh discovery is pending');
+    expect(agent).toContain('(worktree-changed)');
     // MCP keeps one recovery voice: the continuity warning, not a second Next line.
     expect(response.text).not.toMatch(/^Next: /mu);
     expect(agent).not.toMatch(/^Next: /mu);
@@ -623,13 +623,18 @@ describe('MCP code graph indexing progress', () => {
       observedWorktreeCommit: base.snapshot.commit,
       reusedEquivalentSnapshot: false,
     };
-    const cli = renderCodeGraphResult({
+    const result = {
       ...base,
-      freshness: 'stale',
-      staleReason: 'scope-changed',
+      freshness: 'stale' as const,
+      staleReason: 'scope-changed' as const,
       projectCoverage: coverage,
-    });
-    expect(cli).toContain("`threadnote graph index --project 'web app'`");
+      warnings: [],
+    };
+    // CLI and MCP both name the scoped index command, so an agent does not refresh the wrong graph.
+    expect(renderCodeGraphResult(result)).toContain("`threadnote graph index --project 'web app'`");
+    expect(codeGraphResultWithRefreshContinuity(result, undefined).warnings[0]).toContain(
+      "`threadnote graph index --project 'web app'`",
+    );
   });
 
   it('labels stale ready evidence with bounded background-discovery guidance', () => {

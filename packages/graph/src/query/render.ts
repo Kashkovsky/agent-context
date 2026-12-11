@@ -2,6 +2,7 @@ import {Array as EffectArray} from 'effect';
 import type {CodeGraphQueryResult, CodeGraphStaleReason} from '../types.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
+import {shellQuote} from '@threadnote/platform/command';
 
 export type CodeGraphRenderTarget = 'mcp' | 'standalone';
 
@@ -17,9 +18,7 @@ export function renderCodeGraphResult(
   ];
   // MCP results carry the reason structurally; the refresh-continuity warning names the step there.
   if (target === 'standalone' && result.freshness === 'stale')
-    lines.push(
-      `Next: ${codeGraphStaleNextStep(result.staleReason, result.projectCoverage?.kind === 'project' ? result.projectCoverage.project : undefined)}`,
-    );
+    lines.push(`Next: ${codeGraphStaleNextStep(result.staleReason, codeGraphScopedProject(result))}`);
   if (result.projectCoverage) {
     const coverage = result.projectCoverage;
     lines.push(
@@ -70,17 +69,19 @@ export function renderCodeGraphResult(
 }
 
 /** A stale result may rank unrelated symbols; name the step that makes the snapshot current evidence again. */
-export function codeGraphStaleNextStep(reason: CodeGraphStaleReason | undefined, project?: string): string {
+function codeGraphStaleNextStep(reason: CodeGraphStaleReason | undefined, project?: string): string {
   return `${staleCause(reason)}; results can be incomplete or unrelated. Run \`${codeGraphIndexCommand(project)}\` in the worktree of this repository to refresh it, then repeat the query.`;
+}
+
+/** The project a scoped result was read from; a full-repository result has no graph scope. */
+export function codeGraphScopedProject(result: CodeGraphQueryResult): string | undefined {
+  return result.projectCoverage?.kind === 'project' ? result.projectCoverage.project : undefined;
 }
 
 /** The index command for the same selection; a project-scoped result refreshes only that project. */
 export function codeGraphIndexCommand(project?: string): string {
   if (project === undefined) return 'threadnote graph index';
-  const quoted = /^[\w./@-]+$/u.test(project)
-    ? project
-    : `'${Effect.pipe(project, EffectString.replaceAll("'", "'\\''"))}'`;
-  return `threadnote graph index --project ${quoted}`;
+  return `threadnote graph index --project ${shellQuote(project)}`;
 }
 
 function staleCause(reason: CodeGraphStaleReason | undefined): string {

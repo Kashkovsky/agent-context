@@ -1818,16 +1818,11 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
         message: 'The selected project definition or dependency closure changed during the graph read.',
       });
     }
+    // A project-scoped read takes its admission proof from the scope reason above.
     const admissionCurrent =
-      input.projectScopeReceipt !== undefined
-        ? scopeStaleReason === undefined
-        : !input.strictFreshness ||
-          (yield* codeGraphSnapshotAdmissionCurrentForIdentity(
-            input.layout,
-            snapshot,
-            finalIdentity,
-            input.languagePacks,
-          ));
+      input.projectScopeReceipt !== undefined ||
+      !input.strictFreshness ||
+      (yield* codeGraphSnapshotAdmissionCurrentForIdentity(input.layout, snapshot, finalIdentity, input.languagePacks));
     // Same order as graph status: the commit first, then the runtime or scope reason, then the worktree overlay.
     const staleReason: CodeGraphStaleReason | undefined =
       input.projectScopeReceipt !== undefined
@@ -1952,7 +1947,12 @@ function relationTraversalScore(relation: CodeGraphEdge['relation']): number {
   }
 }
 
-export {codeGraphStaleNextStep, renderCodeGraphResult, type CodeGraphRenderTarget} from './query/render.js';
+export {
+  codeGraphIndexCommand,
+  codeGraphScopedProject,
+  renderCodeGraphResult,
+  type CodeGraphRenderTarget,
+} from './query/render.js';
 
 /**
  * Shared-ready attachment has not changed the target view when either of

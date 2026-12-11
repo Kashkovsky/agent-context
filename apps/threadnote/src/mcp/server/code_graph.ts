@@ -8,6 +8,8 @@ import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {Clock, Effect, Option, Path, Schema} from 'effect';
 import {EffectMcpServerAdapter, McpInput} from '../../effect/ai/mcp.js';
 import {
+  codeGraphIndexCommand,
+  codeGraphScopedProject,
   CodeGraphQueryService,
   renderCodeGraphResult,
   type CodeGraphQueryTelemetryObserver,
@@ -1589,14 +1591,17 @@ export function codeGraphResultWithRefreshContinuity(
   refresh?: CodeGraphRefreshContinuity,
 ): CodeGraphQueryResult {
   if (result.freshness !== 'stale') return result;
-  const warning = codeGraphRefreshContinuityWarning(refreshStatus, refresh, result.staleReason);
+  const warning = codeGraphRefreshContinuityWarning(refreshStatus, refresh, {
+    reason: result.staleReason,
+    project: codeGraphScopedProject(result),
+  });
   return result.warnings.includes(warning) ? result : {...result, warnings: [...result.warnings, warning]};
 }
 
 export function codeGraphRefreshContinuityWarning(
   refreshStatus: CodeGraphRefreshStatus | undefined,
   refresh?: CodeGraphRefreshContinuity,
-  staleReason?: CodeGraphStaleReason,
+  stale?: {readonly reason?: CodeGraphStaleReason; readonly project?: string},
 ): string {
   const warning =
     refreshStatus?.state === 'deferred'
@@ -1610,7 +1615,7 @@ export function codeGraphRefreshContinuityWarning(
             ? 'Serving the existing stale ready snapshot while refresh continues in the background.'
             : refreshStatus?.state === 'indexing'
               ? 'Serving the existing stale ready snapshot while code graph refresh continues in the background.'
-              : `Serving the existing stale ready snapshot${staleReason === undefined ? '' : ` (${staleReason})`} while background refresh discovery is pending; continue bounded discovery and use \`path\` or \`impact\` when current graph evidence is required, or run \`threadnote graph index\` to refresh it.`;
+              : `Serving the existing stale ready snapshot${stale?.reason === undefined ? '' : ` (${stale.reason})`} while background refresh discovery is pending; continue bounded discovery and use \`path\` or \`impact\` when current graph evidence is required, or run \`${codeGraphIndexCommand(stale?.project)}\` to refresh it.`;
   return compactMcpText(warning, 320);
 }
 

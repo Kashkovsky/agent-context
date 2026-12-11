@@ -389,7 +389,6 @@ describe('query runtime probe policy', () => {
         },
       });
       expect(dirty.freshness).toBe('stale');
-      // The result names why it is stale, so the text can give the step that refreshes it.
       expect(dirty.staleReason).toBe('worktree-changed');
       yield* fixture.git(['checkout', '--', 'source.ts']);
       const changedIdentity = yield* fixture
