@@ -1,6 +1,11 @@
 import {Array as EffectArray, Effect, FileSystem, Option, Path} from 'effect';
 import * as EffectString from 'effect/String';
-import {ReadDeadlineExceeded, readDeadlineRemaining, type ReadDeadline} from '@threadnote/platform/read_deadline';
+import {
+  ReadDeadlineExceeded,
+  readDeadlineRemaining,
+  withinReadDeadline,
+  type ReadDeadline,
+} from '@threadnote/platform/read_deadline';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
 import {CodeGraphStore} from '@threadnote/graph/store';
 import {
@@ -17,7 +22,7 @@ import type {
   RepositoryIdentity,
 } from '@threadnote/graph/types';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
-import {CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT} from '../graph/evidence.js';
+import {CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT, contextBriefGraphQueryDeadline} from '../graph/evidence.js';
 import type {ContextBriefNavigationMemoryProjects} from '../memory-evidence.js';
 import type {ContextBriefMemoryRetrievalV1, ContextBriefScopeV1} from '../types.js';
 import {navigationRelativePath, type NavigationEffectsLocator} from './continuation.js';
@@ -103,28 +108,48 @@ function replyIdentity(identity: RepositoryIdentity): RepositoryIdentity {
 /**
  * Read the structural navigation evidence from the shared READY graph snapshot only. It never indexes, refreshes,
  * requests maintenance or extends the caller's deadline. The native worker and the in-process fallback both call it.
+ *
+ * The brief's size-scaled policy applies: status must finish before `baseDeadline`, and the read of a ready graph then
+ * ends at `contextBriefGraphQueryDeadline`, never later than `deadline`.
  */
 export const readNavigationEvidence = Effect.fn('navigation.readEvidence')(function* (
   config: RuntimeConfig,
   request: NavigationReadRequestV1,
   deadline: ReadDeadline,
+  baseDeadline: ReadDeadline,
 ) {
-  if ((yield* readDeadlineRemaining(deadline)) <= 0) return yield* ReadDeadlineExceeded.make({});
+  if ((yield* readDeadlineRemaining(baseDeadline)) <= 0) return yield* ReadDeadlineExceeded.make({});
   const query = yield* CodeGraphQueryService;
   const scopeOptions = {project: request.scope.project, manifestPath: config.manifestPath};
-  // As for the brief: above the file limit, skip the worktree scan; the status is then deferred, never current.
-  let status: CodeGraphStatus = yield* query.status(config.agentContextHome, request.scope.callerCwd, {
-    ...scopeOptions,
-    requestMaintenance: false,
-    worktreeObservationFileLimit: CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT,
-  });
-  if (status.readySnapshot === undefined)
-    status = yield* query.attachSharedReadySnapshot(config.agentContextHome, status.identity, status, {
-      allowBorrowedStale: false,
+  const readStatus = Effect.gen(function* () {
+    // As for the brief: above the file limit, skip the worktree scan; the status is then deferred, never current.
+    const observed: CodeGraphStatus = yield* query.status(config.agentContextHome, request.scope.callerCwd, {
+      ...scopeOptions,
       requestMaintenance: false,
+      worktreeObservationFileLimit: CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT,
     });
+    return observed.readySnapshot !== undefined
+      ? observed
+      : yield* query.attachSharedReadySnapshot(config.agentContextHome, observed.identity, observed, {
+          allowBorrowedStale: false,
+          requestMaintenance: false,
+        });
+  });
+  const status = yield* withinReadDeadline(baseDeadline, readStatus);
   const ready = status.readySnapshot;
   if (ready === undefined) return unavailable('navigation-graph-ready-snapshot-missing');
+  const graphDeadline = contextBriefGraphQueryDeadline(baseDeadline, deadline, ready.symbolCount);
+  return yield* withinReadDeadline(graphDeadline, readReady(config, request, graphDeadline, status, ready));
+});
+
+/** Lease the ready snapshot and read it. The caller bounds the whole read by its graph deadline. */
+const readReady = Effect.fn('navigation.readReady')(function* (
+  config: RuntimeConfig,
+  request: NavigationReadRequestV1,
+  deadline: ReadDeadline,
+  status: CodeGraphStatus,
+  ready: NonNullable<CodeGraphStatus['readySnapshot']>,
+) {
   const store = yield* CodeGraphStore;
   const remaining = yield* readDeadlineRemaining(deadline);
   if (remaining <= 0) return yield* ReadDeadlineExceeded.make({});

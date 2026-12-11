@@ -1,11 +1,14 @@
 import {describe, expect, it} from '@effect/vitest';
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Effect, Fiber} from 'effect';
+import {Array as EffectArray, Effect, Fiber, Schema} from 'effect';
 import * as EffectString from 'effect/String';
 import {TestClock} from 'effect/testing';
 import type {RepositoryIdentity} from '@threadnote/graph/types';
 import {createMemoryCodeCitation} from '@threadnote/memory/code/citation';
-import {readDeadlineRemaining} from '@threadnote/platform/read_deadline';
+import {CodeGraphQueryService} from '@threadnote/graph/query';
+import {CodeGraphStore} from '@threadnote/graph/store';
+import type {CodeGraphStatus} from '@threadnote/graph/types';
+import {makeReadDeadline, ReadDeadlineExceeded, readDeadlineRemaining} from '@threadnote/platform/read_deadline';
 import {assembleNavigationAnswer} from '../../src/navigation/assemble.js';
 import {
   decodeNavigationContinuation,
@@ -20,11 +23,13 @@ import {
 import type {NavigationInput, NavigationScope} from '../../src/navigation/model.js';
 import {
   admitNavigationRead,
+  readNavigationEvidence,
   type NavigationReadEvidenceV1,
   type NavigationReadRequestV1,
 } from '../../src/navigation/read.js';
 import {parseContextBriefNavigationRequestV1} from '../../src/navigation/request.js';
 import type {NavigationSemanticRequestV1} from '../../src/navigation/semantic.js';
+import {citationPlatformLayer} from '../helpers/citation-platform.js';
 import {parseContextBriefRequestV1, type ContextBriefMemoryCandidateV1} from '../../src/types.js';
 
 const ENTRY = 'cgs_00000000000000000000000000000001';
@@ -367,6 +372,58 @@ describe('navigate lane', () => {
     }),
   );
 
+  effectIt.effect('names one next step on every unavailable answer, in structured output and text', () =>
+    Effect.gen(function* () {
+      const unavailable = (gap: string) =>
+        compileContextBriefNavigationWith(
+          deps({navigationEvidence: () => Effect.succeed({status: 'unavailable', gaps: [gap]} as const)}),
+          request(),
+        );
+      const missing = yield* unavailable('navigation-graph-ready-snapshot-missing');
+      expect(missing.structuredContent.nextStep?.action).toBe('graph-status');
+      expect(missing.text).toContain(`next: ${missing.structuredContent.nextStep?.instruction}`);
+      const tooSmall = yield* unavailable('navigation-budget-too-small');
+      expect(tooSmall.structuredContent.nextStep?.action).toBe('raise-budget');
+      const fiber = yield* compileContextBriefNavigationWith(
+        deps({navigationEvidence: () => Effect.never}),
+        request(),
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust('15 seconds');
+      const exhausted = yield* Fiber.join(fiber);
+      expect(exhausted.structuredContent).toMatchObject({
+        outcome: 'unavailable',
+        gaps: ['navigation-read-deadline-exhausted'],
+        nextStep: {action: 'locate'},
+      });
+      expect(exhausted.text).toContain('next: ');
+      // An answer carries no next step.
+      const answered = yield* compileContextBriefNavigationWith(deps(), request());
+      expect(answered.structuredContent.nextStep).toBeUndefined();
+      expect(answered.text).not.toContain('next: ');
+    }),
+  );
+
+  effectIt.effect('gives the read the brief base deadline for status and the brief maximum as its hard cap', () =>
+    Effect.gen(function* () {
+      const seen: number[] = [];
+      const projected = yield* compileContextBriefNavigationWith(
+        deps({
+          navigationEvidence: (_request, deadline, baseDeadline) =>
+            Effect.gen(function* () {
+              seen.push(yield* readDeadlineRemaining(baseDeadline), yield* readDeadlineRemaining(deadline));
+              // A large graph's discovery may run past the 5 s base deadline.
+              yield* TestClock.adjust('8 seconds');
+              return evidence();
+            }),
+        }),
+        request(),
+      );
+      expect(seen).toEqual([5000, 15_000]);
+      expect(projected.structuredContent.outcome).not.toBe('unavailable');
+      expect(projected.structuredContent.gaps).not.toContain('navigation-read-deadline-exhausted');
+    }),
+  );
+
   effectIt.effect('keeps the structural answer when the semantic step drops structural evidence', () =>
     Effect.gen(function* () {
       const projected = yield* compileContextBriefNavigationWith(
@@ -517,6 +574,74 @@ describe('navigate lane', () => {
       });
       const compact = yield* compileContextBriefNavigationWith(deps(), request({detail: 'compact'}));
       expect(compact.structuredContent.navigation).toBeDefined();
+    }),
+  );
+});
+
+describe('navigate read deadline', () => {
+  /** Status answers at once; the lease waits 7 s and then fails, so only a read still running at 7 s answers. */
+  const read = (statusMilliseconds: number, symbolCount: number) =>
+    Effect.gen(function* () {
+      const status: CodeGraphStatus = {
+        databasePath: '/fixture/graph.sqlite',
+        freshness: 'current',
+        identity,
+        languagePacks: [],
+        readySnapshot: {
+          commit: identity.headCommit,
+          dirty: false,
+          edgeCount: 0,
+          extractorSet: 'fixture',
+          fileCount: 1,
+          id: 'snapshot-id',
+          repositoryId: REPOSITORY,
+          state: 'ready',
+          symbolCount,
+          worktreeId: 'worktree-id',
+        },
+        stale: false,
+      };
+      const query = CodeGraphQueryService.of({
+        attachSharedReadySnapshot: () => Effect.die('No attach'),
+        inspect: () => Effect.die('No inspect'),
+        purge: () => Effect.die('No purge'),
+        status: () => Effect.sleep(statusMilliseconds).pipe(Effect.as(status)),
+        statusForIdentity: () => Effect.die('No status'),
+        statusForPublishedIdentity: () => Effect.die('No status'),
+      });
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The read calls only the two lease methods.
+      const store = {
+        acquireSnapshotLease: () => Effect.sleep('7 seconds').pipe(Effect.andThen(Effect.fail('busy'))),
+        releaseSnapshotLease: () => Effect.void,
+      } as unknown as CodeGraphStore['Service'];
+      const baseDeadline = yield* makeReadDeadline(5000);
+      const deadline = yield* makeReadDeadline(15_000);
+      const program = readNavigationEvidence(
+        {account: 'local', agentContextHome: '/home', agentId: 'fixture', manifestPath: '/m.yaml', user: 'fixture'},
+        {scope: {kind: 'repository', callerCwd: '/fixture'}, task: 'task', codeRefs: [], maximumEstimatedTokens: 1250},
+        deadline,
+        baseDeadline,
+      ).pipe(Effect.provideService(CodeGraphQueryService, query), Effect.provideService(CodeGraphStore, store));
+      // oxlint-disable-next-line effecttsgo/strict-effect-provide -- One-shot test read; no case reaches these services.
+      const fiber = yield* program.pipe(Effect.provide(citationPlatformLayer), Effect.result, Effect.forkChild);
+      yield* TestClock.adjust('16 seconds');
+      return yield* Fiber.join(fiber);
+    });
+  const exceeded = (result: Effect.Success<ReturnType<typeof read>>) =>
+    result._tag === 'Failure' && Schema.is(ReadDeadlineExceeded)(result.failure);
+
+  effectIt.effect('gives a large ready graph the brief size-scaled deadline after the base deadline', () =>
+    Effect.gen(function* () {
+      // About 930k symbols (vscode) earn about 9.2 s: the read is still running when the lease answers at 7 s.
+      const large = yield* read(0, 930_720);
+      expect(large._tag === 'Success' && large.success).toEqual({
+        status: 'unavailable',
+        gaps: ['navigation-graph-snapshot-lease-unavailable'],
+      });
+      // A small graph keeps the base deadline.
+      expect(exceeded(yield* read(0, 90_000))).toBe(true);
+      // Status must finish before the base deadline, whatever the graph size.
+      expect(exceeded(yield* read(5100, 930_720))).toBe(true);
     }),
   );
 });

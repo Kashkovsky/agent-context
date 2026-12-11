@@ -54,8 +54,11 @@ const CONTEXT_BRIEF_GIT_TIMEOUT_WARNING =
 
 /** A brief skips the untracked-file scan of a checkout with more indexed files than this and says so. */
 export const CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT = 100_000;
-/** Graphs up to this many symbols keep the base brief deadline. */
-export const CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS = 1_000_000;
+/**
+ * Graphs up to this many symbols keep the base brief deadline. A graph of about 930k symbols needs about 9 s for status
+ * plus task discovery, so scaling starts well below that size.
+ */
+export const CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS = 100_000;
 /** Extra graph query time for each symbol above the base size: 5 s for each further million symbols. */
 const CONTEXT_BRIEF_GRAPH_EXTENSION_NANOS_PER_SYMBOL = 5_000n;
 const CONTEXT_BRIEF_WORKTREE_UNVERIFIED_WARNING =
@@ -85,12 +88,13 @@ class ContextBriefGraphBudgetExhausted extends Schema.TaggedError<
 export interface ContextBriefGraphReadBudget {
   remaining: number;
   primaryRemaining: number;
-  readonly deadline?: ReadDeadline;
+  /** The compiler ends it at the shared deadline after the first read: only that read earns size-scaled time. */
+  deadline?: ReadDeadline;
   /**
    * Repository status must finish before this deadline. A larger ready graph then gets a query deadline scaled by its
    * symbol count, never later than `deadline`. Without it, `deadline` bounds every phase.
    */
-  readonly baseDeadline?: ReadDeadline;
+  baseDeadline?: ReadDeadline;
   /** Sticky: a repository read finished its status and attach phase before any deadline expiry. */
   statusObserved?: boolean;
   /** Sticky: the finished status phase found a ready snapshot, so a later expiry still has a known scope. */

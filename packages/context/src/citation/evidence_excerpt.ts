@@ -77,7 +77,11 @@ export function citationSourceExcerpt(
   };
 }
 
-/** Membership is proved by leased snapshot facts, independently of citation-authored hashes. */
+/**
+ * Membership is proved by leased snapshot facts, independently of citation-authored hashes. The signature hash is
+ * not compared: matching file bytes and span already fix the cited text, and the signature is display text that an
+ * extractor policy change can rewrite.
+ */
 export function historicalSnapshotCitationMatches(
   citation: MemoryCodeCitationV1,
   evidence: CodeGraphEffectiveSnapshotCitationEvidence,
@@ -105,14 +109,12 @@ export function historicalSnapshotCitationMatches(
     symbol.span.line === target.span.line &&
     symbol.span.column === target.span.column &&
     symbol.span.endLine === target.span.endLine &&
-    symbol.span.endColumn === target.span.endColumn &&
-    (target.signatureHash === undefined ||
-      (symbol.signature !== undefined && sha256HexSync(symbol.signature) === target.signatureHash.value))
+    symbol.span.endColumn === target.span.endColumn
   );
 }
 
 /**
- * Outcome of the independent byte re-check. `extraction-unavailable` means the signature could not be re-derived here
+ * Outcome of the independent byte re-check. `extraction-unavailable` means the symbol could not be re-extracted here
  * (no parser session, or a degraded extraction); it is never reported as a match.
  */
 export type HistoricalCitationBytesCheckV1 = 'verified' | 'mismatch' | 'extraction-unavailable';
@@ -158,6 +160,9 @@ export const checkHistoricalCitationBytes = Effect.fn('contextHealth.checkHistor
   const fragment = createCodeGraphSourceSpanCanonicalizer(source).fragment(target.span);
   if (!fragment.ok || fragment.fragment.sha256 !== target.fragmentHash.value) return 'mismatch' as const;
   if (target.signatureHash === undefined) return 'verified' as const;
+  // A citation with a signature also proves symbol identity by re-extraction. The signature text itself is not
+  // compared: the file and fragment hashes already fix the cited bytes, and an extractor policy change can rewrite
+  // the display signature (for example, decorators and annotations removed from it) without a source change.
   const facts = yield* extractHistoricalCitationFacts(
     {
       blobId: '',
@@ -183,9 +188,7 @@ export const checkHistoricalCitationBytes = Effect.fn('contextHealth.checkHistor
       symbol.span.line === target.span.line &&
       symbol.span.column === target.span.column &&
       symbol.span.endLine === target.span.endLine &&
-      symbol.span.endColumn === target.span.endColumn &&
-      symbol.signature !== undefined &&
-      sha256HexSync(symbol.signature) === target.signatureHash!.value,
+      symbol.span.endColumn === target.span.endColumn,
   );
   return matches.length === 1 ? ('verified' as const) : ('mismatch' as const);
 });

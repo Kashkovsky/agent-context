@@ -3,6 +3,7 @@ import {Option} from 'effect';
 import type {Node} from 'web-tree-sitter';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {
+  declarationModifierText,
   extractTreeSitterFacts,
   TREE_SITTER_EXTRACTOR_POLICY_VERSION,
   type TreeSitterLanguageDefinition,
@@ -54,8 +55,10 @@ const definition: TreeSitterLanguageDefinition = {
     }
     return 'function';
   },
-  exported: node =>
-    /\b(?:open|package|public)\b/.test(header(node)) || !/\bprivate\b|\bfileprivate\b/.test(header(node)),
+  exported: node => {
+    const modifiers = declarationModifierText(node);
+    return /\b(?:open|package|public)\b/.test(modifiers) || !/\bprivate\b|\bfileprivate\b/.test(modifiers);
+  },
   id: 'swift',
   importFromNode: node => parseSwiftImport(node.text),
   lookupKeysForSymbol: input => swiftKeys(input.qualifiedName, input.metadata, input.arity),
@@ -90,7 +93,7 @@ const definition: TreeSitterLanguageDefinition = {
 };
 
 const extractorVersion = sha256HexSync(
-  `tree-sitter-swift-v1\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${SWIFT_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
+  `tree-sitter-swift-v2-modifier-visibility\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${SWIFT_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
 );
 
 export const codeGraphLanguagePack: CodeGraphLanguagePack = {
@@ -145,9 +148,4 @@ function callTarget(node: Node): string {
       // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The native split limit truncates results; Effect String split has no limit parameter.
     ) ?? Effect.pipe(node.text.split('(', 1)[0], EffectString.trim)
   );
-}
-
-function header(node: Node): string {
-  // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The native split limit truncates results; Effect String split has no limit parameter.
-  return node.text.split(/[{\n]/, 1)[0] ?? '';
 }

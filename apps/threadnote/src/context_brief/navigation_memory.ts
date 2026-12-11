@@ -40,8 +40,9 @@ export const readNavigationEvidenceWithMemory = Effect.fn('navigation.readEviden
   config: RuntimeConfig,
   request: NavigationReadRequestV1,
   deadline: ReadDeadline,
+  baseDeadline: ReadDeadline,
 ) {
-  const evidence = yield* readNavigationEvidence(config, request, deadline);
+  const evidence = yield* readNavigationEvidence(config, request, deadline, baseDeadline);
   if (evidence.status !== 'ok') return evidence;
   const semanticReadiness = yield* navigationSemanticReadiness(
     config,

@@ -10,7 +10,7 @@ import {
   withinReadDeadline,
   type ReadDeadline,
 } from '@threadnote/platform/read_deadline';
-import {CONTEXT_BRIEF_READ_MILLISECONDS} from '../compiler.js';
+import {CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS, CONTEXT_BRIEF_READ_MILLISECONDS} from '../compiler.js';
 import {renderProjectionChannels} from '../projector/selection.js';
 import {assembleNavigationAnswer} from './assemble.js';
 import {
@@ -38,11 +38,14 @@ export const NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS =
 export interface NavigationLaneDependencies<NavigationR = never, SemanticR = never> {
   /**
    * The structural read. A deadline failure becomes a gap here; the application maps its other recoverable read
-   * failures to an unavailable result, so the lane keeps a truthful answer.
+   * failures to an unavailable result, so the lane keeps a truthful answer. As for a brief graph read, status must
+   * finish before `baseDeadline`; only a large ready graph then reads until a size-scaled deadline, never later than
+   * `deadline`.
    */
   readonly navigationEvidence: (
     request: NavigationReadRequestV1,
     deadline: ReadDeadline,
+    baseDeadline: ReadDeadline,
   ) => Effect.Effect<NavigationReadResultV1, unknown, NavigationR>;
   /** Optional; absent means a structural-only answer. Implemented by the application. */
   readonly navigationSemantic?: NavigationSemanticDependency<SemanticR>;
@@ -74,7 +77,30 @@ export interface ContextBriefNavigationV1 {
   };
   /** Opaque, stateless and untrusted when it comes back; see `continuation` in the request. */
   readonly continuation?: string;
+  /** Only on an `unavailable` outcome: the one step that can still answer the task. */
+  readonly nextStep?: NavigationNextStep;
 }
+
+export interface NavigationNextStep {
+  readonly action: 'graph-status' | 'locate' | 'raise-budget';
+  readonly instruction: string;
+}
+
+/** No ready graph snapshot: navigation and locate both need one, so the graph state comes first. */
+const GRAPH_STATUS_NEXT_STEP: NavigationNextStep = {
+  action: 'graph-status',
+  instruction: 'Run `threadnote graph status` for this checkout, then retry when a snapshot is ready.',
+};
+/** The answer exists but cannot fit: a larger budget, not another mode, returns it. */
+const BUDGET_NEXT_STEP: NavigationNextStep = {
+  action: 'raise-budget',
+  instruction: 'Retry with a larger budgetTokens.',
+};
+/** Every other unavailable answer: locate does not need the navigation read, so it can still find the code. */
+const LOCATE_NEXT_STEP: NavigationNextStep = {
+  action: 'locate',
+  instruction: 'Retry with mode=locate and the same task.',
+};
 
 export interface ProjectedContextBriefNavigationV1 {
   readonly maximumBytes: number;
@@ -95,6 +121,8 @@ export const compileContextBriefNavigationWith = Effect.fn('contextBrief.navigat
   const request = parseContextBriefNavigationRequestV1(input);
   const startedAt = yield* Clock.currentTimeMillis;
   const readDeadline = yield* makeReadDeadline(CONTEXT_BRIEF_READ_MILLISECONDS);
+  // As in a brief: only a large ready graph earns time after the base deadline, up to the brief maximum.
+  const maximumDeadline = yield* makeReadDeadline(CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS);
   // The read deadline started with the request, so the semantic step ends 1500 ms after the start.
   const semanticDeadline: ReadDeadline = Object.freeze({
     expiresAtNanos:
@@ -120,8 +148,8 @@ export const compileContextBriefNavigationWith = Effect.fn('contextBrief.navigat
       : {followUp: continuation.locators}),
   };
   const evidence = yield* withinReadDeadline(
-    readDeadline,
-    Effect.suspend(() => dependencies.navigationEvidence(readRequest, readDeadline)),
+    maximumDeadline,
+    Effect.suspend(() => dependencies.navigationEvidence(readRequest, maximumDeadline, readDeadline)),
   ).pipe(
     Effect.catchIf(Schema.is(ReadDeadlineExceeded), () =>
       Effect.succeed<NavigationReadResultV1>({status: 'unavailable', gaps: ['navigation-read-deadline-exhausted']}),
@@ -261,15 +289,25 @@ function finish(
   navigationText?: string,
 ): ProjectedContextBriefNavigationV1 {
   const followUp = parts.followUp === undefined ? undefined : renderFollowUp(parts.followUp);
+  const outcome =
+    followUp !== undefined ? 'follow-up' : parts.navigation === undefined ? 'unavailable' : parts.navigation.outcome;
   const value: ContextBriefNavigationV1 = {
     type: CONTEXT_BRIEF_NAVIGATION_TYPE,
     version: 1,
-    outcome:
-      followUp !== undefined ? 'follow-up' : parts.navigation === undefined ? 'unavailable' : parts.navigation.outcome,
+    outcome,
     gaps: [...new Set(parts.gaps)].sort(),
     ...(parts.navigation === undefined ? {} : {navigation: parts.navigation}),
     ...(followUp === undefined ? {} : {followUp}),
     ...(parts.continuation === undefined ? {} : {continuation: parts.continuation}),
+    ...(outcome === 'unavailable'
+      ? {
+          nextStep: parts.gaps.includes('navigation-graph-ready-snapshot-missing')
+            ? GRAPH_STATUS_NEXT_STEP
+            : parts.gaps.includes('navigation-budget-too-small')
+              ? BUDGET_NEXT_STEP
+              : LOCATE_NEXT_STEP,
+        }
+      : {}),
   };
   return {
     maximumBytes: request.budgetTokens * AGENT_RESPONSE_ESTIMATED_BYTES_PER_TOKEN,
@@ -309,5 +347,6 @@ function renderText(value: ContextBriefNavigationV1, navigationText: string | un
       );
   }
   if (value.continuation !== undefined) lines.push(`continuation: ${value.continuation}`);
+  if (value.nextStep !== undefined) lines.push(`next: ${value.nextStep.instruction}`);
   return EffectArray.join(lines, '\n');
 }
