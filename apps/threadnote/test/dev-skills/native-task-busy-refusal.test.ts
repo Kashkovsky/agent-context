@@ -3,6 +3,7 @@ import {it as effectIt} from '@effect/vitest';
 import {CodeGraphQueryService} from '@threadnote/graph/query';
 import {describe, expect, it, vi} from 'vitest';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
+import {decodeNativeTaskActionRef} from '@threadnote/workflow-automations/task';
 import {CommandExecutor} from '@threadnote/platform/command';
 import {busyTaskRefusal, jobResumeHint, withBusyRetry} from '../../src/workflow_automation/busy_refusal.js';
 import {CurrentNativeJobAutoLaunch} from '../../src/workflow_automation/native_jobs.js';
@@ -179,5 +180,84 @@ describe('busy finish', () => {
       expect(object(resumed)).toMatchObject({status: 'pending', stage: 'prepare'});
       yield* Fiber.join(holder);
     }).pipe(run),
+  );
+});
+
+describe('finish guidance and contention', () => {
+  effectIt.effect('names the proposal fields and the exact acceptance criteria when finish has no proposal', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture(['one'], 'local');
+      yield* completeLocalPhase(f, 'one');
+      const refused = yield* runNativeTaskAction(f.config, {
+        command: 'finish',
+        runId: 'native-run',
+        callerCwd: f.repo,
+      }).pipe(Effect.flip);
+      if (!Schema.is(WorkflowAutomationError)(refused)) throw new Error('Expected a workflow refusal.');
+      expect(refused).toMatchObject({
+        code: 'invalid-request',
+        next: {
+          tool: 'workflow_task_finish',
+          arguments: {
+            runId: 'native-run',
+            callerCwd: f.repo,
+            proposal: {
+              phaseEvidence: [{id: 'one', acceptance: [{criterion: 'one works', evidence: '<evidence>'}]}],
+              decisions: [{id: 'delivery'}],
+            },
+          },
+        },
+      });
+      expect(refused.message).toContain('Phase one acceptance criteria');
+      expect(refused.message).toContain('"one works"');
+      expect(refused.message).toContain('architectureVerification');
+    }).pipe(run),
+  );
+
+  effectIt.effect(
+    'resumes a preparation that only contention blocked, and keeps other blocks for explicit resume',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture(['one'], 'local');
+        yield* completeLocalPhase(f, 'one');
+        const finish = (prepareRef?: string) =>
+          runNativeTaskAction(f.config, {
+            command: 'finish',
+            runId: 'native-run',
+            callerCwd: f.repo,
+            ...(prepareRef === undefined ? {proposal} : {prepareRef}),
+          }).pipe(Effect.provideService(CurrentNativeJobAutoLaunch, false), Effect.map(object));
+        const prepared = yield* finish();
+        const prepareRef = String(prepared.prepareRef);
+        const jobId = decodeNativeTaskActionRef(prepareRef)?.jobId;
+        if (!jobId) throw new Error('Expected the closeout prepare job.');
+        const file = f.path.join(f.home, 'workflow-automations', 'native-v1', 'jobs', 'native-run', jobId + '.json');
+        const block = (code: string, stopRequested = false) =>
+          Effect.gen(function* () {
+            const job = object(JSON.parse(yield* f.fs.readFileString(file)));
+            yield* f.fs.writeFileString(
+              file,
+              JSON.stringify({...job, status: 'blocked-with-progress', code, stopRequested}) + '\n',
+            );
+          });
+        yield* block('memory-busy');
+        expect(yield* finish(prepareRef)).toMatchObject({
+          status: 'pending',
+          stage: 'prepare',
+          prepareRef,
+          job: {status: 'accepted'},
+          retryAfterMilliseconds: 5_000,
+          next: {tool: 'workflow_task_finish', arguments: {runId: 'native-run', callerCwd: f.repo, prepareRef}},
+        });
+        // A block for a real error, or a stop request, waits for an explicit resume.
+        yield* block('job-source-drift');
+        expect(yield* finish(prepareRef)).toMatchObject({
+          status: 'blocked',
+          stage: 'prepare',
+          job: {code: 'job-source-drift'},
+        });
+        yield* block('memory-busy', true);
+        expect(yield* finish(prepareRef)).toMatchObject({status: 'blocked', stage: 'prepare'});
+      }).pipe(run),
   );
 });

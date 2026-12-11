@@ -211,6 +211,25 @@ const startWorkflowGraphBuild = Effect.fn('workflowAutomation.startGraphBuild')(
     : {state: 'none', retryAfterMilliseconds: workflowGraphRetryMilliseconds};
 });
 
+/**
+ * Make sure one bounded background `graph index --no-vectors` runs for a checkout at its current HEAD; the checkout is
+ * never moved. Returns the build state in plain words and the wait that build reports.
+ */
+export const warmWorkflowCheckoutGraph = Effect.fn('workflowAutomation.warmCheckoutGraph')(function* (
+  config: RuntimeConfig,
+  checkout: string,
+  project: string | undefined,
+) {
+  const status = yield* (yield* CodeGraphQueryService)
+    .status(config.agentContextHome, checkout, {manifestPath: config.manifestPath, ...(project ? {project} : {})})
+    .pipe(Effect.orElseSucceed(() => undefined));
+  const build = yield* startWorkflowGraphBuild(config, checkout, graphIndexArgs(project), status);
+  return {
+    sentence: graphBuildSentence(build, graphIndexCommand(project)),
+    retryAfterMilliseconds: build.retryAfterMilliseconds,
+  };
+});
+
 /** The plain-words state of the build, and the command to run first when no build will make the graph ready. */
 const graphBuildSentence = (build: WorkflowGraphBuild, command: string) => {
   const run = `Run \`${command}\` from callerCwd first.`;

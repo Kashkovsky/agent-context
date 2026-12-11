@@ -15,6 +15,13 @@ export const nativeCloseoutDeliveredHead = (cycle: NativeCycleState): string | u
   return receipt?.pr?.state === 'merged' ? (receipt.mergedSource?.headSha ?? receipt.headSha) : undefined;
 };
 
+/** The merge commit, such as a squash merge, that delivered the merged last phase of a PR cycle, when it is recorded. */
+export const nativeCloseoutDeliveredMergeCommit = (cycle: NativeCycleState): string | undefined => {
+  if (cycle.plan.delivery !== 'pr') return undefined;
+  const receipt = cycle.phases[cycle.plan.phases.at(-1)?.id ?? '']?.delivery;
+  return receipt?.pr?.state === 'merged' ? receipt.mergedSource?.mergeCommit : undefined;
+};
+
 /** True when the merged-source check of this cycle accepts the source. */
 export const nativeCloseoutAcceptsSource = (cycle: NativeCycleState) => (source: CloseoutSource) =>
   requireCanonicalNativeCloseoutMerges(cycle, source).pipe(

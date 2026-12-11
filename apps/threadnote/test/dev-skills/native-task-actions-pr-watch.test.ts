@@ -1,4 +1,4 @@
-import {Array as EffectArray, Effect, FileSystem, Path} from 'effect';
+import {Array as EffectArray, Effect, FileSystem, Path, Schema} from 'effect';
 import * as Clock from 'effect/Clock';
 import * as EffectOption from 'effect/Option';
 import * as EffectString from 'effect/String';
@@ -6,6 +6,7 @@ import {Command} from 'effect/cli';
 import {SecureRandom} from 'effect/crypto';
 import {it as effectIt} from '@effect/vitest';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
+import {CodeGraphStore} from '@threadnote/graph/store';
 import {describe, expect, it} from 'vitest';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {decodeNativeTaskActionRef, encodeNativeTaskActionRef} from '@threadnote/workflow-automations/task';
@@ -3313,6 +3314,32 @@ describe('native task actions', () => {
         }
 
         yield* f.git(['checkout', '--detach', advancedHead]);
+        // No snapshot has the delivered source: the refusal is retryable, names the checkout, and repeats the request.
+        const store = yield* CodeGraphStore;
+        const unindexed = yield* finish().pipe(
+          Effect.provideService(
+            CodeGraphStore,
+            CodeGraphStore.of({
+              ...store,
+              effectiveSnapshotCitationEvidence: (...args) =>
+                store.effectiveSnapshotCitationEvidence(...args).pipe(
+                  Effect.map(evidence => ({
+                    ...evidence,
+                    filesByPaths: EffectArray.map(evidence.filesByPaths, ({path}) => ({path})),
+                  })),
+                ),
+            }),
+          ),
+          Effect.flip,
+        );
+        if (!Schema.is(WorkflowAutomationError)(unindexed)) throw new Error('Expected a workflow refusal.');
+        expect(unindexed).toMatchObject({
+          code: 'evidence-not-ready',
+          retryable: true,
+          next: {tool: 'workflow_task_finish', arguments: {runId: 'native-run', callerCwd: f.repo, proposal}},
+        });
+        expect(unindexed.retryAfterMilliseconds).toBeLessThanOrEqual(60_000);
+        expect(unindexed.message).toContain(`The checkout ${yield* f.fs.realPath(f.repo)} has the delivery at HEAD`);
         const closeout = object(yield* finish());
         expect(closeout).toMatchObject({status: 'pending', stage: 'prepare'});
         const stored = yield* readNativeWorkflowState(f.config, 'native-run');
