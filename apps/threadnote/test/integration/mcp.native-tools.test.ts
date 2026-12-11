@@ -1041,7 +1041,8 @@ describe('Threadnote MCP toolsets', () => {
         expect(Buffer.byteLength(JSON.stringify(withoutMutatingWorkflowTaskTools))).toBeLessThanOrEqual(38_200);
         const semanticDescriptorBudgets = [
           ['semantic_capabilities', 512],
-          ['semantic_query', 1024],
+          // The typed request schema (#1350) lists every field and bound; the handler still decodes it.
+          ['semantic_query', 2048],
           ['semantic_view', 768],
           ['semantic_change_prepare', 576],
           ['semantic_change_status', 576],
@@ -1138,8 +1139,9 @@ describe('Threadnote MCP toolsets', () => {
           semanticDescriptorBudgets.length;
         const fullCatalogBytes = Buffer.byteLength(JSON.stringify(tools.tools));
         expect(fullCatalogBytes).toBeLessThanOrEqual(composedCatalogLimit);
-        // Published D57 already includes this branch and retains the stronger whole-catalog bound.
-        expect(fullCatalogBytes).toBeLessThanOrEqual(78_300);
+        // Published D57 already includes this branch and retains the stronger whole-catalog bound. The typed
+        // semantic_query request (#1350) adds about 900 bytes: 78,300 -> 79,300.
+        expect(fullCatalogBytes).toBeLessThanOrEqual(79_300);
         process.stdout.write(
           `MCP_CATALOG_COMPOSITION ${JSON.stringify({baselineCatalogBytes, sameLabelBranchBytes, snapshotBytes, composedCatalogLimit, fullCatalogBytes})}\n`,
         );
@@ -3449,7 +3451,9 @@ describe('Threadnote MCP toolsets', () => {
           expect(malformed.isError, JSON.stringify(malformed)).toBe(true);
           expect(JSON.stringify(malformed.content)).toContain(expectedMessage);
         }
-        const budgetTokens = 800;
+        // Dual output counts both channels. The task-term graph-status query (#1336) and a long macOS temporary
+        // callerCwd put the 800-token minimum envelope a few bytes over, so this bound uses 900.
+        const budgetTokens = 900;
         const taskOnly = await client.callTool(
           {
             arguments: {
@@ -3468,9 +3472,11 @@ describe('Threadnote MCP toolsets', () => {
         expect(taskOnly.isError, JSON.stringify(taskOnly)).not.toBe(true);
         expect(taskOnly.structuredContent).toMatchObject({type: 'context-brief', version: 2});
         const taskOnlyText = textContent(taskOnly.content[0])?.text;
-        expect(parseContextBriefJsonText(taskOnlyText ?? '')).toEqual(
-          projectContextBriefAgentView(parseContextBriefV1(taskOnly.structuredContent)),
+        // The text channel omits the omission receipt; the structured channel carries it.
+        const {output: _taskOnlyOutput, ...expectedTaskOnlyView} = projectContextBriefAgentView(
+          parseContextBriefV1(taskOnly.structuredContent),
         );
+        expect(parseContextBriefJsonText(taskOnlyText ?? '')).toEqual(expectedTaskOnlyView);
         const startedAt = Date.now();
         const result = await client.callTool(
           {
@@ -3935,7 +3941,7 @@ describe('Threadnote MCP toolsets', () => {
         const startedAt = Date.now();
         const unavailable = await client.callTool(
           {
-            arguments: {callerCwd: repository, operation: 'query', query: 'coldGraphSymbol'},
+            arguments: {callerCwd: repository, operation: 'query', query: 'coldGraphSymbol', responseFormat: 'dual'},
             name: 'inspect_code_graph',
           },
           undefined,
@@ -3953,7 +3959,7 @@ describe('Threadnote MCP toolsets', () => {
         expect(JSON.stringify(unavailable.content)).toContain('did not start a background build');
         const repeated = await client.callTool(
           {
-            arguments: {callerCwd: repository, operation: 'query', query: 'coldGraphSymbol'},
+            arguments: {callerCwd: repository, operation: 'query', query: 'coldGraphSymbol', responseFormat: 'dual'},
             name: 'inspect_code_graph',
           },
           undefined,

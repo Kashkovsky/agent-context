@@ -755,7 +755,7 @@ function normalizeLegacyFollowUp(value: unknown, scopeCallerCwd?: string): unkno
         (value.scope === 'workset' && typeof value.workset !== 'string')
         ? value
         : {
-            ...withoutLegacyCallerCwd(value),
+            ...withoutLegacyGraphStatusFields(value),
             arguments:
               value.scope === 'repository'
                 ? {
@@ -764,14 +764,14 @@ function normalizeLegacyFollowUp(value: unknown, scopeCallerCwd?: string): unkno
                     edgeLimit: CONTEXT_BRIEF_FOLLOW_UP_EDGE_LIMIT,
                     nodeLimit: CONTEXT_BRIEF_FOLLOW_UP_NODE_LIMIT,
                     operation: 'query',
-                    query: 'code graph readiness',
+                    query: legacyGraphStatusQuery(value),
                   }
                 : {
                     budgetTokens: CONTEXT_BRIEF_FOLLOW_UP_BUDGET_TOKENS,
                     edgeLimit: CONTEXT_BRIEF_FOLLOW_UP_EDGE_LIMIT,
                     nodeLimit: CONTEXT_BRIEF_FOLLOW_UP_NODE_LIMIT,
                     operation: 'query',
-                    query: 'code graph readiness',
+                    query: legacyGraphStatusQuery(value),
                     workset: value.workset,
                   },
             tool: 'inspect_code_graph',
@@ -779,6 +779,15 @@ function normalizeLegacyFollowUp(value: unknown, scopeCallerCwd?: string): unkno
     default:
       return value;
   }
+}
+
+function legacyGraphStatusQuery(value: Record<string, unknown>): string {
+  return typeof value.query === 'string' ? value.query : 'code graph readiness';
+}
+
+function withoutLegacyGraphStatusFields(value: Record<string, unknown>): Record<string, unknown> {
+  const {callerCwd: _callerCwd, query: _query, ...rest} = value;
+  return rest;
 }
 
 function withoutLegacyCallerCwd(value: Record<string, unknown>): Record<string, unknown> {
