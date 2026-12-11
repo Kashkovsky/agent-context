@@ -81,7 +81,7 @@ describe('application indexer reclamation policy', () => {
           const dirty = yield* fixture.indexer.index({...fixture.options, incrementalOverlay: false});
           expect(dirty.materialization?.mode).toBe('full');
           expect(EffectArray.map(fixture.events, event => event.type)).toEqual(['cleanup', 'claim']);
-          // With room on the volume, a dirty direct build starts at once and leaves the drain to post-build maintenance.
+          // The fixture probe reports unlimited space, so a dirty direct build defers the drain to post-build maintenance.
           expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'deferred', retained: [dirty.snapshot.id]}});
 
           fixture.events.length = 0;

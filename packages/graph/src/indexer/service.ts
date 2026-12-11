@@ -1090,14 +1090,14 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                       }
                       const plan = yield* planBuildStorage(
                         layout.databasePath,
-                        options.onProgress,
-                        lastActiveProgress,
                         directory =>
                           capacityProtection.availableDiskBytes(directory, {
                             finalFactBytes: 0,
                             operation: 'plan code graph build storage',
                             rowCount: 0,
                           }),
+                        options.onProgress,
+                        lastActiveProgress,
                       );
                       yield* reclaimSnapshots(plan.reclaimMode);
                       const scopeResolutionChanged =

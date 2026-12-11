@@ -29,16 +29,15 @@ export const codeGraphStorageVolumeLabel = (filesystem: CodeGraphStorageWarning[
  */
 export const planCodeGraphBuildStorage = Effect.fn('codeGraph.planBuildStorage')(function* (
   databasePath: string,
+  /** The build's fresh-capacity probe, so an injected probe decides the floor like every measured write. */
+  observe: (directory: string) => Effect.Effect<number | undefined, unknown>,
   onProgress?: (progress: CodeGraphProgress) => Effect.Effect<void, unknown>,
   current: CodeGraphProgress = {phase: 'registering'},
-  /** The build's fresh-capacity probe; defaults to the system free-space reading. */
-  observe?: (directory: string) => Effect.Effect<number | undefined, unknown>,
 ) {
   const system = yield* SystemInfo;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const available = (directory: string) =>
-    (observe ?? system.availableDiskBytes)(directory).pipe(Effect.orElseSucceed(() => undefined));
+  const available = (directory: string) => observe(directory).pipe(Effect.orElseSucceed(() => undefined));
   const fileBytes = (file: string) =>
     fs.stat(file).pipe(
       Effect.map(info => Number(info.size)),
