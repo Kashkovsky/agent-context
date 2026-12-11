@@ -220,7 +220,8 @@ function collectFailureEvidence(root: unknown): FailureEvidence {
   return {osErrnos, sqlitePrimaryCodes, tags, tokens};
 }
 
-function privacySafeOperation(operation: string): string {
+/** A bounded, path-free operation label; anything else becomes the generic storage label. */
+export function privacySafeOperation(operation: string): string {
   const normalized = Effect.pipe(operation, EffectString.trim, EffectString.replaceAll(/\s+/gu, ' '));
   return normalized.length <= 120 && SAFE_OPERATION.test(normalized) ? normalized : GENERIC_OPERATION;
 }
