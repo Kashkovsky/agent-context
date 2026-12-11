@@ -952,12 +952,7 @@ export function writeCursorCloudSharedMemory(
             const hashEarlyResult = yield* expectedContentHashOutcome(
               config,
               params.expectedContentHash,
-              {
-                memory: prepared.memory,
-                metadata: prepared.finalMetadata,
-                targetUri,
-                uri: targetUri,
-              },
+              {memory: prepared.memory, metadata: prepared.finalMetadata, targetUri, uri: targetUri},
               existingTarget,
               // Shared teams only hold active durable/projects memories (`sharedUriFor` refuses any other
               // path), so no archived copy can exist there and the inactive scan is skipped.

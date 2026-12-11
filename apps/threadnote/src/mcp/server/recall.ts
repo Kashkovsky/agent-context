@@ -896,18 +896,16 @@ export function registerSearchTool(
     name,
     {
       annotations: {readOnlyHint: true, destructiveHint: false},
-      description: `${description} Defaults to compact TN-RECALL/1 text; dual adds structured content.`,
+      description: `${description} Defaults to compact TN-RECALL/1 text.`,
       inputSchema: {
         budgetTokens: McpInput.integer('Response tokens: 700-1500; default 1500', {
           minimum: RECALL_MCP_RESPONSE_MINIMUM_ESTIMATED_TOKENS,
           maximum: RECALL_MCP_RESPONSE_MAXIMUM_ESTIMATED_TOKENS,
         }),
-        query: McpInput.string('Task query; optional when memoryRefs supplies explicit navigation seeds'),
+        query: McpInput.string('Query; optional when memoryRefs seeds navigation'),
         uri: McpInput.string('Scope subtree'),
         callerCwd: McpInput.string('Absolute workspace cwd'),
-        inferScope: McpInput.boolean(
-          'Default true; false disables implicit project, repository, URI and workset selection',
-        ),
+        inferScope: McpInput.boolean('Default true; false disables implicit project/repo/URI/workset selection'),
         project: McpInput.string('Exact project + projectless; default all configured projects in caller checkout'),
         nodeLimit: McpInput.integer('Max results', {minimum: 1, maximum: 100}),
         includeArchived: McpInput.boolean('Include archived'),
