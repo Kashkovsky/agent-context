@@ -428,15 +428,21 @@ describe('navigate lane', () => {
       expect(explained.structuredContent.outcome).toBe('partial');
       expect(nextStep).toBeUndefined();
       expect(EffectArray.map(cuts ?? [], cut => [cut.family, cut.gaps, cut.nextStep?.action])).toEqual([
-        ['graph-stale', ['navigation-facts-unavailable', 'navigation-graph-stale'], 'graph-index'],
+        ['graph-stale', ['navigation-graph-stale'], 'graph-index'],
         ['graph-expansion', ['task-critical-expansion-omitted', 'task-edge-cap-reached'], 'inspect-node'],
+        ['source-facts', ['navigation-facts-unavailable'], undefined],
         ['semantic-budget', ['semantic-enrichment-budget-exhausted'], undefined],
         ['memory-budget', ['navigation-memory-budget-exhausted'], 'recall-context'],
       ]);
       for (const cut of cuts ?? []) expect(cut.reason.length).toBeGreaterThan(0);
       const cutLines = EffectArray.filter(EffectString.split('\n')(explained.text), EffectString.startsWith('cut: '));
-      expect(cutLines).toHaveLength(4);
+      expect(cutLines).toHaveLength(5);
       expect(EffectArray.some(cutLines, EffectString.includes('fixture-unknown-gap'))).toBe(false);
+      // The gaps line already lists the codes; a cut line names its family only.
+      const codes = EffectArray.flatMap(cuts ?? [], cut => cut.gaps);
+      expect(
+        EffectArray.some(cutLines, line => EffectArray.some(codes, code => EffectString.includes(code)(line))),
+      ).toBe(false);
       // An unknown gap alone keeps the answer partial but adds no explanation.
       const unknown = yield* compileContextBriefNavigationWith(
         deps({navigationEvidence: () => Effect.succeed(partial(['fixture-unknown-gap']))}),
@@ -468,6 +474,72 @@ describe('navigate lane', () => {
           expect(projected.measurement.totalBytes).toBeLessThanOrEqual(projected.maximumBytes);
           expect(projected.structuredContent.navigation).toBeDefined();
         }
+    }),
+  );
+
+  effectIt.effect('projects an answer that cannot end partial exactly as with an unknown gap of the same length', () =>
+    Effect.gen(function* () {
+      // Equal-length codes keep every byte count equal, so any cut reserve would show as a difference.
+      const known = {answer: 'navigation-graph-stale', memory: 'navigation-memory-budget-exhausted'};
+      const unknown = {answer: 'fixture-graph-unknown1', memory: 'fixture-memory-budget-unknown-gap1'};
+      const read = (codes: typeof known, answerGaps: readonly string[]): NavigationReadEvidenceV1 => {
+        const base = evidence();
+        return {
+          ...base,
+          input: {...base.input, gaps: answerGaps},
+          memory: {status: 'unavailable', gaps: [codes.memory]},
+        };
+      };
+      const rename = (text: string) =>
+        EffectString.replaceAll(
+          unknown.memory,
+          known.memory,
+        )(EffectString.replaceAll(unknown.answer, known.answer)(text));
+      for (const budgetTokens of [800, 1000, 1250])
+        for (const responseFormat of ['agent', 'dual'] as const) {
+          const run = (evidence: NavigationReadEvidenceV1) =>
+            compileContextBriefNavigationWith(
+              deps({navigationEvidence: () => Effect.succeed(evidence)}),
+              request({budgetTokens, responseFormat}),
+            );
+          const withKnown = yield* run(read(known, ['source-view-conflict', known.answer]));
+          const withUnknown = yield* run(read(unknown, ['source-view-conflict', unknown.answer]));
+          expect(withKnown.structuredContent.outcome).toBe('conflict');
+          expect(withKnown.structuredContent.cuts).toBeUndefined();
+          expect(withKnown.text).toBe(rename(withUnknown.text));
+          expect(JSON.stringify(withKnown.structuredContent)).toBe(
+            rename(JSON.stringify(withUnknown.structuredContent)),
+          );
+          // An ok answer that the projection makes partial is explained, still inside the budget.
+          const omitted = yield* run(read(known, []));
+          expect(omitted.structuredContent.outcome).toBe('partial');
+          expect(EffectArray.map(omitted.structuredContent.cuts ?? [], cut => cut.family)).toEqual(['memory-budget']);
+          expect(omitted.measurement.totalBytes).toBeLessThanOrEqual(omitted.maximumBytes);
+        }
+    }),
+  );
+
+  effectIt.effect('drops the cut reasons before the answer when the budget is tight', () =>
+    Effect.gen(function* () {
+      const base = evidence();
+      const partial: NavigationReadEvidenceV1 = {
+        ...base,
+        input: {...base.input, gaps: ['navigation-graph-stale', 'task-edge-cap-reached', 'semantic-unavailable']},
+      };
+      let unexplained = 0;
+      for (let budgetTokens = 800; budgetTokens <= 1500; budgetTokens += 25) {
+        const projected = yield* compileContextBriefNavigationWith(
+          deps({navigationEvidence: () => Effect.succeed(partial)}),
+          request({budgetTokens}),
+        );
+        expect(projected.measurement.totalBytes).toBeLessThanOrEqual(projected.maximumBytes);
+        const {navigation, cuts, continuation} = projected.structuredContent;
+        // The continuation goes first, then the reasons, then the answer.
+        if (continuation !== undefined) expect(cuts).toBeDefined();
+        if (cuts !== undefined) expect(navigation).toBeDefined();
+        if (navigation !== undefined && cuts === undefined) unexplained += 1;
+      }
+      expect(unexplained).toBeGreaterThan(0);
     }),
   );
 
