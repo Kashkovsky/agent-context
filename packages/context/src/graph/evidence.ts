@@ -99,6 +99,11 @@ export interface ContextBriefGraphReadBudget {
   statusObserved?: boolean;
   /** Sticky: the finished status phase found a ready snapshot, so a later expiry still has a known scope. */
   statusReady?: boolean;
+  /**
+   * Symbols in the ready snapshot the finished status phase found. Only a graph above the base symbol count earns
+   * size-scaled time, so only then may the lanes after it run past the shared deadline.
+   */
+  readySymbolCount?: number;
   /** Native worker only: report the completed status phase to the parent before inspection starts. */
   readonly onStatusObserved?: (ready: boolean) => Effect.Effect<void>;
   /** Native worker only: send separately bounded evidence while current applicability is pending. */
@@ -196,6 +201,7 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
   if (readBudget !== undefined) {
     readBudget.statusObserved = true;
     readBudget.statusReady = status.readySnapshot !== undefined;
+    if (status.readySnapshot !== undefined) readBudget.readySymbolCount = status.readySnapshot.symbolCount;
     if (readBudget.onStatusObserved !== undefined) yield* readBudget.onStatusObserved(readBudget.statusReady);
   }
   const read = retrieveReadyRepositoryGraphEvidence(query, config, plan, callerCwd, status, sourceEvidence, readBudget);

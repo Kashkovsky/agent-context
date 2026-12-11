@@ -122,6 +122,8 @@ export const serveContextBriefNativeRead = Effect.fn('contextBrief.serveNativeRe
   request: ContextBriefNativeReadRequest,
   progress?: Pick<ContextBriefGraphReadBudget, 'onStatusObserved' | 'onScopedReadyEvidence'>,
 ) {
+  // The allowances start when this worker starts: its start-up and stdin read are outside them. A prestarted spare
+  // keeps that time small in the MCP server; a one-shot CLI read pays a cold start.
   const deadline = yield* makeReadDeadline(request.remainingMilliseconds);
   const baseDeadline =
     request.operation === 'navigation'
@@ -129,7 +131,7 @@ export const serveContextBriefNativeRead = Effect.fn('contextBrief.serveNativeRe
       : request.operation === 'graph' && request.baseRemainingMilliseconds !== undefined
         ? yield* makeReadDeadline(request.baseRemainingMilliseconds)
         : undefined;
-  const budget = {
+  const budget: ContextBriefGraphReadBudget = {
     remaining: request.operation === 'graph' ? request.counters.remaining : 0,
     primaryRemaining: request.operation === 'graph' ? request.counters.primaryRemaining : 0,
     deadline,
@@ -181,6 +183,7 @@ export const serveContextBriefNativeRead = Effect.fn('contextBrief.serveNativeRe
           operation: request.operation,
           value,
           counters: {remaining: budget.remaining, primaryRemaining: budget.primaryRemaining},
+          ...(budget.readySymbolCount === undefined ? {} : {readySymbolCount: budget.readySymbolCount}),
           ...(request.semantic === undefined ? {} : {semantic}),
         };
       }

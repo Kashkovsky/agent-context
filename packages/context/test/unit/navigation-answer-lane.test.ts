@@ -15,11 +15,7 @@ import {
   encodeNavigationContinuation,
   navigationRelativePath,
 } from '../../src/navigation/continuation.js';
-import {
-  compileContextBriefNavigationWith,
-  NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS,
-  type NavigationLaneDependencies,
-} from '../../src/navigation/lane.js';
+import {compileContextBriefNavigationWith, type NavigationLaneDependencies} from '../../src/navigation/lane.js';
 import type {NavigationInput, NavigationScope} from '../../src/navigation/model.js';
 import {
   admitNavigationRead,
@@ -239,7 +235,7 @@ describe('navigate lane', () => {
       let called = false;
       const projected = yield* compileContextBriefNavigationWith(
         deps({
-          navigationEvidence: () => TestClock.adjust('1100 millis').pipe(Effect.as(evidence())),
+          navigationEvidence: () => TestClock.adjust('4600 millis').pipe(Effect.as(evidence())),
           navigationSemantic: semantic =>
             Effect.sync(() => {
               called = true;
@@ -263,9 +259,9 @@ describe('navigate lane', () => {
         let called = false;
         const projected = yield* compileContextBriefNavigationWith(
           deps({
-            // A slow read below the floor still reports the readiness reason, not the semantic budget.
+            // A slow read below the floor of the 5 s base deadline still reports the readiness reason, not the semantic budget.
             navigationEvidence: () =>
-              TestClock.adjust('1100 millis').pipe(Effect.as({...evidence(), semanticReadiness})),
+              TestClock.adjust('4600 millis').pipe(Effect.as({...evidence(), semanticReadiness})),
             navigationSemantic: semantic => Effect.sync(() => ((called = true), semantic.input)),
           }),
           request(),
@@ -277,7 +273,7 @@ describe('navigate lane', () => {
       const short = yield* compileContextBriefNavigationWith(
         deps({
           navigationEvidence: () =>
-            TestClock.adjust('1100 millis').pipe(Effect.as({...evidence(), semanticReadiness: 'ready' as const})),
+            TestClock.adjust('4600 millis').pipe(Effect.as({...evidence(), semanticReadiness: 'ready' as const})),
           navigationSemantic: semantic => Effect.succeed(semantic.input),
         }),
         request(),
@@ -446,22 +442,52 @@ describe('navigate lane', () => {
     }),
   );
 
-  effectIt.effect('keeps the semantic floor from the memory step and reads no memory for a follow-up', () =>
+  effectIt.effect('gives the semantic step its share after the read, inside the read size-scaled deadline', () =>
+    Effect.gen(function* () {
+      const run = (readMilliseconds: number, readySymbolCount: number) =>
+        Effect.gen(function* () {
+          const remaining: number[] = [];
+          const projected = yield* compileContextBriefNavigationWith(
+            deps({
+              navigationEvidence: () =>
+                TestClock.adjust(readMilliseconds).pipe(
+                  Effect.as({...evidence(), readySymbolCount, semanticReadiness: 'ready' as const}),
+                ),
+              navigationSemantic: semantic =>
+                readDeadlineRemaining(semantic.deadline).pipe(
+                  Effect.map(milliseconds => (remaining.push(milliseconds), semantic.input)),
+                ),
+            }),
+            request(),
+          );
+          return {remaining, gaps: projected.structuredContent.navigation?.gaps ?? []};
+        });
+      // About 930k symbols (vscode) earn about 9.15 s: after a 6 s structural read the semantic step still gets 1.5 s.
+      const large = yield* run(6000, 930_720);
+      expect(large.remaining).toEqual([1500]);
+      expect(large.gaps).not.toContain('semantic-enrichment-budget-exhausted');
+      // Less than the 500 ms minimum before the scaled deadline: no semantic work starts.
+      const late = yield* run(8800, 930_720);
+      expect(late.remaining).toEqual([]);
+      expect(late.gaps).toContain('semantic-enrichment-budget-exhausted');
+      // A small graph keeps the 5 s base deadline: the semantic step ends there, not 1.5 s after the read.
+      expect((yield* run(4000, 90_000)).remaining).toEqual([1000]);
+    }),
+  );
+
+  effectIt.effect('sends effect locators only for a follow-up', () =>
     Effect.gen(function* () {
       const requests: NavigationReadRequestV1[] = [];
       const recording = deps({
         navigationEvidence: read => Effect.sync(() => (requests.push(read), evidence())),
       });
-      yield* TestClock.adjust('5 seconds');
       const first = yield* compileContextBriefNavigationWith(recording, request());
       yield* compileContextBriefNavigationWith(
         recording,
         request({continuation: {token: first.structuredContent.continuation!, focus: 'effects'}}),
       );
-      expect(requests[0]?.semanticFloorAt).toBe(5000 + NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS);
-      expect(NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS).toBe(1000);
+      expect(requests[0]?.followUp).toBeUndefined();
       expect(requests[1]?.followUp).toBeDefined();
-      expect(requests[1]?.semanticFloorAt).toBeUndefined();
     }),
   );
 

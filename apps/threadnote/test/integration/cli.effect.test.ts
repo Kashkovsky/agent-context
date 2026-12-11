@@ -1,6 +1,6 @@
 import {Array as EffectArray} from 'effect';
 import {TestError} from '@threadnote/testing/test-error';
-import {execFile} from '@threadnote/testing/node-child-process';
+import {execFile, execFileSync} from '@threadnote/testing/node-child-process';
 import {access, mkdir, mkdtemp, readFile, rm, writeFile} from '@threadnote/testing/node-fs-promises';
 import {tmpdir} from '@threadnote/testing/node-os';
 import {join} from '@threadnote/testing/node-path';
@@ -217,6 +217,32 @@ describe('Effect CLI', () => {
       await rm(root, {force: true, recursive: true});
     }
   });
+
+  it('accepts positional remember text and recall query and reports conflicts', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'threadnote-effect-cli-positional-'));
+    try {
+      const repository = join(root, 'positional-default-repo');
+      await mkdir(repository, {recursive: true});
+      execFileSync('git', ['init', '-q'], {cwd: repository});
+      const environment = {THREADNOTE_HOME: join(root, 'home'), THREADNOTE_USER: 'local'};
+      const handoff = await runCli(
+        ['remember', '--dry-run', '--kind', 'handoff', 'Positional handoff text.'],
+        environment,
+        repository,
+      );
+      expect(handoff.stdout).toContain('project: positional-default-repo');
+      expect(handoff.stdout).toContain('Positional handoff text.');
+      const recall = await runCli(['recall', '--dry-run', 'positional query'], environment, repository);
+      expect(recall.stdout).toContain('Would search native recall index for "positional query"');
+      const both = await runCli(['remember', '--dry-run', 'argument text', '--text', 'flag text'], environment).catch(
+        cause => processFailure(cause),
+      );
+      expect(both).toMatchObject({code: 1});
+      expect(String(both.stderr)).toContain('either as an argument or with --text or --stdin');
+    } finally {
+      await rm(root, {force: true, recursive: true});
+    }
+  }, 120_000);
 
   it('rejects deferred citation policy without a requested code reference', async () => {
     const root = await mkdtemp(join(tmpdir(), 'threadnote-effect-cli-deferred-policy-'));
