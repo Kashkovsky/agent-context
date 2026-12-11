@@ -1013,6 +1013,8 @@ describe('never-indexed code references', () => {
     expect(memoryCodeRefIsNeverIndexed('data/baseline.json', 300_000)).toBe(true);
     expect(memoryCodeRefIsNeverIndexed('evaluation/baseline.json', 10)).toBe(true);
     expect(memoryCodeRefIsNeverIndexed('docs/diagram.svg', 10)).toBe(true);
+    expect(memoryCodeRefIsNeverIndexed('.github/workflows/ci.yml', 10)).toBe(true);
+    expect(memoryCodeRefIsNeverIndexed('.aspect/config.ts', 10)).toBe(false);
     expect(memoryCodeRefIsNeverIndexed(SYMBOL_ID, 300_000)).toBe(false);
   });
 });

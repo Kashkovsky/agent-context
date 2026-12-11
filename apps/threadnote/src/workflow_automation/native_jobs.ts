@@ -695,7 +695,9 @@ function validateStoredInput(input: StoredInput): readonly StoredObject[] {
       file =>
         !nativeCycleRelativePath(file.path) ||
         file.object.type !== 'blob' ||
-        (!sourceFiles.has(file.path) && !citationPaths.has(file.path) && !refPaths.has(file.path)) ||
+        (!sourceFiles.has(file.path) &&
+          !citationPaths.has(file.path) &&
+          !(refPaths.has(file.path) && memoryCodeRefIsNeverIndexed(file.path, file.object.size))) ||
         (sourceFiles.has(file.path) &&
           (file.object.size > sourceFileLimit || file.object.sha256 !== sourceFiles.get(file.path))),
     )
