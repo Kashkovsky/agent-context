@@ -10,6 +10,7 @@ import {codeGraphCitationSourceKey, readCodeGraphCitationSources} from '@threadn
 import {retainCodeGraphCitationEvidence} from '@threadnote/graph/citation/capsule';
 import {graphShareCommitIsAncestor} from '@threadnote/graph/sharing/git';
 import {decodeUtf8} from '@threadnote/graph/inventory/content';
+import {codeGraphInventoryExclusionReason, isCodeGraphHiddenDirectory} from '@threadnote/graph/inventory/policy';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
 import {codeGraphScopeAdmitsPath} from '@threadnote/graph/scope/applicability';
 import {BUILTIN_LANGUAGE_PACK_REGISTRY} from '@threadnote/graph/languages/registry';
@@ -46,6 +47,19 @@ export type MemoryCodeCitationCaptureFailureCode = 'code-reference-unresolved' |
 
 function codeCitationFileEligibility(path: string): 'supported' | 'unsupported' {
   return Option.isSome(BUILTIN_LANGUAGE_PACK_REGISTRY.match(path)) ? 'supported' : 'unsupported';
+}
+
+/**
+ * A plain path ref that no graph snapshot can hold: no language pack reads it, it is under a hidden directory, or
+ * inventory excludes it at this size.
+ */
+export function memoryCodeRefIsNeverIndexed(ref: string, size: number): boolean {
+  if (EffectString.startsWith('cgs_')(ref) || EffectString.startsWith('cgr_')(ref)) return false;
+  return (
+    codeCitationFileEligibility(ref) === 'unsupported' ||
+    EffectArray.some(EffectString.split('/')(ref).slice(0, -1), isCodeGraphHiddenDirectory) ||
+    codeGraphInventoryExclusionReason(ref, size) !== undefined
+  );
 }
 
 export type MemoryCodeCitationGraphPreparationV1 =
