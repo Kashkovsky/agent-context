@@ -50,6 +50,15 @@ export interface ExclusiveFileLockOptions {
    * age gate.
    */
   readonly recoverReusedProcessIdImmediately?: boolean;
+  /**
+   * An identity of the host instance (for example one container) that the token records. A lock whose owner
+   * recorded the same instance identity and the PID of this process, as another process start, is recovered at
+   * once: its owner was an earlier process of this instance, so it is dead. Locks without the identity on either
+   * side keep the age gate.
+   */
+  readonly instanceIdentity?: string;
+  /** Runs once when the heartbeat finds that the lock is no longer this holder's. */
+  readonly onLost?: (lockPath: string) => Effect.Effect<void, never>;
   readonly staleAfterMilliseconds: number;
   readonly waitTimeoutMilliseconds: number;
 }
@@ -126,6 +135,7 @@ export function fileLockBusyMessage(error: FileLockTimeout): string {
 }
 
 export interface FileLockOwner {
+  readonly instanceIdentity?: string;
   readonly processId: number;
   readonly processStartIdentity?: string;
   readonly token: string;
@@ -203,6 +213,7 @@ function withFileLock<A, E, R>(
       yield* fs.makeDirectory(pathService.dirname(lockPath), {recursive: true});
     const token = yield* fileLockToken(
       nativeDirectory !== undefined || options.useCanonicalProcessStartIdentity === true,
+      options.instanceIdentity,
     );
     const startedAt = yield* Clock.currentTimeMillis;
     const budget = yield* CurrentNativeWaitBudget;
@@ -320,7 +331,7 @@ function withFileLock<A, E, R>(
           nativeDirectory === undefined
             ? refreshFileLockLease(lockPath, token, heartbeatIntervalMilliseconds, () => {
                 lost = true;
-              })
+              }).pipe(Effect.andThen(options.onLost?.(lockPath) ?? Effect.void))
             : Effect.gen(function* () {
                 for (;;) {
                   yield* Effect.sleep(heartbeatIntervalMilliseconds);
@@ -330,7 +341,7 @@ function withFileLock<A, E, R>(
                   }).pipe(Effect.result);
                   if (refreshed._tag === 'Failure') {
                     lost = true;
-                    return;
+                    return yield* options.onLost?.(lockPath) ?? Effect.void;
                   }
                 }
               }),
@@ -477,6 +488,7 @@ function staleDeadLockToken(
   options: Pick<
     ExclusiveFileLockOptions,
     | 'allowUnverifiedStaleRecovery'
+    | 'instanceIdentity'
     | 'recoverReusedProcessIdImmediately'
     | 'staleAfterMilliseconds'
     | 'useCanonicalProcessStartIdentity'
@@ -491,6 +503,21 @@ function staleDeadLockToken(
     const owner = fileLockOwner(token);
     if (owner && !system.isProcessRunning(owner.processId)) {
       return token;
+    }
+    if (
+      owner?.processStartIdentity &&
+      owner.instanceIdentity !== undefined &&
+      owner.instanceIdentity === options.instanceIdentity &&
+      owner.processId === system.processId
+    ) {
+      const ownStartIdentity = yield* selectedProcessStartIdentity(
+        system,
+        system.processId,
+        options.useCanonicalProcessStartIdentity === true,
+      );
+      if (ownStartIdentity !== undefined && ownStartIdentity !== owner.processStartIdentity) {
+        return token;
+      }
     }
     if (owner?.processStartIdentity && options.recoverReusedProcessIdImmediately) {
       const currentStartIdentity = yield* selectedProcessStartIdentity(
@@ -600,7 +627,10 @@ function refreshFileLockLease(
   }).pipe(Effect.ignore);
 }
 
-const fileLockToken = Effect.fn('fileLock.token')(function* (useCanonicalProcessStartIdentity: boolean) {
+const fileLockToken = Effect.fn('fileLock.token')(function* (
+  useCanonicalProcessStartIdentity: boolean,
+  instanceIdentity?: string,
+) {
   const crypto = yield* SecureRandom.SecureRandom;
   const system = yield* SystemInfo;
   const processStartIdentity = yield* selectedProcessStartIdentity(
@@ -609,6 +639,7 @@ const fileLockToken = Effect.fn('fileLock.token')(function* (useCanonicalProcess
     useCanonicalProcessStartIdentity,
   );
   return JSON.stringify({
+    ...(instanceIdentity ? {instanceIdentity} : {}),
     processId: system.processId,
     ...(processStartIdentity ? {processStartIdentity} : {}),
     token: yield* crypto.uuidV4(),
@@ -632,10 +663,13 @@ function fileLockOwner(token: string): FileLockOwner | undefined {
       parsed.processId > 0 &&
       (parsed.processStartIdentity === undefined ||
         (typeof parsed.processStartIdentity === 'string' && parsed.processStartIdentity.length > 0)) &&
+      (parsed.instanceIdentity === undefined ||
+        (typeof parsed.instanceIdentity === 'string' && parsed.instanceIdentity.length > 0)) &&
       typeof parsed.token === 'string' &&
       parsed.token.length > 0
     ) {
       return {
+        ...(parsed.instanceIdentity === undefined ? {} : {instanceIdentity: parsed.instanceIdentity}),
         ...(parsed.processStartIdentity === undefined ? {} : {processStartIdentity: parsed.processStartIdentity}),
         processId: parsed.processId,
         token: parsed.token,

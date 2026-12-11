@@ -1,8 +1,9 @@
 import {Clock, Context, Deferred, Effect, Fiber, FileSystem, Option, Path, Schema, Semaphore} from 'effect';
 import type {MemoryRecord} from '@threadnote/memory/document';
 import type {ShareRuntime} from '../../types.js';
-import {readExclusiveFileLockOwner, withExclusiveFileLock} from '@threadnote/platform/file/lock';
+import {FileLockLost, readExclusiveFileLockOwner, withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {SystemInfo} from '@threadnote/platform/system';
+import * as EffectString from 'effect/String';
 
 const SHARED_REPOSITORY_LOCK_STALE_MILLISECONDS = 10 * 60 * 1_000;
 const SHARED_REPOSITORY_LOCK_RETRY_MILLISECONDS = 25;
@@ -15,12 +16,17 @@ const SHARED_REPOSITORY_LOCK_OPTIONS = {
 
 interface SharedRepositoryLockOptions {
   readonly waitTimeoutMilliseconds?: number;
+}
+
+interface SharedRepositoryHomeLeaseOptions extends SharedRepositoryLockOptions {
   /**
-   * Recover at once a lease whose PID now runs as another process instance. The team memory server is PID 1 of its
-   * container, so after a crash restart the lease of the killed instance names the PID of the new one; without this,
-   * the new instance waits for the stale age (10 minutes) and its start fails before that.
+   * The identity of this container, from `readContainerInstanceIdentity`. The team memory server is PID 1 of its
+   * container, so after a crash restart the lease of the killed instance names the PID of the new one. With this
+   * identity, the new instance takes over a lease that the same container left with its own PID at once; without it,
+   * the new instance waits for the stale age (10 minutes) and its start fails before that. A lease of another
+   * container is never taken over early, also when its PID is 1 too.
    */
-  readonly recoverReusedProcessIdImmediately?: boolean;
+  readonly instanceIdentity?: string;
 }
 
 export type SharedRepositoryLockState = 'active' | 'available' | 'unhealthy';
@@ -178,18 +184,24 @@ export const TeamMemoryServerReads = Context.Reference<boolean>('threadnote/Team
  */
 export const acquireSharedRepositoryHomeLease = Effect.fn('share.acquireRepositoryHomeLease')(function* (
   agentContextHome: string,
-  options: SharedRepositoryLockOptions = {},
+  options: SharedRepositoryHomeLeaseOptions = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const lockPath = sharedRepositoryLockPath(pathService, agentContextHome);
   const acquired = yield* Deferred.make<void>();
+  const lost = yield* Deferred.make<never, FileLockLost>();
   const lockOptions = {
     ...SHARED_REPOSITORY_LOCK_OPTIONS,
     ...(options.waitTimeoutMilliseconds === undefined
       ? {}
       : {waitTimeoutMilliseconds: options.waitTimeoutMilliseconds}),
-    ...(options.recoverReusedProcessIdImmediately === true ? {recoverReusedProcessIdImmediately: true} : {}),
+    // The canonical start identity is the same for every observer; it is the same as the other one on Linux, the only
+    // platform with a container identity.
+    ...(options.instanceIdentity === undefined
+      ? {}
+      : {instanceIdentity: options.instanceIdentity, useCanonicalProcessStartIdentity: true}),
+    onLost: () => Deferred.fail(lost, FileLockLost.make({reason: 'lost'})).pipe(Effect.asVoid),
   };
   const holder = yield* Effect.forkScoped(
     withExclusiveFileLock(
@@ -201,4 +213,30 @@ export const acquireSharedRepositoryHomeLease = Effect.fn('share.acquireReposito
   );
   // A failed acquisition ends the holder first; its failure is the lease failure.
   yield* Effect.raceFirst(Deferred.await(acquired), Fiber.join(holder));
+  return {
+    /** Fails when the heartbeat finds that another process took the lease; the holder must then stop writing. */
+    lost: Deferred.await(lost),
+  };
+});
+
+/**
+ * The identity of this Linux container: the boot ID of the kernel and the host name of the UTS namespace. A crash
+ * restart of the same container (Docker restart policy, Kubernetes container restart in the same pod) keeps both;
+ * another container or pod has another host name, and another node has another boot ID. It is undefined on other
+ * platforms and when a value cannot be read, so the lease keeps the stale-age recovery. Containers that share the
+ * host name on one node (host network, a fixed host name with more than one replica) must not mount the same data
+ * home at the same time.
+ */
+export const readContainerInstanceIdentity = Effect.fn('share.readContainerInstanceIdentity')(function* () {
+  const system = yield* SystemInfo;
+  if (system.platform !== 'linux') return undefined;
+  const fs = yield* FileSystem.FileSystem;
+  const read = (file: string) =>
+    fs.readFileString(file).pipe(
+      Effect.map(EffectString.trim),
+      Effect.orElseSucceed(() => ''),
+    );
+  const bootId = yield* read('/proc/sys/kernel/random/boot_id');
+  const hostName = yield* read('/proc/sys/kernel/hostname');
+  return bootId === '' || hostName === '' ? undefined : `${bootId}/${hostName}`;
 });

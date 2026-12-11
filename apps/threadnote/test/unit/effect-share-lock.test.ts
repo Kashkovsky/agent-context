@@ -1,9 +1,9 @@
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {it as effectIt} from '@effect/vitest';
-import {Effect, FileSystem, Layer, Option, Path, Schema} from 'effect';
+import {Effect, Fiber, FileSystem, Layer, Option, Path, Result, Schema} from 'effect';
 import {TestClock} from 'effect/testing';
 import {afterEach, beforeEach, describe, expect, it} from 'vitest';
-import {FileLockTimeout} from '@threadnote/platform/file/lock';
+import {FileLockLost, FileLockTimeout} from '@threadnote/platform/file/lock';
 import {
   acquireSharedRepositoryHomeLease,
   observeSharedRepositoryHomeLock,
@@ -54,43 +54,73 @@ describe('shared repository lock observation', () => {
 });
 
 describe('shared repository home lease', () => {
-  /** A lease that the crashed instance left: same PID as the new one, another process start. */
-  const leaseOfCrashedInstance = (recoverReusedProcessIdImmediately: boolean) =>
+  const lockFile = (home: string) => join(home, 'threadnote', 'shared-repository.lock');
+  /** A lease that an earlier process left with the PID of this one, as another process start. */
+  const acquireOverLease = (owner: {readonly instanceIdentity?: string}, instanceIdentity: string | undefined) =>
     TestClock.withLive(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
+        const system = yield* SystemInfo;
         const home = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-shared-lease-'});
         yield* fs.makeDirectory(path.join(home, 'threadnote'), {recursive: true});
         yield* fs.writeFileString(
-          path.join(home, 'threadnote', 'shared-repository.lock'),
-          `${JSON.stringify({processId: process.pid, processStartIdentity: 'crashed-start', token: 'crashed', version: 1})}\n`,
+          lockFile(home),
+          `${JSON.stringify({...owner, processId: system.processId, processStartIdentity: 'earlier-start', token: 'earlier', version: 1})}\n`,
           {mode: 0o600},
         );
-        const system = yield* SystemInfo;
+        const startIdentity = () => Effect.succeed('this-start');
         return yield* acquireSharedRepositoryHomeLease(home, {
-          recoverReusedProcessIdImmediately,
+          ...(instanceIdentity === undefined ? {} : {instanceIdentity}),
           waitTimeoutMilliseconds: 200,
         }).pipe(
           Effect.provideService(
             SystemInfo,
             SystemInfo.of({
               ...system,
+              canonicalProcessStartIdentity: startIdentity,
               isProcessRunning: () => true,
-              processStartIdentity: () => Effect.succeed('restarted-start'),
+              processStartIdentity: startIdentity,
             }),
           ),
           Effect.result,
         );
       }),
     ).pipe(provideTestLayer(TestSystemInfoLayer.pipe(Layer.provideMerge(BunServices.layer))));
+  const timedOut = (result: Result.Result<unknown, unknown>) =>
+    result._tag === 'Failure' && Schema.is(FileLockTimeout)(result.failure);
 
-  effectIt.effect('a restarted server takes over the lease that its crashed instance left with the same PID', () =>
+  effectIt.effect('a crash restart in the same container takes over the lease of its crashed instance at once', () =>
     Effect.gen(function* () {
-      expect((yield* leaseOfCrashedInstance(true))._tag).toBe('Success');
-      const waited = yield* leaseOfCrashedInstance(false);
-      expect(waited._tag === 'Failure' && Schema.is(FileLockTimeout)(waited.failure)).toBe(true);
+      expect((yield* acquireOverLease({instanceIdentity: 'boot/pod-a'}, 'boot/pod-a'))._tag).toBe('Success');
     }),
+  );
+
+  effectIt.effect('a lease of another container with the same PID is not taken over early', () =>
+    Effect.gen(function* () {
+      expect(timedOut(yield* acquireOverLease({instanceIdentity: 'boot/pod-a'}, 'boot/pod-b'))).toBe(true);
+    }),
+  );
+
+  effectIt.effect('without the container identity on either side the lease waits for the stale age', () =>
+    Effect.gen(function* () {
+      expect(timedOut(yield* acquireOverLease({}, 'boot/pod-a'))).toBe(true);
+      expect(timedOut(yield* acquireOverLease({instanceIdentity: 'boot/pod-a'}, undefined))).toBe(true);
+    }),
+  );
+
+  effectIt.effect('the lease reports its loss when another process replaces it', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-shared-lease-'});
+      const {lost} = yield* acquireSharedRepositoryHomeLease(home);
+      yield* fs.writeFileString(path.join(home, 'threadnote', 'shared-repository.lock'), 'another-owner\n');
+      const fiber = yield* Effect.forkChild(Effect.result(lost));
+      yield* TestClock.adjust('201 seconds');
+      const result = yield* Fiber.join(fiber);
+      expect(result._tag === 'Failure' && Schema.is(FileLockLost)(result.failure)).toBe(true);
+    }).pipe(provideTestLayer(TestSystemInfoLayer.pipe(Layer.provideMerge(BunServices.layer)))),
   );
 });
 

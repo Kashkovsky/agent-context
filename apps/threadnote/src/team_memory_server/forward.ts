@@ -26,9 +26,11 @@ export const TEAM_MEMORY_WRITER_UNAVAILABLE_RETRY_AFTER_MILLISECONDS = 5000;
 /** The gateway stops a call after this time; the answer of a reader must reach it before then. */
 const GATEWAY_CALL_LIMIT_SECONDS = 60;
 /**
- * A forwarded call that the writer does not answer in this time counts as a writer that is down. It is longer than the
- * tool deadline of the writer (50 seconds by default), so a slow write gets the writer answer, never `busy`. It ends 2
- * seconds before the gateway limit at the latest, so the agent gets `writer-answer-lost` and not a gateway timeout.
+ * A forwarded call that the writer does not answer in this time ends with `writer-answer-lost`, never `busy`: the writer
+ * can have run it. It is 5 seconds longer than the tool deadline of the writer (50 seconds by default), so a slow write
+ * usually gets the writer answer. It ends 2 seconds before the gateway limit at the latest, so the agent gets
+ * `writer-answer-lost` and not a gateway timeout; with a deadline of 54 seconds or more the margin over the deadline is
+ * less than 5 seconds, and from 58 seconds the call can end before the writer answers.
  */
 export const forwardTimeoutMilliseconds = (writerDeadlineSeconds: number) =>
   Math.min(writerDeadlineSeconds + 5, GATEWAY_CALL_LIMIT_SECONDS - 2) * 1000;

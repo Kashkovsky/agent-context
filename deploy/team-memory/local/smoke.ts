@@ -267,26 +267,9 @@ const latestSnapshotSequence = async () => {
   return sequences.length === 0 ? -1 : Math.max(...sequences);
 };
 
+/** A file on `main` of a bare repository of the git server; it fails when the file is not there. */
 const remoteFile = (repo: string, path: string) =>
-  run(
-    [
-      'docker',
-      'compose',
-      'exec',
-      '-T',
-      '-u',
-      'git',
-      'gitserver',
-      'git',
-      '-C',
-      `/srv/git/${repo}-memory.git`,
-      'show',
-      `main:${path}`,
-    ],
-    {
-      env: composeEnv,
-    },
-  );
+  onGitServer(`git -C /srv/git/${repo}-memory.git show 'main:${path}'`);
 const writeStatus = async (operationId: string, options: Parameters<typeof mcp>[2] = {}) =>
   (await tool('memory_write_status', {operationId}, options)).structured;
 const waitPushed = (operationId: string, timeoutMs = 90_000, options: Parameters<typeof mcp>[2] = {}) =>
@@ -303,62 +286,39 @@ const waitPushed = (operationId: string, timeoutMs = 90_000, options: Parameters
 const archive = async () => {
   const arch = (await must(['docker', 'info', '--format', '{{.Architecture}}'])).trim();
   const name = `threadnote-linux-${arch === 'aarch64' || arch === 'arm64' ? 'arm64' : 'x64'}.tar.gz`;
-  const sha = (await Bun.file(join(releaseDir, `${name}.sha256`)).text()).split(' ')[0];
+  const sha = (await Bun.file(join(releaseDir, `${name}.sha256`)).text()).split(' ')[0] ?? '';
   return {name, sha};
 };
 const buildImage = async () => {
   const {sha} = await archive();
+  /** An image build from the local release archive with this release checksum. */
+  const build = (releaseSha: string, tag?: string) =>
+    run(
+      [
+        'docker',
+        'build',
+        '--progress=plain',
+        '-f',
+        'deploy/team-memory/Dockerfile',
+        '--build-context',
+        `local-release=${releaseDir}`,
+        '--build-arg',
+        `THREADNOTE_VERSION=${VERSION}`,
+        '--build-arg',
+        `THREADNOTE_RELEASE_SHA256=${releaseSha}`,
+        '--build-arg',
+        'THREADNOTE_GIT_APP_SLUG=threadnote-replica',
+        '--build-arg',
+        'THREADNOTE_GIT_APP_ID=1',
+        ...(tag === undefined ? [] : ['-t', tag]),
+        '.',
+      ],
+      {cwd: root, timeoutMs: 1_200_000},
+    );
   await scenario('image-build', 'Deployment; Upgrades (binary and model, checksums verified)', async () => {
-    const child = Bun.spawn(
-      [
-        'docker',
-        'build',
-        '--progress=plain',
-        '-f',
-        'deploy/team-memory/Dockerfile',
-        '--build-context',
-        `local-release=${releaseDir}`,
-        '--build-arg',
-        `THREADNOTE_VERSION=${VERSION}`,
-        '--build-arg',
-        `THREADNOTE_RELEASE_SHA256=${sha}`,
-        '--build-arg',
-        'THREADNOTE_GIT_APP_SLUG=threadnote-replica',
-        '--build-arg',
-        'THREADNOTE_GIT_APP_ID=1',
-        '-t',
-        'threadnote-team-memory:replica',
-        '.',
-      ],
-      {cwd: root, stdout: 'pipe', stderr: 'pipe'},
-    );
-    const [, err, code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    check(code === 0, `image build failed: ${err.slice(-2000)}`);
-    const wrong = await run(
-      [
-        'docker',
-        'build',
-        '--progress=plain',
-        '-f',
-        'deploy/team-memory/Dockerfile',
-        '--build-context',
-        `local-release=${releaseDir}`,
-        '--build-arg',
-        `THREADNOTE_VERSION=${VERSION}`,
-        '--build-arg',
-        `THREADNOTE_RELEASE_SHA256=${'0'.repeat(64)}`,
-        '--build-arg',
-        'THREADNOTE_GIT_APP_SLUG=threadnote-replica',
-        '--build-arg',
-        'THREADNOTE_GIT_APP_ID=1',
-        '.',
-      ],
-      {cwd: root, timeoutMs: 600_000},
-    );
+    const built = await build(sha, 'threadnote-team-memory:replica');
+    check(built.code === 0, `image build failed: ${built.err.slice(-2000)}`);
+    const wrong = await build('0'.repeat(64));
     const refused = wrong.code !== 0 && /FAILED|did NOT match/u.test(wrong.err + wrong.out);
     const id = (await must(['docker', 'run', '--rm', '--entrypoint', 'id', 'threadnote-team-memory:replica'])).trim();
     const gitconfig = await must([
@@ -526,7 +486,7 @@ const single = async () => {
       const body = await remoteFile('threadnote', `durable/projects/${project}/${topic}.md`);
       check(author.trim() === `${BOT}|${BOT}`, `author ${author}`);
       check(
-        body.out.includes(`unverified:${USER_AGENT}`),
+        body.includes(`unverified:${USER_AGENT}`),
         'source_agent_client is not the unverified forwarded user agent',
       );
       return `receipt seq ${receipt.sequence} op ${receipt.operationId} ${receipt.pushState} in ${write.ms} ms -> pushed; author and committer ${BOT}; source_agent_client unverified:${USER_AGENT}`;
@@ -786,9 +746,9 @@ const single = async () => {
       topic: `rebase-${RUN}`,
     });
     await waitPushed(String(write.structured.operationId));
-    const mine = await remoteFile('threadnote', `durable/projects/${project}/rebase-${RUN}.md`);
-    const theirs = await remoteFile('threadnote', `durable/projects/${project}/other-${RUN}.md`);
-    check(mine.code === 0 && theirs.code === 0, 'a file is missing on the remote');
+    // Each read fails when its file is missing on the remote.
+    await remoteFile('threadnote', `durable/projects/${project}/rebase-${RUN}.md`);
+    await remoteFile('threadnote', `durable/projects/${project}/other-${RUN}.md`);
     return 'a laptop push made the server push non-fast-forward; the writer rebased and pushed; both files are on main';
   });
 
@@ -982,14 +942,11 @@ const single = async () => {
       await waitReady(writer);
       const landed = await eventually(
         'crash write on the remote',
-        async () => {
-          const file = await remoteFile('threadnote', `durable/projects/${project}/crash-${RUN}.md`);
-          return file.code === 0 ? file : undefined;
-        },
+        () => remoteFile('threadnote', `durable/projects/${project}/crash-${RUN}.md`),
         180_000,
         3000,
       );
-      return `SIGKILL with the commit unpushed; after restart the writer pushed it (${landed.out.includes('before the crash') ? 'body matches' : 'body differs'})`;
+      return `SIGKILL with the commit unpushed; after restart the writer pushed it (${landed.includes('before the crash') ? 'body matches' : 'body differs'})`;
     },
   );
 
@@ -1052,10 +1009,7 @@ const single = async () => {
       const durable = await tool('read_context', {uri: receipt.memoryUri});
       const pushed = await eventually(
         'the feed-only write in Git',
-        async () => {
-          const file = await remoteFile('threadnote', `durable/projects/${project}/feed-only-${RUN}.md`);
-          return file.code === 0 ? file : undefined;
-        },
+        () => remoteFile('threadnote', `durable/projects/${project}/feed-only-${RUN}.md`),
         240_000,
         3000,
       );
@@ -1070,7 +1024,7 @@ const single = async () => {
       );
       check(handoff.text.includes('kiwi migration'), `handoff after recovery: ${handoff.text.slice(0, 200)}`);
       check(durable.status === 200 && !durable.text.includes('not found'), 'durable read after recovery failed');
-      return `volume deleted; the writer restored from the snapshot and the feed: handoff back, durable memory readable, the feed-only write committed and pushed (${pushed.out.length} bytes), pendingRestores ${String(pending.pendingRestores ?? 0)}`;
+      return `volume deleted; the writer restored from the snapshot and the feed: handoff back, durable memory readable, the feed-only write committed and pushed (${pushed.length} bytes), pendingRestores ${String(pending.pendingRestores ?? 0)}`;
     },
   );
 };

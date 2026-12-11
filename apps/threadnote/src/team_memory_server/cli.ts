@@ -66,7 +66,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     mcpServer,
     {currentPackageVersion},
     BunHttpServer,
-    {acquireSharedRepositoryHomeLease},
+    {acquireSharedRepositoryHomeLease, readContainerInstanceIdentity},
     {makeTeamMemoryMetrics},
     {startTeamMemoryWriterRole},
     {makeLocalDirectoryObjectStore, makeS3ObjectStore},
@@ -92,8 +92,19 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     ]),
   );
   // The server owns the data home for its lifetime: laptop share commands cannot run against it at the same time. A
-  // restarted pod takes over the lease of its crashed instance at once, though both had the same PID.
-  yield* acquireSharedRepositoryHomeLease(runtime.agentContextHome, {recoverReusedProcessIdImmediately: true});
+  // crash restart in the same container takes over the lease of its crashed instance at once, though both had the
+  // same PID; another container waits for the stale age. When another process takes the lease, the server stops, so
+  // the orchestrator restarts it and two writers never run on one data home for longer than a heartbeat.
+  const instanceIdentity = yield* readContainerInstanceIdentity();
+  const lease = yield* acquireSharedRepositoryHomeLease(
+    runtime.agentContextHome,
+    instanceIdentity === undefined ? {} : {instanceIdentity},
+  );
+  const leaseLost = lease.lost.pipe(
+    Effect.tapError(() =>
+      Console.error('Team memory server lost the data-home lease to another process; it stops so that it restarts.'),
+    ),
+  );
   const configSource = yield* makeTeamMemoryConfigSource(options.config);
   const platform = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   // Limits are read once here; a later change logs a warning and applies after a restart.
@@ -183,7 +194,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     });
     const port = yield* listen(app.handler);
     yield* Console.error(`Threadnote team memory server (role reader) listening on http://${options.host}:${port}/mcp`);
-    return yield* Effect.never;
+    return yield* leaseLost;
   }
 
   const role = yield* startTeamMemoryWriterRole({metrics, objectStore, runtime});
@@ -247,7 +258,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   yield* Console.error(
     `Threadnote team memory server (role ${options.role}) listening on http://${options.host}:${port}/mcp`,
   );
-  return yield* Effect.never;
+  return yield* leaseLost;
 }, Effect.scoped);
 
 const adminPortFlag = () =>

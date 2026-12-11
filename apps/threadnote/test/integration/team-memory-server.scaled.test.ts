@@ -33,7 +33,7 @@ import {makeDefaultShareGitRunner} from '@threadnote/threadnote/team_memory_serv
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {makeBareShareRemote, makeTeamMemoryFixture, teamMemoryJsonRpc} from '../helpers/team-memory-server.js';
 
-const USER = 'phase2-user';
+const USER = 'scaled-user';
 const SHARE = 'docs';
 const PROJECT = 'mobile-app';
 const SEED =
@@ -150,14 +150,14 @@ const structured = (result: Fields) => fields(result.structuredContent);
 const text = (result: Fields) => JSON.stringify(result.content);
 const readerMeta = (result: Fields) => fields(fields(result._meta)[READER_META]);
 
-describe('team memory phase 2 readers', () => {
+describe('team memory scaled-deployment readers', () => {
   effectIt.live(
     'readers serve read-your-writes, forward writes, restart statelessly, and degrade while the writer is down',
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-phase2-'});
+        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-scaled-'});
         const remote = yield* makeBareShareRemote(root, SHARE, SEED);
         const objectStore = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
         const writer = yield* startWriter(root, remote, objectStore);

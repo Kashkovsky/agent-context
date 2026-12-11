@@ -1,5 +1,5 @@
 import {Array as EffectArray} from 'effect';
-import {Console, DateTime, Effect, FileSystem, Option, Path, Result} from 'effect';
+import {Console, DateTime, Effect, FileSystem, Option, Path, Result, Semaphore} from 'effect';
 
 import {uriSegment} from '@threadnote/workspace/manifest';
 
@@ -137,25 +137,27 @@ export const runShareInit = Effect.fn('share.runShareInit')(function* (
     yield* Console.log(`Would set ${teamName} as default? ${updatedTeams.defaultTeam === teamName}`);
     yield* Console.log(`Would set ${teamName} access: ${shareTeamAccess(newConfig)}`);
   } else {
-    yield* writeTeamsFile(config, updatedTeams);
-    yield* Console.log(
-      `Configured shared team "${teamName}" (${shareTeamAccess(newConfig)}) -> ${yield* portablePath(worktree)}`,
+    yield* withRegistryLock(
+      options,
+      Effect.gen(function* () {
+        yield* registerTeam(config, newConfig, options);
+        yield* Console.log(
+          `Configured shared team "${teamName}" (${shareTeamAccess(newConfig)}) -> ${yield* portablePath(worktree)}`,
+        );
+        if (shareTeamAccess(newConfig) === 'read-write') {
+          yield* ensureSharedGitignore(worktree, git, options.push !== false);
+        }
+        const ingested = yield* ingestSharedWorktree(config, newConfig);
+        yield* Console.log(`Ingested ${ingested} shared file(s) into native canonical store.`);
+      }),
     );
-  }
-
-  if (!dryRun) {
-    if (shareTeamAccess(newConfig) === 'read-write') {
-      yield* ensureSharedGitignore(worktree, git, options.push !== false);
-    }
-    const ingested = yield* ingestSharedWorktree(config, newConfig);
-    yield* Console.log(`Ingested ${ingested} shared file(s) into native canonical store.`);
   }
 });
 
 export const recoverShareInit = Effect.fn('share.recoverShareInit')(function* (
   config: ShareRuntime,
   remoteUrl: string,
-  options: Pick<ShareInitOptions, 'push' | 'setDefault' | 'team'>,
+  options: Pick<ShareInitOptions, 'push' | 'registryLock' | 'setDefault' | 'team'>,
 ) {
   const teamName = normalizeTeamName(options.team);
   const teamsFile = yield* readTeamsFile(config);
@@ -237,15 +239,43 @@ export const recoverShareInit = Effect.fn('share.recoverShareInit')(function* (
     remote: remoteUrl,
     worktree,
   };
+  yield* withRegistryLock(
+    options,
+    Effect.gen(function* () {
+      yield* registerTeam(config, newConfig, options);
+      yield* ensureSharedGitignore(worktree, git, options.push !== false);
+      const ingested = yield* ingestSharedWorktree(config, newConfig);
+      yield* Console.log(`Recovered shared team "${teamName}" and ingested ${ingested} shared file(s).`);
+    }),
+  );
+  return true;
+});
+
+/** Runs the local registration of a cloned team under the registry lock, when there is one. */
+function withRegistryLock<A, E, R>(
+  options: Pick<ShareInitOptions, 'registryLock'>,
+  registration: Effect.Effect<A, E, R>,
+) {
+  return options.registryLock === undefined
+    ? registration
+    : Semaphore.withPermits(options.registryLock, 1)(registration);
+}
+
+/**
+ * Adds an initialized team to the share registry. It reads the registry again for the update, so an initialization
+ * keeps the teams that others added during its clone.
+ */
+const registerTeam = Effect.fnUntraced(function* (
+  config: ShareRuntime,
+  team: ShareTeamConfig,
+  options: Pick<ShareInitOptions, 'setDefault'>,
+) {
+  const teamsFile = yield* readTeamsFile(config);
   yield* writeTeamsFile(config, {
-    defaultTeam: shouldSetDefault(options, teamsFile) ? teamName : (teamsFile.defaultTeam ?? teamName),
-    teams: {...teamsFile.teams, [teamName]: newConfig},
+    defaultTeam: shouldSetDefault(options, teamsFile) ? team.name : (teamsFile.defaultTeam ?? team.name),
+    teams: {...teamsFile.teams, [team.name]: team},
     version: TEAMS_FILE_VERSION,
   });
-  yield* ensureSharedGitignore(worktree, git, options.push !== false);
-  const ingested = yield* ingestSharedWorktree(config, newConfig);
-  yield* Console.log(`Recovered shared team "${teamName}" and ingested ${ingested} shared file(s).`);
-  return true;
 });
 
 export const runShareStatus = Effect.fn('share.runShareStatus')(function* (
