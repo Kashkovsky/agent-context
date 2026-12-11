@@ -138,7 +138,7 @@ export interface TeamMemoryMetrics {
   readonly shareRebaseConflict: (share: string) => Effect.Effect<void>;
   readonly changeFeedUpload: (result: 'error' | 'ok') => Effect.Effect<void>;
   readonly snapshotPublish: (result: 'error' | 'ok') => Effect.Effect<void>;
-  /** A phase 2 reader could not follow the change feed to its head. */
+  /** A scaled-deployment reader could not follow the change feed to its head. */
   readonly readerFollowFailure: Effect.Effect<void>;
   /** Updates the gauges from live state and returns the Prometheus exposition text. */
   readonly scrape: (gauges: TeamMemoryGaugeSnapshot) => Effect.Effect<string, never, SystemInfo>;

@@ -16,7 +16,7 @@ import {
 } from '../effect/cli/flags.js';
 import type {TeamMemoryHttpApp} from './http.js';
 
-/** `all` runs the writer and serves reads in one pod (phase 1); `reader` is a phase 2 stateless reader replica. */
+/** `all` runs the writer and serves reads in one pod (single server); `reader` is a scaled-deployment stateless reader replica. */
 const TEAM_MEMORY_SERVER_ROLES = ['all', 'reader'] as const;
 /** A reader whose start failed tries again after this wait. */
 const READER_START_RETRY_MILLISECONDS = 5000;
@@ -98,7 +98,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   const platform = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   // Limits are read once here; a later change logs a warning and applies after a restart.
   const initial = yield* configSource.current;
-  // Phase 1 runs the writer in every pod, and the writer never runs without volume recovery. A reader starts from the
+  // A single server runs the writer in every pod, and the writer never runs without volume recovery. A reader starts from the
   // snapshots and follows the change feed.
   if (initial.objectStore === undefined)
     return yield* TeamMemoryServeError.make({
@@ -145,7 +145,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
       return yield* TeamMemoryServeError.make({
         message: 'The reader role needs writerUrl in the team memory config: writes are forwarded to the writer.',
       });
-    // A phase 2 reader: it keeps no state that a restart loses, so its data home can be an empty volume.
+    // A scaled-deployment reader: it keeps no state that a restart loses, so its data home can be an empty volume.
     const reader = yield* makeTeamMemoryReader({metrics, objectStore, runtime});
     yield* Effect.forkScoped(
       Effect.andThen(
@@ -345,7 +345,7 @@ export function makeServeCommand(withRuntime: CliRuntimeRunner) {
       role: optionalChoice(
         'role',
         TEAM_MEMORY_SERVER_ROLES,
-        'Server role: all (writer and reads in one pod) or reader (a phase 2 stateless reader)',
+        'Server role: all (writer and reads in one pod) or reader (a scaled-deployment stateless reader)',
       ),
     },
     options => withRuntime(config => runTeamMemoryServer(config, options)),

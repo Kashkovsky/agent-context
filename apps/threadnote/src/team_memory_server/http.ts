@@ -45,7 +45,7 @@ const MCP_PROTOCOL_VERSION_HEADER = 'mcp-protocol-version';
 const MCP_STATELESS_PROTOCOL_VERSION = '2026-07-28';
 
 /**
- * The phase 2 routing of one stateless MCP call on a reader: it serves the call through `local`, or forwards it to the
+ * The scaled-deployment routing of one stateless MCP call on a reader: it serves the call through `local`, or forwards it to the
  * writer. See `makeTeamMemoryReaderRoute`.
  */
 export type TeamMemoryMcpRoute = <E, R>(

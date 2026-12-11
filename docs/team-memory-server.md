@@ -1,19 +1,18 @@
 # Team memory server operator guide
 
-This guide is for the operator of the Threadnote team memory server in phase 1, and for the phase 2 split into reader
-replicas and one writer (see [Phase 2: readers and one writer](#phase-2-readers-and-one-writer)). The server gives remote agents, such as
+This guide is for the operator of the Threadnote team memory server as a single server, and for the scaled deployment with reader
+replicas and one writer (see [Scaled deployment: readers and one writer](#scaled-deployment-readers-and-one-writer)). The server gives remote agents, such as
 Cursor Cloud agents, the memory tools `recall_context`, `read_context`, `list_context`, `remember_context`, and
-`memory_write_status` through one MCP Gateway catalog entry. The agents need no Threadnote installation, no share
+`memory_write_status` through one server entry of your MCP gateway or remote MCP client. The agents need no Threadnote installation, no share
 clone, and no repository credential.
 
 The platform manifests (Deployment, Service, volume, secrets, and scrape config) live in the company deployment
 repository. This guide gives the values that they must have.
 
-## Phase 1 rules
+## Current limits
 
 - Run one pod. It runs every role (`--role all`): the HTTP tools, the writer, the change feed, and the snapshots.
 - Every request resolves to the shared `gateway` principal, and every configured share is allowed.
-- Serve only the `threadnote` share and one team share. Do not add a third share in phase 1.
 - Server commits use the GitHub App bot as author. Laptop publishes keep the real author of the person.
 - Memory metadata records the client name from `X-Forwarded-User-Agent` in `source_agent_client` with the prefix
   `unverified:`. The gateway does not prove the name.
@@ -99,12 +98,12 @@ config resolve from the directory of the config file.
 }
 ```
 
-- `bearerTokenFile`: the token that MCP Gateway sends. The server reads the file again when it changes.
+- `bearerTokenFile`: the token that your MCP gateway sends. The server reads the file again when it changes.
 - The GitHub App installation token file is named by the environment variable `THREADNOTE_GIT_TOKEN_FILE`. The image
   sets it to `/var/run/secrets/threadnote/git-token/token`, which is also the default. The credential helper reads the
   token from it, and the writer exports its age.
 - `objectStore`: the S3 bucket for the change feed and the snapshots. The server does not start without it.
-- `writerUrl`: only for the phase 2 reader role, the internal URL of the writer Service, for example
+- `writerUrl`: only for the scaled deployment reader role, the internal URL of the writer Service, for example
   `http://threadnote-writer:8080`. Give only the origin: a user name, a password, a path, a query, or a fragment is
   refused. Plain `http` is allowed for a Service in the cluster.
 - `limits` is optional. A change of `limits` applies only after a restart. Other config changes apply without a
@@ -114,7 +113,7 @@ config resolve from the directory of the config file.
 
 The server uses the Bun S3 client. It reads credentials only from the environment: `AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, and `AWS_REGION` (the `S3_` names also work). It does not read AWS profile
-files, instance metadata, or web identity tokens. Thus IRSA and EKS Pod Identity do not work in phase 1. Put an access
+files, instance metadata, or web identity tokens. Thus IRSA and EKS Pod Identity do not work. Put an access
 key of a user that can only read and write the bucket prefix in a Kubernetes secret, give it to the pod as environment
 variables, and rotate it on your normal schedule.
 
@@ -145,9 +144,9 @@ with `BatchMode`, a connect timeout, and keepalives for SSH. The clone setting w
 To rotate the App private key, make a new key in the App settings, update the External Secrets source, wait for the
 next token, and then delete the old key. To stop all access at once, suspend the App installation.
 
-## Catalog entry
+## Server entry
 
-Add one MCP Gateway catalog entry with the name `threadnote`. It points to `http://<service>:8080/mcp` and sends the
+Add one server entry to your MCP gateway or remote MCP client with the name `threadnote`. It points to `http://<service>:8080/mcp` and sends the
 bearer token from `bearerTokenFile`. The entry does not change when you add a share.
 
 ## Add a team share
@@ -155,10 +154,8 @@ bearer token from `bearerTokenFile`. The entry does not change when you add a sh
 1. Install the GitHub App on the share repository.
 2. Add one entry to `shares` in the config, with the `id` and the HTTPS `remote`.
 3. Roll out the config change like any config change. The server clones the share within about 15 seconds. You do not
-   create a new deployment, and the catalog entry does not change.
+   create a new deployment, and the server entry does not change.
 4. Read `/readyz`. It names a share that is not served yet.
-
-Keep the phase 1 limit: the `threadnote` share and one team share.
 
 ## Health and alerts
 
@@ -195,7 +192,7 @@ After you recover or drop the local version, run `threadnote serve admin resolve
 
 ## Upgrade
 
-In phase 1, an upgrade restarts the one pod with the `Recreate` strategy. All tools are unavailable during the restart.
+In a single server, an upgrade restarts the one pod with the `Recreate` strategy. All tools are unavailable during the restart.
 Tool calls fail until the new pod is ready, and then they succeed. A restart loses no acknowledged write: the writer
 commits each durable write locally before its receipt, and on start it pushes the commits that the remote does not
 have.
@@ -207,9 +204,9 @@ have.
 Before a release that changes the handoff format, take an EBS snapshot of the writer volume. Handoffs are only on the
 volume and in the object store, never in Git.
 
-## Phase 2: readers and one writer
+## Scaled deployment: readers and one writer
 
-Phase 2 splits the one pod into reader replicas and one writer. Keep phase 1 (`--role all`) until you need more
+The scaled deployment splits the one pod into reader replicas and one writer. Keep the single server (`--role all`) until you need more
 read capacity: the writer serves reads in the `all` role as before.
 
 | Workload | Kind        | Command                                 | Volume                       |
@@ -217,14 +214,14 @@ read capacity: the writer serves reads in the `all` role as before.
 | Writer   | StatefulSet | `threadnote serve --http --role all`    | the writer volume (one, RWO) |
 | Readers  | Deployment  | `threadnote serve --http --role reader` | `emptyDir` for the data home |
 
-- The writer is a StatefulSet with one replica and the writer volume, as in phase 1. Give it its own Service, for
+- The writer is a StatefulSet with one replica and the writer volume, as in a single server. Give it its own Service, for
   example `threadnote-writer`, and set that URL as `writerUrl` in the config of the readers.
-- The readers are a Deployment behind the Service that the catalog entry names. Scale it for read load. A reader keeps
+- The readers are a Deployment behind the Service that the server entry names. Scale it for read load. A reader keeps
   no state that a restart loses: it starts from the newest snapshot in the object store and follows the change feed.
   The writer publishes its first snapshot only after its first write. A reader that starts before it has only the
   memories of the feed; its first snapshot then adds the memories that the writer had from the clone of each share.
   It needs read access to the bucket prefix, no Git access, and no Git token.
-- A reader serves only the stateless MCP protocol `2026-07-28`. A 2025 handshake gets `400`. Make sure that MCP Gateway
+- A reader serves only the stateless MCP protocol `2026-07-28`. A 2025 handshake gets `400`. Make sure that your MCP gateway
   uses the stateless protocol upstream before you route agents to the readers.
 - A reader serves `recall_context`, `read_context`, and `list_context` from its copy. Each result has the snapshot and
   overlay sequences in `_meta`.
@@ -235,7 +232,7 @@ read capacity: the writer serves reads in the `all` role as before.
   `authorization`, `content-type`, `accept`, `mcp-protocol-version`, `mcp-method`, `mcp-name`,
   `x-forwarded-user-agent`, and `x-request-id`, and it passes on a writer answer of at most 32 MiB. A forwarded call
   waits 5 seconds longer than the tool deadline of the writer, so a slow write gets the answer of the writer, but at
-  most 58 seconds, so the agent gets `writer-answer-lost` before the 60-second gateway limit. A read
+  most 58 seconds, so the agent gets `writer-answer-lost` before the 60-second call limit that many gateways use. A read
   with a `minSequence` that the reader has not reached in 2 seconds goes to the writer too, so an agent reads its own
   writes.
 - A memory whose newest change came in the change feed without its body (a very large Git change) is stale on the
@@ -251,7 +248,7 @@ read capacity: the writer serves reads in the `all` role as before.
   counts `threadnote_reader_follow_failures_total` (only the background follow counts; the extra polls of reads that
   wait for a `minSequence` do not); the alert `ThreadnoteTeamMemoryReaderBehind` opens a ticket.
 
-### Phase 2 rollout order
+### Scaled deployment rollout order
 
 Roll out readers before the writer. A reader reads the snapshot and change-feed format of its own release and of the
 next one, so new readers can serve the data of an old writer and of a new writer.
@@ -293,7 +290,7 @@ after server changes. It uses the real image and the real server; only the platf
 
 ```sh
 bun deploy/team-memory/local/build-release.ts   # Linux release archive of the committed HEAD
-bun deploy/team-memory/local/smoke.ts           # image, phase 1, phase 2, then removes its containers and volumes
+bun deploy/team-memory/local/smoke.ts           # image, single, scaled, then removes its containers and volumes
 ```
 
 - `build-release.ts` runs the CI release build (`bun run build:release` and `bun run archive:release`) in the pinned
@@ -305,21 +302,21 @@ bun deploy/team-memory/local/smoke.ts           # image, phase 1, phase 2, then 
 - The pods run as user `10001` with a read-only root file system, `/tmp` as tmpfs, and no capabilities. The writer
   has a named volume; the readers have a tmpfs data home and no Git credentials.
 - Stand-ins: an SSH Git server for the share remotes, SeaweedFS as the S3 object store (the public MinIO images are
-  no longer published), nginx as MCP Gateway (it replaces the caller credentials with the bearer token, sets
+  no longer published), nginx as the MCP gateway (it replaces the caller credentials with the bearer token, sets
   `X-Forwarded-User-Agent` and `X-Request-Id`, has no session affinity, and stops a call after 60 seconds), and
   Prometheus with `alerts.yaml`.
 - The smoke records PASS, FAIL, or GAP (a known product gap) for each scenario in
   `$THREADNOTE_REPLICA_WORK/smoke-results.json`. Use `--keep` to keep the containers, `--skip-build` to reuse the
-  image, and `--only phase1` or `--only phase2`.
+  image, and `--only single` or `--only scaled`.
 
 What it proves: the image build path, the stateless protocol through a gateway, the tool contract, routing, content
 hash conflicts, retries without duplicates, the bot author, the change feed and snapshots in an S3 API, push retry,
-rebase, conflicts, a stuck share and `retry-share`, crash and volume recovery, phase 2 read-your-writes, write
+rebase, conflicts, a stuck share and `retry-share`, crash and volume recovery, scaled-deployment read-your-writes, write
 forwarding, a writer that is down or hung, a new reader from a snapshot, the metrics, and the alert rules.
 
 What it cannot prove:
 
-- MCP Gateway itself: which protocol revision the portal uses upstream, its real timeout behavior, and its headers.
+- Your real MCP gateway: which protocol revision it uses upstream, its real timeout behavior, and its headers.
   nginx applies its 60 seconds to each read, not to the full call, so the smoke measures the call time itself.
 - GitHub: the App installation token, its expiry and a `401` on push, `403` and protected-branch replies, and the
   webhook delivery. The image gives the token only to `https://github.com`, so the replica uses SSH remotes and checks

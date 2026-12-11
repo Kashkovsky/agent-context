@@ -24,7 +24,7 @@ groups:
           team: threadnote-maintainers
         annotations:
           summary: 'No scrape of the team memory writer for 2 minutes.'
-          description: 'The writer does not answer /metrics. All tools are unavailable in phase 1.'
+          description: 'The writer does not answer /metrics. All tools are unavailable.'
 
       - alert: ThreadnoteTeamMemoryTokenFailure
         expr: sum by (share) (increase(threadnote_share_push_token_failures_total[15m])) > 0

@@ -64,7 +64,7 @@ const requestId = (body: unknown): string | number | null =>
     : null;
 
 /**
- * Phase 1 admission of 2025 MCP sessions. The Effect MCP layer can end a session only through DELETE, so an idle
+ * Single-server admission of 2025 MCP sessions. The Effect MCP layer can end a session only through DELETE, so an idle
  * session expires through `terminate`, an internal DELETE. Over the cap, idle sessions expire first; if the count is
  * still at the cap, a new initialize gets a busy result with a retry hint.
  */

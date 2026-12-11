@@ -46,7 +46,7 @@ const READ_TOOLS: ReadonlySet<string> = new Set(['list_context', 'read_context',
 
 /**
  * The only caller headers that go to the writer: the bearer token, the MCP content negotiation and protocol, the client
- * name that MCP Gateway adds (`source_agent_client`), and the correlation ID.
+ * name that the MCP gateway adds (`source_agent_client`), and the correlation ID.
  */
 const FORWARDED_HEADERS: ReadonlySet<string> = new Set([
   'accept',
@@ -347,7 +347,7 @@ const staleListedUris = (
 };
 
 /**
- * The phase 2 routing of one stateless MCP call on a reader:
+ * The scaled-deployment routing of one stateless MCP call on a reader:
  *
  * - `remember_context` and `memory_write_status` go to the writer. When the request clearly did not reach the writer
  *   they get `busy` with a retry hint, and nothing is written. When the writer can have received it, they get

@@ -1,6 +1,6 @@
 ---
 name: threadnote-team-memory
-description: Use the remote Threadnote team memory tools of the `threadnote` MCP Gateway entry. Use in a Cursor Cloud agent or another agent that has no local Threadnote installation.
+description: Use the remote Threadnote team memory tools of the `threadnote` MCP server entry. Use in a Cursor Cloud agent or another agent that has no local Threadnote installation.
 ---
 
 # Threadnote team memory

@@ -63,7 +63,7 @@ export interface TeamMemoryReaderSequences {
 }
 
 /**
- * A phase 2 reader. It keeps no state that a restart loses: it starts from the newest snapshot in the object store
+ * A scaled-deployment reader. It keeps no state that a restart loses: it starts from the newest snapshot in the object store
  * and follows the change feed after it as an overlay on its own data home.
  *
  * - A snapshot is adopted only when it is newer than the current one. Its memory archive parts are checked against

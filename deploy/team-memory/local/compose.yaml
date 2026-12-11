@@ -1,9 +1,9 @@
 # Local replica of the team memory server deployment. See "Local replica" in docs/team-memory-server.md.
 #
 #   bun deploy/team-memory/local/build-release.ts   # the Linux release archive of HEAD
-#   bun deploy/team-memory/local/smoke.ts           # builds the image, runs both phases, removes what it made
+#   bun deploy/team-memory/local/smoke.ts           # builds the image, runs both shapes, removes what it made
 #
-# Profiles: `phase1` runs one `all` pod (the writer) behind the gateway; `phase2` adds two readers and routes the
+# Profiles: `single` runs one `all` pod (the writer) behind the gateway; `scaled` adds two readers and routes the
 # gateway to the readers. The writer always runs `--role all`, as in the guide.
 name: threadnote-team-memory-replica
 
@@ -97,7 +97,7 @@ services:
 
   writer:
     <<: *threadnote
-    profiles: [phase1, phase2]
+    profiles: [single, scaled]
     volumes:
       - config:/etc/threadnote/team-memory:ro
       - bearer:/var/run/secrets/threadnote/bearer:ro
@@ -112,7 +112,7 @@ services:
 
   reader-a: &reader
     <<: *threadnote
-    profiles: [phase2]
+    profiles: [scaled]
     command:
       [
         serve,
@@ -139,11 +139,11 @@ services:
   # A reader that the smoke starts late, to prove that a new reader becomes ready from the newest snapshot.
   reader-c:
     <<: *reader
-    profiles: [phase2-late]
+    profiles: [scaled-late]
 
   gateway:
     image: nginx:1.27-alpine
-    profiles: [phase1, phase2]
+    profiles: [single, scaled]
     entrypoint: ['/bin/sh', '-ec']
     command:
       - GATEWAY_BEARER_TOKEN="$$(cat /var/run/secrets/threadnote/bearer/token)"; export GATEWAY_BEARER_TOKEN; exec /docker-entrypoint.sh nginx -g 'daemon off;'
@@ -159,7 +159,7 @@ services:
 
   prometheus:
     image: prom/prometheus:v3.4.1
-    profiles: [phase1, phase2]
+    profiles: [single, scaled]
     command: [--config.file=/etc/prometheus/prometheus.yml, --web.listen-address=:9090]
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro

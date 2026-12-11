@@ -1,12 +1,12 @@
 /**
- * Smoke of the local team memory replica. It drives MCP over HTTP like MCP Gateway (stateless 2026-07-28, no
+ * Smoke of the local team memory replica. It drives MCP over HTTP like an MCP gateway (stateless 2026-07-28, no
  * session) and records PASS or FAIL for each scenario, with the RFC section it checks.
  *
  *   bun deploy/team-memory/local/build-release.ts   # once per commit
- *   bun deploy/team-memory/local/smoke.ts [--keep] [--skip-build] [--only phase1|phase2]
+ *   bun deploy/team-memory/local/smoke.ts [--keep] [--skip-build] [--only single|scaled]
  *
- * It builds the image from the release archive, runs phase 1 (one `all` pod) and phase 2 (one writer, two readers),
- * and removes the containers and volumes of the compose project at the end unless `--keep` is given. Results go to
+ * It builds the image from the release archive, runs the single server (one `all` pod) and the scaled deployment
+ * (one writer, two readers), and removes the containers and volumes of the compose project at the end unless `--keep` is given. Results go to
  * stdout and to `$THREADNOTE_REPLICA_WORK/smoke-results.json`.
  */
 import {S3Client} from 'bun';
@@ -76,7 +76,7 @@ const must = async (cmd: readonly string[], options?: Parameters<typeof run>[1])
 };
 let composeEnv: Fields = {};
 const compose = (args: readonly string[], options: Parameters<typeof run>[1] = {}) =>
-  run(['docker', 'compose', '--profile', 'phase1', '--profile', 'phase2', '--profile', 'phase2-late', ...args], {
+  run(['docker', 'compose', '--profile', 'single', '--profile', 'scaled', '--profile', 'scaled-late', ...args], {
     ...options,
     env: {...composeEnv, ...options.env},
   });
@@ -379,15 +379,15 @@ const buildImage = async () => {
   });
 };
 
-const upPhase = async (phase: 'phase1' | 'phase2') => {
+const upShape = async (shape: 'single' | 'scaled') => {
   await compose(['down', '-v', '--remove-orphans'], {timeoutMs: 180_000});
   composeEnv =
-    phase === 'phase1'
+    shape === 'single'
       ? {GATEWAY_UPSTREAMS: 'server writer:8080 resolve;'}
       : {GATEWAY_UPSTREAMS: 'server reader-a:8080 resolve; server reader-b:8080 resolve;'};
   await must(['docker', 'compose', 'build', 'init'], {timeoutMs: 600_000});
   const services =
-    phase === 'phase1'
+    shape === 'single'
       ? ['writer', 'gateway', 'prometheus']
       : ['writer', 'reader-a', 'reader-b', 'gateway', 'prometheus'];
   await composeMust(['up', '-d', ...services], {timeoutMs: 600_000});
@@ -409,16 +409,16 @@ const upPhase = async (phase: 'phase1' | 'phase2') => {
 };
 
 // ---------------------------------------------------------------------------------------------------------------
-// Phase 1: one `all` pod behind the gateway.
+// Single server: one `all` pod behind the gateway.
 
-const phase1 = async () => {
-  await upPhase('phase1');
+const single = async () => {
+  await upShape('single');
   let writer = await portOf('writer', 8080);
   const project = 'threadnote';
   const topic = `replica-smoke-${RUN}`;
   let receipt: Fields = {};
 
-  await scenario('p1-health', 'Observability; Phase 1 readiness (guide: Health and alerts)', async () => {
+  await scenario('single-health', 'Observability; single-server readiness (guide: Health and alerts)', async () => {
     await eventually(
       '/healthz',
       async () => ((await http(`${writer}/healthz`)).status === 200 ? true : undefined),
@@ -441,7 +441,7 @@ const phase1 = async () => {
   });
 
   await scenario(
-    'p1-tools-list',
+    'single-tools-list',
     'Request context; Agent guidance (tool descriptions carry the contract)',
     async () => {
       const listed = await mcp('tools/list', {});
@@ -458,23 +458,27 @@ const phase1 = async () => {
     },
   );
 
-  await scenario('p1-2025-session', 'Protocol and replicas (phase 1 accepts 2025 sessions with a cap)', async () => {
-    const response = await http(`${GATEWAY}/mcp`, {
-      body: JSON.stringify({
-        id: 1,
-        jsonrpc: '2.0',
-        method: 'initialize',
-        params: {capabilities: {}, clientInfo: {name: 'legacy', version: '1'}, protocolVersion: '2025-06-18'},
-      }),
-      headers: {accept: 'application/json, text/event-stream', 'content-type': 'application/json'},
-      method: 'POST',
-    });
-    const session = response.headers.get('mcp-session-id');
-    check(response.status === 200 && session, `2025 initialize answered ${response.status} without a session`);
-    return `phase 1 accepts a 2025 initialize: 200 with mcp-session-id`;
-  });
+  await scenario(
+    'single-2025-session',
+    'Protocol and replicas (the single server accepts 2025 sessions with a cap)',
+    async () => {
+      const response = await http(`${GATEWAY}/mcp`, {
+        body: JSON.stringify({
+          id: 1,
+          jsonrpc: '2.0',
+          method: 'initialize',
+          params: {capabilities: {}, clientInfo: {name: 'legacy', version: '1'}, protocolVersion: '2025-06-18'},
+        }),
+        headers: {accept: 'application/json, text/event-stream', 'content-type': 'application/json'},
+        method: 'POST',
+      });
+      const session = response.headers.get('mcp-session-id');
+      check(response.status === 200 && session, `2025 initialize answered ${response.status} without a session`);
+      return `the single server accepts a 2025 initialize: 200 with mcp-session-id`;
+    },
+  );
 
-  await scenario('p1-recall-read-list', 'Recall; Consistency (phase 1)', async () => {
+  await scenario('single-recall-read-list', 'Recall; Consistency (single server)', async () => {
     const recall = await eventually(
       'recall of the seeded memory',
       async () => {
@@ -498,8 +502,8 @@ const phase1 = async () => {
 
   const requestId = `replica-request-${RUN}`;
   await scenario(
-    'p1-remember-receipt-push-author',
-    'Durable write; Phase 1 tradeoffs (bot author, unverified client)',
+    'single-remember-receipt-push-author',
+    'Durable write; Current limits (bot author, unverified client)',
     async () => {
       const write = await tool(
         'remember_context',
@@ -530,7 +534,7 @@ const phase1 = async () => {
   );
 
   await scenario(
-    'p1-request-log',
+    'single-request-log',
     'Observability (the structured log stays the source for request detail)',
     async () => {
       const logged = await compose([
@@ -550,7 +554,7 @@ const phase1 = async () => {
     'Known gap: the server data home has no layout.json, so the production log writes nothing, and the correlation ID is not logged.',
   );
 
-  await scenario('p1-write-routing', 'Write routing', async () => {
+  await scenario('single-write-routing', 'Write routing', async () => {
     const existing = await tool('remember_context', {
       kind: 'durable',
       project: 'payments',
@@ -571,7 +575,7 @@ const phase1 = async () => {
     return `existing project payments routed to platform; new project rejected with the share list: ${fresh.text.slice(0, 160)}`;
   });
 
-  await scenario('p1-retry-no-duplicate', 'Concurrent updates (same content hash: no new commit)', async () => {
+  await scenario('single-retry-no-duplicate', 'Concurrent updates (same content hash: no new commit)', async () => {
     const before = await onGitServer('git -C /srv/git/threadnote-memory.git rev-list --count main');
     check(typeof receipt.sequence === 'number', 'no receipt from the earlier write');
     const again = await tool('remember_context', {
@@ -591,7 +595,7 @@ const phase1 = async () => {
     return `retry returned the original sequence ${String(receipt.sequence)}; remote commit count stayed ${after.trim()}`;
   });
 
-  await scenario('p1-concurrent-conflict', 'Concurrent updates (memory-conflict)', async () => {
+  await scenario('single-concurrent-conflict', 'Concurrent updates (memory-conflict)', async () => {
     const uri = String(receipt.memoryUri);
     const hash = String((await tool('read_context', {responseFormat: 'dual', uri})).structured.contentHash);
     const writes = await Promise.all(
@@ -637,8 +641,8 @@ const phase1 = async () => {
   });
 
   await scenario(
-    'p1-recall-in-time',
-    'Consistency (phase 1: recall sees a new memory after the batch index update)',
+    'single-recall-in-time',
+    'Consistency (single server: recall sees a new memory after the batch index update)',
     async () => {
       const begin = Date.now();
       const write = await tool('remember_context', {
@@ -666,7 +670,7 @@ const phase1 = async () => {
   );
 
   await scenario(
-    'p1-change-feed-snapshot',
+    'single-change-feed-snapshot',
     'Snapshots; Storage (change feed and snapshot in the object store)',
     async () => {
       const feed = await eventually(
@@ -691,7 +695,7 @@ const phase1 = async () => {
     },
   );
 
-  await scenario('p1-laptop-publish-notification', 'Freshness (publish notification)', async () => {
+  await scenario('single-laptop-publish-notification', 'Freshness (publish notification)', async () => {
     const path = `durable/projects/${project}/laptop-${RUN}.md`;
     await onGitServer(
       `w=$(mktemp -d); git clone -q /srv/git/threadnote-memory.git "$w"; mkdir -p "$w/durable/projects/${project}"; ` +
@@ -714,7 +718,7 @@ const phase1 = async () => {
   });
 
   await scenario(
-    'p1-push-transient-and-rebase-conflict',
+    'single-push-transient-and-rebase-conflict',
     'Push failures and crash recovery (network error -> degraded; rebase conflict -> conflict flow)',
     async () => {
       const path = `durable/projects/${project}/${topic}.md`;
@@ -768,7 +772,7 @@ const phase1 = async () => {
     },
   );
 
-  await scenario('p1-push-rebase-clean', 'Push failures (non-fast-forward: fetch, rebase, push)', async () => {
+  await scenario('single-push-rebase-clean', 'Push failures (non-fast-forward: fetch, rebase, push)', async () => {
     await onGitServer(
       `w=$(mktemp -d); git clone -q /srv/git/threadnote-memory.git "$w"; mkdir -p "$w/durable/projects/${project}"; ` +
         `printf 'MEMORY\\nkind: durable\\nstatus: active\\nproject: ${project}\\ntopic: other-${RUN}\\n\\nAnother laptop memory.\\n' > "$w/durable/projects/${project}/other-${RUN}.md"; ` +
@@ -789,7 +793,7 @@ const phase1 = async () => {
   });
 
   await scenario(
-    'p1-push-permanent-stuck-retry',
+    'single-push-permanent-stuck-retry',
     'Push failures (permanent error -> stuck; operator retry-share)',
     async () => {
       await asOperator(
@@ -845,35 +849,39 @@ const phase1 = async () => {
     },
   );
 
-  await scenario('p1-token-file-rotation', 'Git access (token file read on each Git call, no restart)', async () => {
-    const fill = (host: string) =>
-      compose(['exec', '-T', 'writer', 'git', 'credential', 'fill'], {input: `protocol=https\nhost=${host}\n\n`});
-    const first = await fill('github.com');
-    const ageBefore = metricValue(await metricsOf(writer), 'threadnote_git_token_file_age_seconds');
-    await sleep(3000);
-    // Like the kubelet: write the new secret next to the old one and swap it in with one rename.
-    await asOperator(
-      'printf "rotated-%s" "$(date +%s)" > /run/replica/git-token/.token.new; chown 10001:10001 /run/replica/git-token/.token.new; chmod 0400 /run/replica/git-token/.token.new; mv /run/replica/git-token/.token.new /run/replica/git-token/token',
-    );
-    const second = await fill('github.com');
-    const other = await fill('gitlab.example.com');
-    const ageAfter = metricValue(await metricsOf(writer), 'threadnote_git_token_file_age_seconds');
-    const password = (text: string) => /password=(.*)/u.exec(text)?.[1];
-    check(
-      password(first.out) !== undefined &&
-        password(second.out)?.startsWith('rotated-') &&
-        password(first.out) !== password(second.out),
-      'the helper did not return the rotated token',
-    );
-    check(password(other.out) === undefined, 'the helper answered another host');
-    check(
-      ageBefore !== undefined && ageAfter !== undefined && ageAfter < ageBefore,
-      `token age ${String(ageBefore)} -> ${String(ageAfter)}`,
-    );
-    return `git credential fill for https://github.com returned the old then the rotated token without a restart; another host got no password; token file age ${ageBefore} s -> ${ageAfter} s`;
-  });
+  await scenario(
+    'single-token-file-rotation',
+    'Git access (token file read on each Git call, no restart)',
+    async () => {
+      const fill = (host: string) =>
+        compose(['exec', '-T', 'writer', 'git', 'credential', 'fill'], {input: `protocol=https\nhost=${host}\n\n`});
+      const first = await fill('github.com');
+      const ageBefore = metricValue(await metricsOf(writer), 'threadnote_git_token_file_age_seconds');
+      await sleep(3000);
+      // Like the kubelet: write the new secret next to the old one and swap it in with one rename.
+      await asOperator(
+        'printf "rotated-%s" "$(date +%s)" > /run/replica/git-token/.token.new; chown 10001:10001 /run/replica/git-token/.token.new; chmod 0400 /run/replica/git-token/.token.new; mv /run/replica/git-token/.token.new /run/replica/git-token/token',
+      );
+      const second = await fill('github.com');
+      const other = await fill('gitlab.example.com');
+      const ageAfter = metricValue(await metricsOf(writer), 'threadnote_git_token_file_age_seconds');
+      const password = (text: string) => /password=(.*)/u.exec(text)?.[1];
+      check(
+        password(first.out) !== undefined &&
+          password(second.out)?.startsWith('rotated-') &&
+          password(first.out) !== password(second.out),
+        'the helper did not return the rotated token',
+      );
+      check(password(other.out) === undefined, 'the helper answered another host');
+      check(
+        ageBefore !== undefined && ageAfter !== undefined && ageAfter < ageBefore,
+        `token age ${String(ageBefore)} -> ${String(ageAfter)}`,
+      );
+      return `git credential fill for https://github.com returned the old then the rotated token without a restart; another host got no password; token file age ${ageBefore} s -> ${ageAfter} s`;
+    },
+  );
 
-  await scenario('p1-metrics-alerts-prometheus', 'Observability (metrics, alert rules, privacy)', async () => {
+  await scenario('single-metrics-alerts-prometheus', 'Observability (metrics, alert rules, privacy)', async () => {
     const anonymous = await http(`${writer}/metrics`);
     const metrics = await metricsOf(writer);
     const rules = await Bun.file(join(here, '..', 'alerts.yaml')).text();
@@ -920,7 +928,7 @@ const phase1 = async () => {
   });
 
   await scenario(
-    'p1-handoff-scope',
+    'single-handoff-scope',
     'Handoffs (recall returns a handoff only for its project and branch)',
     async () => {
       const branch = `feature-${RUN}`;
@@ -955,7 +963,7 @@ const phase1 = async () => {
   );
 
   await scenario(
-    'p1-pod-crash-unpushed',
+    'single-pod-crash-unpushed',
     'Push failures and crash recovery (pod crash loses no acknowledged write)',
     async () => {
       await composeMust(['stop', 'gitserver']);
@@ -986,8 +994,8 @@ const phase1 = async () => {
   );
 
   await scenario(
-    'p1-restart-unavailable-then-ok',
-    'Upgrades (phase 1 Recreate: tools fail during the restart, then succeed)',
+    'single-restart-unavailable-then-ok',
+    'Upgrades (single server Recreate: tools fail during the restart, then succeed)',
     async () => {
       await composeMust(['stop', 'writer']);
       const during = await tool('recall_context', {project, query: 'release train'});
@@ -1009,7 +1017,7 @@ const phase1 = async () => {
   );
 
   await scenario(
-    'p1-volume-loss-recovery',
+    'single-volume-loss-recovery',
     'Storage; Push failures and crash recovery (writer volume loss)',
     async () => {
       // An acknowledged write that only the change feed holds: Git is down, so it is not pushed before the loss.
@@ -1068,18 +1076,18 @@ const phase1 = async () => {
 };
 
 // ---------------------------------------------------------------------------------------------------------------
-// Phase 2: one writer, two readers behind the gateway, a third reader later.
+// Scaled deployment: one writer, two readers behind the gateway, a third reader later.
 
-const phase2 = async () => {
-  await upPhase('phase2');
+const scaled = async () => {
+  await upShape('scaled');
   let writer = await portOf('writer', 8080);
   const project = 'threadnote';
   let readerA = await portOf('reader-a', 8080);
   const readerB = await portOf('reader-b', 8080);
 
   await scenario(
-    'p2-readers-ready',
-    'Scaling (phase 2); Snapshots (reader starts from the newest snapshot)',
+    'scaled-readers-ready',
+    'Scaling (scaled deployment); Snapshots (reader starts from the newest snapshot)',
     async () => {
       await waitReady(writer);
       const starting = await http(`${readerA}/readyz`);
@@ -1089,7 +1097,7 @@ const phase2 = async () => {
     },
   );
 
-  await scenario('p2-2025-refused', 'Protocol and replicas (readers accept only 2026-07-28)', async () => {
+  await scenario('scaled-2025-refused', 'Protocol and replicas (readers accept only 2026-07-28)', async () => {
     const response = await http(`${GATEWAY}/mcp`, {
       body: JSON.stringify({
         id: 1,
@@ -1112,7 +1120,7 @@ const phase2 = async () => {
   let sequence = 0;
   let uri = '';
   await scenario(
-    'p2-read-your-writes',
+    'scaled-read-your-writes',
     'Consistency (minSequence); Write routing (reader forwards writes)',
     async () => {
       const write = await tool(
@@ -1143,7 +1151,7 @@ const phase2 = async () => {
   );
 
   await scenario(
-    'p2-concurrent-conflict-two-readers',
+    'scaled-concurrent-conflict-two-readers',
     'Concurrent updates (stale reader -> memory-conflict, safe)',
     async () => {
       const hash = String(
@@ -1187,7 +1195,7 @@ const phase2 = async () => {
   );
 
   await scenario(
-    'p2-new-reader-from-snapshot',
+    'scaled-new-reader-from-snapshot',
     'Snapshots; Scaling (a new reader downloads the snapshot)',
     async () => {
       const snapshot = await eventually(
@@ -1212,8 +1220,8 @@ const phase2 = async () => {
   );
 
   await scenario(
-    'p2-writer-down-reads-and-busy',
-    'Upgrades (phase 2 writer restart); Consistency (staleness notice); Observability (writer down)',
+    'scaled-writer-down-reads-and-busy',
+    'Upgrades (scaled deployment writer restart); Consistency (staleness notice); Observability (writer down)',
     async () => {
       // Readers A and B started before the first snapshot: its first adoption fills the memories of the share clone.
       for (const url of [readerA, readerB])
@@ -1280,8 +1288,8 @@ const phase2 = async () => {
   );
 
   await scenario(
-    'p2-writer-hung-answer-lost',
-    'Request context (60 s gateway limit); Write routing (writer-answer-lost)',
+    'scaled-writer-hung-answer-lost',
+    'Request context (60 s call limit); Write routing (writer-answer-lost)',
     async () => {
       await composeMust(['pause', 'writer']);
       const [direct, viaGateway] = await Promise.all([
@@ -1303,14 +1311,14 @@ const phase2 = async () => {
       // nginx applies its 60 s to each read, the real gateway to the whole call: the answer must come in under 60 s.
       check(
         viaGateway.status === 200 && lost(viaGateway) && viaGateway.ms < 60_000,
-        `through the 60 s gateway after ${viaGateway.ms} ms: HTTP ${viaGateway.status} ${viaGateway.text.slice(0, 160)}`,
+        `through the 60 s gateway limit after ${viaGateway.ms} ms: HTTP ${viaGateway.status} ${viaGateway.text.slice(0, 160)}`,
       );
       return `paused writer: reader answered writer-answer-lost after ${direct.ms} ms; through the gateway HTTP ${viaGateway.status} writer-answer-lost after ${viaGateway.ms} ms (< 60 s limit)`;
     },
   );
 
   readerA = await portOf('reader-a', 8080);
-  await scenario('p2-reader-metrics', 'Observability (reader freshness metrics)', async () => {
+  await scenario('scaled-reader-metrics', 'Observability (reader freshness metrics)', async () => {
     const metrics = await metricsOf(readerA);
     // threadnote_reader_follow_failures_total appears with the first failed follow, so it is not required here.
     for (const name of [
@@ -1333,8 +1341,8 @@ const phase2 = async () => {
 try {
   mkdirSync(work, {recursive: true});
   if (!skipBuild) await buildImage();
-  if (only !== 'phase2') await phase1();
-  if (only !== 'phase1') await phase2();
+  if (only !== 'scaled') await single();
+  if (only !== 'single') await scaled();
 } catch (error) {
   await scenario('harness', 'n/a', async () => {
     throw error;

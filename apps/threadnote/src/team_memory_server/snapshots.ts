@@ -392,7 +392,7 @@ export const listSnapshotKeys = (objectStore: TeamMemoryObjectStore) =>
  * snapshot first uploads the pending feed records, so its sequence covers every change that it holds, and a pass at
  * or below that sequence no longer counts; the parts are content addressed, so only a part whose hash changed
  * uploads. Then retention keeps the last `keep` snapshots, the parts that they name, and the feed records after the
- * oldest of them. Phase 2 readers start from them. The scheduler fiber lives in the caller scope and survives a
+ * oldest of them. Scaled-deployment readers start from them. The scheduler fiber lives in the caller scope and survives a
  * failed or defective publish.
  */
 export const makeTeamMemorySnapshots = Effect.fnUntraced(function* (options: TeamMemorySnapshotsOptions) {

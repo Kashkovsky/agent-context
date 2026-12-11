@@ -3,7 +3,7 @@ import {Cause, Deferred, Duration, Effect, Option, Predicate} from 'effect';
 import type {DerivedIndexRefreshOutcome} from '@threadnote/recall/mcp/refresh';
 import {McpInput} from '../effect/ai/mcp.js';
 
-/** A phase 1 recall waits this long for the index update of its `minSequence` batch. */
+/** A single-server recall waits this long for the index update of its `minSequence` batch. */
 export const TEAM_MEMORY_RECALL_WAIT_MILLISECONDS = 5000;
 const WAIT_SECONDS = TEAM_MEMORY_RECALL_WAIT_MILLISECONDS / 1000;
 
@@ -32,13 +32,13 @@ const lexicalIndexed = (outcome: DerivedIndexRefreshOutcome) =>
 type Freshness = 'current' | 'stale';
 
 /**
- * Phase 1 read consistency: which journal sequences the recall index includes. `read_context` and `list_context` read
+ * Single-server read consistency: which journal sequences the recall index includes. `read_context` and `list_context` read
  * the store, which a write changes before its receipt, so they are current at once and ignore `minSequence`. Recall
  * reads the index. Each tracked batch is unindexed until a lexical index update finishes that started after the batch
  * was registered: the batch registers after its store change, and the lexical update rebuilds from the whole store.
  * So an update that started earlier never marks a later batch indexed, whatever order the updates finish in. A
  * recall waits up to 5 seconds for its `minSequence` while an index update runs or the sequence is not given out yet;
- * when no update runs, waiting cannot help, so it answers at once with a staleness notice. Phase 1 never rejects a
+ * when no update runs, waiting cannot help, so it answers at once with a staleness notice. The single server never rejects a
  * call because of `minSequence`.
  */
 export const makeTeamMemoryReadConsistency = (lastSequence: () => number) => {
@@ -162,7 +162,7 @@ export const withNotice = <A extends ToolResultLike>(
       };
 
 /**
- * A phase 1 recall with an optional `minSequence`: it waits for the index update of that batch, then runs the recall
+ * A single-server recall with an optional `minSequence`: it waits for the index update of that batch, then runs the recall
  * on the current index, with a staleness notice when the index did not include the batch.
  */
 export const recallAtSequence = <A extends ToolResultLike, E, R>(

@@ -1,4 +1,4 @@
-# MCP Gateway stand-in. Like the portal, it is the MCP client of the server: it replaces the caller credentials with
+# MCP gateway stand-in. Like a real gateway, it is the MCP client of the server: it replaces the caller credentials with
 # the configured server bearer token, forwards the client name as X-Forwarded-User-Agent and a request ID, keeps no
 # session affinity, and gives up on a tool call after 60 seconds.
 map $http_x_request_id $replica_request_id {
