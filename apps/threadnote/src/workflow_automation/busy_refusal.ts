@@ -31,8 +31,11 @@ export const contentionBlockedJob = (job: unknown) =>
   busyRefusalCodes.has(job.code);
 
 const repeatsRequest = 'After retryAfterMilliseconds, call next; it repeats this request.';
+/** How to run a `finishRetryNext` CLI line that names its proposal by placeholder. */
+export const finishProposalPlaceholderHint =
+  'In next.cli, replace <proposal> with the proposal JSON from next.arguments, quoted for the shell.';
 const placeholderHints = [
-  ['<proposal>', 'In next.cli, replace <proposal> with the proposal JSON from next.arguments, quoted for the shell.'],
+  ['<proposal>', finishProposalPlaceholderHint],
   ['<bindingsFile>', 'In next.cli, replace <bindingsFile> with a file that holds the bindings from next.arguments.'],
 ] as const;
 
