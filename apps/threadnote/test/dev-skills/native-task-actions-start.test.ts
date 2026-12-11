@@ -2740,19 +2740,37 @@ describe('native task actions', () => {
         },
       });
       const standardRunId = String(standardStart.taskRef);
-      // Compact confirmation chooses the first admission's delivery.
+      const approval = {
+        command: 'compact-confirm',
+        runId: standardRunId,
+        callerCwd: repo,
+        presentedIntentHash: String(standardStart.intentHash),
+        userDecision: 'approve',
+        userResponse: 'I approve this exact fixture change delivered as a PR.',
+        delivery: 'pr',
+      } as const;
+      // A missing base branch names the callable retry, which keeps the requested delivery.
       expect(
-        yield* runNativeTaskAction(config, {
-          command: 'compact-confirm',
-          runId: standardRunId,
-          callerCwd: repo,
-          presentedIntentHash: String(standardStart.intentHash),
-          userDecision: 'approve',
-          userResponse: 'I approve this exact fixture change delivered as a PR.',
-          baseBranch: 'main',
-          delivery: 'pr',
-        }).pipe(Effect.provideService(SystemInfo, testSystem)),
-      ).toMatchObject({status: 'admitted'});
+        yield* runNativeTaskAction(config, approval).pipe(Effect.provideService(SystemInfo, testSystem)),
+      ).toMatchObject({
+        status: 'missing-input',
+        next: {
+          tool: 'workflow_task_compact_confirm',
+          arguments: {presentedIntentHash: standardStart.intentHash, delivery: 'pr', baseBranch: '<baseBranch>'},
+          cli: expect.stringContaining('--base-branch'),
+        },
+      });
+      // Compact confirmation chooses the first admission's delivery.
+      const standardAdmitted = object(
+        yield* runNativeTaskAction(config, {...approval, baseBranch: 'main'}).pipe(
+          Effect.provideService(SystemInfo, testSystem),
+        ),
+      );
+      expect(standardAdmitted).toMatchObject({status: 'admitted', task: {next: {action: 'implement'}}});
+      // After admission the task card is the only next step; the approval packet stays behind detail=packet.
+      expect(object(object(standardAdmitted.task).authoring)).not.toHaveProperty('next');
+      for (const key of ['packet', 'authoringRef', 'continuation'])
+        expect(object(object(standardAdmitted.task).authoring)).not.toHaveProperty(key);
       expect((yield* readNativeWorkflowState(config, standardRunId))?.state.cycle?.state.plan.delivery).toBe('pr');
       // The approved delivery stays with the run: another mode refuses early, and a replay keeps the approved mode.
       const confirmStandard = (fields: object) =>

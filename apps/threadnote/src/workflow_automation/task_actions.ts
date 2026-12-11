@@ -90,6 +90,7 @@ import {
   nativeTaskStartShapeMessage,
   withConfirmArguments,
   compactBindingsMessage,
+  missingCompactBaseBranch,
   phaseBindingsInput,
   nativeCompactAwaitingReview,
 } from './task_start_support.js';
@@ -1001,7 +1002,7 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
           ? decodeStoredBindings(storedConfirmation.bindings)
           : undefined;
       if (!existingCycle && !request.baseBranch && !request.bindings && !storedBindings)
-        return {status: 'missing-input', intentHash, missingInputs: ['baseBranch for the local cycle']};
+        return missingCompactBaseBranch({runId: request.runId, callerCwd: checkout}, intentHash, request.delivery);
       const priorBindings = new Map(
         EffectArray.map(
           existingCycle?.plan.phases ?? [],

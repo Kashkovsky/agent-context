@@ -5,6 +5,7 @@ import {
   Option as EffectOption,
   Path,
   Predicate,
+  Record as EffectRecord,
   Schema,
   String as EffectString,
 } from 'effect';
@@ -656,6 +657,17 @@ const invalidTailRequalificationRoute = (
   });
 
 /** Read the canonical run, then use the guarded native inspection path before projecting a task. */
+/**
+ * After admission the task card owns the next step, so the view keeps only references to the confirmed plan. The
+ * approval packet and the authoring continuation stay readable through workflow_task_view detail=packet.
+ */
+const admittedAuthoringReference = (authoring: Readonly<Record<string, unknown>>) =>
+  EffectRecord.filter(
+    authoring,
+    (_, key) =>
+      !['packet', 'packetDetail', 'next', 'authoringRef', 'continuation', 'actorIdentity', 'blockers'].includes(key),
+  );
+
 export const readNativeTaskView = (config: RuntimeConfig, input: unknown) =>
   Effect.gen(function* () {
     const request = yield* Schema.decodeUnknownEffect(requestSchema, {onExcessProperty: 'error'})(input).pipe(
@@ -737,7 +749,8 @@ export const readNativeTaskView = (config: RuntimeConfig, input: unknown) =>
       authoringValue &&
       authoringRef &&
       Predicate.isObject(authoringValue.next) &&
-      authoringValue.next.action === 'compact-confirm'
+      authoringValue.next.action === 'compact-confirm' &&
+      authoringValue.status !== 'admitted'
         ? {
             ...authoringValue,
             authoringRef,
@@ -779,7 +792,7 @@ export const readNativeTaskView = (config: RuntimeConfig, input: unknown) =>
                 ),
               ),
             }
-          : {...view, authoring};
+          : {...view, authoring: admittedAuthoringReference(authoring)};
       const reconcileReady = authoring.status === 'awaiting-admission';
       if (reconcileReady && !stored.state.cycle) return {...view, authoring};
       const authoringAction =
