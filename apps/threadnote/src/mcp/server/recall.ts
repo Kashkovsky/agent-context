@@ -156,7 +156,6 @@ import {
   normalizeOptionalMetadata,
   optionalReplaceUri,
   optionalResourceUri,
-  requiredResourceUri,
   requiredResourceUriList,
   requiredText,
   uriSegment,
