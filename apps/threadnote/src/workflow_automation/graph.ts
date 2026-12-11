@@ -279,7 +279,7 @@ const deliveredJob = (job: DeliveredCommitGraphJob): DeliveredCommitGraphJob => 
  * for a manual index. One job exists per repository, commit and project: a retry reuses a running job and reports a
  * finished or failed one, and it never starts a second job for the same commit. A job whose process is gone before it
  * recorded an exit status was interrupted; its worktree is removed here and it is reported as failed. A source build or
- * a platform without `sh` starts no job.
+ * a platform without `sh` starts no job. A process id is checked for presence only, so a reused id reads as live.
  */
 export const warmWorkflowDeliveredCommitGraph = Effect.fn('workflowAutomation.warmDeliveredCommitGraph')(
   function* (config: RuntimeConfig, repo: string, project: string | undefined, commit: string) {
@@ -300,14 +300,27 @@ export const warmWorkflowDeliveredCommitGraph = Effect.fn('workflowAutomation.wa
         Effect.map(EffectString.trim),
         Effect.orElseSucceed(() => undefined),
       );
-    const exit = yield* read('exit');
-    if (exit === '0') return deliveredJob({state: 'done', statusPath});
-    if (exit !== undefined)
+    const live = deliveredJob({state: 'live', statusPath, retryAfterMilliseconds: workflowGraphRetryMilliseconds});
+    // Exit status 75 means builder admission gave the work to another builder of this repository: clear this job so a
+    // later retry starts a new one. Status 130 is an interrupted job.
+    const ended = Effect.fn('workflowAutomation.deliveredCommitJobEnded')(function* (exit: string) {
+      if (exit === '0') return deliveredJob({state: 'done', statusPath});
+      if (exit === '75') {
+        yield* removeDeliveredCommitWorktree(repo, worktree);
+        yield* fs.remove(directory, {recursive: true, force: true});
+        return live;
+      }
       return deliveredJob({
         state: 'failed',
-        reason: `the background index exited with status ${exit}`,
+        reason:
+          exit === '130'
+            ? 'the background index stopped before it finished'
+            : `the background index exited with status ${exit}`,
         statusPath,
       });
+    });
+    const exit = yield* read('exit');
+    if (exit !== undefined) return yield* ended(exit);
     const pid = Number(yield* read('pid'));
     const now = yield* Clock.currentTimeMillis;
     if (Number.isInteger(pid) && pid > 0) {
@@ -315,37 +328,25 @@ export const warmWorkflowDeliveredCommitGraph = Effect.fn('workflowAutomation.wa
         Effect.as(true),
         Effect.orElseSucceed(() => false),
       );
-      if (alive)
-        return deliveredJob({
-          state: 'live',
-          statusPath,
-          retryAfterMilliseconds: workflowGraphRetryMilliseconds,
-        });
+      if (alive) return live;
     } else {
       const requested = Number(yield* read('requested'));
       if (!Number.isFinite(requested))
         return yield* startDeliveredCommitJob(config, repo, project, commit, directory, worktree, statusPath, now);
-      if (now - requested < deliveredCommitJobStartMilliseconds)
-        return deliveredJob({
-          state: 'live',
-          statusPath,
-          retryAfterMilliseconds: workflowGraphRetryMilliseconds,
-        });
+      if (now - requested < deliveredCommitJobStartMilliseconds) return live;
     }
-    // The job ended without an exit status: remove what it left and report it once as failed.
-    yield* runDetachedCleanup(repo, worktree);
-    yield* fs.writeFileString(path.join(directory, 'exit'), 'interrupted').pipe(Effect.ignoreCause);
-    return deliveredJob({
-      state: 'failed',
-      reason: 'the background index stopped before it finished',
-      statusPath,
-    });
+    // The process is gone. It may have written its status just before it exited; otherwise it was interrupted.
+    const late = yield* read('exit');
+    if (late !== undefined) return yield* ended(late);
+    yield* removeDeliveredCommitWorktree(repo, worktree);
+    yield* fs.writeFileString(path.join(directory, 'exit'), '130', {flag: 'wx'}).pipe(Effect.ignoreCause);
+    return yield* ended((yield* read('exit')) ?? '130');
   },
   // Any failure to read or start the job leaves the manual command as the way forward.
   Effect.catchCause(() => Effect.succeed(deliveredJob({state: 'unavailable'}))),
 );
 
-const runDetachedCleanup = Effect.fn('workflowAutomation.removeDeliveredCommitWorktree')(function* (
+const removeDeliveredCommitWorktree = Effect.fn('workflowAutomation.removeDeliveredCommitWorktree')(function* (
   repo: string,
   worktree: string,
 ) {
@@ -374,7 +375,13 @@ const startDeliveredCommitJob = Effect.fn('workflowAutomation.startDeliveredComm
   const path = yield* Path.Path;
   const system = yield* SystemInfo;
   yield* fs.makeDirectory(directory, {recursive: true});
-  yield* fs.writeFileString(path.join(directory, 'requested'), String(now));
+  // The exclusive write claims the job: a concurrent caller that loses the claim reuses the winner's job.
+  const claimed = yield* fs.writeFileString(path.join(directory, 'requested'), String(now), {flag: 'wx'}).pipe(
+    Effect.as(true),
+    Effect.orElseSucceed(() => false),
+  );
+  if (!claimed)
+    return deliveredJob({state: 'live', statusPath, retryAfterMilliseconds: workflowGraphRetryMilliseconds});
   const started = yield* runDetachedCommandEffect(
     '/bin/sh',
     [

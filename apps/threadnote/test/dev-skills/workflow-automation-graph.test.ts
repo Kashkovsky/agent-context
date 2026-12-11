@@ -541,7 +541,7 @@ describe('delivered commit background index', () => {
       expect(spawned[0]).toEqual(
         expect.arrayContaining(['/bin/sh', f.repo, deliveredCommit, 'graph', 'index', '--no-vectors']),
       );
-      if (started.state !== 'started') return;
+      if (started.state !== 'started') return expect(started.state).toBe('started');
       yield* fs.writeFileString(path.join(path.dirname(started.statusPath), 'exit'), '0\n');
       expect(yield* warmDelivered(f, spawned)).toEqual({state: 'done', statusPath: started.statusPath});
       expect(spawned).toHaveLength(1);

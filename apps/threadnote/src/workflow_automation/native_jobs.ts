@@ -1085,9 +1085,7 @@ const graphEvidenceRefusal = Effect.fn('nativeJobs.graphEvidenceRefusal')(functi
   if (background?.state === 'started' || background?.state === 'live')
     return yield* WorkflowAutomationError.make({
       code: 'evidence-not-ready',
-      message: `${missing} The checkout ${root} ${reason}, so a background job ${
-        background.state === 'started' ? 'now indexes' : 'indexes'
-      } the delivered commit in a temporary detached worktree and then removes that worktree. Its log is ${background.statusPath}. ${
+      message: `${missing} The checkout ${root} ${reason}, so a background job indexes the delivered commit in a temporary detached worktree and then removes that worktree. Its log is ${background.statusPath}. ${
         !job
           ? 'Retry after retryAfterMilliseconds. No job was accepted.'
           : job.closeout
@@ -1100,7 +1098,9 @@ const graphEvidenceRefusal = Effect.fn('nativeJobs.graphEvidenceRefusal')(functi
   const failed =
     background?.state === 'failed'
       ? ` The background index of the delivered commit did not make it ready: ${background.reason} (log: ${background.statusPath}).`
-      : '';
+      : background?.state === 'done'
+        ? ` The background index of the delivered commit finished, but no ready snapshot has the cited source (log: ${background.statusPath}).`
+        : '';
   // The snapshot stays in the graph store after the temporary worktree is removed.
   const command = `${fetch}tmp=$(mktemp -d) && git -C ${repo} worktree add --detach "$tmp" ${anchored} && (cd "$tmp" && ${graphIndexCommand(project)}); git -C ${repo} worktree remove --force "$tmp"`;
   return yield* WorkflowAutomationError.make({
