@@ -35,10 +35,10 @@ export {type CodeGraphWorktreeReconciliationCandidate} from './store.js';
 
 export const CODE_GRAPH_WORKTREE_RECONCILIATION_CANDIDATE_LIMIT = 32;
 
-/** A linked worktree view unused for this long is released even while its path and Git registration remain. */
-/** Idle candidates tried per tick, so one kept candidate cannot block the rest. */
+/** Idle candidates tried per tick, so one preserved candidate cannot block the rest. */
 const CODE_GRAPH_WORKTREE_IDLE_ATTEMPT_LIMIT = 4;
 
+/** A linked worktree view unused for this long is released even while its path and Git registration remain. */
 export const CODE_GRAPH_WORKTREE_IDLE_RELEASE_MILLISECONDS = 3 * 24 * 60 * 60 * 1000;
 
 class CodeGraphWorktreeAuthorityChanged extends Schema.TaggedError<
@@ -191,6 +191,15 @@ export const makeCodeGraphWorktreeReconciler = Effect.fn('codeGraph.makeWorktree
               if (maintenanceIntent.value) {
                 return {nextCursor, reason: 'external-maintenance', state: 'preserved'} as const;
               }
+              // Read the use evidence last so a query during the anchor check keeps the view.
+              const finalAnchor = yield* dependencies.resolveAnchor(expectedAnchor.repoRoot).pipe(Effect.option);
+              if (
+                finalAnchor._tag === 'None' ||
+                !sameLiveAnchor(finalAnchor.value, initialAnchor, input.checkoutId) ||
+                finalAnchor.value.worktreeId === idle.candidate.worktreeId
+              ) {
+                return {nextCursor, reason: 'anchor-unavailable', state: 'preserved'} as const;
+              }
               const finalEvidence = yield* dependencies
                 .readEvidenceCandidate(input.threadnoteHome, {
                   checkoutId: input.checkoutId,
@@ -204,14 +213,6 @@ export const makeCodeGraphWorktreeReconciler = Effect.fn('codeGraph.makeWorktree
                 !sameCodeGraphWorktreeReconciliationEvidenceCandidate(finalEvidence.value, idle.evidence)
               ) {
                 return {nextCursor, reason: 'evidence-changed', state: 'preserved'} as const;
-              }
-              const finalAnchor = yield* dependencies.resolveAnchor(expectedAnchor.repoRoot).pipe(Effect.option);
-              if (
-                finalAnchor._tag === 'None' ||
-                !sameLiveAnchor(finalAnchor.value, initialAnchor, input.checkoutId) ||
-                finalAnchor.value.worktreeId === idle.candidate.worktreeId
-              ) {
-                return {nextCursor, reason: 'anchor-unavailable', state: 'preserved'} as const;
               }
               return yield* dependencies
                 .removeView(

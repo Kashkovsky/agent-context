@@ -169,7 +169,7 @@ const removeActiveView = Effect.fn('codeGraph.removeActiveView')(function* (
       }
       // The store guard checks activation time; the reconciler separately checks last real use.
       if (activeSnapshotId !== undefined && idleBeforeMilliseconds !== undefined) {
-        if (Date.parse(String(activeActivatedAt)) > idleBeforeMilliseconds) {
+        if (!(Date.parse(String(activeActivatedAt)) <= idleBeforeMilliseconds)) {
           return {expectedSnapshotId, state: 'in-use'} satisfies CodeGraphViewRemovalResult;
         }
         const now = yield* Clock.currentTimeMillis;
