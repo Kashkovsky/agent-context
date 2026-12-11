@@ -10,6 +10,7 @@ import {
 } from '@threadnote/protocol/agent-response';
 import {
   CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS,
+  CONTEXT_BRIEF_GRAPH_READY_SNAPSHOT_MISSING_GAP,
   CONTEXT_BRIEF_DEFAULT_ESTIMATED_TOKENS,
   CONTEXT_BRIEF_AGENT_VIEW_VERSION,
   CONTEXT_BRIEF_FOLLOW_UP_BUDGET_TOKENS,
@@ -1280,7 +1281,11 @@ function renderMinimumProjection(
   const readIncomplete = EffectArray.findFirst(logical.coverage.gaps, gap =>
     CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap),
   );
-  const gaps = EffectOption.isSome(readIncomplete) ? [readIncomplete.value] : logical.coverage.gaps.slice(0, 1);
+  // Keep an incomplete-read gap. Otherwise keep the first leading gap, as ranked trimming does.
+  const leadingGap = EffectOption.orElse(readIncomplete, () =>
+    EffectArray.findFirst(logical.coverage.gaps, isLeadingCoverageGap),
+  );
+  const gaps = EffectOption.isSome(leadingGap) ? [leadingGap.value] : logical.coverage.gaps.slice(0, 1);
   const sourceExcerpts = contextBriefSourceExcerptOmissionCount(logical);
   const omissions = {
     activeHandoffs: logical.activeHandoffs.length,
@@ -1364,12 +1369,9 @@ function projectionItems(
   // A budget gap explains why evidence is missing, so it is the limitation that output trimming keeps first.
   // A missing project memory is also stated first: it tells the agent that no decisions exist, not that they were cut.
   // A graph read that stopped early is stated first too: the repository was not searched, so a retry can help.
+  // A missing ready graph is stated first: the other graph gaps follow from it.
   const budgetGapRank = (gap: string, rank: number) =>
-    EffectString.endsWith('-budget-exhausted')(gap) ||
-    gap === CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP ||
-    CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap)
-      ? rank - logical.coverage.gaps.length
-      : rank;
+    isLeadingCoverageGap(gap) ? rank - logical.coverage.gaps.length : rank;
   const projected = [
     ...EffectArray.map(logical.coverage.gaps, (gap, rank) => ({
       id: coverageGapProjectionId(gap),
@@ -1969,4 +1971,13 @@ function compareText(left: string, right: string): number {
 
 function invalid(message: string): Error {
   return new Error(`Invalid Context Brief projection: ${message}.`);
+}
+
+function isLeadingCoverageGap(gap: string): boolean {
+  return (
+    EffectString.endsWith('-budget-exhausted')(gap) ||
+    gap === CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP ||
+    gap === CONTEXT_BRIEF_GRAPH_READY_SNAPSHOT_MISSING_GAP ||
+    CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap)
+  );
 }
