@@ -307,6 +307,7 @@ export function retiredSnapshotCleanupReporter(onProgress: CodeGraphIndexOptions
         pagesCompleted: progress.pagesCompleted,
         phase: 'reclaiming',
         rowsDeleted: progress.rowsDeleted,
+        ...(progress.table === undefined ? {} : {subphase: `superseded-snapshots/${progress.table}`}),
         total: progress.snapshotsTotal,
         unit: 'snapshots',
       }) ?? Effect.void

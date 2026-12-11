@@ -18,6 +18,7 @@ import {
   makeCodeGraphHumanProgressReporter,
   makeCodeGraphHumanProgressSession,
   withCodeGraphProgressHeartbeat,
+  codeGraphStorageWarningText,
 } from '@threadnote/graph/cli/progress';
 import {makeCodeGraphJsonProgressReporter} from '@threadnote/graph/json_progress';
 import {codeGraphLayout, codeGraphWorktreeLockPath} from '@threadnote/graph/layout';
@@ -499,6 +500,7 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
     }
     const counters = renderBuildCounters(current);
     if (counters) yield* Console.log(`Progress: ${counters}`);
+    if (current.storage) yield* Console.log(`Storage: ${codeGraphStorageWarningText(current.storage)}`);
     if (current.activity) {
       const activity = current.activity;
       const details = EffectArray.filter(

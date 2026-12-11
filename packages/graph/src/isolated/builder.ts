@@ -234,6 +234,7 @@ export function codeGraphProgressFromBuildStatus(
     | 'registration'
     | 'resolution'
     | 'scheduling'
+    | 'storage'
     | 'subphase'
     | 'timings'
   >,
@@ -244,6 +245,7 @@ export function codeGraphProgressFromBuildStatus(
       return {
         ...(status.registration ? {activity: status.registration.activity} : {}),
         phase: 'registering',
+        ...(status.storage ? {storage: status.storage} : {}),
       };
     case 'waiting':
       return {
@@ -264,6 +266,9 @@ export function codeGraphProgressFromBuildStatus(
         pagesCompleted: counters.pagesCompleted ?? 0,
         phase: 'reclaiming',
         rowsDeleted: counters.rowsDeleted ?? 0,
+        ...(status.subphase === undefined || status.subphase === 'superseded-snapshots'
+          ? {}
+          : {subphase: status.subphase}),
         total: counters.total ?? 0,
         unit: 'snapshots',
       };

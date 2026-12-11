@@ -17,7 +17,12 @@ import {Effect} from 'effect';
 import type {CodeGraphBuilderAdmissionQueue} from '../builder/admission_scheduler.js';
 import type {CodeGraphCapacityFailureOperation} from '../disk/capacity.js';
 import type {CodeGraphBuildScheduling} from './scheduling.js';
-import type {CodeGraphOverlayFallbackReason, CodeGraphProgress, CodeGraphSnapshot} from '../types.js';
+import type {
+  CodeGraphOverlayFallbackReason,
+  CodeGraphProgress,
+  CodeGraphSnapshot,
+  CodeGraphStorageWarning,
+} from '../types.js';
 
 export interface CodeGraphBuildCounters {
   readonly accepted?: number;
@@ -140,6 +145,8 @@ export interface CodeGraphBuildStatus {
   };
   readonly registration?: CodeGraphBuildRegistration;
   readonly resolution?: CodeGraphBuildResolution;
+  /** Set once the build starts with less free space than it may need; kept for the rest of the build. */
+  readonly storage?: CodeGraphStorageWarning;
   readonly result?: {
     readonly dirty: boolean;
     readonly edges: number;

@@ -487,10 +487,18 @@ export interface CodeGraphRegistrationActivity {
   readonly stage: 'loading-cache';
 }
 
+/** Free space below the size a build may need on one volume; advisory, the build continues. */
+export interface CodeGraphStorageWarning {
+  readonly availableBytes: number;
+  readonly filesystem: 'durable' | 'temporary';
+  readonly requiredBytes: number;
+}
+
 export type CodeGraphProgress =
   | {
       readonly activity?: CodeGraphRegistrationActivity;
       readonly phase: 'registering';
+      readonly storage?: CodeGraphStorageWarning;
     }
   | {
       readonly phase: 'sharing';
@@ -514,6 +522,8 @@ export type CodeGraphProgress =
       readonly pagesCompleted: number;
       readonly phase: 'reclaiming';
       readonly rowsDeleted: number;
+      /** `superseded-snapshots/<table> (<n> of <count>)` once a page has drained a table. */
+      readonly subphase?: string;
       readonly total: number;
       readonly unit: 'snapshots';
     }

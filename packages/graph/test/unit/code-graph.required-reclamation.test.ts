@@ -6,13 +6,40 @@ import fc from 'fast-check';
 import {fcEffectProp} from '@threadnote/testing/fast-check-property';
 import {initializeSchema} from '@threadnote/graph/store/schema/initialization';
 import {useDatabaseDirect} from '@threadnote/graph/store/session';
-import {makeRetiredSnapshotReclamationPage} from '@threadnote/graph/store/staging_core';
+import {
+  makeRetiredSnapshotReclamationPage,
+  runRetiredSnapshotReclamationPage,
+} from '@threadnote/graph/store/staging_core';
+import {CodeGraphStoreNoSpaceError} from '@threadnote/graph/types';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
 const TARGET = 'retired-target';
 
 describe('required snapshot reclamation pages', () => {
+  effectIt.effect('halves a page after storage runs out and stops with the reclaimed rows after the retries', () =>
+    withRows(0, sql =>
+      Effect.gen(function* () {
+        yield* insertCandidates(sql, TARGET, 12_000);
+        let refusals = 1;
+        const noSpaceOnce = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          refusals-- > 0 ? Effect.fail(CodeGraphStoreNoSpaceError.of('synthetic no space')) : effect;
+        const reclaim = makeRetiredSnapshotReclamationPage(sql, [TARGET]);
+        expect((yield* runRetiredSnapshotReclamationPage(sql, noSpaceOnce, reclaim, 0)).rowsDeleted).toBe(2_500);
+        const exhausted = yield* runRetiredSnapshotReclamationPage(
+          sql,
+          () => Effect.fail(CodeGraphStoreNoSpaceError.of('synthetic no space')),
+          reclaim,
+          2_500,
+        ).pipe(Effect.flip);
+        expect(exhausted).toMatchObject({
+          _tag: 'CodeGraphStoreNoSpaceError',
+          message: expect.stringContaining('after 2500 rows were reclaimed'),
+        });
+      }),
+    ),
+  );
+
   effectIt.effect('pages multiple large targets without sorting their remaining payload', () =>
     withRows(0, sql =>
       Effect.gen(function* () {
@@ -23,7 +50,11 @@ describe('required snapshot reclamation pages', () => {
         }
         const {observedSql, statements} = observeCandidateDeletes(sql);
         const reclaim = makeRetiredSnapshotReclamationPage(observedSql, targets);
-        expect((yield* reclaim).rowsDeleted).toBe(5_000);
+        // The page names its table and place in the cleanup order for reclaim progress.
+        expect(yield* reclaim.run).toMatchObject({
+          rowsDeleted: 5_000,
+          table: expect.stringMatching(/^building_reference_candidates \(1 of \d+\)$/),
+        });
         yield* assertIndexedPages(sql, statements);
         expect(statements).toHaveLength(1);
       }),
@@ -36,7 +67,7 @@ describe('required snapshot reclamation pages', () => {
         yield* cloneSnapshot(sql, 'earlier-a');
         yield* cloneSnapshot(sql, 'earlier-b');
         const {observedSql, statements} = observeCandidateDeletes(sql);
-        yield* makeRetiredSnapshotReclamationPage(observedSql, [TARGET, 'earlier-a', 'earlier-b']);
+        yield* makeRetiredSnapshotReclamationPage(observedSql, [TARGET, 'earlier-a', 'earlier-b']).run;
         expect(statements.length).toBeGreaterThan(20);
         yield* assertIndexedPages(sql, statements);
       }),
@@ -60,7 +91,7 @@ describe('required snapshot reclamation pages', () => {
           }
           const request = reverse ? [...targets].reverse() : targets;
           const reclaim = makeRetiredSnapshotReclamationPage(sql, request);
-          expect((yield* reclaim).rowsDeleted).toBe(5_000);
+          expect((yield* reclaim.run).rowsDeleted).toBe(5_000);
           yield* sql.unsafe('INSERT INTO snapshot_leases (token, snapshot_id, expires_at) VALUES (?, ?, ?)', [
             'new-reader',
             targets[0],
@@ -69,7 +100,7 @@ describe('required snapshot reclamation pages', () => {
           const restarted = makeRetiredSnapshotReclamationPage(sql, [...request].reverse());
           let deleted = 5_000;
           for (;;) {
-            const page = yield* restarted;
+            const page = yield* restarted.run;
             deleted += page.rowsDeleted;
             expect(page.rowsDeleted).toBeLessThanOrEqual(20_000);
             const protectedRows = yield* sql.unsafe<{readonly count: number}>(
@@ -83,12 +114,12 @@ describe('required snapshot reclamation pages', () => {
           yield* sql.unsafe('DELETE FROM snapshot_leases WHERE token = ?', ['new-reader']);
           const final = makeRetiredSnapshotReclamationPage(sql, request);
           for (;;) {
-            const page = yield* final;
+            const page = yield* final.run;
             deleted += page.rowsDeleted;
             if (page.complete) break;
           }
           expect(deleted).toBe(EffectArray.reduce(rows, 0, (sum, count) => sum + count) + targets.length);
-          expect(yield* final).toEqual({complete: true, rowsDeleted: 0});
+          expect(yield* final.run).toEqual({complete: true, rowsDeleted: 0});
           expect(yield* sql.unsafe('SELECT id FROM snapshots')).toEqual([]);
           expect(yield* sql.unsafe('PRAGMA foreign_key_check')).toEqual([]);
         }),
@@ -102,7 +133,7 @@ describe('required snapshot reclamation pages', () => {
         const reclaim = makeRetiredSnapshotReclamationPage(sql, [TARGET]);
         const pages = [];
         for (;;) {
-          const page = yield* reclaim;
+          const page = yield* reclaim.run;
           pages.push(page.rowsDeleted);
           if (page.complete) break;
         }
@@ -134,7 +165,7 @@ describe('required snapshot reclamation pages', () => {
         const reclaim = makeRetiredSnapshotReclamationPage(sql, [TARGET]);
         const pages = [];
         for (;;) {
-          const page = yield* reclaim;
+          const page = yield* reclaim.run;
           pages.push(page.rowsDeleted);
           if (page.complete) break;
         }
@@ -156,7 +187,7 @@ describe('required snapshot reclamation pages', () => {
         const reclaim = makeRetiredSnapshotReclamationPage(sql, [TARGET, 'other-a', 'other-b']);
         const pages = [];
         for (;;) {
-          const page = yield* reclaim;
+          const page = yield* reclaim.run;
           pages.push(page.rowsDeleted);
           if (page.complete) break;
         }
@@ -173,13 +204,13 @@ describe('required snapshot reclamation pages', () => {
       withRows(rows, sql =>
         Effect.gen(function* () {
           const reclaim = makeRetiredSnapshotReclamationPage(sql, [TARGET]);
-          expect((yield* reclaim).rowsDeleted).toBe(5_000);
+          expect((yield* reclaim.run).rowsDeleted).toBe(5_000);
           yield* sql.unsafe('INSERT INTO snapshot_leases (token, snapshot_id, expires_at) VALUES (?, ?, ?)', [
             'new-reader',
             TARGET,
             60_000,
           ]);
-          expect(yield* reclaim).toEqual({complete: true, rowsDeleted: 0});
+          expect(yield* reclaim.run).toEqual({complete: true, rowsDeleted: 0});
           const remaining = yield* sql.unsafe<{readonly count: number}>(
             'SELECT COUNT(*) AS count FROM snapshot_file_deletions WHERE snapshot_id = ?',
             [TARGET],
@@ -190,13 +221,13 @@ describe('required snapshot reclamation pages', () => {
           const restarted = makeRetiredSnapshotReclamationPage(sql, [TARGET]);
           let reclaimed = 5_000;
           for (;;) {
-            const page = yield* restarted;
+            const page = yield* restarted.run;
             expect(page.rowsDeleted).toBeLessThanOrEqual(20_000);
             reclaimed += page.rowsDeleted;
             if (page.complete) break;
           }
           expect(reclaimed).toBe(rows + 1);
-          expect(yield* restarted).toEqual({complete: true, rowsDeleted: 0});
+          expect(yield* restarted.run).toEqual({complete: true, rowsDeleted: 0});
           expect(yield* sql.unsafe('SELECT id FROM snapshots')).toEqual([]);
           expect(yield* sql.unsafe('PRAGMA foreign_key_check')).toEqual([]);
         }),

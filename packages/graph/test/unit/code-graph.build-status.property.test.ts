@@ -91,6 +91,10 @@ describe('code graph build-status properties', () => {
     const failed = {...buildStatus('failed', true), error};
 
     expect(parseCodeGraphBuildStatus(JSON.parse(JSON.stringify(failed)))?.error).toEqual(error);
+    // An early low-space warning stays in status for agents that read only graph status.
+    const storage = {availableBytes: 2, filesystem: 'durable' as const, requiredBytes: 3};
+    expect(parseCodeGraphBuildStatus(JSON.parse(JSON.stringify({...failed, storage})))?.storage).toEqual(storage);
+    expect(parseCodeGraphBuildStatus({...failed, storage: {...storage, filesystem: 'other'}})).toBeUndefined();
     for (const operation of [
       'sort persistent code graph materialization spool',
       'apply persistent code graph materialization spool',
