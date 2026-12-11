@@ -10,6 +10,7 @@ import {
 } from '@threadnote/protocol/agent-response';
 import {
   CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS,
+  CONTEXT_BRIEF_GRAPH_READY_SNAPSHOT_MISSING_GAP,
   CONTEXT_BRIEF_DEFAULT_ESTIMATED_TOKENS,
   CONTEXT_BRIEF_AGENT_VIEW_VERSION,
   CONTEXT_BRIEF_FOLLOW_UP_BUDGET_TOKENS,
@@ -1277,8 +1278,9 @@ function renderMinimumProjection(
       (followUp, __effectArrayIndex2) => __effectArrayIndex2 in __effectArrayValues && recoveryIds.has(followUp.id),
     ),
   );
-  const readIncomplete = EffectArray.findFirst(logical.coverage.gaps, gap =>
-    CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap),
+  const readIncomplete = EffectOption.orElse(
+    EffectArray.findFirst(logical.coverage.gaps, gap => CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap)),
+    () => EffectArray.findFirst(logical.coverage.gaps, gap => gap === CONTEXT_BRIEF_GRAPH_READY_SNAPSHOT_MISSING_GAP),
   );
   const gaps = EffectOption.isSome(readIncomplete) ? [readIncomplete.value] : logical.coverage.gaps.slice(0, 1);
   const sourceExcerpts = contextBriefSourceExcerptOmissionCount(logical);
@@ -1364,9 +1366,11 @@ function projectionItems(
   // A budget gap explains why evidence is missing, so it is the limitation that output trimming keeps first.
   // A missing project memory is also stated first: it tells the agent that no decisions exist, not that they were cut.
   // A graph read that stopped early is stated first too: the repository was not searched, so a retry can help.
+  // A missing ready graph is stated first: the other graph gaps follow from it.
   const budgetGapRank = (gap: string, rank: number) =>
     EffectString.endsWith('-budget-exhausted')(gap) ||
     gap === CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP ||
+    gap === CONTEXT_BRIEF_GRAPH_READY_SNAPSHOT_MISSING_GAP ||
     CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap)
       ? rank - logical.coverage.gaps.length
       : rank;

@@ -26,7 +26,7 @@ import type {
   ContextBriefPlanV1,
   ContextBriefSnapshotV1,
 } from '../types.js';
-import {CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP} from '../types.js';
+import {CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP, CONTEXT_BRIEF_GRAPH_READY_SNAPSHOT_MISSING_GAP} from '../types.js';
 import {
   contextBriefAnchoredRepositoryGraphResultMatches,
   contextBriefAnchoredRepositoryGraphRequests,
@@ -311,7 +311,7 @@ const retrieveReadyRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveRea
   if (readySnapshot === undefined) {
     return withSourceGapIfRequested(
       {
-        ...unavailableContextBriefGraphEvidence('graph-ready-snapshot-missing', 1, {
+        ...unavailableContextBriefGraphEvidence(CONTEXT_BRIEF_GRAPH_READY_SNAPSHOT_MISSING_GAP, 1, {
           missing: 1,
         }),
         ...(status.projectCoverage === undefined ? {} : {projectCoverage: status.projectCoverage}),

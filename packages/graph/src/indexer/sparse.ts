@@ -316,7 +316,9 @@ export const attemptSparseReusableOverlay = Effect.fn('codeGraph.attemptSparseRe
         input.identity.worktreeId,
         new Set([logicalSnapshotId]),
         retiredSnapshotCleanupReporter(input.options.onProgress),
-        {cleanupMode: 'required', scopeId: input.scopeObservation?.scope?.scopeKey},
+        // A small overlay does not need the retired full payload of an earlier build gone first.
+        // The required drain runs after the overlay is ready.
+        {cleanupMode: 'deferred', scopeId: input.scopeObservation?.scope?.scopeKey},
       );
       yield* input.options.onProgress?.({
         completed: 0,
@@ -403,6 +405,16 @@ export const attemptSparseReusableOverlay = Effect.fn('codeGraph.attemptSparseRe
             settleInterruptedCodeGraphBuild(input.store, input.layout.databasePath, building.id),
           ),
           Effect.tapError(cause => input.store.markFailed(input.layout.databasePath, building.id, messageOf(cause))),
+          Effect.tap(() =>
+            input.store.retireIncompleteWorktreeSnapshots(
+              input.layout.databasePath,
+              input.identity.repositoryId,
+              input.identity.worktreeId,
+              new Set([logicalSnapshotId]),
+              retiredSnapshotCleanupReporter(input.options.onProgress),
+              {cleanupMode: 'required', scopeId: input.scopeObservation?.scope?.scopeKey},
+            ),
+          ),
         ),
       );
     }),

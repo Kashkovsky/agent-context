@@ -3468,9 +3468,7 @@ describe('Threadnote MCP toolsets', () => {
           expect(malformed.isError, JSON.stringify(malformed)).toBe(true);
           expect(JSON.stringify(malformed.content)).toContain(expectedMessage);
         }
-        // The task-term graph-status query (#1336) lengthens the structured follow-up. With a long macOS temporary
-        // callerCwd, an 800-token dual brief then omits a coverage gap, so this test uses 900 tokens.
-        const budgetTokens = 900;
+        const budgetTokens = 800;
         const taskOnly = await client.callTool(
           {
             arguments: {
