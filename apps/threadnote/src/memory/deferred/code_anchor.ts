@@ -776,7 +776,7 @@ const finalizeDeferredCodeAnchor = Effect.fn('memoryCodeAnchor.finalizeOne')(fun
           state: 'rejected' as const,
         };
       }
-      return {state: 'eligible' as const};
+      return {expectedCallerIdentity: checkout.expectedCallerIdentity, state: 'eligible' as const};
     }),
   );
   if (admission.state === 'rejected') return admission.item;
@@ -786,10 +786,7 @@ const finalizeDeferredCodeAnchor = Effect.fn('memoryCodeAnchor.finalizeOne')(fun
       captureMemoryCodeCitations(config, {
         callerCwd: entry.intent.callerCwd,
         ...(entry.intent.project === undefined ? {} : {project: entry.intent.project}),
-        expectedCallerIdentity: {
-          repositoryId: entry.intent.repositoryId,
-          worktreeId: entry.intent.worktreeId,
-        },
+        expectedCallerIdentity: admission.expectedCallerIdentity,
         ...(entry.intent.projectScope === undefined ? {} : {expectedProjectScope: entry.intent.projectScope}),
         omitUnresolved: true,
         refs: entry.intent.codeRefs,

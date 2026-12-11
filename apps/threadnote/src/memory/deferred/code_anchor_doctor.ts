@@ -2,7 +2,10 @@ import {Array as EffectArray} from 'effect';
 import {Effect} from 'effect';
 import type {DoctorCheck} from '../../types.js';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
-import {observeDeferredCodeAnchorCallerCheckout} from './code_anchor_checkout.js';
+import {
+  deferredCodeAnchorCallerIdentityMatches,
+  observeDeferredCodeAnchorCallerCheckout,
+} from './code_anchor_checkout.js';
 import {listDeferredCodeAnchorIntents, type StoredDeferredCodeAnchorIntent} from './code_anchor.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
@@ -38,24 +41,23 @@ export const deferredCodeAnchorDoctorCheck = Effect.fn('memoryCodeAnchor.doctorC
     entry =>
       observeDeferredCodeAnchorCallerCheckout(entry.intent.callerCwd).pipe(
         Effect.catchCause(() => Effect.succeed({state: 'unobserved'} as const)),
-        Effect.map(observation => {
-          const reason =
-            observation.state === 'missing'
-              ? 'caller checkout missing'
-              : observation.state === 'unobserved'
-                ? 'checkout unobserved/read failure'
-                : observation.repositoryId === entry.intent.repositoryId &&
-                    observation.worktreeId === entry.intent.worktreeId
-                  ? 'present matching'
-                  : 'caller repository identity changed';
-          return `${Effect2.pipe(entry.intent.worktreeId, EffectString.slice(0, 12))} ${reason}`;
-        }),
+        Effect.flatMap(observation =>
+          observation.state === 'present'
+            ? deferredCodeAnchorCallerIdentityMatches(entry.intent, observation).pipe(
+                Effect.map(matches => (matches ? 'present matching' : 'caller repository identity changed')),
+                Effect.catchCause(() => Effect.succeed('checkout unobserved/read failure')),
+              )
+            : Effect.succeed(
+                observation.state === 'missing' ? 'caller checkout missing' : 'checkout unobserved/read failure',
+              ),
+        ),
+        Effect.map(reason => `${Effect2.pipe(entry.intent.worktreeId, EffectString.slice(0, 12))} ${reason}`),
       ),
     {concurrency: CONCURRENCY},
   );
   const remaining = entries.length - inspected.length;
   return {
-    detail: `${entries.length} private code-anchor intent(s) are pending finalization across ${new Set(EffectArray.map(inspected, entry => entry.intent.worktreeId)).size} worktree(s): ${EffectArray.join([...new Set(attribution)], ', ')}${remaining > 0 ? `; attribution partial (${remaining} remaining)` : ''}`,
+    detail: `${entries.length} private code-anchor intent(s) are pending finalization across ${new Set(EffectArray.map(inspected, entry => entry.intent.worktreeId)).size} worktree(s): ${EffectArray.join([...new Set(attribution)], ', ')}${remaining > 0 ? `; attribution partial (${remaining} remaining)` : ''}; run \`threadnote finalize-code-refs\``,
     name: 'deferred code anchors',
     status: 'warn',
   } satisfies DoctorCheck;
