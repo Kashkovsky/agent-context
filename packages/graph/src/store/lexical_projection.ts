@@ -10,8 +10,13 @@ import type * as SqlClient from 'effect/sql/SqlClient';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 
 /** Logical checkpoint/source ABI and physical storage evolve independently. */
-/** 2: snake_case identifiers also index their parts. */
-export const CODE_GRAPH_LEXICAL_LOGICAL_VERSION = 2 as const;
+/** 2: snake_case identifiers also index their parts. 3: a qualified name weighs like path context. */
+export const CODE_GRAPH_LEXICAL_LOGICAL_VERSION = 3 as const;
+/**
+ * A qualified name adds its container's words, such as `withExclusiveFileLock` in `withExclusiveFileLock.lease`. They
+ * are context, like the path, not the symbol's own name, so a local does not outrank a class the query names.
+ */
+export const CODE_GRAPH_QUALIFIED_NAME_TERM_WEIGHT = 3;
 export const CODE_GRAPH_LEXICAL_V2_FORMAT_VERSION = 2 as const;
 export const CODE_GRAPH_LEXICAL_V2_ORDER_REVISION = 1 as const;
 
@@ -303,7 +308,7 @@ export function projectLexicalSymbols(
   for (const symbol of symbols) {
     const metadata = weightedTerms([
       [symbol.name, 5],
-      [symbol.qualifiedName, 4],
+      [symbol.qualifiedName, CODE_GRAPH_QUALIFIED_NAME_TERM_WEIGHT],
       [symbol.path, 3],
       [symbol.packageName ?? '', 3],
       [symbol.signature ?? '', 2],

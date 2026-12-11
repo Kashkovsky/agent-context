@@ -1057,7 +1057,7 @@ describe('code graph indexed query properties', () => {
           const databasePath = path.join(root, 'graph-v3.sqlite');
           yield* store.initialize(databasePath);
           const before = lexicalV2QueryFixture(base, saturated);
-          expect([...new Set(EffectArray.map(before.rows, row => row.weight))].sort()).toEqual([1, 2, 3, 4, 5]);
+          expect([...new Set(EffectArray.map(before.rows, row => row.weight))].sort()).toEqual([1, 2, 3, 5]);
           const after = lexicalV2QueryFixture(current, saturated, mode === 'alias');
           const hasBase = mode === 'overlay' || mode === 'alias';
           const deletedIds = mode === 'alias' ? [] : deleted;

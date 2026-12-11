@@ -11,6 +11,7 @@ import * as SqlClient from 'effect/sql/SqlClient';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {isFileLockTimeout} from '@threadnote/platform/file/lock';
 import {compareCodeUnits} from '../ordering.js';
+import {CODE_GRAPH_QUALIFIED_NAME_TERM_WEIGHT} from './lexical_projection.js';
 import {
   classifyCodeGraphStoreFailure,
   codeGraphStoreBusyFailure,
@@ -58,7 +59,7 @@ export const CODE_GRAPH_PATH_TERM_WEIGHT = 3;
 function symbolTerms(symbol: CodeGraphSymbol): readonly (readonly [string, number])[] {
   const weighted = new Map<string, number>();
   addTerms(weighted, symbol.name, CODE_GRAPH_NAME_TERM_WEIGHT);
-  addTerms(weighted, symbol.qualifiedName, 4);
+  addTerms(weighted, symbol.qualifiedName, CODE_GRAPH_QUALIFIED_NAME_TERM_WEIGHT);
   addTerms(weighted, symbol.path, CODE_GRAPH_PATH_TERM_WEIGHT);
   addTerms(weighted, symbol.packageName ?? '', 3);
   addTerms(weighted, symbol.signature ?? '', 2);
