@@ -3,6 +3,7 @@ import {Array as EffectArray} from 'effect';
 import {CODE_GRAPH_RELATIONS, parseCodeGraphRelationList} from '@threadnote/graph/fact/validation';
 import {Clock, Console, Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {CodeGraphCommandError} from './commands/error.js';
+import {codeGraphRuntimeReplaced, withCodeGraphIndexInterruptionReport} from './index_interruption.js';
 import {startProgress, withProgressLine} from '../cli_ui.js';
 import {writeFinalCliOutput} from '../effect/cli/output.js';
 import {readExclusiveFileLockOwner} from '@threadnote/platform/file/lock';
@@ -869,20 +870,23 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
     });
   }
   const vectorPolicy = options.noVectors === true ? 'off' : options.backgroundVectors === true ? 'background' : 'wait';
+  const reportInterruption = withCodeGraphIndexInterruptionReport(options, codeGraphRuntimeReplaced);
   if (options.json) {
     const reportProgress = yield* makeCodeGraphJsonProgressReporter({
       displayName: identity.displayName,
       repositoryId: identity.repositoryId,
     });
-    const summary = yield* indexer.index({
-      cwd,
-      vectorPolicy,
-      ...(options.expectedIdentity ? {expectedIdentity: options.expectedIdentity} : {}),
-      force: options.full,
-      onProgress: reportProgress,
-      ...(route.state === 'selected' ? {project: route.project} : {}),
-      threadnoteHome: config.agentContextHome,
-    });
+    const summary = yield* indexer
+      .index({
+        cwd,
+        vectorPolicy,
+        ...(options.expectedIdentity ? {expectedIdentity: options.expectedIdentity} : {}),
+        force: options.full,
+        onProgress: reportProgress,
+        ...(route.state === 'selected' ? {project: route.project} : {}),
+        threadnoteHome: config.agentContextHome,
+      })
+      .pipe(reportInterruption);
     yield* writeFinalCliOutput(JSON.stringify({type: 'code-graph-index', version: 1, ...summary}));
     return;
   }
@@ -904,6 +908,7 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
           threadnoteHome: config.agentContextHome,
         })
         .pipe(
+          reportInterruption,
           Effect.tap(summary =>
             update(
               `Ready · ${summary.snapshot.fileCount} files · ${summary.snapshot.symbolCount} symbols · ` +
