@@ -1,6 +1,6 @@
 import {Array as EffectArray} from 'effect';
 import {it as effectIt} from '@effect/vitest';
-import {Clock, DateTime, Effect, Path} from 'effect';
+import {Clock, DateTime, Deferred, Effect, Fiber, Path} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect, vi} from 'vitest';
 import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
@@ -9,6 +9,10 @@ import {CodeGraphQueryService} from '@threadnote/graph/query';
 import {attachCodeGraphStatusObservation} from '@threadnote/graph/query/contract';
 import {makeCodeGraphBuildReporter} from '@threadnote/graph/build_status';
 import {codeGraphLayout} from '@threadnote/graph/layout';
+import {
+  CODE_GRAPH_BUILDER_ADMISSION_CLASS_ENV,
+  withCodeGraphBuilderAdmission,
+} from '@threadnote/graph/builder/admission';
 import {CodeGraphStoreBusyError, type CodeGraphStatus} from '@threadnote/graph/types';
 import {makeWorkflowGraphAdapter, requireWorkflowGraphScope} from '../../src/workflow_automation/graph.js';
 import type {WorkflowBinding} from '../../src/workflow_memory/protocol.js';
@@ -100,6 +104,7 @@ const makeReady = Effect.fn('test.workflowAutomationGraph.makeReady')(function* 
   const commands = yield* CommandExecutor;
   let statusCalls = 0;
   const spawned: (readonly string[])[] = [];
+  const admissionClasses: (string | undefined)[] = [];
   const observedQuery = CodeGraphQueryService.of({
     ...query,
     status: () => {
@@ -114,11 +119,15 @@ const makeReady = Effect.fn('test.workflowAutomationGraph.makeReady')(function* 
       CommandExecutor,
       CommandExecutor.of({
         ...commands,
-        spawnDetached: (_executable, args) => Effect.sync(() => spawned.push(args)).pipe(Effect.as(true)),
+        spawnDetached: (_executable, args, options) =>
+          Effect.sync(() => {
+            spawned.push(args);
+            admissionClasses.push(options?.env?.[CODE_GRAPH_BUILDER_ADMISSION_CLASS_ENV]);
+          }).pipe(Effect.as(true)),
       }),
     ),
   );
-  return {adapter, spawned, statusCalls: () => statusCalls};
+  return {adapter, admissionClasses, spawned, statusCalls: () => statusCalls};
 });
 
 /** A stale status whose identity has the hex ids a build status layout requires. */
@@ -138,6 +147,7 @@ const hexStale = (repo: string) => {
 const reporterFor = Effect.fn('test.workflowAutomationGraph.reporter')(function* (
   f: Effect.Success<ReturnType<typeof nativeFixture>>,
   status: CodeGraphStatus,
+  scopeId?: string,
 ) {
   const path = yield* Path.Path;
   const layout = codeGraphLayout(
@@ -145,6 +155,7 @@ const reporterFor = Effect.fn('test.workflowAutomationGraph.reporter')(function*
     f.config.agentContextHome,
     status.identity.checkoutId,
     status.identity.worktreeId,
+    scopeId,
   );
   return yield* makeCodeGraphBuildReporter(status.identity, layout);
 });
@@ -377,6 +388,8 @@ describe('native workflow graph adapter', () => {
       expect(refused).toMatchObject({code: 'evidence-not-ready', retryable: true, retryAfterMilliseconds: 15_000});
       expect(refused.message).toContain('A background graph build started');
       expect(fixture.spawned).toEqual([['graph', 'index', '--no-vectors']]);
+      // Background admission keeps one background builder per repository.
+      expect(fixture.admissionClasses).toEqual(['background']);
       // Within 30 seconds no second build starts, and with no live build the refusal does not claim one runs.
       const again = yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
       expect(again.message).toContain('does not run now');
@@ -423,6 +436,52 @@ describe('native workflow graph adapter', () => {
       expect(refused.message).toContain('Run `threadnote graph index --no-vectors` from callerCwd first.');
       expect(refused.message).not.toContain('runs for this checkout');
       expect(fixture.spawned).toHaveLength(1);
+    }).pipe(provideNative),
+  );
+
+  effectIt.effect('waits for a live build of another worktree and does not report a refused builder as failed', () =>
+    Effect.gen(function* () {
+      const f = yield* nativeFixture().pipe(TestClock.withLive);
+      const stale = hexStale(f.repo);
+      const fixture = yield* makeReady(f, [stale]);
+      yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
+      expect(fixture.spawned).toHaveLength(1);
+      yield* TestClock.adjust(30_001);
+      // A linked worktree runs a scoped background build of the same repository; the checkout read does not see it.
+      const other = {...stale, identity: {...stale.identity, worktreeId: Effect2.pipe('e', EffectString.repeat(64))}};
+      const otherBuild = yield* reporterFor(f, other, `code-graph-scope:${Effect2.pipe('f', EffectString.repeat(64))}`);
+      const admitted = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const admission = (worktreeId: string, effect: Effect.Effect<void>) =>
+        withCodeGraphBuilderAdmission(
+          {
+            admissionClass: 'background',
+            identity: {checkoutId: stale.identity.checkoutId, worktreeId},
+            threadnoteHome: f.config.agentContextHome,
+          },
+          effect,
+        ).pipe(TestClock.withLive);
+      const otherAdmission = yield* admission(
+        other.identity.worktreeId,
+        Deferred.succeed(admitted, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(admitted);
+      // The builder this worktree started is refused by builder admission and records that refusal.
+      const refusal = yield* admission(stale.identity.worktreeId, Effect.void).pipe(Effect.flip);
+      yield* (yield* reporterFor(f, stale)).fail(refusal);
+      const waiting = yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
+      expect(waiting).toMatchObject({code: 'evidence-not-ready', retryable: true, retryAfterMilliseconds: 15_000});
+      expect(waiting.message).toContain('A graph build of this repository runs in another worktree');
+      expect(waiting.message).toContain('retry in about 15 seconds');
+      expect(waiting.message).not.toContain('did not finish');
+      expect(fixture.spawned).toHaveLength(1);
+      // When the other build ends, the refused builder does not read as a failure and a new build starts.
+      yield* otherBuild.fail(new Error('synthetic other worktree failure'));
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(otherAdmission);
+      const restarted = yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
+      expect(restarted.message).toContain('A background graph build started');
+      expect(fixture.spawned).toHaveLength(2);
     }).pipe(provideNative),
   );
 
