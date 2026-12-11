@@ -13,7 +13,11 @@ import {
   type NavigationProofEdge,
   type NavigationProofSymbol,
 } from '@threadnote/graph/navigation_facts';
-import type {TaskDiscoveryBudget} from '@threadnote/graph/query/task_discovery';
+import {
+  repositoryIdentityWords,
+  taskSearchQuery,
+  type TaskDiscoveryBudget,
+} from '@threadnote/graph/query/task_discovery';
 import type {
   CodeGraphEdge,
   CodeGraphQueryNode,
@@ -237,6 +241,8 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     remainingEdges: NAVIGATION_INPUT_LIMITS.links,
     deadline,
   };
+  const namedSeedIds =
+    anchoredResult === undefined && paths.length === 0 ? yield* readNamedSeeds(config, request, status) : [];
   const answer = yield* retrieveTaskNavigationAnswer({
     databasePath: status.databasePath,
     observation,
@@ -248,6 +254,7 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     maximumEstimatedTokens: request.maximumEstimatedTokens,
     ...(anchoredResult === undefined ? {} : {anchoredResult, anchorIds: nodeIds}),
     ...(anchoredResult === undefined && paths.length > 0 ? {paths} : {}),
+    ...(namedSeedIds.length > 0 ? {namedSeedIds} : {}),
   });
   const result = anchoredResult ?? answer.discovery!.result;
   const {input, proofLocators} = answer.structural;
@@ -277,6 +284,44 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     },
     anchors: semanticAnchors(input, result),
   } satisfies NavigationReadResultV1;
+});
+
+/** Named symbol seeds per task discovery; half of its seed limit. */
+const NAMED_SEED_LIMIT = 6;
+
+/**
+ * The brief's ranked symbol query for the task: symbol names, qualified names and file stems, best first. Navigate
+ * seeds task discovery with these ids, so both modes start from the same named code. A failed or foreign read gives
+ * no seeds; co-occurrence discovery still runs.
+ */
+const readNamedSeeds = Effect.fn('navigation.readNamedSeeds')(function* (
+  config: RuntimeConfig,
+  request: NavigationReadRequestV1,
+  status: CodeGraphStatus,
+) {
+  const query = yield* CodeGraphQueryService;
+  const result = yield* query
+    .inspect({
+      project: request.scope.project,
+      manifestPath: config.manifestPath,
+      cwd: request.scope.callerCwd,
+      operation: 'query',
+      query: taskSearchQuery(EffectString.slice(0, 4_096)(request.task), repositoryIdentityWords(status.identity)),
+      depth: 0,
+      edgeLimit: 1,
+      nodeLimit: NAMED_SEED_LIMIT,
+      refresh: false,
+      requestMaintenance: false,
+      statusObservation: observationFromCodeGraphStatus(status),
+      strictFreshness: false,
+      threadnoteHome: config.agentContextHome,
+    })
+    .pipe(Effect.option);
+  return Option.isNone(result) ||
+    result.value.repository.repositoryId !== status.identity.repositoryId ||
+    result.value.snapshot.id !== status.readySnapshot?.id
+    ? []
+    : EffectArray.map(result.value.nodes.slice(0, NAMED_SEED_LIMIT), node => node.id);
 });
 
 /** Read each anchor's neighbourhood. Every anchor node is kept; neighbours fill the remaining limits. */

@@ -209,6 +209,11 @@ export interface TaskDiscoveryRequest {
   readonly packageName?: string;
   readonly paths?: readonly string[];
   readonly depth?: 0 | 1 | 2;
+  /**
+   * Node ids of the ranked named symbol query (symbol names, qualified names and file stems), best first. The brief
+   * reads the same query, so navigate starts from the same named code before co-occurrence candidates.
+   */
+  readonly namedSeedIds?: readonly string[];
 }
 export interface TaskPosting {
   readonly id: string;
@@ -227,7 +232,7 @@ export interface TaskPosting {
 export interface TaskCandidate {
   readonly id: string;
   readonly score: number;
-  readonly origin: 'metadata' | 'body';
+  readonly origin: 'named' | 'metadata' | 'body';
 }
 const POSTING_BYTES = 32_768;
 const NODE_BYTES = 32_768;
@@ -276,20 +281,38 @@ export function rankTaskPostings(
   );
 }
 
-/** Body admission is independent of metadata saturation, with deterministic scoped deduplication. */
+/**
+ * One fused seed order: named query results, then metadata co-occurrence, then body co-occurrence. Named code
+ * (symbol names, qualified names, file stems) therefore outranks a body-only match. A named result that more
+ * co-occurrence lanes also found ranks first. Up to a quarter of the limit, at least one seed, stays reserved for
+ * body-only candidates, so code that only its body localizes still gets a seed. A candidate keeps its first origin.
+ */
 export function selectTaskSeeds(
+  named: readonly TaskCandidate[],
   metadata: readonly TaskCandidate[],
   body: readonly TaskCandidate[],
   limit: number,
 ): readonly TaskCandidate[] {
   const selected = new Map<string, TaskCandidate>();
-  const add = (candidate: TaskCandidate) => {
-    if (!selected.has(candidate.id) && selected.size < limit) selected.set(candidate.id, candidate);
+  const add = (candidate: TaskCandidate, cap: number) => {
+    if (!selected.has(candidate.id) && selected.size < cap) selected.set(candidate.id, candidate);
   };
-  for (const candidate of body.slice(0, Math.max(1, Math.ceil(limit / 2)))) add(candidate);
-  for (const candidate of metadata) add(candidate);
-  for (const candidate of body) add(candidate);
+  const namedIds = new Set(EffectArray.map(named, candidate => candidate.id));
+  const metadataIds = new Set(EffectArray.map(metadata, candidate => candidate.id));
+  const bodyOnly = EffectArray.filter(body, candidate => !namedIds.has(candidate.id) && !metadataIds.has(candidate.id));
+  const namedCap = limit - Math.min(bodyOnly.length, Math.ceil(limit / 4));
+  // As in brief fusion, a named result that more co-occurrence lanes also found ranks first; ties keep named order.
+  const bodyIds = new Set(EffectArray.map(body, candidate => candidate.id));
+  const lanes = (candidate: TaskCandidate) => Number(metadataIds.has(candidate.id)) + Number(bodyIds.has(candidate.id));
+  const namedFirst = [...named].sort((left, right) => lanes(right) - lanes(left));
+  for (const candidate of [...namedFirst, ...metadata]) add(candidate, namedCap);
+  for (const candidate of [...body, ...metadata]) add(candidate, limit);
   return [...selected.values()];
+}
+
+/** Relevance of a seed follows its fused rank, above the 0.5 of an expanded neighbour. */
+export function taskSeedScores(seeds: readonly TaskCandidate[]): ReadonlyMap<string, number> {
+  return new Map(EffectArray.map(seeds, (seed, index) => [seed.id, 1 + seeds.length - index]));
 }
 
 export const acquireTaskDiscoveryRead = (budget: TaskDiscoveryBudget) =>
@@ -544,7 +567,13 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
         gaps.add(`task-${origin}-posting-cap-reached`);
       origins[origin] = rankTaskPostings(postings, origin, input);
     }
-    seeds = selectTaskSeeds(origins.metadata, origins.body, seedLimit);
+    const namedIds = EffectArray.filter(input.namedSeedIds ?? [], id => ID.test(id)).slice(0, Math.ceil(seedLimit / 2));
+    const named = EffectArray.map(namedIds, (id, index): TaskCandidate => ({
+      id,
+      score: namedIds.length - index,
+      origin: 'named',
+    }));
+    seeds = selectTaskSeeds(named, origins.metadata, origins.body, seedLimit);
     const hydrate = (ids: readonly string[], scores: ReadonlyMap<string, number>) =>
       Effect.gen(function* () {
         const admitted = EffectArray.filter([...new Set(ids)], id => !nodes.has(id)).slice(0, budget.remainingNodes);
@@ -606,7 +635,7 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
       });
     yield* hydrate(
       EffectArray.map(seeds, seed => seed.id),
-      new Map(EffectArray.map(seeds, seed => [seed.id, seed.origin === 'body' ? 100 + seed.score : seed.score])),
+      taskSeedScores(seeds),
     );
     let frontier = [...nodes.keys()];
     for (let step = 0; step < depth && frontier.length > 0; step += 1) {
