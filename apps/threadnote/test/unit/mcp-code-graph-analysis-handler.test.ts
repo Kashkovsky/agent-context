@@ -696,7 +696,7 @@ describe('registered analyze_code_graph snapshot resolution', () => {
     return Effect.gen(function* () {
       const started = harness.awaitIsolatedInspectCall(1);
       const fiber = yield* harness
-        .invokeInspect({callerCwd: ready.identity.repoRoot, operation: 'query', query: 'value'})
+        .invokeInspect({callerCwd: ready.identity.repoRoot, operation: 'query', query: 'value', responseFormat: 'dual'})
         .pipe(Effect.forkChild({startImmediately: true}));
       yield* started;
       yield* TestClock.adjust('52 seconds');
