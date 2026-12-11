@@ -2,7 +2,6 @@ import {Array as EffectArray} from 'effect';
 import * as BunPath from '@effect/platform-bun/BunPath';
 import {it as effectIt} from '@effect/vitest';
 import {ByteSize, Effect, FileSystem, Layer, Option, Path, PlatformError, Schema} from 'effect';
-import * as EffectString from 'effect/String';
 import {describe, expect} from 'vitest';
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {assertSafePath, enumerateFiles} from '../../src/dev_skills/files.js';
@@ -259,7 +258,9 @@ describe('development skills destination safety', () => {
       const enumerate = enumerateFiles(root).pipe(Effect.provideService(FileSystem.FileSystem, fs));
       expect(yield* enumerate).toEqual(['a/b/c.md', 'd.md']);
       // Only the root's own ancestor chain is checked, not one chain per entry.
-      expect(readLinks).toBe(EffectString.split('/')(root).length);
+      let ancestors = 1;
+      for (let current = root; path.dirname(current) !== current; current = path.dirname(current)) ancestors++;
+      expect(readLinks).toBe(ancestors);
       yield* real.symlink(path.join(root, 'd.md'), path.join(root, 'a/link.md'));
       expect(yield* Effect.flip(enumerate)).toMatchObject({code: 'unsafe-path'});
     }).pipe(provideTestLayer(BunServices.layer)),

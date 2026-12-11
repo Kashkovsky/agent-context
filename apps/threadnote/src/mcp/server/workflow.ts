@@ -79,7 +79,7 @@ export function registerWorkflowTaskTool(server: EffectMcpServerAdapter, config:
         callerCwd: McpInput.requiredString('Absolute checkout path for this task'),
         featureName: McpInput.string('Omit to derive; reuse the returned name'),
         installationTarget: McpInput.requiredString(
-          'Agent from `threadnote dev-skills list`, e.g. claude-code; checks its bundle',
+          'Host target from `threadnote dev-skills list`, e.g. claude-code; checks its bundle',
         ),
         taskRef: McpInput.string('Prior start task ref'),
         sharedPlanRef: McpInput.string('Verified portable plan ref'),

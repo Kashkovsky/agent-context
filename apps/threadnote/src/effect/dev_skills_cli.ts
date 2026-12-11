@@ -51,7 +51,7 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
         ),
       ),
   ).pipe(Command.withDescription('Prepare a verified candidate’s workflow update for the updater'));
-  const updateState = (command: 'refresh-update' | 'update-status') =>
+  const updateState = (command: 'refresh-update' | 'update-status', description: string) =>
     Command.make(
       command,
       {protocolVersion: updateProtocol(), intent: requiredString('intent', 'Prepared update intent')},
@@ -62,13 +62,7 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
             : readCandidateDevSkillsUpdate(config, intent)
           ).pipe(Effect.flatMap(result => Console.log(JSON.stringify(result)))),
         ),
-    ).pipe(
-      Command.withDescription(
-        command === 'refresh-update'
-          ? 'Apply a prepared workflow update for the Threadnote updater'
-          : 'Report a prepared workflow update’s state for the Threadnote updater',
-      ),
-    );
+    ).pipe(Command.withDescription(description));
   const refresh = Command.make(
     'refresh-enrolled',
     {intent: requiredString('intent', 'Prepared update intent'), json: boolean('json', 'Print the refresh result')},
@@ -120,7 +114,7 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
     Command.make(
       action,
       {
-        agent: requiredString('agent', 'Agent host alias or catalog surface, for example codex'),
+        agent: requiredString('agent', 'Agent target from dev-skills list, for example claude-code or codex-cli'),
         ...selectionFlags(),
         dryRun: boolean('dry-run', 'Preview exact changes without writing files'),
         json: boolean('json', 'Print the lifecycle result as JSON'),
@@ -148,8 +142,8 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
       capabilities,
       refresh,
       prepareUpdate,
-      updateState('refresh-update'),
-      updateState('update-status'),
+      updateState('refresh-update', 'Apply a prepared workflow update for the Threadnote updater'),
+      updateState('update-status', 'Report a prepared workflow update’s state for the Threadnote updater'),
     ]),
   );
 }
