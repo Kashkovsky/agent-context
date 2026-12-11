@@ -962,7 +962,7 @@ effectIt.layer(citationPlatformLayer)(it => {
                         });
                         expect(budget.remainingReads).toBeGreaterThanOrEqual(0);
                         expect(budget.remainingBytes).toBeGreaterThanOrEqual(0);
-                        // The co-occurrence read examines up to the anchor-owner bound and returns at most 128 postings.
+                        // The co-occurrence read examines up to the anchor-owner bound, not only the returned postings.
                         expect(acquired.evidence.counters.metadataPostings).toBeLessThanOrEqual(
                           TASK_COOCCURRENCE_ANCHOR_OWNERS,
                         );
@@ -1008,6 +1008,7 @@ effectIt.layer(citationPlatformLayer)(it => {
                         endLine: oracle.expectedNeighbor.span.endLine,
                       },
                     });
+                    expect(first.evidence.seedIds).toContain(owner.id);
                     expect(first.evidence.seedIds).not.toContain(caller!.id);
                     expect(
                       EffectArray.some(
