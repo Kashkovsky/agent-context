@@ -560,10 +560,15 @@ describe('MCP code graph indexing progress', () => {
       const diagram = yield* server
         .invokeTool('inspect_code_graph', {...args, output: 'mermaid'})
         .pipe(Effect.provideContext(ports));
-      expect(diagram.structuredContent).toMatchObject({state: 'indexing', phase: 'waiting'});
+      expect(diagram.structuredContent).toBeUndefined();
       expect(textContent(diagram.content[0])).toContain('A database writer is active');
       const legacy = yield* server.invokeTool('inspect_code_graph', args).pipe(Effect.provideContext(ports));
-      expect(legacy.structuredContent).toMatchObject({state: 'unavailable', reason: 'no-ready-snapshot'});
+      expect(legacy.structuredContent).toBeUndefined();
+      expect(textContent(legacy.content[0])).toContain('threadnote graph index');
+      const dual = yield* server
+        .invokeTool('inspect_code_graph', {...args, responseFormat: 'dual'})
+        .pipe(Effect.provideContext(ports));
+      expect(dual.structuredContent).toMatchObject({state: 'unavailable', reason: 'no-ready-snapshot'});
       expect(observed).toBe(1);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
