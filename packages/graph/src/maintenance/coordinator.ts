@@ -32,7 +32,7 @@ import {
 import {
   CODE_GRAPH_ORDINARY_VECTOR_UNIT_DEADLINE_MILLISECONDS,
   type CodeGraphOrdinaryVectorMaintenanceUnitResult,
-  isCodeGraphVectorMaintenanceDeadline,
+  codeGraphVectorMaintenanceReason,
   runCodeGraphOrdinaryVectorMaintenanceUnit,
   withPreparedCodeGraphRemovedViewVectorUnit,
 } from '../vector/maintenance.js';
@@ -72,18 +72,30 @@ export function codeGraphMaintenanceFailureMessage(
 
 const VECTOR_RETIREMENT_OPERATION = 'maintain code graph vector retirement';
 
-/** Keep the cause of a vector retirement unit failure: lock contention, unit deadline or classified storage evidence. */
+/**
+ * Keep the cause of a vector retirement unit failure: lock contention, unit deadline, a concurrent change by another
+ * writer, or classified storage evidence.
+ */
 export function codeGraphVectorMaintenanceFailure(cause: unknown): CodeGraphStoreFailure {
   if (isFileLockTimeout(cause)) return codeGraphStoreBusyFailure(VECTOR_RETIREMENT_OPERATION);
-  if (isCodeGraphVectorMaintenanceDeadline(cause)) {
-    return CodeGraphStoreError.of('Code graph vector retirement reached its unit deadline.', {
-      code: 'transient-io',
-      operation: 'code graph vector retirement timeout',
-      recovery: 'defer',
-      retryable: true,
-    });
+  switch (codeGraphVectorMaintenanceReason(cause)) {
+    case 'deadline':
+      return CodeGraphStoreError.of('Code graph vector retirement reached its unit deadline.', {
+        code: 'transient-io',
+        operation: 'code graph vector retirement timeout',
+        recovery: 'defer',
+        retryable: true,
+      });
+    case 'concurrent-change':
+      return CodeGraphStoreError.of('Another writer changed code graph vector retirement state during the unit.', {
+        code: 'busy',
+        operation: 'code graph vector retirement concurrent change',
+        recovery: 'defer',
+        retryable: true,
+      });
+    case undefined:
+      return classifyCodeGraphStoreFailure(VECTOR_RETIREMENT_OPERATION, cause);
   }
-  return classifyCodeGraphStoreFailure(VECTOR_RETIREMENT_OPERATION, cause);
 }
 
 /** Another writer replaced or removed the graph view after this unit selected it; a later unit selects again. */

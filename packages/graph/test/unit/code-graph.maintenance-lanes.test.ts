@@ -65,11 +65,22 @@ describe('code graph maintenance lanes', () => {
         };
       };
       const lockTimeout = FileLockTimeout.make({lockPath: '/private/home/lock', message: 'Lock is held.'});
-      const deadline = CodeGraphVectorMaintenanceError.make({deadline: true, message: 'Deadline expired.'});
+      const deadline = CodeGraphVectorMaintenanceError.make({message: 'Deadline expired.', reason: 'deadline'});
+      const cursorRace = CodeGraphVectorMaintenanceError.make({
+        message: 'Code graph ordinary vector cursor CAS changed.',
+        reason: 'concurrent-change',
+      });
 
       expect(observed(lockTimeout)).toMatchObject({code: 'busy', retryable: true});
       expect(observed(deadline)).toMatchObject({code: 'transient-io', retryable: true});
       expect(observed(deadline).message).toContain('operation=code graph vector retirement timeout');
+      expect(observed(cursorRace)).toMatchObject({code: 'busy', retryable: true});
+      expect(observed(cursorRace).message).toContain('operation=code graph vector retirement concurrent change');
+      expect(observed(cursorRace).message).toContain('retry=next-request');
+      expect(observed(CodeGraphVectorMaintenanceError.make({message: 'Threadnote home is invalid.'}))).toMatchObject({
+        code: 'unknown',
+        retryable: false,
+      });
       expect(observed({code: 'SQLITE_BUSY'})).toMatchObject({code: 'busy', retryable: true});
       const unclassified = observed(new Error('/private/home raw failure'));
       expect(unclassified).toMatchObject({code: 'unknown', retryable: false});
