@@ -22,6 +22,7 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import {CommandExecutor} from '@threadnote/platform/command';
 import {withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {SystemInfo} from '@threadnote/platform/system';
+import {planCodeGraphBuildStorage} from './storage_preflight.js';
 import {getThreadnoteVersion} from '@threadnote/workspace/runtime-version';
 import {
   codeGraphSnapshotAdmissionCurrent,
@@ -1020,7 +1021,7 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                             layout.databasePath,
                             identity.repositoryId,
                             identity.worktreeId,
-                            cleanupMode === 'deferred' ? new Set<string>() : retainedSnapshotIds,
+                            retainedSnapshotIds,
                             retiredSnapshotCleanupReporter(options.onProgress),
                             {cleanupMode, scopeId: scope?.scopeKey},
                           )
@@ -1087,9 +1088,9 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                           threadnoteHome: options.threadnoteHome,
                         });
                       }
-                      // Short-lived builders cannot rely on detached cleanup before creating
-                      // another graph payload. Ready-only returns above make bounded progress.
-                      yield* reclaimSnapshots('required');
+                      // Refuse below the floor, warn when short, and drain first unless the volume holds a payload.
+                      const {reclaimMode} = yield* planCodeGraphBuildStorage(layout.databasePath, options.onProgress);
+                      yield* reclaimSnapshots(reclaimMode);
                       const scopeResolutionChanged =
                         scope !== undefined &&
                         EffectArray.some(

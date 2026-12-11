@@ -167,6 +167,8 @@ export function parseCodeGraphBuildStatus(value: unknown): CodeGraphBuildStatus 
   if (value.request !== undefined && !request) return undefined;
   const resolution = parseResolution(value.resolution);
   if (value.resolution !== undefined && !resolution) return undefined;
+  const storage = parseStorage(value.storage);
+  if (value.storage !== undefined && !storage) return undefined;
   const displayName = value.identity.displayName;
   if (displayName !== undefined && !isText(displayName, 256)) return undefined;
   return {
@@ -197,6 +199,7 @@ export function parseCodeGraphBuildStatus(value: unknown): CodeGraphBuildStatus 
     ...(request ? {request} : {}),
     ...(resolution ? {resolution} : {}),
     ...(result ? {result} : {}),
+    ...(storage ? {storage} : {}),
     schemaVersion: CODE_GRAPH_BUILD_STATUS_SCHEMA_VERSION,
     ...(scheduling ? {scheduling} : {}),
     state: value.state,
@@ -1207,6 +1210,18 @@ function oneOf<const Values extends readonly string[]>(
   options: Values,
 ): Values[number] | undefined {
   return isRecord(value) ? oneOfValue(value[key], options) : undefined;
+}
+
+function parseStorage(value: unknown): CodeGraphBuildStatus['storage'] | undefined {
+  if (!isRecord(value)) return undefined;
+  const {availableBytes, filesystem, requiredBytes} = value;
+  return Number.isSafeInteger(availableBytes) &&
+    Number(availableBytes) >= 0 &&
+    Number.isSafeInteger(requiredBytes) &&
+    Number(requiredBytes) >= 0 &&
+    (filesystem === 'durable' || filesystem === 'temporary')
+    ? {availableBytes: Number(availableBytes), filesystem, requiredBytes: Number(requiredBytes)}
+    : undefined;
 }
 
 function parseRequest(value: unknown): CodeGraphBuildStatus['request'] | undefined {

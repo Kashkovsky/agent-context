@@ -424,6 +424,9 @@ export const makeCodeGraphBuildReporter = Effect.fn('codeGraph.buildStatus.makeR
           const persistedCompleted = current.status.counters.completed ?? -1;
           return (
             current.status.phase !== progress.phase ||
+            (progress.phase === 'registering' &&
+              progress.storage !== undefined &&
+              current.status.storage === undefined) ||
             (progress.phase === 'scanning' && progress.completed > persistedCompleted) ||
             (progress.phase === 'activating' && current.status.subphase !== progressSubphase(progress)) ||
             (progress.phase === 'materializing' &&
@@ -756,6 +759,7 @@ function observeProgress(
       materialization: progressMaterialization(current.status.materialization, progress, timestamp),
       phase: progress.phase,
       registration: progressRegistration(progress),
+      storage: progress.phase === 'registering' && progress.storage ? progress.storage : current.status.storage,
       resolution: progressResolution(current.status.resolution, progress, timestamp),
       state: progress.phase === 'waiting' ? 'queued' : 'running',
       scheduling: {
@@ -824,7 +828,7 @@ function progressSubphase(progress: CodeGraphProgress): string {
     case 'registering':
       return progress.activity?.stage ?? 'registration';
     case 'reclaiming':
-      return 'superseded-snapshots';
+      return progress.subphase ?? 'superseded-snapshots';
     case 'scanning':
       return progress.activity?.stage ?? 'inventory';
     case 'waiting':

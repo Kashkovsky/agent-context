@@ -8,7 +8,9 @@ import {
   lexicalProjectionTermMap,
 } from './lexical_projection.js';
 import {Array as EffectArray} from 'effect';
-import {Clock, DateTime, Effect, Option} from 'effect';
+import {Clock, DateTime, Effect, Option, Result} from 'effect';
+import {CodeGraphStoreNoSpaceError, isCodeGraphStoreNoSpaceError} from '../types.js';
+import {classifyCodeGraphStoreFailure} from './failure.js';
 import * as SqlClient from 'effect/sql/SqlClient';
 import {codeGraphUtf8ByteLength, saturatingCapacityAdd} from '../disk/capacity.js';
 import {isCodeGraphReferenceWithinCandidateBudget} from '../fact/budget.js';
@@ -89,7 +91,7 @@ const reclaimRetiredSnapshotRows = Effect.fn('codeGraph.reclaimRetiredSnapshotRo
     const targetBatch = targetBatches[index];
     const reclaimPage = makeRetiredSnapshotReclamationPage(sql, targetBatch);
     for (;;) {
-      const page = yield* writerGate(reclaimPage);
+      const page = yield* runRetiredSnapshotReclamationPage(sql, writerGate, reclaimPage, rowsDeleted);
       pagesCompleted += 1;
       rowsDeleted += page.rowsDeleted;
       if (page.complete) snapshotsCompleted += targetBatch.length;
@@ -98,6 +100,7 @@ const reclaimRetiredSnapshotRows = Effect.fn('codeGraph.reclaimRetiredSnapshotRo
         rowsDeleted,
         snapshotsCompleted,
         snapshotsTotal: targets.length,
+        ...(page.table === undefined ? {} : {table: page.table}),
       }) ?? Effect.void;
       if (page.complete) break;
       yield* Effect.sleep(CODE_GRAPH_CLEANUP_YIELD_MILLISECONDS);
@@ -108,13 +111,30 @@ const reclaimRetiredSnapshotRows = Effect.fn('codeGraph.reclaimRetiredSnapshotRo
   }
 });
 
-export function makeRetiredSnapshotReclamationPage(sql: SqlClient.SqlClient, snapshotIds: readonly string[]) {
+/** One bounded reclamation page for a fixed set of retired snapshots, with its adaptive per-table row limits. */
+export interface RetiredSnapshotReclamationPage {
+  readonly run: Effect.Effect<
+    {readonly complete: boolean; readonly rowsDeleted: number; readonly table?: string},
+    unknown
+  >;
+  /** Halve the next page after storage ran out, so its write-ahead log growth is smaller. */
+  readonly shrink: () => void;
+}
+
+export function makeRetiredSnapshotReclamationPage(
+  sql: SqlClient.SqlClient,
+  snapshotIds: readonly string[],
+): RetiredSnapshotReclamationPage {
   const batchRowsByTable = new Map<string, number>();
-  return Effect.gen(function* () {
+  let ceiling = Number.POSITIVE_INFINITY;
+  // Before a page has run, halve the common default page.
+  let lastBatchRows = 5_000;
+  const run = Effect.gen(function* () {
     // Run inside the writer gate so lock contention cannot shrink the next page.
     const startedAt = yield* Clock.currentTimeMillis;
-    const page = yield* sql.withTransaction(reclaimRetiredSnapshotPage(sql, snapshotIds, batchRowsByTable));
+    const page = yield* sql.withTransaction(reclaimRetiredSnapshotPage(sql, snapshotIds, batchRowsByTable, ceiling));
     if (page.table !== undefined) {
+      lastBatchRows = page.batchRows;
       batchRowsByTable.set(
         page.table,
         Math.min(
@@ -127,14 +147,59 @@ export function makeRetiredSnapshotReclamationPage(sql: SqlClient.SqlClient, sna
         ),
       );
     }
-    return {complete: page.complete, rowsDeleted: page.rowsDeleted};
+    return {
+      complete: page.complete,
+      rowsDeleted: page.rowsDeleted,
+      ...(page.tableLabel === undefined ? {} : {table: page.tableLabel}),
+    };
   });
+  return {
+    run,
+    shrink: () => {
+      const current = Number.isFinite(ceiling) ? ceiling : lastBatchRows;
+      ceiling = Math.max(RETIRED_SNAPSHOT_MINIMUM_PAGE_ROWS, Math.floor(current / 2));
+    },
+  };
 }
+
+const RECLAIM_OPERATION = 'reclaim superseded code graph snapshots';
+
+/** The smallest page a no-space retry shrinks to. */
+const RETIRED_SNAPSHOT_MINIMUM_PAGE_ROWS = 64;
+/** No-space retries of one page: each truncates the write-ahead log and halves the page. */
+const RETIRED_SNAPSHOT_NO_SPACE_RETRIES = 4;
+
+/**
+ * Run one reclamation page through the writer gate. When storage runs out, checkpoint and truncate the write-ahead
+ * log, halve the page and retry. After the retries, stop with a no-space error that names the rows already reclaimed;
+ * each completed page is committed, so that progress stays.
+ */
+export const runRetiredSnapshotReclamationPage = Effect.fn('codeGraph.runRetiredSnapshotReclamationPage')(function* (
+  sql: SqlClient.SqlClient,
+  runWrite: CodeGraphWriterGate,
+  page: RetiredSnapshotReclamationPage,
+  rowsReclaimed: number,
+) {
+  for (let attempt = 0; ; attempt += 1) {
+    const result = yield* runWrite(page.run).pipe(Effect.result);
+    if (Result.isSuccess(result)) return result.success;
+    const failure = classifyCodeGraphStoreFailure(RECLAIM_OPERATION, result.failure);
+    if (!isCodeGraphStoreNoSpaceError(failure)) return yield* Effect.fail(result.failure);
+    if (attempt >= RETIRED_SNAPSHOT_NO_SPACE_RETRIES)
+      return yield* CodeGraphStoreNoSpaceError.of(
+        `Reclaiming superseded code graph snapshots stopped because storage space is unavailable after ${rowsReclaimed} rows were reclaimed; those rows stay reclaimed. Free disk space on the volume that holds the code graph database, then retry.`,
+        {operation: RECLAIM_OPERATION},
+      );
+    page.shrink();
+    yield* runWrite(sql.unsafe('PRAGMA wal_checkpoint(TRUNCATE)')).pipe(Effect.ignore);
+  }
+});
 
 const reclaimRetiredSnapshotPage = Effect.fn('codeGraph.reclaimRetiredSnapshotPage')(function* (
   sql: SqlClient.SqlClient,
   snapshotIds: readonly string[],
   batchRowsByTable: ReadonlyMap<string, number> = new Map(),
+  ceiling: number = Number.POSITIVE_INFINITY,
 ) {
   const now = yield* Clock.currentTimeMillis;
   const snapshotPlaceholders = EffectArray.join(
@@ -174,7 +239,7 @@ const reclaimRetiredSnapshotPage = Effect.fn('codeGraph.reclaimRetiredSnapshotPa
   if (compactTarget !== undefined) {
     const compactSnapshotKey = yield* validatedCompactLexicalCount(compactTarget.snapshot_key, 'cleanup snapshot key');
     for (const spec of COMPACT_LEXICAL_CLEANUP_SPECS) {
-      const batchRows = batchRowsByTable.get(spec.table) ?? spec.batchRows;
+      const batchRows = Math.min(ceiling, batchRowsByTable.get(spec.table) ?? spec.batchRows);
       const statement = compactLexicalCleanupPageStatement(spec, compactSnapshotKey, batchRows, Option.none());
       yield* sql.unsafe(statement.text, statement.parameters);
       const deleted = yield* lastStatementChangeCount(sql);
@@ -183,6 +248,7 @@ const reclaimRetiredSnapshotPage = Effect.fn('codeGraph.reclaimRetiredSnapshotPa
           complete: false,
           rowsDeleted: deleted,
           table: spec.table,
+          tableLabel: `${spec.table} (lexical)`,
           batchRows,
           maximumBatchRows: spec.maximumBatchRows,
         };
@@ -197,9 +263,9 @@ const reclaimRetiredSnapshotPage = Effect.fn('codeGraph.reclaimRetiredSnapshotPa
     const metadataDeleted = formatsDeleted + snapshotsDeleted;
     if (metadataDeleted > 0) return {complete: false, rowsDeleted: metadataDeleted};
   }
-  for (const spec of RETIRED_SNAPSHOT_CLEANUP_SPECS) {
+  for (const [index, spec] of RETIRED_SNAPSHOT_CLEANUP_SPECS.entries()) {
     if (spec.table === LEGACY_BUILDING_REFERENCES_V3_TABLE && !(yield* tableExists(sql, spec.table))) continue;
-    const batchRows = batchRowsByTable.get(spec.table) ?? spec.batchRows;
+    const batchRows = Math.min(ceiling, batchRowsByTable.get(spec.table) ?? spec.batchRows);
     const key = `(${EffectArray.join(spec.keyColumns, ', ')})`;
     yield* sql.unsafe(
       `DELETE FROM ${spec.table}
@@ -228,6 +294,7 @@ const reclaimRetiredSnapshotPage = Effect.fn('codeGraph.reclaimRetiredSnapshotPa
         complete: false,
         rowsDeleted: deleted,
         table: spec.table,
+        tableLabel: `${spec.table} ${index + 1}/${RETIRED_SNAPSHOT_CLEANUP_SPECS.length}`,
         batchRows,
         maximumBatchRows: spec.maximumBatchRows,
       };

@@ -935,7 +935,10 @@ describe('native task actions', () => {
         callerCwd: f.repo,
         prepareRef,
       }).pipe(Effect.result);
-      expect(stalePrepareRef).toMatchObject({failure: {code: 'stale-closeout-ref'}});
+      // The refusal's next replays the stored proposal, which returns the current reference.
+      expect(stalePrepareRef).toMatchObject({
+        failure: {code: 'stale-closeout-ref', next: {tool: 'workflow_task_finish', arguments: {proposal: readbackProposal}}},
+      });
       expect(yield* f.fs.readFileString(closeoutFile)).toBe(beforeStalePrepareRef);
       expect(yield* f.fs.readFileString(f.statePath())).toBe(beforeStaleNativeState);
       const replacementPrepareRef = String(replacementPrepare.prepareRef);

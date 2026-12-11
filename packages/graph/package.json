@@ -94,6 +94,7 @@
     "./indexer/resolution_candidate_closure": "./src/indexer/resolution_candidate_closure.ts",
     "./indexer/service": "./src/indexer/service.ts",
     "./indexer/shared": "./src/indexer/shared.ts",
+    "./indexer/storage_preflight": "./src/indexer/storage_preflight.ts",
     "./indexer/snapshot_reuse": "./src/indexer/snapshot_reuse.ts",
     "./indexer/sparse": "./src/indexer/sparse.ts",
     "./indexer/types": "./src/indexer/types.ts",
