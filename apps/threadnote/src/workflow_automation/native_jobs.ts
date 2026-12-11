@@ -496,7 +496,8 @@ function validWitness(value: unknown, bindingId: string): value is NativeJobSour
       );
       return (
         !file ||
-        citation.sourceCommit !== witness.head ||
+        // As at capture, an anchored witness may cite another commit's snapshot; the content hash proves the bytes.
+        (witness.anchored === undefined && citation.sourceCommit !== witness.head) ||
         citation.sourceDirty ||
         citation.evidenceRetention !== 'capsule-retained' ||
         !codeGraphFileContentHashMatchesBytes(
@@ -837,6 +838,14 @@ export const readNativeCloseoutJobProposal = Effect.fn('nativeJobs.readCloseoutJ
   return work.proposal;
 });
 
+const witnessRefusalMessage =
+  'The captured source witness failed independent verification. A repeat of the same request is refused the same way. No job was accepted.';
+/** The admission refusal of a captured source witness that fails its own independent verification. */
+export const isNativeJobWitnessRefusal = (error: unknown): error is WorkflowAutomationError =>
+  Schema.is(WorkflowAutomationError)(error) &&
+  error.code === 'job-capability' &&
+  error.message === witnessRefusalMessage;
+
 const writeInput = Effect.fn('nativeJobs.writeInput')(function* (
   config: RuntimeConfig,
   receipt: Envelope,
@@ -846,9 +855,18 @@ const writeInput = Effect.fn('nativeJobs.writeInput')(function* (
   const path = yield* Path.Path;
   const file = (yield* jobPath(config, receipt.runId, receipt.jobId, true))!;
   const inputFile = file + '.input.json';
+  // Both refusals are deterministic for the same request and source; neither is a busy retry.
+  const verified = yield* Effect.try({
+    try: () => decodeInput(input, receipt),
+    catch: () => fail('job-capability', witnessRefusalMessage),
+  });
   const manifest = yield* Effect.try({
-    try: () => storedInput(decodeInput(input, receipt)),
-    catch: () => fail('job-capability', 'The exact request and source exceed the bounded background object contract.'),
+    try: () => storedInput(verified),
+    catch: () =>
+      fail(
+        'job-capability',
+        'The exact request and source exceed the bounded background object contract. A repeat of the same request is refused the same way. No job was accepted.',
+      ),
   });
   const serialized = stableJson(manifest) + '\n';
   if (Buffer.byteLength(serialized) > witnessLimit)

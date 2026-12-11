@@ -139,6 +139,21 @@ const startStandaloneWatch = (
     );
   });
 
+// While set, citations fail only the job's independent witness check (not their capture), so job admission refuses the
+// captured source witness.
+const witnessFault = vi.hoisted(() => ({active: false}));
+vi.mock('@threadnote/memory/code/citation', async importOriginal => {
+  const original = await importOriginal<typeof import('@threadnote/memory/code/citation')>();
+  const {includes} = await import('effect/String');
+  return {
+    ...original,
+    assertMemoryCodeCitation: (...args: Parameters<typeof original.assertMemoryCodeCitation>) => {
+      if (witnessFault.active && includes('validWitness')(new Error().stack ?? ''))
+        throw new Error('Injected citation verification failure.');
+      return original.assertMemoryCodeCitation(...args);
+    },
+  };
+});
 const graphBuild = vi.hoisted(() => ({standalone: false}));
 vi.mock('@threadnote/workspace/runtime-version', async importOriginal => ({
   ...(await importOriginal<typeof import('@threadnote/workspace/runtime-version')>()),
@@ -3366,17 +3381,84 @@ describe('native task actions', () => {
         expect(elsewhere.message).toContain('worktree remove --force "$tmp"');
         expect(elsewhere.message).not.toContain('fetch');
         expect(yield* gitValue(['rev-parse', 'HEAD'])).toBe(base);
-        // Following it: a snapshot of the delivered commit in another worktree admits the closeout here.
+        // Snapshots of commits that contain the delivery but not at the delivered commit itself. A snapshot whose
+        // cited file differs is refused; one whose cited file has the same content admits the closeout.
         const delivery = yield* f.fs.makeTempDirectoryScoped({prefix: 'threadnote-delivered-'});
         yield* f.git(['worktree', 'add', '--detach', delivery, advancedHead]);
-        yield* (yield* CodeGraphIndexer).index({
-          cwd: delivery,
-          threadnoteHome: f.config.agentContextHome,
-          ensureVectors: false,
+        const indexDelivery = Effect.gen(function* () {
+          yield* (yield* CodeGraphIndexer).index({
+            cwd: delivery,
+            threadnoteHome: f.config.agentContextHome,
+            ensureVectors: false,
+          });
+          return yield* gitValue(['-C', delivery, 'rev-parse', 'HEAD']);
         });
+        yield* f.fs.writeFileString(f.path.join(delivery, 'source.ts'), 'export const fixture = "Later change";\n');
+        yield* f.git(['-C', delivery, 'commit', '-qam', 'Change the cited file after the delivery']);
+        yield* indexDelivery;
+        const different = yield* refused(finish({}, {}, true));
+        expect(different).toMatchObject({code: 'job-capability'});
+        expect(different.message).toContain(`No ready graph snapshot has the cited source of delivered commit`);
+        yield* f.git(['-C', delivery, 'checkout', '-q', '--detach', advancedHead]);
+        yield* f.fs.writeFileString(f.path.join(delivery, 'other.ts'), 'export const other = 1;\n');
+        yield* f.git(['-C', delivery, 'add', 'other.ts']);
+        yield* f.git(['-C', delivery, 'commit', '-qm', 'Change only an uncited file after the delivery']);
+        const equivalentHead = yield* indexDelivery;
         // The command removes its temporary worktree; the snapshot it made stays usable.
         yield* f.git(['worktree', 'remove', '--force', delivery]);
-        expect(object(yield* finish({}, {}, true))).toMatchObject({status: 'pending', stage: 'prepare'});
+        // A witness that fails its own verification is refused without a busy wait. next repeats the same finish with
+        // the proposal, and no job is accepted.
+        const beforeUnverified = yield* f.fs.readFileString(f.statePath());
+        witnessFault.active = true;
+        const unverified = yield* refused(finish({}, {}, true)).pipe(
+          Effect.ensuring(Effect.sync(() => (witnessFault.active = false))),
+        );
+        expect(unverified).toMatchObject({
+          code: 'job-capability',
+          next: {tool: 'workflow_task_finish', arguments: {runId: 'native-run', callerCwd: f.repo, proposal}},
+        });
+        expect(unverified.retryable).toBeUndefined();
+        expect(unverified.retryAfterMilliseconds).toBeUndefined();
+        expect(unverified.message).toContain('failed independent verification');
+        expect(unverified.message).toContain('refused the same way');
+        expect(unverified.message).toContain('replace <proposal>');
+        expect(unverified.next?.cli).toContain('task-action finish --run-id native-run --caller-cwd');
+        expect(unverified.next?.cli).toContain("--proposal '<proposal>'");
+        expect(yield* f.fs.readFileString(f.statePath())).toBe(beforeUnverified);
+        const admitted = object(yield* finish({}, {}, true));
+        expect(admitted).toMatchObject({status: 'pending', stage: 'prepare'});
+        // The admitted witness keeps the delivered commit as its source and the other commit as the citation's.
+        const admittedJobId = decodeNativeTaskActionRef(String(admitted.prepareRef))?.jobId;
+        if (!admittedJobId) throw new Error('Expected the admitted closeout prepare job.');
+        const admittedInput = yield* f.fs
+          .readFileString(
+            f.path.join(
+              f.config.agentContextHome,
+              'workflow-automations',
+              'native-v1',
+              'jobs',
+              'native-run',
+              admittedJobId + '.json.input.json',
+            ),
+          )
+          .pipe(
+            Effect.flatMap(
+              Schema.decodeEffect(
+                Schema.fromJsonString(
+                  Schema.Struct({
+                    witness: Schema.Struct({
+                      head: Schema.String,
+                      anchored: Schema.optionalKey(Schema.Literal(true)),
+                      citations: Schema.Array(Schema.Struct({sourceCommit: Schema.String})),
+                    }),
+                  }),
+                ),
+              ),
+            ),
+          );
+        expect(admittedInput.witness).toMatchObject({head: advancedHead, anchored: true});
+        expect(admittedInput.witness.citations.length).toBeGreaterThan(0);
+        for (const citation of admittedInput.witness.citations) expect(citation.sourceCommit).toBe(equivalentHead);
         yield* f.git(['checkout', '--detach', advancedHead]);
         const closeout = object(yield* finish());
         expect(closeout).toMatchObject({status: 'pending', stage: 'prepare'});
@@ -3393,6 +3475,8 @@ describe('native task actions', () => {
         const prepareRef = String(closeout.prepareRef);
         const prepareJobId = decodeNativeTaskActionRef(prepareRef)?.jobId;
         if (!prepareJobId) throw new Error('Expected the closeout prepare job.');
+        // The job admitted from the other commit's snapshot is the one that the worker reads back and runs below.
+        expect(prepareJobId).toBe(admittedJobId);
         const pending = EffectOption.getOrUndefined(
           EffectArray.findFirst(stopped.envelope.state.events, event => event.source === 'comments'),
         );
