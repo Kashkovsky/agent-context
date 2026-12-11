@@ -8,6 +8,7 @@ import {
 } from '@threadnote/platform/read_deadline';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
 import {CodeGraphStore} from '@threadnote/graph/store';
+import {compareCodeUnits} from '@threadnote/graph/ordering';
 import {
   parseNavigationFacts,
   type NavigationProofEdge,
@@ -253,7 +254,7 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     deadline,
   };
   const namedSeedIds =
-    anchoredResult === undefined && paths.length === 0 ? yield* readNamedSeeds(request, status, ready) : [];
+    anchoredResult === undefined && paths.length === 0 ? yield* readNamedSeeds(request, deadline, status, ready) : [];
   const answer = yield* retrieveTaskNavigationAnswer({
     databasePath: status.databasePath,
     observation,
@@ -300,29 +301,43 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
 
 /** Named symbol seeds that one navigate read asks for: half of the 8 seeds that discovery admits at depth 1. */
 const NAMED_SEED_LIMIT = 4;
+/** The lexical page of the brief's ranked symbol query (`min(nodeLimit, 12)` seeds in the graph query). */
+const NAMED_SEED_PAGE = 12;
 
 /**
- * The brief's ranked symbol search for the task: symbol names, qualified names and file stems, best first. Navigate
- * seeds task discovery with these ids, so both modes start from the same named code. The read is lexical only and
- * uses the leased ready snapshot, so it does no semantic search. A failed read gives no seeds; co-occurrence
- * discovery still runs.
+ * The brief's ranked lexical symbol search for the task: symbol names, qualified names and file stems. Navigate reads
+ * the same page and keeps the same order (score, then id), so its named seeds are the brief's top lexical seeds. The
+ * brief can also add semantic seeds; navigate does not. The read uses the leased ready snapshot. A read that the
+ * deadline leaves no time for, or that fails, gives no seeds; co-occurrence discovery still runs.
  */
 const readNamedSeeds = Effect.fn('navigation.readNamedSeeds')(function* (
   request: NavigationReadRequestV1,
+  deadline: ReadDeadline,
   status: CodeGraphStatus,
   ready: NonNullable<CodeGraphStatus['readySnapshot']>,
 ) {
+  if ((yield* readDeadlineRemaining(deadline)) <= 0) return [];
   const store = yield* CodeGraphStore;
   const nodes = yield* store
     .searchSymbols(
       status.databasePath,
       ready.id,
       taskSearchQuery(EffectString.slice(0, 4_096)(request.task), repositoryIdentityWords(status.identity)),
-      NAMED_SEED_LIMIT,
+      NAMED_SEED_PAGE,
     )
     .pipe(Effect.option);
-  return Option.isNone(nodes) ? [] : EffectArray.map(nodes.value, node => node.id);
+  return Option.isNone(nodes) ? [] : namedSeedIds(nodes.value);
 });
+
+/** The brief's lexical seed order: score, highest first, then id. */
+export function namedSeedIds(nodes: readonly {readonly id: string; readonly score: number}[]): readonly string[] {
+  return EffectArray.map(
+    [...nodes]
+      .sort((left, right) => right.score - left.score || compareCodeUnits(left.id, right.id))
+      .slice(0, NAMED_SEED_LIMIT),
+    node => node.id,
+  );
+}
 
 /** Read each anchor's neighbourhood. Every anchor node is kept; neighbours fill the remaining limits. */
 const readAnchors = Effect.fn('navigation.readAnchors')(function* (
