@@ -1,6 +1,7 @@
 import {
   NativeCloseoutProposalSchema,
   NativeCloseoutWatchWorkSchema,
+  nativeCloseoutProposalPlaceholders,
   type NativeCloseoutProposal,
 } from '@threadnote/workflow-automations/closeout';
 import {nextNativeCycle} from '@threadnote/workflow-automations/cycle';
@@ -198,7 +199,6 @@ const collectCloseoutWatchWork = (config: RuntimeConfig, runId: string, state: N
   });
 
 type CloseoutValidationInput = typeof closeoutValidationInputSchema.Type;
-const evidencePlaceholder = '<evidence>';
 const proposalFields =
   'architecture (summary, components, contracts, invariants, unknowns, deviations, codeRefs), architectureVerification, combinedChecks, phaseEvidence, scenarios, decisions';
 /**
@@ -219,29 +219,30 @@ const missingProposalRefusal = (
       message: `workflow_task_finish needs the semantic closeout proposal, or its exact prepareRef or finishRef. ${fields} The pinned phases could not be read; next opens the task view.`,
       next: nativeNext.view(scope),
     });
+  const blank = nativeCloseoutProposalPlaceholders;
   const template = {
     architecture: {
-      summary: '<summary>',
-      components: ['<component>'],
+      summary: blank.summary,
+      components: [blank.component],
       contracts: [],
       invariants: [],
       unknowns: [],
       deviations: [],
-      codeRefs: ['<repository-relative path>'],
+      codeRefs: [blank.codeRef],
     },
-    architectureVerification: '<how the architecture was verified>',
-    combinedChecks: [{command: '<command>', result: 'passed', evidence: evidencePlaceholder}],
+    architectureVerification: blank.architectureVerification,
+    combinedChecks: [{command: blank.command, result: 'passed', evidence: blank.evidence}],
     phaseEvidence: EffectArray.map(input.phases, phase => ({
       id: phase.id,
-      acceptance: EffectArray.map(phase.acceptanceCriteria, criterion => ({criterion, evidence: evidencePlaceholder})),
+      acceptance: EffectArray.map(phase.acceptanceCriteria, criterion => ({criterion, evidence: blank.evidence})),
     })),
-    scenarios: EffectArray.map(input.scenarios, scenario => ({id: scenario.id, evidence: evidencePlaceholder})),
+    scenarios: EffectArray.map(input.scenarios, scenario => ({id: scenario.id, evidence: blank.evidence})),
     decisions: EffectArray.map(input.decisions, decision => ({
       id: decision.id,
-      implemented: '<what was implemented>',
-      rationale: '<rationale>',
+      implemented: blank.implemented,
+      rationale: blank.rationale,
     })),
-    ...(specified ? {behaviorVerification: '<how the specified behavior was verified>'} : {}),
+    ...(specified ? {behaviorVerification: blank.behaviorVerification} : {}),
   };
   return WorkflowAutomationError.make({
     code: 'invalid-request',

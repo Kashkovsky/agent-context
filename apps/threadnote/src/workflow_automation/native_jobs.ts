@@ -982,12 +982,18 @@ const deliveredEvidenceRefusal = Effect.fn('nativeJobs.deliveredEvidenceRefusal'
     head === anchored || (contains && (yield* gitSucceeds(root, ['diff', '--quiet', anchored, head, '--', ...paths])));
   const build = !dirty && sameFiles ? yield* warmWorkflowCheckoutGraph(config, root, project, head) : undefined;
   const missing = `No ready graph snapshot has the cited source of delivered commit ${anchored}.`;
-  if (build)
+  // Only a build that runs or waits for another build makes the snapshot; a failed or absent one needs the user.
+  if (build?.state === 'live' || build?.state === 'repository' || build?.state === 'started')
     return yield* WorkflowAutomationError.make({
       code: 'evidence-not-ready',
       message: `${missing} The checkout ${root} has that source at HEAD ${head}. ${build.sentence} Retry after retryAfterMilliseconds. No job was accepted.`,
       retryable: true,
       retryAfterMilliseconds: build.retryAfterMilliseconds,
+    });
+  if (build)
+    return yield* WorkflowAutomationError.make({
+      code: 'job-capability',
+      message: `${missing} The checkout ${root} has that source at HEAD ${head}, but no background index will make it ready. ${build.sentence} Then retry the same request. No job was accepted.`,
     });
   const reason = dirty
     ? 'has uncommitted changes'
@@ -996,14 +1002,15 @@ const deliveredEvidenceRefusal = Effect.fn('nativeJobs.deliveredEvidenceRefusal'
       : !sameFiles
         ? `has other cited file content at HEAD ${head}`
         : `already has a ready snapshot at HEAD ${head} without the delivered source`;
-  const fetch =
-    mergeCommit !== undefined && !(yield* gitSucceeds(root, ['cat-file', '-e', `${mergeCommit}^{commit}`]))
-      ? `git -C ${shellQuote(root)} fetch origin ${mergeCommit} && `
-      : '';
-  const command = `${fetch}tmp=$(mktemp -d) && git -C ${shellQuote(root)} worktree add --detach "$tmp" ${anchored} && (cd "$tmp" && ${graphIndexCommand(project)})`;
+  const repo = shellQuote(root);
+  const fetch = (yield* gitSucceeds(root, ['cat-file', '-e', `${anchored}^{commit}`]))
+    ? ''
+    : `git -C ${repo} fetch origin ${anchored} && `;
+  // The snapshot stays in the graph store after the temporary worktree is removed.
+  const command = `${fetch}tmp=$(mktemp -d) && git -C ${repo} worktree add --detach "$tmp" ${anchored} && (cd "$tmp" && ${graphIndexCommand(project)}); git -C ${repo} worktree remove --force "$tmp"`;
   return yield* WorkflowAutomationError.make({
     code: 'job-capability',
-    message: `${missing} The checkout ${root} ${reason}, so no index was started there. Index the delivered commit in a separate detached worktree; this leaves the checkout as it is: \`${command}\`. Then retry the same request, and remove that worktree with \`git worktree remove "$tmp"\`. No job was accepted.`,
+    message: `${missing} The checkout ${root} ${reason}, so no index was started there. This command indexes the delivered commit in a temporary detached worktree and then removes that worktree; the checkout stays as it is: \`${command}\`. Then retry the same request. No job was accepted.`,
   });
 });
 const gitText = (repo: string, args: readonly string[]) =>

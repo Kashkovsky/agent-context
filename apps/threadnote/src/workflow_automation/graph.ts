@@ -214,7 +214,7 @@ const startWorkflowGraphBuild = Effect.fn('workflowAutomation.startGraphBuild')(
 /**
  * Make sure one bounded background `graph index --no-vectors` runs for a checkout at `head`; the checkout is never
  * moved. Undefined when a ready clean snapshot at `head` already exists, because another index would add nothing.
- * Otherwise returns the build state in plain words and the wait that build reports.
+ * Otherwise returns the build state, that state in plain words, and the wait that build reports.
  */
 export const warmWorkflowCheckoutGraph = Effect.fn('workflowAutomation.warmCheckoutGraph')(function* (
   config: RuntimeConfig,
@@ -229,6 +229,7 @@ export const warmWorkflowCheckoutGraph = Effect.fn('workflowAutomation.warmCheck
   if (snapshot?.state === 'ready' && !snapshot.dirty && snapshot.commit === head) return undefined;
   const build = yield* startWorkflowGraphBuild(config, checkout, graphIndexArgs(project), status);
   return {
+    state: build.state,
     sentence: graphBuildSentence(build, graphIndexCommand(project), checkout),
     retryAfterMilliseconds: build.retryAfterMilliseconds,
   };

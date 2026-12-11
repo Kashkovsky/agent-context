@@ -414,6 +414,16 @@ describe('pure native closeout admission', () => {
     const renderedDiagram = renderNativeDocument(withDiagram.documents.architecture);
     expect(renderedDiagram).toContain('flowchart TD\n Reader --> Store');
   });
+  it('refuses only the exact template placeholders, so other bracketed text still decodes', () => {
+    const f = fixture();
+    expect(() =>
+      decodeNativeCloseoutProposal({...f.proposal, architectureVerification: '<how the architecture was verified>'}),
+    ).toThrow();
+    expect(decodeNativeCloseoutProposal({...f.proposal, architectureVerification: '<checked by hand>'})).toMatchObject({
+      architectureVerification: '<checked by hand>',
+    });
+  });
+
   it('rejects architecture proposals without substantive summary or components', () => {
     const f = fixture();
     for (const architecture of [

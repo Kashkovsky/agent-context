@@ -57,9 +57,22 @@ const path = text(4096).check(
       : undefined,
   ),
 );
-/** Proposal text that is not a template placeholder such as `<evidence>`. */
+/** The placeholders of the proposal template that a finish without a proposal offers. */
+export const nativeCloseoutProposalPlaceholders = {
+  summary: '<summary>',
+  component: '<component>',
+  codeRef: '<repository-relative path>',
+  architectureVerification: '<how the architecture was verified>',
+  command: '<command>',
+  evidence: '<evidence>',
+  implemented: '<what was implemented>',
+  rationale: '<rationale>',
+  behaviorVerification: '<how the specified behavior was verified>',
+} as const;
+const placeholders: ReadonlySet<string> = new Set(EffectRecord.values(nativeCloseoutProposalPlaceholders));
+/** Only the exact template placeholders are refused, so earlier proposals that a journal or job holds still decode. */
 const notPlaceholder = Schema.makeFilter((value: string) =>
-  /^<[^>]+>$/u.test(EffectString.trim(value)) ? 'Replace the template placeholder with real content.' : undefined,
+  placeholders.has(EffectString.trim(value)) ? 'Replace the template placeholder with real content.' : undefined,
 );
 const filled = (maximum = 8192) => text(maximum).check(notPlaceholder);
 const filledTexts = (minimum = 0, maximum = 128) =>

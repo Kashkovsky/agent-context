@@ -6,7 +6,7 @@ import {Command} from 'effect/cli';
 import {SecureRandom} from 'effect/crypto';
 import {it as effectIt} from '@effect/vitest';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {decodeNativeTaskActionRef, encodeNativeTaskActionRef} from '@threadnote/workflow-automations/task';
 import {
@@ -138,6 +138,12 @@ const startStandaloneWatch = (
       ),
     );
   });
+
+const graphBuild = vi.hoisted(() => ({standalone: false}));
+vi.mock('@threadnote/workspace/runtime-version', async importOriginal => ({
+  ...(await importOriginal<typeof import('@threadnote/workspace/runtime-version')>()),
+  isStandaloneThreadnoteBuild: () => graphBuild.standalone,
+}));
 
 describe('native task actions', () => {
   const prReceiptCase = (maintenance: boolean) =>
@@ -3247,6 +3253,8 @@ describe('native task actions', () => {
         );
         expect(receiptCitesMergedWatchProof(undefined, stopped.envelope)).toBe(false);
         const executor = yield* CommandExecutor;
+        // Background graph index starts are recorded, never run.
+        const spawned: (readonly string[])[] = [];
         // `unindexed` skips the fixture's graph index of the caller checkout before the action.
         const finish = (
           overrides: object = {},
@@ -3265,6 +3273,8 @@ describe('native task actions', () => {
               CommandExecutor,
               CommandExecutor.of({
                 ...executor,
+                spawnDetached: (_executable, spawnArgs) =>
+                  Effect.sync(() => spawned.push(spawnArgs)).pipe(Effect.as(true)),
                 execute: (executable, args, options) =>
                   executable === 'gh' && args.includes('--jq')
                     ? Effect.succeed({
@@ -3328,7 +3338,12 @@ describe('native task actions', () => {
               Effect.die(new Error('Expected a workflow refusal.')),
             ),
           );
-        const busy = yield* refused(finish({}, {}, true));
+        // A released runtime starts one background index of HEAD.
+        graphBuild.standalone = true;
+        const busy = yield* refused(finish({}, {}, true)).pipe(
+          Effect.ensuring(Effect.sync(() => (graphBuild.standalone = false))),
+        );
+        expect(spawned).toEqual([['graph', 'index', '--no-vectors']]);
         expect(busy).toMatchObject({
           code: 'evidence-not-ready',
           retryable: true,
@@ -3336,12 +3351,20 @@ describe('native task actions', () => {
         });
         expect(busy.retryAfterMilliseconds).toBeLessThanOrEqual(60_000);
         expect(busy.message).toContain(`The checkout ${root} has that source at HEAD ${advancedHead}`);
+        // A build that does not run (here a recent start that is not live) is not a busy wait.
+        const stalled = yield* refused(finish({}, {}, true));
+        expect(stalled).toMatchObject({code: 'job-capability'});
+        expect(stalled.retryable).toBeUndefined();
+        expect(stalled.message).toContain('no background index will make it ready');
+        expect(spawned).toHaveLength(1);
         // A HEAD without the delivery is not indexed: the refusal names a separate detached worktree instead.
         yield* f.git(['checkout', '--detach', base]);
         const elsewhere = yield* refused(finish({}, {}, true));
         expect(elsewhere).toMatchObject({code: 'job-capability'});
         expect(elsewhere.retryable).toBeUndefined();
         expect(elsewhere.message).toContain(`worktree add --detach "$tmp" ${advancedHead}`);
+        expect(elsewhere.message).toContain('worktree remove --force "$tmp"');
+        expect(elsewhere.message).not.toContain('fetch');
         expect(yield* gitValue(['rev-parse', 'HEAD'])).toBe(base);
         // Following it: a snapshot of the delivered commit in another worktree admits the closeout here.
         const delivery = yield* f.fs.makeTempDirectoryScoped({prefix: 'threadnote-delivered-'});
@@ -3351,6 +3374,8 @@ describe('native task actions', () => {
           threadnoteHome: f.config.agentContextHome,
           ensureVectors: false,
         });
+        // The command removes its temporary worktree; the snapshot it made stays usable.
+        yield* f.git(['worktree', 'remove', '--force', delivery]);
         expect(object(yield* finish({}, {}, true))).toMatchObject({status: 'pending', stage: 'prepare'});
         yield* f.git(['checkout', '--detach', advancedHead]);
         const closeout = object(yield* finish());
