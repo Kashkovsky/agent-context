@@ -63,8 +63,8 @@ export interface TeamMemoryReaderSequences {
 }
 
 /**
- * A scaled-deployment reader. It keeps no state that a restart loses: it starts from the newest snapshot in the object store
- * and follows the change feed after it as an overlay on its own data home.
+ * A scaled-deployment reader. It keeps no state that a restart loses: it starts from the newest snapshot in the object
+ * store and follows the change feed after it as an overlay on its own data home.
  *
  * - A snapshot is adopted only when it is newer than the current one. Its memory archive parts are checked against
  *   their hashes, and only the parts that the reader does not have yet download. A failed or interrupted download

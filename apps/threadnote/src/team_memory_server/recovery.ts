@@ -513,6 +513,24 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
   // The daily handoff cleanup. It changes only handoffs on this volume, through the journal and the change feed.
   yield* Effect.forkIn(scheduleTeamMemoryHandoffCleanup(runTeamMemoryHandoffCleanup(runtime, writer)), scope);
 
+  /**
+   * The snapshot after the start-up ingest. When the bucket has no snapshot, or its newest snapshot is older than the
+   * feed head, it publishes one, so a reader that starts before the first write starts from a snapshot with the
+   * memories of each share clone. It publishes nothing while volume recovery still needs the restored snapshot.
+   */
+  const publishStartSnapshot = Effect.gen(function* () {
+    if (recovery.pendingCount() > 0) return 'recovery-pending' as const;
+    const head = yield* feed.flush;
+    const newest = (yield* listSnapshotKeys(options.objectStore)).at(-1);
+    const manifest = newest === undefined ? undefined : yield* readSnapshotManifest(options.objectStore, newest);
+    if (manifest !== undefined && manifest.sequence >= head) return 'current' as const;
+    yield* snapshots.publish.pipe(
+      Effect.tapError(() => Effect.ignore(options.metrics.snapshotPublish('error'))),
+      Effect.tap(() => Effect.ignore(options.metrics.snapshotPublish('ok'))),
+    );
+    return 'published' as const;
+  });
+
   return {
     feed,
     onboarding: {
@@ -522,6 +540,7 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
       retainRefreshes: (configured: ReadonlySet<string>) =>
         Effect.andThen(writer.retainRefreshes(configured), recovery.dropUnconfigured(configured)),
     },
+    publishStartSnapshot,
     recovery,
     snapshots,
     writer,

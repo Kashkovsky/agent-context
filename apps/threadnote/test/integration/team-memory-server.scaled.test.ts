@@ -29,6 +29,7 @@ import {
 } from '@threadnote/threadnote/team_memory_server/object_store';
 import {makeTeamMemoryReader} from '@threadnote/threadnote/team_memory_server/reader';
 import {startTeamMemoryWriterRole} from '@threadnote/threadnote/team_memory_server/recovery';
+import {listSnapshotKeys, readSnapshotManifest} from '@threadnote/threadnote/team_memory_server/snapshots';
 import {makeDefaultShareGitRunner} from '@threadnote/threadnote/team_memory_server/write_pipeline';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {makeBareShareRemote, makeTeamMemoryFixture, teamMemoryJsonRpc} from '../helpers/team-memory-server.js';
@@ -161,7 +162,14 @@ describe('team memory scaled-deployment readers', () => {
         const remote = yield* makeBareShareRemote(root, SHARE, SEED);
         const objectStore = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
         const writer = yield* startWriter(root, remote, objectStore);
-        const snapshot = yield* writer.role.snapshots.publish;
+        // S-NEW-READER: before any write, the start snapshot holds the share clone, so a new reader is ready from it.
+        expect(yield* writer.role.publishStartSnapshot).toBe('published');
+        expect(yield* writer.role.publishStartSnapshot).toBe('current');
+        const snapshotKeys = yield* listSnapshotKeys(objectStore);
+        expect(snapshotKeys).toHaveLength(1);
+        const manifest = yield* readSnapshotManifest(objectStore, snapshotKeys[0] ?? '');
+        if (manifest === undefined) return yield* Effect.die(new Error('the start snapshot manifest does not parse'));
+        const snapshot = {manifest};
         expect(EffectArray.some(snapshot.manifest.parts, part => EffectString.startsWith('index/')(part.name))).toBe(
           true,
         );

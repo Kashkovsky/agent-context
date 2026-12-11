@@ -132,6 +132,18 @@ describe('team memory server metrics', () => {
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
+  effectIt.effect('a reader exports its follow-failure counter at 0 before the first failure', () =>
+    Effect.gen(function* () {
+      const metrics = makeTeamMemoryMetrics();
+      const gauges = {recallQueued: 0, recallRunning: 0, sessions: 0};
+      expect(yield* metrics.scrape(gauges)).not.toContain('threadnote_reader_follow_failures_total');
+      yield* metrics.readerFollowFailuresAtZero;
+      expect(yield* metrics.scrape(gauges)).toContain('threadnote_reader_follow_failures_total 0');
+      yield* metrics.readerFollowFailure;
+      expect(yield* metrics.scrape(gauges)).toContain('threadnote_reader_follow_failures_total 1');
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
   effectIt.effect('the alert rules name only exported metrics and use the known severities', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

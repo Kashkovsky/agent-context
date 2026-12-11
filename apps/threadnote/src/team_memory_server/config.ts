@@ -390,9 +390,9 @@ export function teamMemoryRequestIdentity(
 }
 
 /**
- * The `source_agent_client` value of a server write in a single server: the client name from `X-Forwarded-User-Agent`, else the
- * name that the caller passed, else `mcp`, with the prefix `unverified:`. The gateway principal does not prove the
- * name, and the prefix keeps the share format: it is the same header with a marked value.
+ * The `source_agent_client` value of a server write in a single server: the client name from `X-Forwarded-User-Agent`,
+ * else the name that the caller passed, else `mcp`, with the prefix `unverified:`. The gateway principal does not prove
+ * the name, and the prefix keeps the share format: it is the same header with a marked value.
  */
 export function teamMemorySourceAgentClient(identity: unknown, passed: string | undefined): string {
   const forwarded =

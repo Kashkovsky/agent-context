@@ -1,6 +1,16 @@
 import {it as effectIt} from '@effect/vitest';
 import * as nodeFs from 'node:fs/promises';
-import {Effect, FileSystem, Option, Path, Schema, String as EffectString} from 'effect';
+import {
+  Array as EffectArray,
+  Console,
+  Effect,
+  FileSystem,
+  Option,
+  Path,
+  Predicate,
+  Schema,
+  String as EffectString,
+} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {sha256HexSync} from '@threadnote/platform/sha256';
@@ -22,6 +32,12 @@ import {
 const IdentityEnvelope = Schema.Struct({
   result: Schema.Struct({structuredContent: Schema.Struct({identity: Schema.Unknown})}),
 });
+
+/** One request log line as an object. */
+const logLine = (line: string): Readonly<Record<string, unknown>> => {
+  const parsed: unknown = JSON.parse(line);
+  return Predicate.isObject(parsed) ? parsed : {};
+};
 
 const identityOf = (body: string) =>
   Schema.decodeUnknownSync(IdentityEnvelope)(teamMemoryJsonRpc(body)).result.structuredContent.identity;
@@ -110,6 +126,72 @@ describe('team memory server HTTP surface', () => {
       expect(identityOf((yield* callIdentity()).body)).toMatchObject({
         allowedShares: ['docs', 'mobile', 'web-platform'],
       });
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('writes one request log line per MCP request without arguments, tokens or other headers', () =>
+    Effect.gen(function* () {
+      const lines: string[] = [];
+      const console = yield* Console.Console;
+      const fixture = yield* makeTeamMemoryFixture().pipe(
+        Effect.provideService(Console.Console, {...console, log: (...args) => lines.push(String(args[0]))}),
+      );
+      const call = (args: Readonly<Record<string, unknown>>, headers: Readonly<Record<string, string>>) =>
+        fixture.request({
+          body: {
+            id: 2,
+            jsonrpc: '2.0',
+            method: 'tools/call',
+            params: {
+              _meta: {
+                'io.modelcontextprotocol/clientCapabilities': {},
+                'io.modelcontextprotocol/clientInfo': {name: 'log-fixture', version: '1.0.0'},
+                'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              },
+              arguments: args,
+              name: TEAM_MEMORY_IDENTITY_TOOL,
+            },
+          },
+          headers: {
+            'mcp-method': 'tools/call',
+            'mcp-name': TEAM_MEMORY_IDENTITY_TOOL,
+            'mcp-protocol-version': '2026-07-28',
+            'x-forwarded-user-agent': 'cursor-agent/2.1',
+            ...headers,
+          },
+        });
+      expect((yield* call({}, {'x-request-id': 'gateway-request-1'})).status).toBe(200);
+      yield* call({note: 'argument-secret-value'}, {cookie: 'header-secret-value'});
+      expect((yield* fixture.stateless('tools/list')).status).toBe(200);
+      expect(lines).toHaveLength(3);
+      const [first, second, list] = EffectArray.map(lines, logLine);
+      expect(first).toMatchObject({
+        caller: {client: 'unverified:cursor-agent/2.1', principal: 'gateway'},
+        event: 'mcp-request',
+        method: 'tools/call',
+        outcome: 'ok',
+        requestId: 'gateway-request-1',
+        role: 'all',
+        status: 200,
+        tool: 'other',
+      });
+      expect(typeof first?.durationMs).toBe('number');
+      expect(typeof first?.timestamp).toBe('string');
+      expect(first?.sequence).toBeUndefined();
+      // A request without a gateway ID gets a server ID.
+      expect(String(second?.requestId)).toMatch(/^team-memory-/u);
+      expect(list).toMatchObject({method: 'tools/list', outcome: 'ok'});
+      expect(list?.tool).toBeUndefined();
+      const text = EffectArray.join(lines, '\n');
+      for (const secret of ['argument-secret-value', 'header-secret-value', TEAM_MEMORY_FIXTURE_TOKEN, 'log-fixture'])
+        expect(text).not.toContain(secret);
+
+      // A refused request is logged too, with its HTTP status as the outcome.
+      lines.length = 0;
+      yield* fixture.request({body: {id: 1, jsonrpc: '2.0', method: 'tools/list', params: {}}, token: null});
+      expect(EffectArray.map(lines, logLine)).toEqual([
+        expect.objectContaining({method: 'unknown', outcome: 'http-401', status: 401}),
+      ]);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 

@@ -6,7 +6,10 @@ import {afterEach, beforeEach, describe, expect, it} from 'vitest';
 import {FileLockLost, FileLockTimeout} from '@threadnote/platform/file/lock';
 import {
   acquireSharedRepositoryHomeLease,
+  CONTAINER_BOOT_ID_SOURCE,
+  ContainerInstanceIdentityUnavailable,
   observeSharedRepositoryHomeLock,
+  readContainerInstanceIdentity,
 } from '@threadnote/threadnote/effect/share/lock';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
@@ -122,6 +125,34 @@ describe('shared repository home lease', () => {
       expect((yield* acquireOverLease(owner, 'boot/pod-a', false))._tag).toBe('Success');
       expect((yield* acquireOverLease({processId: 2_000_000_000}, 'boot/pod-b', false))._tag).toBe('Success');
     }),
+  );
+
+  effectIt.effect('the writer fails closed on Linux when a source of the container identity is unreadable', () =>
+    Effect.gen(function* () {
+      const system = yield* SystemInfo;
+      const identity = (platform: NodeJS.Platform, bootId: string | undefined, required: boolean) =>
+        readContainerInstanceIdentity({
+          readSource: file =>
+            file === CONTAINER_BOOT_ID_SOURCE
+              ? bootId === undefined
+                ? Effect.fail('unreadable')
+                : Effect.succeed(bootId)
+              : Effect.succeed('pod-a\n'),
+          required,
+        }).pipe(Effect.provideService(SystemInfo, SystemInfo.of({...system, platform})), Effect.result);
+      const unavailable = yield* identity('linux', undefined, true);
+      expect(unavailable._tag).toBe('Failure');
+      if (unavailable._tag === 'Failure') {
+        expect(Schema.is(ContainerInstanceIdentityUnavailable)(unavailable.failure)).toBe(true);
+        expect(unavailable.failure.sources).toEqual([CONTAINER_BOOT_ID_SOURCE]);
+        expect(unavailable.failure.message).toContain(CONTAINER_BOOT_ID_SOURCE);
+      }
+      expect((yield* identity('linux', ' ', true))._tag).toBe('Failure');
+      // Without `required`, and on other platforms, the lease keeps the stale-age recovery.
+      expect(yield* identity('linux', undefined, false)).toEqual(Result.succeed(undefined));
+      expect(yield* identity('darwin', undefined, true)).toEqual(Result.succeed(undefined));
+      expect(yield* identity('linux', 'boot-1\n', true)).toEqual(Result.succeed('boot-1/pod-a'));
+    }).pipe(provideTestLayer(TestSystemInfoLayer.pipe(Layer.provideMerge(BunServices.layer)))),
   );
 
   effectIt.effect('the lease reports its loss when another process replaces it', () =>

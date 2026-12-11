@@ -505,7 +505,9 @@ function staleDeadLockToken(
     if ((yield* readStableFileLockToken(path)) !== token) return undefined;
     const owner = fileLockOwner(token);
     // An owner of another instance (for example another container) can run in another PID namespace: this process
-    // cannot see its PID, so the PID checks prove nothing. Only the stale age recovers its lock.
+    // cannot see its PID, so the PID checks prove nothing. Only the stale age recovers its lock. An owner token
+    // without an identity cannot be told apart from another container, so the PID checks below apply to it; a holder
+    // that must not lose its lock that way (the team memory writer on Linux) refuses to start without an identity.
     const foreignOwner = owner?.instanceIdentity !== undefined && owner.instanceIdentity !== options.instanceIdentity;
     if (owner && !foreignOwner && !system.isProcessRunning(owner.processId)) {
       return token;

@@ -3,6 +3,7 @@ import {McpRecallSemanticGateMode, RECALL_SEMANTIC_LEXICAL_FALLBACK_NOTICE} from
 import type {McpToolHandlerWrapper, McpToolResult} from '../effect/ai/mcp.js';
 import {TeamMemoryServerReads} from '../effect/share/lock.js';
 import type {TeamMemoryMetrics, TeamMemoryToolResultClass} from './metrics.js';
+import {recordTeamMemoryToolOutcome} from './request_log.js';
 
 export const TEAM_MEMORY_BUSY_RETRY_AFTER_SECONDS = 2;
 
@@ -139,7 +140,7 @@ const withStuckShareNotices = (
 
 /**
  * Bounds every team memory tool call: a deadline below the gateway limit for the read tools, the recall queue for
- * `recall_context`, the server mode of the semantic gate, and the request metrics.
+ * `recall_context`, the server mode of the semantic gate, the request metrics, and the outcome in the request log.
  */
 export function teamMemoryToolHandlerWrapper(options: TeamMemoryToolWrapperOptions): McpToolHandlerWrapper {
   return (name, handle) =>
@@ -179,6 +180,7 @@ export function teamMemoryToolHandlerWrapper(options: TeamMemoryToolWrapperOptio
           : yield* bounded;
       const seconds = ((yield* Clock.currentTimeMillis) - started) / 1000;
       yield* options.metrics.toolCall(name, resultClass(result), seconds);
+      yield* recordTeamMemoryToolOutcome(name, result);
       if (name === 'recall_context' && hasSemanticFallbackNotice(result)) yield* options.metrics.recallFallback;
       return result;
     });

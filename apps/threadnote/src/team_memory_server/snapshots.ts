@@ -389,11 +389,11 @@ export const listSnapshotKeys = (objectStore: TeamMemoryObjectStore) =>
 /**
  * The snapshot publisher of the writer. Each change-feed upload pass arrives on `uploads`; after changes, a snapshot
  * publishes when the interval since the last one ends, or at once after more than `earlyChanges` changed memories. A
- * snapshot first uploads the pending feed records, so its sequence covers every change that it holds, and a pass at
- * or below that sequence no longer counts; the parts are content addressed, so only a part whose hash changed
- * uploads. Then retention keeps the last `keep` snapshots, the parts that they name, and the feed records after the
- * oldest of them. Scaled-deployment readers start from them. The scheduler fiber lives in the caller scope and survives a
- * failed or defective publish.
+ * snapshot first uploads the pending feed records, so its sequence covers every change that it holds, and a pass at or
+ * below that sequence no longer counts; the parts are content addressed, so only a part whose hash changed uploads.
+ * Then retention keeps the last `keep` snapshots, the parts that they name, and the feed records after the oldest of
+ * them. Scaled-deployment readers start from them. The scheduler fiber lives in the caller scope and survives a failed
+ * or defective publish.
  */
 export const makeTeamMemorySnapshots = Effect.fnUntraced(function* (options: TeamMemorySnapshotsOptions) {
   const interval = options.intervalMilliseconds ?? SNAPSHOT_INTERVAL_MILLISECONDS;

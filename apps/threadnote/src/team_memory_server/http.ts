@@ -23,6 +23,13 @@ import {
   type TeamMemoryRoute,
 } from './metrics.js';
 import {makeTeamMemoryRecallGate, teamMemoryToolHandlerWrapper, type TeamMemoryRecallGate} from './recall_gate.js';
+import {
+  CurrentTeamMemoryRequestLogEntry,
+  jsonRpcMethodOf,
+  teamMemoryRequestId,
+  type TeamMemoryRequestLogEntry,
+  writeTeamMemoryRequestLog,
+} from './request_log.js';
 import {makeTeamMemorySessions, type TeamMemorySessions} from './sessions.js';
 import {
   githubSignatureMatches,
@@ -45,8 +52,8 @@ const MCP_PROTOCOL_VERSION_HEADER = 'mcp-protocol-version';
 const MCP_STATELESS_PROTOCOL_VERSION = '2026-07-28';
 
 /**
- * The scaled-deployment routing of one stateless MCP call on a reader: it serves the call through `local`, or forwards it to the
- * writer. See `makeTeamMemoryReaderRoute`.
+ * The scaled-deployment routing of one stateless MCP call on a reader: it serves the call through `local`, or forwards
+ * it to the writer. See `makeTeamMemoryReaderRoute`.
  */
 export type TeamMemoryMcpRoute = <E, R>(
   request: {readonly headers: Readonly<Record<string, string | undefined>>; readonly body: string},
@@ -134,6 +141,10 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
   );
   options.registerTools(adapter);
   let correlation = 0;
+  const nextRequestId = (now: number) => () => {
+    correlation += 1;
+    return `team-memory-${now}-${correlation}`;
+  };
   const mcpHttp = yield* HttpRouter.toHttpEffect(
     adapter.httpLayer({
       allowSessionTermination: true,
@@ -143,9 +154,9 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
           const config = yield* options.configSource.current;
           const now = yield* Clock.currentTimeMillis;
           const identity = teamMemoryRequestIdentity(config, request.headers);
-          correlation += 1;
+          const entry = yield* CurrentTeamMemoryRequestLogEntry;
           return {
-            correlationId: request.headers['x-request-id'] ?? `team-memory-${now}-${correlation}`,
+            correlationId: entry?.requestId ?? teamMemoryRequestId(request.headers['x-request-id'], nextRequestId(now)),
             deadlineEpochMilliseconds: now + options.limits.toolDeadlineSeconds * 1000,
             identity,
             policy: {allowedShares: identity.allowedShares},
@@ -392,11 +403,54 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
       );
     });
 
+  const role = options.readerRoute === undefined ? 'all' : 'reader';
+  /**
+   * Writes the request log line of one MCP request to stdout. The method comes from the `mcp-method` header, else
+   * from the body that admission already read; an unauthorized or too large request is not read again.
+   */
+  const logRequest = (
+    request: HttpServerRequest.HttpServerRequest,
+    entry: TeamMemoryRequestLogEntry,
+    status: number,
+    startedAt: number,
+  ) =>
+    Effect.gen(function* () {
+      const bodyMethod =
+        request.headers['mcp-method'] === undefined && request.method === 'POST' && status !== 401 && status !== 413
+          ? Option.getOrUndefined(
+              yield* Effect.option(Effect.provideService(request.text, HttpIncomingMessage.MaxBodySize, maxBodySize)),
+            )
+          : undefined;
+      const config = Option.getOrUndefined(yield* Effect.option(options.configSource.current));
+      yield* writeTeamMemoryRequestLog({
+        ...(bodyMethod === undefined ? {} : {bodyMethod: jsonRpcMethodOf(bodyMethod)}),
+        endedAt: yield* Clock.currentTimeMillis,
+        entry,
+        headers: request.headers,
+        identity: config === undefined ? undefined : teamMemoryRequestIdentity(config, request.headers),
+        role,
+        startedAt,
+        status,
+      });
+    }).pipe(Effect.ignore);
+
   const handler = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const pathname = EffectString.split('?')(request.url)[0];
-    const response = yield* respond(request, pathname);
-    yield* metrics.httpRequest(routeOf(pathname), response.status);
+    if (pathname !== TEAM_MEMORY_MCP_PATH) {
+      const response = yield* respond(request, pathname);
+      yield* metrics.httpRequest(routeOf(pathname), response.status);
+      return response;
+    }
+    const startedAt = yield* Clock.currentTimeMillis;
+    const entry: TeamMemoryRequestLogEntry = {
+      requestId: teamMemoryRequestId(request.headers['x-request-id'], nextRequestId(startedAt)),
+    };
+    const response = yield* respond(request, pathname).pipe(
+      Effect.provideService(CurrentTeamMemoryRequestLogEntry, entry),
+    );
+    yield* metrics.httpRequest('mcp', response.status);
+    yield* logRequest(request, entry, response.status, startedAt);
     return response;
   });
 

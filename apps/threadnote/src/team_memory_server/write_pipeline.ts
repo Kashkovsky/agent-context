@@ -95,6 +95,10 @@ const SHARE_REFRESHING_RETRY_AFTER_MILLISECONDS = 2000;
 /** The retry hint of a `share-starting` refusal: config onboarding runs every 15 seconds. */
 const SHARE_STARTING_RETRY_AFTER_MILLISECONDS = 15_000;
 
+/** The guidance of a write whose index update is blocked: a remote agent cannot run local repair commands. */
+export const TEAM_MEMORY_INDEX_PENDING_GUIDANCE =
+  'The server repairs its index; retry the recall later, and tell the server operator if this continues.';
+
 /** What volume recovery did with one durable memory; see `restoreDurable`. */
 export type TeamMemoryRestoreOutcome = 'committed' | 'conflict' | 'in-git' | 'not-served' | 'retry';
 
@@ -265,7 +269,10 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
   const indexBatch = (sequence: number, uris: readonly string[]) =>
     readConsistency.track(sequence, indexUpdate(EffectArray.dedupe(uris)));
 
-  /** A blocked index update adds the same warning as a laptop write; the write itself succeeded. */
+  /**
+   * A blocked index update adds a warning; the write itself succeeded. A remote agent cannot run local commands, so
+   * the warning gives server guidance instead of the laptop repair command.
+   */
   const withIndexWarning = (
     result: CallToolResult,
     outcome: DerivedIndexRefreshOutcome | undefined,
@@ -279,7 +286,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
             ...result.content,
             {
               type: 'text' as const,
-              text: `Memory committed at ${uri}; lexical recall is pending. Run threadnote repair. Read the existing record instead of creating it again.`,
+              text: `Memory committed at ${uri}; lexical recall is pending. ${TEAM_MEMORY_INDEX_PENDING_GUIDANCE} Read the existing record instead of creating it again.`,
             },
           ],
           structuredContent: {...structuredOf(result), recallReadiness: 'lexical-pending'},

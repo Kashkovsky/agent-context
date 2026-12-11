@@ -1,10 +1,11 @@
 # Team memory server operator guide
 
-This guide is for the operator of the Threadnote team memory server as a single server, and for the scaled deployment with reader
-replicas and one writer (see [Scaled deployment: readers and one writer](#scaled-deployment-readers-and-one-writer)). The server gives remote agents, such as
-Cursor Cloud agents, the memory tools `recall_context`, `read_context`, `list_context`, `remember_context`, and
-`memory_write_status` through one server entry of your MCP gateway or remote MCP client. The agents need no Threadnote installation, no share
-clone, and no repository credential.
+This guide is for the operator of the Threadnote team memory server as a single server, and for the scaled deployment
+with reader replicas and one writer (see
+[Scaled deployment: readers and one writer](#scaled-deployment-readers-and-one-writer)). The server gives remote
+agents, such as Cursor Cloud agents, the memory tools `recall_context`, `read_context`, `list_context`,
+`remember_context`, and `memory_write_status` through one server entry of your MCP gateway or remote MCP client. The
+agents need no Threadnote installation, no share clone, and no repository credential.
 
 The platform manifests (Deployment, Service, volume, secrets, and scrape config) live in the company deployment
 repository. This guide gives the values that they must have.
@@ -16,6 +17,8 @@ repository. This guide gives the values that they must have.
 - Server commits use the GitHub App bot as author. Laptop publishes keep the real author of the person.
 - Memory metadata records the client name from `X-Forwarded-User-Agent` in `source_agent_client` with the prefix
   `unverified:`. The gateway does not prove the name.
+- The server does not read the checkout of a remote agent: `callerCwd` gives a handoff no project and no workspace
+  scope, and a write with `codeRefs` is refused. Pass `project` explicitly.
 
 ## Image
 
@@ -146,8 +149,9 @@ next token, and then delete the old key. To stop all access at once, suspend the
 
 ## Server entry
 
-Add one server entry to your MCP gateway or remote MCP client with the name `threadnote`. It points to `http://<service>:8080/mcp` and sends the
-bearer token from `bearerTokenFile`. The entry does not change when you add a share.
+Add one server entry to your MCP gateway or remote MCP client with the name `threadnote`. It points to
+`http://<service>:8080/mcp` and sends the bearer token from `bearerTokenFile`. The entry does not change when you add a
+share.
 
 ## Add a team share
 
@@ -164,6 +168,28 @@ bearer token from `bearerTokenFile`. The entry does not change when you add a sh
 - `/healthz/shares` (bearer token) gives the health of each share: `healthy`, `degraded`, or `stuck`, and the
   `pendingRestores` count of a volume recovery.
 - `/metrics` (bearer token) gives the Prometheus metrics.
+
+### Request log
+
+The server writes one JSON line to stdout for each request to `/mcp`, with `"event": "mcp-request"`. Collect stdout
+with your log pipeline. A line has these fields only:
+
+| Field        | Value                                                                                                |
+| ------------ | ---------------------------------------------------------------------------------------------------- |
+| `timestamp`  | The end of the request (ISO 8601)                                                                    |
+| `requestId`  | The `X-Request-Id` of the gateway, or a server ID when the request has none                          |
+| `role`       | `all` or `reader`                                                                                    |
+| `method`     | The MCP method, for example `tools/call`                                                             |
+| `tool`       | The team memory tool of a `tools/call` (`other` for another name)                                    |
+| `outcome`    | `ok`, the failure code of the tool (for example `busy`), `forwarded`, `rejected`, or `http-<status>` |
+| `status`     | The HTTP status                                                                                      |
+| `durationMs` | The time from the request to the response                                                            |
+| `sequence`   | The change-feed sequence of a write that succeeded                                                   |
+| `caller`     | The gateway principal and the client name, as in `source_agent_client` (`unverified:<name>`)         |
+
+A line never has the tool arguments, memory content, the bearer token, or other headers. On a reader, a call that
+it forwards to the writer has the outcome `forwarded`; the line of the writer has the same `requestId` and the outcome.
+A `tools/call` that the server refused before its tool ran (for example invalid arguments) has the outcome `rejected`.
 
 Load `deploy/team-memory/alerts.yaml` into Prometheus. Name the scrape job of the writer pod
 `threadnote-team-memory-writer`, or change the job label in the writer-down rule.
@@ -192,10 +218,10 @@ After you recover or drop the local version, run `threadnote serve admin resolve
 
 ## Upgrade
 
-In a single server, an upgrade restarts the one pod with the `Recreate` strategy. All tools are unavailable during the restart.
-Tool calls fail until the new pod is ready, and then they succeed. A restart loses no acknowledged write: the writer
-commits each durable write locally before its receipt, and on start it pushes the commits that the remote does not
-have.
+In a single server, an upgrade restarts the one pod with the `Recreate` strategy. All tools are unavailable during the
+restart. Tool calls fail until the new pod is ready, and then they succeed. A restart loses no acknowledged write: the
+writer commits each durable write locally before its receipt, and on start it pushes the commits that the remote does
+not have.
 
 1. Build and push the image of the new release.
 2. Change the image tag in the Deployment and roll it out.
@@ -206,23 +232,24 @@ volume and in the object store, never in Git.
 
 ## Scaled deployment: readers and one writer
 
-The scaled deployment splits the one pod into reader replicas and one writer. Keep the single server (`--role all`) until you need more
-read capacity: the writer serves reads in the `all` role as before.
+The scaled deployment splits the one pod into reader replicas and one writer. Keep the single server (`--role all`)
+until you need more read capacity: the writer serves reads in the `all` role as before.
 
 | Workload | Kind        | Command                                 | Volume                       |
 | -------- | ----------- | --------------------------------------- | ---------------------------- |
 | Writer   | StatefulSet | `threadnote serve --http --role all`    | the writer volume (one, RWO) |
 | Readers  | Deployment  | `threadnote serve --http --role reader` | `emptyDir` for the data home |
 
-- The writer is a StatefulSet with one replica and the writer volume, as in a single server. Give it its own Service, for
-  example `threadnote-writer`, and set that URL as `writerUrl` in the config of the readers.
+- The writer is a StatefulSet with one replica and the writer volume, as in a single server. Give it its own Service,
+  for example `threadnote-writer`, and set that URL as `writerUrl` in the config of the readers.
 - The readers are a Deployment behind the Service that the server entry names. Scale it for read load. A reader keeps
   no state that a restart loses: it starts from the newest snapshot in the object store and follows the change feed.
-  The writer publishes its first snapshot only after its first write. A reader that starts before it has only the
-  memories of the feed; its first snapshot then adds the memories that the writer had from the clone of each share.
+  After the start-up ingest of the configured shares, the writer publishes a snapshot when the bucket has none, or
+  only one older than the feed head. Thus a reader that starts before the first write is ready from a snapshot that
+  has the clone of each share.
   It needs read access to the bucket prefix, no Git access, and no Git token.
-- A reader serves only the stateless MCP protocol `2026-07-28`. A 2025 handshake gets `400`. Make sure that your MCP gateway
-  uses the stateless protocol upstream before you route agents to the readers.
+- A reader serves only the stateless MCP protocol `2026-07-28`. A 2025 handshake gets `400`. Make sure that your MCP
+  gateway uses the stateless protocol upstream before you route agents to the readers.
 - A reader serves `recall_context`, `read_context`, and `list_context` from its copy. Each result has the snapshot and
   overlay sequences in `_meta`.
 - A reader applies a snapshot or a change-feed record atomically at sequence granularity, not as one file swap: the
@@ -246,7 +273,8 @@ read capacity: the writer serves reads in the `all` role as before.
   to its head. A start that cannot do this, for example because no kept snapshot loads or the feed has a gap, fails
   and tries again. After the start, a reader that cannot follow the feed serves an older sequence, logs an error, and
   counts `threadnote_reader_follow_failures_total` (only the background follow counts; the extra polls of reads that
-  wait for a `minSequence` do not); the alert `ThreadnoteTeamMemoryReaderBehind` opens a ticket.
+  wait for a `minSequence` do not); the alert `ThreadnoteTeamMemoryReaderBehind` opens a ticket. The counter is
+  exported at 0 from the start, so the alert sees the first failure.
 
 ### Scaled deployment rollout order
 
@@ -285,6 +313,10 @@ a release (a crash, a kill, or a node failure), the next writer takes the lease 
 - After a node reboot, a move to another node, or a recreated container (a new pod name), the new writer waits up to the
   10-minute stale age of the lease. Until then, each start waits 30 seconds, fails, and the orchestrator restarts it
   (a crash loop). This is expected; do not delete the lock file by hand while an earlier writer can still run.
+
+On Linux, the writer reads the container identity from `/proc/sys/kernel/random/boot_id` and
+`/proc/sys/kernel/hostname`. When a file is empty or cannot be read, the writer does not start, and the error names
+the file: a lease without the identity would fall back to PID checks, which another container can pass.
 
 Do not run the server behind an init wrapper (for example `docker run --init`, Compose `init: true`, or
 `shareProcessNamespace`) together with `hostNetwork` or a fixed host name that two live pods share. Two such pods have
@@ -339,5 +371,5 @@ What it cannot prove:
   kubelet (the smoke replaces the file with one rename), `fsGroup`, probes, and the `Recreate` and rolling updates.
 - Cursor Cloud agents, the plugin, and load at company scale.
 
-Known gap: the server data home has no `layout.json`, so the structured production log writes nothing and the
-`X-Request-Id` correlation is not logged. The smoke reports this as GAP.
+The smoke checks the request log in the container log of the writer: the line of a write has the gateway
+`X-Request-Id`, the tool, the outcome, and the sequence, and the log has no memory text and no bearer token.

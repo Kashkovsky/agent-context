@@ -117,12 +117,12 @@ export interface TeamMemoryChangeFeedOptions {
 
 /**
  * The change feed uploader of the writer. It tails the write journal and uploads one record per write batch with the
- * batch sequence, so a scaled-deployment reader can follow the writer, and volume recovery can replay the batches after a
- * snapshot. A receipt never waits for it: a write is acknowledged after the journal fsync, and its record uploads
- * after the upload delay. The cursor is durable in the data home, so a restart uploads every record that a crash or
- * an object store failure left behind. The body is read when the record uploads, so a record can carry a newer body
- * of the same memory; the replay of the feed in order still ends at the latest body. The cursor never starts below the
- * journal floor of a volume recovery, so a lost cursor never replaces restored records with `lost` ones.
+ * batch sequence, so a scaled-deployment reader can follow the writer, and volume recovery can replay the batches after
+ * a snapshot. A receipt never waits for it: a write is acknowledged after the journal fsync, and its record uploads
+ * after the upload delay. The cursor is durable in the data home, so a restart uploads every record that a crash or an
+ * object store failure left behind. The body is read when the record uploads, so a record can carry a newer body of the
+ * same memory; the replay of the feed in order still ends at the latest body. The cursor never starts below the journal
+ * floor of a volume recovery, so a lost cursor never replaces restored records with `lost` ones.
  *
  * Scaled-deployment readers follow the feed as an overlay on a snapshot. The uploader fiber lives in the caller scope.
  */

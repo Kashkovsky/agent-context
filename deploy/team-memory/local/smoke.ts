@@ -5,9 +5,9 @@
  *   bun deploy/team-memory/local/build-release.ts   # once per commit
  *   bun deploy/team-memory/local/smoke.ts [--keep] [--skip-build] [--only single|scaled]
  *
- * It builds the image from the release archive, runs the single server (one `all` pod) and the scaled deployment
- * (one writer, two readers), and removes the containers and volumes of the compose project at the end unless `--keep` is given. Results go to
- * stdout and to `$THREADNOTE_REPLICA_WORK/smoke-results.json`.
+ * It builds the image from the release archive, runs the single server (one `all` pod) and the scaled deployment (one
+ * writer, two readers), and removes the containers and volumes of the compose project at the end unless `--keep` is
+ * given. Results go to stdout and to `$THREADNOTE_REPLICA_WORK/smoke-results.json`.
  */
 import {S3Client} from 'bun';
 import {mkdirSync, writeFileSync} from 'node:fs';
@@ -495,23 +495,38 @@ const single = async () => {
 
   await scenario(
     'single-request-log',
-    'Observability (the structured log stays the source for request detail)',
+    'Observability (one structured request log line per MCP call on stdout)',
     async () => {
-      const logged = await compose([
-        'exec',
-        '-T',
-        'writer',
-        'sh',
-        '-c',
-        `grep -rlF '${requestId}' /var/lib/threadnote/logs`,
-      ]);
+      const logs = await composeMust(['logs', '--no-color', '--no-log-prefix', 'writer']);
+      const entries = logs.split('\n').flatMap(line => {
+        try {
+          const parsed: unknown = JSON.parse(line);
+          return typeof parsed === 'object' && parsed !== null && (parsed as Fields).event === 'mcp-request'
+            ? [parsed as Fields]
+            : [];
+        } catch {
+          return [];
+        }
+      });
+      const entry = entries.find(candidate => candidate.requestId === requestId);
+      check(entry !== undefined, `no request log line carries the gateway x-request-id (${entries.length} lines)`);
       check(
-        logged.code === 0,
-        'no production log entry carries the gateway x-request-id (no /var/lib/threadnote/logs)',
+        entry?.tool === 'remember_context' &&
+          entry.method === 'tools/call' &&
+          entry.outcome === 'ok' &&
+          entry.role === 'all' &&
+          entry.sequence === receipt.sequence &&
+          typeof entry.durationMs === 'number',
+        `request log line ${JSON.stringify(entry)}`,
       );
-      return 'the production log of the writer has the gateway request ID';
+      check(
+        (entry?.caller as Fields | undefined)?.client === `unverified:${USER_AGENT}`,
+        `caller ${JSON.stringify(entry?.caller)}`,
+      );
+      check(!logs.includes(`The replica smoke ${RUN} wrote this memory.`), 'the server log holds memory content');
+      check(bearer === '' || !logs.includes(bearer), 'the server log holds the bearer token');
+      return `${entries.length} request log lines; the write has ${JSON.stringify(entry)}; no memory text or token`;
     },
-    'Known gap: the server data home has no layout.json, so the production log writes nothing, and the correlation ID is not logged.',
   );
 
   await scenario('single-write-routing', 'Write routing', async () => {
@@ -1047,7 +1062,23 @@ const scaled = async () => {
       const starting = await http(`${readerA}/readyz`);
       await waitReady(readerA, 300_000);
       await waitReady(readerB, 300_000);
-      return `writer ready; reader /readyz first ${starting.status} (${starting.body.slice(0, 60)}), then both readers 200`;
+      // S-NEW-READER: the writer publishes a start snapshot before any write, so a new reader has the share clone.
+      const snapshot = await eventually(
+        'the start snapshot before any write',
+        async () => {
+          const value = await latestSnapshotSequence();
+          return value >= 0 ? value : undefined;
+        },
+        150_000,
+        2000,
+      );
+      await composeMust(['up', '-d', '--no-deps', 'reader-c']);
+      const readerC = await portOf('reader-c', 8080);
+      await waitReady(readerC, 300_000);
+      const recall = await tool('recall_context', {project, query: 'release train Thursday'}, {url: readerC});
+      check(recall.text.includes('release-train'), `reader C recall before any write: ${recall.text.slice(0, 200)}`);
+      await composeMust(['rm', '-s', '-f', 'reader-c']);
+      return `writer ready; reader /readyz first ${starting.status} (${starting.body.slice(0, 60)}), then both readers 200; start snapshot ${snapshot} before any write, and a new reader recalls the seeded memory from it`;
     },
   );
 
@@ -1177,7 +1208,7 @@ const scaled = async () => {
     'scaled-writer-down-reads-and-busy',
     'Upgrades (scaled deployment writer restart); Consistency (staleness notice); Observability (writer down)',
     async () => {
-      // Readers A and B started before the first snapshot: its first adoption fills the memories of the share clone.
+      // Readers A and B can start before the start snapshot: its adoption fills the memories of the share clone.
       for (const url of [readerA, readerB])
         await eventually(
           'the seeded memory in the reader recall',
@@ -1274,19 +1305,23 @@ const scaled = async () => {
   readerA = await portOf('reader-a', 8080);
   await scenario('scaled-reader-metrics', 'Observability (reader freshness metrics)', async () => {
     const metrics = await metricsOf(readerA);
-    // threadnote_reader_follow_failures_total appears with the first failed follow, so it is not required here.
     for (const name of [
       'threadnote_tool_calls_total',
       'threadnote_recall_queued',
       'threadnote_process_resident_memory_bytes',
     ])
       check(metrics.includes(name), `reader lacks ${name}`);
+    // The follow-failure counter exists from the start, so an alert on it sees the first failure.
+    check(
+      metricValue(metrics, 'threadnote_reader_follow_failures_total') !== undefined,
+      'reader lacks threadnote_reader_follow_failures_total before any failure',
+    );
     const targets = JSON.parse((await http(`${PROMETHEUS}/api/v1/targets`)).body) as {data: {activeTargets: Fields[]}};
     const up = targets.data.activeTargets.filter(
       entry => (entry.labels as Fields).job === 'threadnote-team-memory-readers' && entry.health === 'up',
     );
     check(up.length >= 2, `${up.length} reader targets up in Prometheus`);
-    return `reader /metrics has tool, queue and process metrics; ${up.length} reader targets up in Prometheus`;
+    return `reader /metrics has tool, queue, process and follow-failure metrics; ${up.length} reader targets up in Prometheus`;
   });
 };
 

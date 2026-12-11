@@ -20,6 +20,7 @@ import {optionalResourceUri, requiredResourceUriList} from '../mcp/server/common
 import {TEAM_MEMORY_MCP_PATH} from './http.js';
 import {withNotice} from './read_consistency.js';
 import type {TeamMemoryReader, TeamMemoryReaderSequences} from './reader.js';
+import {recordTeamMemoryForwarded, recordTeamMemoryToolOutcome} from './request_log.js';
 
 /** A write that reaches a reader while the writer restarts gets this retry hint. */
 export const TEAM_MEMORY_WRITER_UNAVAILABLE_RETRY_AFTER_MILLISECONDS = 5000;
@@ -375,9 +376,13 @@ export const makeTeamMemoryReaderRoute = (options: TeamMemoryReaderRouteOptions)
       if (name === undefined) return yield* local;
       if (WRITER_TOOLS.has(name)) {
         const forwarded = yield* options.forwarder.forward(request);
-        if (forwarded !== undefined && forwarded !== TEAM_MEMORY_WRITER_ANSWER_LOST)
+        if (forwarded !== undefined && forwarded !== TEAM_MEMORY_WRITER_ANSWER_LOST) {
+          yield* recordTeamMemoryForwarded(name);
           return forwardedResponse(forwarded);
-        return jsonRpcResponse({id: payload?.id ?? null, jsonrpc: '2.0', result: writerFailureResult(name, forwarded)});
+        }
+        const failure = writerFailureResult(name, forwarded);
+        yield* recordTeamMemoryToolOutcome(name, failure);
+        return jsonRpcResponse({id: payload?.id ?? null, jsonrpc: '2.0', result: failure});
       }
       if (!READ_TOOLS.has(name)) return yield* local;
       const input = Predicate.isObject(params?.arguments) ? params.arguments : {};
@@ -402,7 +407,10 @@ export const makeTeamMemoryReaderRoute = (options: TeamMemoryReaderRouteOptions)
         return yield* annotateLocal(local, result => withSequences(result, options.reader.sequences()));
       const forwarded = yield* options.forwarder.forward(request);
       // A read changes nothing on the writer, so a lost answer is served like a writer that is down, from the reader copy.
-      if (forwarded !== undefined && forwarded !== TEAM_MEMORY_WRITER_ANSWER_LOST) return forwardedResponse(forwarded);
+      if (forwarded !== undefined && forwarded !== TEAM_MEMORY_WRITER_ANSWER_LOST) {
+        yield* recordTeamMemoryForwarded(name);
+        return forwardedResponse(forwarded);
+      }
       return yield* annotateLocal(local, result => {
         const sequences = options.reader.sequences();
         const reason =

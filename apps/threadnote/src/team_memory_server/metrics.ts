@@ -28,7 +28,8 @@ type TeamMemoryToolName = (typeof TEAM_MEMORY_TOOL_NAMES)[number] | 'other';
 const isTeamMemoryToolName = (name: string): name is (typeof TEAM_MEMORY_TOOL_NAMES)[number] =>
   EffectArray.some(TEAM_MEMORY_TOOL_NAMES, tool => tool === name);
 
-const toolLabel = (name: string): TeamMemoryToolName => (isTeamMemoryToolName(name) ? name : 'other');
+/** A tool name as a bounded label: a team memory tool, else `other`. */
+export const teamMemoryToolLabel = (name: string): TeamMemoryToolName => (isTeamMemoryToolName(name) ? name : 'other');
 
 const statusClass = (status: number) => `${Math.floor(status / 100)}xx`;
 
@@ -140,6 +141,8 @@ export interface TeamMemoryMetrics {
   readonly snapshotPublish: (result: 'error' | 'ok') => Effect.Effect<void>;
   /** A scaled-deployment reader could not follow the change feed to its head. */
   readonly readerFollowFailure: Effect.Effect<void>;
+  /** Creates the reader follow-failure counter at 0; a reader calls it at start, before any failure. */
+  readonly readerFollowFailuresAtZero: Effect.Effect<void>;
   /** Updates the gauges from live state and returns the Prometheus exposition text. */
   readonly scrape: (gauges: TeamMemoryGaugeSnapshot) => Effect.Effect<string, never, SystemInfo>;
 }
@@ -155,8 +158,8 @@ export function makeTeamMemoryMetrics(): TeamMemoryMetrics {
     toolCall: (tool, result, seconds) =>
       inRegistry(
         Effect.andThen(
-          Metric.update(Metric.withAttributes(toolCalls, {result, tool: toolLabel(tool)}), 1),
-          Metric.update(Metric.withAttributes(toolDuration, {tool: toolLabel(tool)}), seconds),
+          Metric.update(Metric.withAttributes(toolCalls, {result, tool: teamMemoryToolLabel(tool)}), 1),
+          Metric.update(Metric.withAttributes(toolDuration, {tool: teamMemoryToolLabel(tool)}), seconds),
         ),
       ),
     recallRejected: inRegistry(Metric.update(Metric.withAttributes(recallRejected, {reason: 'queue-full'}), 1)),
@@ -172,6 +175,7 @@ export function makeTeamMemoryMetrics(): TeamMemoryMetrics {
     changeFeedUpload: result => inRegistry(Metric.update(Metric.withAttributes(changeFeedUploads, {result}), 1)),
     snapshotPublish: result => inRegistry(Metric.update(Metric.withAttributes(snapshotPublishes, {result}), 1)),
     readerFollowFailure: inRegistry(Metric.update(readerFollowFailures, 1)),
+    readerFollowFailuresAtZero: inRegistry(Metric.update(readerFollowFailures, 0)),
     scrape: gauges =>
       Effect.gen(function* () {
         const usage = (yield* SystemInfo).memoryUsage();

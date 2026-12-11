@@ -30,6 +30,7 @@ import {
   makeTeamMemoryWriter,
   type PushBackoffSleep,
   type ShareGitRunner,
+  TEAM_MEMORY_INDEX_PENDING_GUIDANCE,
 } from '@threadnote/threadnote/team_memory_server/write_pipeline';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
@@ -210,6 +211,25 @@ describe('team memory write pipeline', () => {
         replaced,
       );
       expect(updates).toEqual([[structured(result).memoryUri, replaced]]);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('a blocked index update gives server guidance, never a local repair command', () =>
+    Effect.gen(function* () {
+      const {home, worktrees} = yield* makeHome();
+      const writer = yield* makeTeamMemoryWriter({
+        batchWindowMilliseconds: 0,
+        git: makeScriptedShareGit(() => ok).runner,
+        indexUpdate: () => Effect.succeed({repair: 'threadnote repair', state: 'blocked' as const}),
+        metrics: makeTeamMemoryMetrics(),
+        runtime: runtimeFor(home),
+        shares: EffectArray.map(SHARES, id => ({id, worktree: worktrees[id]})),
+      });
+      const result = yield* write(writer, worktrees, 'docs', 'cache');
+      const text = JSON.stringify(result.content);
+      expect(structured(result).recallReadiness).toBe('lexical-pending');
+      expect(text).toContain(TEAM_MEMORY_INDEX_PENDING_GUIDANCE);
+      expect(text).not.toContain('threadnote repair');
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 

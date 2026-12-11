@@ -72,7 +72,7 @@ export function registerMemoryWriteStatusTool(
   server: EffectMcpServerRegistry,
   config: RuntimeConfig,
   writer?: TeamMemoryWriter,
-  /** A phase 2 reader: the reader routes the call to the writer, so the tool here only refuses it. */
+  /** A reader: the reader routes the call to the writer, so the tool here only refuses it. */
   forwardsWrites = false,
 ): void {
   server.registerTool(
@@ -107,7 +107,7 @@ export function registerStoreTool(
   if (name === 'remember_context' && scopeSource === undefined) registerMemoryWriteStatusTool(server, config);
   const profileLabel = scopeSource?.label ?? 'Personal Cursor Cloud';
   const writer = memoryScopeWriter(scopeSource);
-  // A phase 2 reader has the writer tool schema; its writes go to the writer and never reach this handler.
+  // A reader has the writer tool schema; its writes go to the writer and never reach this handler.
   const serverWrites = memoryScopeServerReads(scopeSource) !== undefined;
   const forwardsWrites = memoryScopeForwardsWrites(scopeSource);
   const handoffDescription =
@@ -134,7 +134,12 @@ export function registerStoreTool(
         keywords: McpInput.stringOrStrings('Keywords; no smoke', {
           maximumItems: 32,
         }),
-        project: McpInput.string('Namespace; handoff default: repo name from callerCwd'),
+        // The server does not read the caller's checkout, so it infers no project from callerCwd.
+        project: McpInput.string(
+          serverWrites
+            ? 'Namespace; a handoff without it has no project'
+            : 'Namespace; handoff default: repo name from callerCwd',
+        ),
         references: McpInput.stringOrStrings('Memory URI(s)'),
         relations: Schema.optionalKey(
           Schema.Array(
@@ -304,9 +309,16 @@ export function registerStoreTool(
           return argumentError(`${name} local handoff replaceUri must stay within ${handoffRoot}.`);
         }
       }
+      // callerCwd is a path on the client. The team memory server never probes it on its own file system: it infers
+      // no project and no workspace scope from it, and it cannot capture code references.
+      const localCallerCwd = serverWrites ? undefined : callerCwd;
+      if (serverWrites && stringList(codeRefs).length > 0)
+        return argumentError(
+          `${name} codeRefs are not supported by the team memory server: it cannot read the caller's checkout.`,
+        );
       const metadata: MemoryMetadata = {
         kind: memoryKind,
-        project: yield* resolveMemoryProject({callerCwd, kind: memoryKind, project}),
+        project: yield* resolveMemoryProject({callerCwd: localCallerCwd, kind: memoryKind, project}),
         references: checkedReferences.value,
         schemaVersion: MEMORY_SCHEMA_VERSION,
         // Phase 1 server writes mark the client name as unverified (R-PHASE1-IDENTITY).
@@ -378,8 +390,8 @@ export function registerStoreTool(
           return argumentError(`${name} deferred code anchors are private-local and cannot write shared memory.`);
         }
         const codeCitations = captured.ok ? captured.citations : ([] as const);
-        const workspaceComponent = callerCwd
-          ? yield* resolveWorkspaceComponentContext({cwd: callerCwd, includeProcessCwd: false})
+        const workspaceComponent = localCallerCwd
+          ? yield* resolveWorkspaceComponentContext({cwd: localCallerCwd, includeProcessCwd: false})
           : undefined;
         const replaced = replacement?.record;
         const [remoteReplaced] =

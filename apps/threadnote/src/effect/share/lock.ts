@@ -1,4 +1,16 @@
-import {Clock, Context, Deferred, Effect, Fiber, FileSystem, Option, Path, Schema, Semaphore} from 'effect';
+import {
+  Array as EffectArray,
+  Clock,
+  Context,
+  Deferred,
+  Effect,
+  Fiber,
+  FileSystem,
+  Option,
+  Path,
+  Schema,
+  Semaphore,
+} from 'effect';
 import type {MemoryRecord} from '@threadnote/memory/document';
 import type {ShareRuntime} from '../../types.js';
 import {FileLockLost, readExclusiveFileLockOwner, withExclusiveFileLock} from '@threadnote/platform/file/lock';
@@ -23,8 +35,10 @@ interface SharedRepositoryHomeLeaseOptions extends SharedRepositoryLockOptions {
    * The identity of this container, from `readContainerInstanceIdentity`. The team memory server is PID 1 of its
    * container, so after a crash restart the lease of the killed instance names the PID of the new one. With this
    * identity, the new instance takes over a lease that the same container left with its own PID at once; without it,
-   * the new instance waits for the stale age (10 minutes) and its start fails before that. A lease of another
-   * container is never taken over early, also when its PID is 1 too.
+   * the new instance waits for the stale age (10 minutes) and its start fails before that. A lease that names another
+   * container identity is never taken over early, also when its PID is 1 too. A lease without an identity has only
+   * its PID, which proves nothing across PID namespaces, so the server writer refuses to start on Linux without an
+   * identity (see `readContainerInstanceIdentity`).
    */
   readonly instanceIdentity?: string;
 }
@@ -219,24 +233,57 @@ export const acquireSharedRepositoryHomeLease = Effect.fn('share.acquireReposito
   };
 });
 
+/** The kernel files of the container identity: the boot ID of the kernel and the host name of the UTS namespace. */
+export const CONTAINER_BOOT_ID_SOURCE = '/proc/sys/kernel/random/boot_id';
+export const CONTAINER_HOST_NAME_SOURCE = '/proc/sys/kernel/hostname';
+
+/** The writer needs the container identity, and a source of it on Linux is empty or cannot be read. */
+export class ContainerInstanceIdentityUnavailable extends Schema.TaggedError<
+  ContainerInstanceIdentityUnavailable,
+  {readonly brand: unique symbol}
+>()('ContainerInstanceIdentityUnavailable', {message: Schema.String, sources: Schema.Array(Schema.String)}) {}
+
+export interface ContainerInstanceIdentityOptions {
+  /**
+   * Fail closed on Linux when a source is empty or cannot be read. The team memory writer sets it: a lease without an
+   * identity falls back to PID checks, which another container in its own PID namespace can pass.
+   */
+  readonly required?: boolean;
+  /** Reads one source file; tests inject it. Default: the file system. */
+  readonly readSource?: (file: string) => Effect.Effect<string, unknown>;
+}
+
 /**
  * The identity of this Linux container: the boot ID of the kernel and the host name of the UTS namespace. A crash
  * restart of the same container (Docker restart policy, Kubernetes container restart in the same pod) keeps both;
  * another container or pod has another host name, and another node has another boot ID. It is undefined on other
- * platforms and when a value cannot be read, so the lease keeps the stale-age recovery. Containers that share the
- * host name on one node (host network, a fixed host name with more than one replica) must not mount the same data
- * home at the same time.
+ * platforms. On Linux, a source that is empty or cannot be read gives undefined, so the lease keeps the stale-age
+ * recovery, or with `required` fails with `ContainerInstanceIdentityUnavailable`. Containers that share the host name
+ * on one node (host network, a fixed host name with more than one replica) must not mount the same data home at the
+ * same time.
  */
-export const readContainerInstanceIdentity = Effect.fn('share.readContainerInstanceIdentity')(function* () {
+export const readContainerInstanceIdentity = Effect.fn('share.readContainerInstanceIdentity')(function* (
+  options: ContainerInstanceIdentityOptions = {},
+) {
   const system = yield* SystemInfo;
   if (system.platform !== 'linux') return undefined;
   const fs = yield* FileSystem.FileSystem;
+  const readSource = options.readSource ?? ((file: string) => fs.readFileString(file));
   const read = (file: string) =>
-    fs.readFileString(file).pipe(
+    readSource(file).pipe(
       Effect.map(EffectString.trim),
       Effect.orElseSucceed(() => ''),
     );
-  const bootId = yield* read('/proc/sys/kernel/random/boot_id');
-  const hostName = yield* read('/proc/sys/kernel/hostname');
-  return bootId === '' || hostName === '' ? undefined : `${bootId}/${hostName}`;
+  const bootId = yield* read(CONTAINER_BOOT_ID_SOURCE);
+  const hostName = yield* read(CONTAINER_HOST_NAME_SOURCE);
+  if (bootId !== '' && hostName !== '') return `${bootId}/${hostName}`;
+  if (options.required !== true) return undefined;
+  const sources = [
+    ...(bootId === '' ? [CONTAINER_BOOT_ID_SOURCE] : []),
+    ...(hostName === '' ? [CONTAINER_HOST_NAME_SOURCE] : []),
+  ];
+  return yield* ContainerInstanceIdentityUnavailable.make({
+    message: `The writer lease needs the container identity, but ${EffectArray.join(sources, ' and ')} is empty or cannot be read. Without it, another container could take over the lease of a live writer; the writer does not start.`,
+    sources,
+  });
 });
