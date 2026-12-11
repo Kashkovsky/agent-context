@@ -75,7 +75,7 @@ const dependencies = Layer.mergeAll(
 
 type File = Parameters<CodeGraphParserPoolShape['extract']>[0];
 /** How a scripted worker treats each attempt of a file: `ok` parses it, a reason degrades it as that failure. */
-type Attempt = 'ok' | 'spawn' | 'spawn-unproven' | 'spawn-native-refused' | 'exit';
+type Attempt = 'ok' | 'spawn' | 'spawn-unproven' | 'spawn-native-refused' | 'spawn-native-asset' | 'exit';
 
 const index = (fileCount: number, script: (path: string, attempt: number) => Attempt) =>
   Effect.gen(function* () {
@@ -140,7 +140,9 @@ const index = (fileCount: number, script: (path: string, attempt: number) => Att
                       ? {...result, degradationReason: 'spawn', startFailure: 'ownership-unknown:close-timeout'}
                       : outcome === 'spawn-native-refused'
                         ? {...result, degradationReason: 'spawn', startFailure: 'native-image-mismatch'}
-                        : {...result, degradationReason: outcome}) satisfies CodeGraphParserResult,
+                        : outcome === 'spawn-native-asset'
+                          ? {...result, degradationReason: 'spawn', startFailure: 'native-missing-asset'}
+                          : {...result, degradationReason: outcome}) satisfies CodeGraphParserResult,
                 ),
               );
       };
@@ -184,6 +186,12 @@ describe('parser infrastructure degradation', () => {
         error: /could not start for \S+ \(ownership-unknown:close-timeout\).*Retry the index/su,
       },
       {
+        name: 'a native compiler asset fault keeps the retry and then stops the build',
+        files: 1,
+        script: () => 'spawn-native-asset' as const,
+        error: /could not start for \S+ \(native-missing-asset\).*Retry the index/su,
+      },
+      {
         name: 'more distinct files than the bound crash a worker that a fresh worker then parses',
         files: CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT + 1,
         script: (_path: string, attempt: number) => (attempt === 0 ? ('exit' as const) : ('ok' as const)),
@@ -221,7 +229,7 @@ describe('parser infrastructure degradation', () => {
       }).pipe(TestClock.withLive),
     );
 
-    it.effect('keeps a refused native compiler as a per-file degradation without a retry', () =>
+    it.effect('keeps a kernel-refused native compiler as a per-file degradation, also after a retry', () =>
       Effect.gen(function* () {
         // A first refusal is not retried; a retry that the compiler image refusal ends keeps its degradation.
         const result = yield* index(3, (path, attempt) =>
