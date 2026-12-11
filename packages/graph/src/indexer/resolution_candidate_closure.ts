@@ -55,6 +55,7 @@ import {
   workspaceTransitionFileEvidence,
 } from '../workspace/compatibility.js';
 import type {CodeGraphMembershipCandidateWork} from '../incremental/work.js';
+import {parseTypeScriptPathLookupKey} from '../typescript_lookup_key.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
@@ -1248,27 +1249,19 @@ interface TypeScriptPathNameLookupTarget extends CodeGraphReusableReexportSeed {
 }
 
 function parseTypeScriptPathNameLookupTarget(value: string): readonly TypeScriptPathNameLookupTarget[] {
-  const match =
-    /^typescript:((?:[^:]+:)?)path:([^:]+):(name|qualified):([^:]+)(:(?:arity:\d+|implementation|merge-canonical))?$/.exec(
-      value,
-    );
-  if (!match) return [];
-  try {
-    const name = decodeURIComponent(match[4]);
-    const [head, ...rest] = Effect2.pipe(name, EffectString.split('.'));
-    // Only a dotted qualified key names a member of a reexportable namespace; other qualified keys are file-local.
-    if (match[3] === 'qualified' && (head === '' || rest.length === 0)) return [];
-    return [
-      {
-        lookupPrefix: `typescript:${match[1]}`,
-        lookupSuffix: match[5] ?? '',
-        path: decodeURIComponent(match[2]),
-        ...(match[3] === 'qualified' ? {member: EffectArray.join(rest, '.'), name: head} : {name}),
-      },
-    ];
-  } catch {
-    return [];
-  }
+  const parsed = parseTypeScriptPathLookupKey(value);
+  if (parsed === undefined || (parsed.form !== 'name' && parsed.form !== 'qualified')) return [];
+  const [head, ...rest] = Effect2.pipe(parsed.name, EffectString.split('.'));
+  // Only a dotted qualified key names a member of a reexportable namespace; other qualified keys are file-local.
+  if (parsed.form === 'qualified' && (head === '' || rest.length === 0)) return [];
+  return [
+    {
+      lookupPrefix: parsed.scope === undefined ? 'typescript:' : `typescript:${parsed.scope}:`,
+      lookupSuffix: parsed.suffix,
+      path: parsed.path,
+      ...(parsed.form === 'qualified' ? {member: EffectArray.join(rest, '.'), name: head} : {name: parsed.name}),
+    },
+  ];
 }
 
 function uniqueByKey<A>(values: readonly A[], keyOf: (value: A) => string): readonly A[] {

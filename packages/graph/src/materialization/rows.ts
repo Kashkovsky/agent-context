@@ -4,6 +4,7 @@ import type {CodeGraphMonikerV1} from '../cross_repository/types.js';
 import {compareCodeUnits} from '../ordering.js';
 import type {CodeGraphReusableReexport} from '../store/models.js';
 import type {CodeGraphEdge, CodeGraphReference, CodeGraphSymbol} from '../types.js';
+import {parseTypeScriptPathLookupKey} from '../typescript_lookup_key.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 
@@ -302,14 +303,8 @@ export function normalizedReexportProvenance(reference: CodeGraphReference): rea
 export function parseTypeScriptPathNameLookupKey(
   value: string,
 ): {readonly name: string; readonly path: string} | undefined {
-  const match =
-    /^typescript:(?:[^:]+:)?path:([^:]+):name:([^:]+)(?::(?:arity:\d+|implementation|merge-canonical))?$/u.exec(value);
-  if (!match) return undefined;
-  try {
-    return {name: decodeURIComponent(match[2]), path: decodeURIComponent(match[1])};
-  } catch {
-    return undefined;
-  }
+  const parsed = parseTypeScriptPathLookupKey(value);
+  return parsed?.form === 'name' ? {name: parsed.name, path: parsed.path} : undefined;
 }
 
 function uniquePathNameLookupKeys(
