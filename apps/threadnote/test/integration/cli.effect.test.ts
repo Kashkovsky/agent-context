@@ -1,6 +1,6 @@
 import {Array as EffectArray} from 'effect';
 import {TestError} from '@threadnote/testing/test-error';
-import {execFile} from '@threadnote/testing/node-child-process';
+import {execFile, execFileSync} from '@threadnote/testing/node-child-process';
 import {access, mkdir, mkdtemp, readFile, rm, writeFile} from '@threadnote/testing/node-fs-promises';
 import {tmpdir} from '@threadnote/testing/node-os';
 import {join} from '@threadnote/testing/node-path';
@@ -217,6 +217,47 @@ describe('Effect CLI', () => {
       await rm(root, {force: true, recursive: true});
     }
   });
+
+  it('accepts positional remember text and recall query and defaults handoff project to the repository', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'threadnote-effect-cli-positional-'));
+    try {
+      const repository = join(root, 'positional-default-repo');
+      const outside = join(root, 'outside');
+      await mkdir(repository, {recursive: true});
+      await mkdir(outside, {recursive: true});
+      execFileSync('git', ['init', '-q'], {cwd: repository});
+      const environment = {THREADNOTE_HOME: join(root, 'home'), THREADNOTE_USER: 'local'};
+      const inside = await runCli(
+        ['remember', '--dry-run', '--kind', 'handoff', 'Positional handoff text.'],
+        environment,
+        repository,
+      );
+      expect(inside.stdout).toContain('project: positional-default-repo');
+      expect(inside.stdout).toContain('Positional handoff text.');
+      const durable = await runCli(['remember', '--dry-run', 'Positional durable text.'], environment, repository);
+      expect(durable.stdout).not.toContain('project: positional-default-repo');
+      const projectless = await runCli(
+        ['remember', '--dry-run', '--kind', 'handoff', 'Outside any repository.'],
+        {...environment, GIT_CEILING_DIRECTORIES: root},
+        outside,
+      );
+      expect(projectless.stdout).not.toContain('project:');
+      const recall = await runCli(['recall', '--dry-run', 'positional query'], environment, repository);
+      expect(recall.stdout).toContain('Would search native recall index for "positional query"');
+      const both = await runCli(['remember', '--dry-run', 'argument text', '--text', 'flag text'], environment).catch(
+        cause => processFailure(cause),
+      );
+      expect(both).toMatchObject({code: 1});
+      expect(String(both.stderr)).toContain('either as an argument or with --text');
+      const bothRecall = await runCli(['recall', '--dry-run', 'argument', '--query', 'flag'], environment).catch(
+        cause => processFailure(cause),
+      );
+      expect(bothRecall).toMatchObject({code: 1});
+      expect(String(bothRecall.stderr)).toContain('either as an argument or with --query');
+    } finally {
+      await rm(root, {force: true, recursive: true});
+    }
+  }, 120_000);
 
   it('rejects deferred citation policy without a requested code reference', async () => {
     const root = await mkdtemp(join(tmpdir(), 'threadnote-effect-cli-deferred-policy-'));

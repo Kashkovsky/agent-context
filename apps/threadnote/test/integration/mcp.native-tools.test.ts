@@ -2606,6 +2606,41 @@ describe('Threadnote MCP toolsets', () => {
       {toolset: 'core'},
     );
   });
+  it('defaults a projectless remember_context handoff to the caller repository only', async () => {
+    await withMcpClient(
+      async (client, fixture) => {
+        const repository = join(fixture.root, 'handoff-default-repo');
+        await mkdir(repository, {recursive: true});
+        execFileSync('git', ['init', '-q'], {cwd: repository});
+        const store = async (args: Record<string, unknown>) => {
+          const result = await client.callTool(
+            {
+              arguments: {sourceAgentClient: 'integration-test', text: 'Default project evidence.', ...args},
+              name: 'remember_context',
+            },
+            undefined,
+            {timeout: 30000},
+          );
+          expect(result.isError, JSON.stringify(result)).not.toBe(true);
+          return String(result.structuredContent?.memoryUri);
+        };
+        const handoffUri = await store({callerCwd: repository, kind: 'handoff', topic: 'default-project'});
+        expect(handoffUri).toContain('/handoffs/active/handoff-default-repo/');
+        const explicitUri = await store({
+          callerCwd: repository,
+          kind: 'handoff',
+          project: 'explicit-project',
+          topic: 'explicit-project',
+        });
+        expect(explicitUri).toContain('/handoffs/active/explicit-project/');
+        const noCwdUri = await store({kind: 'handoff', topic: 'no-caller-cwd'});
+        expect(noCwdUri).not.toContain('handoff-default-repo');
+        const durableUri = await store({callerCwd: repository, kind: 'durable', topic: 'durable-default'});
+        expect(durableUri).not.toContain('handoff-default-repo');
+      },
+      {toolset: 'core'},
+    );
+  });
   it('keeps the old URI readable after remember_context relocates a personal memory', async () => {
     await withMcpClient(
       async (client, fixture) => {

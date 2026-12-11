@@ -3,6 +3,7 @@ import {Argument, Flag} from 'effect/cli';
 import * as EffectString from 'effect/String';
 import {expandPath} from '@threadnote/platform/paths';
 import {SystemInfo} from '@threadnote/platform/system';
+import {MemoryOperationError} from '../../memory/migrations.js';
 import {decodeCliStringFlagValue, registerCliBooleanFlag, registerCliValueFlag} from './invocation.js';
 
 export const describeFlag = <A>(flag: Flag.Flag<A>, description: string): Flag.Flag<A> =>
@@ -28,6 +29,24 @@ export const optional = <A>(flag: Flag.Flag<A>): Flag.Flag<A | undefined> =>
 
 export const optionalString = (name: string, description: string): Flag.Flag<string | undefined> =>
   optional(describeFlag(stringFlag(name), description));
+
+export const optionalPositional = (name: string, description: string): Argument.Argument<string | undefined> =>
+  Argument.String(name).pipe(
+    Argument.withDescription(description),
+    Argument.optional,
+    Argument.map(Option.getOrUndefined),
+  );
+
+/** Resolves a positional that duplicates a flag; supplying both is an error naming both forms. */
+export const positionalOrFlag = (
+  positional: string | undefined,
+  flagValue: string | undefined,
+  conflicts: boolean,
+  message: string,
+): Effect.Effect<string | undefined, MemoryOperationError> =>
+  positional !== undefined && conflicts
+    ? Effect.fail(MemoryOperationError.make({message}))
+    : Effect.succeed(positional ?? flagValue);
 
 export const requiredString = (name: string, description: string): Flag.Flag<string> =>
   describeFlag(stringFlag(name), description);

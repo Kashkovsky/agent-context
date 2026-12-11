@@ -163,6 +163,7 @@ import {
   parsePositiveInteger,
   recallQueryRequestsBranchContext,
   resolveRepoName,
+  resolveWorkspaceRepoName,
   resolveWorkspaceComponentContext,
   resolveWorkspaceBranch,
   safeTimestamp,
@@ -290,7 +291,9 @@ export const runRemember = Effect.fn('runRemember')(function* (config: RuntimeCo
     kind: options.kind ?? 'durable',
     ...('keywords' in keywordPlan ? {keywords: keywordPlan.keywords} : {}),
     memoryId,
-    project: normalizeOptionalMetadata(options.project),
+    project:
+      normalizeOptionalMetadata(options.project) ??
+      (options.kind === 'handoff' ? yield* resolveWorkspaceRepoName() : undefined),
     relations: authoredRelations.relations,
     schemaVersion: MEMORY_SCHEMA_VERSION,
     sourceAgentClient: options.sourceAgentClient ?? 'codex',

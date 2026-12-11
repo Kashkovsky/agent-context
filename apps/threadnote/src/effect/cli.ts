@@ -15,7 +15,7 @@ import {guidanceCommandMetadata, makeGuidanceCommand} from './guidance_cli.js';
 import {makeDevelopmentInstallRepairCommand} from './development_install_cli.js';
 import {makeRepairCommand, reportRecallCatchingUp} from './repair_cli.js';
 import {runCursorHook} from '../cursor/hook_runner.js';
-import {Console, Effect, Option, Schema} from 'effect';
+import {Console, Effect, Schema} from 'effect';
 import {Argument, CliError, Command, Flag} from 'effect/cli';
 import {THREADNOTE_MCP_NAME} from '../constants.js';
 import {makeComposerAttachFlags} from './composer/attach_flags.js';
@@ -201,6 +201,8 @@ import {
   requiredChoice,
   requiredString,
   withValueAlias,
+  optionalPositional,
+  positionalOrFlag,
 } from './cli/flags.js';
 import {
   codeGraphCliBounds as graphBounds,
@@ -760,15 +762,12 @@ const graphImpact = Command.make(
     nodeLimit: graphBounds.nodeLimit,
     project: graphBounds.project,
     query: optionalString('query', 'Local selector, or cgr_ / repository:cgp_ endpoint with --workset'),
-    target: Argument.String('target').pipe(
-      Argument.withDescription('Same as --query: a symbol, path or selector to trace'),
-      Argument.optional,
-    ),
+    target: optionalPositional('target', 'Same as --query: a symbol, path or selector to trace'),
     workset: optionalString('workset', 'Trace reverse impact across a prepared workset generation'),
   },
   ({target, ...options}) => {
     // `graph impact <symbol>` reads like the other graph commands; --query stays the explicit form.
-    const query = options.query ?? Option.getOrUndefined(target);
+    const query = options.query ?? target;
     return withRuntimeEffect(config =>
       runCodeGraphImpact(config, {...options, ...(query === undefined ? {} : {query})}),
     );
@@ -1287,11 +1286,21 @@ const remember = Command.make(
     ),
     stdin: boolean('stdin', 'Read memory text from stdin'),
     text: optionalString('text', 'Memory text to store'),
+    textArgument: optionalPositional('text', 'Same as --text: memory text to store'),
     topic: optionalString('topic', 'Stable topic name for an active project/topic memory'),
   },
-  ({keyword, ...rest}) =>
-    withMutationRuntimeEffect(config =>
-      runRemember(config, {...rest, ...(keyword.length > 0 ? {keywords: [...keyword]} : {})}),
+  ({keyword, textArgument, ...rest}) =>
+    positionalOrFlag(
+      textArgument,
+      rest.text,
+      rest.text !== undefined || rest.stdin,
+      'Give the memory text either as an argument or with --text or --stdin, not both.',
+    ).pipe(
+      Effect.flatMap(text =>
+        withMutationRuntimeEffect(config =>
+          runRemember(config, {...rest, text, ...(keyword.length > 0 ? {keywords: [...keyword]} : {})}),
+        ),
+      ),
     ),
 ).pipe(Command.withDescription('Store a durable engineering memory in the native Threadnote store'));
 
@@ -1385,6 +1394,7 @@ const recall = Command.make(
       'Exact project plus projectless guidance; default all configured projects in caller checkout',
     ),
     query: optionalString('query', 'Search query; optional when --memory-ref supplies an explicit navigation seed'),
+    queryArgument: optionalPositional('query', 'Same as --query: search query'),
     relationTypes: repeatedString(
       'relation-type',
       'Filter one-hop expansion by relation type; repeat for multiple types',
@@ -1397,7 +1407,13 @@ const recall = Command.make(
     uri: optionalString('uri', 'Restrict search to a threadnote:// URI'),
     workset: optionalString('workset', 'Recall across a named seed-manifest workset'),
   },
-  options => withMutationRuntimeEffect(config => runRecall(config, options)),
+  ({queryArgument, ...options}) =>
+    positionalOrFlag(
+      queryArgument,
+      options.query,
+      options.query !== undefined,
+      'Give the recall query either as an argument or with --query, not both.',
+    ).pipe(Effect.flatMap(query => withMutationRuntimeEffect(config => runRecall(config, {...options, query})))),
 ).pipe(Command.withDescription('Search shared Threadnote context'));
 
 const recallFeedback = makeRecallFeedbackCommand(options =>
