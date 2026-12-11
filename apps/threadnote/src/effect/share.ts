@@ -2,6 +2,7 @@ import {Console, Effect, FileSystem} from 'effect';
 import {isFileLockTimeout} from '@threadnote/platform/file/lock';
 import {withMemoryUriLocks} from '@threadnote/memory/lock';
 import {memoryIdentityWriteLockKeys} from '../memory/relations.js';
+import {expandPersonalMemoryReference} from '../memory/personal_reference.js';
 import {observeSharedRepositoryHomeLock, withSharedRepositoryLock} from './share/lock.js';
 import {
   installSharedAgentArtifacts as installSharedAgentArtifactsEffect,
@@ -123,9 +124,10 @@ export const runShareConflictResolve = (
   withShareConflictMutationLocks(config, reference, options, runShareConflictResolveEffect(config, reference, options));
 export const runSharePublish = Effect.fn('share.publish')(function* (
   config: ShareRuntime,
-  sourceUri: string,
+  sourceReference: string,
   options: SharePublishOptions,
 ) {
+  const sourceUri = expandPersonalMemoryReference(sourceReference, config.user);
   const publish = runSharePublishEffect(config, sourceUri, options);
   if (options.dryRun === true || options.preview === true) {
     return yield* publish;
