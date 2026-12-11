@@ -1,5 +1,5 @@
 import {Array as EffectArray} from 'effect';
-import type {CodeGraphQueryResult} from '../types.js';
+import type {CodeGraphQueryResult, CodeGraphStaleReason} from '../types.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 
@@ -13,8 +13,9 @@ export function renderCodeGraphResult(
   const renderedEdges = target === 'mcp' ? result.edges.slice(0, 24) : result.edges;
   const lines = [
     `Code graph: ${result.repository.displayName} @ ${shortCommit(result.snapshot.commit)}${result.snapshot.dirty ? ' + dirty overlay' : ''}`,
-    `Snapshot: ${result.snapshot.id} (${result.freshness})`,
+    `Snapshot: ${result.snapshot.id} (${result.freshness}${result.staleReason === undefined ? '' : `: ${result.staleReason}`})`,
   ];
+  if (result.freshness === 'stale') lines.push(`Next: ${codeGraphStaleNextStep(result.staleReason)}`);
   if (result.projectCoverage) {
     const coverage = result.projectCoverage;
     lines.push(
@@ -62,6 +63,21 @@ export function renderCodeGraphResult(
     lines.push('', ...EffectArray.map(result.warnings, warning => `Warning: ${warning}`));
   }
   return `${EffectArray.join(lines, '\n')}\n`;
+}
+
+/** A stale result may rank unrelated symbols; name the step that makes the snapshot current evidence again. */
+export function codeGraphStaleNextStep(reason: CodeGraphStaleReason | string | undefined): string {
+  const cause =
+    reason === 'worktree-changed'
+      ? 'Uncommitted changes are newer than the snapshot'
+      : reason === 'commit-changed'
+        ? 'The snapshot was built at another commit'
+        : reason === 'scope-changed'
+          ? 'The project scope changed after the snapshot was built'
+          : reason === 'extractor-changed' || reason === 'admission-unverified'
+            ? 'The snapshot was built by another extractor set or environment'
+            : 'The snapshot is not current evidence';
+  return `${cause}; results can be incomplete or unrelated. Run \`threadnote graph index\` in this worktree to refresh it, then repeat the query.`;
 }
 
 function shortCommit(value: string): string {

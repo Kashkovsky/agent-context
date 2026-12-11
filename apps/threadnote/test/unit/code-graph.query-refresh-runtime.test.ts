@@ -365,6 +365,7 @@ describe('query runtime probe policy', () => {
           },
         });
         expect(strict.freshness).toBe('stale');
+        expect(strict.staleReason).toBe('admission-unverified');
         expect(yield* Ref.get(fixture.counters)).toEqual({
           indexed: 0,
           provenance: 2,
@@ -388,6 +389,8 @@ describe('query runtime probe policy', () => {
         },
       });
       expect(dirty.freshness).toBe('stale');
+      // The result names why it is stale, so the text can give the step that refreshes it.
+      expect(dirty.staleReason).toBe('worktree-changed');
       yield* fixture.git(['checkout', '--', 'source.ts']);
       const changedIdentity = yield* fixture
         .inspect({

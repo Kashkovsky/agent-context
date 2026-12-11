@@ -5,7 +5,7 @@ import {
   encodedJsonBytes,
   measureAgentToolResponse,
 } from '@threadnote/protocol/agent-response';
-import {renderCodeGraphResult} from '@threadnote/graph/query';
+import {codeGraphStaleNextStep, renderCodeGraphResult} from '@threadnote/graph/query';
 import type {CodeGraphProjectCoverage, CodeGraphQueryResult} from '@threadnote/graph/types';
 import type {CodeGraphRefreshContinuity} from '@threadnote/graph/watcher';
 import {
@@ -198,6 +198,7 @@ function projectCodeGraphMcpResult(
     warningsPrefix.length < result.warnings.length;
   return {
     freshness: result.freshness,
+    ...(result.staleReason === undefined ? {} : {staleReason: result.staleReason}),
     operation: result.operation,
     repository: metadata.repository,
     snapshot: metadata.snapshot,
@@ -512,6 +513,7 @@ function fixedCodeGraphMcpReceipt(result: CodeGraphQueryResult, refresh?: CodeGr
   };
   const structuredContent = {
     freshness: result.freshness,
+    ...(result.staleReason === undefined ? {} : {staleReason: result.staleReason}),
     operation: result.operation,
     repository: {
       displayName: compactMcpText(result.repository.displayName, 8),
@@ -757,6 +759,7 @@ export function renderCodeGraphAgentResponse(value: unknown): string {
     );
   }
   for (const warning of warnings) lines.push(`Warning: ${oneLine(warning)}`);
+  if (result.freshness === 'stale') lines.push(`Next: ${codeGraphStaleNextStep(graphAgentString(result.staleReason))}`);
   if (output?.truncated === true) lines.push('Recovery: refine the query or follow a stable cgs_ handle.');
   return `${EffectArray.join(lines, '\n')}\n`;
 }

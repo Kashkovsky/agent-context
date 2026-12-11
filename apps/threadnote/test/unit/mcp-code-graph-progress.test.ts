@@ -48,6 +48,7 @@ import {
 } from '@threadnote/graph/query/contract';
 import {measureAgentToolResponse} from '@threadnote/protocol/agent-response';
 import {formatCodeGraphMcpResponse} from '@threadnote/threadnote/mcp/code_graph_projection';
+import {renderCodeGraphResult} from '@threadnote/graph/query';
 import {codeGraphDiagramMcpResponse} from '../../src/mcp/code_graph_diagram_projection.js';
 import {makeCodeGraphDiagramResources} from '../../src/mcp/code_graph_diagram_resource.js';
 import {codeGraphRefreshContinuityWarning, registerCodeGraphTool} from '../../src/mcp/server/code_graph.js';
@@ -581,6 +582,26 @@ describe('MCP code graph indexing progress', () => {
       'Serving the existing stale ready snapshot while code graph refresh continues in the background.',
     ]);
     expect(codeGraphResultWithRefreshContinuity(continued, indexingStatus(60_000))).toBe(continued);
+  });
+
+  it('names the stale reason and the refresh step in CLI text, MCP text and agent text', () => {
+    const result = {
+      ...verboseCodeGraphResult(),
+      freshness: 'stale' as const,
+      staleReason: 'worktree-changed' as const,
+      warnings: [],
+    };
+    const cli = renderCodeGraphResult(result);
+    expect(cli).toContain('(stale: worktree-changed)');
+    expect(cli).toMatch(/^Next: .*`threadnote graph index`/mu);
+    const response = codeGraphMcpResponse(result, 1_500);
+    expect(response.structuredContent).toMatchObject({freshness: 'stale', staleReason: 'worktree-changed'});
+    expect(response.text).toMatch(/^Next: .*`threadnote graph index`/mu);
+    const agent = (formatCodeGraphMcpResponse(response, 'agent').content[0] as {readonly text: string}).text;
+    expect(agent).toMatch(/^Next: .*`threadnote graph index`/mu);
+    // A current result has no refresh step.
+    const current = renderCodeGraphResult({...verboseCodeGraphResult(), freshness: 'current'});
+    expect(current).not.toMatch(/^Next: /mu);
   });
 
   it('labels stale ready evidence with bounded background-discovery guidance', () => {

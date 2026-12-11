@@ -1827,20 +1827,26 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
             finalIdentity,
             input.languagePacks,
           ));
-    const freshness =
+    const staleReason: CodeGraphStaleReason | undefined =
       input.projectScopeReceipt !== undefined
         ? scopeCurrent
-          ? 'current'
-          : 'stale'
-        : !runtimeCurrent || !admissionCurrent
-          ? 'stale'
-          : finalOverlay === undefined
-            ? snapshot.commit === finalIdentity.headCommit
-              ? 'deferred'
-              : 'stale'
-            : snapshotMatches(snapshot, finalIdentity.headCommit, finalOverlay)
-              ? 'current'
-              : 'stale';
+          ? undefined
+          : 'scope-changed'
+        : !runtimeCurrent
+          ? 'extractor-changed'
+          : !admissionCurrent
+            ? 'admission-unverified'
+            : snapshot.commit !== finalIdentity.headCommit
+              ? 'commit-changed'
+              : finalOverlay !== undefined && !snapshotMatches(snapshot, finalIdentity.headCommit, finalOverlay)
+                ? 'worktree-changed'
+                : undefined;
+    const freshness =
+      staleReason !== undefined
+        ? 'stale'
+        : input.projectScopeReceipt === undefined && finalOverlay === undefined
+          ? 'deferred'
+          : 'current';
     const source =
       input.projectScopeReceipt !== undefined
         ? undefined
@@ -1854,6 +1860,7 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
     const result = {
       edges: safeSelection.edges,
       freshness,
+      ...(staleReason === undefined ? {} : {staleReason}),
       nodes: safeSelection.nodes,
       operation: input.options.operation,
       repository: {
@@ -1946,7 +1953,7 @@ function relationTraversalScore(relation: CodeGraphEdge['relation']): number {
   }
 }
 
-export {renderCodeGraphResult, type CodeGraphRenderTarget} from './query/render.js';
+export {codeGraphStaleNextStep, renderCodeGraphResult, type CodeGraphRenderTarget} from './query/render.js';
 
 /**
  * Shared-ready attachment has not changed the target view when either of
