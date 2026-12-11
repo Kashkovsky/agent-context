@@ -80,13 +80,19 @@ export {
   selectCodeGraphVectorRetirementMarkerCandidate,
 } from './retirement.js';
 
-class CodeGraphVectorMaintenanceError extends Schema.TaggedError<
+export class CodeGraphVectorMaintenanceError extends Schema.TaggedError<
   CodeGraphVectorMaintenanceError,
   {readonly brand: unique symbol}
 >()('CodeGraphVectorMaintenanceError', {
   cause: Schema.optionalKey(Schema.Defect()),
+  deadline: Schema.optionalKey(Schema.Literal(true)),
   message: Schema.String,
 }) {}
+
+/** True when an ordinary or removed-view vector unit stopped because its time budget expired. */
+export function isCodeGraphVectorMaintenanceDeadline(cause: unknown): boolean {
+  return Schema.is(CodeGraphVectorMaintenanceError)(cause) && cause.deadline === true;
+}
 
 const VECTOR_DATABASE_NAME = CODE_GRAPH_VECTOR_DATABASE_FILENAME;
 const VECTOR_DIRECTORY_ENTRY_LIMIT = 66;
@@ -1254,7 +1260,10 @@ function ensureOrdinaryVectorUnitDeadline(
     ordinaryVectorMonotonicMilliseconds(preparation) < preparation.deadlineMonotonicMilliseconds
       ? Effect.void
       : Effect.fail(
-          CodeGraphVectorMaintenanceError.make({message: 'Code graph ordinary vector maintenance deadline expired.'}),
+          CodeGraphVectorMaintenanceError.make({
+            deadline: true,
+            message: 'Code graph ordinary vector maintenance deadline expired.',
+          }),
         ),
   );
 }
@@ -1262,7 +1271,12 @@ function ensureVectorUnitDeadline(preparation: CodeGraphRemovedViewVectorUnitPre
   return Effect.suspend(() =>
     (preparation.monotonicMilliseconds?.() ?? performance.now()) < preparation.deadlineMonotonicMilliseconds
       ? Effect.void
-      : Effect.fail(CodeGraphVectorMaintenanceError.make({message: 'Code graph vector cleanup deadline expired.'})),
+      : Effect.fail(
+          CodeGraphVectorMaintenanceError.make({
+            deadline: true,
+            message: 'Code graph vector cleanup deadline expired.',
+          }),
+        ),
   );
 }
 
