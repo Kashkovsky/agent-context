@@ -17,12 +17,13 @@ export function isContextBriefLexicalGap(gap: string): boolean {
 
 export function contextBriefLexicalProjectionItems(
   logical: ContextBriefLogicalResultV1,
+  priority: number,
 ): readonly LexicalProjectionItem[] {
   return EffectArray.map(logical.graph.lexicalHits ?? [], hit => ({
     id: hit.id,
     lane: 'lexical-hit',
     laneRank: hit.rank,
-    priority: 0,
+    priority,
   }));
 }
 

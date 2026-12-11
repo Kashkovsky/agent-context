@@ -350,8 +350,9 @@ describe('Codex Cloud CLI integration', () => {
       expect((await exec('git', ['-C', repo, 'status', '--porcelain'])).stdout).toBe('');
       const tree = (await exec('git', ['--git-dir', f.remote, 'ls-tree', '-r', '--name-only', 'main'])).stdout;
       expect(tree).not.toMatch(/greeting\.ts|graph|sqlite/iu);
+      // A relative --cwd resolves against the caller directory; this folder does not exist there.
       await expect(f.run(['start', '--cwd', 'relative-source', '--json'])).rejects.toMatchObject({
-        stderr: expect.stringContaining('absolute'),
+        stderr: expect.stringContaining('Not a Git repository'),
       });
     } finally {
       await rm(f.root, {recursive: true, force: true});
