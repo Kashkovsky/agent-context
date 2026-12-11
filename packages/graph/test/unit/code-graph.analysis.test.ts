@@ -213,7 +213,37 @@ describe('code graph analysis', () => {
         expect(ranked.warnings).toContainEqual(
           expect.stringContaining('highest fan-in (whole-snapshot rank) induced subgraph'),
         );
+        // The count budget, not input order or elapsed time, selects the sample, so a repeat gives the same hubs.
+        const repeated = yield* analyzeCodeGraph(
+          degreeRankedAnalysisStore([...symbols].reverse(), [...edges].reverse()),
+          options,
+        );
+        expect(projectStableResult(repeated)).toEqual(projectStableResult(ranked));
+        expect(ranked.warnings).not.toContainEqual(expect.stringContaining('elapsed-time budget ran out'));
       }),
+  );
+
+  it.effect('says when the elapsed-time budget, not a count budget, cut the topology', () =>
+    Effect.gen(function* () {
+      const symbols = Array.from({length: 6}, (_, index) => analysisSymbol(`node-${index}`, 'a', `a/${index}.ts`));
+      const edges = [analysisEdge('call', symbols[0], symbols[1])];
+      const base = pagedAnalysisStore(symbols, edges);
+      // Each symbol page uses more than the whole elapsed-time budget.
+      const slow: CodeGraphAnalysisStore = {
+        ...base,
+        loadSymbolPage: (...args) => TestClock.adjust(1_000).pipe(Effect.andThen(base.loadSymbolPage(...args))),
+      };
+
+      const result = yield* analyzeCodeGraph(slow, {
+        budget: {maxDurationMilliseconds: 100, pageSize: 2},
+        databasePath: '/analysis/graph.sqlite',
+        limits: {hubs: 5},
+        snapshot: analysisSnapshot(symbols, edges),
+      });
+
+      expect(result.coverage.nodesComplete).toBe(false);
+      expect(result.warnings).toContainEqual(expect.stringContaining('elapsed-time budget ran out'));
+    }),
   );
 
   it.effect('keeps documents, notices, and URLs out of hubs and surprising links', () =>

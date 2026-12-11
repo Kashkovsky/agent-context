@@ -393,13 +393,17 @@ export const analyzeCodeGraph = Effect.fn('codeGraph.analyze')(function* (
   // directories sort first. Its relationship scan then reads edges in edge-id
   // (content-hash) order, a uniform sample that favours no directory or name.
   // A snapshot without relationships ranks nothing and keeps the path prefix.
-  const rankedSymbols =
+  const rankable =
     needsTopology &&
     budget.maxNodes > 0 &&
     budget.maxNodes < options.snapshot.symbolCount &&
     typeof loadDegreeRankedSymbols === 'function' &&
-    typeof loadEdgeSamplePage === 'function' &&
-    !(yield* deadlineReached(topologyNodeDeadline))
+    typeof loadEdgeSamplePage === 'function';
+  // Set when the elapsed-time budget, not a count budget, stops any stage.
+  const rankDeadlineReached = rankable && (yield* deadlineReached(topologyNodeDeadline));
+  let elapsedTimeCut = symbolAggregateScan.timedOut || edgeAggregateScan.timedOut || rankDeadlineReached;
+  const rankedSymbols =
+    rankable && !rankDeadlineReached
       ? yield* loadDegreeRankedSymbols(options.databasePath, options.snapshot.id, budget.maxNodes)
       : [];
   if (rankedSymbols.length > 0) nodePageReads += 1;
@@ -425,6 +429,7 @@ export const analyzeCodeGraph = Effect.fn('codeGraph.analyze')(function* (
   // Symbols without fan-in are never ranked; the path prefix fills any budget the rank leaves.
   while (needsTopology && nodes.length < budget.maxNodes) {
     if (yield* deadlineReached(topologyNodeDeadline)) {
+      elapsedTimeCut = true;
       break;
     }
     const remaining = budget.maxNodes - nodes.length;
@@ -982,6 +987,11 @@ export const analyzeCodeGraph = Effect.fn('codeGraph.analyze')(function* (
   if (needsTopology && topologyEnabled && !edgeMetricsComplete) {
     warnings.push(
       'Community edge metrics, structural relationship groups, and surprising links reached their configured visit or elapsed-time budget.',
+    );
+  }
+  if (elapsedTimeCut || topologyScan.timedOut || metricScan.timedOut) {
+    warnings.push(
+      'The elapsed-time budget ran out before the count budget; this result is partial, and a later run of the same request can return different hubs, groups, and communities.',
     );
   }
   if (!confidenceFindingsComplete) {
