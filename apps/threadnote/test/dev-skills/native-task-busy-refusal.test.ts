@@ -208,9 +208,13 @@ describe('finish guidance and contention', () => {
           },
         },
       });
-      expect(refused.message).toContain('Phase one acceptance criteria');
-      expect(refused.message).toContain('"one works"');
       expect(refused.message).toContain('architectureVerification');
+      // The template cannot be submitted as it is.
+      const unfilled = yield* runNativeTaskAction(f.config, {command: 'finish', ...refused.next?.arguments}).pipe(
+        Effect.flip,
+      );
+      expect(unfilled).toMatchObject({code: 'invalid-request'});
+      expect(String(object(unfilled).message)).toContain('Replace the template placeholder');
     }).pipe(run),
   );
 

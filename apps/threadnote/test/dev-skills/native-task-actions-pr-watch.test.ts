@@ -6,7 +6,6 @@ import {Command} from 'effect/cli';
 import {SecureRandom} from 'effect/crypto';
 import {it as effectIt} from '@effect/vitest';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
-import {CodeGraphStore} from '@threadnote/graph/store';
 import {describe, expect, it} from 'vitest';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {decodeNativeTaskActionRef, encodeNativeTaskActionRef} from '@threadnote/workflow-automations/task';
@@ -3248,8 +3247,13 @@ describe('native task actions', () => {
         );
         expect(receiptCitesMergedWatchProof(undefined, stopped.envelope)).toBe(false);
         const executor = yield* CommandExecutor;
-        const finish = (overrides: object = {}, continuation: {prepareRef?: string; finishRef?: string} = {}) =>
-          runNativeTaskAction(f.config, {
+        // `unindexed` skips the fixture's graph index of the caller checkout before the action.
+        const finish = (
+          overrides: object = {},
+          continuation: {prepareRef?: string; finishRef?: string} = {},
+          unindexed = false,
+        ) =>
+          (unindexed ? runNativeTaskActionCore : runNativeTaskAction)(f.config, {
             command: 'finish',
             runId: 'native-run',
             callerCwd: f.repo,
@@ -3314,32 +3318,41 @@ describe('native task actions', () => {
         }
 
         yield* f.git(['checkout', '--detach', advancedHead]);
-        // No snapshot has the delivered source: the refusal is retryable, names the checkout, and repeats the request.
-        const store = yield* CodeGraphStore;
-        const unindexed = yield* finish().pipe(
-          Effect.provideService(
-            CodeGraphStore,
-            CodeGraphStore.of({
-              ...store,
-              effectiveSnapshotCitationEvidence: (...args) =>
-                store.effectiveSnapshotCitationEvidence(...args).pipe(
-                  Effect.map(evidence => ({
-                    ...evidence,
-                    filesByPaths: EffectArray.map(evidence.filesByPaths, ({path}) => ({path})),
-                  })),
-                ),
-            }),
-          ),
-          Effect.flip,
-        );
-        if (!Schema.is(WorkflowAutomationError)(unindexed)) throw new Error('Expected a workflow refusal.');
-        expect(unindexed).toMatchObject({
+        // No snapshot has the delivered source yet. HEAD is the delivered commit, so a background index of HEAD makes
+        // one: the refusal is retryable, names the checkout, and repeats the request.
+        const root = yield* f.fs.realPath(f.repo);
+        const refused = <A, E, R>(program: Effect.Effect<A, E, R>) =>
+          program.pipe(
+            Effect.flip,
+            Effect.filterOrElse(Schema.is(WorkflowAutomationError), () =>
+              Effect.die(new Error('Expected a workflow refusal.')),
+            ),
+          );
+        const busy = yield* refused(finish({}, {}, true));
+        expect(busy).toMatchObject({
           code: 'evidence-not-ready',
           retryable: true,
           next: {tool: 'workflow_task_finish', arguments: {runId: 'native-run', callerCwd: f.repo, proposal}},
         });
-        expect(unindexed.retryAfterMilliseconds).toBeLessThanOrEqual(60_000);
-        expect(unindexed.message).toContain(`The checkout ${yield* f.fs.realPath(f.repo)} has the delivery at HEAD`);
+        expect(busy.retryAfterMilliseconds).toBeLessThanOrEqual(60_000);
+        expect(busy.message).toContain(`The checkout ${root} has that source at HEAD ${advancedHead}`);
+        // A HEAD without the delivery is not indexed: the refusal names a separate detached worktree instead.
+        yield* f.git(['checkout', '--detach', base]);
+        const elsewhere = yield* refused(finish({}, {}, true));
+        expect(elsewhere).toMatchObject({code: 'job-capability'});
+        expect(elsewhere.retryable).toBeUndefined();
+        expect(elsewhere.message).toContain(`worktree add --detach "$tmp" ${advancedHead}`);
+        expect(yield* gitValue(['rev-parse', 'HEAD'])).toBe(base);
+        // Following it: a snapshot of the delivered commit in another worktree admits the closeout here.
+        const delivery = yield* f.fs.makeTempDirectoryScoped({prefix: 'threadnote-delivered-'});
+        yield* f.git(['worktree', 'add', '--detach', delivery, advancedHead]);
+        yield* (yield* CodeGraphIndexer).index({
+          cwd: delivery,
+          threadnoteHome: f.config.agentContextHome,
+          ensureVectors: false,
+        });
+        expect(object(yield* finish({}, {}, true))).toMatchObject({status: 'pending', stage: 'prepare'});
+        yield* f.git(['checkout', '--detach', advancedHead]);
         const closeout = object(yield* finish());
         expect(closeout).toMatchObject({status: 'pending', stage: 'prepare'});
         const stored = yield* readNativeWorkflowState(f.config, 'native-run');

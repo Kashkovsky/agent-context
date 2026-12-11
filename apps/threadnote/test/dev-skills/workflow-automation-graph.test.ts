@@ -433,7 +433,7 @@ describe('native workflow graph adapter', () => {
       const refused = yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
       expect(refused).toMatchObject({code: 'evidence-not-ready', retryable: true, retryAfterMilliseconds: 15_000});
       expect(refused.message).toContain('did not finish: it failed');
-      expect(refused.message).toContain('Run `threadnote graph index --no-vectors` from callerCwd first.');
+      expect(refused.message).toContain(`Run \`threadnote graph index --no-vectors\` in ${f.repo} first.`);
       expect(refused.message).not.toContain('runs for this checkout');
       expect(fixture.spawned).toHaveLength(1);
     }).pipe(provideNative),

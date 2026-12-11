@@ -57,7 +57,13 @@ const path = text(4096).check(
       : undefined,
   ),
 );
-const texts = (minimum = 0, maximum = 128) => Schema.Array(text()).check(Schema.isBetweenLength(minimum, maximum));
+/** Proposal text that is not a template placeholder such as `<evidence>`. */
+const notPlaceholder = Schema.makeFilter((value: string) =>
+  /^<[^>]+>$/u.test(EffectString.trim(value)) ? 'Replace the template placeholder with real content.' : undefined,
+);
+const filled = (maximum = 8192) => text(maximum).check(notPlaceholder);
+const filledTexts = (minimum = 0, maximum = 128) =>
+  Schema.Array(filled()).check(Schema.isBetweenLength(minimum, maximum));
 const mermaid = text().check(
   Schema.makeFilter(value =>
     isNativeMermaidDiagram(value) ? undefined : 'Use a supported raw Mermaid declaration without fences.',
@@ -85,32 +91,34 @@ export const NativeCloseoutWatchWorkSchema = Schema.Struct({
 });
 export const NativeCloseoutProposalSchema = Schema.Struct({
   architecture: Schema.Struct({
-    summary: text(),
-    components: texts(1),
-    contracts: texts(),
+    summary: filled(),
+    components: filledTexts(1),
+    contracts: filledTexts(),
     diagram: Schema.optionalKey(mermaid),
-    invariants: texts(),
-    unknowns: texts(),
-    deviations: texts(),
-    codeRefs: Schema.Array(path).check(Schema.isBetweenLength(1, 8)),
+    invariants: filledTexts(),
+    unknowns: filledTexts(),
+    deviations: filledTexts(),
+    codeRefs: Schema.Array(path.check(notPlaceholder)).check(Schema.isBetweenLength(1, 8)),
   }),
-  architectureVerification: text(),
+  architectureVerification: filled(),
   combinedChecks: Schema.Array(
-    Schema.Struct({command: text(4096), result: Schema.Literal('passed'), evidence: text()}),
+    Schema.Struct({command: filled(4096), result: Schema.Literal('passed'), evidence: filled()}),
   ).check(Schema.isBetweenLength(1, 64)),
   phaseEvidence: Schema.Array(
     Schema.Struct({
       id,
-      acceptance: Schema.Array(Schema.Struct({criterion: text(), evidence: text()})).check(
+      acceptance: Schema.Array(Schema.Struct({criterion: text(), evidence: filled()})).check(
         Schema.isBetweenLength(1, 128),
       ),
     }),
   ).check(Schema.isBetweenLength(1, 128)),
-  scenarios: Schema.Array(Schema.Struct({id, evidence: text()})).check(Schema.isMaxLength(256)),
-  behaviorVerification: Schema.optionalKey(text()),
+  scenarios: Schema.Array(Schema.Struct({id, evidence: filled()})).check(Schema.isMaxLength(256)),
+  behaviorVerification: Schema.optionalKey(filled()),
   watchWork: Schema.optionalKey(Schema.Array(NativeCloseoutWatchWorkSchema).check(Schema.isMaxLength(128))),
   watchWorkIncomplete: Schema.optionalKey(Schema.Literal(true)),
-  decisions: Schema.Array(Schema.Struct({id, implemented: text(), rationale: text()})).check(Schema.isMaxLength(64)),
+  decisions: Schema.Array(Schema.Struct({id, implemented: filled(), rationale: filled()})).check(
+    Schema.isMaxLength(64),
+  ),
 });
 export type NativeCloseoutProposal = typeof NativeCloseoutProposalSchema.Type;
 export function decodeNativeCloseoutProposal(value: unknown): NativeCloseoutProposal {

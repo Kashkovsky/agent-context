@@ -8,19 +8,21 @@ import {captureNativeCycleSource} from './cycle_git.js';
 
 type CloseoutSource = {readonly repo: string; readonly head: string; readonly tree: string};
 
-/** The verified head of the merged last phase of a PR cycle, or undefined when closeout follows the live checkout. */
-export const nativeCloseoutDeliveredHead = (cycle: NativeCycleState): string | undefined => {
+/**
+ * The verified head of the merged last phase of a PR cycle and the merge commit that delivered it, such as a squash
+ * merge, when recorded; undefined when closeout follows the live checkout.
+ */
+export const nativeCloseoutDelivery = (cycle: NativeCycleState) => {
   if (cycle.plan.delivery !== 'pr') return undefined;
   const receipt = cycle.phases[cycle.plan.phases.at(-1)?.id ?? '']?.delivery;
-  return receipt?.pr?.state === 'merged' ? (receipt.mergedSource?.headSha ?? receipt.headSha) : undefined;
+  return receipt?.pr?.state === 'merged'
+    ? {head: receipt.mergedSource?.headSha ?? receipt.headSha, mergeCommit: receipt.mergedSource?.mergeCommit}
+    : undefined;
 };
 
-/** The merge commit, such as a squash merge, that delivered the merged last phase of a PR cycle, when it is recorded. */
-export const nativeCloseoutDeliveredMergeCommit = (cycle: NativeCycleState): string | undefined => {
-  if (cycle.plan.delivery !== 'pr') return undefined;
-  const receipt = cycle.phases[cycle.plan.phases.at(-1)?.id ?? '']?.delivery;
-  return receipt?.pr?.state === 'merged' ? receipt.mergedSource?.mergeCommit : undefined;
-};
+/** The verified head of the merged last phase of a PR cycle, or undefined when closeout follows the live checkout. */
+export const nativeCloseoutDeliveredHead = (cycle: NativeCycleState): string | undefined =>
+  nativeCloseoutDelivery(cycle)?.head;
 
 /** True when the merged-source check of this cycle accepts the source. */
 export const nativeCloseoutAcceptsSource = (cycle: NativeCycleState) => (source: CloseoutSource) =>

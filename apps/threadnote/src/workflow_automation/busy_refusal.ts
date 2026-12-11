@@ -14,7 +14,8 @@ export const busyRefusalCodes: ReadonlySet<string> = new Set([
   'memory-busy',
   'state-busy',
 ]);
-const defaultBusyRetryMilliseconds = 5_000;
+/** The wait of a busy refusal that names none, and after a contention-blocked job resumed by itself. */
+export const defaultBusyRetryMilliseconds = 5_000;
 /** One retry never waits longer than this; the caller polls again if the blocker remains. */
 export const busyRetryCapMilliseconds = 60_000;
 
@@ -28,8 +29,6 @@ export const contentionBlockedJob = (job: unknown) =>
   job.stopRequested !== true &&
   typeof job.code === 'string' &&
   busyRefusalCodes.has(job.code);
-/** The wait after a contention-blocked job resumed by itself. */
-export const contentionResumeMilliseconds = defaultBusyRetryMilliseconds;
 
 const repeatsRequest = 'After retryAfterMilliseconds, call next; it repeats this request.';
 const placeholderHints = [

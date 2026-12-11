@@ -4,6 +4,7 @@ import {
   type NativeCloseoutProposal,
 } from '@threadnote/workflow-automations/closeout';
 import {nextNativeCycle} from '@threadnote/workflow-automations/cycle';
+import {nativeNext} from '@threadnote/workflow-automations/gates';
 import {decodeNativeTaskActionRef, encodeNativeTaskActionRef} from '@threadnote/workflow-automations/task';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {Effect, Array as EffectArray, Option, Predicate, Schema} from 'effect';
@@ -16,7 +17,7 @@ import {
   busyRefusalCodes,
   busyTaskRefusal,
   contentionBlockedJob,
-  contentionResumeMilliseconds,
+  defaultBusyRetryMilliseconds,
   finishRetryNext,
 } from './busy_refusal.js';
 import {readNativeCloseoutJournal} from './closeout_store.js';
@@ -198,20 +199,26 @@ const collectCloseoutWatchWork = (config: RuntimeConfig, runId: string, state: N
 
 type CloseoutValidationInput = typeof closeoutValidationInputSchema.Type;
 const evidencePlaceholder = '<evidence>';
-const idList = (items: readonly {readonly id: string}[]) =>
-  EffectArray.join(
-    EffectArray.map(items, item => item.id),
-    ', ',
-  ) || 'none';
+const proposalFields =
+  'architecture (summary, components, contracts, invariants, unknowns, deviations, codeRefs), architectureVerification, combinedChecks, phaseEvidence, scenarios, decisions';
 /**
- * A finish without a proposal names the proposal fields and each phase's exact acceptance criteria. Its next carries a
- * proposal template with the pinned ids and criteria; the agent replaces every <...> value before it calls next.
+ * A finish without a proposal names the proposal fields. When the pinned phases are readable, its next carries a
+ * proposal template with the pinned ids and exact acceptance criteria; the proposal schema refuses every <...>
+ * placeholder, so the template cannot be submitted as it is. Otherwise next opens the task view.
  */
 const missingProposalRefusal = (
   request: Extract<NativeTaskActionRequest, {command: 'finish'}>,
   specified: boolean,
   input: CloseoutValidationInput | undefined,
 ) => {
+  const scope = {runId: request.runId, callerCwd: request.callerCwd};
+  const fields = `The proposal has the fields ${proposalFields}${specified ? ', behaviorVerification' : ''}.`;
+  if (!input?.phases.length)
+    return WorkflowAutomationError.make({
+      code: 'invalid-request',
+      message: `workflow_task_finish needs the semantic closeout proposal, or its exact prepareRef or finishRef. ${fields} The pinned phases could not be read; next opens the task view.`,
+      next: nativeNext.view(scope),
+    });
   const template = {
     architecture: {
       summary: '<summary>',
@@ -224,41 +231,22 @@ const missingProposalRefusal = (
     },
     architectureVerification: '<how the architecture was verified>',
     combinedChecks: [{command: '<command>', result: 'passed', evidence: evidencePlaceholder}],
-    phaseEvidence: EffectArray.map(input?.phases ?? [], phase => ({
+    phaseEvidence: EffectArray.map(input.phases, phase => ({
       id: phase.id,
       acceptance: EffectArray.map(phase.acceptanceCriteria, criterion => ({criterion, evidence: evidencePlaceholder})),
     })),
-    scenarios: EffectArray.map(input?.scenarios ?? [], scenario => ({id: scenario.id, evidence: evidencePlaceholder})),
-    decisions: EffectArray.map(input?.decisions ?? [], decision => ({
+    scenarios: EffectArray.map(input.scenarios, scenario => ({id: scenario.id, evidence: evidencePlaceholder})),
+    decisions: EffectArray.map(input.decisions, decision => ({
       id: decision.id,
       implemented: '<what was implemented>',
       rationale: '<rationale>',
     })),
     ...(specified ? {behaviorVerification: '<how the specified behavior was verified>'} : {}),
   };
-  const criteria = EffectArray.map(
-    input?.phases ?? [],
-    phase =>
-      `Phase ${phase.id} acceptance criteria, each copied exactly with its evidence: ${EffectArray.join(
-        EffectArray.map(phase.acceptanceCriteria, criterion => JSON.stringify(criterion)),
-        '; ',
-      )}.`,
-  );
   return WorkflowAutomationError.make({
     code: 'invalid-request',
-    message: EffectArray.join(
-      [
-        'workflow_task_finish needs the semantic closeout proposal, or its exact prepareRef or finishRef.',
-        `The proposal has the fields architecture (summary, components, contracts, invariants, unknowns, deviations, codeRefs), architectureVerification, combinedChecks, phaseEvidence, scenarios, decisions${specified ? ', behaviorVerification' : ''}.`,
-        ...criteria,
-        input === undefined
-          ? 'The pinned phases, decisions and scenarios could not be read; take them from the task view.'
-          : `Scenario ids: ${idList(input.scenarios)}. Decision ids: ${idList(input.decisions)}.`,
-        'next.arguments.proposal is a template: replace every <...> value with real evidence, then call next. In next.cli, replace <proposal> with the completed proposal JSON, quoted for the shell.',
-      ],
-      ' ',
-    ),
-    next: finishRetryNext({runId: request.runId, callerCwd: request.callerCwd, proposal: template}),
+    message: `workflow_task_finish needs the semantic closeout proposal, or its exact prepareRef or finishRef. ${fields} next.arguments.proposal is a template with the pinned phase ids, their exact acceptance criteria, and the scenario and decision ids: replace every <...> value with real evidence, then call next. In next.cli, replace <proposal> with the completed proposal JSON, quoted for the shell.`,
+    next: finishRetryNext({...scope, proposal: template}),
   });
 };
 
@@ -526,13 +514,14 @@ export const runNativeTaskFinish = (
     const afterContention = <
       A extends {readonly status: string; readonly prepareRef?: string; readonly finishRef?: string},
     >(
+      job: unknown,
       pending: A,
     ) =>
-      pending.status !== 'pending'
+      pending.status !== 'pending' || !contentionBlockedJob(job)
         ? pending
         : {
             ...pending,
-            retryAfterMilliseconds: contentionResumeMilliseconds,
+            retryAfterMilliseconds: defaultBusyRetryMilliseconds,
             next: finishRetryNext({
               runId: request.runId,
               callerCwd: request.callerCwd,
@@ -627,7 +616,7 @@ export const runNativeTaskFinish = (
             request.finishRef,
             request.resume === true || contended,
           );
-          if (continued) return contended ? afterContention(continued) : continued;
+          if (continued) return afterContention(result, continued);
           if (!request.resume && !contended)
             return {status: 'blocked', stage: 'finish', finishRef: request.finishRef, job: taskJobSummary(result)};
           const resumed = yield* inCheckout(jobRequest('resume', ref.jobId), checkout);
@@ -637,7 +626,7 @@ export const runNativeTaskFinish = (
             finishRef: request.finishRef,
             job: taskJobSummary(resumed),
           };
-          return contended ? afterContention(pending) : pending;
+          return afterContention(result, pending);
         }
         if (status === 'accepted' || status === 'running') {
           if (!request.resume)
@@ -705,7 +694,7 @@ export const runNativeTaskFinish = (
             prepareRef: request.prepareRef,
             job: taskJobSummary(resumed),
           };
-          return contended ? afterContention(pending) : pending;
+          return afterContention(result, pending);
         }
         if (status === 'accepted' || status === 'running') {
           if (!request.resume)
@@ -805,11 +794,11 @@ export const runNativeTaskFinish = (
               finishRef,
               request.resume === true || contended,
             );
-            if (continued) return contended ? afterContention(continued) : continued;
+            if (continued) return afterContention(admittedFinish.success, continued);
             if (request.resume || contended) {
               const resumed = yield* inCheckout(jobRequest('resume', admittedFinishJobId), checkout);
               const pending = {status: 'pending', stage: 'finish', finishRef, job: taskJobSummary(resumed)};
-              return contended ? afterContention(pending) : pending;
+              return afterContention(admittedFinish.success, pending);
             }
             return {status: 'blocked', stage: 'finish', finishRef, job: taskJobSummary(admittedFinish.success)};
           }
