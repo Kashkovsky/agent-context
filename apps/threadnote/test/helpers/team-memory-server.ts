@@ -327,10 +327,40 @@ export const gitIdentity = (cwd: string) =>
     gitIn(cwd, 'config', 'user.name', 'Writer'),
   );
 
+/** The image Git config of the team memory server (`deploy/team-memory/gitconfig`) with the build's App values filled. */
+export const renderImageGitConfig = Effect.fnUntraced(function* (appSlug = 'team-memory', appId = '1234') {
+  const fs = yield* FileSystem.FileSystem;
+  const template = yield* fs.readFileString('deploy/team-memory/gitconfig');
+  return EffectString.replaceAll('<APP_ID>', appId)(EffectString.replaceAll('<APP_SLUG>', appSlug)(template));
+});
+
+/** Points `GIT_CONFIG_GLOBAL` at `value` (or unsets it) and returns the previous value. */
+function swapGlobalGitConfig(value: string | undefined): string | undefined {
+  const previous = process.env.GIT_CONFIG_GLOBAL;
+  if (value === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+  else process.env.GIT_CONFIG_GLOBAL = value;
+  return previous;
+}
+
+/**
+ * Gives the Git commands of the server's own clones the image identity for the scope, as production does through
+ * /etc/gitconfig. CI runners have no global Git identity, so a server commit would fail there without it.
+ */
+export const useServerGitIdentity = Effect.fnUntraced(function* (root: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const config = path.join(root, 'server-gitconfig');
+  yield* fs.writeFileString(config, yield* renderImageGitConfig());
+  yield* Effect.acquireRelease(Effect.sync(() => swapGlobalGitConfig(config)), previous =>
+    Effect.sync(() => void swapGlobalGitConfig(previous)),
+  );
+});
+
 /** A local bare remote on branch `main` with one memory file `durable/projects/mobile-app/release-train.md`. */
 export const makeBareShareRemote = Effect.fnUntraced(function* (root: string, name: string, memory: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  yield* useServerGitIdentity(root);
   const bare = path.join(root, 'remote', `${name}.git`);
   yield* fs.makeDirectory(bare, {recursive: true});
   yield* gitIn(bare, 'init', '--bare', '-b', 'main');

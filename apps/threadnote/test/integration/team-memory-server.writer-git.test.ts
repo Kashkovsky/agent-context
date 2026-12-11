@@ -38,7 +38,7 @@ import {
 } from '@threadnote/threadnote/team_memory_server/write_pipeline';
 import {runCommand} from '@threadnote/threadnote/utils';
 import {provideTestLayer} from '../helpers/effect-layer.js';
-import {makeTeamMemoryFixture} from '../helpers/team-memory-server.js';
+import {makeTeamMemoryFixture, renderImageGitConfig} from '../helpers/team-memory-server.js';
 
 const USER = 'writer-git-user';
 const SHARE = 'docs';
@@ -1003,18 +1003,7 @@ describe('team memory writer over a local bare Git remote', () => {
         // The writer clone gets the image config instead of its own identity, with the App values that the image
         // build substitutes.
         const imageConfig = path.join(fixture.root, 'image-gitconfig');
-        yield* fs.writeFileString(
-          imageConfig,
-          EffectString.replaceAll(
-            '<APP_ID>',
-            '1234',
-          )(
-            EffectString.replaceAll(
-              '<APP_SLUG>',
-              'team-memory',
-            )(yield* fs.readFileString('deploy/team-memory/gitconfig')),
-          ),
-        );
+        yield* fs.writeFileString(imageConfig, yield* renderImageGitConfig());
         yield* git(fixture.worktree, 'config', '--unset', 'user.name');
         yield* git(fixture.worktree, 'config', '--unset', 'user.email');
         yield* git(fixture.worktree, 'config', 'include.path', imageConfig);
