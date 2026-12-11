@@ -635,6 +635,13 @@ describe('MCP code graph indexing progress', () => {
     expect(codeGraphResultWithRefreshContinuity(result, undefined).warnings[0]).toContain(
       "`threadnote graph index --project 'web app'`",
     );
+    // A long project name still keeps the whole command inside the bounded MCP warning.
+    const longProject = Effect2.pipe('feature-', EffectString.repeat(8));
+    const long = codeGraphResultWithRefreshContinuity(
+      {...result, projectCoverage: {...coverage, project: longProject}},
+      undefined,
+    );
+    expect(long.warnings[0]).toContain(`\`threadnote graph index --project ${longProject}\``);
   });
 
   it('labels stale ready evidence with bounded background-discovery guidance', () => {
@@ -642,7 +649,7 @@ describe('MCP code graph indexing progress', () => {
     const continued = codeGraphResultWithRefreshContinuity(result, undefined);
 
     expect(continued.warnings).toEqual([
-      'Serving the existing stale ready snapshot while background refresh discovery is pending; continue bounded discovery and use `path` or `impact` when current graph evidence is required, or run `threadnote graph index` to refresh it.',
+      'Serving the existing stale ready snapshot; run `threadnote graph index` to refresh it. Background refresh discovery is pending: continue bounded discovery and use `path` or `impact` when current graph evidence is required.',
     ]);
   });
 

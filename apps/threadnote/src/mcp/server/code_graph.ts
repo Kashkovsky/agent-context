@@ -1615,7 +1615,8 @@ export function codeGraphRefreshContinuityWarning(
             ? 'Serving the existing stale ready snapshot while refresh continues in the background.'
             : refreshStatus?.state === 'indexing'
               ? 'Serving the existing stale ready snapshot while code graph refresh continues in the background.'
-              : `Serving the existing stale ready snapshot${stale?.reason === undefined ? '' : ` (${stale.reason})`} while background refresh discovery is pending; continue bounded discovery and use \`path\` or \`impact\` when current graph evidence is required, or run \`${codeGraphIndexCommand(stale?.project)}\` to refresh it.`;
+              : // The command comes before the long tail, so the 320-character bound cuts the tail first.
+                `Serving the existing stale ready snapshot${stale?.reason === undefined ? '' : ` (${stale.reason})`}; run \`${codeGraphIndexCommand(stale?.project)}\` to refresh it. Background refresh discovery is pending: continue bounded discovery and use \`path\` or \`impact\` when current graph evidence is required.`;
   return compactMcpText(warning, 320);
 }
 
