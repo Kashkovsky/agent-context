@@ -870,7 +870,7 @@ export function registerCodeGraphTool(
               'graph.query.execute',
               'query-serialization',
               Effect.sync(() =>
-                codeGraphRefreshResult(operation, retryStatus, undefined, firstSummary.readySnapshot !== undefined),
+                codeGraphRefreshResult(operation, retryStatus, undefined, secondSummary.readySnapshot !== undefined),
               ),
             );
           }
