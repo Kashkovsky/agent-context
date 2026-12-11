@@ -17,6 +17,7 @@ import {
   taskNodeStatement,
 } from '../store/query/core.js';
 import {edgeFromRow, symbolFromRow} from '../store/rows.js';
+import {isStableCodeGraphNodeId} from './selector.js';
 import type {EdgeRow, SymbolRow} from '../store/internal_models.js';
 import type {CodeGraphEdge, CodeGraphQueryNode, CodeGraphQueryResult} from '../types.js';
 
@@ -568,7 +569,7 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
         gaps.add(`task-${origin}-posting-cap-reached`);
       origins[origin] = rankTaskPostings(postings, origin, input);
     }
-    const requestedNamed = EffectArray.filter(input.namedSeedIds ?? [], id => ID.test(id)).slice(
+    const requestedNamed = EffectArray.filter(input.namedSeedIds ?? [], isStableCodeGraphNodeId).slice(
       0,
       Math.ceil(seedLimit / 2),
     );
