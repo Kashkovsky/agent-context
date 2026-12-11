@@ -219,6 +219,33 @@ describe('team memory reader', () => {
   );
 
   effectIt.live(
+    'a first snapshot behind the overlay of a reader that started without one only fills stale bodies',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-reader-first-'});
+        const objectStore = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
+        yield* putRecord(objectStore, 1, 'release-train', memory('release-train', 'Trains leave on Monday.'));
+        yield* putRecord(objectStore, 2, 'release-train', undefined, 'remote');
+        yield* putRecord(objectStore, 3, 'cache-policy', memory('cache-policy', 'Caches expire after a day.'));
+        const {content, reader} = yield* makeReader(root, 'reader', objectStore);
+        yield* reader.start;
+        expect(reader.sequences()).toEqual({overlaySequence: 3, snapshotSequence: 0});
+        expect(reader.staleUris()).toEqual([durable('release-train').uri]);
+
+        // The writer publishes its first snapshot at sequence 2, behind the overlay.
+        yield* putSnapshot(objectStore, 2, {'release-train': memory('release-train', 'Trains leave on Friday.')});
+        expect(yield* reader.checkSnapshot).toBe(true);
+        expect(reader.sequences()).toEqual({overlaySequence: 3, snapshotSequence: 2});
+        expect(reader.staleUris()).toEqual([]);
+        expect(yield* content('release-train')).toContain('Friday');
+        expect(yield* content('cache-policy')).toContain('after a day');
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    120_000,
+  );
+
+  effectIt.live(
     'an interrupted snapshot download keeps the old set and downloads only the changed parts',
     () =>
       Effect.gen(function* () {

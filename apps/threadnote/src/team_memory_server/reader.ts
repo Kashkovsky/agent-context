@@ -114,6 +114,12 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
   const cached = new Set<string>();
   /** The store changes of the step in the lock, for its index update. */
   let changed: string[] = [];
+  /**
+   * The lowest sequence that the step in the lock changed at or below the visible one: a snapshot that fills stale
+   * bodies changes memories of older sequences. The index update registers from it, so a recall of such a sequence
+   * waits for the update.
+   */
+  let filledFrom: number | undefined;
   const consistency = makeTeamMemoryReadConsistency(() => state.visible);
   const lock = yield* Semaphore.make(1);
   /** Completes when a step in the lock ends, and is then replaced: a caller that waits for a sequence checks again. */
@@ -153,17 +159,17 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
       Effect.uninterruptible(
         Effect.gen(function* () {
           changed = [];
+          filledFrom = undefined;
           const result = yield* Effect.exit(step);
           const uris = EffectArray.dedupe(changed);
+          const from = Math.min(filledFrom ?? Number.POSITIVE_INFINITY, state.visible + 1);
           changed = [];
+          filledFrom = undefined;
           const update =
             uris.length === 0
               ? undefined
               : yield* Effect.forkIn(
-                  consistency.register(
-                    state.overlay,
-                    state.visible + 1,
-                  )(refreshIndexes(uris).pipe(Effect.provideContext(services))),
+                  consistency.register(state.overlay, from)(refreshIndexes(uris).pipe(Effect.provideContext(services))),
                   scope,
                 );
           state.visible = state.overlay;
@@ -305,7 +311,9 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
       const parts = yield* download(manifest, first);
       const entries = yield* snapshotEntries(parts);
       if (first) yield* installIndexes(parts);
-      if (first || manifest.sequence > state.overlay) {
+      // A reader that started without a snapshot and followed the feed has an overlay ahead of 0; a first snapshot
+      // behind it must not move the store back.
+      if (manifest.sequence > state.overlay || (first && state.overlay === 0)) {
         yield* replaceStore(entries);
         stale.clear();
         state.overlay = manifest.sequence;
@@ -315,6 +323,7 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
           if (sequence > manifest.sequence) continue;
           yield* writeStore(uri, entries.get(uri));
           stale.delete(uri);
+          filledFrom = Math.min(filledFrom ?? sequence, sequence);
         }
       }
       state.snapshot = manifest.sequence;
@@ -371,16 +380,15 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
     yield* foldChangeFeedAfter(options.objectStore, state.overlay, applyRecord);
   });
 
-  const followCounted = (counted: boolean) =>
-    lockedIndexed(followLocked).pipe(
-      Effect.tapError(() => (counted ? (options.metrics?.readerFollowFailure ?? Effect.void) : Effect.void)),
-      catchLogged(
-        'Team memory reader: following the change feed failed; the reader serves an older sequence.',
-        undefined,
-      ),
-    );
+  const followOnce = lockedIndexed(followLocked);
+  const followFailed = catchLogged(
+    'Team memory reader: following the change feed failed; the reader serves an older sequence.',
+    undefined,
+  );
+  /** One follow of the wait poll; its failures do not count: the background loop counts them. */
+  const followUncounted = followFailed(followOnce);
   /** One follow of the background loop; its failures count in `threadnote_reader_follow_failures_total`. */
-  const follow = followCounted(true);
+  const follow = followFailed(Effect.tapError(followOnce, () => options.metrics?.readerFollowFailure ?? Effect.void));
   const checkSnapshot = Effect.map(
     lockedIndexed(adoptNewest).pipe(catchLogged('Team memory reader: the snapshot check failed.', 'kept' as const)),
     result => result === 'adopted',
@@ -429,7 +437,7 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
    */
   const poll = Effect.gen(function* () {
     while (waits.waiting > 0) {
-      yield* followCounted(false);
+      yield* followUncounted;
       yield* Effect.sleep(READER_WAIT_POLL_MILLISECONDS);
     }
     waits.polling = false;

@@ -62,19 +62,25 @@ export interface TeamMemoryForwardedResponse {
   readonly body: string;
 }
 
-/** The writer can have received a forwarded call that it did not answer: a timeout, or a failure of the answer stream. */
+/**
+ * The writer can have received a forwarded call that it did not answer: a timeout, a connection that failed after the
+ * reader sent the request, a failure of the answer stream, or a gateway answer (`502`, `503`, `504`) that does not
+ * tell whether the writer ran the call.
+ */
 export const TEAM_MEMORY_WRITER_ANSWER_LOST = 'answer-lost' as const;
 
+/**
+ * The outcome of a forwarded call: the writer answer, `TEAM_MEMORY_WRITER_ANSWER_LOST` when the writer can have run the
+ * call, or `undefined` when the request clearly did not reach the writer.
+ */
+export type TeamMemoryForwardOutcome = TeamMemoryForwardedResponse | typeof TEAM_MEMORY_WRITER_ANSWER_LOST | undefined;
+
 export interface TeamMemoryForwarder {
-  /**
-   * Sends one stateless MCP request to the writer with the allowed caller headers, the bearer token included.
-   * `undefined` when the request did not reach the writer, or the writer answers that it is not available (`502`,
-   * `503`, `504`); `TEAM_MEMORY_WRITER_ANSWER_LOST` when the writer can have run the call.
-   */
+  /** Sends one stateless MCP request to the writer with the allowed caller headers, the bearer token included. */
   readonly forward: (request: {
     readonly headers: Readonly<Record<string, string | undefined>>;
     readonly body: string;
-  }) => Effect.Effect<TeamMemoryForwardedResponse | typeof TEAM_MEMORY_WRITER_ANSWER_LOST | undefined>;
+  }) => Effect.Effect<TeamMemoryForwardOutcome>;
 }
 
 class ForwardedResponseTooLarge {
@@ -84,6 +90,32 @@ class ForwardedResponseTooLarge {
 class WriterNotReached {
   readonly _tag = 'WriterNotReached';
 }
+
+/** The connection failures that occur before the request is sent: a refused connection, or a host that DNS or the network does not find. */
+const NOT_SENT_CODES: ReadonlySet<string> = new Set([
+  'ConnectionRefused',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'FailedToOpenSocket',
+]);
+
+/**
+ * True when an HTTP client error shows that the request was not sent: a request that does not encode or has an
+ * invalid URL, or a connection failure in `NOT_SENT_CODES` in its cause chain. Any other failure, a connection reset
+ * included, can come after the writer received the request.
+ */
+const notSent = (error: unknown) => {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && Predicate.isObject(current); depth += 1) {
+    if (current._tag === 'InvalidUrlError' || current._tag === 'EncodeError') return true;
+    if (typeof current.code === 'string' && NOT_SENT_CODES.has(current.code)) return true;
+    current = 'reason' in current && Predicate.isObject(current.reason) ? current.reason : current.cause;
+  }
+  return false;
+};
 
 const tooLargeResponse: TeamMemoryForwardedResponse = {
   body: JSON.stringify({
@@ -115,7 +147,7 @@ export const makeTeamMemoryForwarder = (writerUrl: string, timeoutMilliseconds: 
             HttpClientRequest.setHeaders(headers),
             HttpClientRequest.bodyText(request.body, headers['content-type'] ?? 'application/json'),
           ),
-        ).pipe(Effect.mapError(() => new WriterNotReached()));
+        ).pipe(Effect.mapError(error => (notSent(error) ? new WriterNotReached() : error)));
         if (Number(response.headers['content-length'] ?? 0) > MAX_FORWARDED_RESPONSE_BYTES)
           return yield* Effect.fail(new ForwardedResponseTooLarge());
         const chunks: Uint8Array[] = [];
@@ -132,8 +164,11 @@ export const makeTeamMemoryForwarder = (writerUrl: string, timeoutMilliseconds: 
         Effect.timeout(Duration.millis(timeoutMilliseconds)),
         // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Each forwarded call is a self-contained request to the writer; the forwarder owns its HTTP client.
         Effect.provide(FetchHttpClient.layer),
-        Effect.map((response): TeamMemoryForwardedResponse | typeof TEAM_MEMORY_WRITER_ANSWER_LOST | undefined =>
-          response.status === 502 || response.status === 503 || response.status === 504 ? undefined : response,
+        // A gateway answer does not tell whether the writer ran the call.
+        Effect.map((response): TeamMemoryForwardOutcome =>
+          response.status === 502 || response.status === 503 || response.status === 504
+            ? TEAM_MEMORY_WRITER_ANSWER_LOST
+            : response,
         ),
         Effect.catchIf(
           (error): error is ForwardedResponseTooLarge => error instanceof ForwardedResponseTooLarge,
@@ -170,19 +205,34 @@ export const teamMemoryWriterUnavailableResult = (): CallToolResult => ({
 });
 
 /**
- * The result of a write that the writer can have received but did not answer. Same-content writes are idempotent, so
- * the same call is safe again.
+ * The result of a call that the writer can have received but did not answer. A write may have been written; same-content
+ * writes are idempotent, so the same call is safe again. `memory_write_status` only reads, so nothing changed.
  */
-const teamMemoryWriterAnswerLostResult = (): CallToolResult => ({
+const teamMemoryWriterAnswerLostResult = (name: string): CallToolResult => ({
   content: [
     {
       type: 'text',
-      text: 'The team memory writer did not answer in time, but it can have received the call. The write may have been written; check memory_write_status before you send it again. The same call is safe to send again.',
+      text:
+        name === 'remember_context'
+          ? 'The team memory writer did not answer, but it can have received the call. The write may have been written; check memory_write_status before you send it again. The same call is safe to send again.'
+          : 'The team memory writer did not answer the call. This call only reads, so nothing changed. It is safe to send the same call again.',
     },
   ],
   isError: true,
-  structuredContent: {failureCode: 'writer-answer-lost', retrySafe: true},
+  structuredContent: {
+    failureCode: 'writer-answer-lost',
+    retryAfterMs: TEAM_MEMORY_WRITER_UNAVAILABLE_RETRY_AFTER_MILLISECONDS,
+    retryAfterSeconds: TEAM_MEMORY_WRITER_UNAVAILABLE_RETRY_AFTER_MILLISECONDS / 1000,
+    retrySafe: true,
+    state: 'unknown',
+  },
 });
+
+/** The tool result of a writer call that got no writer answer. */
+const writerFailureResult = (name: string, outcome: typeof TEAM_MEMORY_WRITER_ANSWER_LOST | undefined) =>
+  outcome === TEAM_MEMORY_WRITER_ANSWER_LOST
+    ? teamMemoryWriterAnswerLostResult(name)
+    : teamMemoryWriterUnavailableResult();
 
 /** The JSON-RPC payload of a JSON or a single-event SSE body; `undefined` when it does not parse. */
 const parseJsonRpc = (body: string): Readonly<Record<string, unknown>> | undefined => {
@@ -295,8 +345,9 @@ const staleListedUris = (
 /**
  * The phase 2 routing of one stateless MCP call on a reader:
  *
- * - `remember_context` and `memory_write_status` go to the writer. While the writer is down they get `busy` with a
- *   retry hint, and nothing is written.
+ * - `remember_context` and `memory_write_status` go to the writer. When the request clearly did not reach the writer
+ *   they get `busy` with a retry hint, and nothing is written. When the writer can have received it, they get
+ *   `writer-answer-lost`: a write may have been written.
  * - A read with `minSequence` waits a short time for the overlay to reach it, then goes to the writer. A read of a URI
  *   whose newest change came without its body goes to the writer too.
  * - Every other read is served from the reader copy, with its snapshot and overlay sequences. A recall or a list
@@ -320,14 +371,7 @@ export const makeTeamMemoryReaderRoute = (options: TeamMemoryReaderRouteOptions)
         const forwarded = yield* options.forwarder.forward(request);
         if (forwarded !== undefined && forwarded !== TEAM_MEMORY_WRITER_ANSWER_LOST)
           return forwardedResponse(forwarded);
-        return jsonRpcResponse({
-          id: payload?.id ?? null,
-          jsonrpc: '2.0',
-          result:
-            forwarded === TEAM_MEMORY_WRITER_ANSWER_LOST
-              ? teamMemoryWriterAnswerLostResult()
-              : teamMemoryWriterUnavailableResult(),
-        });
+        return jsonRpcResponse({id: payload?.id ?? null, jsonrpc: '2.0', result: writerFailureResult(name, forwarded)});
       }
       if (!READ_TOOLS.has(name)) return yield* local;
       const input = Predicate.isObject(params?.arguments) ? params.arguments : {};
@@ -351,7 +395,7 @@ export const makeTeamMemoryReaderRoute = (options: TeamMemoryReaderRouteOptions)
       if (!behind && staleUris.length === 0)
         return yield* annotateLocal(local, result => withSequences(result, options.reader.sequences()));
       const forwarded = yield* options.forwarder.forward(request);
-      // A read changes nothing on the writer, so a lost answer is served like a writer that is down.
+      // A read changes nothing on the writer, so a lost answer is served like a writer that is down, from the reader copy.
       if (forwarded !== undefined && forwarded !== TEAM_MEMORY_WRITER_ANSWER_LOST) return forwardedResponse(forwarded);
       return yield* annotateLocal(local, result => {
         const sequences = options.reader.sequences();

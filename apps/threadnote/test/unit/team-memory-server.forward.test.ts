@@ -1,6 +1,7 @@
 import {it as effectIt} from '@effect/vitest';
 import {Effect, Exit, Path, Predicate} from 'effect';
 import * as HttpServerResponse from 'effect/http/HttpServerResponse';
+import {createServer, type Server} from 'node:net';
 import {describe, expect} from 'vitest';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {parseTeamMemoryServerConfig} from '@threadnote/threadnote/team_memory_server/config';
@@ -136,7 +137,15 @@ describe('team memory reader route', () => {
       expect(lost.isError).toBe(true);
       expect(text(lost)).toContain('memory_write_status');
       expect(text(lost)).not.toContain('Nothing was written');
-      expect(fields(lost.structuredContent)).toMatchObject({failureCode: 'writer-answer-lost', retrySafe: true});
+      expect(fields(lost.structuredContent)).toMatchObject({
+        failureCode: 'writer-answer-lost',
+        retrySafe: true,
+        state: 'unknown',
+      });
+      // A status check only reads, so a lost answer does not say that something may have been written.
+      const status = yield* makeRoute({writer: TEAM_MEMORY_WRITER_ANSWER_LOST}).call('memory_write_status', {});
+      expect(text(status)).toContain('nothing changed');
+      expect(text(status)).not.toContain('may have been written');
     }),
   );
 
@@ -154,6 +163,26 @@ describe('team memory reader route', () => {
       const port = closed.port;
       yield* Effect.promise(() => closed.stop(true));
       expect(yield* makeTeamMemoryForwarder(`http://127.0.0.1:${port}`, 5000).forward(request)).toBeUndefined();
+      // A connection reset after the request was sent, and a gateway answer, can follow a write that ran.
+      const reset = yield* Effect.acquireRelease(
+        Effect.callback<Server>(resume => {
+          const server = createServer(socket => socket.on('data', () => socket.resetAndDestroy()));
+          server.listen(0, '127.0.0.1', () => resume(Effect.succeed(server)));
+        }),
+        server => Effect.callback<void>(resume => void server.close(() => resume(Effect.void))),
+      );
+      const address = reset.address();
+      const resetPort = Predicate.isObject(address) ? address.port : 0;
+      expect(yield* makeTeamMemoryForwarder(`http://127.0.0.1:${resetPort}`, 5000).forward(request)).toBe(
+        TEAM_MEMORY_WRITER_ANSWER_LOST,
+      );
+      const gateway = yield* Effect.acquireRelease(
+        Effect.sync(() => Bun.serve({fetch: () => new Response('bad gateway', {status: 502}), port: 0})),
+        server => Effect.promise(() => server.stop(true)),
+      );
+      expect(yield* makeTeamMemoryForwarder(`http://127.0.0.1:${gateway.port}`, 5000).forward(request)).toBe(
+        TEAM_MEMORY_WRITER_ANSWER_LOST,
+      );
     }),
   );
 
