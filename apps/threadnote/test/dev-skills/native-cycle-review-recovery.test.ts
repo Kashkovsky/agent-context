@@ -212,7 +212,7 @@ describe('native cycle lifecycle', () => {
       yield* f.mutate('validate-review', {
         snapshotId: f.snapshot.snapshotId,
         attemptId: 'invalid-first',
-        report: {...f.report, mode: 'incremental'},
+        report: {...f.report, snapshotTree: '0000000000000000000000000000000000000000'},
       });
       yield* f.mutate('validate-review', {
         snapshotId: f.snapshot.snapshotId,
@@ -285,7 +285,14 @@ describe('native cycle lifecycle', () => {
         'invalid-snapshot-ref',
       );
 
-      const invalidReport = {...review, mode: 'incremental'};
+      const invalidReport = {
+        ...review,
+        selected: ['orchestrator', 'simplicity'],
+        lanes: [
+          {name: 'orchestrator', status: 'complete'},
+          {name: 'simplicity', status: 'complete'},
+        ],
+      };
       const invalidAttempt = object(
         yield* record(blockedSnapshot.snapshotRef, invalidReport, {
           taskRef: blocked.taskRef,
@@ -557,10 +564,10 @@ describe('native cycle lifecycle', () => {
         expect(
           yield* f.mutate('validate-review', {
             snapshotId: current.snapshotId,
-            attemptId: 'recovery-missing-simplicity',
+            attemptId: 'recovery-other-tree',
             report: {
               ...report,
-              mode: 'incremental',
+              snapshotTree: '0000000000000000000000000000000000000000',
               findings: [{...finding, state: 'carried'}],
             },
           }),
@@ -744,7 +751,11 @@ describe('native cycle lifecycle', () => {
         offsetBytes = page.nextOffsetBytes;
       }
       expect(JSON.parse(content)).toEqual(report);
-      const invalidFields = {...fields, attemptId: 'large-invalid-attempt', report: {...report, mode: 'incremental'}};
+      const invalidFields = {
+        ...fields,
+        attemptId: 'large-invalid-attempt',
+        report: {...report, snapshotTree: '0000000000000000000000000000000000000000'},
+      };
       expect(yield* f.mutate('validate-review', invalidFields)).toMatchObject({
         status: 'error',
         code: 'invalid-cycle-review',

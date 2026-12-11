@@ -2003,7 +2003,7 @@ describe('native task actions', () => {
           snapshotRef: String(recorded.snapshotRef),
           report: {...review, mode},
         });
-      expect(object(yield* record('incremental'))).toMatchObject({status: 'invalid'});
+      expect(yield* record('incremental').pipe(Effect.result)).toMatchObject({failure: {code: 'review-input-invalid'}});
       expect(object(yield* record('full'))).toMatchObject({status: 'recorded'});
       const runtime = (yield* readNativeWorkflowState(f.config, 'native-run'))?.state.cycle;
       expect(runtime?.snapshots[0]?.snapshot).toEqual(staleStored);
@@ -2389,16 +2389,16 @@ describe('native task actions', () => {
           ...priorReview,
           findings: [{...priorFinding, state: 'carried', reason: 'Retained and rechecked after base requalification.'}],
         };
-        const incrementalRefusal = object(
+        // A wrong recording mode is malformed input, so it is refused without an attempt.
+        expect(
           yield* runNativeTaskAction(f.config, {
             command: 'record-review',
             runId: 'native-run',
             callerCwd: f.repo,
             snapshotRef: requalifiedRef,
             report: {...requalifiedFullReport, mode: 'incremental'},
-          }),
-        );
-        expect(incrementalRefusal.status).toBe('invalid');
+          }).pipe(Effect.result),
+        ).toMatchObject({failure: {code: 'review-input-invalid'}});
         const afterInvalidReview = yield* readNativeWorkflowState(f.config, 'native-run');
         expect(afterInvalidReview?.state.cycle?.reviews).toHaveLength(historicalReviews.length);
         expect(afterInvalidReview?.state.cycle?.reviewLimits).toEqual(reviewLimits);
@@ -2717,12 +2717,14 @@ describe('native task actions', () => {
         ],
         findings: [],
       };
-      const incremental = yield* f.mutate('validate-review', {
-        snapshotId: candidate.snapshotId,
-        attemptId: 'p1-incremental-refused',
-        report: {...report, mode: 'incremental'},
-      });
-      expect(incremental).toMatchObject({status: 'error', code: 'invalid-cycle-review'});
+      const incremental = yield* f
+        .mutate('validate-review', {
+          snapshotId: candidate.snapshotId,
+          attemptId: 'p1-incremental-refused',
+          report: {...report, mode: 'incremental'},
+        })
+        .pipe(Effect.result);
+      expect(incremental).toMatchObject({failure: {code: 'review-input-invalid'}});
       const full = yield* f.mutate('validate-review', {
         snapshotId: candidate.snapshotId,
         attemptId: 'p1-full-review',
@@ -2735,11 +2737,8 @@ describe('native task actions', () => {
         candidate.snapshotId,
       ]);
       expect(EffectArray.map(runtime.reviews, entry => entry.snapshotId)).toEqual([candidate.snapshotId]);
-      expect(EffectArray.map(runtime.attempts, entry => entry.id)).toEqual([
-        'p1-incremental-refused',
-        'p1-full-review',
-      ]);
-      expect(EffectArray.map(runtime.attempts, entry => entry.status)).toEqual(['invalid', 'accepted']);
+      expect(EffectArray.map(runtime.attempts, entry => entry.id)).toEqual(['p1-full-review']);
+      expect(EffectArray.map(runtime.attempts, entry => entry.status)).toEqual(['accepted']);
     }).pipe(run),
   );
 

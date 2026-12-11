@@ -256,6 +256,10 @@ export const recordNativeCycleTreeSnapshot = Effect.fn('workflowAutomation.cycle
       : {}),
     ...(changeDigest === undefined ? {} : {changeDigest}),
     ...(basis ? {reviewBasis: {snapshotId: basis.snapshotId, tree: basis.tree}} : {}),
+    // A full review that replaces a reviewed basis (for example after a base merge) still carries its open findings.
+    ...(!basis && latestReviewed
+      ? {findingBasis: {snapshotId: latestReviewed.snapshotId, tree: latestReviewed.tree}}
+      : {}),
     acceptedHead: captured.head,
     pinnedRef: yield* pinNativeCycleTree(repo, bindingId, snapshotId, captured.tree),
   };
