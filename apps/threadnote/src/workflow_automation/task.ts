@@ -5,6 +5,7 @@ import {
   Option as EffectOption,
   Path,
   Predicate,
+  Record as EffectRecord,
   Schema,
   String as EffectString,
 } from 'effect';
@@ -655,6 +656,16 @@ const invalidTailRequalificationRoute = (
     };
   });
 
+/**
+ * After admission the task card owns the next step. The view keeps the plan's references and the workflow_task_author
+ * continuation that edits the admitted plan, and drops the approval packet and the stale compact-confirm next.
+ */
+const admittedAuthoringReference = (authoring: Readonly<Record<string, unknown>>) =>
+  EffectRecord.filter(
+    authoring,
+    (_, key) => !['packet', 'packetDetail', 'next', 'actorIdentity', 'blockers'].includes(key),
+  );
+
 /** Read the canonical run, then use the guarded native inspection path before projecting a task. */
 export const readNativeTaskView = (config: RuntimeConfig, input: unknown) =>
   Effect.gen(function* () {
@@ -779,7 +790,7 @@ export const readNativeTaskView = (config: RuntimeConfig, input: unknown) =>
                 ),
               ),
             }
-          : {...view, authoring};
+          : {...view, authoring: admittedAuthoringReference(authoring)};
       const reconcileReady = authoring.status === 'awaiting-admission';
       if (reconcileReady && !stored.state.cycle) return {...view, authoring};
       const authoringAction =
