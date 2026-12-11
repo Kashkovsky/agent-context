@@ -108,7 +108,10 @@ describe.skipIf(!privateProfileSupported)('semantic operational inspection', () 
       });
       yield* check();
       expect(semanticSetupGap('typescript')).toBeUndefined();
-      expect(yield* runSemanticDoctor(f.config, f.request, 'status')).toMatchObject({state: 'missing'});
+      expect(yield* runSemanticDoctor(f.config, f.request, 'status')).toMatchObject({
+        state: 'missing',
+        nextAction: expect.stringContaining('threadnote semantic setup --yes'),
+      });
     }).pipe(provideTestLayer(layer)),
   );
   native(effectIt.effect)(

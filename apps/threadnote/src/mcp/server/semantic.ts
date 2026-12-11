@@ -6,6 +6,8 @@ import {formatSemanticAgentQuery, formatSemanticAgentView, formatSemanticReadine
 import {runSemanticReadiness} from '../../semantic/readiness.js';
 import {EffectMcpServerRegistry, McpInput} from '../../effect/ai/mcp.js';
 import {formatSemanticCapabilities, semanticCapabilities} from '../../effect/semantic_cli.js';
+import {SemanticAgentQuery, SemanticAgentReadOperation} from '../../semantic/agent_query_protocol.js';
+import {Position} from '@threadnote/semantic/contracts';
 
 export function registerSemanticTool(server: EffectMcpServerRegistry): void {
   server.registerTool(
@@ -24,6 +26,23 @@ export function registerSemanticTool(server: EffectMcpServerRegistry): void {
 }
 
 const responseFormat = McpInput.literals(['agent', 'dual'], 'Default agent; dual adds structured content.');
+// The advertised request: the handler still decodes it, so its refusals and limits stay the single authority.
+const SemanticQueryToolRequest = SemanticAgentQuery.mapFields(fields => ({
+  ...fields,
+  file: fields.file.annotate({
+    description: 'Source file: absolute, or relative to project when given, else to callerCwd',
+  }),
+  language: fields.language.annotate({description: 'Language id, for example typescript; see semantic_capabilities'}),
+  operation: McpInput.requiredLiterals(
+    [...SemanticAgentReadOperation.literals, 'context'],
+    'Read operation; rename and code-action edits use semantic_change_prepare',
+  ),
+  position: Schema.optionalKey(
+    Position.annotate({
+      description: 'Zero-based LSP position (UTF-16 character); text output cites one-based line:column',
+    }),
+  ),
+}));
 
 export function registerSemanticQueryTool(
   server: EffectMcpServerRegistry,
@@ -120,11 +139,9 @@ export function registerSemanticQueryTool(
     {
       annotations: {readOnlyHint: true, destructiveHint: false, idempotentHint: true},
       description:
-        'Read semantic evidence; disk is the default. Buffer view: {kind:"buffer",handle:{id,capability},documentVersion}. request: {callerCwd,file,language,operation,position?,project?,environment?,maxItems?,maxBytes?,milliseconds?,cursor?}. position is zero-based LSP {line,character} (UTF-16); text output cites one-based line:column. context also requires task and position; optional budgetTokens 800-1500. Knowledge links are document-scoped. Requires an opt-in host profile; no setup or edits.',
-      inputSchema: {
-        request: Schema.Json,
-        responseFormat,
-      },
+        'Read semantic evidence; disk is the default. Buffer view: {kind:"buffer",handle:{id,capability},documentVersion}. position is zero-based LSP {line,character} (UTF-16); text output cites one-based line:column. context also requires task and position; optional budgetTokens 800-1500. Knowledge links are document-scoped. Requires an opt-in host profile; no setup or edits.',
+      inputSchema: {request: SemanticQueryToolRequest, responseFormat},
+      strictInput: true,
     },
     ({request, responseFormat}) =>
       runSemanticAgentQuery(config, request, knowledgeAuthorized).pipe(
