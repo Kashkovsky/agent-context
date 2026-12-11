@@ -5,6 +5,11 @@ import {
   ciSerializedLongRunningTestGroups,
   type CiLongRunningTestGroupName,
 } from './tools/ci/vitest-plan.js';
+import {removeGitRepositoryEnvironment} from '@threadnote/testing/git-environment';
+
+// Test fixtures run git in temporary repositories. An inherited GIT_DIR or GIT_WORK_TREE (from a git hook or a bisect
+// script) would point those commands at the outer checkout, so remove them before any test worker starts.
+removeGitRepositoryEnvironment();
 
 const lifecycleAlphaVerbs =
   'aliases|atomically|attaches|batches|builds|changes|coalesces|collapses|counts|falls|materializes|serves|shares';

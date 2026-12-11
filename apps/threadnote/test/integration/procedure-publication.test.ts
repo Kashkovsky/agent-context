@@ -223,7 +223,7 @@ describe('verified procedure Git publication', () => {
         const fs = yield* FileSystem.FileSystem;
         const remote = join(fixture.root, 'remote.git');
         yield* fs.makeDirectory(remote, {recursive: true});
-        yield* gitEffect(remote, ['init', '--bare']);
+        yield* gitEffect(remote, ['init', '--bare', remote]);
         yield* gitEffect(fixture.worktree, ['remote', 'add', 'origin', remote]);
         const initial = yield* gitEffect(fixture.worktree, ['rev-parse', 'HEAD']);
         const branchRef = yield* gitEffect(fixture.worktree, ['symbolic-ref', 'HEAD']);
