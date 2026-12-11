@@ -13,7 +13,7 @@ import {makeSemanticCommand} from './semantic_cli.js';
 import {makeSetupCommand, setupCommandMetadata} from './setup_cli.js';
 import {guidanceCommandMetadata, makeGuidanceCommand} from './guidance_cli.js';
 import {makeDevelopmentInstallRepairCommand} from './development_install_cli.js';
-import {makeRepairCommand} from './repair_cli.js';
+import {makeRepairCommand, reportRecallCatchingUp} from './repair_cli.js';
 import {runCursorHook} from '../cursor/hook_runner.js';
 import {Console, Effect, Option, Schema} from 'effect';
 import {Argument, CliError, Command, Flag} from 'effect/cli';
@@ -391,7 +391,9 @@ const postUpdate = Command.make(
 
 const developmentInstallRepair = makeDevelopmentInstallRepairCommand(options =>
   withRuntimeEffect(config =>
-    runDevelopmentInstallMaintenance(config, options.expectedVersion, options.activateIntegrations),
+    runDevelopmentInstallMaintenance(config, options.expectedVersion, options.activateIntegrations).pipe(
+      Effect.flatMap(recall => (recall === 'catching-up' ? reportRecallCatchingUp : Effect.void)),
+    ),
   ),
 );
 

@@ -1715,6 +1715,8 @@ describe('standalone updater', () => {
                 if (args[0] === 'post-update') {
                   return {exitCode: 1, stderr: 'detached inherit failed\n', stdout: ''};
                 }
+                // Repair left recall catching up with concurrent writes; the update accepts it.
+                if (args[0] === 'repair') return {exitCode: 75, stderr: '', stdout: ''};
                 return {exitCode: 0, stderr: '', stdout: ''};
               }),
           });
@@ -1751,6 +1753,7 @@ describe('standalone updater', () => {
       expect(result.captured.output).not.toContain('Update complete.');
       expect(String(result.captured.value)).toContain('exited with 1');
       expect(String(result.captured.value)).toContain('detached inherit failed');
+      expect(String(result.captured.value)).not.toContain('exited with 75');
     }),
   );
 
