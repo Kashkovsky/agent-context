@@ -7,7 +7,7 @@ import {CodeGraphStoreBusyError} from '../types.js';
 
 /** The store operation that fails when another writer holds the checkout database while a writer session opens. */
 export const CODE_GRAPH_SESSION_ADMISSION_OPERATION = 'initialize code graph database session';
-export const CODE_GRAPH_SESSION_ADMISSION_WAIT_MILLISECONDS = 10 * 60_000;
+const CODE_GRAPH_SESSION_ADMISSION_WAIT_MILLISECONDS = 10 * 60_000;
 export const CODE_GRAPH_SESSION_ADMISSION_POLL_MILLISECONDS = 1_000;
 
 /** True when a writer session could not open because another code graph writer owns the checkout database. */
@@ -24,6 +24,7 @@ export function isCodeGraphSessionAdmissionBusy(cause: unknown): cause is CodeGr
 export const withCodeGraphSessionAdmissionWait = <A, E, R>(
   openSession: Effect.Effect<A, E, R>,
   options: {
+    /** Runs once, when the first busy admission starts the wait. */
     readonly onWaiting: () => Effect.Effect<void>;
     /** A privacy-safe description of the process that owns the writer, such as `process 123 (phase indexing)`. */
     readonly describeHolder: () => Effect.Effect<string | void, never, R>;
@@ -33,6 +34,7 @@ export const withCodeGraphSessionAdmissionWait = <A, E, R>(
   Effect.gen(function* () {
     const waitMilliseconds = options.waitMilliseconds ?? CODE_GRAPH_SESSION_ADMISSION_WAIT_MILLISECONDS;
     const startedAt = yield* Clock.currentTimeMillis;
+    let waiting = false;
     const attempt: Effect.Effect<A, E | CodeGraphStoreBusyError, R> = openSession.pipe(
       Effect.catchIf(isCodeGraphSessionAdmissionBusy, () =>
         Effect.gen(function* () {
@@ -45,9 +47,12 @@ export const withCodeGraphSessionAdmissionWait = <A, E, R>(
               {operation: CODE_GRAPH_SESSION_ADMISSION_OPERATION},
             );
           }
-          yield* options.onWaiting();
+          if (!waiting) {
+            waiting = true;
+            yield* options.onWaiting();
+          }
           yield* Effect.sleep(CODE_GRAPH_SESSION_ADMISSION_POLL_MILLISECONDS);
-          return yield* Effect.suspend(() => attempt);
+          return yield* attempt;
         }),
       ),
     );

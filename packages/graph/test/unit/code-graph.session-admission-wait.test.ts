@@ -30,7 +30,7 @@ describe('code graph writer session admission', () => {
       yield* TestClock.adjust(3 * CODE_GRAPH_SESSION_ADMISSION_POLL_MILLISECONDS);
       expect(yield* Fiber.join(fiber)).toBe('snapshot');
       expect(yield* Ref.get(attempts)).toBe(4);
-      expect(yield* Ref.get(waits)).toBe(3);
+      expect(yield* Ref.get(waits)).toBe(1);
     }),
   );
 
