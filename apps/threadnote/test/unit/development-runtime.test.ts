@@ -32,6 +32,8 @@ import {
   developmentDoctorHasOnlyConcurrentRecallProjectionFailures,
   developmentDoctorHasOnlySupersededRecallWorkerBlock,
   LegacyRecallWorkerBlockError,
+  developmentRepairFailureMessage,
+  developmentVerificationError,
   runDevelopmentDoctorVerification,
   developmentRuntimeOwnershipConflict,
   developmentRuntimeTakeoverAuthorizationMatches,
@@ -39,6 +41,7 @@ import {
   prepareDevelopmentRuntimeOwnershipAuthorization,
   refreshDevelopmentWorkflowTargets,
 } from '../../../../scripts/install-local-standalone.js';
+import {ScriptError} from '../../../../scripts/effect/errors.js';
 import {commandLauncherPath, renderCommandShim} from '@threadnote/threadnote/command-shim';
 import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
 import {sha256FileHex} from '@threadnote/platform/digest';
@@ -148,13 +151,14 @@ describe('exact-head development runtime', () => {
     };
     const unrelated = {exitCode: 1, stdout: report(['FAIL storage: unwritable'])};
     const scripted = (results: readonly {exitCode: number; stdout: string}[]) => {
-      const counts = {doctor: 0, repair: 0, retire: 0};
+      const counts = {doctor: 0, repair: 0, retire: 0, repairsBeforeRetire: 0};
       return {
         counts,
         input: {
           repair: () => Effect.sync(() => void (counts.repair += 1)),
           retireSuperseded: Effect.sync(() => {
             counts.retire += 1;
+            counts.repairsBeforeRetire = counts.repair;
             return [] as readonly number[];
           }),
           runDoctor: () => Effect.sync(() => results[Math.min(counts.doctor++, results.length - 1)]),
@@ -163,21 +167,23 @@ describe('exact-head development runtime', () => {
     };
 
     effectIt.effect.each([
-      {name: 'legacy block only', results: [blocked, blocked, pass]},
-      {name: 'block hidden until the stabilize repair', results: [blocked, hidden, blocked, pass]},
-      {name: 'retire then concurrent projection then stabilize', results: [blocked, blocked, projection, pass]},
-    ])('retires exactly once and succeeds: $name', ({results}) =>
+      {name: 'legacy block only', results: [blocked, pass]},
+      {name: 'unrelated initial failure', results: [unrelated, pass]},
+      {name: 'block hidden until the stabilize repair', results: [blocked, hidden, pass]},
+      {name: 'retire then concurrent projection then stabilize', results: [blocked, projection, pass]},
+    ])('retires once before the first repair and succeeds: $name', ({results}) =>
       Effect.gen(function* () {
         const run = scripted(results);
         yield* runDevelopmentDoctorVerification(run.input);
         expect(run.counts.retire).toBe(1);
+        expect(run.counts.repairsBeforeRetire).toBe(0);
       }),
     );
 
     effectIt.effect.each([
       {name: 'no retirement effect', results: [blocked, blocked], retire: false},
       {name: 'unrelated failure', results: [unrelated], retire: true},
-    ])('fails with the existing error and never retires: $name', ({results, retire}) =>
+    ])('fails with the existing error: $name', ({results, retire}) =>
       Effect.gen(function* () {
         const run = scripted(results);
         const error = yield* runDevelopmentDoctorVerification({
@@ -185,13 +191,13 @@ describe('exact-head development runtime', () => {
           retireSuperseded: retire ? run.input.retireSuperseded : undefined,
         }).pipe(Effect.flip);
         expect(error.message).toContain('still has doctor failures after repair');
-        expect(run.counts.retire).toBe(0);
+        expect(run.counts.retire).toBe(retire ? 1 : 0);
       }),
     );
 
     effectIt.effect.each([
       {name: 'immediately', results: [blocked]},
-      {name: 'after concurrent projection and stabilize', results: [blocked, blocked, projection, blocked]},
+      {name: 'after concurrent projection and stabilize', results: [blocked, projection, blocked]},
     ])('reports a typed error when the block persists after retirement: $name', ({results}) =>
       Effect.gen(function* () {
         const run = scripted(results);
@@ -223,6 +229,18 @@ describe('exact-head development runtime', () => {
         expect(waits).toBe(doctorRuns - 3);
       }),
     );
+
+    it('names the repair failure cause from stderr and keeps it in the verification error', () => {
+      const message = developmentRepairFailureMessage({
+        exitCode: 1,
+        stderr: 'Error: vector recall worker control is held by process 11824\n',
+        stdout: 'Embedding recall chunks: 20/642 (3%; 0 reused).\n',
+      });
+      expect(message).toContain('held by process 11824');
+      expect(message).not.toContain('Embedding recall chunks');
+      expect(developmentRepairFailureMessage({exitCode: 1, stderr: '', stdout: 'last line\n'})).toContain('last line');
+      expect(developmentVerificationError(ScriptError.make({message})).message).toContain('held by process 11824');
+    });
 
     effectIt.effect('fails when an unrelated failure appears during the recall catch-up wait', () =>
       Effect.gen(function* () {
