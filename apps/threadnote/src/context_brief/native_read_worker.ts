@@ -348,9 +348,9 @@ export const contextBriefNativeReadWorkerProgram = Effect.gen(function* () {
   // The parent observes completed progress before the worker can stall in synchronous reads.
   const response = yield* serveContextBriefNativeRead(request, {
     onStatusObserved: ready => writeProgress(ready ? readyProgress : progress),
-    onScopedReadyEvidence: evidence =>
+    onScopedReadyEvidence: (evidence, readySymbolCount) =>
       Effect.suspend(() => {
-        const bytes = encodeContextBriefScopedReadyProgress(request, evidence);
+        const bytes = encodeContextBriefScopedReadyProgress(request, evidence, readySymbolCount);
         return bytes === undefined ? Effect.void : writeProgress(bytes);
       }),
   });
