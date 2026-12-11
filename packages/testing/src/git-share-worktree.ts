@@ -1,3 +1,4 @@
+import {withoutGitRepositoryEnvironment} from './git-environment.js';
 import {mkdir, mkdtemp, writeFile} from './node-fs-promises.js';
 import {tmpdir} from './node-os.js';
 import {join} from './node-path.js';
@@ -49,6 +50,7 @@ export async function git(args: readonly string[], cwd?: string): Promise<string
   const child = Bun.spawn({
     cmd: ['git', ...args],
     cwd,
+    env: withoutGitRepositoryEnvironment(),
     stderr: 'pipe',
     stdout: 'pipe',
   });

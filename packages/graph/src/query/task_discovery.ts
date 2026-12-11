@@ -26,7 +26,7 @@ import type {CodeGraphEdge, CodeGraphQueryNode, CodeGraphQueryResult} from '../t
  * `testNoteTextIsNormalized`), so as task terms they seed unrelated code. Only task terms drop them; indexed terms
  * keep every part, so an explicit identifier still matches.
  */
-const TASK_STOP_WORDS: ReadonlySet<string> = new Set([
+export const TASK_STOP_WORDS: ReadonlySet<string> = new Set([
   'a',
   'an',
   'and',

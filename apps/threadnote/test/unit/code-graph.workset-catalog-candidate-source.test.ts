@@ -70,11 +70,14 @@ describe('code graph workset catalog candidate source', () => {
   });
 
   it('reuses index-time lexical tokens and applies per-member fairness before the global limit', async () => {
+    // Since #1372 a dotted token also gives its parts of three or more characters: `pkg.name` adds `pkg` and `name`.
     const lexicalTerms = [
       'case',
       'http',
+      'name',
       'parser',
       'parser.ts',
+      'pkg',
       'pkg.name',
       'scope',
       'snake',

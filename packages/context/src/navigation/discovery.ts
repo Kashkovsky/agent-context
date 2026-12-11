@@ -157,6 +157,7 @@ export const retrieveTaskNavigationAnswer = Effect.fn('navigation.retrieveTaskAn
         ...normalized.input,
         candidates,
         taskSeedIds: EffectArray.map(discovery.evidence.candidates, candidate => candidate.id),
+        taskLocalizedIds: [...focus],
       },
     };
   }

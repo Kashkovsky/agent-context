@@ -1,5 +1,6 @@
 import {Array as EffectArray} from 'effect';
 import {compareCodeUnits} from '../ordering.js';
+import {parseTypeScriptPathLookupKey} from '../typescript_lookup_key.js';
 import type {CodeGraphReference, CodeGraphSymbol} from '../types.js';
 
 export type CodeGraphResolutionSurfaceSymbol = Pick<
@@ -192,26 +193,19 @@ function symbolResolutionSurface(symbol: CodeGraphResolutionSurfaceSymbol): stri
   });
 }
 
+// A `member:<side>` key of a direct class member is looked up only by a `this.name(...)` call in the same file, so it
+// is own-path local like the name and qualified forms.
 function assessOwnTypeScriptPathLookupKey(
   key: string,
   symbol: CodeGraphResolutionSurfaceSymbol,
 ): Pick<CodeGraphResolutionPublicationAssessment, 'gate' | 'lookupKeyForm'> {
-  const match =
-    /^typescript:(?:([^:]+):)?path:([^:]+):(?:name|qualified|namespace-relative):[^:]+(?::(?:arity:\d+|implementation|merge-canonical))?$/.exec(
-      key,
-    );
-  if (!match) return {gate: 'unknown-lookup-form', lookupKeyForm: 'typescript-other'};
-  const lookupKeyForm = match[1] === undefined ? 'typescript-path-unscoped' : 'typescript-path-scoped';
-  if (match[1] !== undefined && match[1] !== symbol.resolutionScopeId) {
+  const parsed = parseTypeScriptPathLookupKey(key);
+  if (parsed === undefined) return {gate: 'unknown-lookup-form', lookupKeyForm: 'typescript-other'};
+  const lookupKeyForm = parsed.scope === undefined ? 'typescript-path-unscoped' : 'typescript-path-scoped';
+  if (parsed.scope !== undefined && parsed.scope !== symbol.resolutionScopeId) {
     return {gate: 'scope-mismatch', lookupKeyForm};
   }
-  try {
-    return decodeURIComponent(match[2]) === symbol.path
-      ? {gate: 'own-path-local', lookupKeyForm}
-      : {gate: 'foreign-path', lookupKeyForm};
-  } catch {
-    return {gate: 'unknown-lookup-form', lookupKeyForm};
-  }
+  return parsed.path === symbol.path ? {gate: 'own-path-local', lookupKeyForm} : {gate: 'foreign-path', lookupKeyForm};
 }
 
 function firstLookupKeyForm(symbol: CodeGraphResolutionSurfaceSymbol): CodeGraphResolutionLookupKeyForm {

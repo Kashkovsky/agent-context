@@ -290,7 +290,14 @@ effectIt.layer(citationPlatformLayer)(it => {
                     repositoryKey: 'fixture',
                     scope,
                   });
-                  const owner = answer.discovery!.result.nodes[0];
+                  // Since #1359 metadata co-occurrence outranks a body-only match, so a decoy whose doc comment holds
+                  // the task text can rank first. The body owner keeps its reserved body seed.
+                  const owner = EffectOption.getOrUndefined(
+                    EffectArray.findFirst(
+                      answer.discovery!.result.nodes,
+                      node => node.path === oracle.path && node.name === 'f',
+                    ),
+                  )!;
                   const caller = EffectOption.getOrUndefined(
                     EffectArray.findFirst(answer.discovery!.result.nodes, node => node.name === 'g'),
                   );
@@ -351,6 +358,7 @@ effectIt.layer(citationPlatformLayer)(it => {
                         })
                       : undefined;
                   expect(owner, ownerDiagnostic).toMatchObject({name: 'f', path: oracle.path});
+                  expect(answer.discovery!.evidence.seedIds).toContain(owner.id);
                   expect(caller).toBeDefined();
                   expect(EffectArray.map(answer.structural.answer.nodes, node => node.id)).toContain(owner.id);
                   expect(EffectArray.map(answer.structural.answer.nodes, node => node.id)).toContain(caller!.id);
