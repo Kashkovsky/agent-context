@@ -75,7 +75,7 @@ const dependencies = Layer.mergeAll(
 
 type File = Parameters<CodeGraphParserPoolShape['extract']>[0];
 /** How a scripted worker treats each attempt of a file: `ok` parses it, a reason degrades it as that failure. */
-type Attempt = 'ok' | 'spawn' | 'spawn-unproven' | 'exit';
+type Attempt = 'ok' | 'spawn' | 'spawn-unproven' | 'spawn-native-refused' | 'exit';
 
 const index = (fileCount: number, script: (path: string, attempt: number) => Attempt) =>
   Effect.gen(function* () {
@@ -138,7 +138,9 @@ const index = (fileCount: number, script: (path: string, attempt: number) => Att
                   result =>
                     (outcome === 'spawn-unproven'
                       ? {...result, degradationReason: 'spawn', startFailure: 'ownership-unknown:close-timeout'}
-                      : {...result, degradationReason: outcome}) satisfies CodeGraphParserResult,
+                      : outcome === 'spawn-native-refused'
+                        ? {...result, degradationReason: 'spawn', startFailure: 'native-image-mismatch'}
+                        : {...result, degradationReason: outcome}) satisfies CodeGraphParserResult,
                 ),
               );
       };
@@ -216,6 +218,14 @@ describe('parser infrastructure degradation', () => {
         expect(result).toMatchObject({_tag: 'Published', degraded: 0});
         expect(result.attempts.get('module_0.py')).toBe(2);
         expect(result.attempts.get('module_2.py')).toBe(1);
+      }).pipe(TestClock.withLive),
+    );
+
+    it.effect('keeps a refused native compiler as a per-file degradation without a retry', () =>
+      Effect.gen(function* () {
+        const result = yield* index(2, path => (path === 'module_0.py' ? 'spawn-native-refused' : 'ok'));
+        expect(result).toMatchObject({_tag: 'Published', degraded: 1});
+        expect(result.attempts.get('module_0.py')).toBe(1);
       }).pipe(TestClock.withLive),
     );
 

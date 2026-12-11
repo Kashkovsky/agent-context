@@ -42,3 +42,24 @@ export function isTransientParserWorkerStartFailure(startFailure: string): boole
     EffectString.endsWith('code-signature-unavailable')(startFailure)
   );
 }
+
+/**
+ * The host refused to admit the native TypeScript compiler, for example a macOS kernel that refuses an unsigned
+ * compiler image. Every later start refuses it in the same way, so TypeScript files keep their per-file degradation and
+ * the other files proceed; it is not a parser infrastructure fault.
+ */
+const NATIVE_TYPESCRIPT_ADMISSION_REFUSALS: ReadonlySet<string> = new Set([
+  'native-image-mismatch',
+  'native-code-signature-unavailable',
+  'native-missing-asset',
+  'native-missing-manifest',
+  'native-non-canonical-path',
+  'native-no-reviewed-pin',
+  'native-pin-mismatch',
+  'native-unsafe-asset',
+  'native-group-writable-ancestor',
+]);
+
+export function isNativeTypeScriptAdmissionRefusal(startFailure: string | undefined): boolean {
+  return startFailure !== undefined && NATIVE_TYPESCRIPT_ADMISSION_REFUSALS.has(startFailure);
+}

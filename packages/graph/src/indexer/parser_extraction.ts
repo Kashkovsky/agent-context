@@ -3,7 +3,10 @@ import {serializeBoundedCodeGraphFact, type BoundedCodeGraphFact} from '../fact/
 import type {CodeGraphInventoryFile} from '../types.js';
 import type {CodeGraphLanguagePackRegistryShape} from '../languages/registry.js';
 import {budgetParserWorkerFacts, type CodeGraphParserPoolShape, type CodeGraphParserResult} from '../parser_worker.js';
-import {isTransientParserWorkerStartFailure} from '../parser_worker_start_failure.js';
+import {
+  isNativeTypeScriptAdmissionRefusal,
+  isTransientParserWorkerStartFailure,
+} from '../parser_worker_start_failure.js';
 import {TreeSitterRuntime, type TreeSitterRuntimeShape} from '../tree_sitter/runtime.js';
 import {CodeGraphIndexOperationError} from './shared.js';
 
@@ -70,7 +73,8 @@ export function serializeParserResult(parsed: CodeGraphParserResult): CodeGraphS
  * Retries the build's worker-failure degradations once each, after the parser slots of their window are free.
  * A file whose worker crashes again on a fresh worker keeps its recorded per-file degradation; the build continues.
  * A worker that could not start gets further attempts after a backoff. A worker that still cannot start, or more
- * distinct crashing files than either bound, fail the build:
+ * distinct crashing files than either bound, fail the build (a host that refuses the native TypeScript compiler only
+ * degrades TypeScript files):
  * a ready snapshot must not hold files that only the parser infrastructure degraded. Progress events keep the first
  * attempt; the caller corrects its degraded count through `onRecovered`.
  */
@@ -89,6 +93,9 @@ export function parserInfrastructureRetry(options: CodeGraphParserExtractionOpti
   ): Effect.Effect<Observed, unknown> => {
     const reason = observed.result.degraded ? observed.result.degradationReason : undefined;
     if (reason !== 'spawn' && reason !== 'exit') return Effect.succeed(observed);
+    // A refused native compiler degrades only TypeScript files, on every attempt; the build continues without it.
+    if (reason === 'spawn' && isNativeTypeScriptAdmissionRefusal(observed.result.startFailure))
+      return Effect.succeed(observed);
     return Effect.gen(function* () {
       const startedAt = performance.now();
       let result = serializeParserResult(yield* extractParserFacts(observed.file, options));
