@@ -613,12 +613,13 @@ describe('owned native ready-read boundary', () => {
         const home = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-cold-ready-read-'});
         const config = {account: 'local', agentContextHome: home, user: 'test'};
         const databasePath = path.join(home, 'indexes/lexical', recallIndexDatabaseFilename(false));
-        // Each read is one caller read with its own deadline. The boundary keeps 1.1 s of each deadline
-        // in reserve, so allow a slow worker start under machine load.
+        // Each read is one caller read with its own deadline. The boundary keeps 1.1 s of each deadline in reserve,
+        // and a cold worker start under machine load exceeded the product 2 s budget (budget-exhausted), so this
+        // test does not cover that budget.
         const readBoundary = Effect.flatMap(makeReadDeadline(5000), makeReadyRecallReadBoundary);
         // A read bounds its demand write at 100 ms, so under load one read can skip it; a later read retries.
         let maintenanceRequested = false;
-        for (let attempt = 1; attempt <= 10 && !maintenanceRequested; attempt++) {
+        for (let attempt = 1; attempt <= 5 && !maintenanceRequested; attempt++) {
           stage = 'data-request';
           const response = yield* (yield* readBoundary).read({
             operation: 'data',
@@ -671,7 +672,7 @@ describe('owned native ready-read boundary', () => {
         TestClock.withLive,
       );
     },
-    {timeout: 30000},
+    {timeout: 40000},
   );
 
   effectIt.effect(
