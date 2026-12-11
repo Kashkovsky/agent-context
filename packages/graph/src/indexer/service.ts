@@ -22,7 +22,7 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import {CommandExecutor} from '@threadnote/platform/command';
 import {withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {SystemInfo} from '@threadnote/platform/system';
-import {planCodeGraphBuildStorage} from './storage_preflight.js';
+import {planCodeGraphBuildStorage as planBuildStorage} from './storage_preflight.js';
 import {getThreadnoteVersion} from '@threadnote/workspace/runtime-version';
 import {
   codeGraphSnapshotAdmissionCurrent,
@@ -109,7 +109,7 @@ import {
 } from '../inventory.js';
 import {CodeGraphLanguagePackRegistry} from '../languages/registry.js';
 import {codeGraphLayout} from '../layout.js';
-import {runCodeGraphLifecycleOpportunity} from '../lifecycle/opportunity.js';
+import {drainCodeGraphAfterBuild, runCodeGraphIndexCompletionOpportunity} from '../lifecycle/opportunity.js';
 import {resolveAndRecordCodeGraphLocalAssociation} from '../local_provenance.js';
 import {CodeGraphMaintenanceCoordinator} from '../maintenance/coordinator.js';
 import {
@@ -1088,9 +1088,8 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                           threadnoteHome: options.threadnoteHome,
                         });
                       }
-                      // Refuse below the floor, warn when short, and drain first unless the volume holds a payload.
-                      const {reclaimMode} = yield* planCodeGraphBuildStorage(layout.databasePath, options.onProgress);
-                      yield* reclaimSnapshots(reclaimMode);
+                      const plan = yield* planBuildStorage(layout.databasePath, options.onProgress, lastActiveProgress);
+                      yield* reclaimSnapshots(plan.reclaimMode);
                       const scopeResolutionChanged =
                         scope !== undefined &&
                         EffectArray.some(
@@ -1554,19 +1553,12 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
             );
             const coordinatedBuild = repositoryBuild.pipe(
               Effect.ensuring(
-                runCodeGraphLifecycleOpportunity({
+                runCodeGraphIndexCompletionOpportunity(
                   maintenance,
-                  opportunity: 'index-completion',
-                  targets: [
-                    {
-                      anchorIdentity: initialIdentity,
-                      ...(layout.scopeId === undefined ? {} : {anchorScopeId: layout.scopeId}),
-                      checkoutId: layout.checkoutId,
-                      databasePath: layout.databasePath,
-                    },
-                  ],
-                  threadnoteHome: request.threadnoteHome,
-                }).pipe(
+                  initialIdentity,
+                  layout,
+                  request.threadnoteHome,
+                ).pipe(
                   effect => withCodeGraphIndexTiming(options.onTiming, 'lifecycle-opportunity', effect),
                   Effect.ignore,
                 ),
@@ -1582,6 +1574,7 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
               requestedOverlay,
               threadnoteHome: options.threadnoteHome,
             });
+            yield* drainCodeGraphAfterBuild(maintenance, layout, request.threadnoteHome).pipe(Effect.ignore);
             if (!options.sourceOnly && !summary.snapshot.dirty)
               yield* finalizeGraphShareSignedCandidates({
                 databasePath: layout.databasePath,
@@ -1903,21 +1896,15 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
             );
             const lease = yield* commitBuild.pipe(
               Effect.ensuring(
-                runCodeGraphLifecycleOpportunity({
+                runCodeGraphIndexCompletionOpportunity(
                   maintenance,
-                  opportunity: 'index-completion',
-                  targets: [
-                    {
-                      anchorIdentity: initialIdentity,
-                      ...(layout.scopeId === undefined ? {} : {anchorScopeId: layout.scopeId}),
-                      checkoutId: layout.checkoutId,
-                      databasePath: layout.databasePath,
-                    },
-                  ],
-                  threadnoteHome: request.threadnoteHome,
-                }).pipe(Effect.ignore),
+                  initialIdentity,
+                  layout,
+                  request.threadnoteHome,
+                ).pipe(Effect.ignore),
               ),
             );
+            yield* drainCodeGraphAfterBuild(maintenance, layout, request.threadnoteHome).pipe(Effect.ignore);
             if (!options.sourceOnly)
               yield* finalizeGraphShareSignedCandidates({
                 databasePath: layout.databasePath,

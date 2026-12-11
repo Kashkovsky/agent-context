@@ -494,11 +494,16 @@ export interface CodeGraphStorageWarning {
   readonly requiredBytes: number;
 }
 
-export type CodeGraphProgress =
+/**
+ * One progress observation. `storage` carries a low-space warning on the build's current phase; status keeps it for
+ * the rest of the build.
+ */
+export type CodeGraphProgress = CodeGraphPhaseProgress & {readonly storage?: CodeGraphStorageWarning};
+
+type CodeGraphPhaseProgress =
   | {
       readonly activity?: CodeGraphRegistrationActivity;
       readonly phase: 'registering';
-      readonly storage?: CodeGraphStorageWarning;
     }
   | {
       readonly phase: 'sharing';
