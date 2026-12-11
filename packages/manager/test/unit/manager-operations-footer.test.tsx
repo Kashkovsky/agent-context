@@ -97,6 +97,9 @@ it('polls operations across page changes, shares the inventory, handles failures
     ];
     await tick();
     expect(container.querySelector('.process-workspace')?.textContent).toContain('Waiting for spare CPU');
+    expect(container.querySelector('.footer-operations li')?.textContent).toBe(
+      'recall embedding · Waiting for spare CPU',
+    );
     expect(container.querySelector('.process-workspace')?.textContent).not.toContain('Reading document metadata');
     expect(container.querySelector('.process-workspace')?.textContent).not.toContain('12 / 30');
     await act(async () => root.unmount());

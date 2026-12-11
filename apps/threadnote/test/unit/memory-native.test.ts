@@ -151,7 +151,6 @@ describe('native memory workflow', () => {
         yield* runRemember(config, {
           kind: 'durable',
           project: 'threadnote',
-          sourceAgentClient: 'test',
           text: 'QX7 lease recovery resumes a worker after three missed heartbeats.',
           topic: 'lease-recovery',
         });
@@ -186,6 +185,8 @@ describe('native memory workflow', () => {
         );
         const memoryId = parseMemoryDocument(uri, canonicalContent)?.metadata.memoryId;
         expect(memoryId).toBeDefined();
+        // A CLI write without --source-agent-client is attributed to the CLI, not to a guessed agent.
+        expect(parseMemoryDocument(uri, canonicalContent)?.metadata.sourceAgentClient).toBe('cli');
         const aliasRead = yield* captureConsole(runRead(config, memoryIdentityAlias(memoryId!), {}));
         expect(aliasRead.output).toContain('QX7 lease recovery');
 
