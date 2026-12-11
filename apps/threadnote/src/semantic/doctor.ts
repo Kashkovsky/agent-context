@@ -44,8 +44,7 @@ const Request = Schema.Struct({
   apply: Schema.optional(Schema.Boolean),
 });
 const actions = {
-  missing:
-    'Configure an explicit private host profile with already installed, pinned provider and SDK artifacts; preview semantic setup first',
+  missing: `No semantic profile for this worktree or its repository. To turn on TypeScript analysis, ${semanticSetupHint}`,
   disabled:
     'Graph and memory remain available; explicitly enable the known profile with semantic setup when analysis is wanted',
   incompatible:
