@@ -270,10 +270,7 @@ describe('standard-profile tree snapshots', () => {
       yield* write('export const fixture = 1;\n');
       yield* f.git(['commit', '-qam', 'phase one']);
       const first = yield* record(f);
-      for (const [attemptId, lane] of [
-        ['invalid-first', 'simplicity'],
-        ['invalid-second', 'orchestrator'],
-      ])
+      for (const attemptId of ['invalid-first', 'invalid-second'])
         yield* f.mutate('validate-review', {
           snapshotId: first.snapshotId,
           attemptId,
@@ -282,9 +279,13 @@ describe('standard-profile tree snapshots', () => {
             phaseHash: first.phaseHash,
             snapshotTree: first.tree,
             status: 'complete',
-            mode: 'full',
-            selected: [lane],
-            lanes: [{name: lane, status: 'complete'}],
+            // A semantic mismatch is kept as an invalid attempt; malformed input is refused before recording.
+            mode: 'incremental',
+            selected: ['correctness', 'simplicity'],
+            lanes: [
+              {name: 'correctness', status: 'complete'},
+              {name: 'simplicity', status: 'complete'},
+            ],
             findings: [],
           },
         });

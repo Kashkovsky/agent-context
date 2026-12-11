@@ -28,6 +28,7 @@ import {
   validateNativeCycleFeaturePublication,
 } from '@threadnote/workflow-automations/cycle-packet';
 import {
+  checkNativeCycleReviewInput,
   validateNativeCycleReview,
   NativeCycleRebaseInputSchema,
   nativeCycleRebaseReceiptDigest,
@@ -856,12 +857,7 @@ const runNativeCycleRequest = <R>(
             return yield* fail('review-history', 'Keep the phase’s original review baseline.');
           const priorHead = prior?.head ?? baseline.head;
           if (captured.head !== priorHead) {
-            if (
-              request.acceptedHead !== captured.head ||
-              !Effect2.pipe(request.reason, effectOptionalString =>
-                effectOptionalString == null ? undefined : Effect2.pipe(effectOptionalString, EffectString.trim),
-              )
-            )
+            if (request.acceptedHead !== captured.head || !EffectString.trim(request.reason ?? ''))
               return yield* fail('head-drift', 'Record the exact changed HEAD and its reconciliation evidence.');
             if (
               !request.rebase &&
@@ -1420,6 +1416,10 @@ const runNativeCycleRequest = <R>(
               'review-capacity',
               'Split review evidence into a bounded complete report before admission.',
             );
+          // A malformed report is refused before it can become an attempt that counts toward the review lock.
+          yield* from(() => checkNativeCycleReviewInput(snapshot, request.report)).pipe(
+            Effect.mapError(error => fail('review-input-invalid', error.message)),
+          );
           const hash = sha256HexSync(raw);
           const repeated = EffectOption.getOrUndefined(
             EffectArray.findFirst(runtime.attempts, item => item.id === attemptId),
@@ -1447,9 +1447,7 @@ const runNativeCycleRequest = <R>(
               runtime.attempts,
               item => item.snapshotId === snapshot.snapshotId && item.status === 'invalid',
             ).length >= 2 &&
-            !Effect2.pipe(request.userAuthority, effectOptionalString =>
-              effectOptionalString == null ? undefined : Effect2.pipe(effectOptionalString, EffectString.trim),
-            )
+            !EffectString.trim(request.userAuthority ?? '')
           )
             return yield* fail(
               'review-failed',

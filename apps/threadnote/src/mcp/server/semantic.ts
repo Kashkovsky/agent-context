@@ -48,7 +48,7 @@ export function registerSemanticQueryTool(
   );
   const descriptions = {
     prepare:
-      'Read-only V1 preview. request: callerCwd,file,language,operation; rename uses position/newName; code-action uses range and opaque choiceHandle (omit to list). Protected profile required; no writes/writer grant. Details: semantic_capabilities.',
+      'Read-only V1 preview. request: callerCwd,file,language,operation; rename uses zero-based LSP position {line,character} and newName; code-action uses range and opaque choiceHandle (omit to list). Protected profile required; no writes/writer grant. Details: semantic_capabilities.',
     status:
       'Read-only V1 proposal page. request: callerCwd, private handle, offset=page.next, maxBytes?. No writes/writer grant. Details: semantic_capabilities.',
     preflight:
@@ -120,7 +120,7 @@ export function registerSemanticQueryTool(
     {
       annotations: {readOnlyHint: true, destructiveHint: false, idempotentHint: true},
       description:
-        'Read semantic evidence; disk is the default. Buffer view: {kind:"buffer",handle:{id,capability},documentVersion}. request: {callerCwd,file,language,operation,position?,project?,environment?,maxItems?,maxBytes?,milliseconds?,cursor?}. context also requires task and position; optional budgetTokens 800-1500. Knowledge links are document-scoped. Requires an opt-in host profile; no setup or edits.',
+        'Read semantic evidence; disk is the default. Buffer view: {kind:"buffer",handle:{id,capability},documentVersion}. request: {callerCwd,file,language,operation,position?,project?,environment?,maxItems?,maxBytes?,milliseconds?,cursor?}. position is zero-based LSP {line,character} (UTF-16); text output cites one-based line:column. context also requires task and position; optional budgetTokens 800-1500. Knowledge links are document-scoped. Requires an opt-in host profile; no setup or edits.',
       inputSchema: {
         request: Schema.Json,
         responseFormat,

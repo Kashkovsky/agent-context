@@ -710,7 +710,11 @@ const mergedPredecessor = (state: NativeCycleState, current: NativeCycleDelivery
   const parents = nativeCycleEffectiveParents(state.plan, current.phaseId);
   const matching = EffectArray.filter(
     state.plan.phases,
-    phase => parents.includes(phase.id) && phase.branch === current.pr?.baseBranch,
+    // The child PR base names the parent by its local branch or by the remote head branch of its PR.
+    phase =>
+      parents.includes(phase.id) &&
+      (phase.branch === current.pr?.baseBranch ||
+        state.phases[phase.id]?.delivery?.pr?.branch === current.pr?.baseBranch),
   );
   if (matching.length !== 1)
     return Effect.fail(unverifiedRetarget('the original PR base does not name one declared predecessor'));

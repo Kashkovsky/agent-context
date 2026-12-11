@@ -433,7 +433,7 @@ describe('native task actions', () => {
           },
         }).pipe(Effect.provideService(SystemInfo, testSystem), Effect.result);
       const runId = nativeTaskStartRunId(undefined, 'repo', 'checkout-task');
-      return {start, state: readNativeWorkflowState(config, runId), runId};
+      return {start, state: readNativeWorkflowState(config, runId), runId, fs: f.fs, manifestPath: config.manifestPath};
     });
 
   effectIt.effect('files a linked-worktree task start under the repository project', () =>
@@ -451,6 +451,15 @@ describe('native task actions', () => {
       expect(yield* checkout.state).toBeUndefined();
       expect(rejected).toMatchObject({failure: {code: 'graph-scope-required'}});
       expect(yield* checkout.start('other')).toMatchObject({success: {taskRef: checkout.runId}});
+    }).pipe(run),
+  );
+
+  effectIt.effect('starts in a repository with no configured project by routing on callerCwd', () =>
+    Effect.gen(function* () {
+      const checkout = yield* startFromCheckout('other', undefined);
+      yield* checkout.fs.writeFileString(checkout.manifestPath, JSON.stringify({version: 1, projects: []}));
+      expect(yield* checkout.start()).toMatchObject({success: {taskRef: checkout.runId}});
+      expect((yield* checkout.state)?.state.project).toBe('repo');
     }).pipe(run),
   );
 
@@ -2696,6 +2705,13 @@ describe('native task actions', () => {
           Effect.result,
         ),
       ).toMatchObject({failure: {code: 'invalid-request', message: expect.stringContaining('bindings')}});
+      // Compact-confirm keys bindings by the single compact phase, so start refuses a project-keyed binding.
+      expect(
+        yield* runNativeTaskStart(config, {
+          ...startInput,
+          bindings: {threadnote: {branch: 'main', baseBranch: 'main'}},
+        }).pipe(Effect.provideService(SystemInfo, testSystem), Effect.result),
+      ).toMatchObject({failure: {code: 'invalid-request', message: expect.stringContaining('"compact"')}});
       // A standard run needs no published graph: it starts in a fresh checkout and stores its artifacts uncited.
       const standardStart = object(
         yield* runNativeTaskStart(config, {

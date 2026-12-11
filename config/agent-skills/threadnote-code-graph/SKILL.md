@@ -50,7 +50,8 @@ handoff.
 
 After `threadnote semantic setup`, prefer compiler evidence for TypeScript/JavaScript definitions, references, types,
 implementations, and hierarchies. Call `semantic_readiness` `start` for the file, follow `status` until ready, then
-`semantic_query`; `context` with `task` + `position` returns a bounded brief. `semantic_view` covers unsaved text. If no
+`semantic_query`; `context` with `task` + `position` returns a bounded brief. `position` is zero-based; cited
+locations are one-based, so subtract 1 from each before reuse. `semantic_view` covers unsaved text. If no
 profile or not ready, use the graph and say so. `semantic_change_*` previews; apply only after user approval.
 
 <!-- END THREADNOTE USER INSTRUCTIONS -->

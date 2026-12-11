@@ -1252,6 +1252,7 @@ effectIt.effect('binds an existing PR receipt to exact source, destination and s
       number: 7,
       url: pr,
       baseRepository: 'example/project',
+      headRepository: 'Example/Project',
       baseBranch: 'main',
       headBranch: 'feature/work',
       headSha: head,
@@ -1286,6 +1287,9 @@ effectIt.effect('binds an existing PR receipt to exact source, destination and s
       {baseBranch: 'other'},
       {headBranch: 'other'},
       {baseRepository: 'foreign/project'},
+      // A PR from a fork, or from a deleted head repository, is not the same-repository PR.
+      {headRepository: 'fork/project'},
+      {headRepository: null},
       {url: 'https://github.com/foreign/project/pull/7'},
       {number: 8},
     ]) {
@@ -1302,7 +1306,7 @@ effectIt.effect('binds an existing PR receipt to exact source, destination and s
         Effect.result,
       ))._tag,
     ).toBe('Failure');
-    expect(calls).toBe(9);
+    expect(calls).toBe(11);
   }),
 );
 

@@ -28,6 +28,7 @@ import {
   typescriptMemberKey,
   classMemberSide,
   typeScriptDeclarationArity,
+  typeScriptSignatures,
 } from './extractor_syntax.js';
 import {Array as EffectArray} from 'effect';
 import type * as ts from 'typescript/ast';
@@ -1651,17 +1652,19 @@ function makeSymbol(
   const start = node.getStart(sourceFile, false);
   const end = node.getEnd();
   const arity = typeScriptDeclarationArity(compiler, node);
-  const signature = Effect.pipe(
-    Effect.pipe(sourceFile.text, EffectString.slice(start, Math.min(end, start + 300)))
-      // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The native split limit truncates results; Effect String split has no limit parameter.
-      .split(/[{\n]/, 1)[0],
-    effectOptionalString =>
-      effectOptionalString == null ? undefined : Effect.pipe(effectOptionalString, EffectString.trim),
-  );
+  // Identity keeps the raw declaration text so existing symbol IDs do not change.
+  const {display: signature, identity: identitySignature} = typeScriptSignatures(compiler, sourceFile, node);
   const identity =
     identities === undefined
       ? {groupOccurrence: 0, id: symbolId(context.path, context.language, kind, qualifiedName)}
-      : allocateSymbolIdentity(context.path, context.language, kind, qualifiedName, signature ?? '', identities);
+      : allocateSymbolIdentity(
+          context.path,
+          context.language,
+          kind,
+          qualifiedName,
+          identitySignature ?? '',
+          identities,
+        );
   const lookupKeys = typeScriptSymbolLookupKeys(
     context.path,
     kind,

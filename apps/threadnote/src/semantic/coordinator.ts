@@ -92,6 +92,8 @@ import {
   type LspWire,
 } from './lsp_transport.js';
 import {sessionIdentity} from './session_identity.js';
+import {requestSemanticEndpoint, semanticEndpointReplies} from './endpoint_request.js';
+export {requestSemanticEndpoint} from './endpoint_request.js';
 import {SemanticProviderNotRunning} from './source_evidence.js';
 import {makeTypeScriptSession, semanticTypeScriptCoordinatorSession} from './providers/typescript.js';
 import {verifyNativeTypeScriptCandidate} from './providers/typescript_runtime.js';
@@ -588,6 +590,9 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           return yield* LspFault.make({code: 'rejected'});
         const id = sessionIdentity(fixed);
         let session = sessions.get(id);
+        // Retire a session that a changed source or an interrupted write or check made unusable; attach starts anew.
+        if (session && (session.sources?.poisoned() || !(yield* session.api.available)))
+          session = yield* retire(id, session).pipe(Effect.as(undefined));
         session?.startup.bind(control);
         const readyRustObservation =
           reuseReadyDiskQuery &&
@@ -907,10 +912,6 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
         } else if (readyRustObservation) {
           fixed = readyRustObservation;
         } else {
-          if (session.sources?.poisoned()) {
-            yield* retire(id, session);
-            return yield* SemanticSessionFault.make({reason: 'stale'});
-          }
           fixed = {...fixed, provider: session.basis.provider, projectEpoch: session.basis.projectEpoch};
           const active = session;
           const upsert = reuseReadyDiskQuery
@@ -1641,56 +1642,6 @@ export const serveSemanticEndpoint = Effect.fn('semantic.serveEndpoint')(functio
     ),
   };
 });
-/** Promise conversion is limited to this local OS IPC boundary; cancellation aborts the HTTP request. */
-export function requestSemanticEndpoint(socket: string, token: string, body: SemanticRequest, capability?: string) {
-  return fromPromiseInterruptible(
-    async signal => {
-      const response = await fetch('http://threadnote.semantic/', {
-        unix: socket,
-        method: 'POST',
-        signal,
-        headers: {
-          authorization: `Bearer ${token}`,
-          'content-type': 'application/json',
-          ...(capability ? {'x-threadnote-view': capability} : {}),
-        },
-        body: JSON.stringify(body),
-      });
-      const reader = response.body?.getReader();
-      if (!reader) throw LspFault.make({code: 'protocol'});
-      const decoder = new TextDecoder('utf-8', {fatal: true});
-      let text = '';
-      let bytes = 0;
-      try {
-        for (;;) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          bytes += chunk.value.length;
-          if (bytes > 32 * 1024 * 1024) {
-            await reader.cancel();
-            throw LspFault.make({code: 'capacity'});
-          }
-          text += decoder.decode(chunk.value, {stream: true});
-        }
-        text += decoder.decode();
-      } finally {
-        reader.releaseLock();
-      }
-      const json: unknown = JSON.parse(text);
-      return json;
-    },
-    error => (Schema.is(LspFault)(error) ? error : LspFault.make({code: 'protocol'})),
-  ).pipe(
-    Effect.timeoutOption(45000),
-    Effect.flatMap(result =>
-      Option.isSome(result)
-        ? Schema.decodeUnknownEffect(Schema.Json)(result.value).pipe(
-            Effect.mapError(() => LspFault.make({code: 'protocol'})),
-          )
-        : Effect.fail(LspFault.make({code: 'timeout'})),
-    ),
-  );
-}
 const Bootstrap = Schema.Struct({
   version: Schema.Literal(1),
   runtimeIdentity: Digest,
@@ -1789,19 +1740,7 @@ export const attachSemanticEndpoint = Effect.fn('semantic.attachEndpoint')(funct
   )
     return undefined;
   const socket = path.join(directory, 'rpc.sock');
-  const running = yield* requestSemanticEndpoint(socket, bootstrap.token, {operation: 'status'}).pipe(
-    Effect.timeoutOption(Math.max(1, milliseconds)),
-    Effect.map(
-      result =>
-        Option.isSome(result) &&
-        typeof result.value === 'object' &&
-        result.value !== null &&
-        'experimental' in result.value &&
-        result.value.experimental === true,
-    ),
-    Effect.orElseSucceed(() => false),
-  );
-  if (!running) return undefined;
+  if (!(yield* semanticEndpointReplies(socket, bootstrap.token, 'status', Math.max(1, milliseconds)))) return undefined;
   return {
     request: (body: SemanticRequest, capability?: string) =>
       requestSemanticEndpoint(socket, bootstrap.token, body, capability),
@@ -1840,22 +1779,11 @@ export const ensureSemanticEndpoint = Effect.fn('semantic.ensureEndpoint')(funct
   const privateDirectory = yield* prepareSemanticEndpointDirectory(directory);
   const bootstrapFile = path.join(directory, 'host.json');
   const socket = path.join(directory, 'rpc.sock');
-  return yield* withSemanticEndpointLock(directory, privateDirectory, 'startup.lock', 15000, assertCurrentSync =>
+  return yield* withSemanticEndpointLock(directory, privateDirectory, 'startup.lock', 20000, assertCurrentSync =>
     Effect.gen(function* () {
-      let bootstrap: typeof Bootstrap.Type;
-      const existing = yield* fs.exists(bootstrapFile);
-      if (existing) {
-        bootstrap = yield* readSemanticBootstrap(bootstrapFile);
-        if (
-          bootstrap.worktree !== launch.worktree ||
-          bootstrap.runtimeIdentity !== launch.runtimeIdentity ||
-          bootstrap.dataHome !== home ||
-          semanticCatalogKey(bootstrap) !== semanticCatalogKey(launch)
-        )
-          return yield* LspFault.make({code: 'prerequisite'});
-      } else {
-        bootstrap = {
-          version: 1,
+      const fresh = Effect.gen(function* () {
+        return {
+          version: 1 as const,
           runtimeIdentity: launch.runtimeIdentity,
           worktree: launch.worktree,
           token: sha256HexSync(yield* crypto.randomBytes(32)),
@@ -1867,24 +1795,53 @@ export const ensureSemanticEndpoint = Effect.fn('semantic.ensureEndpoint')(funct
           ...(launch.rust ? {rust: launch.rust} : {}),
           ...(launch.java ? {java: launch.java} : {}),
         };
+      });
+      let bootstrap: typeof Bootstrap.Type;
+      let publish: 'exclusive' | 'replace' | undefined;
+      if (yield* fs.exists(bootstrapFile)) {
+        bootstrap = yield* readSemanticBootstrap(bootstrapFile);
+        if (
+          bootstrap.worktree !== launch.worktree ||
+          bootstrap.runtimeIdentity !== launch.runtimeIdentity ||
+          bootstrap.dataHome !== home
+        )
+          return yield* LspFault.make({code: 'prerequisite'});
+        // A changed host catalog (for example after semantic setup) replaces the bootstrap. A running coordinator of
+        // the old catalog stops only when it has no sessions, grants or jobs; otherwise the caller retries later.
+        if (semanticCatalogKey(bootstrap) !== semanticCatalogKey(launch)) {
+          if (
+            (yield* semanticEndpointReplies(socket, bootstrap.token, 'status', 250)) &&
+            !(yield* semanticEndpointReplies(socket, bootstrap.token, 'shutdown', 2000))
+          )
+            return yield* LspFault.make({code: 'closing'});
+          bootstrap = yield* fresh;
+          publish = 'replace';
+        }
+      } else {
+        bootstrap = yield* fresh;
+        publish = 'exclusive';
       }
       const serialized = JSON.stringify(bootstrap);
       if (new TextEncoder().encode(serialized).length > 16 * 1024) return yield* LspFault.make({code: 'capacity'});
-      const probe = requestSemanticEndpoint(socket, bootstrap.token, {operation: 'status'}).pipe(
-        Effect.timeoutOption(250),
-        Effect.map(
-          result =>
-            Option.isSome(result) &&
-            typeof result.value === 'object' &&
-            result.value !== null &&
-            'experimental' in result.value &&
-            result.value.experimental === true,
-        ),
-        Effect.orElseSucceed(() => false),
-      );
+      // Holding the worker lease proves that no worker runs while the file changes; a worker reads it under that lease.
+      // The wait covers an accepted shutdown (1 s idle poll, 2 s graceful close, teardown); startup waiters outlast it.
+      if (publish === 'replace')
+        yield* withSemanticEndpointLock(directory, privateDirectory, 'worker.lock', 6000, assertWorkerSync =>
+          publishSemanticEndpointBootstrap(
+            directory,
+            privateDirectory,
+            serialized,
+            () => {
+              assertCurrentSync();
+              assertWorkerSync();
+            },
+            'replace',
+          ),
+        );
+      const probe = semanticEndpointReplies(socket, bootstrap.token, 'status', 250);
       if (!(yield* probe)) {
         // Only cheap canonical/private-root fences precede control-plane publication. Selected jobs own byte trust.
-        if (!existing)
+        if (publish === 'exclusive')
           yield* publishSemanticEndpointBootstrap(directory, privateDirectory, serialized, assertCurrentSync);
         const name = (effectOptionalValue =>
           effectOptionalValue == null ? undefined : EffectString.toLowerCase(effectOptionalValue))(
@@ -1936,7 +1893,6 @@ export const runSemanticCoordinatorWorker = Effect.fn('semantic.worker')(functio
   if (arguments_.length !== 2 || arguments_[0] !== '--config') return yield* LspFault.make({code: 'protocol'});
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const bootstrap = yield* readSemanticBootstrap(arguments_[1]);
   const system = yield* SystemInfo;
   const command = yield* CommandExecutor;
   const childEnvironmentPolicy = yield* ChildEnvironmentPolicy;
@@ -1945,6 +1901,8 @@ export const runSemanticCoordinatorWorker = Effect.fn('semantic.worker')(functio
   return yield* withSemanticEndpointLock(directory, privateDirectory, 'worker.lock', 250, () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Read under the worker lease: a bootstrap replaced while this worker waited is the one it serves.
+        const bootstrap = yield* readSemanticBootstrap(arguments_[1]);
         const socket = path.join(directory, 'rpc.sock');
         yield* fs.remove(socket).pipe(Effect.ignore);
         const verify = (

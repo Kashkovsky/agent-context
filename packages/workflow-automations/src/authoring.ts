@@ -9,6 +9,9 @@ import {Option as EffectOption} from 'effect';
 
 const invalid = (message: string, detail?: {readonly path: string; readonly limit?: number}) =>
   WorkflowAutomationError.make({code: 'invalid-document', message, ...(detail === undefined ? {} : {detail})});
+/** The single phase ID of every compact-origin plan; compact bindings use this key. */
+export const NATIVE_COMPACT_PHASE_ID = 'compact';
+
 const AUTHORING_CONTROL_CHARACTER = /[^\u0020-\u007e\u00a0-\u{10ffff}]/u;
 const AUTHORING_TEXT_CONTROL_CHARACTER = /(?!\n)[^\u0020-\u007e\u00a0-\u{10ffff}]/u;
 const boundedText = (maximum: number, nonblank = false, singleLine = false) =>
@@ -644,7 +647,7 @@ export function projectNativeCompactIntent(
     target: {summary: compact.desiredChange, components: [], contracts: [], diagram: ''},
     phases: [
       {
-        id: 'compact',
+        id: NATIVE_COMPACT_PHASE_ID,
         title: compact.title,
         outcome: compact.desiredChange,
         dependsOn: [],

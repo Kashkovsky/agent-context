@@ -297,6 +297,36 @@ describe('native task actions', () => {
       ).toMatchObject({failure: {code: 'pr-source-mismatch'}});
       expect(observations).toBe(2);
       expect(yield* f.fs.readFileString(f.statePath())).toBe(beforeOpen);
+      // The PR head branch on the remote can have another name than the local phase branch.
+      const remoteBranch = CommandExecutor.of({
+        ...executor,
+        execute: (executable, args, options) =>
+          prProvider
+            .execute(executable, args, options)
+            .pipe(
+              Effect.map(result =>
+                executable === 'gh' && EffectArray.some(args, arg => EffectString.includes('headSha: .head.sha')(arg))
+                  ? {...result, stdout: JSON.stringify({...JSON.parse(result.stdout), headBranch: 'fix/remote-one'})}
+                  : result,
+              ),
+            ),
+      });
+      const aliased = object(
+        yield* runNativeTaskActionCore(f.config, {...adopt, pr: {...openPr, branch: 'fix/remote-one'}}).pipe(
+          Effect.provideService(CommandExecutor, remoteBranch),
+        ),
+      );
+      expect(decodeNativeTaskActionRef(String(aliased.deliveryRef))?.delivery?.pr).toMatchObject({
+        branch: 'fix/remote-one',
+        headSha,
+      });
+      expect(
+        yield* runNativeTaskActionCore(f.config, {
+          ...adopt,
+          pr: {...openPr, branch: 'fix/remote-one', headSha: EffectString.repeat(40)('f')},
+        }).pipe(Effect.provideService(CommandExecutor, remoteBranch), Effect.result),
+      ).toMatchObject({failure: {code: 'pr-source-mismatch'}});
+      expect(yield* f.fs.readFileString(f.statePath())).toBe(beforeOpen);
       const provisional = object(
         yield* runNativeTaskActionCore(f.config, adopt).pipe(Effect.provideService(CommandExecutor, prProvider)),
       );
@@ -3127,6 +3157,22 @@ describe('native task actions', () => {
           }).pipe(Effect.provideService(CurrentNativeJobAutoLaunch, false)),
         );
         expect(closeout).toMatchObject({status: 'pending', stage: 'prepare'});
+      }).pipe(run),
+    windowsRealGitFixtureTimeout,
+  );
+
+  effectIt.effect(
+    'delivers and watches a PR whose remote head branch differs from the local phase branch',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture(['one'], 'pr');
+        yield* publishOpenHistoricalPhase(f, 'one', 'main', 78, true, undefined, 'fix/remote-one');
+        const phase = (yield* readNativeWorkflowState(f.config, 'native-run'))?.state.cycle?.state.phases.one;
+        expect(phase?.delivery).toMatchObject({
+          pr: {branch: 'fix/remote-one', state: 'open'},
+          watch: {state: 'active'},
+        });
+        expect(phase?.delivery?.pr?.headSha).toBe(phase?.head);
       }).pipe(run),
     windowsRealGitFixtureTimeout,
   );

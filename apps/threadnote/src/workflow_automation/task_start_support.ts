@@ -1,6 +1,10 @@
 import {Array as EffectArray, Option as EffectOption, Predicate, Schema} from 'effect';
 import * as EffectRecord from 'effect/Record';
-import {NativeCompactIntentSchema, type NativeCompactIntent} from '@threadnote/workflow-automations/authoring';
+import {
+  NATIVE_COMPACT_PHASE_ID,
+  NativeCompactIntentSchema,
+  type NativeCompactIntent,
+} from '@threadnote/workflow-automations/authoring';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {nativeNext, nativeNextCommand} from '@threadnote/workflow-automations/gates';
@@ -8,6 +12,16 @@ import {NativeBranchBindingsSchema, NativeTaskStartRequestSchema} from '@threadn
 
 export const decodeStoredBindings = (value: unknown) =>
   Schema.decodeUnknownOption(NativeBranchBindingsSchema)(value).pipe(EffectOption.getOrUndefined);
+
+/** A compact plan has one phase, so a start refuses other binding keys instead of echoing them into a failing confirm. */
+export const compactBindingsMessage = (bindings: object | undefined) =>
+  bindings === undefined || (EffectRecord.keys(bindings).length === 1 && NATIVE_COMPACT_PHASE_ID in bindings)
+    ? undefined
+    : `A compact plan has one phase, ${NATIVE_COMPACT_PHASE_ID}. Key bindings by that phase ID, not by project: {"${NATIVE_COMPACT_PHASE_ID}":{"branch":"<branch>","baseBranch":"<base>"}}.`;
+
+/** Names the phase IDs that compact-confirm bindings must cover. */
+export const phaseBindingsInput = (phaseIds: ReadonlyArray<string>) =>
+  `An exact branch/base-branch binding for every phase, keyed by phase ID: ${EffectArray.join(phaseIds, ', ')}`;
 
 /** A compact start that received delivery or bindings returns a confirm hint with them already filled in. */
 export const withConfirmArguments = <A extends object>(

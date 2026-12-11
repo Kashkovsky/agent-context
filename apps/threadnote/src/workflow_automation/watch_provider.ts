@@ -372,7 +372,7 @@ export const verifyNativeWatchBoundPr = Effect.fn('nativeWatch.verifyBoundPr')(f
       'GET',
       `repos/${target.owner}/${target.repo}/pulls/${target.number}`,
       '--jq',
-      '{number, url: .html_url, baseRepository: .base.repo.full_name, baseBranch: .base.ref, headBranch: .head.ref, headSha: .head.sha, state, merged, mergeCommit: .merge_commit_sha}',
+      '{number, url: .html_url, baseRepository: .base.repo.full_name, headRepository: .head.repo.full_name, baseBranch: .base.ref, headBranch: .head.ref, headSha: .head.sha, state, merged, mergeCommit: .merge_commit_sha}',
     ],
     {timeoutMs: 15_000, maxOutputBytes: 16_384, sensitiveOutput: true},
   ).pipe(Effect.mapError(() => fail('provider-transport', true)));
@@ -385,6 +385,9 @@ export const verifyNativeWatchBoundPr = Effect.fn('nativeWatch.verifyBoundPr')(f
     raw.url !== pr ||
     typeof raw.baseRepository !== 'string' ||
     EffectString.toLowerCase(raw.baseRepository) !== EffectString.toLowerCase(`${target.owner}/${target.repo}`) ||
+    // A PR from a fork is not the same-repository PR that the local proof describes.
+    typeof raw.headRepository !== 'string' ||
+    EffectString.toLowerCase(raw.headRepository) !== EffectString.toLowerCase(raw.baseRepository) ||
     raw.headSha !== expected.head ||
     typeof raw.baseBranch !== 'string' ||
     typeof raw.headBranch !== 'string' ||

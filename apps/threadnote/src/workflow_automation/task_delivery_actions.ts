@@ -232,8 +232,6 @@ export const runNativeTaskPrDelivery = (
     );
     if (snapshots.length !== 1)
       return yield* fail('snapshot-ambiguous', 'PR delivery needs one unique canonical reviewed snapshot.');
-    if (request.pr.branch !== phase.branch)
-      return yield* fail('pr-source-mismatch', 'The supplied PR head and branch must match the validated phase.');
     const userAuthority = request.userAuthority ?? proof.delivery?.userAuthority;
     // A replay that omits publication keeps the stored receipt's publication, like its authority.
     const publication = request.publication ?? proof.delivery?.publication;
@@ -267,7 +265,7 @@ export const runNativeTaskPrDelivery = (
       deliveryHead = sourceReady.head;
     }
     if (request.pr.headSha !== deliveryHead)
-      return yield* fail('pr-source-mismatch', 'The supplied PR head and branch must match the validated phase.');
+      return yield* fail('pr-source-mismatch', 'The supplied PR head must match the validated phase head.');
     const supplied = {
       phaseId: ref.phaseId,
       phaseHash: ref.phaseHash,
@@ -835,11 +833,6 @@ export const runNativeTaskPrWatch = (
       phase.tree !== validation.sourceTree ||
       phase.phaseHash !== validation.phaseHash ||
       (phase.delivery !== undefined && embeddedDelivery.headSha !== phase.head) ||
-      (phase.delivery === undefined &&
-        !EffectArray.some(
-          runtime.state.plan.phases,
-          item => item.id === validation.phaseId && item.branch === embeddedDelivery.pr?.branch,
-        )) ||
       !phase.validation ||
       !validationRefMatches(phase, validation.payloadDigest, validation.sourceHead) ||
       !deliveryMatches(phase.delivery)
@@ -1414,14 +1407,12 @@ export const runNativeTaskPrWatch = (
         return {status: 'terminal-empty', watchId, prUrl: watch.envelope.state.pr, revision: watch.revision};
       yield* verifyNativeCycleDeliveryRepository(checkout, embeddedDelivery);
       if (phase.delivery === undefined) {
-        const approved = EffectArray.filter(runtime.state.plan.phases, item => item.id === validation.phaseId);
-        if (approved.length !== 1 || approved[0].branch !== embeddedDelivery.pr.branch)
-          return yield* fail(
-            'stale-delivery-ref',
-            'Renewal requires the canonical approved phase branch and base binding.',
-          );
+        const approved = Option.getOrUndefined(
+          EffectArray.findFirst(runtime.state.plan.phases, item => item.id === validation.phaseId),
+        );
+        if (!approved) return yield* fail('stale-delivery-ref', 'Renewal requires the approved plan phase.');
         const {baseRefBinding: _untrustedBinding, ...pr} = embeddedDelivery.pr;
-        yield* bindNativeCycleDeliveryBase(checkout, approved[0].baseBranch, {...embeddedDelivery, pr});
+        yield* bindNativeCycleDeliveryBase(checkout, approved.baseBranch, {...embeddedDelivery, pr});
       }
       const renewed = yield* runNativeWatch(config, {
         protocolVersion: 1,

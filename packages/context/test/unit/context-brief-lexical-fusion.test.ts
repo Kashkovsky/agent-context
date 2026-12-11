@@ -18,12 +18,16 @@ const card = (id: string, path: string, kind = 'method'): ContextBriefGraphCardV
   repositoryKey: 'owner/repo',
   symbol: {kind, language: 'typescript', line: 1, name: id, path, qualifiedName: id},
 });
-const hit = (path: string, rank: number): ContextBriefLexicalHitV1 => ({
+const hit = (
+  path: string,
+  rank: number,
+  terms: readonly string[] = ['editor.limit', 'EditorGroup'],
+): ContextBriefLexicalHitV1 => ({
   id: `lexical:${path}:3`,
   line: 3,
   path,
   rank,
-  terms: ['editor.limit', 'EditorGroup'],
+  terms,
 });
 const evidence = (cards: readonly ContextBriefGraphCardV1[]): ContextBriefGraphEvidenceV1 => ({
   cards: EffectArray.map(cards, (value, rank) => ({...value, rank})),
@@ -38,7 +42,7 @@ const evidence = (cards: readonly ContextBriefGraphCardV1[]): ContextBriefGraphE
 const paths = (graph: ContextBriefGraphEvidenceV1) => EffectArray.map(graph.cards, value => value.symbol.path);
 
 describe('Context Brief lexical fusion', () => {
-  it('ranks a file both lanes find first, then interleaves the lanes with the text match first on a tie', () => {
+  it('ranks a file both lanes find first, then interleaves the lanes with a text match of several terms first on a tie', () => {
     const graph = evidence([card('a1', 'a.ts'), card('a2', 'a.ts'), card('b', 'b.ts'), card('c', 'c.ts')]);
     const anchored = evidence([card('x', 'x.ts', 'module'), card('xm', 'x.ts')]);
     const fused = fuseContextBriefLexicalGraphCards(graph, anchored, [hit('x.ts', 0), hit('c.ts', 1)]);
@@ -52,6 +56,13 @@ describe('Context Brief lexical fusion', () => {
     });
     expect(fused.contracts).toBe(graph.contracts);
     expect(fused.citationValidationFence).toBe(graph.citationValidationFence);
+  });
+
+  it('lets the graph match keep a tie against a text match of one term', () => {
+    const graph = evidence([card('a', 'a.ts'), card('b', 'b.ts')]);
+    const anchored = evidence([card('x', 'x.xml', 'module'), card('y', 'y.ts', 'module')]);
+    const hits = [hit('x.xml', 0, ['SdkChange']), hit('y.ts', 1, ['computeRepository'])];
+    expect(paths(fuseContextBriefLexicalGraphCards(graph, anchored, hits))).toEqual(['a.ts', 'x.xml', 'b.ts', 'y.ts']);
   });
 
   it('keeps the task read when no text match resolves and asks only for unseen paths', () => {

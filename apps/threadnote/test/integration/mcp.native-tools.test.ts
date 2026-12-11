@@ -1873,6 +1873,29 @@ describe('Threadnote MCP toolsets', () => {
     );
   });
 
+  it('reports entries that nodeLimit omits and returns only URIs for simple listings', async () => {
+    await withMcpClient(
+      async (client, fixture) => {
+        for (const topic of ['list-a', 'list-b', 'list-c'])
+          await writeCanonicalMemory(fixture.home, `${topic}.md`, canonicalMemoryContent(topic, `Body ${topic}.`));
+        const uri = 'threadnote://user/test-user/memories/durable/projects/threadnote';
+        const complete = await client.callTool({arguments: {simple: true, uri}, name: 'list_context'});
+        const uris = arrayField(complete.structuredContent, 'entries') ?? [];
+        expect(uris).toHaveLength(3);
+        expect(complete.structuredContent).not.toHaveProperty('omitted');
+        for (const entry of uris) expect(typeof entry).toBe('string');
+        const limited = await client.callTool({arguments: {nodeLimit: 1, simple: true, uri}, name: 'list_context'});
+        expect(limited.structuredContent).toEqual({
+          entries: [uris[0]],
+          omitted: uris.length - 1,
+          total: uris.length,
+        });
+        expect(JSON.stringify(limited.content)).toContain(`${uris.length - 1} more`);
+      },
+      {toolset: 'core'},
+    );
+  });
+
   it('records deferred synchronization and read-only retrieval phases without private inputs', async () => {
     await withMcpClient(
       async (client, fixture) => {
