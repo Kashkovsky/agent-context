@@ -155,7 +155,9 @@ export function teamMemoryToolHandlerWrapper(options: TeamMemoryToolWrapperOptio
       // interruption waits for uninterruptible cleanup in the handler, so a call can still end a little after it.
       // Every tool has the deadline, `remember_context` too: a server write commits inside an uninterruptible share
       // lock section and returns its receipt after the fsync, and a same-content retry makes no new commit and
-      // returns the original sequence, so a retry after the deadline is safe.
+      // returns the original sequence (with the same keyword arguments too). A same-content handoff retry returns
+      // its original sequence when it names the stored handoff with replaceUri; without it, the handoff write
+      // answers that the handoff already exists. The message says so.
       const bounded = admitted.pipe(
         Effect.timeoutOrElse({
           duration: options.deadlineSeconds * 1000,
@@ -164,7 +166,7 @@ export function teamMemoryToolHandlerWrapper(options: TeamMemoryToolWrapperOptio
               teamMemoryRetryResult(
                 'deadline-exceeded',
                 name === 'remember_context'
-                  ? `Threadnote team memory stopped remember_context at its ${options.deadlineSeconds}-second deadline. The write may be stored; sending the same write again is safe and returns its receipt.`
+                  ? `Threadnote team memory stopped remember_context at its ${options.deadlineSeconds}-second deadline. The write may be stored. Sending the same durable write again is safe and returns its receipt. To send a handoff again, pass replaceUri with its memory URI; without it, a stored handoff answers that it already exists.`
                   : `Threadnote team memory stopped ${name} at its ${options.deadlineSeconds}-second deadline.`,
                 TEAM_MEMORY_BUSY_RETRY_AFTER_SECONDS,
               ),

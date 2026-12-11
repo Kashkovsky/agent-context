@@ -18,6 +18,7 @@ import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import type {SharedMemoryServerMode} from '@threadnote/threadnote/effect/share/lock';
 import {registerMemoryWriteStatusTool} from '@threadnote/threadnote/mcp/server/store';
 import {makeTeamMemoryMetrics, type TeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
+import {makeTeamMemoryWriteJournal} from '@threadnote/threadnote/team_memory_server/write_journal';
 import {
   classifyPushFailure,
   makeTeamMemoryWriter,
@@ -82,7 +83,12 @@ const fakeSharedWrite = (worktree: string, topic: string, root: string) => (mode
         };
       }),
     );
-  }).pipe(Effect.orDie);
+    // Like the real write, a failure becomes an error result.
+  }).pipe(
+    Effect.catch(error =>
+      Effect.succeed({content: [{type: 'text' as const, text: String(error)}], isError: true as const}),
+    ),
+  );
 
 const rootOf = (share: string) => `threadnote://user/${USER}/memories/shared/${share}`;
 
@@ -101,10 +107,27 @@ const ok = Effect.succeed(gitResult('', 0));
 const fails = (stderr: string) => Effect.succeed(gitResult('', 1, stderr));
 
 /**
- * Lets forked pipeline fibers run without moving the test clock. The journal and the fsync do real file I/O, so
- * this waits a little live time.
+ * Waits until a condition holds, without moving the test clock. The pipeline fibers do real file I/O for the journal
+ * and the fsync, so the check runs again after a short live wait, at most 1000 times.
  */
-const settle = TestClock.withLive(Effect.sleep('150 millis'));
+const until = <E, R>(what: string, check: Effect.Effect<boolean, E, R>) =>
+  Effect.gen(function* () {
+    for (let attempt = 0; attempt < 1000; attempt += 1) {
+      if (yield* check) return;
+      yield* TestClock.withLive(Effect.sleep('5 millis'));
+    }
+    return yield* Effect.die(new Error(`Timed out waiting for ${what}`));
+  });
+
+/** True while a fiber sleeps on the test clock, for example in a push backoff. */
+const sleeping = TestClock.testClockWith(clock =>
+  Effect.sync(
+    () => Predicate.hasProperty(clock, 'sleeps') && EffectArray.isArray(clock.sleeps) && clock.sleeps.length > 0,
+  ),
+);
+
+const stateOf = (writer: Effect.Success<ReturnType<typeof makeTeamMemoryWriter>>, operationId: string) =>
+  Effect.map(writer.writeStatus(operationId), result => (result === undefined ? undefined : structured(result).state));
 
 describe('team memory write pipeline', () => {
   effectIt.effect('a receipt waits for the fsync of the memory file and names a pending push', () =>
@@ -140,8 +163,10 @@ describe('team memory write pipeline', () => {
         scripted,
       );
       const receipt = yield* Effect.forkChild(write(writer, worktrees, 'docs', 'cache'));
-      yield* settle;
-      expect(git.commits).toHaveLength(1);
+      yield* until(
+        'the commit',
+        Effect.sync(() => git.commits.length === 1),
+      );
       expect(receipt.pollUnsafe()).toBeUndefined();
       expect(events).toEqual([]);
       yield* Deferred.succeed(gate, undefined);
@@ -162,8 +187,10 @@ describe('team memory write pipeline', () => {
       const git = makeScriptedShareGit(worktree => (EffectString.endsWith('docs')(worktree) ? never : ok));
       const {writer, worktrees} = yield* startWriter(git.runner);
       yield* write(writer, worktrees, 'docs', 'first');
-      yield* settle;
-      expect(git.pushes(worktrees.docs)).toBe(1);
+      yield* until(
+        'the docs push',
+        Effect.sync(() => git.pushes(worktrees.docs) === 1),
+      );
       const burst = yield* Effect.forkChild(
         Effect.forEach(EffectArray.range(1, 20), index => write(writer, worktrees, 'docs', `burst-${index}`), {
           concurrency: 'unbounded',
@@ -173,11 +200,11 @@ describe('team memory write pipeline', () => {
       const mobile = yield* write(writer, worktrees, 'mobile', 'sync');
       expect(yield* Clock.currentTimeMillis).toBe(started);
       expect(structured(mobile)).toMatchObject({pushState: 'pending', share: 'mobile'});
-      yield* settle;
+      yield* until(
+        'the mobile push',
+        Effect.map(stateOf(writer, String(structured(mobile).operationId)), state => state === 'pushed'),
+      );
       expect(git.pushes(worktrees.mobile)).toBe(1);
-      expect(yield* writer.writeStatus(String(structured(mobile).operationId))).toMatchObject({
-        structuredContent: {state: 'pushed'},
-      });
       yield* Fiber.join(burst);
       expect(git.pushes(worktrees.docs)).toBe(1);
     }).pipe(provideTestLayer(ApplicationLayer)),
@@ -194,7 +221,10 @@ describe('team memory write pipeline', () => {
       );
       const {writer, worktrees} = yield* startWriter(git.runner);
       yield* write(writer, worktrees, 'docs', 'first');
-      yield* settle;
+      yield* until(
+        'a stuck docs share',
+        Effect.map(writer.shareStatuses, statuses => statuses[0]?.state === 'stuck'),
+      );
       expect(yield* write(writer, worktrees, 'docs', 'second')).toMatchObject({
         isError: true,
         structuredContent: {failureCode: 'share-stuck', share: 'docs'},
@@ -214,6 +244,14 @@ effectIt.layer(TestSystemInfoLayer)('push failure classes', it => {
       expect(classifyPushFailure('remote: Repository not found.')).toBe('permanent');
       expect(classifyPushFailure(' ! [remote rejected] main -> main (protected branch hook declined)')).toBe(
         'permanent',
+      );
+      expect(classifyPushFailure(' ! [remote rejected] main -> main (cannot lock ref)')).toBe('transient');
+      expect(classifyPushFailure('remote: access denied\nfatal: The requested URL returned error: 403')).toBe(
+        'permanent',
+      );
+      expect(classifyPushFailure('remote: access denied\nfatal: The requested URL returned error: 401')).toBe('auth');
+      expect(classifyPushFailure('remote: API rate limit exceeded\nfatal: The requested URL returned error: 403')).toBe(
+        'transient',
       );
     }),
   );
@@ -242,21 +280,28 @@ describe('push retry by class', () => {
       const status = statusTool(writer, home);
       const receipt = yield* write(writer, worktrees, 'docs', 'cache');
       const operationId = String(structured(receipt).operationId);
-      yield* settle;
+      const backoffAfter = (count: number) =>
+        until(
+          `backoff after push ${count}`,
+          Effect.map(sleeping, waiting => waiting && attempts.length === count),
+        );
+      yield* backoffAfter(1);
       expect(yield* status(operationId)).toBe('pending');
       expect((yield* writer.shareStatuses)[0]).toMatchObject({share: 'docs', state: 'degraded'});
       expect(structured(yield* write(writer, worktrees, 'docs', 'during-outage'))).toMatchObject({
         shareHealth: 'degraded',
       });
       yield* TestClock.adjust(2000);
-      yield* settle;
+      yield* backoffAfter(2);
       yield* TestClock.adjust(4000);
-      yield* settle;
+      yield* backoffAfter(3);
       expect(yield* status(operationId)).toBe('pending');
       yield* TestClock.adjust(8000);
-      yield* settle;
+      yield* until(
+        'the push after recovery',
+        Effect.map(status(operationId), state => state === 'pushed'),
+      );
       expect(attempts).toEqual([0, 2000, 6000, 14_000]);
-      expect(yield* status(operationId)).toBe('pushed');
       expect((yield* writer.shareStatuses)[0]).toMatchObject({share: 'docs', state: 'healthy', unpushedCommits: 0});
       const scraped = yield* metrics.scrape({recallQueued: 0, recallRunning: 0, sessions: 0});
       expect(scraped).toContain('threadnote_share_push_total{push_result="transient",share="docs"} 3');
@@ -272,15 +317,22 @@ describe('push retry by class', () => {
           : ok,
       );
       const {writer, worktrees, metrics} = yield* startWriter(git.runner);
-      yield* write(writer, worktrees, 'docs', 'first');
-      yield* settle;
+      const first = yield* write(writer, worktrees, 'docs', 'first');
+      yield* until(
+        'the first write in Git',
+        Effect.map(stateOf(writer, String(structured(first).operationId)), state => state === 'pushed'),
+      );
       expect(git.pushes()).toBe(2);
       yield* write(writer, worktrees, 'docs', 'second');
-      yield* settle;
-      expect(git.pushes()).toBe(4);
+      yield* until(
+        'the backoff after two 401 answers',
+        Effect.map(sleeping, waiting => waiting && git.pushes() === 4),
+      );
       yield* TestClock.adjust(2000);
-      yield* settle;
-      expect(git.pushes()).toBe(5);
+      yield* until(
+        'the push after the backoff',
+        Effect.sync(() => git.pushes() === 5),
+      );
       const scraped = yield* metrics.scrape({recallQueued: 0, recallRunning: 0, sessions: 0});
       expect(scraped).toContain('threadnote_share_push_token_failures_total{share="docs"} 1');
     }).pipe(provideTestLayer(Layer.merge(ApplicationLayer, TestSystemInfoLayer))),
@@ -293,11 +345,16 @@ describe('push retry by class', () => {
       );
       const {writer, worktrees} = yield* startWriter(git.runner);
       const receipt = yield* write(writer, worktrees, 'docs', 'cache');
-      yield* settle;
+      yield* until(
+        'the push after the rebase',
+        Effect.map(stateOf(writer, String(structured(receipt).operationId)), state => state === 'pushed'),
+      );
       const commands = EffectArray.map(git.calls, call => call.args[0]);
       expect(EffectArray.filter(commands, command => command !== 'rev-parse')).toEqual([
         'log',
+        'status',
         'log',
+        'status',
         'push',
         'fetch',
         'merge-base',
@@ -305,10 +362,7 @@ describe('push retry by class', () => {
         'rev-list',
         'push',
       ]);
-      expect(yield* writer.writeStatus(String(structured(receipt).operationId))).toMatchObject({
-        structuredContent: {state: 'pushed'},
-      });
-      expect((yield* writer.shareStatuses)[0]).toMatchObject({state: 'healthy'});
+      expect((yield* writer.shareStatuses)[0]).toMatchObject({lastPushResult: 'ok', state: 'healthy'});
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
@@ -317,14 +371,89 @@ describe('push retry by class', () => {
       const git = makeScriptedShareGit(() => fails('remote: Repository not found.'));
       const {writer, worktrees} = yield* startWriter(git.runner);
       const receipt = yield* write(writer, worktrees, 'docs', 'cache');
-      yield* settle;
-      expect((yield* writer.shareStatuses)[0]).toMatchObject({reason: 'permanent-error', state: 'stuck'});
+      yield* until(
+        'a stuck docs share',
+        Effect.map(writer.shareStatuses, statuses => statuses[0]?.state === 'stuck'),
+      );
+      expect((yield* writer.shareStatuses)[0]).toMatchObject({
+        lastPushResult: 'permanent',
+        reason: 'permanent-error',
+        state: 'stuck',
+      });
       yield* TestClock.adjust(60 * 60 * 1000);
-      yield* settle;
+      expect(yield* sleeping).toBe(false);
       expect(git.pushes()).toBe(1);
       expect(yield* writer.writeStatus(String(structured(receipt).operationId))).toMatchObject({
         structuredContent: {state: 'stuck'},
       });
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('a fetch that waits on the network does not block writes to its share', () =>
+    Effect.gen(function* () {
+      const network = yield* Deferred.make<void>();
+      const git = makeScriptedShareGit(
+        (_worktree, attempt) => (attempt === 1 ? fails(' ! [rejected]        main -> main (fetch first)') : ok),
+        call => (call.args[0] === 'fetch' ? Effect.as(Deferred.await(network), gitResult()) : undefined),
+      );
+      const {writer, worktrees} = yield* startWriter(git.runner);
+      yield* write(writer, worktrees, 'docs', 'first');
+      yield* until(
+        'the fetch',
+        Effect.sync(() => EffectArray.some(git.calls, call => call.args[0] === 'fetch')),
+      );
+      const second = yield* write(writer, worktrees, 'docs', 'second');
+      expect(structured(second)).toMatchObject({pushState: 'pending', share: 'docs'});
+      yield* Deferred.succeed(network, undefined);
+      yield* until(
+        'the second write in Git',
+        Effect.map(stateOf(writer, String(structured(second).operationId)), state => state === 'pushed'),
+      );
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('a commit whose journal append fails still pushes, counts in health, and says it is committed', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const network = yield* Deferred.make<void>();
+      const git = makeScriptedShareGit(() => Effect.as(Deferred.await(network), gitResult()));
+      const {writer, worktrees} = yield* startWriter(git.runner);
+      // A directory in place of the journal file makes every append fail.
+      yield* fs.remove(writer.journal.file, {force: true});
+      yield* fs.makeDirectory(writer.journal.file);
+      const result = yield* write(writer, worktrees, 'docs', 'cache');
+      expect(result).toMatchObject({isError: true, structuredContent: {failureCode: 'journal-unavailable'}});
+      expect(JSON.stringify(result.content)).toContain('committed');
+      expect((yield* writer.shareStatuses)[0]).toMatchObject({
+        oldestUnpushedAgeSeconds: 0,
+        share: 'docs',
+        unpushedCommits: 1,
+      });
+      yield* Deferred.succeed(network, undefined);
+      yield* until(
+        'the push of the unjournaled commit',
+        Effect.map(writer.shareStatuses, statuses => statuses[0]?.unpushedCommits === 0),
+      );
+      expect(git.pushes(worktrees.docs)).toBe(1);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('the journal keeps only the latest record of a URI once its writes are pushed', () =>
+    Effect.gen(function* () {
+      const git = makeScriptedShareGit(() => ok);
+      const {home, writer, worktrees} = yield* startWriter(git.runner);
+      for (let index = 0; index < 5; index += 1) yield* write(writer, worktrees, 'docs', 'cache');
+      yield* until(
+        'the last write in Git',
+        Effect.map(stateOf(writer, 'tm-5'), state => state === 'pushed'),
+      );
+      expect(writer.journal.retainedRecords()).toBe(1);
+      expect(writer.journal.unpushedWrites('docs')).toEqual([]);
+      expect(yield* stateOf(writer, 'tm-1')).toBe('settled');
+      expect(yield* stateOf(writer, 'tm-6')).toBeUndefined();
+      const reloaded = yield* makeTeamMemoryWriteJournal(home);
+      expect(reloaded.retainedRecords()).toBe(1);
+      expect(reloaded.lastSequence()).toBe(5);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

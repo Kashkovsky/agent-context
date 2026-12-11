@@ -63,7 +63,7 @@ const inactiveMemoryForTopic = Effect.fn('mcpServer.inactiveMemoryForTopic')(fun
 /**
  * Decide an `expectedContentHash` write inside the URI lock. A returned result is final: a memory-conflict
  * failure, or an unchanged-content success when the write would change nothing at all (same URI, same
- * references, no keyword arguments). `undefined` lets the write go on.
+ * references, and the same keywords when the call passes keyword arguments). `undefined` lets the write go on.
  * `target` is the memory the hash belongs to (the replaceUri target, else the destination).
  */
 export const expectedContentHashOutcome = Effect.fn('mcpServer.expectedContentHashOutcome')(function* (
@@ -79,7 +79,7 @@ export const expectedContentHashOutcome = Effect.fn('mcpServer.expectedContentHa
   options: {
     /** An occupied destination that is not the target; it still counts as existing for `absent`. */
     readonly destination?: MemoryRecord;
-    /** Keyword arguments can change the stored file without changing the hash. */
+    /** Keyword arguments can change the stored file without changing the hash, so the keywords are compared too. */
     readonly keywordArguments: boolean;
     /** Directories for archived, expired or superseded copies; empty where the store has no such state. */
     readonly inactiveDirectoryUris: () => readonly string[];
@@ -92,7 +92,10 @@ export const expectedContentHashOutcome = Effect.fn('mcpServer.expectedContentHa
   if (
     target !== undefined &&
     incomingRecord !== undefined &&
-    !options.keywordArguments &&
+    // Keyword arguments can change the stored file without changing the hash; a retry with the same keywords is
+    // still unchanged, so it does not turn into a false memory-conflict.
+    (!options.keywordArguments ||
+      JSON.stringify(target.metadata.keywords ?? []) === JSON.stringify(incomingRecord.metadata.keywords ?? [])) &&
     target.uri === incoming.uri &&
     currentHash === incomingHash &&
     JSON.stringify(target.metadata.references ?? []) === JSON.stringify(incomingRecord.metadata.references ?? [])

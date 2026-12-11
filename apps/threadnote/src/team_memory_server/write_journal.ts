@@ -1,14 +1,4 @@
-import {
-  Array as EffectArray,
-  Clock,
-  Effect,
-  FileSystem,
-  Option,
-  Path,
-  Schema,
-  Semaphore,
-  String as EffectString,
-} from 'effect';
+import {Clock, Effect, FileSystem, Option, Path, Schema, Semaphore, String as EffectString} from 'effect';
 import {syncDirectoryBestEffort} from '@threadnote/platform/file/durability';
 
 /** The journal file in the writer data home. It is on the writer volume and is never committed to Git. */
@@ -21,8 +11,13 @@ const WriteRecord = Schema.Struct({
   uri: Schema.String,
   share: Schema.optionalKey(Schema.String),
   path: Schema.optionalKey(Schema.String),
-  /** False when the write made no commit, for example an unchanged retry adopted after a crash. */
+  /**
+   * True when Git has the content of this durable write in a local commit. Only such a record can become `pushed`.
+   * Handoffs are never committed.
+   */
   committed: Schema.Boolean,
+  /** SHA-256 of the stored file, so a retry of the same content finds this record. */
+  digest: Schema.optionalKey(Schema.String),
   at: Schema.Finite,
 });
 const PushedRecord = Schema.Struct({
@@ -49,13 +44,18 @@ export interface TeamMemoryWriteAppend {
   readonly share?: string;
   readonly path?: string;
   readonly committed: boolean;
+  readonly digest?: string;
 }
 
-export interface TeamMemoryJournalOperation {
-  readonly record: TeamMemoryWriteRecord;
-  readonly conflict: boolean;
-  readonly pushed: boolean;
-}
+/** The state of one journaled write. `settled` is an older write whose record left memory; see the journal. */
+export type TeamMemoryJournalOperation =
+  | {
+      readonly _tag: 'known';
+      readonly record: TeamMemoryWriteRecord;
+      readonly conflict: boolean;
+      readonly pushed: boolean;
+    }
+  | {readonly _tag: 'settled'};
 
 export const teamMemoryOperationId = (sequence: number) => `tm-${sequence}`;
 
@@ -69,7 +69,11 @@ export function teamMemoryOperationSequence(operationId: string): number | undef
  * next sequence, across every share and handoff, so the sequence grows by one for each write and survives a
  * restart. `pushed` and `conflict` records carry no sequence; they mark the state of earlier writes. Each append is
  * fsynced before it returns, so a receipt never names a sequence that a crash can lose. A torn last line from a
- * crash is skipped on load.
+ * crash is skipped on load, and the next append starts on a new line.
+ *
+ * Memory stays bounded: it keeps the latest record of each URI, the unpushed committed writes, and the conflict
+ * writes. An older record that is pushed or replaced leaves memory, and its status is `settled`.
+ * TODO(P5 snapshot): compact the journal file on disk; it still grows by one line per write.
  */
 export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(function* (agentContextHome: string) {
   const fs = yield* FileSystem.FileSystem;
@@ -78,21 +82,55 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
   const directory = path.dirname(file);
   yield* fs.makeDirectory(directory, {recursive: true, mode: 0o700});
   const text = yield* fs.readFileString(file).pipe(Effect.orElseSucceed(() => ''));
-  const writes = new Map<number, TeamMemoryWriteRecord>();
-  const lastByUri = new Map<string, number>();
+  /** The records in memory: the latest of each URI, the unpushed committed writes, and the conflict writes. */
+  const retained = new Map<number, TeamMemoryWriteRecord>();
+  const latestByUri = new Map<string, TeamMemoryWriteRecord>();
+  /** The committed writes of each share that the remote does not have yet, in sequence order. */
+  const unpushed = new Map<string, Map<number, TeamMemoryWriteRecord>>();
+  const conflicts = new Set<number>();
   const pushedThrough = new Map<string, number>();
   const lastByShare = new Map<string, number>();
-  const conflicts = new Set<number>();
   let sequence = 0;
+
+  const release = (record: TeamMemoryWriteRecord) => {
+    if (
+      latestByUri.get(record.uri) !== record &&
+      !conflicts.has(record.sequence) &&
+      !(record.share !== undefined && unpushed.get(record.share)?.has(record.sequence) === true)
+    )
+      retained.delete(record.sequence);
+  };
   const apply = (line: typeof JournalLine.Type) => {
     if (line.type === 'write') {
-      writes.set(line.sequence, line);
-      lastByUri.set(line.uri, line.sequence);
-      if (line.share !== undefined) lastByShare.set(line.share, line.sequence);
+      const previous = latestByUri.get(line.uri);
+      retained.set(line.sequence, line);
+      latestByUri.set(line.uri, line);
+      if (previous !== undefined) release(previous);
+      if (line.share !== undefined) {
+        lastByShare.set(line.share, line.sequence);
+        if (line.committed && line.sequence > (pushedThrough.get(line.share) ?? 0)) {
+          const shareUnpushed = unpushed.get(line.share) ?? new Map<number, TeamMemoryWriteRecord>();
+          shareUnpushed.set(line.sequence, line);
+          unpushed.set(line.share, shareUnpushed);
+        }
+      }
       sequence = Math.max(sequence, line.sequence);
-    } else if (line.type === 'pushed')
+    } else if (line.type === 'pushed') {
       pushedThrough.set(line.share, Math.max(pushedThrough.get(line.share) ?? 0, line.through));
-    else for (const conflicted of line.sequences) conflicts.add(conflicted);
+      const shareUnpushed = unpushed.get(line.share);
+      // Records are in sequence order, so the pushed ones are at the front.
+      for (const [pushedSequence, record] of shareUnpushed ?? []) {
+        if (pushedSequence > line.through) break;
+        shareUnpushed!.delete(pushedSequence);
+        release(record);
+      }
+    } else
+      for (const conflicted of line.sequences) {
+        const record = retained.get(conflicted);
+        if (record === undefined) continue;
+        conflicts.add(conflicted);
+        if (record.share !== undefined) unpushed.get(record.share)?.delete(conflicted);
+      }
   };
   for (const raw of EffectString.split('\n')(text)) {
     const decoded = decodeLine(raw);
@@ -100,18 +138,30 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
   }
   const lock = yield* Semaphore.make(1);
   const services = yield* Effect.context<FileSystem.FileSystem>();
-  // A torn last line must not join the next record.
-  let needsNewline = text.length > 0 && !EffectString.endsWith('\n')(text);
+
+  /** True when the journal file has bytes and its last byte is not a newline, for example after a torn append. */
+  const endsWithoutNewline = Effect.gen(function* () {
+    const info = yield* fs.stat(file).pipe(Effect.option);
+    if (Option.isNone(info) || info.value.size === BigInt(0)) return false;
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const handle = yield* fs.open(file, {flag: 'r'});
+        yield* handle.seek(info.value.size - BigInt(1), 'start');
+        const tail = yield* handle.readAlloc(1);
+        return Option.isSome(tail) && tail.value[0] !== 0x0a;
+      }),
+    );
+  });
 
   const writeLine = (line: typeof JournalLine.Type) =>
     Effect.scoped(
       Effect.gen(function* () {
         const created = !(yield* fs.exists(file));
+        // Check the file, not memory: an earlier append may have failed after a partial write.
+        const prefix = (yield* endsWithoutNewline) ? '\n' : '';
         const handle = yield* fs.open(file, {flag: 'a', mode: 0o600});
-        const prefix = needsNewline ? '\n' : '';
         yield* handle.writeAll(new TextEncoder().encode(`${prefix}${JSON.stringify(line)}\n`));
         yield* handle.sync;
-        needsNewline = false;
         if (created) yield* syncDirectoryBestEffort(fs, directory);
         apply(line);
       }),
@@ -124,7 +174,10 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
     )(
       Effect.gen(function* () {
         const at = yield* Clock.currentTimeMillis;
-        const record: TeamMemoryWriteRecord = {type: 'write', sequence: sequence + 1, at, ...entry};
+        // The sequence is taken before the write: after a failed write or fsync the line may still reach the disk,
+        // so the sequence is never given to another record.
+        sequence += 1;
+        const record: TeamMemoryWriteRecord = {type: 'write', sequence, at, ...entry};
         yield* writeLine(record);
         return record;
       }),
@@ -154,7 +207,10 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
         ).pipe(Effect.provideContext(services));
 
   const isPushed = (record: TeamMemoryWriteRecord) =>
-    record.share !== undefined && record.sequence <= (pushedThrough.get(record.share) ?? 0);
+    record.committed &&
+    record.share !== undefined &&
+    !conflicts.has(record.sequence) &&
+    record.sequence <= (pushedThrough.get(record.share) ?? 0);
 
   return {
     append,
@@ -163,24 +219,19 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
     file,
     isPushed,
     /** The last write record of a URI, for the sequence of an unchanged retry or a conflict. */
-    lastWriteForUri: (uri: string) => {
-      const last = lastByUri.get(uri);
-      return last === undefined ? undefined : writes.get(last);
-    },
+    lastWriteForUri: (uri: string) => latestByUri.get(uri),
     /** The highest sequence of the share, or of every write when no share is given. */
     lastSequence: (share?: string) => (share === undefined ? sequence : (lastByShare.get(share) ?? 0)),
     operation: (operationSequence: number): TeamMemoryJournalOperation | undefined => {
-      const record = writes.get(operationSequence);
-      return record === undefined
-        ? undefined
-        : {conflict: conflicts.has(record.sequence), pushed: isPushed(record), record};
+      const record = retained.get(operationSequence);
+      if (record !== undefined)
+        return {_tag: 'known', conflict: conflicts.has(record.sequence), pushed: isPushed(record), record};
+      return operationSequence <= sequence ? {_tag: 'settled'} : undefined;
     },
-    /** The committed writes of a share that the remote does not have yet. */
-    unpushedWrites: (share: string) =>
-      EffectArray.filter(
-        [...writes.values()],
-        record => record.share === share && record.committed && !isPushed(record) && !conflicts.has(record.sequence),
-      ),
+    /** The number of records in memory; it stays bounded by URIs, unpushed writes and conflicts. */
+    retainedRecords: () => retained.size,
+    /** The committed writes of a share that the remote does not have yet, oldest first. */
+    unpushedWrites: (share: string): readonly TeamMemoryWriteRecord[] => [...(unpushed.get(share)?.values() ?? [])],
   };
 });
 

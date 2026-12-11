@@ -83,7 +83,7 @@ effectIt.layer(TestSystemInfoLayer)('team memory recall gate', it => {
       yield* TestClock.adjust(55_000);
       const stopped = yield* Fiber.join(write);
       expect(stopped).toMatchObject({structuredContent: {failureCode: 'deadline-exceeded'}});
-      expect(JSON.stringify(stopped.content)).toContain('sending the same write again is safe');
+      expect(JSON.stringify(stopped.content)).toContain('Sending the same durable write again is safe');
       expect(yield* Fiber.join(status)).toMatchObject({structuredContent: {failureCode: 'deadline-exceeded'}});
     }),
   );

@@ -1,5 +1,14 @@
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Duration, Effect, FileSystem, Path, Predicate, String as EffectString} from 'effect';
+import {
+  Array as EffectArray,
+  Duration,
+  Effect,
+  FileSystem,
+  Path,
+  Predicate,
+  Schema,
+  String as EffectString,
+} from 'effect';
 import {describe, expect} from 'vitest';
 import {CommandExecutor, isGitExecutable} from '@threadnote/platform/command';
 import {loadRecallIndexData} from '@threadnote/recall/index';
@@ -86,12 +95,21 @@ const makeWriterHome = Effect.fnUntraced(function* () {
 
 type WriterHome = Effect.Success<ReturnType<typeof makeWriterHome>>;
 
-/** Counts the pushes that the pipeline runs. */
+class WriterStopped extends Schema.TaggedError<WriterStopped, {readonly brand: unique symbol}>()('WriterStopped', {
+  message: Schema.String,
+}) {}
+
+/** Counts the pushes that the pipeline runs; `failCommits` makes the next commits fail, as a crash would. */
 const countingGit = Effect.gen(function* () {
   const base = yield* makeDefaultShareGitRunner();
-  const counter = {pushes: 0};
+  const counter = {failCommits: 0, pushes: 0};
   const runner: ShareGitRunner = {
-    ...base,
+    commit: (worktree, relativePath, message) =>
+      Effect.suspend((): Effect.Effect<readonly string[], unknown> => {
+        if (counter.failCommits === 0) return base.commit(worktree, relativePath, message);
+        counter.failCommits -= 1;
+        return Effect.fail(WriterStopped.make({message: 'The writer stopped before the commit.'}));
+      }),
     run: (worktree, args) =>
       Effect.suspend(() => {
         if (args[0] === 'push') counter.pushes += 1;
@@ -196,10 +214,15 @@ describe('team memory writer over a local bare Git remote', () => {
         });
         expect(yield* remoteCommits(fixture.bare)).toBe(remoteBefore);
         yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 1, 'the batched push');
+        // The remote has the commit before the push returns and the journal marks it.
+        expect(
+          yield* eventually(
+            tool('memory_write_status', {operationId: 'tm-1'}),
+            result => structured(result).state === 'pushed',
+            'the pushed mark',
+          ),
+        ).toMatchObject({structuredContent: {retrySafe: false}});
         expect(counter.pushes).toBe(1);
-        expect(yield* tool('memory_write_status', {operationId: 'tm-1'})).toMatchObject({
-          structuredContent: {retrySafe: false, state: 'pushed'},
-        });
 
         // P3-A3: a same-content retry makes no commit and returns the original sequence.
         const commits = yield* worktreeCommits(fixture.worktree);
@@ -226,7 +249,10 @@ describe('team memory writer over a local bare Git remote', () => {
         const h2 = String(structured(updated).contentHash);
         const agentA = yield* tool(
           'remember_context',
-          remember('cache', 'The cache evicts entries after two minutes.', {expectedContentHash: h2}),
+          remember('cache', 'The cache evicts entries after two minutes.', {
+            expectedContentHash: h2,
+            keywords: ['ttl'],
+          }),
         );
         expect(structured(agentA)).toMatchObject({sequence: 4});
         const agentB = yield* tool(
@@ -237,9 +263,13 @@ describe('team memory writer over a local bare Git remote', () => {
           isError: true,
           structuredContent: {contentHash: structured(agentA).contentHash, failureCode: 'memory-conflict', sequence: 4},
         });
+        // A retry with the original hash and the same keyword arguments is unchanged, not a memory-conflict.
         const agentARetry = yield* tool(
           'remember_context',
-          remember('cache', 'The cache evicts entries after two minutes.', {expectedContentHash: h2}),
+          remember('cache', 'The cache evicts entries after two minutes.', {
+            expectedContentHash: h2,
+            keywords: ['ttl'],
+          }),
         );
         expect(structured(agentARetry)).toMatchObject({sequence: 4, unchanged: true});
         expect(yield* worktreeCommits(fixture.worktree)).toBe(commits + 3);
@@ -256,6 +286,15 @@ describe('team memory writer over a local bare Git remote', () => {
           topic: 'writer-branch',
         });
         expect(structured(handoff)).toMatchObject({pushState: 'local', sequence: 5});
+        // A handoff retry names the stored handoff, so it is an in-place rewrite of the same content.
+        const handoffRetry = yield* tool('remember_context', {
+          kind: 'handoff',
+          project: 'demo',
+          replaceUri: structured(handoff).memoryUri,
+          text: handoffText,
+          topic: 'writer-branch',
+        });
+        expect(structured(handoffRetry)).toMatchObject({pushState: 'local', sequence: 5});
         const journal = yield* fs.readFileString(`${fixture.home}/threadnote/team-memory/write-journal.jsonl`);
         expect(journal).toContain('"kind":"handoff","uri":"');
         const handoffFiles = yield* runCommand('grep', ['-rl', 'Handoff marker', `${fixture.home}/data`]);
@@ -343,9 +382,11 @@ describe('team memory writer over a local bare Git remote', () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const fixture = yield* makeWriterHome();
-        const {tool} = yield* startWriter(fixture, {batchWindowMilliseconds: 3000});
+        // A long batch window: each push starts only when the operator retry ends the window.
+        const {tool, writer} = yield* startWriter(fixture, {batchWindowMilliseconds: 600_000});
         const remoteBefore = yield* remoteCommits(fixture.bare);
-        yield* tool('remember_context', remember('cache', 'The cache evicts entries after ten minutes.'));
+        const first = yield* tool('remember_context', remember('cache', 'The cache evicts entries after ten minutes.'));
+        yield* writer.retryShare(SHARE);
         yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 1, 'the first push');
 
         // The writer commits an update; a laptop clone pushes another update of the same file first.
@@ -362,6 +403,7 @@ describe('team memory writer over a local bare Git remote', () => {
         yield* fs.writeFileString(file, laptopVersion);
         yield* git(laptop, 'commit', '-am', 'laptop update');
         yield* git(laptop, 'push', 'origin', 'HEAD:main');
+        yield* writer.retryShare(SHARE);
 
         yield* eventually(
           tool('memory_write_status', {operationId}),
@@ -372,8 +414,19 @@ describe('team memory writer over a local bare Git remote', () => {
         expect(EffectArray.map(conflicts, conflict => conflict.relativePath)).toEqual([
           'durable/projects/demo/cache.md',
         ]);
+        // The server reads the Git version now; the local version stays recoverable through the admin listing.
+        const read = yield* tool('read_context', {uri: String(structured(first).memoryUri)});
+        expect(JSON.stringify(read)).toContain('The laptop says the cache evicts entries after an hour.');
+        expect(yield* writer.shareConflicts(SHARE)).toMatchObject([
+          {
+            localContent: expect.stringContaining('The cache evicts entries after one minute.'),
+            relativePath: 'durable/projects/demo/cache.md',
+            sharedContent: expect.stringContaining('The laptop says the cache evicts entries after an hour.'),
+          },
+        ]);
 
         const next = yield* tool('remember_context', remember('runbook', 'Page the on-call engineer first.'));
+        yield* writer.retryShare(SHARE);
         yield* eventually(
           tool('memory_write_status', {operationId: String(structured(next).operationId)}),
           result => structured(result).state === 'pushed',
@@ -385,6 +438,34 @@ describe('team memory writer over a local bare Git remote', () => {
         expect(yield* git(fixture.bare, 'show', 'main:durable/projects/demo/runbook.md')).toContain(
           'Page the on-call engineer first.',
         );
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
+
+  effectIt.live(
+    'a write whose commit failed after the store write commits the stored content on a same-content retry',
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeWriterHome();
+        const {counter, tool} = yield* startWriter(fixture);
+        const text = 'The cache evicts entries after ten minutes.';
+        counter.failCommits = 1;
+        expect(yield* tool('remember_context', remember('cache', text))).toMatchObject({
+          isError: true,
+          structuredContent: {failureCode: 'write-rejected'},
+        });
+        const commits = yield* worktreeCommits(fixture.worktree);
+        const retry = yield* tool('remember_context', remember('cache', text));
+        expect(structured(retry)).toMatchObject({sequence: 1, unchanged: true});
+        expect(yield* worktreeCommits(fixture.worktree)).toBe(commits + 1);
+        yield* eventually(
+          tool('memory_write_status', {operationId: 'tm-1'}),
+          result => structured(result).state === 'pushed',
+          'the recovered write in Git',
+        );
+        expect(yield* git(fixture.bare, 'show', 'main:durable/projects/demo/cache.md')).toContain(text);
+        expect(structured(yield* tool('remember_context', remember('cache', text)))).toMatchObject({sequence: 1});
+        expect(yield* worktreeCommits(fixture.worktree)).toBe(commits + 1);
       }).pipe(provideTestLayer(ApplicationLayer)),
     180_000,
   );

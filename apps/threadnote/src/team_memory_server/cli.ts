@@ -8,6 +8,7 @@ import {
   defaultString,
   describeFlag,
   integerFlag,
+  optional,
   optionalChoice,
   optionalString,
 } from '../effect/cli/flags.js';
@@ -125,8 +126,10 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     admin.makeTeamMemoryAdminHandler(writer, yield* admin.issueTeamMemoryAdminToken(runtime.agentContextHome)),
   );
   const adminAddress = adminServer.address;
+  const adminPort = 'port' in adminAddress ? adminAddress.port : options.adminPort;
+  yield* admin.recordTeamMemoryAdminPort(runtime.agentContextHome, adminPort);
   yield* Console.error(
-    `Threadnote team memory admin routes on http://${admin.TEAM_MEMORY_ADMIN_HOST}:${'port' in adminAddress ? adminAddress.port : options.adminPort} (loopback only)`,
+    `Threadnote team memory admin routes on http://${admin.TEAM_MEMORY_ADMIN_HOST}:${adminPort} (loopback only)`,
   );
   yield* Console.error(
     `Threadnote team memory server (role ${options.role}) listening on http://${options.host}:${port}/mcp`,
@@ -139,23 +142,52 @@ const adminPortFlag = () =>
     Flag.withDefault(DEFAULT_TEAM_MEMORY_ADMIN_PORT),
   );
 
+/** The admin commands find the port that the running writer recorded unless `--admin-port` is given. */
+const adminCommandPortFlag = () =>
+  optional(
+    describeFlag(integerFlag('admin-port'), 'Loopback port of the writer admin routes; default: the running writer'),
+  );
+
 export function makeServeCommand(withRuntime: CliRuntimeRunner) {
   const retryShare = Command.make(
     'retry-share',
-    {adminPort: adminPortFlag(), share: argument('share', 'Share ID to retry')},
+    {adminPort: adminCommandPortFlag(), share: argument('share', 'Share ID to retry')},
     options =>
       withRuntime(config =>
         Effect.gen(function* () {
           const {requestTeamMemoryShareRetry} = yield* Effect.promise(() => import('./admin.js'));
           yield* Console.log(
-            yield* requestTeamMemoryShareRetry(config.agentContextHome, options.share, options.adminPort),
+            yield* requestTeamMemoryShareRetry(
+              config.agentContextHome,
+              options.share,
+              options.adminPort,
+              DEFAULT_TEAM_MEMORY_ADMIN_PORT,
+            ),
           );
         }),
       ),
   ).pipe(Command.withDescription('Ask the writer in this pod to retry a stuck share after access is restored'));
+  const conflicts = Command.make(
+    'conflicts',
+    {adminPort: adminCommandPortFlag(), share: argument('share', 'Share ID')},
+    options =>
+      withRuntime(config =>
+        Effect.gen(function* () {
+          const {requestTeamMemoryShareConflicts} = yield* Effect.promise(() => import('./admin.js'));
+          yield* Console.log(
+            yield* requestTeamMemoryShareConflicts(
+              config.agentContextHome,
+              options.share,
+              options.adminPort,
+              DEFAULT_TEAM_MEMORY_ADMIN_PORT,
+            ),
+          );
+        }),
+      ),
+  ).pipe(Command.withDescription('List the rebase conflicts of a share with the local and the Git version'));
   const admin = Command.make('admin').pipe(
     Command.withDescription('Operator actions on the running team memory writer (loopback only)'),
-    Command.withSubcommands([retryShare]),
+    Command.withSubcommands([retryShare, conflicts]),
   );
   return Command.make(
     'serve',

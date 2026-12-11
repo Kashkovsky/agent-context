@@ -112,7 +112,7 @@ describe('share health', () => {
         pushMode.current = 'ok';
         yield* TestClock.adjust(5 * MINUTE);
         yield* settle;
-        expect(yield* docs(writer)).toEqual({share: 'docs', state: 'healthy', unpushedCommits: 0});
+        expect(yield* docs(writer)).toMatchObject({share: 'docs', state: 'healthy', unpushedCommits: 0});
         expect(yield* write).toMatchObject({structuredContent: {shareHealth: 'healthy'}});
       }).pipe(provideTestLayer(ApplicationLayer)),
   );
@@ -167,7 +167,7 @@ describe('share health', () => {
       expect((yield* call(`Bearer ${token}`)).status).toBe(200);
       yield* settle;
       expect(git.pushes()).toBe(2);
-      expect(yield* docs(writer)).toEqual({share: 'docs', state: 'healthy', unpushedCommits: 0});
+      expect(yield* docs(writer)).toMatchObject({share: 'docs', state: 'healthy', unpushedCommits: 0});
       const operationId = String((receipt.structuredContent ?? {}).operationId);
       expect(yield* writer.writeStatus(operationId)).toMatchObject({structuredContent: {state: 'pushed'}});
     }).pipe(provideTestLayer(ApplicationLayer)),

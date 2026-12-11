@@ -961,6 +961,21 @@ const readExistingMemoryContent = Effect.fn('share.readExistingMemoryContent')(f
   return yield* store.read(resourceStoreLocation(config), uri);
 });
 
+/**
+ * Applies shared worktree files to the native canonical store, as a share sync does, and refreshes recall. The team
+ * memory writer uses it after a rebase conflict keeps the remote version of a memory file in Git, so server reads and
+ * the next update base follow Git. Returns the changes that could not be applied.
+ */
+export const applySharedWorktreeFilesToCanonicalStore = Effect.fn('share.applySharedWorktreeFilesToCanonicalStore')(
+  function* (config: ShareRuntime, teamName: string, changes: readonly ChangedFile[]) {
+    const team = yield* resolveTeam(config, teamName);
+    const result = yield* applyChangesToCanonicalStore(config, team.config, changes, {quiet: true});
+    if (result.invalidatedUris.length > 0)
+      yield* refreshRecallDerivedIndexesAfterCanonicalMutation(config, result.invalidatedUris);
+    return result.failed;
+  },
+);
+
 const applyAndPersistChanges = Effect.fn('share.applyAndPersistChanges')(function* (
   config: ShareRuntime,
   team: ShareTeamConfig,
