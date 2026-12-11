@@ -1021,7 +1021,7 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                             layout.databasePath,
                             identity.repositoryId,
                             identity.worktreeId,
-                            cleanupMode === 'deferred' ? new Set<string>() : retainedSnapshotIds,
+                            retainedSnapshotIds,
                             retiredSnapshotCleanupReporter(options.onProgress),
                             {cleanupMode, scopeId: scope?.scopeKey},
                           )

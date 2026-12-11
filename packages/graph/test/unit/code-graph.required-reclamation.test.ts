@@ -53,7 +53,7 @@ describe('required snapshot reclamation pages', () => {
         // The page names its table and place in the cleanup order for reclaim progress.
         expect(yield* reclaim.run).toMatchObject({
           rowsDeleted: 5_000,
-          table: expect.stringMatching(/^building_reference_candidates \(1 of \d+\)$/),
+          table: expect.stringMatching(/^building_reference_candidates 1\/\d+$/),
         });
         yield* assertIndexedPages(sql, statements);
         expect(statements).toHaveLength(1);

@@ -162,6 +162,8 @@ export function makeRetiredSnapshotReclamationPage(
   };
 }
 
+const RECLAIM_OPERATION = 'reclaim superseded code graph snapshots';
+
 /** The smallest page a no-space retry shrinks to. */
 const RETIRED_SNAPSHOT_MINIMUM_PAGE_ROWS = 64;
 /** No-space retries of one page: each truncates the write-ahead log and halves the page. */
@@ -181,12 +183,12 @@ export const runRetiredSnapshotReclamationPage = Effect.fn('codeGraph.runRetired
   for (let attempt = 0; ; attempt += 1) {
     const result = yield* runWrite(page.run).pipe(Effect.result);
     if (Result.isSuccess(result)) return result.success;
-    const failure = classifyCodeGraphStoreFailure('reclaim superseded code graph snapshots', result.failure);
+    const failure = classifyCodeGraphStoreFailure(RECLAIM_OPERATION, result.failure);
     if (!isCodeGraphStoreNoSpaceError(failure)) return yield* Effect.fail(result.failure);
     if (attempt >= RETIRED_SNAPSHOT_NO_SPACE_RETRIES)
       return yield* CodeGraphStoreNoSpaceError.of(
         `Reclaiming superseded code graph snapshots stopped because storage space is unavailable after ${rowsReclaimed} rows were reclaimed; those rows stay reclaimed. Free disk space on the volume that holds the code graph database, then retry.`,
-        {operation: 'reclaim superseded code graph snapshots'},
+        {operation: RECLAIM_OPERATION},
       );
     page.shrink();
     yield* runWrite(sql.unsafe('PRAGMA wal_checkpoint(TRUNCATE)')).pipe(Effect.ignore);
@@ -292,7 +294,7 @@ const reclaimRetiredSnapshotPage = Effect.fn('codeGraph.reclaimRetiredSnapshotPa
         complete: false,
         rowsDeleted: deleted,
         table: spec.table,
-        tableLabel: `${spec.table} (${index + 1} of ${RETIRED_SNAPSHOT_CLEANUP_SPECS.length})`,
+        tableLabel: `${spec.table} ${index + 1}/${RETIRED_SNAPSHOT_CLEANUP_SPECS.length}`,
         batchRows,
         maximumBatchRows: spec.maximumBatchRows,
       };

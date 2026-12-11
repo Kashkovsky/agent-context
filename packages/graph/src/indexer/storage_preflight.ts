@@ -14,7 +14,11 @@ export interface CodeGraphBuildStoragePlan {
   readonly warning?: CodeGraphStorageWarning;
 }
 
-const gibibytes = (bytes: number) => `${(bytes / CODE_GRAPH_BUILD_STORAGE_FLOOR_BYTES).toFixed(1)} GiB`;
+/** Free or needed bytes in the words progress, status, and refusals use. */
+export const formatCodeGraphStorageGibibytes = (bytes: number) => `${(bytes / 1_073_741_824).toFixed(1)} GiB`;
+
+export const codeGraphStorageVolumeLabel = (filesystem: CodeGraphStorageWarning['filesystem']) =>
+  filesystem === 'durable' ? 'graph database volume (THREADNOTE_HOME)' : 'temporary-files volume (TMPDIR)';
 
 /**
  * Decide before any reclaim or extraction work whether the build can start and how it reclaims superseded snapshots.
@@ -44,9 +48,7 @@ export const planCodeGraphBuildStorage = Effect.fn('codeGraph.planBuildStorage')
   ] as const) {
     if (availableBytes !== undefined && availableBytes < CODE_GRAPH_BUILD_STORAGE_FLOOR_BYTES)
       return yield* CodeGraphStoreNoSpaceError.of(
-        `Indexing needs at least ${gibibytes(CODE_GRAPH_BUILD_STORAGE_FLOOR_BYTES)} free on the ${
-          filesystem === 'durable' ? 'graph database volume (THREADNOTE_HOME)' : 'temporary-files volume (TMPDIR)'
-        }; ${gibibytes(availableBytes)} is free. Free disk space there, then retry.`,
+        `Indexing needs at least ${formatCodeGraphStorageGibibytes(CODE_GRAPH_BUILD_STORAGE_FLOOR_BYTES)} free on the ${codeGraphStorageVolumeLabel(filesystem)}; ${formatCodeGraphStorageGibibytes(availableBytes)} is free. Free disk space there, then retry.`,
         {operation: 'plan code graph build storage'},
       );
   }

@@ -1,5 +1,6 @@
 import {Clock, Effect, Option, Ref, Semaphore} from 'effect';
 import {materializationStorageShortfalls} from '../indexer/materialization.js';
+import {codeGraphStorageVolumeLabel, formatCodeGraphStorageGibibytes} from '../indexer/storage_preflight.js';
 import {codeGraphEtaMeasurement, makeCodeGraphEtaTracker, observeCodeGraphEta} from '../progress/eta.js';
 import {formatCodeGraphStatusDuration} from '../status/render.js';
 import type {CodeGraphProgress, CodeGraphStorageWarning} from '../types.js';
@@ -282,8 +283,7 @@ function purgePhaseLabel(phase: CodeGraphCliPurgePhase): string {
 
 /** The low-space warning, in the words both progress and status use. */
 export function codeGraphStorageWarningText(storage: CodeGraphStorageWarning): string {
-  const gib = (bytes: number) => `${(bytes / 1_073_741_824).toFixed(1)} GiB`;
-  return `low disk: ${gib(storage.availableBytes)} free on the ${
-    storage.filesystem === 'durable' ? 'graph database volume (THREADNOTE_HOME)' : 'temporary-files volume (TMPDIR)'
-  }; this build may need about ${gib(storage.requiredBytes)}`;
+  return `low disk: ${formatCodeGraphStorageGibibytes(storage.availableBytes)} free on the ${codeGraphStorageVolumeLabel(
+    storage.filesystem,
+  )}; this build may need about ${formatCodeGraphStorageGibibytes(storage.requiredBytes)}`;
 }
