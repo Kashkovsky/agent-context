@@ -4,13 +4,13 @@
   "fixtureHash": "c4c45a6bcc25517df1fdae711f19f4989e13fde6b4763d596d547c6757230e7d",
   "measurement": "combined serialized text plus structuredContent UTF-8 bytes",
   "queries": [
-    {"id": "definition-exclusive-lock", "dualBytes": 2386, "textBytes": 2229},
+    {"id": "definition-exclusive-lock", "dualBytes": 1968, "textBytes": 2263},
     {"id": "path-app-to-lock", "dualBytes": 3400, "textBytes": 2717},
     {"id": "impact-lock", "dualBytes": 18427, "textBytes": 14207},
     {"id": "documentation-recovery", "dualBytes": 1969, "textBytes": 2229},
     {"id": "missing-payment-service", "dualBytes": 823, "textBytes": 680}
   ],
-  "totals": {"dualBytes": 27005, "textBytes": 22062},
+  "totals": {"dualBytes": 26587, "textBytes": 22096},
   "agentEnvelopeComparison": {
     "comparisonBaseCommit": "30475f6899bf8512eef8ebdcf71541ba8f1e04f7",
     "measurement": "serialized model-facing MCP text UTF-8 bytes; dual also includes structuredContent",
@@ -26,13 +26,13 @@
     },
     "after": {
       "queries": [
-        {"id": "definition-exclusive-lock", "agentBytes": 989, "dualBytes": 2386, "textBytes": 2229},
+        {"id": "definition-exclusive-lock", "agentBytes": 989, "dualBytes": 1968, "textBytes": 2263},
         {"id": "path-app-to-lock", "agentBytes": 855, "dualBytes": 3400, "textBytes": 2717},
         {"id": "impact-lock", "agentBytes": 1408, "dualBytes": 18427, "textBytes": 14207},
         {"id": "documentation-recovery", "agentBytes": 926, "dualBytes": 1969, "textBytes": 2229},
         {"id": "missing-payment-service", "agentBytes": 161, "dualBytes": 823, "textBytes": 680}
       ],
-      "totals": {"agentBytes": 4339, "dualBytes": 27005, "estimatedTokens": 1447, "textBytes": 22062}
+      "totals": {"agentBytes": 4339, "dualBytes": 26587, "estimatedTokens": 1447, "textBytes": 22096}
     },
     "savings": {"agentBytes": 14304, "estimatedTokens": 4768, "percent": 76.7},
     "caveat": "The five deterministic synthetic queries measure response-envelope bytes, not provider-billed tokens or verified task completion. Impact uses a complete connected behavioral core. Query returns the top three ranked nodes and relationships between them unless nodeLimit explicitly requests a larger result. Both operations treat the token budget as a ceiling rather than refilling it. At the default 800-token ceiling, documentation-recovery dual returns one node and one edge while retaining totalNodes=8, totalEdges=12 and explicit truncation; text returns two nodes and two edges. Agent mode renders the same selected graph as concise readable lines; dual and text retain structured compatibility."

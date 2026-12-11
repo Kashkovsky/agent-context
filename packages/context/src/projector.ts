@@ -1442,7 +1442,7 @@ function projectionItems(
             : 0,
     })),
     ...contextBriefSourceProjectionItems(logical),
-    ...contextBriefLexicalProjectionItems(logical),
+    ...contextBriefLexicalProjectionItems(logical, sourceFirst ? 0 : hasCodeLinkedMemory ? 2 : 0),
     ...EffectArray.map(logical.stalenessAndConflicts, issue => ({
       id: issue.id,
       lane: 'issue' as const,

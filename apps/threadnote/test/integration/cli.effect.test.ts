@@ -1312,7 +1312,7 @@ describe('Effect CLI', () => {
         }),
         '\n',
       );
-      await writeFile(join(root, 'package.json'), '{"name":"large-piped-output"}\n');
+      await writeFile(join(root, 'package.json'), '{"name":"json-drain-fixture"}\n');
       await writeFile(join(root, 'symbols.ts'), `${declarations}\n`);
       await execFilePromise('git', ['-C', root, 'init', '-q']);
       await execFilePromise('git', ['-C', root, 'add', '.']);
@@ -1888,7 +1888,7 @@ describe('Effect CLI', () => {
     const error = await runCli(['remember', '--dry-run', '--text', '   ']).catch(cause => processFailure(cause));
 
     expect(error).toMatchObject({code: 1});
-    expect(String(error.stderr)).toContain('Provide memory text with --text or --stdin.');
+    expect(String(error.stderr)).toContain('Provide memory text as an argument, or with --text or --stdin.');
     expect(String(error.stderr)).not.toContain('FiberFailure');
   });
 

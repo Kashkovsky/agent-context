@@ -113,7 +113,7 @@ describe('deferred code-anchor workspace refresh', () => {
         const doctor = yield* deferredCodeAnchorDoctorCheck(fixture.config);
         expect(doctor.status).toBe('warn');
         expect(doctor.detail).toMatch(
-          /^1 private code-anchor intent\(s\) are pending finalization across 1 worktree\(s\): [a-f0-9]{12} present matching$/,
+          /^1 private code-anchor intent\(s\) are pending finalization across 1 worktree\(s\): [a-f0-9]{12} present matching; run `threadnote finalize-code-refs`$/,
         );
       }),
     ).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
