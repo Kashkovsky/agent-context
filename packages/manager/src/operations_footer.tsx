@@ -4,6 +4,7 @@ import {LoaderCircle} from 'lucide-react';
 import {
   managerProcessIsActive,
   orderManagerProcessesByAttention,
+  recallEmbeddingProgressLabel,
   type ManageableManagerProcess,
 } from './process/contracts.js';
 import {useManagerProcesses} from './process/live.js';
@@ -40,10 +41,14 @@ export function ManagerOperationsFooter({onOpen}: {readonly onOpen: () => void})
           {!loadError ? (
             <ul aria-label="Active operations">
               {EffectArray.map(processes, process => {
-                const label = Effect.pipe(
+                const operation = Effect.pipe(
                   process.currentOperation ?? process.activityRole ?? process.role,
                   EffectString.replaceAll('-', ' '),
                 );
+                // A long embedding wait names its reason, as the Processes panel does.
+                const label = process.embeddingProgress
+                  ? `${operation} · ${recallEmbeddingProgressLabel(process.embeddingProgress)}`
+                  : operation;
                 return (
                   <li key={`${process.processId}:${process.startedAt}`} title={`${label} · PID ${process.processId}`}>
                     {label}
