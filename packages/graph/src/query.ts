@@ -1160,7 +1160,8 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
               }),
           }),
         );
-  if (semanticEligible) {
+  // An ordinary query's optional wider documentation page is a lexical lookup too, so traversal starts its window here.
+  if (semanticEligible || !impact) {
     deadline = (yield* Clock.currentTimeMillis) + traversalTimeBudgetMilliseconds;
   }
   const semantic = semanticResult.scores;

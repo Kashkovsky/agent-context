@@ -3,7 +3,7 @@ import * as EffectString from 'effect/String';
 import {discoveryTerms} from '../languages/body_discovery.js';
 import {compareCodeUnits} from '../ordering.js';
 import {codeGraphSymbolPathClass} from '../store/query/core.js';
-import type {CodeGraphQueryNode} from '../types.js';
+import type {CodeGraphQueryNode, CodeGraphStoreFailure} from '../types.js';
 import {TASK_STOP_WORDS} from './task_discovery.js';
 
 /** A documentation symbol must match this many distinct query terms, other than stop words, to take the reserved seed. */
@@ -30,11 +30,11 @@ function matchedQueryTerms(node: CodeGraphQueryNode, queryTerms: readonly string
  * seed goes to its best documentation symbol that matches at least three distinct query terms. The ordinary seeds
  * stay the same, and the extra read happens only when no documentation symbol is a seed.
  */
-export const selectQuerySeeds = Effect.fn('codeGraph.selectQuerySeeds')(function* <E, R>(
+export const selectQuerySeeds = Effect.fn('codeGraph.selectQuerySeeds')(function* (
   candidates: Iterable<CodeGraphQueryNode>,
   query: string,
   seedLimit: number,
-  widerPage: Effect.Effect<readonly (readonly CodeGraphQueryNode[])[], E, R> | undefined,
+  widerPage: Effect.Effect<readonly (readonly CodeGraphQueryNode[])[], CodeGraphStoreFailure> | undefined,
 ) {
   const seeds = [...candidates].sort(byScore).slice(0, seedLimit);
   if (widerPage === undefined || seedLimit < 2 || seeds.length < seedLimit || EffectArray.some(seeds, isDocumentation))
