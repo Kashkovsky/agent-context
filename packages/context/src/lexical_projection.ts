@@ -15,13 +15,9 @@ export function isContextBriefLexicalGap(gap: string): boolean {
   return EffectString.startsWith('lexical-')(gap);
 }
 
-/**
- * Text matches supplement the graph. When code-linked memory leads the brief they rank with the other supplementary
- * items (priority 2), so the optional matches do not push out the recovery follow-up. Only the best match is required.
- */
 export function contextBriefLexicalProjectionItems(
   logical: ContextBriefLogicalResultV1,
-  priority = 0,
+  priority: number,
 ): readonly LexicalProjectionItem[] {
   return EffectArray.map(logical.graph.lexicalHits ?? [], hit => ({
     id: hit.id,

@@ -1312,6 +1312,7 @@ describe('Effect CLI', () => {
         }),
         '\n',
       );
+      // The package name must not share a term with the query, or the package node joins the query result.
       await writeFile(join(root, 'package.json'), '{"name":"json-drain-fixture"}\n');
       await writeFile(join(root, 'symbols.ts'), `${declarations}\n`);
       await execFilePromise('git', ['-C', root, 'init', '-q']);
