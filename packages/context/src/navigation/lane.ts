@@ -82,7 +82,7 @@ export interface ContextBriefNavigationV1 {
 }
 
 export interface NavigationNextStep {
-  readonly action: 'graph-status' | 'locate';
+  readonly action: 'graph-status' | 'locate' | 'raise-budget';
   readonly instruction: string;
 }
 
@@ -90,6 +90,11 @@ export interface NavigationNextStep {
 const GRAPH_STATUS_NEXT_STEP: NavigationNextStep = {
   action: 'graph-status',
   instruction: 'Run `threadnote graph status` for this checkout, then retry when a snapshot is ready.',
+};
+/** The answer exists but cannot fit: a larger budget, not another mode, returns it. */
+const BUDGET_NEXT_STEP: NavigationNextStep = {
+  action: 'raise-budget',
+  instruction: 'Retry with a larger budgetTokens.',
 };
 /** Every other unavailable answer: locate does not need the navigation read, so it can still find the code. */
 const LOCATE_NEXT_STEP: NavigationNextStep = {
@@ -284,21 +289,23 @@ function finish(
   navigationText?: string,
 ): ProjectedContextBriefNavigationV1 {
   const followUp = parts.followUp === undefined ? undefined : renderFollowUp(parts.followUp);
-  const unavailable = followUp === undefined && parts.navigation === undefined;
+  const outcome =
+    followUp !== undefined ? 'follow-up' : parts.navigation === undefined ? 'unavailable' : parts.navigation.outcome;
   const value: ContextBriefNavigationV1 = {
     type: CONTEXT_BRIEF_NAVIGATION_TYPE,
     version: 1,
-    outcome:
-      followUp !== undefined ? 'follow-up' : parts.navigation === undefined ? 'unavailable' : parts.navigation.outcome,
+    outcome,
     gaps: [...new Set(parts.gaps)].sort(),
     ...(parts.navigation === undefined ? {} : {navigation: parts.navigation}),
     ...(followUp === undefined ? {} : {followUp}),
     ...(parts.continuation === undefined ? {} : {continuation: parts.continuation}),
-    ...(unavailable
+    ...(outcome === 'unavailable'
       ? {
           nextStep: parts.gaps.includes('navigation-graph-ready-snapshot-missing')
             ? GRAPH_STATUS_NEXT_STEP
-            : LOCATE_NEXT_STEP,
+            : parts.gaps.includes('navigation-budget-too-small')
+              ? BUDGET_NEXT_STEP
+              : LOCATE_NEXT_STEP,
         }
       : {}),
   };

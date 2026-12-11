@@ -54,12 +54,12 @@ const CONTEXT_BRIEF_GIT_TIMEOUT_WARNING =
 
 /** A brief skips the untracked-file scan of a checkout with more indexed files than this and says so. */
 export const CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT = 100_000;
-/** Graphs up to this many symbols keep the base brief deadline. */
-export const CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS = 100_000;
 /**
- * Extra graph query time for each symbol above the base size: 5 s for each further million symbols. A graph of about
- * 930k symbols (vscode) needs about 9 s for status plus task discovery; the base size lets it earn that time.
+ * Graphs up to this many symbols keep the base brief deadline. A graph of about 930k symbols needs about 9 s for status
+ * plus task discovery, so scaling starts well below that size.
  */
+export const CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS = 100_000;
+/** Extra graph query time for each symbol above the base size: 5 s for each further million symbols. */
 const CONTEXT_BRIEF_GRAPH_EXTENSION_NANOS_PER_SYMBOL = 5_000n;
 const CONTEXT_BRIEF_WORKTREE_UNVERIFIED_WARNING =
   'Uncommitted and untracked changes were not checked in this large checkout; graph results describe the indexed snapshot.';
@@ -88,13 +88,13 @@ class ContextBriefGraphBudgetExhausted extends Schema.TaggedError<
 export interface ContextBriefGraphReadBudget {
   remaining: number;
   primaryRemaining: number;
-  readonly deadline?: ReadDeadline;
+  /** The compiler ends it at the shared deadline after the first read: only that read earns size-scaled time. */
+  deadline?: ReadDeadline;
   /**
    * Repository status must finish before this deadline. A larger ready graph then gets a query deadline scaled by its
-   * symbol count, never later than `deadline`, unless a scoped-ready preview was sent: the parent then answers with
-   * that preview at this deadline. Without it, `deadline` bounds every phase.
+   * symbol count, never later than `deadline`. Without it, `deadline` bounds every phase.
    */
-  readonly baseDeadline?: ReadDeadline;
+  baseDeadline?: ReadDeadline;
   /** Sticky: a repository read finished its status and attach phase before any deadline expiry. */
   statusObserved?: boolean;
   /** Sticky: the finished status phase found a ready snapshot, so a later expiry still has a known scope. */
@@ -159,8 +159,6 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
   const query = yield* CodeGraphQueryService;
   const scopeOptions = {project: plan.scope.project, manifestPath: config.manifestPath};
   const emitScopedReady = readBudget?.onScopedReadyEvidence;
-  // The parent returns a sent preview when the full read ends at the base deadline, so it earns no extra time.
-  let previewSent = false;
   const baseDeadline = readBudget?.deadline === undefined ? undefined : readBudget.baseDeadline;
   const withinBase = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     baseDeadline === undefined ? effect : withinReadDeadline(baseDeadline, effect);
@@ -175,10 +173,7 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
             onScopedReadyStatus: ready =>
               Effect.gen(function* () {
                 const evidence = yield* retrieveScopedReadyPreview(query, config, plan, callerCwd, ready, readBudget);
-                if (evidence !== undefined) {
-                  yield* emitScopedReady(evidence);
-                  previewSent = true;
-                }
+                if (evidence !== undefined) yield* emitScopedReady(evidence);
               }).pipe(Effect.ignore),
           }),
     }),
@@ -207,11 +202,7 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
   const evidence = yield* baseDeadline === undefined
     ? read
     : withinReadDeadline(
-        contextBriefGraphQueryDeadline(
-          baseDeadline,
-          readBudget!.deadline!,
-          previewSent ? 0 : (status.readySnapshot?.symbolCount ?? 0),
-        ),
+        contextBriefGraphQueryDeadline(baseDeadline, readBudget!.deadline!, status.readySnapshot?.symbolCount ?? 0),
         read,
       );
   // A large checkout's skipped worktree observation leaves the status deferred: never present it as current.

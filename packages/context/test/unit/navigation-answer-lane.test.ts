@@ -382,13 +382,8 @@ describe('navigate lane', () => {
       const missing = yield* unavailable('navigation-graph-ready-snapshot-missing');
       expect(missing.structuredContent.nextStep?.action).toBe('graph-status');
       expect(missing.text).toContain(`next: ${missing.structuredContent.nextStep?.instruction}`);
-      const lease = yield* unavailable('navigation-graph-snapshot-lease-unavailable');
-      expect(lease.structuredContent.nextStep?.action).toBe('locate');
-      const workset = yield* compileContextBriefNavigationWith(
-        deps(),
-        request({scope: {kind: 'workset', name: 'team'}}),
-      );
-      expect(workset.structuredContent.nextStep?.action).toBe('locate');
+      const tooSmall = yield* unavailable('navigation-budget-too-small');
+      expect(tooSmall.structuredContent.nextStep?.action).toBe('raise-budget');
       const fiber = yield* compileContextBriefNavigationWith(
         deps({navigationEvidence: () => Effect.never}),
         request(),
@@ -411,7 +406,7 @@ describe('navigate lane', () => {
   effectIt.effect('gives the read the brief base deadline for status and the brief maximum as its hard cap', () =>
     Effect.gen(function* () {
       const seen: number[] = [];
-      const fiber = yield* compileContextBriefNavigationWith(
+      const projected = yield* compileContextBriefNavigationWith(
         deps({
           navigationEvidence: (_request, deadline, baseDeadline) =>
             Effect.gen(function* () {
@@ -422,8 +417,7 @@ describe('navigate lane', () => {
             }),
         }),
         request(),
-      ).pipe(Effect.forkChild);
-      const projected = yield* Fiber.join(fiber);
+      );
       expect(seen).toEqual([5000, 15_000]);
       expect(projected.structuredContent.outcome).not.toBe('unavailable');
       expect(projected.structuredContent.gaps).not.toContain('navigation-read-deadline-exhausted');

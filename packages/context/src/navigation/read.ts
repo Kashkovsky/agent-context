@@ -109,18 +109,16 @@ function replyIdentity(identity: RepositoryIdentity): RepositoryIdentity {
  * Read the structural navigation evidence from the shared READY graph snapshot only. It never indexes, refreshes,
  * requests maintenance or extends the caller's deadline. The native worker and the in-process fallback both call it.
  *
- * With a `baseDeadline`, the brief's size-scaled policy applies: status must finish before the base deadline, and the
- * read of a ready graph then ends at `contextBriefGraphQueryDeadline`, never later than `deadline`. Without it,
- * `deadline` bounds every step.
+ * The brief's size-scaled policy applies: status must finish before `baseDeadline`, and the read of a ready graph then
+ * ends at `contextBriefGraphQueryDeadline`, never later than `deadline`.
  */
 export const readNavigationEvidence = Effect.fn('navigation.readEvidence')(function* (
   config: RuntimeConfig,
   request: NavigationReadRequestV1,
   deadline: ReadDeadline,
-  baseDeadline?: ReadDeadline,
+  baseDeadline: ReadDeadline,
 ) {
-  const statusDeadline = baseDeadline ?? deadline;
-  if ((yield* readDeadlineRemaining(statusDeadline)) <= 0) return yield* ReadDeadlineExceeded.make({});
+  if ((yield* readDeadlineRemaining(baseDeadline)) <= 0) return yield* ReadDeadlineExceeded.make({});
   const query = yield* CodeGraphQueryService;
   const scopeOptions = {project: request.scope.project, manifestPath: config.manifestPath};
   const readStatus = Effect.gen(function* () {
@@ -137,15 +135,11 @@ export const readNavigationEvidence = Effect.fn('navigation.readEvidence')(funct
           requestMaintenance: false,
         });
   });
-  const status = yield* baseDeadline === undefined ? readStatus : withinReadDeadline(baseDeadline, readStatus);
+  const status = yield* withinReadDeadline(baseDeadline, readStatus);
   const ready = status.readySnapshot;
   if (ready === undefined) return unavailable('navigation-graph-ready-snapshot-missing');
-  const graphDeadline =
-    baseDeadline === undefined ? deadline : contextBriefGraphQueryDeadline(baseDeadline, deadline, ready.symbolCount);
-  return yield* withinReadDeadline(
-    graphDeadline,
-    Effect.suspend(() => readReady(config, request, graphDeadline, status, ready)),
-  );
+  const graphDeadline = contextBriefGraphQueryDeadline(baseDeadline, deadline, ready.symbolCount);
+  return yield* withinReadDeadline(graphDeadline, readReady(config, request, graphDeadline, status, ready));
 });
 
 /** Lease the ready snapshot and read it. The caller bounds the whole read by its graph deadline. */
