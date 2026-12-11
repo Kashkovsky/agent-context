@@ -255,7 +255,7 @@ export const runRemember = Effect.fn('runRemember')(function* (config: RuntimeCo
     : undefined;
   const {canonicalUri: replaceUri, record: replaced} = replacement ?? {};
   if (replaced) yield* attemptSync(() => assertMemoryDocumentSchemaWritable(replaced.content));
-  const callerCwd = yield* getInvocationCwd();
+  const callerCwd = options.callerCwd ?? (yield* getInvocationCwd());
   const sharedTarget = replaceUri !== undefined && isInSharedNamespace(config, replaceUri);
   const keywordPlan = yield* attemptSync(() => resolveReplaceKeywordPlan(options, replaced, sharedTarget));
   const citationCapture = yield* captureMemoryCodeCitationsForWrite(config, {
