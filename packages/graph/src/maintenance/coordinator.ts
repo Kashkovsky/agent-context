@@ -49,7 +49,7 @@ import * as Effect2 from 'effect';
 
 /**
  * Only typed recovery categories and bounded operation labels reach logs; raw storage messages may contain private
- * paths. `retry=automatic` means a later maintenance request runs the unit again without user action.
+ * paths. `retry=next-request` means the next maintenance request runs the unit again without user action.
  */
 export function codeGraphMaintenanceFailureMessage(
   stage: 'deferred' | 'requested',
@@ -67,7 +67,7 @@ export function codeGraphMaintenanceFailureMessage(
     'retry-read-only': 'retry after the current graph writer releases its lease',
   } as const;
   const label = stage === 'deferred' ? 'Deferred' : 'Requested';
-  return `${label} code graph maintenance failed: stage=${stage}-maintenance; reason=${error.code}; operation=${privacySafeOperation(error.operation)}; retry=${error.retryable ? 'automatic' : 'no'}; action=${actions[error.recovery]}.`;
+  return `${label} code graph maintenance failed: stage=${stage}-maintenance; reason=${error.code}; operation=${privacySafeOperation(error.operation)}; retry=${error.retryable ? 'next-request' : 'no'}; action=${actions[error.recovery]}.`;
 }
 
 const VECTOR_RETIREMENT_OPERATION = 'maintain code graph vector retirement';

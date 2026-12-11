@@ -75,7 +75,8 @@ describe('code graph maintenance lanes', () => {
       expect(unclassified).toMatchObject({code: 'unknown', retryable: false});
       expect(unclassified.message).toContain('operation=maintain code graph vector retirement');
       expect(unclassified.message).toContain('retry=no');
-      expect(observed(lockTimeout).message).toContain('retry=automatic');
+      expect(unclassified.message).not.toContain('/private');
+      expect(observed(lockTimeout).message).toContain('retry=next-request');
       expect(observed(lockTimeout).message).not.toContain('/private');
     }),
   );
