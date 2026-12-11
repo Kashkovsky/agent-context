@@ -79,6 +79,9 @@ export function withRecallIdentityPreparation<A, E, R>(effect: Effect.Effect<A, 
 
 type Check = Effect.Effect<void, unknown, FileSystem.FileSystem | Path.Path>;
 
+const preparationAttempts = 3;
+const preparationBackoffMillis = 50;
+
 /** The mode is private, fiber-bound and restored before the caller takes its memory locks. */
 export function withPreparedRecallIdentityAdmission<A, E, R, EPrepare, RPrepare, RWarm>(
   warm: Effect.Effect<void, unknown, RWarm>,
@@ -89,13 +92,20 @@ export function withPreparedRecallIdentityAdmission<A, E, R, EPrepare, RPrepare,
   return Effect.acquireUseRelease(
     Effect.gen(function* () {
       const owner = yield* Effect.fiberId;
-      return yield* Effect.gen(function* () {
-        yield* warm;
-        const before = yield* readCut;
-        yield* prepare;
-        if ((yield* readCut) !== before) return yield* busy();
-        return {cut: before, owner, active: true, consumed: false};
-      }).pipe(withRecallIdentityPreparation);
+      // A concurrent canonical write can move the cut during prepare. The read-only sequence runs again a few times.
+      for (let attempt = 1; ; attempt++) {
+        const cut = yield* Effect.gen(function* () {
+          yield* warm;
+          const before = yield* readCut;
+          yield* prepare;
+          // The write makes the cut stale, so the second read refuses as busy instead of returning a new cut.
+          const after = yield* readCut.pipe(Effect.catchIf(Schema.is(RecallIdentityAdmissionBusy), () => Effect.void));
+          return after === before ? Option.some(before) : Option.none<string>();
+        }).pipe(withRecallIdentityPreparation);
+        if (Option.isSome(cut)) return {cut: cut.value, owner, active: true, consumed: false};
+        if (attempt >= preparationAttempts) return yield* busy();
+        yield* Effect.sleep(`${preparationBackoffMillis * attempt} millis`);
+      }
     }).pipe(Effect.interruptible),
     admission =>
       use(
