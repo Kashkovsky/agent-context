@@ -738,20 +738,6 @@ export function deferredCodeAnchorIntentMatchesFinalizationRoute(
   );
 }
 
-const deferredCodeAnchorIntentIdOf = (intent: DeferredCodeAnchorIntentV1) =>
-  deferredCodeAnchorIntentId({
-    callerCwd: intent.callerCwd,
-    codeRefs: intent.codeRefs,
-    expectedMemoryHash: intent.expectedMemoryHash,
-    memoryId: intent.memoryId,
-    memoryUri: intent.memoryUri,
-    ...(intent.project === undefined ? {} : {project: intent.project}),
-    ...(intent.projectScope === undefined ? {} : {projectScope: intent.projectScope}),
-    repositoryId: intent.repositoryId,
-    recovery: intent.recovery,
-    worktreeId: intent.worktreeId,
-  });
-
 /**
  * Rewrites an intent whose checkout moved behind its stored path so that it names the current worktree identity.
  * The caller holds the memory-URI lock. The replacement is written before the old intent is discarded.
@@ -762,7 +748,7 @@ const migrateDeferredCodeAnchorIntentWorktree = Effect.fn('memoryCodeAnchor.migr
   worktreeId: string,
 ) {
   const {intent} = entry;
-  const intentId = yield* deferredCodeAnchorIntentIdOf({...intent, worktreeId});
+  const intentId = yield* deferredCodeAnchorIntentId({...intent, worktreeId});
   const migrated: DeferredCodeAnchorIntentV1 = {...intent, intentId, worktreeId};
   const stored = yield* persistShardedDeferredCodeAnchorIntent(
     config,
@@ -775,48 +761,54 @@ const migrateDeferredCodeAnchorIntentWorktree = Effect.fn('memoryCodeAnchor.migr
 
 const finalizeDeferredCodeAnchor = Effect.fn('memoryCodeAnchor.finalizeOne')(function* (
   config: RuntimeConfig,
-  originalEntry: StoredDeferredCodeAnchorIntent,
+  storedEntry: StoredDeferredCodeAnchorIntent,
   commitGate: DeferredCodeAnchorCommitGate,
 ) {
-  let entry = originalEntry;
   const fs = yield* FileSystem.FileSystem;
   const admission = yield* withMemoryUriLocks(
     fs,
     config.agentContextHome,
-    [entry.intent.memoryUri],
+    [storedEntry.intent.memoryUri],
     Effect.gen(function* () {
-      const initial = yield* readDeferredMemoryObservation(config, entry.intent.memoryUri);
-      const eligibility = classifyDeferredCodeAnchorEligibility(entry.intent, initial);
+      const initial = yield* readDeferredMemoryObservation(config, storedEntry.intent.memoryUri);
+      const eligibility = classifyDeferredCodeAnchorEligibility(storedEntry.intent, initial);
       if (eligibility.state === 'conflict') {
-        yield* discardStoredDeferredCodeAnchorIntent(config, entry);
+        yield* discardStoredDeferredCodeAnchorIntent(config, storedEntry);
         return {
           item: {
-            memoryUri: entry.intent.memoryUri,
+            memoryUri: storedEntry.intent.memoryUri,
             reason: eligibility.reason,
             state: 'conflict',
           } satisfies DeferredCodeAnchorFinalizeItemV1,
           state: 'rejected' as const,
         };
       }
-      const checkout = yield* classifyDeferredCodeAnchorCallerCheckoutAdmission(config.agentContextHome, entry.intent);
+      const checkout = yield* classifyDeferredCodeAnchorCallerCheckoutAdmission(
+        config.agentContextHome,
+        storedEntry.intent,
+      );
       if (checkout.state === 'conflict') {
-        yield* discardStoredDeferredCodeAnchorIntent(config, entry);
+        yield* discardStoredDeferredCodeAnchorIntent(config, storedEntry);
         return {
           item: {
-            memoryUri: entry.intent.memoryUri,
+            memoryUri: storedEntry.intent.memoryUri,
             reason: checkout.reason,
             state: 'conflict',
           } satisfies DeferredCodeAnchorFinalizeItemV1,
           state: 'rejected' as const,
         };
       }
-      if (checkout.currentWorktreeId !== entry.intent.worktreeId) {
-        entry = yield* migrateDeferredCodeAnchorIntentWorktree(config, entry, checkout.currentWorktreeId);
-      }
-      return {state: 'eligible' as const};
+      return {
+        entry:
+          checkout.currentWorktreeId === storedEntry.intent.worktreeId
+            ? storedEntry
+            : yield* migrateDeferredCodeAnchorIntentWorktree(config, storedEntry, checkout.currentWorktreeId),
+        state: 'eligible' as const,
+      };
     }),
   );
   if (admission.state === 'rejected') return admission.item;
+  const entry = admission.entry;
 
   const captured = yield* verifyDeferredCodeAnchorProjectScope(config, entry.intent).pipe(
     Effect.andThen(() =>
@@ -1729,7 +1721,7 @@ const storedDeferredCodeAnchorIntentMatchesAddress = Effect.fn('memoryCodeAnchor
   ) {
     return false;
   }
-  return (yield* deferredCodeAnchorIntentIdOf(intent)) === intent.intentId;
+  return (yield* deferredCodeAnchorIntentId(intent)) === intent.intentId;
 });
 
 const deferredCodeAnchorIntentPaths = Effect.fn('memoryCodeAnchor.intentPaths')(function* (

@@ -54,8 +54,8 @@ export const observeDeferredCodeAnchorCallerCheckout = Effect.fn('memoryCodeAnch
 
 /**
  * The stored caller is the same checkout when the repository matches and either the worktree identity matches or the
- * stored worktree identity hashes the stored checkout root with only its final segment unresolved. The second case covers a checkout that moved
- * physically while a symlink kept the stored path.
+ * stored worktree identity hashes the stored checkout root and that root still resolves to the current checkout. The
+ * second case covers a checkout that moved physically while a symlink kept the stored path or one of its ancestors.
  */
 export const deferredCodeAnchorCallerIdentityMatches = Effect.fn('memoryCodeAnchor.callerIdentityMatches')(function* (
   intent: {readonly callerCwd: string; readonly repositoryId: string; readonly worktreeId: string},
@@ -65,11 +65,14 @@ export const deferredCodeAnchorCallerIdentityMatches = Effect.fn('memoryCodeAnch
   if (current.worktreeId === intent.worktreeId) return true;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  // A read failure must propagate: it is not evidence that the checkout is a different one.
+  // Read failures propagate: they are not evidence that the checkout is a different one.
   const realCwd = yield* fs.realPath(intent.callerCwd);
   // callerCwd may be a subdirectory, so derive the stored checkout root from its offset to the current real root.
   const lexicalRoot = path.resolve(intent.callerCwd, path.relative(realCwd, current.repoRoot));
-  // The stored identity hashed the real root at capture time: ancestors resolved, the moved final segment not.
+  // A symlinked subdirectory can point into another clone; the stored root must resolve to this very checkout.
+  if ((yield* fs.realPath(lexicalRoot)) !== current.repoRoot) return false;
+  if (worktreeIdForRoot(lexicalRoot) === intent.worktreeId) return true;
+  // Capture hashed the real root: ancestors resolved, a final segment that has since become a symlink not.
   const realParent = yield* fs.realPath(path.dirname(lexicalRoot));
   return worktreeIdForRoot(path.join(realParent, path.basename(lexicalRoot))) === intent.worktreeId;
 });
