@@ -213,7 +213,62 @@ describe('code graph analysis', () => {
         expect(ranked.warnings).toContainEqual(
           expect.stringContaining('highest fan-in (whole-snapshot rank) induced subgraph'),
         );
+        // With the same ranked input the count budget selects the same sample, so a repeat gives the same hubs.
+        const repeated = yield* analyzeCodeGraph(
+          degreeRankedAnalysisStore([...symbols].reverse(), [...edges].reverse()),
+          options,
+        );
+        expect(projectStableResult(repeated)).toEqual(projectStableResult(ranked));
+        expect(ranked.warnings).not.toContainEqual(expect.stringContaining('elapsed-time budget stopped'));
       }),
+  );
+
+  it.effect('reads the edge-id sample, not name-ordered pages, when only the edge budget is below the snapshot', () =>
+    Effect.gen(function* () {
+      const hub = analysisSymbol('hub', 'z', 'z/hub.ts');
+      // Callers sort last by name but their edges sort first by id.
+      const callers = Array.from({length: 5}, (_, index) => analysisSymbol(`z-caller-${index}`, 'z', `z/${index}.ts`));
+      const chain = Array.from({length: 6}, (_, index) => analysisSymbol(`a-node-${index}`, 'a', `a/${index}.ts`));
+      const edges = [
+        ...EffectArray.map(callers, (caller, index) => analysisEdge(`e0-call-${index}`, caller, hub)),
+        ...EffectArray.map(chain.slice(1), (node, index) => analysisEdge(`e9-chain-${index}`, chain[index], node)),
+      ];
+      const symbols = [hub, ...callers, ...chain];
+
+      const result = yield* analyzeCodeGraph(degreeRankedAnalysisStore(symbols, edges), {
+        budget: {maxEdges: 5, pageSize: 2},
+        databasePath: '/analysis/graph.sqlite',
+        limits: {hubs: 1},
+        minimumHubDegree: 2,
+        snapshot: analysisSnapshot(symbols, edges),
+      });
+
+      expect(result.coverage).toMatchObject({edgesComplete: false, nodesComplete: true});
+      expect(result.hubs).toEqual([expect.objectContaining({incoming: 5, node: expect.objectContaining({id: 'hub'})})]);
+    }),
+  );
+
+  it.effect('says when the elapsed-time budget, not a count budget, cut the topology', () =>
+    Effect.gen(function* () {
+      const symbols = Array.from({length: 6}, (_, index) => analysisSymbol(`node-${index}`, 'a', `a/${index}.ts`));
+      const edges = [analysisEdge('call', symbols[0], symbols[1])];
+      const base = pagedAnalysisStore(symbols, edges);
+      // Each symbol page uses more than the whole elapsed-time budget.
+      const slow: CodeGraphAnalysisStore = {
+        ...base,
+        loadSymbolPage: (...args) => TestClock.adjust(1_000).pipe(Effect.andThen(base.loadSymbolPage(...args))),
+      };
+
+      const result = yield* analyzeCodeGraph(slow, {
+        budget: {maxDurationMilliseconds: 100, pageSize: 2},
+        databasePath: '/analysis/graph.sqlite',
+        limits: {hubs: 5},
+        snapshot: analysisSnapshot(symbols, edges),
+      });
+
+      expect(result.coverage.nodesComplete).toBe(false);
+      expect(result.warnings).toContainEqual(expect.stringContaining('elapsed-time budget stopped'));
+    }),
   );
 
   it.effect('keeps documents, notices, and URLs out of hubs and surprising links', () =>

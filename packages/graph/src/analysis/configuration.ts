@@ -89,6 +89,19 @@ const DEFAULT_BUDGET = {
   pageSize: 1_000,
 } as const;
 
+/**
+ * Count bounds for whole-graph topology on large snapshots. A snapshot above
+ * `maxNodes` keeps its highest fan-in symbols (whole-snapshot rank) and reads
+ * relationships in content-hash edge-id order, so the same snapshot and request
+ * select the same nodes and edges on every run. The elapsed-time budget is only
+ * a safety stop; when it cuts the work first the result says so.
+ */
+export const CODE_GRAPH_BOUNDED_TOPOLOGY_BUDGET = {
+  maxEdges: 500_000,
+  maxEdgeVisits: 1_000_000,
+  maxNodes: 100_000,
+} as const satisfies CodeGraphAnalysisBudget;
+
 const DEFAULT_LIMITS: ResolvedCodeGraphAnalysisLimits = {
   communities: 250,
   communityMembers: 100,
