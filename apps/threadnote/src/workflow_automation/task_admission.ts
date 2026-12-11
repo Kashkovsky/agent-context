@@ -11,6 +11,8 @@ import {enrollmentContext, readReceipt} from '../dev_skills/registry.js';
 import {fail, inCheckout} from './task_action_helpers.js';
 
 const MAX_TARGET_CHOICES = 5;
+/** The refusal code of an MCP server process that an update replaced; the CLI already runs the active release. */
+export const runtimeSupersededCode = 'runtime-superseded';
 const codeOf = (error: unknown) => (Schema.is(DevSkillsError)(error) ? error.code : 'inspection-failed');
 const safeName = (value: string) => (/^[A-Za-z0-9._-]{1,128}$/u.test(value) ? value : '<recorded-target>');
 const selectorFor = (target: DevSkillsTarget) => ({
@@ -23,12 +25,7 @@ const updateCommand = (target: DevSkillsTarget) =>
   `threadnote dev-skills update --agent ${safeName(target.surfaceId)} --scope ${target.scope} --profile ${target.profile}${target.cwd === undefined ? '' : ' --cwd .'}`;
 
 /** Bounded diagnostics from recorded enrollments; one broken target does not hide the others. */
-const targetChoices = Effect.fn('workflowTask.targetChoices')(function* (
-  config: RuntimeConfig,
-  checkout: string,
-  // A superseded process cannot be helped by an update command: the active release already sees these targets.
-  suggestUpdate = true,
-) {
+const targetChoices = Effect.fn('workflowTask.targetChoices')(function* (config: RuntimeConfig, checkout: string) {
   const context = yield* enrollmentContext(config).pipe(Effect.result);
   if (context._tag === 'Failure') return `Recorded target inspection failed (${codeOf(context.failure)}).`;
   const targets = EffectRecord.toEntries(context.success.homeIndex.targets).sort((left, right) =>
@@ -45,7 +42,7 @@ const targetChoices = Effect.fn('workflowTask.targetChoices')(function* (
             ? (result.success.targets[0]?.installationState ?? 'unavailable')
             : `inspection failed (${codeOf(result.failure)})`;
         const recovery =
-          state === 'update-available' && suggestUpdate
+          state === 'update-available'
             ? `; run ${updateCommand(entry.target)}${entry.target.cwd === undefined ? '' : ' from the target checkout'}`
             : '';
         return `${safeName(entry.target.surfaceId)} [${entry.target.profile}/${entry.target.scope}, installationTarget ${id}]: ${state}${recovery}`;
@@ -77,15 +74,12 @@ const targetRecovery = Effect.fn('workflowTask.targetRecovery')(function* (
   target?: DevSkillsTarget,
   reason?: string,
   updateAvailable = false,
-  release: ExecutingRelease = 'not-installed',
 ) {
-  const choices = yield* targetChoices(config, checkout, release !== 'superseded');
+  const choices = yield* targetChoices(config, checkout);
   const command =
-    updateAvailable && release === 'superseded'
-      ? ' This Threadnote process is older than the active installed release. Restart the agent host’s Threadnote MCP server, then retry.'
-      : updateAvailable && target?.scope && target?.surfaceId && /^[A-Za-z0-9._-]{1,128}$/u.test(target.surfaceId)
-        ? ` Run ${updateCommand(target)}${target.cwd === undefined ? '' : ' from the target checkout'} to update this installation, then retry.`
-        : '';
+    updateAvailable && target?.scope && target?.surfaceId && /^[A-Za-z0-9._-]{1,128}$/u.test(target.surfaceId)
+      ? ` Run ${updateCommand(target)}${target.cwd === undefined ? '' : ' from the target checkout'} to update this installation, then retry.`
+      : '';
   return `Select installationTarget or --installation-target from the recorded targets.${reason ? ` Inspection code: ${reason}.` : ''} ${choices}${command}`;
 });
 
@@ -127,15 +121,14 @@ export const readNativeTaskInstalledTarget = (
       installed._tag === 'Success' && installed.success.targets.length === 1 ? installed.success.targets[0] : undefined;
     const release =
       behind?.installationState === 'update-available' ? yield* executingRelease : ('not-installed' as const);
-    if (
-      behind &&
-      release === 'active' &&
+    const refreshable = (candidate: typeof behind): candidate is NonNullable<typeof behind> =>
+      candidate !== undefined &&
       retainedGeneration === undefined &&
-      behind.enrolled &&
-      behind.enabled &&
-      behind.issues.length === 0 &&
-      allowedProfiles.includes(behind.target.profile)
-    ) {
+      candidate.enrolled &&
+      candidate.enabled &&
+      candidate.issues.length === 0 &&
+      allowedProfiles.includes(candidate.target.profile);
+    if (release === 'active' && refreshable(behind)) {
       // A concurrent start may refresh the same target first; the second inspection decides either way.
       yield* inCheckout(applyDevSkills(config, 'update', selectorFor(behind.target)), checkout).pipe(Effect.ignore);
       installed = yield* inspect;
@@ -158,12 +151,15 @@ export const readNativeTaskInstalledTarget = (
       target.issues.length === 0 &&
       target.installedDigest !== undefined &&
       target.installed?.digest === target.installedDigest;
-    if (
-      !target.enrolled ||
-      !target.enabled ||
-      !allowedProfiles.includes(target.target.profile) ||
-      !(current || retainedCandidate)
-    )
+    const admitted = current || retainedCandidate;
+    // Only a target that the active release refreshes by itself makes the stale runtime the cause. An agent cannot
+    // restart its host's MCP server, but the CLI runs the active release. A start adds the exact command.
+    if (!admitted && release === 'superseded' && refreshable(target))
+      return yield* fail(
+        runtimeSupersededCode,
+        'This Threadnote MCP server process is older than the active installed release. Run the same operation with the `threadnote workflow-automation` CLI, which runs the active release, or restart the Threadnote MCP server, then retry.',
+      );
+    if (!target.enrolled || !target.enabled || !allowedProfiles.includes(target.target.profile) || !admitted)
       return yield* fail(
         'needs-resources',
         yield* targetRecovery(
@@ -172,7 +168,6 @@ export const readNativeTaskInstalledTarget = (
           target.target,
           target.issues[0]?.code,
           target.installationState === 'update-available',
-          release,
         ),
       );
     if (retainedGeneration !== undefined) {
