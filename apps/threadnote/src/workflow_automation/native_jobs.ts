@@ -1043,7 +1043,7 @@ const graphEvidenceRefusal = Effect.fn('nativeJobs.graphEvidenceRefusal')(functi
           ? 'Retry after retryAfterMilliseconds. No job was accepted.'
           : job.closeout
             ? 'The same workflow_task_finish resumes the job after retryAfterMilliseconds.'
-            : `After retryAfterMilliseconds, ${resume}.`
+            : `After about ${Math.ceil(build.retryAfterMilliseconds / 1000)} seconds, ${resume}.`
       }`,
       retryable: true,
       retryAfterMilliseconds: build.retryAfterMilliseconds,
@@ -1690,7 +1690,7 @@ export const runNativeJobWorker = Effect.fn('nativeJobs.worker')(function* <R>(
         const blocked =
           evidence !== undefined || /drift|conflict|approval|source|evidence|publication|busy/u.test(code);
         // Our own refusal names local commands to run, so it keeps its paths; a foreign message is bounded.
-        const cause = evidence?.message ?? jobFailureText(error.message);
+        const cause = evidence ? redactCredentialText(evidence.message) : jobFailureText(error.message);
         current = yield* transition(config, runId, jobId, state => ({
           ...state,
           failure,
