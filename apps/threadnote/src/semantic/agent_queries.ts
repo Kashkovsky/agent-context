@@ -93,7 +93,7 @@ const endpointFailure = (cause: string, nextAction?: string) =>
     cause === 'invalid'
       ? 'Position or target is invalid for the selected source view; a given position is zero-based {line,character}'
       : cause === 'timeout'
-        ? 'Semantic query deadline expired'
+        ? CLIENT_DEADLINE_EXPIRED
         : cause === 'rejected' || cause === 'stale'
           ? 'Source view or analysis prerequisites changed; start a new query'
           : cause === 'conflict'
@@ -102,6 +102,12 @@ const endpointFailure = (cause: string, nextAction?: string) =>
   );
 
 const compiledRuntimeIdentity = semanticCompiledRuntimeIdentity;
+const CLIENT_DEADLINE_EXPIRED =
+  'Semantic query deadline expired before the semantic provider answered; run semantic_readiness start for this file, wait until it reports ready, then retry with a larger request.milliseconds (at most 45000)';
+/** The coordinator deadline ends this much before the client deadline, so its reply that names the slow stage arrives. */
+const coordinatorReplyMargin = (milliseconds: number) => Math.min(500, Math.floor(milliseconds / 10));
+const MISSING_FILE =
+  'The file does not exist on disk; semantic reads and views need a saved file inside the project. Save the new file first';
 
 /** Host-only injectable ports. Public JSON cannot supply these dependencies or their authority. */
 export interface SemanticAgentQueryHost<ContextR = never> {
@@ -183,7 +189,11 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
     ? Math.min(request.maxBytes ?? 8192, (request.budgetTokens ?? 1500) * AGENT_RESPONSE_ESTIMATED_BYTES_PER_TOKEN)
     : (request.maxBytes ?? 3200);
   const remaining = Effect.gen(function* () {
-    return Math.max(1, (request.milliseconds ?? 10000) - ((yield* Clock.currentTimeMillis) - startedAt));
+    const milliseconds = request.milliseconds ?? 10000;
+    return Math.max(
+      1,
+      milliseconds - coordinatorReplyMargin(milliseconds) - ((yield* Clock.currentTimeMillis) - startedAt),
+    );
   });
   if (operation === 'diagnostics' && request.position !== undefined)
     return fail('invalid-request', 'Diagnostics reports the attached document; omit position');
@@ -209,6 +219,7 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
   if (resolvedFile._tag === 'Failure')
     return fail('invalid-request', 'File must identify a valid local file URI or project path');
   const filePath = resolvedFile.success;
+  if (!(yield* fs.exists(filePath))) return fail('invalid-request', MISSING_FILE);
   if (
     !contained(worktreePath, projectPath) ||
     !contained(projectPath, filePath) ||
@@ -541,7 +552,7 @@ export const runSemanticAgentQueryWith = <ContextR = never>(
       () => Effect.fail(LspFault.make({code: 'prerequisite'})),
     ),
     Effect.timeoutOption(Schema.is(SemanticAgentQuery)(input) ? (input.milliseconds ?? 10000) : 45000),
-    Effect.map(result => (result._tag === 'None' ? fail('timeout', 'Semantic query deadline expired') : result.value)),
+    Effect.map(result => (result._tag === 'None' ? fail('timeout', CLIENT_DEADLINE_EXPIRED) : result.value)),
     Effect.catch(error =>
       Effect.succeed(
         fail(
@@ -554,7 +565,7 @@ export const runSemanticAgentQueryWith = <ContextR = never>(
             ? semanticProfileGuidance(error)
             : Schema.is(LspFault)(error)
               ? error.code === 'timeout'
-                ? 'Semantic query deadline expired'
+                ? CLIENT_DEADLINE_EXPIRED
                 : unavailableReason(error.code)
               : 'Semantic read prerequisites are unavailable; inspect the selected host profile and source view',
         ),
@@ -625,6 +636,7 @@ export const runSemanticAgentViewWith = <ContextR = never>(
             Effect.flatMap(url => path.fromFileUrl(url)),
           )
         : path.resolve(relativeFileBase(cwd, project, parsed.project), parsed.file);
+      if (!(yield* fs.exists(file))) return fail('invalid-request', MISSING_FILE);
       if (
         !(project === root || EffectString.startsWith(root + path.sep)(project)) ||
         !EffectString.startsWith(project + path.sep)(file) ||

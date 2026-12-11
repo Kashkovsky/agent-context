@@ -589,12 +589,19 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
             api.query('symbols', attached.observation, undefined, 1000),
           ),
         ).toMatchObject({status: 'ok'});
-        // Any other timeout still retires the session.
-        expect(yield* Effect.flip(coordinator.use(attached.observation, 1000, timeout))).toMatchObject({
-          code: 'timeout',
-        });
-        for (let attempt = 0; attempt < 100 && f.finishes() === 0; attempt++) yield* Effect.sleep(10);
-        expect(f.finishes()).toBe(1);
+        // Any other timeout still retires the session, but an expired deadline is not a provider fault: two of
+        // them leave the restart quarantine empty, so the next attach (readiness included) starts a provider.
+        let current = attached;
+        for (let retired = 1; retired <= 2; retired++) {
+          expect(yield* Effect.flip(coordinator.use(current.observation, 1000, timeout))).toMatchObject({
+            code: 'timeout',
+          });
+          for (let attempt = 0; attempt < 100 && f.finishes() < retired; attempt++) yield* Effect.sleep(10);
+          expect(f.finishes()).toBe(retired);
+          expect(yield* coordinator.status).toMatchObject({quarantined: 0, failures: []});
+          current = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main');
+        }
+        yield* coordinator.closeView(current.observation);
       }).pipe(TestClock.withLive),
     );
     layerIt.effect('a client that ends its attach request keeps the provider session', () =>

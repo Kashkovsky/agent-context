@@ -903,7 +903,8 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
               recordFailure(id, `setup-${error.value.component}-${error.value.reason}`);
               return yield* error.value;
             }
-            recordFailure(id, 'startup');
+            if (!(Option.isSome(error) && Schema.is(LspFault)(error.value) && error.value.code === 'timeout'))
+              recordFailure(id, 'startup');
             if (hasReadCleanupUnconfirmed(created.cause)) return yield* Effect.failCause(created.cause);
             return yield* LspFault.make({code: 'prerequisite'});
           }
@@ -1067,7 +1068,8 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           ),
           Effect.tapError(error => {
             if (!Schema.is(LspFault)(error) || !isLspRetirementCode(error.code, purpose)) return Effect.void;
-            recordFailure(id, error.code, session);
+            // An expired caller deadline retires the session but is not a provider fault for the restart quarantine.
+            if (error.code !== 'timeout') recordFailure(id, error.code, session);
             return retire(id, session).pipe(Effect.ignore, Effect.forkIn(scope), Effect.asVoid);
           }),
           Effect.ensuring(
