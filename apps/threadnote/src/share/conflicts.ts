@@ -866,6 +866,28 @@ const clearPendingShareConflict = Effect.fn('share.clearPendingShareConflict')(f
   yield* writePendingReindexes(config, state);
 });
 
+/**
+ * Adds shared memory files to the pending conflicts of a team, so `threadnote share conflicts` shows both versions:
+ * the shared worktree holds the remote version and the native canonical store keeps the local one. The team
+ * memory writer uses it when a rebase conflict on a memory file keeps the remote version in Git.
+ */
+export const recordPendingShareConflicts = Effect.fn('share.recordPendingShareConflicts')(function* (
+  config: ShareRuntime,
+  teamName: string,
+  changes: readonly ChangedFile[],
+) {
+  if (changes.length === 0) return;
+  const state = autoShareState(config);
+  yield* loadPendingReindexes(config, state);
+  const added = new Set(EffectArray.map(changes, change => change.relativePath));
+  const kept = EffectArray.filter(
+    state.pendingReindexes.get(teamName) ?? [],
+    change => !added.has(change.relativePath),
+  );
+  state.pendingReindexes.set(teamName, [...kept, ...changes]);
+  yield* writePendingReindexes(config, state);
+});
+
 function conflictId(team: string, relativePath: string): string {
   return `${team}:${relativePath}`;
 }

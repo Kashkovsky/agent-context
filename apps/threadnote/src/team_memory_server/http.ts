@@ -17,8 +17,11 @@ import {
 import {makeTeamMemoryMetrics, type TeamMemoryMetrics, type TeamMemoryRoute} from './metrics.js';
 import {makeTeamMemoryRecallGate, teamMemoryToolHandlerWrapper, type TeamMemoryRecallGate} from './recall_gate.js';
 import {makeTeamMemorySessions, type TeamMemorySessions} from './sessions.js';
+import type {TeamMemoryWriter} from './write_pipeline.js';
 
 export const TEAM_MEMORY_MCP_PATH = '/mcp';
+/** The health of each share. It names shares, so it needs the bearer token, unlike `/healthz`. */
+export const TEAM_MEMORY_SHARE_HEALTH_PATH = '/healthz/shares';
 const INTERNAL_ORIGIN = 'http://team-memory.internal';
 const BEARER_PREFIX = 'bearer ';
 const MCP_SESSION_ID_HEADER = 'mcp-session-id';
@@ -31,12 +34,15 @@ export interface TeamMemoryHttpAppOptions {
   readonly instructions: string;
   /** Read once at start; see the config source for why a later change needs a restart. */
   readonly limits: TeamMemoryLimits;
+  /** Shared with the writer, so its counters appear on `/metrics`. */
+  readonly metrics?: TeamMemoryMetrics;
   readonly name: string;
   readonly productionLogHome?: string;
   /** Extra readiness checks for `/readyz`, for example that every configured share is registered. */
   readonly readiness?: Effect.Effect<TeamMemoryNotReady | undefined, unknown>;
   readonly registerTools: (server: EffectMcpServerAdapter) => void;
   readonly version: string;
+  readonly writer?: Pick<TeamMemoryWriter, 'shareGauges' | 'shareStatuses' | 'stuckShareNotices'>;
 }
 
 export interface TeamMemoryHttpApp {
@@ -70,7 +76,7 @@ export function bearerTokenMatches(authorization: string | undefined, expectedDi
  * token. A request without the token gets `401` before session admission and MCP dispatch.
  */
 export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamMemoryHttpAppOptions) {
-  const metrics = makeTeamMemoryMetrics();
+  const metrics = options.metrics ?? makeTeamMemoryMetrics();
   const recallGate = yield* makeTeamMemoryRecallGate(
     {concurrency: options.limits.recallConcurrency, queue: options.limits.recallQueue},
     metrics.recallRejected,
@@ -80,7 +86,12 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
     options.version,
     options.instructions,
     options.productionLogHome,
-    teamMemoryToolHandlerWrapper({deadlineSeconds: options.limits.toolDeadlineSeconds, metrics, recallGate}),
+    teamMemoryToolHandlerWrapper({
+      deadlineSeconds: options.limits.toolDeadlineSeconds,
+      metrics,
+      recallGate,
+      ...(options.writer === undefined ? {} : {stuckShares: options.writer.stuckShareNotices}),
+    }),
   );
   options.registerTools(adapter);
   let correlation = 0;
@@ -193,7 +204,7 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
     });
 
   const routeOf = (pathname: string): TeamMemoryRoute =>
-    pathname === '/healthz' || pathname === '/readyz'
+    pathname === '/healthz' || pathname === '/readyz' || pathname === TEAM_MEMORY_SHARE_HEALTH_PATH
       ? 'health'
       : pathname === '/metrics'
         ? 'metrics'
@@ -205,12 +216,20 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
     Effect.gen(function* () {
       if (pathname === '/healthz') return json({status: 'ok'}, 200);
       if (pathname === '/readyz') return yield* ready;
-      if (pathname !== '/metrics' && pathname !== TEAM_MEMORY_MCP_PATH) return json({error: 'not-found'}, 404);
+      if (pathname !== '/metrics' && pathname !== TEAM_MEMORY_MCP_PATH && pathname !== TEAM_MEMORY_SHARE_HEALTH_PATH)
+        return json({error: 'not-found'}, 404);
       if (!(yield* authorized(request))) return unauthorized;
+      if (pathname === TEAM_MEMORY_SHARE_HEALTH_PATH)
+        return json({shares: options.writer === undefined ? [] : yield* options.writer.shareStatuses}, 200);
       if (pathname === '/metrics') {
         const gate = yield* recallGate.snapshot;
         const text = yield* metrics
-          .scrape({recallQueued: gate.queued, recallRunning: gate.running, sessions: yield* sessions.count})
+          .scrape({
+            recallQueued: gate.queued,
+            recallRunning: gate.running,
+            sessions: yield* sessions.count,
+            ...(options.writer === undefined ? {} : {shares: yield* options.writer.shareGauges}),
+          })
           .pipe(Effect.provideContext(services));
         return HttpServerResponse.text(text, {contentType: 'text/plain; version=0.0.4; charset=utf-8'});
       }

@@ -45,7 +45,7 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import {withMemoryUriLocks} from '@threadnote/memory/lock';
 import {loadRecallMemoryIdentities, withRecallIdentityPreparation} from '@threadnote/recall/index';
 import {syncSharedReposBeforeAgentRead} from '../../effect/share.js';
-import {withSharedRepositoryLock} from '../../effect/share/lock.js';
+import {type SharedMemoryServerMode, withShareWriteLock, withSharedRepositoryLock} from '../../effect/share/lock.js';
 import {ResourceStore, type ResourceStoreMutation} from '@threadnote/store/resource-store';
 import {
   assertMemoryDocumentSchemaWritable,
@@ -897,9 +897,11 @@ export function writeCursorCloudSharedMemory(
   config: RuntimeConfig,
   scope: CursorCloudShareScope,
   params: WriteDurableMemoryParams,
+  server?: SharedMemoryServerMode,
 ) {
-  const write = withSharedRepositoryLock(
+  const write = withShareWriteLock(
     config,
+    server?.lock,
     Effect.gen(function* () {
       if (params.metadata.kind !== 'durable') {
         return argumentError('Cursor Cloud shared memory writes support durable memories only.');
@@ -951,7 +953,7 @@ export function writeCursorCloudSharedMemory(
           if (!resumed) {
             const hashEarlyResult = yield* expectedContentHashOutcome(
               config,
-              params.expectedContentHash,
+              server?.impliedExpectedHash(params.expectedContentHash, existingTarget) ?? params.expectedContentHash,
               {memory: prepared.memory, metadata: prepared.finalMetadata, targetUri, uri: targetUri},
               existingTarget,
               // Shared teams only hold active durable/projects memories (`sharedUriFor` refuses any other
@@ -1063,7 +1065,7 @@ export function writeCursorCloudSharedMemory(
           const sharedCallerHash = documentCallerContentHash(targetUri, scrub.cleaned);
           const gitMessages = verified
             ? [`Verified shared Git publication: ${verified.commit}`]
-            : yield* publishShareGitChange(resolved.config.worktree, relativePath, commitMessage);
+            : yield* (server?.commit ?? publishShareGitChange)(resolved.config.worktree, relativePath, commitMessage);
           const messages = [`${existingTarget ? 'Updated' : 'Stored'} shared memory: ${targetUri}`, ...gitMessages];
           return {
             _meta: {
@@ -1079,7 +1081,7 @@ export function writeCursorCloudSharedMemory(
             content: [{type: 'text' as const, text: EffectArray.join(messages, '\n')}],
             structuredContent: {
               memoryUri: targetUri,
-              persistence: 'shared-git-pushed',
+              persistence: server ? 'shared-git-committed' : 'shared-git-pushed',
               ...(sharedCallerHash === undefined ? {} : {contentHash: sharedCallerHash}),
               ...(verified
                 ? {publication: verified, memoryId: projected.metadata.memoryId, content: prepared.memory}

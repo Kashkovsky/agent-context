@@ -3,7 +3,7 @@ import {launchOwnedHandoffSave, inspectHandoffSaveOperation} from '../../memory/
 import type {McpToolCallContext} from '../../effect/ai/mcp.js';
 import {Array as EffectArray} from 'effect';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
-import {Cause, DateTime, Effect, Schema} from 'effect';
+import {Cause, DateTime, Effect, Predicate, Schema} from 'effect';
 import {EffectMcpServerRegistry, EffectMcpServerAdapter, McpInput} from '../../effect/ai/mcp.js';
 import {enrichMemoryMetadataWithConfiguredLocalAi} from '../../effect/ai/enrichment.js';
 import {isInSharedNamespace, sharedTeamNameForUri} from '../../share/index.js';
@@ -52,25 +52,35 @@ import {
   withStaleVersionNotice,
 } from './common.js';
 import {readMemoryRecordsByUri, writeCursorCloudSharedMemory, writeDurableMemory} from './memory.js';
-import {resolveMemoryScope, type MemoryScopeSource} from './cursor_cloud_memory.js';
+import {memoryScopeWriter, resolveMemoryScope, type MemoryScopeSource} from './cursor_cloud_memory.js';
+import type {TeamMemoryWriter} from '../../team_memory_server/write_pipeline.js';
+import type {SharedMemoryServerMode} from '../../effect/share/lock.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 import {Option as EffectOption} from 'effect';
 
-export function registerMemoryWriteStatusTool(server: EffectMcpServerRegistry, config: RuntimeConfig): void {
+export function registerMemoryWriteStatusTool(
+  server: EffectMcpServerRegistry,
+  config: RuntimeConfig,
+  writer?: TeamMemoryWriter,
+): void {
   server.registerTool(
     'memory_write_status',
     {
       nativeFree: true,
       annotations: {readOnlyHint: false},
-      description:
-        'Owned handoff status. Resubmit only when state=failed and retrySafe=true; never for pending/unknown.',
+      description: `${writer ? 'Write status: pending, pushed, conflict or stuck; or owned handoff status. ' : 'Owned handoff status. '}Resubmit only when state=failed and retrySafe=true; never for pending/unknown.`,
       inputSchema: {
         operationId: Schema.String,
         cancel: McpInput.boolean('Cancel before authorization'),
       },
     },
-    ({operationId, cancel}) => inspectHandoffSaveOperation(config, operationId, cancel),
+    ({operationId, cancel}) =>
+      writer
+        ? Effect.filterOrElse(writer.writeStatus(operationId), Predicate.isNotUndefined, () =>
+            inspectHandoffSaveOperation(config, operationId, cancel),
+          )
+        : inspectHandoffSaveOperation(config, operationId, cancel),
   );
 }
 
@@ -83,6 +93,7 @@ export function registerStoreTool(
 ): void {
   if (name === 'remember_context' && scopeSource === undefined) registerMemoryWriteStatusTool(server, config);
   const profileLabel = scopeSource?.label ?? 'Personal Cursor Cloud';
+  const writer = memoryScopeWriter(scopeSource);
   const handoffDescription =
     name === 'remember_context'
       ? ' Handoff: task; decisions/invariants; verification; blockers/risks; next_step. CodeRefs enable compact resume. Skip Knowledge Delta review.'
@@ -122,7 +133,8 @@ export function registerStoreTool(
         text: McpInput.string(),
         sourceAgentClient: McpInput.string(),
         status: McpInput.literals(['active', 'archived', 'expired', 'superseded']),
-        ...(scopeSource ? {team: McpInput.string(`Target ${profileLabel} share for durable memory`)} : {}),
+        ...(writer ? {share: McpInput.string('Target share for durable memory')} : {}),
+        ...(scopeSource && !writer ? {team: McpInput.string(`Target ${profileLabel} share for durable memory`)} : {}),
         topic: McpInput.string(),
       },
     },
@@ -140,6 +152,7 @@ export function registerStoreTool(
         regenerateKeywords,
         relations,
         replaceUri,
+        share,
         sourceAgentClient,
         status,
         team,
@@ -191,7 +204,18 @@ export function registerStoreTool(
       const memoryKind = kind ?? 'durable';
       let selectedShare: CursorCloudShareScope | undefined;
       const requestedTeam = typeof team === 'string' ? team : undefined;
-      if (memoryScope) {
+      if (memoryScope && writer && memoryKind === 'durable') {
+        const routed = yield* writer.route({
+          allowedShares: cursorCloudScopeTeams(memoryScope),
+          project: normalizeOptionalMetadata(project),
+          replaceShare: checkedReplaceUri.value
+            ? (cursorCloudShareForUri(memoryScope, checkedReplaceUri.value)?.team ?? null)
+            : undefined,
+          requestedShare: typeof share === 'string' ? share : undefined,
+        });
+        if (routed._tag === 'rejected') return routed.result;
+        selectedShare = cursorCloudShareForTeam(memoryScope, routed.share);
+      } else if (memoryScope) {
         const selection = yield* Effect.try({
           try: () => ({
             teamShare: Effect2.pipe(requestedTeam, effectOptionalString =>
@@ -379,14 +403,23 @@ export function registerStoreTool(
               `Refusing shared memory write: ${memoryCodeCitationSharingBlockerMessage(citationBlocker)}.`,
             );
           }
-          const result = yield* writeCursorCloudSharedMemory(config, selectedShare!, {
-            bodyText: checkedText.value,
-            expectedContentHash,
-            expectedSourceContent: authoredRelations.targets,
-            keywordArguments,
-            metadata: scopedMetadata,
-            replaceUri,
-          });
+          const writeShared = (server?: SharedMemoryServerMode) =>
+            writeCursorCloudSharedMemory(
+              config,
+              selectedShare!,
+              {
+                bodyText: checkedText.value,
+                expectedContentHash,
+                expectedSourceContent: authoredRelations.targets,
+                keywordArguments,
+                metadata: scopedMetadata,
+                replaceUri,
+              },
+              server,
+            );
+          const result = writer
+            ? yield* writer.writeDurable(selectedShare!.team, expectedContentHash, writeShared)
+            : yield* writeShared();
           return withClearedKeywordReceipt(
             withClearedMemoryRelationReceipt(
               withClearedCodeCitationReceipt(
@@ -417,7 +450,7 @@ export function registerStoreTool(
                     ).pipe(Effect.as(scopedMetadata)),
                 ),
               );
-        const result = yield* writeDurableMemory(config, {
+        const written = yield* writeDurableMemory(config, {
           bodyText: checkedText.value,
           deferredCodeAnchor,
           expectedContentHash,
@@ -428,18 +461,27 @@ export function registerStoreTool(
           metadata: enrichedMetadata,
           replaceUri,
         });
+        // A server handoff gets a journal sequence and stays on the writer volume; it is never committed to Git.
+        const result = writer && memoryKind === 'handoff' ? yield* writer.journalHandoff(written) : written;
         const projectedResult =
           memoryScope && memoryKind === 'handoff'
             ? {
                 ...result,
                 _meta: {
                   ...result._meta,
-                  'threadnote.io/persistence': {
-                    durability: 'cloud-workspace-local',
-                    note: 'This handoff may not survive a new Cursor Cloud session.',
-                    type: 'threadnote-cloud-persistence',
-                    version: 1,
-                  },
+                  'threadnote.io/persistence': writer
+                    ? {
+                        durability: 'team-memory-server-volume',
+                        note: 'This handoff is stored on the team memory server only.',
+                        type: 'threadnote-cloud-persistence',
+                        version: 1,
+                      }
+                    : {
+                        durability: 'cloud-workspace-local',
+                        note: 'This handoff may not survive a new Cursor Cloud session.',
+                        type: 'threadnote-cloud-persistence',
+                        version: 1,
+                      },
                 },
               }
             : result;

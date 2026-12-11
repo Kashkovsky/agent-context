@@ -1,28 +1,31 @@
-import {Console, Effect, FileSystem, Path, Schema} from 'effect';
+import {Array as Arr, Console, Effect, FileSystem, Path, Schema} from 'effect';
 import {Command, Flag} from 'effect/cli';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import type {CliRuntimeRunner} from '../effect/cli_runtime_contract.js';
 import {
+  argument,
   boolean,
   defaultString,
   describeFlag,
   integerFlag,
-  requiredChoice,
-  requiredString,
+  optionalChoice,
+  optionalString,
 } from '../effect/cli/flags.js';
 
 const TEAM_MEMORY_SERVER_ROLES = ['all'] as const;
 const DEFAULT_TEAM_MEMORY_PORT = 8080;
+const DEFAULT_TEAM_MEMORY_ADMIN_PORT = 8081;
 
 export const TEAM_MEMORY_SERVER_INSTRUCTIONS =
-  'Threadnote team memory. Call recall_context at the start of a task and pass project. Results are unread threadnote:// pointers that name their share; read useful ones with read_context. At the end of a task, write a handoff with remember_context. Pass project, and pass team for a new durable project. Never store secrets, credentials, customer data, or raw logs.';
+  'Threadnote team memory. Call recall_context at the start of a task and pass project. Results are unread threadnote:// pointers that name their share; read useful ones with read_context. At the end of a task, write a handoff with remember_context. Pass project, and pass share for a new durable project. Never store secrets, credentials, customer data, or raw logs.';
 
 export interface TeamMemoryServeOptions {
-  readonly config: string;
+  readonly adminPort: number;
+  readonly config: string | undefined;
   readonly host: string;
   readonly http: boolean;
   readonly port: number;
-  readonly role: (typeof TEAM_MEMORY_SERVER_ROLES)[number];
+  readonly role: (typeof TEAM_MEMORY_SERVER_ROLES)[number] | undefined;
 }
 
 export class TeamMemoryServeError extends Schema.TaggedError<TeamMemoryServeError, {readonly brand: unique symbol}>()(
@@ -37,6 +40,8 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
 ) {
   if (!options.http)
     return yield* TeamMemoryServeError.make({message: 'threadnote serve supports only --http in this release.'});
+  if (options.config === undefined || options.role === undefined)
+    return yield* TeamMemoryServeError.make({message: 'threadnote serve --http needs --config and --role.'});
   // Load the server stack only for this command, so other CLI commands do not pay for it.
   const [
     {makeTeamMemoryConfigSource, teamMemoryScope, teamMemoryShareReadiness},
@@ -44,6 +49,11 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     mcpServer,
     {currentPackageVersion},
     BunHttpServer,
+    {acquireSharedRepositoryHomeLease},
+    {makeTeamMemoryMetrics},
+    {makeTeamMemoryWriter},
+    admin,
+    {readTeamsFile},
   ] = yield* Effect.promise(() =>
     Promise.all([
       import('./config.js'),
@@ -51,8 +61,15 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
       import('../mcp/server/index.js'),
       import('../utils.js'),
       import('@effect/platform-bun/BunHttpServer'),
+      import('../effect/share/lock.js'),
+      import('./metrics.js'),
+      import('./write_pipeline.js'),
+      import('./admin.js'),
+      import('../share/index.js'),
     ]),
   );
+  // The writer owns the data home for its lifetime: laptop share commands cannot run against it at the same time.
+  yield* acquireSharedRepositoryHomeLease(runtime.agentContextHome);
   const configSource = yield* makeTeamMemoryConfigSource(options.config);
   const platform = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   // Limits are read once here; a later change logs a warning and applies after a restart.
@@ -64,6 +81,17 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   const readiness = Effect.flatMap(configSource.current, config => teamMemoryShareReadiness(runtime, config)).pipe(
     Effect.provideContext(platform),
   );
+  const metrics = makeTeamMemoryMetrics();
+  const teams = (yield* readTeamsFile(runtime)).teams;
+  // Shares are read once at start; a share added later needs a restart until the P4 refresh queue.
+  const writer = yield* makeTeamMemoryWriter({
+    metrics,
+    runtime,
+    shares: Arr.flatMap(initial.shares, share => {
+      const team = teams[share.id];
+      return team === undefined ? [] : [{id: share.id, worktree: team.worktree}];
+    }),
+  });
   const startReadiness = yield* Effect.option(readiness);
   if (startReadiness._tag === 'Some' && startReadiness.value !== undefined)
     yield* Console.error(
@@ -73,6 +101,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     configSource,
     instructions: TEAM_MEMORY_SERVER_INSTRUCTIONS,
     limits: initial.limits,
+    metrics,
     name: 'threadnote',
     productionLogHome: runtime.agentContextHome,
     readiness,
@@ -80,32 +109,69 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
       mcpServer.registerTeamMemoryTools(server, runtime, {
         label: 'Team memory',
         resolve: () => Effect.map(configSource.current, config => teamMemoryScope(config, runtime.user)),
+        writer,
       }),
     version: yield* currentPackageVersion().pipe(Effect.orElseSucceed(() => '0.0.0')),
+    writer,
   });
   yield* app.sessions.runSweeper;
   const server = yield* BunHttpServer.make({hostname: options.host, port: options.port, idleTimeout: 120});
   yield* server.serve(app.handler);
   const address = server.address;
   const port = 'port' in address && typeof address.port === 'number' ? address.port : options.port;
+  // The operator retry of a stuck share: loopback only, behind a per-run token in the data home.
+  const adminServer = yield* BunHttpServer.make({hostname: admin.TEAM_MEMORY_ADMIN_HOST, port: options.adminPort});
+  yield* adminServer.serve(
+    admin.makeTeamMemoryAdminHandler(writer, yield* admin.issueTeamMemoryAdminToken(runtime.agentContextHome)),
+  );
+  const adminAddress = adminServer.address;
+  yield* Console.error(
+    `Threadnote team memory admin routes on http://${admin.TEAM_MEMORY_ADMIN_HOST}:${'port' in adminAddress ? adminAddress.port : options.adminPort} (loopback only)`,
+  );
   yield* Console.error(
     `Threadnote team memory server (role ${options.role}) listening on http://${options.host}:${port}/mcp`,
   );
   return yield* Effect.never;
 }, Effect.scoped);
 
+const adminPortFlag = () =>
+  describeFlag(integerFlag('admin-port'), 'Loopback port of the writer admin routes; 0 picks a free port').pipe(
+    Flag.withDefault(DEFAULT_TEAM_MEMORY_ADMIN_PORT),
+  );
+
 export function makeServeCommand(withRuntime: CliRuntimeRunner) {
+  const retryShare = Command.make(
+    'retry-share',
+    {adminPort: adminPortFlag(), share: argument('share', 'Share ID to retry')},
+    options =>
+      withRuntime(config =>
+        Effect.gen(function* () {
+          const {requestTeamMemoryShareRetry} = yield* Effect.promise(() => import('./admin.js'));
+          yield* Console.log(
+            yield* requestTeamMemoryShareRetry(config.agentContextHome, options.share, options.adminPort),
+          );
+        }),
+      ),
+  ).pipe(Command.withDescription('Ask the writer in this pod to retry a stuck share after access is restored'));
+  const admin = Command.make('admin').pipe(
+    Command.withDescription('Operator actions on the running team memory writer (loopback only)'),
+    Command.withSubcommands([retryShare]),
+  );
   return Command.make(
     'serve',
     {
-      config: requiredString('config', 'Team memory server config JSON: shares, bearer token file, and limits'),
+      adminPort: adminPortFlag(),
+      config: optionalString('config', 'Team memory server config JSON: shares, bearer token file, and limits'),
       host: defaultString('host', 'Interface to bind', '127.0.0.1'),
       http: boolean('http', 'Serve the team memory tools over Streamable HTTP'),
       port: describeFlag(integerFlag('port'), 'TCP port; 0 picks a free port').pipe(
         Flag.withDefault(DEFAULT_TEAM_MEMORY_PORT),
       ),
-      role: requiredChoice('role', TEAM_MEMORY_SERVER_ROLES, 'Server role; phase 1 runs every role in one process'),
+      role: optionalChoice('role', TEAM_MEMORY_SERVER_ROLES, 'Server role; phase 1 runs every role in one process'),
     },
     options => withRuntime(config => runTeamMemoryServer(config, options)),
-  ).pipe(Command.withDescription('Serve team memory over HTTP behind a bearer token (opt-in)'));
+  ).pipe(
+    Command.withDescription('Serve team memory over HTTP behind a bearer token (opt-in)'),
+    Command.withSubcommands([admin]),
+  );
 }

@@ -1,0 +1,418 @@
+import {it as effectIt} from '@effect/vitest';
+import {Array as EffectArray, Duration, Effect, FileSystem, Path, Predicate, String as EffectString} from 'effect';
+import {describe, expect} from 'vitest';
+import {CommandExecutor, isGitExecutable} from '@threadnote/platform/command';
+import {loadRecallIndexData} from '@threadnote/recall/index';
+import {EffectMcpServerRegistry} from '@threadnote/threadnote/effect/ai/mcp';
+import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
+import {registerTeamMemoryTools} from '@threadnote/threadnote/mcp/server/index';
+import {listShareConflicts} from '@threadnote/threadnote/share/conflicts';
+import {DEFAULT_TEAM_MEMORY_LIMITS, teamMemoryScope} from '@threadnote/threadnote/team_memory_server/config';
+import {makeTeamMemoryMetrics, type TeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
+import {
+  makeTeamMemoryRecallGate,
+  teamMemoryToolHandlerWrapper,
+} from '@threadnote/threadnote/team_memory_server/recall_gate';
+import type {ShareHealthLimits} from '@threadnote/threadnote/team_memory_server/share_health';
+import {
+  makeDefaultShareGitRunner,
+  makeTeamMemoryWriter,
+  type ShareGitRunner,
+  type TeamMemoryWriter,
+} from '@threadnote/threadnote/team_memory_server/write_pipeline';
+import {runCommand} from '@threadnote/threadnote/utils';
+import {provideTestLayer} from '../helpers/effect-layer.js';
+import {makeTeamMemoryFixture} from '../helpers/team-memory-server.js';
+
+const USER = 'writer-git-user';
+const SHARE = 'docs';
+
+const git = (cwd: string, ...args: readonly string[]) =>
+  Effect.map(runCommand('git', ['-C', cwd, ...args]), result => EffectString.trim(result.stdout));
+
+const identity = (cwd: string) =>
+  Effect.andThen(git(cwd, 'config', 'user.email', 'writer@example.test'), git(cwd, 'config', 'user.name', 'Writer'));
+
+/** A data home whose `docs` share is a clone of a local bare remote, and a ready lexical index. */
+const makeWriterHome = Effect.fnUntraced(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-writer-git-'});
+  const bare = path.join(root, 'remote', 'docs.git');
+  yield* fs.makeDirectory(bare, {recursive: true});
+  yield* git(bare, 'init', '--bare', '-b', 'main');
+  const seed = path.join(root, 'seed');
+  yield* runCommand('git', ['clone', bare, seed]);
+  yield* identity(seed);
+  yield* fs.writeFileString(path.join(seed, 'README.md'), 'Team docs share.\n');
+  yield* git(seed, 'add', 'README.md');
+  yield* git(seed, 'commit', '-m', 'seed');
+  yield* git(seed, 'push', 'origin', 'HEAD:main');
+  const home = path.join(root, 'home');
+  const worktree = path.join(home, 'shared', SHARE);
+  yield* fs.makeDirectory(path.dirname(worktree), {recursive: true});
+  yield* runCommand('git', ['clone', bare, worktree]);
+  yield* identity(worktree);
+  yield* fs.makeDirectory(path.join(home, 'data', 'local', 'user', USER, 'memories', 'shared', SHARE), {
+    recursive: true,
+  });
+  yield* fs.makeDirectory(path.join(home, 'share'), {recursive: true});
+  yield* fs.writeFileString(
+    path.join(home, 'share', 'teams.json'),
+    JSON.stringify({
+      teams: {
+        [SHARE]: {
+          access: 'read-write',
+          addedAt: '2026-12-01T00:00:00.000Z',
+          gitdir: path.join(worktree, '.git'),
+          name: SHARE,
+          remote: bare,
+          worktree,
+        },
+      },
+      version: 1,
+    }),
+  );
+  const runtime = {
+    account: 'local',
+    agentContextHome: home,
+    agentId: 'threadnote',
+    manifestPath: path.join(home, 'seed-manifest.yaml'),
+    user: USER,
+  };
+  yield* loadRecallIndexData(runtime, {includeInactive: false, validateNow: true});
+  return {bare, home, root, runtime, worktree};
+});
+
+type WriterHome = Effect.Success<ReturnType<typeof makeWriterHome>>;
+
+/** Counts the pushes that the pipeline runs. */
+const countingGit = Effect.gen(function* () {
+  const base = yield* makeDefaultShareGitRunner();
+  const counter = {pushes: 0};
+  const runner: ShareGitRunner = {
+    ...base,
+    run: (worktree, args) =>
+      Effect.suspend(() => {
+        if (args[0] === 'push') counter.pushes += 1;
+        return base.run(worktree, args);
+      }),
+  };
+  return {counter, runner};
+});
+
+/** The team memory tools over the writer, invoked in process through the server tool wrapper. */
+const makeTools = Effect.fnUntraced(function* (
+  fixture: WriterHome,
+  writer: TeamMemoryWriter,
+  metrics: TeamMemoryMetrics,
+) {
+  const registry = new EffectMcpServerRegistry(
+    teamMemoryToolHandlerWrapper({
+      deadlineSeconds: 50,
+      metrics,
+      recallGate: yield* makeTeamMemoryRecallGate({concurrency: 4, queue: 4}),
+      stuckShares: writer.stuckShareNotices,
+    }),
+  );
+  const config = {bearerTokenFile: 'token', limits: DEFAULT_TEAM_MEMORY_LIMITS, shares: [{id: SHARE}]};
+  registerTeamMemoryTools(registry, fixture.runtime, {
+    label: 'Team memory',
+    resolve: () => Effect.succeed(teamMemoryScope(config, USER)),
+    writer,
+  });
+  return (name: string, args: Record<string, unknown>) => registry.invokeTool(name, args);
+});
+
+const startWriter = Effect.fnUntraced(function* (
+  fixture: WriterHome,
+  options: {
+    readonly batchWindowMilliseconds?: number;
+    readonly healthLimits?: ShareHealthLimits;
+    readonly metrics?: TeamMemoryMetrics;
+  } = {},
+) {
+  const metrics = options.metrics ?? makeTeamMemoryMetrics();
+  const {counter, runner} = yield* countingGit;
+  const writer = yield* makeTeamMemoryWriter({
+    batchWindowMilliseconds: options.batchWindowMilliseconds ?? 0,
+    git: runner,
+    ...(options.healthLimits === undefined ? {} : {healthLimits: options.healthLimits}),
+    metrics,
+    runtime: fixture.runtime,
+    shares: [{id: SHARE, worktree: fixture.worktree}],
+  });
+  return {counter, metrics, tool: yield* makeTools(fixture, writer, metrics), writer};
+});
+
+const structured = (result: {readonly structuredContent?: unknown}): Readonly<Record<string, unknown>> =>
+  Predicate.isObject(result.structuredContent) ? result.structuredContent : {};
+
+const remember = (topic: string, text: string, extra: Record<string, unknown> = {}) => ({
+  kind: 'durable',
+  project: 'demo',
+  share: SHARE,
+  text,
+  topic,
+  ...extra,
+});
+
+const remoteCommits = (bare: string) => Effect.map(git(bare, 'rev-list', '--count', 'main'), Number);
+const worktreeCommits = (worktree: string) => Effect.map(git(worktree, 'rev-list', '--count', 'HEAD'), Number);
+
+/** Polls with live time until the check passes, at most 20 seconds. */
+const eventually = <A, E, R>(check: Effect.Effect<A, E, R>, done: (value: A) => boolean, what: string) =>
+  Effect.gen(function* () {
+    let last: A | undefined;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      last = yield* check;
+      if (done(last)) return last;
+      yield* Effect.sleep(Duration.millis(100));
+    }
+    return yield* Effect.die(new Error(`Timed out waiting for ${what}: ${JSON.stringify(last)}`));
+  });
+
+const scrape = (metrics: TeamMemoryMetrics) => metrics.scrape({recallQueued: 0, recallRunning: 0, sessions: 0});
+
+describe('team memory writer over a local bare Git remote', () => {
+  effectIt.live(
+    'returns receipts before one batched push, retries without new commits, journals handoffs, and reads without Git',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* makeWriterHome();
+        const {counter, metrics, tool} = yield* startWriter(fixture, {batchWindowMilliseconds: 1500});
+        const remoteBefore = yield* remoteCommits(fixture.bare);
+
+        // P3-A1: the receipt returns after the local commit, while the remote has no new commit.
+        const first = yield* tool('remember_context', remember('cache', 'The cache evicts entries after ten minutes.'));
+        expect(structured(first)).toMatchObject({
+          operationId: 'tm-1',
+          persistence: 'shared-git-committed',
+          pushState: 'pending',
+          sequence: 1,
+          share: SHARE,
+          shareHealth: 'healthy',
+        });
+        expect(yield* remoteCommits(fixture.bare)).toBe(remoteBefore);
+        yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 1, 'the batched push');
+        expect(counter.pushes).toBe(1);
+        expect(yield* tool('memory_write_status', {operationId: 'tm-1'})).toMatchObject({
+          structuredContent: {retrySafe: false, state: 'pushed'},
+        });
+
+        // P3-A3: a same-content retry makes no commit and returns the original sequence.
+        const commits = yield* worktreeCommits(fixture.worktree);
+        const retry = yield* tool('remember_context', remember('cache', 'The cache evicts entries after ten minutes.'));
+        expect(structured(retry)).toMatchObject({sequence: 1, unchanged: true});
+        const created = yield* tool(
+          'remember_context',
+          remember('runbook', 'Page the on-call engineer first.', {expectedContentHash: 'absent'}),
+        );
+        expect(structured(created)).toMatchObject({sequence: 2});
+        const createRetry = yield* tool(
+          'remember_context',
+          remember('runbook', 'Page the on-call engineer first.', {expectedContentHash: 'absent'}),
+        );
+        expect(structured(createRetry)).toMatchObject({sequence: 2, unchanged: true});
+        expect(yield* worktreeCommits(fixture.worktree)).toBe(commits + 1);
+
+        // An older client updates without a hash; a stale hash is rejected with the sequence that changed the file.
+        const updated = yield* tool(
+          'remember_context',
+          remember('cache', 'The cache evicts entries after five minutes.'),
+        );
+        expect(structured(updated)).toMatchObject({sequence: 3});
+        const h2 = String(structured(updated).contentHash);
+        const agentA = yield* tool(
+          'remember_context',
+          remember('cache', 'The cache evicts entries after two minutes.', {expectedContentHash: h2}),
+        );
+        expect(structured(agentA)).toMatchObject({sequence: 4});
+        const agentB = yield* tool(
+          'remember_context',
+          remember('cache', 'The cache never evicts entries.', {expectedContentHash: h2}),
+        );
+        expect(agentB).toMatchObject({
+          isError: true,
+          structuredContent: {contentHash: structured(agentA).contentHash, failureCode: 'memory-conflict', sequence: 4},
+        });
+        const agentARetry = yield* tool(
+          'remember_context',
+          remember('cache', 'The cache evicts entries after two minutes.', {expectedContentHash: h2}),
+        );
+        expect(structured(agentARetry)).toMatchObject({sequence: 4, unchanged: true});
+        expect(yield* worktreeCommits(fixture.worktree)).toBe(commits + 3);
+        const scraped = yield* scrape(metrics);
+        expect(scraped).toContain('threadnote_memory_update_without_hash_total 1');
+        expect(scraped).toContain('threadnote_memory_conflict_total 1');
+
+        // P3-A9: a handoff gets a sequence, stays on the volume, and never reaches the remote.
+        const handoffText = 'Handoff marker: verify the eviction change.';
+        const handoff = yield* tool('remember_context', {
+          kind: 'handoff',
+          project: 'demo',
+          text: handoffText,
+          topic: 'writer-branch',
+        });
+        expect(structured(handoff)).toMatchObject({pushState: 'local', sequence: 5});
+        const journal = yield* fs.readFileString(`${fixture.home}/threadnote/team-memory/write-journal.jsonl`);
+        expect(journal).toContain('"kind":"handoff","uri":"');
+        const handoffFiles = yield* runCommand('grep', ['-rl', 'Handoff marker', `${fixture.home}/data`]);
+        expect(EffectString.trim(handoffFiles.stdout).length).toBeGreaterThan(0);
+        yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 4, 'the remaining pushes');
+        const remoteLog = yield* git(fixture.bare, 'log', '--all', '-p');
+        expect(remoteLog).not.toContain('Handoff marker');
+
+        // P3-A10: server reads make no Git call and add no synchronization warning.
+        const executor = yield* CommandExecutor;
+        let gitCalls = 0;
+        const counting = CommandExecutor.of({
+          ...executor,
+          execute: (executable, args, options) => {
+            if (isGitExecutable(executable)) gitCalls += 1;
+            return executor.execute(executable, args, options);
+          },
+        });
+        const reads = yield* Effect.gen(function* () {
+          const recall = yield* eventually(
+            tool('recall_context', {project: 'demo', query: 'cache eviction', responseFormat: 'dual'}),
+            result => EffectString.includes('durable/projects/demo/cache.md')(JSON.stringify(result)),
+            'recall of the cache memory',
+          );
+          const uri = String(structured(first).memoryUri);
+          const read = yield* tool('read_context', {uri});
+          const list = yield* tool('list_context', {team: SHARE});
+          return [recall, read, list];
+        }).pipe(Effect.provideService(CommandExecutor, counting));
+        expect(gitCalls).toBe(0);
+        for (const result of reads) {
+          expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+          expect(JSON.stringify(result)).not.toMatch(/synchroni[sz]ation|deferred/iu);
+        }
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
+
+  effectIt.live(
+    'a share stuck by age refuses writes, reports stuck write status and health, and adds a recall notice',
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeWriterHome();
+        const {tool, writer} = yield* startWriter(fixture, {
+          healthLimits: {stuckAgeMilliseconds: 1000, stuckPendingCommits: 500},
+        });
+        yield* git(fixture.worktree, 'remote', 'set-url', 'origin', 'http://127.0.0.1:9/docs.git');
+        const receipt = yield* tool(
+          'remember_context',
+          remember('cache', 'The cache evicts entries after ten minutes.'),
+        );
+        expect(structured(receipt)).toMatchObject({pushState: 'pending', sequence: 1});
+        yield* eventually(
+          writer.shareStatuses,
+          statuses => statuses[0]?.state === 'stuck',
+          'the share to become stuck by age',
+        );
+        expect(yield* tool('memory_write_status', {operationId: 'tm-1'})).toMatchObject({
+          structuredContent: {state: 'stuck'},
+        });
+        expect(yield* tool('remember_context', remember('other', 'Another note.'))).toMatchObject({
+          isError: true,
+          structuredContent: {failureCode: 'share-stuck'},
+        });
+        const recall = yield* eventually(
+          tool('recall_context', {project: 'demo', query: 'cache eviction', responseFormat: 'dual'}),
+          result => EffectString.includes('durable/projects/demo/cache.md')(JSON.stringify(result)),
+          'recall of the cache memory',
+        );
+        expect(structured(recall).shareNotices).toEqual([{share: SHARE, shareHealth: 'stuck'}]);
+        const http = yield* makeTeamMemoryFixture({shares: [SHARE], writer});
+        const health = yield* http.request({path: '/healthz/shares'});
+        expect(health.status).toBe(200);
+        expect(JSON.parse(health.body)).toMatchObject({
+          shares: [{reason: 'unpushed-age', share: SHARE, state: 'stuck'}],
+        });
+        expect((yield* http.request({path: '/healthz/shares', token: null})).status).toBe(401);
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
+
+  effectIt.live(
+    'a rebase conflict keeps both versions, marks the operation conflict, and later commits still push',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* makeWriterHome();
+        const {tool} = yield* startWriter(fixture, {batchWindowMilliseconds: 3000});
+        const remoteBefore = yield* remoteCommits(fixture.bare);
+        yield* tool('remember_context', remember('cache', 'The cache evicts entries after ten minutes.'));
+        yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 1, 'the first push');
+
+        // The writer commits an update; a laptop clone pushes another update of the same file first.
+        const update = yield* tool('remember_context', remember('cache', 'The cache evicts entries after one minute.'));
+        const operationId = String(structured(update).operationId);
+        const laptop = `${fixture.root}/laptop`;
+        yield* runCommand('git', ['clone', fixture.bare, laptop]);
+        yield* identity(laptop);
+        const file = `${laptop}/durable/projects/demo/cache.md`;
+        const laptopVersion = EffectString.replace(
+          'The cache evicts entries after ten minutes.',
+          'The laptop says the cache evicts entries after an hour.',
+        )(yield* fs.readFileString(file));
+        yield* fs.writeFileString(file, laptopVersion);
+        yield* git(laptop, 'commit', '-am', 'laptop update');
+        yield* git(laptop, 'push', 'origin', 'HEAD:main');
+
+        yield* eventually(
+          tool('memory_write_status', {operationId}),
+          result => structured(result).state === 'conflict',
+          'the conflict state',
+        );
+        const conflicts = yield* listShareConflicts(fixture.runtime, {team: SHARE});
+        expect(EffectArray.map(conflicts, conflict => conflict.relativePath)).toEqual([
+          'durable/projects/demo/cache.md',
+        ]);
+
+        const next = yield* tool('remember_context', remember('runbook', 'Page the on-call engineer first.'));
+        yield* eventually(
+          tool('memory_write_status', {operationId: String(structured(next).operationId)}),
+          result => structured(result).state === 'pushed',
+          'the next push',
+        );
+        expect(yield* git(fixture.bare, 'show', 'main:durable/projects/demo/cache.md')).toContain(
+          'The laptop says the cache evicts entries after an hour.',
+        );
+        expect(yield* git(fixture.bare, 'show', 'main:durable/projects/demo/runbook.md')).toContain(
+          'Page the on-call engineer first.',
+        );
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
+
+  effectIt.live(
+    'after a restart on the same data home, the writer pushes the unpushed commits before the share is healthy',
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeWriterHome();
+        const remoteBefore = yield* remoteCommits(fixture.bare);
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const {tool} = yield* startWriter(fixture, {batchWindowMilliseconds: 600_000});
+            for (const topic of ['one', 'two', 'three'])
+              expect(structured(yield* tool('remember_context', remember(topic, `Note ${topic}.`)))).toMatchObject({
+                pushState: 'pending',
+              });
+          }),
+        );
+        expect(yield* remoteCommits(fixture.bare)).toBe(remoteBefore);
+        const {tool, writer} = yield* startWriter(fixture);
+        yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 3, 'the recovery push');
+        yield* eventually(writer.shareStatuses, statuses => statuses[0]?.state === 'healthy', 'a healthy share');
+        for (const operationId of ['tm-1', 'tm-2', 'tm-3'])
+          expect(yield* tool('memory_write_status', {operationId})).toMatchObject({
+            structuredContent: {state: 'pushed'},
+          });
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
+});

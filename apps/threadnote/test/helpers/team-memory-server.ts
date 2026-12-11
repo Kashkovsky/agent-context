@@ -1,4 +1,4 @@
-import {Array as EffectArray, Effect, FileSystem, Path, type Scope, String as EffectString} from 'effect';
+import {Array as EffectArray, Clock, Effect, FileSystem, Path, type Scope, String as EffectString} from 'effect';
 import * as HttpEffect from 'effect/http/HttpEffect';
 import type * as HttpServerRequest from 'effect/http/HttpServerRequest';
 import type {EffectMcpServerAdapter} from '@threadnote/threadnote/effect/ai/mcp';
@@ -8,6 +8,8 @@ import {
   type TeamMemoryLimits,
 } from '@threadnote/threadnote/team_memory_server/config';
 import {makeTeamMemoryHttpApp, type TeamMemoryHttpAppOptions} from '@threadnote/threadnote/team_memory_server/http';
+import type {CommandResult} from '@threadnote/platform/command';
+import type {ShareGitRunner} from '@threadnote/threadnote/team_memory_server/write_pipeline';
 
 export const TEAM_MEMORY_FIXTURE_TOKEN = 'fixture-gateway-token';
 export const TEAM_MEMORY_IDENTITY_TOOL = 'identity_fixture';
@@ -69,6 +71,7 @@ export const makeTeamMemoryFixture = Effect.fnUntraced(function* (
     readonly readiness?: TeamMemoryHttpAppOptions['readiness'];
     readonly registerTools?: (server: EffectMcpServerAdapter) => void;
     readonly shares?: readonly string[];
+    readonly writer?: TeamMemoryHttpAppOptions['writer'];
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -86,6 +89,7 @@ export const makeTeamMemoryFixture = Effect.fnUntraced(function* (
     ...(options.readiness === undefined ? {} : {readiness: options.readiness}),
     registerTools: options.registerTools ?? registerIdentityFixtureTool,
     version: '1.0.0',
+    ...(options.writer === undefined ? {} : {writer: options.writer}),
   });
   // A request root applies pre-response handlers, as the Bun server does; the test context keeps the test clock.
   const handle = HttpEffect.toWebHandlerWith<never, HttpServerRequest.HttpServerRequest | Scope.Scope>(
@@ -138,4 +142,71 @@ export const makeTeamMemoryFixture = Effect.fnUntraced(function* (
 export function teamMemoryJsonRpc(body: string): unknown {
   const trimmed = EffectString.trim(body);
   return JSON.parse(EffectString.startsWith('data:')(trimmed) ? EffectString.slice('data:'.length)(trimmed) : trimmed);
+}
+
+export const gitResult = (stdout = '', exitCode = 0, stderr = ''): CommandResult => ({exitCode, stderr, stdout});
+
+/** One Git call that a scripted runner saw: the worktree and the arguments. */
+export interface ScriptedGitCall {
+  readonly worktree: string;
+  readonly args: readonly string[];
+}
+
+/**
+ * A scripted share Git runner. `push` answers each push; every other command gets a plausible success: branch
+ * `main`, nothing ahead of the remote, and a clean fetch and rebase.
+ */
+export function makeScriptedShareGit(
+  push: (worktree: string, attempt: number) => Effect.Effect<CommandResult>,
+  overrides: (call: ScriptedGitCall) => Effect.Effect<CommandResult> | undefined = () => undefined,
+) {
+  const calls: ScriptedGitCall[] = [];
+  const commits: ScriptedGitCall[] = [];
+  let pushes = 0;
+  let unpushed = 0;
+  const runner: ShareGitRunner = {
+    commit: (worktree, relativePath, message) =>
+      Effect.sync(() => {
+        commits.push({args: [relativePath, message], worktree});
+        unpushed += 1;
+        return ['git commit: ok'];
+      }),
+    run: (worktree, args) =>
+      Effect.suspend(() => {
+        const call = {args, worktree};
+        calls.push(call);
+        const scripted = overrides(call);
+        if (scripted !== undefined) return scripted;
+        const command = EffectArray.join(args, ' ');
+        if (args[0] === 'push') {
+          pushes += 1;
+          return Effect.tap(push(worktree, pushes), result =>
+            Effect.sync(() => {
+              if (result.exitCode === 0) unpushed = 0;
+            }),
+          );
+        }
+        if (args[0] === 'log')
+          return Effect.map(Clock.currentTimeMillis, now => {
+            let output = '';
+            for (let index = 0; index < unpushed; index += 1) output += `${Math.floor(now / 1000)}\n`;
+            return gitResult(output);
+          });
+        if (command === 'rev-parse --abbrev-ref HEAD') return Effect.succeed(gitResult('main\n'));
+        if (command === 'rev-parse HEAD') return Effect.succeed(gitResult(`head-${commits.length}\n`));
+        if (args[0] === 'rev-list') return Effect.succeed(gitResult(`${commits.length}\n`));
+        if (args[0] === 'merge-base') return Effect.succeed(gitResult('base\n'));
+        return Effect.succeed(gitResult());
+      }),
+  };
+  return {
+    calls,
+    commits,
+    pushes: (worktree?: string) =>
+      EffectArray.filter(
+        calls,
+        call => call.args[0] === 'push' && (worktree === undefined || call.worktree === worktree),
+      ).length,
+    runner,
+  };
 }

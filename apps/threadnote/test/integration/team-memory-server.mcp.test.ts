@@ -103,6 +103,8 @@ const startServer = Effect.fnUntraced(function* (fixture: {configPath: string; h
           fixture.configPath,
           '--port',
           '0',
+          '--admin-port',
+          '0',
         ],
         {
           cwd: process.cwd(),

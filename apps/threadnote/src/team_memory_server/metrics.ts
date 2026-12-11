@@ -7,11 +7,21 @@ import {TEAM_MEMORY_TOOL_NAMES} from '../mcp/toolset.js';
  * Every label that a team memory metric may carry. Values are fixed enumerations: no label holds a URI, a query, a
  * project, a share-local path or memory text. `le` is the Prometheus histogram bucket label.
  */
-export const TEAM_MEMORY_METRIC_LABELS = ['le', 'reason', 'result', 'route', 'status_class', 'tool'] as const;
+export const TEAM_MEMORY_METRIC_LABELS = [
+  'le',
+  'push_result',
+  'reason',
+  'result',
+  'route',
+  'share',
+  'status_class',
+  'tool',
+] as const;
 
 export type TeamMemoryRoute = 'health' | 'mcp' | 'metrics' | 'other';
 export type TeamMemoryToolResultClass = 'busy' | 'deadline' | 'error' | 'ok';
 export type TeamMemorySessionRejection = 'cap';
+export type TeamMemoryPushResult = 'auth' | 'ok' | 'permanent' | 'rejected' | 'transient';
 
 type TeamMemoryToolName = (typeof TEAM_MEMORY_TOOL_NAMES)[number] | 'other';
 
@@ -57,11 +67,43 @@ const residentMemory = Metric.gauge('threadnote_process_resident_memory_bytes', 
   description: 'Resident memory of the server process.',
 });
 const heapUsed = Metric.gauge('threadnote_process_heap_used_bytes', {description: 'JavaScript heap in use.'});
+const updatesWithoutHash = Metric.counter('threadnote_memory_update_without_hash_total', {
+  description: 'Durable updates of an existing memory that sent no expectedContentHash.',
+  incremental: true,
+});
+const memoryConflicts = Metric.counter('threadnote_memory_conflict_total', {
+  description: 'Durable writes rejected with memory-conflict.',
+  incremental: true,
+});
+const sharePushes = Metric.counter('threadnote_share_push_total', {
+  description: 'Share push attempts by share and result class.',
+  incremental: true,
+});
+const shareTokenFailures = Metric.counter('threadnote_share_push_token_failures_total', {
+  description: 'Share pushes that failed with 401 again after the immediate retry.',
+  incremental: true,
+});
+const shareRebaseConflicts = Metric.counter('threadnote_share_rebase_conflicts_total', {
+  description: 'Rebases that kept the remote version of a memory file and recorded a share conflict.',
+  incremental: true,
+});
+const shareStuck = Metric.gauge('threadnote_share_stuck', {description: '1 when the share is stuck, else 0.'});
+const shareDegraded = Metric.gauge('threadnote_share_degraded', {description: '1 when the share is degraded, else 0.'});
+const shareUnpushed = Metric.gauge('threadnote_share_unpushed_commits', {
+  description: 'Local share commits that the remote does not have yet.',
+});
+
+export interface TeamMemoryShareGauge {
+  readonly share: string;
+  readonly state: 'degraded' | 'healthy' | 'stuck';
+  readonly unpushedCommits: number;
+}
 
 export interface TeamMemoryGaugeSnapshot {
   readonly recallQueued: number;
   readonly recallRunning: number;
   readonly sessions: number;
+  readonly shares?: readonly TeamMemoryShareGauge[];
 }
 
 export interface TeamMemoryMetrics {
@@ -71,6 +113,11 @@ export interface TeamMemoryMetrics {
   readonly recallFallback: Effect.Effect<void>;
   readonly sessionExpired: Effect.Effect<void>;
   readonly sessionRejected: (reason: TeamMemorySessionRejection) => Effect.Effect<void>;
+  readonly updateWithoutHash: Effect.Effect<void>;
+  readonly memoryConflict: Effect.Effect<void>;
+  readonly sharePush: (share: string, result: TeamMemoryPushResult) => Effect.Effect<void>;
+  readonly shareTokenFailure: (share: string) => Effect.Effect<void>;
+  readonly shareRebaseConflict: (share: string) => Effect.Effect<void>;
   /** Updates the gauges from live state and returns the Prometheus exposition text. */
   readonly scrape: (gauges: TeamMemoryGaugeSnapshot) => Effect.Effect<string, never, SystemInfo>;
 }
@@ -94,6 +141,12 @@ export function makeTeamMemoryMetrics(): TeamMemoryMetrics {
     recallFallback: inRegistry(Metric.update(recallFallbacks, 1)),
     sessionExpired: inRegistry(Metric.update(sessionsExpired, 1)),
     sessionRejected: reason => inRegistry(Metric.update(Metric.withAttributes(sessionsRejected, {reason}), 1)),
+    updateWithoutHash: inRegistry(Metric.update(updatesWithoutHash, 1)),
+    memoryConflict: inRegistry(Metric.update(memoryConflicts, 1)),
+    sharePush: (share, result) =>
+      inRegistry(Metric.update(Metric.withAttributes(sharePushes, {push_result: result, share}), 1)),
+    shareTokenFailure: share => inRegistry(Metric.update(Metric.withAttributes(shareTokenFailures, {share}), 1)),
+    shareRebaseConflict: share => inRegistry(Metric.update(Metric.withAttributes(shareRebaseConflicts, {share}), 1)),
     scrape: gauges =>
       Effect.gen(function* () {
         const usage = (yield* SystemInfo).memoryUsage();
@@ -102,6 +155,12 @@ export function makeTeamMemoryMetrics(): TeamMemoryMetrics {
         yield* Metric.update(sessionsActive, gauges.sessions);
         yield* Metric.update(residentMemory, usage.rss);
         yield* Metric.update(heapUsed, usage.heapUsed);
+        for (const share of gauges.shares ?? []) {
+          const attributes = {share: share.share};
+          yield* Metric.update(Metric.withAttributes(shareStuck, attributes), share.state === 'stuck' ? 1 : 0);
+          yield* Metric.update(Metric.withAttributes(shareDegraded, attributes), share.state === 'degraded' ? 1 : 0);
+          yield* Metric.update(Metric.withAttributes(shareUnpushed, attributes), share.unpushedCommits);
+        }
         return yield* PrometheusMetrics.format();
       }).pipe(inRegistry),
   };

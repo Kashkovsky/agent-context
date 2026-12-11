@@ -7,6 +7,7 @@ import {
 import {syncSourcesBeforeRecall} from '@threadnote/integration-core/source-sync';
 import {RecallEmbeddingWakePort} from '@threadnote/recall/background/demand';
 import {syncSharedReposBeforeAgentRead} from '../effect/share.js';
+import {TeamMemoryServerReads} from '../effect/share/lock.js';
 import {
   deferredCodeAnchorRouteHasPending,
   finalizeDeferredCodeAnchorsForRoute,
@@ -26,6 +27,8 @@ export const deferRecallReadMaintenance = Effect.fn('recall.deferReadMaintenance
   config: RuntimeConfig,
   work: RecallReadMaintenanceWork,
 ) {
+  // The team memory writer owns its shares and holds the data-home lock; its reads queue no synchronization.
+  if (work.kind === 'synchronize' && (yield* TeamMemoryServerReads)) return 'current' as const;
   let persisted = false;
   return yield* Effect.gen(function* () {
     if (

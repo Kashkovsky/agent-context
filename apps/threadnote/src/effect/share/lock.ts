@@ -1,4 +1,5 @@
-import {Clock, Effect, FileSystem, Option, Path} from 'effect';
+import {Clock, Context, Deferred, Effect, Fiber, FileSystem, Option, Path, Semaphore} from 'effect';
+import type {MemoryRecord} from '@threadnote/memory/document';
 import type {ShareRuntime} from '../../types.js';
 import {readExclusiveFileLockOwner, withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {SystemInfo} from '@threadnote/platform/system';
@@ -81,3 +82,97 @@ export const observeSharedRepositoryHomeLock = Effect.fn('share.observeRepositor
 function sharedRepositoryLockPath(pathService: Path.Path, agentContextHome: string): string {
   return pathService.join(agentContextHome, 'threadnote', 'shared-repository.lock');
 }
+
+/** Runs an effect while it holds one share's write lock. */
+export type ShareWriteLock = <A, E, R>(criticalSection: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+
+/**
+ * The server mode of the shared durable write. The team memory writer owns the data home for its lifetime, so a
+ * write takes only its share lock, commits without a push, and leaves the push to the share pipeline.
+ */
+export interface SharedMemoryServerMode {
+  readonly lock: ShareWriteLock;
+  /** Commits the file without a push, makes it durable, and returns the receipt lines. */
+  readonly commit: (
+    worktree: string,
+    relativePath: string,
+    message: string,
+  ) => Effect.Effect<readonly string[], unknown>;
+  /**
+   * The hash that a write without `expectedContentHash` is checked against: the current hash, so a same-content
+   * retry is unchanged and makes no commit, and any other body still replaces the file.
+   */
+  readonly impliedExpectedHash: (
+    expected: string | undefined,
+    existing: MemoryRecord | undefined,
+  ) => string | undefined;
+}
+
+/** The share lock of a server write, or the data-home lock of every other shared write. */
+export function withShareWriteLock<A, E, R>(
+  config: ShareRuntime,
+  shareLock: ShareWriteLock | undefined,
+  criticalSection: Effect.Effect<A, E, R>,
+) {
+  return shareLock === undefined ? withSharedRepositoryLock(config, criticalSection) : shareLock(criticalSection);
+}
+
+/**
+ * In-process per-share locks of the team memory writer. They never take the data-home lock: the writer already
+ * holds it as a lifetime lease, and that lock is not reentrant. The critical section is uninterruptible, like the
+ * data-home section, so a deadline or a client abort never splits a commit; only the wait is interruptible.
+ */
+export function makeShareWriteLocks() {
+  const locks = new Map<string, Semaphore.Semaphore>();
+  const lockFor = (share: string) => {
+    const existing = locks.get(share);
+    if (existing) return existing;
+    const created = Semaphore.makeUnsafe(1);
+    locks.set(share, created);
+    return created;
+  };
+  return {
+    forShare:
+      (share: string): ShareWriteLock =>
+      criticalSection =>
+        Semaphore.withPermits(lockFor(share), 1)(Effect.uninterruptible(criticalSection)),
+  };
+}
+
+/**
+ * True while the team memory writer holds the data-home lock for its lifetime. Server reads then skip the shared
+ * sync before read: the writer is the only process that changes the shares, so there is nothing to sync and the
+ * held lock must not show as a deferred sync.
+ */
+export const TeamMemoryServerReads = Context.Reference<boolean>('threadnote/TeamMemoryServerReads', {
+  defaultValue: () => false,
+});
+
+/**
+ * Holds the data-home lock until the scope closes, as an interruptible lease: the lock heartbeat keeps it fresh,
+ * and closing the scope interrupts the holder and releases the lock. Laptop share commands then wait or time out
+ * on this data home. Code that runs under the lease must not take the data-home lock again.
+ */
+export const acquireSharedRepositoryHomeLease = Effect.fn('share.acquireRepositoryHomeLease')(function* (
+  agentContextHome: string,
+  options: SharedRepositoryLockOptions = {},
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const pathService = yield* Path.Path;
+  const lockPath = sharedRepositoryLockPath(pathService, agentContextHome);
+  const acquired = yield* Deferred.make<void>();
+  const lockOptions =
+    options.waitTimeoutMilliseconds === undefined
+      ? SHARED_REPOSITORY_LOCK_OPTIONS
+      : {...SHARED_REPOSITORY_LOCK_OPTIONS, waitTimeoutMilliseconds: options.waitTimeoutMilliseconds};
+  const holder = yield* Effect.forkScoped(
+    withExclusiveFileLock(
+      fs,
+      lockPath,
+      lockOptions,
+      Effect.andThen(Deferred.succeed(acquired, undefined), Effect.never),
+    ),
+  );
+  // A failed acquisition ends the holder first; its failure is the lease failure.
+  yield* Effect.raceFirst(Deferred.await(acquired), Fiber.join(holder));
+});

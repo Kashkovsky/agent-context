@@ -94,7 +94,7 @@ import {registerKnowledgeDeltaGitProposalTool, registerTopicMaintenanceGitPropos
 import {registerProcedurePublicationTools} from './procedure.js';
 import {registerActivationProofTool} from './activation.js';
 import {registerWorkflowTaskTool} from './workflow.js';
-import {resolveMemoryScope, type MemoryScopeSource} from './cursor_cloud_memory.js';
+import {memoryScopeWriter, resolveMemoryScope, type MemoryScopeSource} from './cursor_cloud_memory.js';
 import {
   runInstallSharedSkillTool,
   runListSharedSkillsTool,
@@ -225,10 +225,10 @@ export function registerTeamMemoryTools(
     server,
     config,
     'remember_context',
-    'Store memory. Write a handoff at the end of a task. Pass project, and pass team for a new durable project.',
+    `Store memory. Write a handoff at the end of a task. Pass project, and pass ${memoryScopeWriter(scopeSource) ? 'share' : 'team'} for a new durable project.`,
     scopeSource,
   );
-  registerMemoryWriteStatusTool(server, config);
+  registerMemoryWriteStatusTool(server, config, memoryScopeWriter(scopeSource));
 }
 
 const MCP_STARTUP_TASK_LOG_WRITE_TIMEOUT_MILLISECONDS = 500;

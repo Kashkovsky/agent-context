@@ -128,18 +128,27 @@ const hasWorktreeOrTrackedPath = Effect.fn('share.hasWorktreeOrTrackedPath')(fun
   return result.exitCode === 0 && Effect2.pipe(result.stdout, EffectString.trim).length > 0;
 });
 
+/**
+ * Git config of server-mode share commands: Git fsyncs its objects, references and index before a command returns,
+ * so a write receipt never depends on the image Git configuration.
+ */
+export const SHARE_GIT_FSYNC_CONFIG = ['-c', 'core.fsync=all', '-c', 'core.fsyncMethod=fsync'] as const;
+
 export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(function* (
   worktree: string,
   relativePath: string | readonly string[],
   commitMessage: string,
   options: {
     readonly dryRun?: boolean;
+    /** Server mode: fsync the Git objects and references of the stage and the commit. */
+    readonly fsync?: boolean;
     readonly ignoreMissingRemovePaths?: boolean;
     readonly push?: boolean;
     readonly verb?: 'add' | 'rm';
   } = {},
 ) {
   const dryRun = options.dryRun === true;
+  const gitConfig: readonly string[] = options.fsync === true ? SHARE_GIT_FSYNC_CONFIG : [];
   const push = options.push !== false;
   const verb = options.verb ?? 'add';
   const git = yield* requiredExecutable('git');
@@ -148,6 +157,7 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
   const stageArgs =
     verb === 'rm'
       ? [
+          ...gitConfig,
           '-C',
           worktree,
           'rm',
@@ -155,7 +165,7 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
           '--',
           ...paths,
         ]
-      : ['-C', worktree, 'add', '--', ...paths];
+      : [...gitConfig, '-C', worktree, 'add', '--', ...paths];
   const stageResult = yield* runGitCommand(dryRun, git, stageArgs, `git ${verb} failed`);
   if (stageResult) {
     messages.push(`git ${verb}: ${Effect2.pipe(stageResult.stdout, EffectString.trim) || 'ok'}`);
@@ -183,7 +193,7 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
     } else {
       const commitResult = yield* runCommand(
         git,
-        ['-C', worktree, 'commit', '-m', commitMessage, '--only', '--', ...commitPaths],
+        [...gitConfig, '-C', worktree, 'commit', '-m', commitMessage, '--only', '--', ...commitPaths],
         {allowFailure: true},
       );
       if (commitResult.exitCode !== 0) {
