@@ -13,7 +13,7 @@ export const CODE_GRAPH_NAVIGATION_FACT_VERSION = 1 as const;
 export const CODE_GRAPH_NAVIGATION_PROOF_LIMIT = 32;
 export const CODE_GRAPH_NAVIGATION_FACT_BYTES = 64 * 1024;
 const encoder = new TextEncoder();
-const fsFamilySpecifier = /['"`](?:node:)?fs(?:\/promises)?['"`]/u;
+const fsFamilySpecifier = /['"`](?:node:)?(?:fs|fs-extra|graceful-fs|original-fs)(?:\/promises)?['"`]/u;
 export function createNavigationFactCollector(
   compiler: typeof ts,
   source: ts.SourceFile,

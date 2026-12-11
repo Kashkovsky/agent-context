@@ -149,6 +149,8 @@ native(it)('retains canonical proof beside an export-only alias', async () => {
 const noWriteImport = 'export function f(a: number) { return g(a); }\nfunction g(x: number) { return x; }\n';
 const fsFamilyUnprovable = [
   "import fs from 'fs';",
+  "import fse from 'fs-extra';",
+  "import gfs from 'graceful-fs';",
   "import * as fs from 'node:fs';",
   "import {writeFile} from 'fs/promises';",
   "import {promises} from 'fs';",
