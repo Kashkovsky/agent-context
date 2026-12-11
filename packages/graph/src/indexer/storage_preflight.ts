@@ -23,12 +23,14 @@ export const codeGraphStorageVolumeLabel = (filesystem: CodeGraphStorageWarning[
 /**
  * Decide before any reclaim or extraction work whether the build can start and how it reclaims superseded snapshots.
  * Below the floor it refuses with the number and the volume. Below the size of the graph database plus the floor it
- * warns through the first progress line and drains superseded snapshots first, so the build reuses their pages. The whole-build materialization
- * estimate stays advisory; it is not known yet here. With more space, the drain is deferred so the build starts at once.
+ * warns on the build's current progress phase and drains superseded snapshots first, so the build reuses their pages.
+ * The whole-build materialization estimate stays advisory; it is not known yet here. With more space, the drain is
+ * deferred so the build starts at once, and post-build maintenance drains the superseded rows in bounded pages.
  */
 export const planCodeGraphBuildStorage = Effect.fn('codeGraph.planBuildStorage')(function* (
   databasePath: string,
   onProgress?: (progress: CodeGraphProgress) => Effect.Effect<void, unknown>,
+  current: CodeGraphProgress = {phase: 'registering'},
 ) {
   const system = yield* SystemInfo;
   const fs = yield* FileSystem.FileSystem;
@@ -61,6 +63,6 @@ export const planCodeGraphBuildStorage = Effect.fn('codeGraph.planBuildStorage')
     filesystem: 'durable',
     requiredBytes,
   };
-  if (onProgress) yield* onProgress({phase: 'registering', storage: warning});
+  if (onProgress) yield* onProgress({...current, storage: warning});
   return {reclaimMode: 'required', warning} satisfies CodeGraphBuildStoragePlan;
 });

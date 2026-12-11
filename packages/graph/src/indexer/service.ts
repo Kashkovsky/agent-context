@@ -22,7 +22,7 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import {CommandExecutor} from '@threadnote/platform/command';
 import {withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {SystemInfo} from '@threadnote/platform/system';
-import {planCodeGraphBuildStorage} from './storage_preflight.js';
+import {planCodeGraphBuildStorage as planBuildStorage} from './storage_preflight.js';
 import {getThreadnoteVersion} from '@threadnote/workspace/runtime-version';
 import {
   codeGraphSnapshotAdmissionCurrent,
@@ -1088,9 +1088,8 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                           threadnoteHome: options.threadnoteHome,
                         });
                       }
-                      // Refuse below the floor, warn when short, and drain first unless the volume holds a payload.
-                      const {reclaimMode} = yield* planCodeGraphBuildStorage(layout.databasePath, options.onProgress);
-                      yield* reclaimSnapshots(reclaimMode);
+                      const plan = yield* planBuildStorage(layout.databasePath, options.onProgress, lastActiveProgress);
+                      yield* reclaimSnapshots(plan.reclaimMode);
                       const scopeResolutionChanged =
                         scope !== undefined &&
                         EffectArray.some(

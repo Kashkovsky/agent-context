@@ -4,6 +4,7 @@ import {TestError} from '@threadnote/testing/test-error';
 import * as BunServices from '@effect/platform-bun/BunServices';
 import {it as effectIt} from '@effect/vitest';
 import {Effect, FileSystem, Layer, Path, Ref} from 'effect';
+import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {
   makeCodeGraphLifecycleOpportunityRunner,
@@ -14,6 +15,7 @@ import type {
   CodeGraphMaintenanceCoordinatorShape,
   CodeGraphRoutineMaintenanceTick,
 } from '@threadnote/graph/maintenance/coordinator';
+import type {CodeGraphRoutineMaintenanceResult} from '@threadnote/graph/store/models';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
@@ -423,6 +425,48 @@ describe('code graph lifecycle opportunities', () => {
           expect(yield* Ref.get(calls)).toEqual([firstCheckoutId, secondCheckoutId]);
         }),
       ),
+    );
+
+    layerIt.effect(
+      'drains retired snapshot pages after a build until done, a writer needs the lock, or the budget ends',
+      () =>
+        Effect.gen(function* () {
+          const retiredPage = (remaining: boolean) =>
+            ({...emptyMaintenanceResult(), cleanup: 'retired-snapshot', remaining, rowsDeleted: 5_000}) as const;
+          const drain = (pages: readonly CodeGraphRoutineMaintenanceResult[], millisecondsPerPage: number) =>
+            Effect.gen(function* () {
+              const kicks = yield* Ref.make(0);
+              const unexpected = () => Effect.die(TestError.make({message: 'unexpected maintenance lane'}));
+              const result = yield* makeCodeGraphLifecycleOpportunityRunner()({
+                maintenance: {
+                  kickOrdinary: () =>
+                    Ref.getAndUpdate(kicks, count => count + 1).pipe(
+                      Effect.tap(() => TestClock.adjust(`${millisecondsPerPage} millis`)),
+                      Effect.map(count => pages[Math.min(count, pages.length - 1)] ?? emptyMaintenanceResult()),
+                    ),
+                  kickReconciliation: unexpected,
+                  kickResidual: unexpected,
+                  request: unexpected,
+                  tick: unexpected,
+                },
+                opportunity: 'index-completion',
+                targets: [{checkoutId: Effect2.pipe('7', EffectString.repeat(64)), databasePath: '/database/drain'}],
+                threadnoteHome: '/home/drain',
+              });
+              return {kicks: yield* Ref.get(kicks), result};
+            });
+
+          const done = yield* drain([retiredPage(true), retiredPage(true), retiredPage(false)], 0);
+          expect(done.kicks).toBe(3);
+          expect(done.result).toMatchObject({result: {remaining: false}, state: 'completed'});
+
+          const busy = yield* drain([retiredPage(true), {reason: 'writer-busy', state: 'deferred'}], 0);
+          expect(busy.kicks).toBe(2);
+          expect(busy.result).toMatchObject({result: {reason: 'writer-busy', state: 'deferred'}});
+
+          // Each page takes 1.5 s: the first page ends at 1.5 s, and the 30 s budget admits 20 more pages.
+          expect((yield* drain([retiredPage(true)], 1_500)).kicks).toBe(21);
+        }),
     );
   });
 });

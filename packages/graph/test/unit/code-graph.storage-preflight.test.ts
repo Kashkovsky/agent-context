@@ -2,6 +2,7 @@ import * as BunServices from '@effect/platform-bun/BunServices';
 import {describe, expect, it as effectIt} from '@effect/vitest';
 import {Effect, FileSystem, Path} from 'effect';
 import {SystemInfo} from '@threadnote/platform/system';
+import type {CodeGraphProgress} from '@threadnote/graph/types';
 import {
   CODE_GRAPH_BUILD_STORAGE_FLOOR_BYTES as GIB,
   planCodeGraphBuildStorage,
@@ -37,8 +38,18 @@ const testSystem = SystemInfo.of({
   userName: 'fixture',
 });
 
+const scanning: CodeGraphProgress = {
+  accepted: 10,
+  completed: 10,
+  excluded: 0,
+  phase: 'scanning',
+  skipped: 0,
+  total: 10,
+  unit: 'files',
+};
+
 /** A 2 GiB sparse graph database stands in for a large existing graph. */
-const plan = (durable: number, temporary: number) =>
+const plan = (durable: number, temporary: number, onProgress?: (progress: CodeGraphProgress) => Effect.Effect<void>) =>
   Effect.gen(function* () {
     durableFree = durable;
     temporaryFree = temporary;
@@ -48,7 +59,9 @@ const plan = (durable: number, temporary: number) =>
     const database = path.join(directory, 'graph-v3.sqlite');
     yield* fs.writeFileString(database, '');
     yield* fs.truncate(database, 2 * GIB);
-    return yield* planCodeGraphBuildStorage(database).pipe(Effect.provideService(SystemInfo, testSystem));
+    return yield* planCodeGraphBuildStorage(database, onProgress, scanning).pipe(
+      Effect.provideService(SystemInfo, testSystem),
+    );
   });
 
 describe('code graph build storage plan', () => {
@@ -67,10 +80,14 @@ describe('code graph build storage plan', () => {
 
     it.effect('warns and drains first below the database size, and defers the drain with room to spare', () =>
       Effect.gen(function* () {
-        expect(yield* plan(2 * GIB, 100 * GIB)).toEqual({
+        const reported: CodeGraphProgress[] = [];
+        const warning = {availableBytes: 2 * GIB, filesystem: 'durable', requiredBytes: 3 * GIB} as const;
+        expect(yield* plan(2 * GIB, 100 * GIB, progress => Effect.sync(() => reported.push(progress)))).toEqual({
           reclaimMode: 'required',
-          warning: {availableBytes: 2 * GIB, filesystem: 'durable', requiredBytes: 3 * GIB},
+          warning,
         });
+        // The warning rides on the build's current phase instead of reporting a phase the build left.
+        expect(reported).toEqual([{...scanning, storage: warning}]);
         expect(yield* plan(10 * GIB, 100 * GIB)).toEqual({reclaimMode: 'deferred'});
       }),
     );
