@@ -5,6 +5,8 @@ import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {WorkflowAutomationError, type WorkflowArtifact} from '@threadnote/workflow-automations/contracts';
 import {renderNativeDocument, type NativeDocumentEnvelope} from '@threadnote/workflow-automations/documents';
 import {
+  canonicalAuthoringJson,
+  decodeNativeAuthoringDocument,
   type NativeAuthoringDocument,
   type NativeAuthoringPlanDocumentSchema,
 } from '@threadnote/workflow-automations/authoring';
@@ -275,6 +277,66 @@ const fromBase64 = (content: string): string => {
       ),
     ),
   );
+};
+
+/**
+ * An unfinished save of the run's first root. Operations before it can only be children of initial saves that a
+ * source change discarded.
+ */
+export const initialAuthoringSave = (state: NativeWorkflowState) =>
+  state.authoringSave?.rootUri === null &&
+  EffectArray.every(state.operations.slice(0, state.authoringSave.operationStart), operation =>
+    ['authoring-child', 'authoring-context', 'authoring-history'].includes(operation.intent.role),
+  );
+
+/** A draft save of an unexpanded compact plan, with no confirmation or review. */
+export const compactDraftSave = (
+  document: NativeAuthoringDocument,
+  request: {readonly ready?: boolean | undefined; readonly confirmation?: unknown; readonly review?: unknown},
+) =>
+  document.kind === 'plan' &&
+  document.compactOrigin !== undefined &&
+  !document.compactOrigin.expanded &&
+  !request.ready &&
+  request.confirmation === undefined &&
+  request.review === undefined;
+
+/**
+ * True when a compact draft save differs from the plan of the run's unfinished initial save only in its source
+ * snapshot. That plan is read from the last contiguous data pages; partial or malformed pages, or a root write, return
+ * false.
+ */
+export const sourceOnlyCompactChange = (
+  state: NativeWorkflowState,
+  document: NativeAuthoringDocument,
+  request: Parameters<typeof compactDraftSave>[1],
+) => {
+  const operations = state.operations;
+  if (
+    !compactDraftSave(document, request) ||
+    !initialAuthoringSave(state) ||
+    EffectArray.some(operations, operation => operation.intent.role === 'authoring-root')
+  )
+    return false;
+  let end = operations.length;
+  while (end > 0 && operations[end - 1].intent.nameHint !== 'source') end--;
+  let start = end;
+  while (start > 0 && operations[start - 1].intent.nameHint === 'source') start--;
+  try {
+    const pages = EffectArray.map(operations.slice(start, end), operation => {
+      const page = decodeAuthoringArtifact(operation.intent.body, dataPage);
+      const text = fromBase64(page.content);
+      if (sha256HexSync(text) !== page.contentHash) throw failure('An authoring data page changed.');
+      return text;
+    });
+    const {source: _admittedSource, ...admitted} = decodeNativeAuthoringDocument(
+      JSON.parse(EffectArray.join(pages, '')),
+    );
+    const {source: _source, ...current} = document;
+    return canonicalAuthoringJson(admitted) === canonicalAuthoringJson(current);
+  } catch {
+    return false;
+  }
 };
 
 export const authoringRelations = (
