@@ -597,19 +597,19 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
         expect(yield* read(attached.observation)).toMatchObject({status: 'ok'});
         // A deadline that ends while the read waits for a query permit says nothing about the provider.
         const gate = yield* Deferred.make<void>();
+        const entered = yield* Queue.unbounded<void>();
         const holders = yield* Effect.forkChild(
           Effect.forEach(
             EffectArray.range(1, semanticSessionLimits.queriesPerSession),
-            () => coordinator.use(attached.observation, 5000, () => Deferred.await(gate)),
+            () =>
+              coordinator.use(attached.observation, 5000, () =>
+                Queue.offer(entered, undefined).pipe(Effect.andThen(Deferred.await(gate))),
+              ),
             {concurrency: 'unbounded'},
           ),
         );
-        for (
-          let attempt = 0;
-          attempt < 100 && (yield* coordinator.status).queued !== semanticSessionLimits.queriesPerSession;
-          attempt++
-        )
-          yield* Effect.sleep(10);
+        // Every permit is held once each holder runs inside the provider call.
+        yield* Effect.forEach(EffectArray.range(1, semanticSessionLimits.queriesPerSession), () => Queue.take(entered));
         for (let attempt = 0; attempt < 3; attempt++)
           expect(yield* Effect.flip(read(attached.observation, 20))).toMatchObject({code: 'timeout'});
         yield* Deferred.succeed(gate, undefined);

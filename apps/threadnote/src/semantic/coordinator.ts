@@ -269,7 +269,7 @@ interface AnalysisSession {
   lastUsed: number;
   closing: boolean;
   faulted: boolean;
-  /** Consecutive admitted reads that timed out; an answered read resets it. */
+  /** Consecutive reads that timed out after the provider call started; an answered read resets it. */
   readTimeouts: number;
   closed: Deferred.Deferred<void, unknown>;
 }
@@ -989,12 +989,17 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
       if (!session || session.closing) return yield* LspFault.make({code: 'prerequisite'});
       if (session.queued >= semanticSessionLimits.queuedPerSession) return yield* LspFault.make({code: 'capacity'});
       session.queued++;
-      // A deadline that ends while the read still waits for a query permit says nothing about the provider.
-      let admitted = false;
+      // Only a deadline that ends after the provider call started says anything about the provider: waits for a
+      // query permit or host-side verification do not count.
+      let reachedProvider = false;
+      const callProvider = (api: SemanticSession) =>
+        Effect.suspend(() => {
+          reachedProvider = true;
+          return f(api);
+        });
       return yield* session.queries
         .withPermit(
           Effect.gen(function* () {
-            admitted = true;
             if (session.closing) return yield* LspFault.make({code: 'closing'});
             if (session.sources && fixed.provider.generation !== session.basis.provider.generation)
               return yield* SemanticSessionFault.make({reason: 'stale'});
@@ -1030,7 +1035,7 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
             // Returning its committed diagnostic delta must not add another asynchronous rejection.
             if (session.basis.provider.id === 'jdtls') {
               session.lastUsed = yield* Clock.currentTimeMillis;
-              return yield* f(session.api).pipe(
+              return yield* callProvider(session.api).pipe(
                 Effect.onError(() =>
                   session.api.available.pipe(
                     Effect.flatMap(ready => (ready ? Effect.void : retire(id, session).pipe(Effect.ignore))),
@@ -1063,9 +1068,9 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
                 if (session.sources?.poisoned()) return yield* SemanticSessionFault.make({reason: 'stale'});
                 yield* verifyOwner;
               }
-              return yield* f(session.api);
+              return yield* callProvider(session.api);
             }
-            const result = yield* f(session.api);
+            const result = yield* callProvider(session.api);
             yield* closing;
             if (session.sources?.poisoned()) return yield* SemanticSessionFault.make({reason: 'stale'});
             return result;
@@ -1084,11 +1089,11 @@ export const makeSemanticCoordinator = Effect.fn('semantic.makeCoordinator')(fun
           Effect.tapError(error => {
             if (!Schema.is(LspFault)(error) || !isLspRetirementCode(error.code, purpose)) return Effect.void;
             // A read past its caller's deadline was cancelled on the wire, so one slow read keeps the warm session.
-            // Consecutive admitted read timeouts mean the provider stopped answering: retire it. A timeout is
+            // Consecutive provider read timeouts mean the provider stopped answering: retire it. A timeout is
             // slowness, not a fault, so no purpose counts it toward the restart quarantine.
             const timedOut = error.code === 'timeout';
             if (timedOut && purpose === undefined) {
-              if (!admitted) return Effect.void;
+              if (!reachedProvider) return Effect.void;
               session.readTimeouts++;
               if (session.readTimeouts < CONSECUTIVE_READ_TIMEOUT_LIMIT) return Effect.void;
             }
