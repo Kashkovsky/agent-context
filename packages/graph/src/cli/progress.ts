@@ -242,7 +242,7 @@ function waitingProgressLabel(reason: Extract<CodeGraphProgress, {readonly phase
     case 'prepared-spool-budget':
       return 'Waiting for prepared graph publication capacity';
     case 'request-lock':
-      return 'Waiting for matching request';
+      return 'Waiting for another index of this repository';
     case 'snapshot-build':
       return 'Waiting for snapshot build';
     default:
