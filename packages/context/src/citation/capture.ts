@@ -8,6 +8,7 @@ import {
 } from '@threadnote/graph/citation/primitives';
 import {codeGraphCitationSourceKey, readCodeGraphCitationSources} from '@threadnote/graph/citation/source';
 import {retainCodeGraphCitationEvidence} from '@threadnote/graph/citation/capsule';
+import {graphShareCommitIsAncestor} from '@threadnote/graph/sharing/git';
 import {decodeUtf8} from '@threadnote/graph/inventory/content';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
 import {codeGraphScopeAdmitsPath} from '@threadnote/graph/scope/applicability';
@@ -756,7 +757,7 @@ function withCapturedRepositoryGroup<A, E, R>(
                 ? query.withStatusSession(config.agentContextHome, cwd, undefined, closingOptions, Effect.succeed)
                 : query.status(config.agentContextHome, cwd, closingOptions)
             ).pipe(Effect.mapError(error => captureError(cwd, error)));
-            if (!sameExactSnapshot(before, after, allowStale)) {
+            if (!sameExactSnapshot(before, after, allowStale, deliveredCommit !== undefined)) {
               return yield* MemoryCodeCitationCaptureError.of(
                 'Repository graph or worktree changed while code citations were captured.',
               );
@@ -918,7 +919,8 @@ function requireExactCurrentSnapshot(
 const MAXIMUM_DELIVERED_COMMIT_CANDIDATES = 16;
 /**
  * The first ready clean snapshot whose cited files have the delivered commit's content: the worktree's own snapshot,
- * a snapshot at that commit, then recent snapshots of the repository, such as the base branch after a merge.
+ * a snapshot at that commit, then recent snapshots of the repository, such as the base branch after a merge. The
+ * snapshot commit must contain the delivered commit, so the citation names a commit that readers of the delivery have.
  */
 const selectDeliveredCommitSnapshot = Effect.fn('memoryCodeCitation.selectDeliveredCommitSnapshot')(function* (
   before: CodeGraphStatus,
@@ -952,15 +954,15 @@ const selectDeliveredCommitSnapshot = Effect.fn('memoryCodeCitation.selectDelive
     target.target.kind === 'symbol' ? [target.target.nodeId] : [],
   );
   for (const candidate of candidates) {
+    if (!(yield* graphShareCommitIsAncestor(repositoryRoot, deliveredCommit, candidate.commit))) continue;
     const evidence = yield* store
       .effectiveSnapshotCitationEvidence(databasePath, candidate.id, {paths, symbolIds})
-      .pipe(Effect.option);
-    if (Option.isNone(evidence)) continue;
+      .pipe(Effect.mapError(error => captureError(identity.repoRoot, error)));
     const sources = [
-      ...EffectArray.flatMap(evidence.value.filesByPaths, observation =>
+      ...EffectArray.flatMap(evidence.filesByPaths, observation =>
         observation.file ? [{path: observation.file.path, contentHash: observation.file.contentHash}] : [],
       ),
-      ...EffectArray.map(evidence.value.symbolsByIds, symbol => ({path: symbol.path, contentHash: symbol.contentHash})),
+      ...EffectArray.map(evidence.symbolsByIds, symbol => ({path: symbol.path, contentHash: symbol.contentHash})),
     ];
     if (sources.length < paths.length + symbolIds.length) continue;
     const delivered = yield* readCodeGraphCitationSources({
@@ -973,11 +975,10 @@ const selectDeliveredCommitSnapshot = Effect.fn('memoryCodeCitation.selectDelive
         repositoryPath: source.path,
         requireBytes: false,
       })),
-    }).pipe(Effect.option);
+    }).pipe(Effect.mapError(error => captureError(identity.repoRoot, error)));
     if (
-      Option.isSome(delivered) &&
       EffectArray.every(sources, source =>
-        delivered.value.has(
+        delivered.has(
           codeGraphCitationSourceKey({expectedContentHash: source.contentHash, repositoryPath: source.path}),
         ),
       )
@@ -1053,13 +1054,19 @@ function captureRecoveryMessage(preparation: MemoryCodeCitationGraphPreparationV
     ? `run \`${preparation.command}\` from callerCwd, then retry.`
     : `prepare the routed Workset ${JSON.stringify(preparation.arguments[0])} with \`${preparation.command} <workset>\`, then retry.`;
 }
-function sameExactSnapshot(before: CodeGraphStatus, after: CodeGraphStatus, allowStaleGraph: boolean): boolean {
+function sameExactSnapshot(
+  before: CodeGraphStatus,
+  after: CodeGraphStatus,
+  allowStaleGraph: boolean,
+  // A delivered-commit capture reads a selected snapshot and commit objects, not the worktree's own snapshot.
+  ignoreWorktreeSnapshot = false,
+): boolean {
   return (
     (allowStaleGraph || (!after.stale && after.freshness === 'current')) &&
     before.databasePath === after.databasePath &&
     before.identity.repositoryId === after.identity.repositoryId &&
     before.identity.worktreeId === after.identity.worktreeId &&
-    before.readySnapshot?.id === after.readySnapshot?.id
+    (ignoreWorktreeSnapshot || before.readySnapshot?.id === after.readySnapshot?.id)
   );
 }
 function captureError(target: string, cause: unknown): MemoryCodeCitationCaptureError {

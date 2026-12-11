@@ -626,6 +626,7 @@ function citationFixture(
     readonly statusFor?: (cwd: string, observeWorktree: boolean | undefined) => CodeGraphStatus;
     readonly withoutReadySnapshot?: boolean;
     readonly snapshotAtCommit?: CodeGraphSnapshot;
+    readonly snapshotCommit?: string;
   } = {},
 ) {
   const file: CodeGraphInventoryFile = {
@@ -678,7 +679,7 @@ function citationFixture(
       ? {}
       : {
           readySnapshot: {
-            commit: COMMIT,
+            commit: statusOptions.snapshotCommit ?? COMMIT,
             completedAt: '2026-08-26T00:00:00.000Z',
             dirty: false,
             edgeCount: 0,
@@ -902,8 +903,9 @@ describe('delivered-commit citation capture', () => {
       if (result.exitCode !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr.toString()}`);
       return EffectString.trim(result.stdout.toString());
     });
-  // The snapshot indexed SOURCE at another commit; the delivered commit holds `delivered`; the worktree moved on.
-  const capture = (delivered: string) =>
+  // The delivered commit holds `delivered`; the snapshot indexed SOURCE at a later commit (or, when `unrelated`, at a
+  // commit that does not contain the delivery); the worktree then moved on.
+  const capture = (delivered: string, unrelated = false) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -914,8 +916,13 @@ describe('delivered-commit citation capture', () => {
       yield* git(root, ['add', '.']);
       yield* git(root, ['commit', '-q', '-m', 'delivered']);
       const deliveredCommit = yield* git(root, ['rev-parse', 'HEAD']);
+      if (unrelated) yield* git(root, ['checkout', '-q', '--orphan', 'unrelated']);
+      yield* fs.writeFileString(path.join(root, 'other.ts'), 'export {};\n');
+      yield* git(root, ['add', '.']);
+      yield* git(root, ['commit', '-q', '-m', 'later']);
+      const snapshotCommit = yield* git(root, ['rev-parse', 'HEAD']);
       yield* fs.writeFileString(path.join(root, 'src', 'value.ts'), '// the worktree moved on\n');
-      const fixture = citationFixture(root, {freshness: 'stale', stale: true});
+      const fixture = citationFixture(root, {freshness: 'stale', stale: true, snapshotCommit});
       return yield* captureMemoryCodeCitations(CONFIG, {
         callerCwd: root,
         refs: ['src/value.ts'],
@@ -925,9 +932,19 @@ describe('delivered-commit citation capture', () => {
 
   effectIt.effect('cites a delivered file from a snapshot with the same content at another commit', () =>
     Effect.gen(function* () {
-      expect(yield* capture(SOURCE)).toMatchObject({
+      const result = yield* capture(SOURCE);
+      expect(result).toMatchObject({
         _tag: 'Success',
-        success: [{path: 'src/value.ts', sourceCommit: COMMIT, fileContentHash: {value: SOURCE_HASH}}],
+        success: [{path: 'src/value.ts', fileContentHash: {value: SOURCE_HASH}}],
+      });
+    }).pipe(provideTestLayer(StandaloneBrokerLayer)),
+  );
+
+  effectIt.effect('refuses a snapshot whose commit does not contain the delivered commit', () =>
+    Effect.gen(function* () {
+      expect(yield* capture(SOURCE, true)).toMatchObject({
+        _tag: 'Failure',
+        failure: {recovery: {code: 'exact-current-evidence-unavailable'}},
       });
     }).pipe(provideTestLayer(StandaloneBrokerLayer)),
   );
