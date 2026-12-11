@@ -15,7 +15,11 @@ import {inspectWorkflowJournal, withWorkflowLock} from '../workflow_memory/journ
 import {runWorkflowMemory} from '../workflow_memory/index.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {readNativeWorkflowState} from './store.js';
-import {captureNativeCycleSource} from './cycle_git.js';
+import {
+  captureNativeCloseoutSource,
+  nativeCloseoutAcceptsSource,
+  nativeCloseoutDeliveredHead,
+} from './closeout_source.js';
 import {
   AuthoringReferenceSchema,
   AuthoringRootSchema,
@@ -271,8 +275,12 @@ export const loadNativeCloseoutInputs = Effect.fn('workflowAutomation.closeout.l
       seen.add(key);
     }
   }
-  const captured = yield* captureNativeCycleSource(binding.repo, 'HEAD');
-  if (captured.tree !== captured.baseTree) return yield* fail('Closeout requires a clean current source tree.');
+  const captured = yield* captureNativeCloseoutSource(
+    binding.repo,
+    nativeCloseoutDeliveredHead(cycle),
+    nativeCloseoutAcceptsSource(cycle),
+  );
+  if (!captured.clean) return yield* fail('Closeout requires a clean current source tree.');
   return {
     state,
     binding,
