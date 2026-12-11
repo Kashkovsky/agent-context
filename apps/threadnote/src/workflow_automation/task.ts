@@ -656,18 +656,17 @@ const invalidTailRequalificationRoute = (
     };
   });
 
-/** Read the canonical run, then use the guarded native inspection path before projecting a task. */
 /**
- * After admission the task card owns the next step, so the view keeps only references to the confirmed plan. The
- * approval packet and the authoring continuation stay readable through workflow_task_view detail=packet.
+ * After admission the task card owns the next step. The view keeps the plan's references and the workflow_task_author
+ * continuation that edits the admitted plan, and drops the approval packet and the stale compact-confirm next.
  */
 const admittedAuthoringReference = (authoring: Readonly<Record<string, unknown>>) =>
   EffectRecord.filter(
     authoring,
-    (_, key) =>
-      !['packet', 'packetDetail', 'next', 'authoringRef', 'continuation', 'actorIdentity', 'blockers'].includes(key),
+    (_, key) => !['packet', 'packetDetail', 'next', 'actorIdentity', 'blockers'].includes(key),
   );
 
+/** Read the canonical run, then use the guarded native inspection path before projecting a task. */
 export const readNativeTaskView = (config: RuntimeConfig, input: unknown) =>
   Effect.gen(function* () {
     const request = yield* Schema.decodeUnknownEffect(requestSchema, {onExcessProperty: 'error'})(input).pipe(
@@ -749,8 +748,7 @@ export const readNativeTaskView = (config: RuntimeConfig, input: unknown) =>
       authoringValue &&
       authoringRef &&
       Predicate.isObject(authoringValue.next) &&
-      authoringValue.next.action === 'compact-confirm' &&
-      authoringValue.status !== 'admitted'
+      authoringValue.next.action === 'compact-confirm'
         ? {
             ...authoringValue,
             authoringRef,

@@ -1002,7 +1002,7 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
           ? decodeStoredBindings(storedConfirmation.bindings)
           : undefined;
       if (!existingCycle && !request.baseBranch && !request.bindings && !storedBindings)
-        return missingCompactBaseBranch({runId: request.runId, callerCwd: checkout}, intentHash, request.delivery);
+        return missingCompactBaseBranch({runId: request.runId, callerCwd: checkout}, intentHash, request);
       const priorBindings = new Map(
         EffectArray.map(
           existingCycle?.plan.phases ?? [],

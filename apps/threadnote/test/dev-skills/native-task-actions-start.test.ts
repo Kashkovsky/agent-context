@@ -2749,14 +2749,20 @@ describe('native task actions', () => {
         userResponse: 'I approve this exact fixture change delivered as a PR.',
         delivery: 'pr',
       } as const;
-      // A missing base branch names the callable retry, which keeps the requested delivery.
+      // A missing base branch names the callable retry, which keeps the requested delivery and approval.
       expect(
         yield* runNativeTaskAction(config, approval).pipe(Effect.provideService(SystemInfo, testSystem)),
       ).toMatchObject({
         status: 'missing-input',
         next: {
           tool: 'workflow_task_compact_confirm',
-          arguments: {presentedIntentHash: standardStart.intentHash, delivery: 'pr', baseBranch: '<baseBranch>'},
+          arguments: {
+            presentedIntentHash: standardStart.intentHash,
+            delivery: 'pr',
+            userDecision: 'approve',
+            userResponse: approval.userResponse,
+            baseBranch: '<baseBranch>',
+          },
           cli: expect.stringContaining('--base-branch'),
         },
       });
@@ -2767,10 +2773,10 @@ describe('native task actions', () => {
         ),
       );
       expect(standardAdmitted).toMatchObject({status: 'admitted', task: {next: {action: 'implement'}}});
-      // After admission the task card is the only next step; the approval packet stays behind detail=packet.
-      expect(object(object(standardAdmitted.task).authoring)).not.toHaveProperty('next');
-      for (const key of ['packet', 'authoringRef', 'continuation'])
-        expect(object(object(standardAdmitted.task).authoring)).not.toHaveProperty(key);
+      // After admission the task card is the only next step; the authoring keeps its edit continuation, not the packet.
+      const admittedAuthoring = object(object(standardAdmitted.task).authoring);
+      expect(admittedAuthoring).toMatchObject({continuation: {tool: 'workflow_task_author'}});
+      for (const key of ['next', 'packet']) expect(admittedAuthoring).not.toHaveProperty(key);
       expect((yield* readNativeWorkflowState(config, standardRunId))?.state.cycle?.state.plan.delivery).toBe('pr');
       // The approved delivery stays with the run: another mode refuses early, and a replay keeps the approved mode.
       const confirmStandard = (fields: object) =>

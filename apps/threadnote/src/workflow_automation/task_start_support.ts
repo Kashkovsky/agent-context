@@ -20,18 +20,22 @@ export const compactBindingsMessage = (bindings: object | undefined) =>
     ? undefined
     : `A compact plan has one phase, ${NATIVE_COMPACT_PHASE_ID}. Key bindings by that phase ID, not by project: {"${NATIVE_COMPACT_PHASE_ID}":{"branch":"<branch>","baseBranch":"<base>"}}.`;
 
-/** A compact confirm with no base branch returns the callable retry, keeping the requested delivery. */
+/** A compact confirm with no base branch returns the callable retry, keeping the call's delivery and approval. */
 export const missingCompactBaseBranch = (
   scope: {readonly runId: string; readonly callerCwd: string},
   intentHash: string,
-  delivery: string | undefined,
+  request: {
+    readonly delivery?: string | undefined;
+    readonly userDecision?: string | undefined;
+    readonly userResponse?: string | undefined;
+  },
 ) => ({
   status: 'missing-input' as const,
   intentHash,
   missingInputs: ['baseBranch for the local cycle'],
   next: fillNativeNext(
-    nativeNext.compactConfirm(scope, delivery === undefined ? ['baseBranch'] : ['delivery', 'baseBranch']),
-    {intentHash, delivery},
+    nativeNext.compactConfirm(scope, request.delivery === undefined ? ['baseBranch'] : ['delivery', 'baseBranch']),
+    {intentHash, delivery: request.delivery, userDecision: request.userDecision, userResponse: request.userResponse},
   ),
 });
 
