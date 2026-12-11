@@ -1,4 +1,5 @@
 import {Effect, Option} from 'effect';
+import * as EffectString from 'effect/String';
 import {serializeBoundedCodeGraphFact, type BoundedCodeGraphFact} from '../fact/budget.js';
 import type {CodeGraphInventoryFile} from '../types.js';
 import type {CodeGraphLanguagePackRegistryShape} from '../languages/registry.js';
@@ -50,6 +51,12 @@ export const CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT = 16;
  */
 export const CODE_GRAPH_PARSER_REPEATED_EXIT_LIMIT = 256;
 
+/**
+ * Waits before each further start attempt after a worker could not start: a loaded host can refuse or delay one
+ * start without a lasting fault. An unproven earlier worker blocks every start, so it gets no further attempts.
+ */
+export const CODE_GRAPH_PARSER_START_BACKOFF_MILLISECONDS: readonly number[] = [1_000, 4_000, 16_000];
+
 const RETRY_HINT =
   'The build stopped so that it does not publish a degraded graph. Retry the index; if this repeats, run threadnote doctor.';
 
@@ -62,7 +69,8 @@ export function serializeParserResult(parsed: CodeGraphParserResult): CodeGraphS
 /**
  * Retries the build's worker-failure degradations once each, after the parser slots of their window are free.
  * A file whose worker crashes again on a fresh worker keeps its recorded per-file degradation; the build continues.
- * A worker that still cannot start, or more distinct crashing files than either bound, fail the build:
+ * A worker that could not start gets further attempts after a backoff. A worker that still cannot start, or more
+ * distinct crashing files than either bound, fail the build:
  * a ready snapshot must not hold files that only the parser infrastructure degraded. Progress events keep the first
  * attempt; the caller corrects its degraded count through `onRecovered`.
  */
@@ -83,7 +91,12 @@ export function parserInfrastructureRetry(options: CodeGraphParserExtractionOpti
     if (reason !== 'spawn' && reason !== 'exit') return Effect.succeed(observed);
     return Effect.gen(function* () {
       const startedAt = performance.now();
-      const result = serializeParserResult(yield* extractParserFacts(observed.file, options));
+      let result = serializeParserResult(yield* extractParserFacts(observed.file, options));
+      for (const delay of CODE_GRAPH_PARSER_START_BACKOFF_MILLISECONDS) {
+        if (!isRetryableStartFailure(result)) break;
+        yield* Effect.sleep(delay);
+        result = serializeParserResult(yield* extractParserFacts(observed.file, options));
+      }
       const retried = {
         ...observed,
         requestMilliseconds: observed.requestMilliseconds + performance.now() - startedAt,
@@ -93,7 +106,7 @@ export function parserInfrastructureRetry(options: CodeGraphParserExtractionOpti
       if (result.degraded) {
         if (result.degradationReason === 'spawn')
           return yield* CodeGraphIndexOperationError.make({
-            message: `Code graph parser workers could not start for ${observed.file.path}. ${RETRY_HINT}`,
+            message: `Code graph parser workers could not start for ${observed.file.path} (${result.startFailure ?? 'unknown cause'}). ${RETRY_HINT}`,
           });
         if (result.degradationReason !== 'exit') return retried;
         repeatedExits.add(key);
@@ -111,4 +124,12 @@ export function parserInfrastructureRetry(options: CodeGraphParserExtractionOpti
       });
     });
   };
+}
+
+function isRetryableStartFailure(result: CodeGraphParserResult): boolean {
+  return (
+    result.degraded &&
+    result.degradationReason === 'spawn' &&
+    !EffectString.startsWith('ownership-unknown')(result.startFailure ?? '')
+  );
 }

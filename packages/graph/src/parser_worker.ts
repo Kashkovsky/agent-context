@@ -49,6 +49,7 @@ import {
   type ParserWorkerSourceSequenceResponse,
 } from './parser_worker_sequence.js';
 import {parserWorkerSpawnOptions} from './parser_worker_launch.js';
+import {ParserWorkerOwnershipUnknown, parserWorkerStartFailure} from './parser_worker_start_failure.js';
 import {
   currentHardwareConcurrency,
   explicitParserWorkerCapacity,
@@ -145,6 +146,8 @@ class ParserWorkerError extends Schema.TaggedError<ParserWorkerError, {readonly 
   {
     budget: Schema.optionalKey(Schema.Any),
     message: Schema.String,
+    /** Value-free cause of a worker that could not start; never a path or a native message. */
+    startFailure: Schema.optionalKey(Schema.String),
     reason: Schema.Literals([
       'abort',
       'allocation',
@@ -166,6 +169,16 @@ class ParserWorkerError extends Schema.TaggedError<ParserWorkerError, {readonly 
       message: parserWorkerFailureSummary(reason),
       reason,
       ...(budget === undefined ? {} : {budget}),
+    });
+  }
+
+  /** A worker that could not start, with the value-free cause of the failed start. */
+  static spawn(cause: unknown): ParserWorkerError {
+    const startFailure = parserWorkerStartFailure(cause);
+    return ParserWorkerError.make({
+      message: `${parserWorkerFailureSummary('spawn')} (${startFailure})`,
+      reason: 'spawn',
+      startFailure,
     });
   }
 }
@@ -236,6 +249,8 @@ type ParserWorkerResponse = ParserWorkerFailure | ParserWorkerSuccess;
 export interface CodeGraphParserResult {
   /** Closed parent-observed reason; never includes a path or native message. */
   readonly degradationReason?: ParserWorkerFailureReason;
+  /** Value-free cause of a worker that could not start. */
+  readonly startFailure?: string;
   readonly degraded: boolean;
   readonly facts: CodeGraphFileFacts;
   readonly parseMilliseconds: number;
@@ -412,8 +427,10 @@ export function codeGraphParserPoolLayer(
           slot.role === 'native' ? {first: 0, count: nativeCapacity} : {first: nativeCapacity, count: generalCapacity};
         const degradedResult = (file: CodeGraphInventoryFile, cause: unknown): CodeGraphParserResult => {
           const reason = Schema.is(ParserWorkerError)(cause) ? cause.reason : 'protocol';
+          const startFailure = Schema.is(ParserWorkerError)(cause) ? cause.startFailure : undefined;
           return {
             degradationReason: reason,
+            ...(startFailure === undefined ? {} : {startFailure}),
             degraded: true,
             facts: degradedFacts(file, cause),
             parseMilliseconds: 0,
@@ -891,8 +908,8 @@ class ParserWorkerSlot {
         },
         signal,
       );
-    } catch {
-      throw ParserWorkerError.of('spawn');
+    } catch (cause) {
+      throw ParserWorkerError.spawn(cause);
     }
     const connection = new ParserWorkerConnection(
       worker,
@@ -932,7 +949,7 @@ class ParserWorkerSlot {
    * files and the build stops with an infrastructure error.
    */
   private closedError(): ParserWorkerError {
-    return ParserWorkerError.of(this.retired ? 'spawn' : 'exit');
+    return this.retired ? ParserWorkerError.spawn(ParserWorkerOwnershipUnknown.make({owner: 'slot-retired'})) : ParserWorkerError.of('exit');
   }
 
   private cancelIdleEviction(): void {
@@ -1168,12 +1185,19 @@ class ParserWorkerConnection {
 // A failed original-owner completion remains charged for this process lifetime. Recreating
 // a pool cannot turn an unobserved child into capacity for unbounded replacement workers.
 let parserWorkerOwnershipUnknown = false;
+/** Which unproven owner blocks every later parser worker, for the start-failure diagnostic. */
+let parserWorkerOwnershipUnknownCause: 'close-timeout' | 'state-unknown' | 'drained-unproven' | 'compiler-owner' =
+  'state-unknown';
+const chargeUnknownOwnership = (cause: typeof parserWorkerOwnershipUnknownCause) => {
+  if (!parserWorkerOwnershipUnknown) parserWorkerOwnershipUnknownCause = cause;
+  parserWorkerOwnershipUnknown = true;
+};
 /**
  * A `tsc --api` close that failed with its owner drained (slow or nonzero exit, stray output) is that session's own
  * anomaly. Only an owner the runtime could not prove gone blocks every later parser worker, of any language.
  */
 const chargeUnknownCompilerOwner = () => {
-  if (nativeTypeScriptOwnershipUnknown()) parserWorkerOwnershipUnknown = true;
+  if (nativeTypeScriptOwnershipUnknown()) chargeUnknownOwnership('compiler-owner');
 };
 const nativeParserWorkerUnknown = new WeakMap<ParserWorkerProcess, () => void>();
 const nativeParserResourceOwners = new WeakMap<
@@ -1184,7 +1208,7 @@ async function spawnBunParserWorker(
   options: ParserWorkerSpawnOptions,
   signal?: AbortSignal,
 ): Promise<ParserWorkerProcess> {
-  if (parserWorkerOwnershipUnknown) throw ParserWorkerError.of('exit');
+  if (parserWorkerOwnershipUnknown) throw ParserWorkerOwnershipUnknown.make({owner: parserWorkerOwnershipUnknownCause});
   const startupDeadline = options.startupDeadline ?? Date.now() + DEFAULT_REQUEST_TIMEOUT_MILLISECONDS;
   if (signal?.aborted) throw ParserWorkerError.of('abort');
   if (!Number.isFinite(startupDeadline) || startupDeadline <= Date.now()) throw ParserWorkerError.of('timeout');
@@ -1222,6 +1246,7 @@ async function spawnBunParserWorker(
     throw error;
   }
   let retainedUnknown = false;
+  let unprovenCause: 'state-unknown' | 'drained-unproven' = 'state-unknown';
   const exited = (async () => {
     try {
       for (;;) {
@@ -1229,7 +1254,10 @@ async function spawnBunParserWorker(
         const observation = runtimeObserveOwnedProviderTree(child.handle);
         if (observation.state === 'unknown') throw ParserWorkerError.of('exit');
         if (observation.state === 'drained') {
-          if (!observation.stdioClosed || observation.leaderExitCode === null) throw ParserWorkerError.of('exit');
+          if (!observation.stdioClosed || observation.leaderExitCode === null) {
+            unprovenCause = 'drained-unproven';
+            throw ParserWorkerError.of('exit');
+          }
           runtimeCloseOwnedProviderTree(child.handle);
           return observation.leaderExitCode;
         }
@@ -1242,7 +1270,7 @@ async function spawnBunParserWorker(
   })();
   void exited.catch(() => {
     // Do not close/release an owner whose original process/group/stdio proof is unknown.
-    parserWorkerOwnershipUnknown = true;
+    chargeUnknownOwnership(unprovenCause);
   });
   const worker: ParserWorkerProcess = {
     closeInput: child.closeInput,
@@ -1277,7 +1305,7 @@ async function spawnBunParserWorker(
   });
   nativeParserWorkerUnknown.set(worker, () => {
     retainedUnknown = true;
-    parserWorkerOwnershipUnknown = true;
+    chargeUnknownOwnership('close-timeout');
   });
   return worker;
 }
@@ -1721,7 +1749,9 @@ function degradedFacts(file: CodeGraphInventoryFile, cause: unknown): CodeGraphF
     Schema.is(ParserWorkerError)(cause) && cause.budget !== undefined
       ? ` [code-graph-budget code=${cause.budget.code} status=exhausted observed-${cause.budget.unit}=${cause.budget.observed} maximum-${cause.budget.unit}=${cause.budget.maximum}]`
       : '';
-  const diagnostic = `${file.path}: parser extraction degraded this file to searchable metadata (${parserWorkerFailureSummary(reason)})${budgetDiagnostic}`;
+  const startFailure =
+    Schema.is(ParserWorkerError)(cause) && cause.startFailure !== undefined ? `: ${cause.startFailure}` : '';
+  const diagnostic = `${file.path}: parser extraction degraded this file to searchable metadata (${parserWorkerFailureSummary(reason)}${startFailure})${budgetDiagnostic}`;
   const symbol: CodeGraphSymbol = {
     contentHash: file.contentHash,
     documentation: diagnostic,

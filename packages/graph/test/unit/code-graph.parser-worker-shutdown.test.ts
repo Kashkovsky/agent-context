@@ -100,7 +100,7 @@ describe('parser worker shutdown', () => {
             yield* pool.trimIdle;
             const result = yield* pool.extract(laterFile, home);
             expect(result.degraded).toBe(true);
-            expect(result.degradationReason).toBe('spawn');
+            expect(result).toMatchObject({degradationReason: 'spawn', startFailure: 'ownership-unknown:slot-retired'});
             yield* pool.warm(home, 1);
             expect(spawned).toBe(1);
             expect(worker.closeInputCalls).toBe(1);
