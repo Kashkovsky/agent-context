@@ -93,7 +93,7 @@ describe('isolated local model runtime', () => {
       () => writing.promise,
     );
     return Effect.acquireUseRelease(
-      Effect.sync(() => vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']})),
+      Effect.sync(() => vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'performance']})),
       () =>
         Effect.gen(function* () {
           const runtime = yield* LocalModelRuntime;
@@ -261,7 +261,7 @@ describe('isolated local model runtime', () => {
     const received = Promise.withResolvers<FakeRequest>();
     const worker = new FakeWorkerProcess(request => received.resolve(request));
     return Effect.acquireUseRelease(
-      Effect.sync(() => vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']})),
+      Effect.sync(() => vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'performance']})),
       () =>
         Effect.gen(function* () {
           const runtime = yield* LocalModelRuntime;
@@ -321,7 +321,7 @@ describe('isolated local model runtime', () => {
       const acquired = Promise.withResolvers<LocalModelWorkerProcess>();
       const late = new FakeWorkerProcess(() => {});
       return Effect.acquireUseRelease(
-        Effect.sync(() => vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']})),
+        Effect.sync(() => vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'performance']})),
         () =>
           Effect.gen(function* () {
             const runtime = yield* LocalModelRuntime;
@@ -365,7 +365,7 @@ describe('isolated local model runtime', () => {
           () => writing.promise,
         );
         return Effect.acquireUseRelease(
-          Effect.sync(() => vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']})),
+          Effect.sync(() => vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'performance']})),
           () =>
             Effect.gen(function* () {
               const runtime = yield* LocalModelRuntime;
@@ -405,7 +405,7 @@ describe('isolated local model runtime', () => {
       spawnWorker: () => worker,
     }).pipe(Layer.provide(TestSystemInfoLayer));
     return Effect.acquireUseRelease(
-      Effect.sync(() => vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']})),
+      Effect.sync(() => vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'performance']})),
       () =>
         Effect.gen(function* () {
           const runtime = yield* LocalModelRuntime;
