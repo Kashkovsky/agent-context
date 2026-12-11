@@ -1038,7 +1038,8 @@ export const windowsTaskkillExecutable = Effect.fn('CommandExecutor.windowsTaskk
   return `${Effect2.pipe(environment.SystemRoot ?? 'C:\\Windows', EffectString.replace(/[\\/]+$/, ''))}\\System32\\taskkill.exe`;
 });
 
-const GIT_ENVIRONMENT_KEYS = [
+/** Variables that select a repository or index and override `git -C <path>`. */
+export const GIT_ENVIRONMENT_KEYS = [
   'GIT_DIR',
   'GIT_WORK_TREE',
   'GIT_INDEX_FILE',

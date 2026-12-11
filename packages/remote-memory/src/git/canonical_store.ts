@@ -1,7 +1,7 @@
 import {pipe as EffectArrayPipe} from 'effect';
 import {Array as EffectArray} from 'effect';
 import type {GitWorktreeLock} from './worktree_lock.js';
-import {withoutGitEnvironment} from '@threadnote/platform/command';
+import {GIT_ENVIRONMENT_KEYS} from '@threadnote/platform/command';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {assertSafeRelativePath} from '@threadnote/platform/paths';
 import {validatePortableSegment} from '@threadnote/store/resource-id';
@@ -736,15 +736,14 @@ async function runProcess(
   let child: ReturnType<typeof Bun.spawn>;
   try {
     child = Bun.spawn({
-      cmd: options?.environment
-        ? [
-            'env',
-            ...EffectArray.map(EffectRecord.toEntries(options.environment), ([key, value]) => `${key}=${value}`),
-            ...command,
-          ]
-        : [...command],
-      // An inherited GIT_DIR or GIT_WORK_TREE overrides `-C <worktree>`; options.environment is applied after this.
-      env: withoutGitEnvironment(process.env),
+      // An inherited GIT_DIR or GIT_WORK_TREE overrides `-C <worktree>`, so `env` removes them before
+      // options.environment is applied. The child keeps the rest of the inherited environment.
+      cmd: [
+        'env',
+        ...EffectArray.flatMap(GIT_ENVIRONMENT_KEYS, key => ['-u', key]),
+        ...EffectArray.map(EffectRecord.toEntries(options?.environment ?? {}), ([key, value]) => `${key}=${value}`),
+        ...command,
+      ],
       stderr: 'pipe',
       stdin: options?.stdin === undefined ? 'ignore' : new TextEncoder().encode(options.stdin),
       stdout: 'pipe',
