@@ -9,7 +9,7 @@ export type DeferredCodeAnchorCallerCheckoutObservation =
   | {readonly state: 'missing'}
   | {readonly state: 'unobserved'}
   | {
-      readonly repoRoot?: string;
+      readonly repoRoot: string;
       readonly repositoryId: string;
       readonly state: 'present';
       readonly worktreeId: string;
@@ -17,7 +17,7 @@ export type DeferredCodeAnchorCallerCheckoutObservation =
 
 export type DeferredCodeAnchorCallerCheckoutAdmission =
   | {
-      readonly expectedCallerIdentity: {readonly repositoryId: string; readonly worktreeId: string};
+      readonly currentWorktreeId: string;
       readonly state: 'eligible';
     }
   | {
@@ -54,29 +54,24 @@ export const observeDeferredCodeAnchorCallerCheckout = Effect.fn('memoryCodeAnch
 
 /**
  * The stored caller is the same checkout when the repository matches and either the worktree identity matches or the
- * stored worktree identity hashes the stored (unresolved) checkout root. The second case covers a checkout that moved
+ * stored worktree identity hashes the stored checkout root with only its final segment unresolved. The second case covers a checkout that moved
  * physically while a symlink kept the stored path.
  */
 export const deferredCodeAnchorCallerIdentityMatches = Effect.fn('memoryCodeAnchor.callerIdentityMatches')(function* (
   intent: {readonly callerCwd: string; readonly repositoryId: string; readonly worktreeId: string},
-  current: {readonly repoRoot?: string | undefined; readonly repositoryId: string; readonly worktreeId: string},
+  current: {readonly repoRoot: string; readonly repositoryId: string; readonly worktreeId: string},
 ) {
   if (current.repositoryId !== intent.repositoryId) return false;
   if (current.worktreeId === intent.worktreeId) return true;
-  const currentRoot = current.repoRoot;
-  if (currentRoot === undefined) return false;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const realCwd = yield* fs.realPath(intent.callerCwd).pipe(Effect.option);
-  if (realCwd._tag === 'None') return false;
-  const lexicalRoot = path.resolve(intent.callerCwd, path.relative(realCwd.value, currentRoot));
-  if (worktreeIdForRoot(lexicalRoot) === intent.worktreeId) return true;
+  // A read failure must propagate: it is not evidence that the checkout is a different one.
+  const realCwd = yield* fs.realPath(intent.callerCwd);
+  // callerCwd may be a subdirectory, so derive the stored checkout root from its offset to the current real root.
+  const lexicalRoot = path.resolve(intent.callerCwd, path.relative(realCwd, current.repoRoot));
   // The stored identity hashed the real root at capture time: ancestors resolved, the moved final segment not.
-  const realParent = yield* fs.realPath(path.dirname(lexicalRoot)).pipe(Effect.option);
-  return (
-    realParent._tag === 'Some' &&
-    worktreeIdForRoot(path.join(realParent.value, path.basename(lexicalRoot))) === intent.worktreeId
-  );
+  const realParent = yield* fs.realPath(path.dirname(lexicalRoot));
+  return worktreeIdForRoot(path.join(realParent, path.basename(lexicalRoot))) === intent.worktreeId;
 });
 
 export const classifyDeferredCodeAnchorCallerCheckoutAdmission = Effect.fn(
@@ -117,7 +112,7 @@ export const classifyDeferredCodeAnchorCallerCheckoutAdmission = Effect.fn(
     } satisfies DeferredCodeAnchorCallerCheckoutAdmission;
   }
   return {
-    expectedCallerIdentity: {repositoryId: identity.repositoryId, worktreeId: identity.worktreeId},
+    currentWorktreeId: identity.worktreeId,
     state: 'eligible',
   } satisfies DeferredCodeAnchorCallerCheckoutAdmission;
 });

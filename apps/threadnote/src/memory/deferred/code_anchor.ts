@@ -1,7 +1,7 @@
 import {privateDeferredCodeAnchorRouteHasEntries} from './code_anchor_pending.js';
 import {pipe as EffectArrayPipe} from 'effect';
 import {Array as EffectArray} from 'effect';
-import {DateTime, Effect, FileSystem, Option, Path, Predicate, Result, Schema} from 'effect';
+import {DateTime, Effect, FileSystem, Option, Path, Result, Schema} from 'effect';
 import {CodeGraphQueryService} from '@threadnote/graph/query';
 import {succeedUndefined} from '@threadnote/platform/optional';
 import {sha256Hex} from '@threadnote/platform/digest';
@@ -30,16 +30,15 @@ import {discardMemoryRelocation} from '@threadnote/memory/relocation';
 import {classifyDeferredCodeAnchorCallerCheckoutAdmission} from './code_anchor_checkout.js';
 import {makeDeferredCodeAnchorCommitGate, type DeferredCodeAnchorCommitGate} from './code_anchor_commit_gate.js';
 import {deferredCodeAnchorCaptureFailureItem} from './code_anchor_failure.js';
+import {parseDeferredCodeAnchorIntent} from './code_anchor_intent_parse.js';
 import {
+  DEFERRED_CODE_ANCHOR_INTENT_VERSION,
   deferredCodeAnchorIntentId,
-  hasDeferredCodeAnchorIntentKeys,
-  isDeferredCodeAnchorFullProjectScope,
-  isMemoryCodeCitationRecovery,
-  parseMemoryCodeCitationProjectScopeReceipt,
   verifyDeferredCodeAnchorProjectScope,
   type DeferredCodeAnchorIntentV1,
 } from './code_anchor_scope.js';
 export type {DeferredCodeAnchorIntentV1} from './code_anchor_scope.js';
+export {DEFERRED_CODE_ANCHOR_INTENT_VERSION} from './code_anchor_scope.js';
 import {scheduleDeferredCodeAnchorIntentRefresh} from './code_anchor_scheduler.js';
 import {
   deferredCodeAnchorIntentIdFromName,
@@ -90,7 +89,6 @@ import * as Effect2 from 'effect';
 export {deferredCodeAnchorFinalizationVerified, type DeferredMemoryObservation} from './code_anchor_memory.js';
 export {deferredCodeAnchorDoctorCheck} from './code_anchor_doctor.js';
 
-export const DEFERRED_CODE_ANCHOR_INTENT_VERSION = 1 as const;
 export const DEFERRED_CODE_ANCHOR_FINALIZATION_VERSION = 1 as const;
 export const DEFERRED_CODE_ANCHOR_ROUTE_FINALIZATION_VERSION = 1 as const;
 export const DEFAULT_DEFERRED_CODE_ANCHOR_FINALIZE_LIMIT = 25;
@@ -740,11 +738,47 @@ export function deferredCodeAnchorIntentMatchesFinalizationRoute(
   );
 }
 
+const deferredCodeAnchorIntentIdOf = (intent: DeferredCodeAnchorIntentV1) =>
+  deferredCodeAnchorIntentId({
+    callerCwd: intent.callerCwd,
+    codeRefs: intent.codeRefs,
+    expectedMemoryHash: intent.expectedMemoryHash,
+    memoryId: intent.memoryId,
+    memoryUri: intent.memoryUri,
+    ...(intent.project === undefined ? {} : {project: intent.project}),
+    ...(intent.projectScope === undefined ? {} : {projectScope: intent.projectScope}),
+    repositoryId: intent.repositoryId,
+    recovery: intent.recovery,
+    worktreeId: intent.worktreeId,
+  });
+
+/**
+ * Rewrites an intent whose checkout moved behind its stored path so that it names the current worktree identity.
+ * The caller holds the memory-URI lock. The replacement is written before the old intent is discarded.
+ */
+const migrateDeferredCodeAnchorIntentWorktree = Effect.fn('memoryCodeAnchor.migrateWorktree')(function* (
+  config: Pick<RuntimeConfig, 'account' | 'agentContextHome' | 'user'>,
+  entry: StoredDeferredCodeAnchorIntent,
+  worktreeId: string,
+) {
+  const {intent} = entry;
+  const intentId = yield* deferredCodeAnchorIntentIdOf({...intent, worktreeId});
+  const migrated: DeferredCodeAnchorIntentV1 = {...intent, intentId, worktreeId};
+  const stored = yield* persistShardedDeferredCodeAnchorIntent(
+    config,
+    migrated,
+    `${JSON.stringify(migrated, undefined, 2)}\n`,
+  );
+  yield* discardStoredDeferredCodeAnchorIntent(config, entry);
+  return stored;
+});
+
 const finalizeDeferredCodeAnchor = Effect.fn('memoryCodeAnchor.finalizeOne')(function* (
   config: RuntimeConfig,
-  entry: StoredDeferredCodeAnchorIntent,
+  originalEntry: StoredDeferredCodeAnchorIntent,
   commitGate: DeferredCodeAnchorCommitGate,
 ) {
+  let entry = originalEntry;
   const fs = yield* FileSystem.FileSystem;
   const admission = yield* withMemoryUriLocks(
     fs,
@@ -776,7 +810,10 @@ const finalizeDeferredCodeAnchor = Effect.fn('memoryCodeAnchor.finalizeOne')(fun
           state: 'rejected' as const,
         };
       }
-      return {expectedCallerIdentity: checkout.expectedCallerIdentity, state: 'eligible' as const};
+      if (checkout.currentWorktreeId !== entry.intent.worktreeId) {
+        entry = yield* migrateDeferredCodeAnchorIntentWorktree(config, entry, checkout.currentWorktreeId);
+      }
+      return {state: 'eligible' as const};
     }),
   );
   if (admission.state === 'rejected') return admission.item;
@@ -786,7 +823,10 @@ const finalizeDeferredCodeAnchor = Effect.fn('memoryCodeAnchor.finalizeOne')(fun
       captureMemoryCodeCitations(config, {
         callerCwd: entry.intent.callerCwd,
         ...(entry.intent.project === undefined ? {} : {project: entry.intent.project}),
-        expectedCallerIdentity: admission.expectedCallerIdentity,
+        expectedCallerIdentity: {
+          repositoryId: entry.intent.repositoryId,
+          worktreeId: entry.intent.worktreeId,
+        },
         ...(entry.intent.projectScope === undefined ? {} : {expectedProjectScope: entry.intent.projectScope}),
         omitUnresolved: true,
         refs: entry.intent.codeRefs,
@@ -1632,87 +1672,6 @@ const retainDeferredCodeAnchorRouteMarkerLane = Effect.fn('memoryCodeAnchor.reta
   yield* writeDeferredCodeAnchorRouteQueueCursor(fs, path, queueRoot, queueAncestors, lane);
 });
 
-function parseDeferredCodeAnchorIntent(content: string): DeferredCodeAnchorIntentV1 | undefined {
-  try {
-    const value: unknown = JSON.parse(content);
-    if (!Predicate.isObject(value)) return undefined;
-    const baseKeys = [
-      'authorization',
-      'callerCwd',
-      'codeRefs',
-      'createdAt',
-      'expectedMemoryHash',
-      'intentId',
-      'memoryId',
-      'memoryUri',
-      'recovery',
-      'repositoryId',
-      'type',
-      'version',
-      'visibility',
-      'worktreeId',
-    ] as const;
-    if (
-      !hasDeferredCodeAnchorIntentKeys(value, baseKeys) ||
-      value.type !== 'threadnote-deferred-code-anchor-intent' ||
-      value.version !== DEFERRED_CODE_ANCHOR_INTENT_VERSION ||
-      value.authorization !== 'explicit-code-refs' ||
-      value.visibility !== 'private-local' ||
-      typeof value.intentId !== 'string' ||
-      !/^tnca_[a-f0-9]{32}$/u.test(value.intentId) ||
-      typeof value.memoryId !== 'string' ||
-      value.memoryId.length === 0 ||
-      typeof value.memoryUri !== 'string' ||
-      typeof value.expectedMemoryHash !== 'string' ||
-      !/^[a-f0-9]{64}$/u.test(value.expectedMemoryHash) ||
-      typeof value.repositoryId !== 'string' ||
-      !/^[a-f0-9]{64}$/u.test(value.repositoryId) ||
-      typeof value.worktreeId !== 'string' ||
-      !/^[a-f0-9]{64}$/u.test(value.worktreeId) ||
-      typeof value.callerCwd !== 'string' ||
-      typeof value.createdAt !== 'string' ||
-      !isCanonicalIsoDate(value.createdAt) ||
-      !EffectArray.isArray(value.codeRefs) ||
-      !EffectArray.every(value.codeRefs, ref => typeof ref === 'string') ||
-      !isMemoryCodeCitationRecovery(value.recovery)
-    ) {
-      return undefined;
-    }
-    const codeRefs = normalizeMemoryCodeRefs(value.codeRefs);
-    if (codeRefs.length !== value.codeRefs.length) return undefined;
-    const project = value.project;
-    if (project !== undefined && (typeof project !== 'string' || project.length === 0)) return undefined;
-    const projectScope = parseMemoryCodeCitationProjectScopeReceipt(value.projectScope);
-    if (
-      (value.projectScope !== undefined && projectScope === undefined) ||
-      (projectScope !== undefined &&
-        !isDeferredCodeAnchorFullProjectScope(projectScope) &&
-        project !== projectScope.project)
-    )
-      return undefined;
-    return {
-      authorization: 'explicit-code-refs',
-      callerCwd: value.callerCwd,
-      codeRefs,
-      createdAt: value.createdAt,
-      expectedMemoryHash: value.expectedMemoryHash,
-      intentId: value.intentId,
-      memoryId: value.memoryId,
-      memoryUri: value.memoryUri,
-      ...(project === undefined ? {} : {project}),
-      ...(projectScope === undefined ? {} : {projectScope}),
-      recovery: value.recovery,
-      repositoryId: value.repositoryId,
-      type: 'threadnote-deferred-code-anchor-intent',
-      version: DEFERRED_CODE_ANCHOR_INTENT_VERSION,
-      visibility: 'private-local',
-      worktreeId: value.worktreeId,
-    };
-  } catch {
-    return undefined;
-  }
-}
-
 const storedDeferredCodeAnchorIntentMatchesAddress = Effect.fn('memoryCodeAnchor.validateAddress')(function* (
   config: Pick<RuntimeConfig, 'account' | 'user'>,
   intent: DeferredCodeAnchorIntentV1,
@@ -1770,26 +1729,8 @@ const storedDeferredCodeAnchorIntentMatchesAddress = Effect.fn('memoryCodeAnchor
   ) {
     return false;
   }
-  return (
-    (yield* deferredCodeAnchorIntentId({
-      callerCwd: intent.callerCwd,
-      codeRefs: intent.codeRefs,
-      expectedMemoryHash: intent.expectedMemoryHash,
-      memoryId: intent.memoryId,
-      memoryUri: intent.memoryUri,
-      ...(intent.project === undefined ? {} : {project: intent.project}),
-      ...(intent.projectScope === undefined ? {} : {projectScope: intent.projectScope}),
-      repositoryId: intent.repositoryId,
-      recovery: intent.recovery,
-      worktreeId: intent.worktreeId,
-    })) === intent.intentId
-  );
+  return (yield* deferredCodeAnchorIntentIdOf(intent)) === intent.intentId;
 });
-
-function isCanonicalIsoDate(value: string): boolean {
-  const parsed = new Date(value);
-  return !Number.isNaN(parsed.getTime()) && parsed.toISOString() === value;
-}
 
 const deferredCodeAnchorIntentPaths = Effect.fn('memoryCodeAnchor.intentPaths')(function* (
   config: Pick<RuntimeConfig, 'account' | 'agentContextHome' | 'user'>,

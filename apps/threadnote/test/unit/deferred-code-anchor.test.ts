@@ -23,6 +23,7 @@ import {
   deferredCodeAnchorDoctorCheck,
   findUrisWithDeferredCodeAnchorIntents,
   finalizeDeferredCodeAnchors,
+  deferredCodeAnchorIntentMatchesFinalizationRoute,
   finalizeDeferredCodeAnchorsForRoute,
   hasDeferredCodeAnchorIntent,
   listDeferredCodeAnchorIntents,
@@ -1955,36 +1956,65 @@ describe('deferred code-anchor outbox', () => {
     ).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
   );
 
-  effectIt.effect('admits a checkout that moved behind a symlink at the stored caller path', () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fixture = yield* makeFixture();
-        // A remote keeps repositoryId independent of the checkout location.
-        yield* runCommandEffect('git', ['remote', 'add', 'origin', 'https://example.test/moved.git'], {
-          cwd: fixture.repository,
-        });
-        const content = memoryContent(fixture.metadata, 'Pending moved-checkout revision.');
-        yield* stageDeferredCodeAnchorIntent(fixture.config, {
-          memoryContent: content,
-          memoryMetadata: fixture.metadata,
-          memoryUri: MEMORY_URI,
-          request: deferredRequest(fixture.repository, ['src/moved.ts']),
-        });
-        const store = yield* ResourceStore;
-        yield* store.write(resourceStoreLocation(fixture.config), MEMORY_URI, content, {mode: 'create'});
-        const moved = fixture.path.join(fixture.config.agentContextHome, 'moved-repository');
-        yield* fixture.fs.rename(fixture.repository, moved);
-        yield* fixture.fs.symlink(moved, fixture.repository);
+  for (const subdirectory of [false, true]) {
+    effectIt.effect(
+      `migrates an intent whose checkout moved behind a symlink${subdirectory ? ' (caller in a subdirectory)' : ''}`,
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fixture = yield* makeFixture();
+            // A remote keeps repositoryId independent of the checkout location.
+            yield* runCommandEffect('git', ['remote', 'add', 'origin', 'https://example.test/moved.git'], {
+              cwd: fixture.repository,
+            });
+            const callerCwd = subdirectory ? fixture.path.join(fixture.repository, 'src') : fixture.repository;
+            if (subdirectory) yield* fixture.fs.makeDirectory(callerCwd);
+            const content = memoryContent(fixture.metadata, 'Pending moved-checkout revision.');
+            const staged = yield* stageDeferredCodeAnchorIntent(fixture.config, {
+              memoryContent: content,
+              memoryMetadata: fixture.metadata,
+              memoryUri: MEMORY_URI,
+              request: deferredRequest(callerCwd, ['src/moved.ts']),
+            });
+            const store = yield* ResourceStore;
+            yield* store.write(resourceStoreLocation(fixture.config), MEMORY_URI, content, {mode: 'create'});
+            const moved = fixture.path.join(fixture.config.agentContextHome, 'moved-repository');
+            yield* fixture.fs.rename(fixture.repository, moved);
+            yield* fixture.fs.symlink(moved, fixture.repository);
 
-        expect(yield* deferredCodeAnchorDoctorCheck(fixture.config)).toMatchObject({
-          detail: expect.stringMatching(/ present matching(?:;|$)/u),
-        });
-        const receipt = yield* finalizeDeferredCodeAnchors(fixture.config);
-        expect(receipt.conflictCount).toBe(0);
-        expect(yield* hasDeferredCodeAnchorIntent(fixture.config, MEMORY_URI)).toBe(true);
-      }),
-    ).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
-  );
+            expect(yield* deferredCodeAnchorDoctorCheck(fixture.config)).toMatchObject({
+              detail: expect.stringMatching(/ present matching(?:;|$)/u),
+            });
+            const receipt = yield* finalizeDeferredCodeAnchors(fixture.config);
+            expect(receipt.conflictCount).toBe(0);
+
+            const current = (yield* (yield* CodeGraphQueryService).status(fixture.config.agentContextHome, callerCwd, {
+              observeWorktree: true,
+              requestMaintenance: false,
+            })).identity;
+            const entries = yield* listDeferredCodeAnchorIntents(fixture.config);
+            expect(entries).toHaveLength(1);
+            const entry = entries[0];
+            if (entry?.kind !== 'valid') return yield* Effect.die(new Error('Expected one valid migrated intent.'));
+            expect(entry.intent).toMatchObject({
+              callerCwd,
+              createdAt: staged.createdAt,
+              repositoryId: current.repositoryId,
+              worktreeId: current.worktreeId,
+            });
+            expect(entry.intent.intentId).not.toBe(staged.intentId);
+            expect(
+              deferredCodeAnchorIntentMatchesFinalizationRoute(entry.intent, {
+                callerCwd,
+                kind: 'repository',
+                repositoryId: current.repositoryId,
+                worktreeId: current.worktreeId,
+              }),
+            ).toBe(true);
+          }),
+        ).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
+    );
+  }
 
   effectIt.effect('discards an intent whose stored path now holds a different repository', () =>
     Effect.scoped(
