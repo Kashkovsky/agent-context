@@ -1296,7 +1296,10 @@ plainIt('admits named ids only when the posting eligible rule admits them, acros
     symbol.run('base', id('5'), hash('f'), 'removed.ts');
     file.run('base', 'removed.ts', hash('f'));
     db.query('INSERT INTO snapshot_file_deletions VALUES(?,?)').run('snap', 'removed.ts');
-    const statement = taskEligibleStatement('snap', 'base', EffectArray.map(['1', '2', '3', '4', '5', '6'], id));
+    // The current snapshot replaces a base symbol with a row whose file content is stale.
+    symbol.run('base', id('7'), hash('a'), 'live.ts');
+    symbol.run('snap', id('7'), hash('9'), 'live.ts');
+    const statement = taskEligibleStatement('snap', 'base', EffectArray.map(['1', '2', '3', '4', '5', '6', '7'], id));
     const rows = db.query(statement.text).all(...statement.parameters);
     expect(rows).toHaveLength(2);
     expect(rows).toEqual(

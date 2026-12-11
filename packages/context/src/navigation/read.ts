@@ -305,10 +305,10 @@ const NAMED_SEED_LIMIT = 4;
 const NAMED_SEED_PAGE = 12;
 
 /**
- * The brief's ranked symbol search for the task: symbol names, qualified names and file stems. Navigate reads the
- * same page and keeps the same order (score, then id), so its named seeds are the brief's top seeds. The read is
- * lexical only and uses the leased ready snapshot, so it does no semantic search. A read that the deadline leaves no
- * time for, or that fails, gives no seeds; co-occurrence discovery still runs.
+ * The brief's ranked lexical symbol search for the task: symbol names, qualified names and file stems. Navigate reads
+ * the same page and keeps the same order (score, then id), so its named seeds are the brief's top lexical seeds. The
+ * brief can also add semantic seeds; navigate does not. The read uses the leased ready snapshot. A read that the
+ * deadline leaves no time for, or that fails, gives no seeds; co-occurrence discovery still runs.
  */
 const readNamedSeeds = Effect.fn('navigation.readNamedSeeds')(function* (
   request: NavigationReadRequestV1,

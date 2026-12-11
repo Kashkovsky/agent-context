@@ -95,8 +95,9 @@ export function taskHeaderStatement(snapshotId: string): CodeGraphSqlQueryStatem
 }
 
 /**
- * The ids that the task posting `eligible` rule admits: the symbol is live in the snapshot overlay and its file is the
- * file of the snapshot. Named seeds from a symbol search pass this rule before discovery admits them.
+ * The ids that the task posting `eligible` rule admits: the symbol is live in the snapshot overlay, and its path and
+ * content hash match a live file in the snapshot overlay. Named seeds from a symbol search pass this rule before
+ * discovery admits them.
  */
 export function taskEligibleStatement(
   snapshotId: string,
