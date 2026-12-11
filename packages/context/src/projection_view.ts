@@ -18,7 +18,7 @@ import {
   CONTEXT_BRIEF_TOPIC_VERSION,
 } from './types.js';
 import {contextBriefAnswerWithSourceReadSignal} from './source_projection.js';
-import {isContextBriefExactCurrentContinuation} from './memory_projection.js';
+import {contextBriefImpactContract, isContextBriefExactCurrentContinuation} from './memory_projection.js';
 import {CONTEXT_BRIEF_PATH_BYTES, jsonStringPrefix, utf8Prefix} from './projection_text.js';
 
 type AgentViewFieldDisposition = 'agent-view' | 'audit-only' | 'represented';
@@ -381,13 +381,9 @@ function projectAgentAnswer(
     );
   }
   if (brief.mode === 'trace' || brief.mode === 'impact') {
-    // Impact asks what breaks when the impacted card changes: only an incoming dependent answers it.
-    const impactedRef = [...brief.graph.cards].sort((left, right) => left.rank - right.rank)[0]?.ref;
     const contract =
       brief.mode === 'impact'
-        ? EffectOption.getOrUndefined(
-            EffectArray.findFirst(brief.graph.contracts, candidate => candidate.targetRef === impactedRef),
-          )
+        ? contextBriefImpactContract(brief.graph.cards, brief.graph.contracts)
         : brief.graph.contracts[0];
     if (contract === undefined) {
       return contextBriefAnswerWithSourceReadSignal(

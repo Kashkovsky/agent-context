@@ -2,8 +2,13 @@ import {describe, expect, it} from '@effect/vitest';
 import {Effect} from 'effect';
 import * as EffectString from 'effect/String';
 import {compileContextBriefWith} from '../../src/compiler.js';
-import {projectContextBriefAgentView} from '../../src/projector.js';
-import type {ContextBriefGraphContractV1, ContextBriefGraphEvidenceV1} from '../../src/types.js';
+import {deriveContextBriefEvidenceState} from '../../src/memory_projection.js';
+import {projectContextBrief, projectContextBriefAgentView} from '../../src/projector.js';
+import type {
+  ContextBriefGraphContractV1,
+  ContextBriefGraphEvidenceV1,
+  ContextBriefLogicalResultV1,
+} from '../../src/types.js';
 
 // Impact asks what breaks when the target changes. An outgoing call from the target is not a dependent.
 const TARGET_PATH = 'plugins/git4idea/backend/src/validators/GitRefNameValidator.java';
@@ -32,17 +37,20 @@ const incoming: ContextBriefGraphContractV1 = {
 };
 
 describe('context brief impact direction', () => {
-  it.effect('impact with only an outgoing contract names no dependent and cites no outgoing edge', () =>
+  it.effect('impact without an incoming contract of the target names no dependent', () =>
     Effect.gen(function* () {
-      const {agent} = yield* brief_('impact', [outgoing]);
+      // An incoming edge into another card is not a dependent of the impacted card either.
+      const intoOtherCard = {...incoming, id: 'cbct_other', targetRef: ref('b')};
+      const {agent} = yield* compileBrief('impact', [outgoing, intoOtherCard]);
       expect(agent.answer).toContain('No incoming dependent retained');
       expect(agent.answer).not.toContain(`${TARGET_PATH}:76`);
+      expect(agent.answer).not.toContain(`${CALLER_PATH}:120`);
     }),
   );
 
   it.effect('impact with outgoing and incoming contracts cites the incoming dependent', () =>
     Effect.gen(function* () {
-      const {agent} = yield* brief_('impact', [outgoing, incoming]);
+      const {agent} = yield* compileBrief('impact', [outgoing, incoming]);
       expect(agent.answer).toContain(`${CALLER_PATH}:120`);
       expect(agent.answer).not.toContain(`${TARGET_PATH}:76`);
     }),
@@ -50,16 +58,42 @@ describe('context brief impact direction', () => {
 
   it.effect('trace keeps an outgoing contract', () =>
     Effect.gen(function* () {
-      const {agent} = yield* brief_('trace', [outgoing]);
+      const {agent} = yield* compileBrief('trace', [outgoing]);
       expect(agent.answer).toContain(`${TARGET_PATH}:76`);
+    }),
+  );
+
+  it.effect('impact evidence is sufficient only with an incoming contract of the target', () =>
+    Effect.gen(function* () {
+      const state = (mode: 'impact' | 'trace', contracts: readonly ContextBriefGraphContractV1[]) =>
+        Effect.map(compileBrief(mode, contracts), ({logical}) =>
+          // Without a source lane the state depends only on the graph cards and contracts.
+          deriveContextBriefEvidenceState({
+            activeHandoffs: [],
+            cards: logical.graph.cards,
+            contracts: logical.graph.contracts,
+            durableDecisions: [],
+            gaps: [],
+            logical,
+            sources: undefined,
+          }),
+        );
+      expect(yield* state('impact', [outgoing])).toBe('partial');
+      expect(yield* state('impact', [outgoing, incoming])).toBe('sufficient');
+      expect(yield* state('trace', [outgoing])).toBe('sufficient');
     }),
   );
 });
 
-function brief_(mode: 'impact' | 'trace', contracts: readonly ContextBriefGraphContractV1[]) {
-  return Effect.map(
+function compileBrief(mode: 'impact' | 'trace', contracts: readonly ContextBriefGraphContractV1[]) {
+  let captured: ContextBriefLogicalResultV1 | undefined;
+  return Effect.flatMap(
     compileContextBriefWith(
       {
+        projection: (logical, budget, format) => {
+          captured = logical;
+          return Effect.sync(() => projectContextBrief(logical, budget, format));
+        },
         graphEvidence: () => Effect.succeed(graphEvidence(contracts)),
         memoryEvidence: () =>
           Effect.succeed({
@@ -77,10 +111,10 @@ function brief_(mode: 'impact' | 'trace', contracts: readonly ContextBriefGraphC
         task: 'What breaks if I change GitRefNameValidator.cleanUpBranchName?',
       },
     ),
-    result => ({
-      agent: projectContextBriefAgentView(result.structuredContent, true),
-      brief: result.structuredContent,
-    }),
+    result =>
+      captured === undefined
+        ? Effect.die('the projection did not run')
+        : Effect.succeed({agent: projectContextBriefAgentView(result.structuredContent, true), logical: captured}),
   );
 }
 

@@ -44,6 +44,20 @@ export function isContextBriefGraphOnlyGap(gap: string): boolean {
   return gap === 'no-graph-evidence' || Effect.pipe(gap, EffectString.startsWith('graph-'));
 }
 
+/**
+ * Impact asks what breaks when the impacted card changes: only an incoming dependent of the
+ * rank-first card answers it. An outgoing contract of that card is not a dependent.
+ */
+export function contextBriefImpactContract(
+  cards: readonly ContextBriefGraphCardV1[],
+  contracts: readonly ContextBriefGraphContractV1[],
+): ContextBriefGraphContractV1 | undefined {
+  const impactedRef = [...cards].sort(
+    (left, right) => left.rank - right.rank || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+  )[0]?.ref;
+  return EffectOption.getOrUndefined(EffectArray.findFirst(contracts, contract => contract.targetRef === impactedRef));
+}
+
 export function deriveContextBriefEvidenceState(input: {
   readonly activeHandoffs: readonly ContextBriefMemoryEvidenceV1[];
   readonly cards: readonly ContextBriefGraphCardV1[];
@@ -86,6 +100,7 @@ export function deriveContextBriefEvidenceState(input: {
     input.cards.length < input.logical.graph.cards.length ||
     input.logical.graph.continuation !== undefined ||
     (requiresContract && input.contracts.length === 0) ||
+    (input.logical.mode === 'impact' && contextBriefImpactContract(input.cards, input.contracts) === undefined) ||
     (requiresSource && (input.sources?.length ?? 0) === 0) ||
     (requiresContinuation && !hasContinuation) ||
     mandatoryGap
