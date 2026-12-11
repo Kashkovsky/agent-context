@@ -327,6 +327,42 @@ export const verifyNativeHistoricalDeliveryBase = (
       return yield* fail('base-ref-unverified', 'The historical PR base no longer matches its canonical receipt.');
   });
 
+/** A published open PR advances only to its exact merged receipt with the same source, authority and watch consumer. */
+export const decodeNativeHistoricalMergeReceipt = (
+  prior: NativeCycleDelivery | undefined,
+  input: unknown,
+  publishedHead: string,
+) =>
+  Effect.gen(function* () {
+    const priorPr = prior?.pr;
+    if (prior?.delivery !== 'pr' || priorPr?.state !== 'open')
+      return yield* fail('delivery-conflict', 'Historical PR completion needs its prior canonical open receipt.');
+    const incoming = yield* Schema.decodeUnknownEffect(NativeCycleDeliverySchema, {onExcessProperty: 'error'})(
+      input,
+    ).pipe(Effect.mapError(() => fail('invalid-cycle', 'Invalid historical PR completion receipt.')));
+    const incomingPr = incoming.pr;
+    if (!incomingPr || incoming.delivery !== 'pr' || incomingPr.state !== 'merged')
+      return yield* fail('delivery-conflict', 'A published PR can only advance with its exact merged receipt.');
+    const identity = (receipt: NativeCycleDelivery, pr: NonNullable<NativeCycleDelivery['pr']>) =>
+      stableJson({...receipt, pr: {...pr, state: 'open' as const}, watch: undefined});
+    if (
+      identity(prior, priorPr) !== identity(incoming, incomingPr) ||
+      prior.watch?.state !== 'active' ||
+      incoming.watch?.state !== 'terminal' ||
+      prior.watch.prUrl !== priorPr.url ||
+      prior.watch.headSha !== publishedHead ||
+      incoming.watch.prUrl !== priorPr.url ||
+      incoming.watch.consumerId !== prior.watch.consumerId ||
+      incoming.watch.stateDir !== prior.watch.stateDir ||
+      incoming.watch.consumerKind !== prior.watch.consumerKind
+    )
+      return yield* fail(
+        'delivery-conflict',
+        'Historical PR completion must preserve the exact published source, authority, and watch consumer.',
+      );
+    return {...incoming, watch: incoming.watch};
+  });
+
 /** Bind a monitor to a repository without requiring a workflow delivery receipt. */
 export const verifyNativePrRepository = Effect.fn('workflowAutomation.verifyPrRepository')(function* (
   repo: string,
@@ -725,7 +761,7 @@ const mergedPredecessor = (state: NativeCycleState, current: NativeCycleDelivery
   return Effect.succeed({...delivery, pr: delivery.pr});
 };
 
-const verifyNativeCyclePrDelivery = (
+export const verifyNativeCyclePrDelivery = (
   checkout: string,
   receipt: NativeCycleDelivery | undefined,
   options: {

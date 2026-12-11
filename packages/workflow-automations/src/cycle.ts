@@ -897,8 +897,11 @@ export function recordNativeCycleDelivery(value: NativeCycleState, idValue: stri
     } else {
       // Only a phase whose open PR had an active watch at its head saw the commits that later moved that head.
       const prior = r.delivery;
-      if (d.mergedSource && (prior?.pr?.state !== 'open' || canonical(prior.watch) !== canonical(d.watch)))
+      if (d.mergedSource && prior && (prior.pr?.state !== 'open' || canonical(prior.watch) !== canonical(d.watch)))
         err('Provider-verified merge must preserve the published PR watch receipt.');
+      // A first receipt of an already merged PR has no watch, and its provider head is the delivered head.
+      if (d.mergedSource && !prior && (r.status !== 'validated' || d.watch || d.mergedSource.headSha !== d.headSha))
+        err('A first merged PR receipt must bind the exact validated head without a watch.');
       if (d.watch && (d.watch.prUrl !== pr.url || (d.watch.state !== 'terminal' && !d.mergedSource)))
         err('Merged PR watch evidence does not match the receipt.');
       if (

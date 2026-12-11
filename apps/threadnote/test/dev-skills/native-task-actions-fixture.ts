@@ -111,6 +111,8 @@ export const runNativeTaskAction = (...args: Parameters<typeof runNativeTaskActi
               headSha: (merged ? watch?.envelope.state.head : undefined) ?? pr.headSha,
               state: merged ? 'closed' : 'open',
               merged,
+              // A delivered merged PR reports its head as a fast-forward merge commit.
+              ...(merged && delivering ? {mergeCommit: pr.headSha} : {}),
             }),
           });
         return executor.execute(executable, commandArgs, options);
