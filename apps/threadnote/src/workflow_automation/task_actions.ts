@@ -71,6 +71,7 @@ import {
   inspectNativeNewPaths,
   inspectNativeSourcePaths,
 } from './authoring.js';
+import {initialAuthoringSave} from './authoring_artifacts.js';
 import {makeWorkflowGitAdapter} from './cycle_git.js';
 import {requireWorkflowGraphScope} from './graph.js';
 import {busyTaskRefusal} from './busy_refusal.js';
@@ -552,7 +553,7 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
         return {status: 'resumed' as const, ...match, runId, taskRef: runId, view};
       }
       // Only the initial compact save continues here; the saver verifies its complete digest and receipt prefix.
-      const pendingCompactSave = reservation?.operationStart === 0 && reservation.rootUri === null;
+      const pendingCompactSave = initialAuthoringSave(stored.state);
       const savedTitle = stored.state.title === undefined ? '' : ` (title "${stored.state.title}")`;
       if (request.intent === undefined) {
         if (pendingCompactSave)
@@ -892,8 +893,7 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
           });
         }
         const packet = yield* authoring('acceptance-packet', {document, detail: 'document'});
-        const initialSave =
-          stored.state.authoringSave?.operationStart === 0 && stored.state.authoringSave.rootUri === null;
+        const initialSave = initialAuthoringSave(stored.state);
         const saved = yield* authoring(
           'save',
           {

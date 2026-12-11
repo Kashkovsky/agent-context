@@ -71,11 +71,15 @@ import {
   decodeAuthoringArtifact,
   encodeAuthoringArtifact,
   encodeAuthoringDocument,
+  compactDraftSave,
+  compactPlanField,
+  initialAuthoringSave,
   makeAuthoringArtifacts,
   nativePlanPhaseDefinitionHash,
   splitAuthoringText,
   authoringHistoryRelations,
   authoringRelations,
+  sourceOnlyCompactChange,
   verifiedAuthoringRoot,
   type AuthoringReference,
   type AuthoringRoot,
@@ -1205,7 +1209,11 @@ const recoverAuthoringChild = <R>(
       const reservation = state?.authoringSave;
       if (!state || !reservation) return false;
       const {saveDigest} = authoringSaveIntent(state, request, document, validation);
-      if (reservation.intentDigest !== saveDigest) return yield* fail('pending-operation', authoringSaveIntentMismatch);
+      // A source-only compact change leaves the pending child to the save that discards this reservation.
+      if (reservation.intentDigest !== saveDigest)
+        return sourceOnlyCompactChange(state, document, request)
+          ? false
+          : yield* fail('pending-operation', authoringSaveIntentMismatch);
       const pending = EffectArray.filter(state.operations, operation => operation.status === 'prepared');
       if (pending.length !== 1) return false;
       const child = pending[0];
@@ -1247,23 +1255,38 @@ const saveAuthoring = <R>(
     config,
     request.runId,
     Effect.gen(function* () {
-      const stored = yield* readNativeWorkflowState(config, request.runId);
-      if (!stored) return yield* fail('run-not-found', 'The original native run is missing.');
-      const state = stored.state;
-      if (state.closeoutSave) return yield* fail('pending-operation', 'Finish the admitted closeout before authoring.');
+      const loaded = yield* readNativeWorkflowState(config, request.runId);
+      if (!loaded) return yield* fail('run-not-found', 'The original native run is missing.');
+      if (loaded.state.closeoutSave)
+        return yield* fail('pending-operation', 'Finish the admitted closeout before authoring.');
+      const compactDraft = compactDraftSave(document, request);
+      const reserved = loaded.state.authoringSave;
+      // A source change discards an initial compact save whose plan is otherwise identical. Its pending child finishes
+      // under that save; this save's admission then replaces the reservation, and every source check still runs.
+      const discarded =
+        reserved !== undefined &&
+        reserved.intentDigest !== authoringSaveIntent(loaded.state, request, document, validation).saveDigest &&
+        sourceOnlyCompactChange(loaded.state, document, request);
+      const pendingChild = EffectArray.findFirst(loaded.state.operations, item => item.status === 'prepared');
+      if (discarded && pendingChild._tag === 'Some')
+        yield* call({
+          protocolVersion: 1,
+          executorVersion: 1,
+          action: 'recover',
+          runId: request.runId,
+          generation: request.generation,
+          operationId: pendingChild.value.intent.operationId,
+        }).pipe(Effect.provideService(CurrentNativeAuthoringSave, reserved.intentDigest));
+      const stored = discarded ? yield* readNativeWorkflowState(config, request.runId) : loaded;
+      if (!stored || (discarded && stored.state.authoringSave?.intentDigest !== reserved.intentDigest))
+        return yield* fail('pending-operation', 'The discarded compact save changed during its child recovery.');
+      const {authoringSave: _discarded, ...unreserved} = stored.state;
+      const state: NativeWorkflowState = discarded ? unreserved : stored.state;
       const {rootUri, readiness, metadata, saveDigest} = authoringSaveIntent(state, request, document, validation);
       if (state.authoringSave && state.authoringSave.intentDigest !== saveDigest)
         return yield* fail('pending-operation', authoringSaveIntentMismatch);
-      const initialCompactResume =
-        state.authoringSave?.operationStart === 0 &&
-        state.authoringSave.rootUri === null &&
-        document.kind === 'plan' &&
-        document.compactOrigin !== undefined &&
-        !document.compactOrigin.expanded &&
-        readiness === 'draft' &&
-        request.confirmation === undefined &&
-        request.review === undefined;
-      const retainedPrefix = initialCompactResume ? state.operations : [];
+      const initialCompactResume = compactDraft && initialAuthoringSave(state);
+      const retainedPrefix = initialCompactResume ? state.operations.slice(state.authoringSave?.operationStart) : [];
       if (
         EffectArray.some(
           retainedPrefix,
@@ -1687,7 +1710,8 @@ const saveAuthoring = <R>(
                 'state-conflict',
                 'This native run changed before authoring admission. Retry from its current receipt.',
               );
-            yield* writeNativeWorkflowState(config, {...current.state, authoringSave: reservation}, current.revision);
+            const authoringSave = {...reservation, ...compactPlanField(document, request)};
+            yield* writeNativeWorkflowState(config, {...current.state, authoringSave}, current.revision);
           }),
         );
       yield* verifySource(repo, document);
@@ -1811,7 +1835,13 @@ const saveAuthoring = <R>(
         Effect.gen(function* () {
           const current = yield* readNativeWorkflowState(config, request.runId);
           const reservation = current?.state.authoringSave;
-          if (!reservation || current?.state.operations.length !== reservation.operationStart) return;
+          // A save that replaced a discarded one keeps its reservation, so a retry still finds the admitted intent.
+          if (
+            !reservation ||
+            current?.state.operations.length !== reservation.operationStart ||
+            (reservation.operationStart > 0 && initialAuthoringSave(current.state))
+          )
+            return;
           const digest = sha256HexSync(
             stableJson({
               documentHash: validation.documentHash,

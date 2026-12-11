@@ -5,6 +5,7 @@ import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {WorkflowAutomationError, type WorkflowArtifact} from '@threadnote/workflow-automations/contracts';
 import {renderNativeDocument, type NativeDocumentEnvelope} from '@threadnote/workflow-automations/documents';
 import {
+  canonicalAuthoringJson,
   type NativeAuthoringDocument,
   type NativeAuthoringPlanDocumentSchema,
 } from '@threadnote/workflow-automations/authoring';
@@ -276,6 +277,52 @@ const fromBase64 = (content: string): string => {
     ),
   );
 };
+
+/**
+ * An unfinished save of the run's first root. Operations before it can only be children of initial saves that a
+ * source change discarded.
+ */
+export const initialAuthoringSave = (state: NativeWorkflowState) =>
+  state.authoringSave?.rootUri === null &&
+  EffectArray.every(state.operations.slice(0, state.authoringSave.operationStart), operation =>
+    ['authoring-child', 'authoring-context', 'authoring-history'].includes(operation.intent.role),
+  );
+
+/** A draft save of an unexpanded compact plan, with no confirmation or review. */
+export const compactDraftSave = (
+  document: NativeAuthoringDocument,
+  request: {readonly ready?: boolean | undefined; readonly confirmation?: unknown; readonly review?: unknown},
+) =>
+  document.kind === 'plan' &&
+  document.compactOrigin !== undefined &&
+  !document.compactOrigin.expanded &&
+  !request.ready &&
+  request.confirmation === undefined &&
+  request.review === undefined;
+
+/** The digest of a plan without its source snapshot. */
+const compactPlanHash = (document: NativeAuthoringDocument) => {
+  const {source: _source, ...plan} = document;
+  return sha256HexSync(canonicalAuthoringJson(plan));
+};
+
+/** Only a compact draft reservation records the plan digest that lets a source-only change replace that save. */
+export const compactPlanField = (document: NativeAuthoringDocument, request: Parameters<typeof compactDraftSave>[1]) =>
+  compactDraftSave(document, request) ? {compactPlanHash: compactPlanHash(document)} : {};
+
+/**
+ * True when a compact draft save differs from the run's unfinished initial compact draft save only in its source
+ * snapshot. That save recorded its plan digest without source; a save that wrote a root is never replaced.
+ */
+export const sourceOnlyCompactChange = (
+  state: NativeWorkflowState,
+  document: NativeAuthoringDocument,
+  request: Parameters<typeof compactDraftSave>[1],
+) =>
+  compactDraftSave(document, request) &&
+  initialAuthoringSave(state) &&
+  state.authoringSave?.compactPlanHash === compactPlanHash(document) &&
+  !EffectArray.some(state.operations, operation => operation.intent.role === 'authoring-root');
 
 export const authoringRelations = (
   context: readonly AuthoringReference[],

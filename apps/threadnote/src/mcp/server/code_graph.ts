@@ -837,7 +837,9 @@ export function registerCodeGraphTool(
           return yield* queryTelemetry.stage(
             'graph.query.execute',
             'query-serialization',
-            Effect.sync(() => codeGraphRefreshResult(operation, refreshStatus)),
+            Effect.sync(() =>
+              codeGraphRefreshResult(operation, refreshStatus, undefined, firstSummary.readySnapshot !== undefined),
+            ),
           );
         }
         let refreshContinuity = read.status.refresh ?? refreshStatus?.refresh;
@@ -867,7 +869,9 @@ export function registerCodeGraphTool(
             return yield* queryTelemetry.stage(
               'graph.query.execute',
               'query-serialization',
-              Effect.sync(() => codeGraphRefreshResult(operation, retryStatus)),
+              Effect.sync(() =>
+                codeGraphRefreshResult(operation, retryStatus, undefined, secondSummary.readySnapshot !== undefined),
+              ),
             );
           }
           presentedRead = secondRead;
@@ -1680,10 +1684,14 @@ function codeGraphWorksetTopologyText(result: CodeGraphWorksetTopologyResultV1):
   );
 }
 
+/** Operations that read a stale ready snapshot while path and impact wait for a current graph. */
+const STALE_READY_OPERATIONS = ['query', 'node', 'neighbors', 'explain'] as const;
+
 function codeGraphRefreshResult(
   operation: 'explain' | 'impact' | 'neighbors' | 'node' | 'path' | 'query' | 'topology',
   status: CodeGraphRefreshStatus | undefined,
   continuity?: CodeGraphRefreshContinuity,
+  staleReadyAvailable = false,
 ): CallToolResult {
   const refresh = continuity ?? status?.refresh;
   if (status?.state === 'deferred') {
@@ -1729,6 +1737,8 @@ function codeGraphRefreshResult(
         : ` Estimated remaining time for this phase: about ${formatCodeGraphDuration(
             timing.estimatedPhaseRemainingMilliseconds,
           )} (${timing.estimateConfidence ?? 'low'} confidence).`;
+  // Strict operations wait for a current graph. A stale ready snapshot still serves the other operations now.
+  const staleReadyNow = staleReadyAvailable && (operation === 'impact' || operation === 'path');
   return attachAnonymousTelemetryReportedOutcome(
     {
       content: [
@@ -1736,6 +1746,10 @@ function codeGraphRefreshResult(
           type: 'text',
           text:
             `Code graph indexing is continuing in the background (${progressSummary ?? `phase: ${phase}`}).` +
+            (staleReadyNow
+              ? ` ${operation} needs a current graph, so it waits for this build. The previous ready snapshot ` +
+                `answers ${EffectArray.join(STALE_READY_OPERATIONS, ', ')} now and marks results stale.`
+              : '') +
             estimateSummary +
             (waitingOnWriter
               ? ' A database writer is active and build progress is unavailable; retry after it releases. '
@@ -1750,6 +1764,7 @@ function codeGraphRefreshResult(
         phase,
         ...(compactProgress ? {progress: compactProgress} : {}),
         ...(waitingOnWriter ? {} : {retryAfterMilliseconds}),
+        ...(staleReadyNow ? {staleReadyOperations: [...STALE_READY_OPERATIONS]} : {}),
         state: 'indexing',
         ...(compactTiming ? {timing: compactTiming} : {}),
         type: 'code-graph-index-state',

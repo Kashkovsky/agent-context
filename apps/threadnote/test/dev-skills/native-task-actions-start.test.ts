@@ -1042,7 +1042,7 @@ describe('native task actions', () => {
     }).pipe(run),
   );
 
-  effectIt.effect('resumes a graph-free standard compact save that a busy memory lock stopped', () =>
+  effectIt.effect('restarts a busy-stopped graph-free compact save on the current source after an in-scope edit', () =>
     Effect.gen(function* () {
       const f = yield* nativeFixture();
       yield* runCommandEffect('git', ['-C', f.repo, 'add', 'source.ts']);
@@ -1134,6 +1134,14 @@ describe('native task actions', () => {
       const first = (yield* readNativeWorkflowState(config, runId))?.state.operations[0]?.artifact;
       if (!first) throw new Error('Expected the verified first child.');
       expect(yield* f.store.read(f.location, first.uri).pipe(Effect.flatMap(sha256Hex))).toBe(first.revision);
+      // The agent edits an in-scope file before it retries. Changed task text is still a different intent.
+      yield* f.fs.writeFileString(f.path.join(repo, 'source.ts'), 'export const edited = true;\n');
+      const changed = yield* runNativeTaskStart(config, {
+        ...start,
+        intent: {...start.intent, desiredChange: 'Expired fixture data is removed.'},
+      }).pipe(Effect.provideService(SystemInfo, scopedSystem), Effect.result);
+      expect(changed).toMatchObject({failure: {code: 'pending-operation'}});
+      // The same task text and scope discard the unfinished save and draft the plan against the current source.
       const resumed = object(
         yield* runNativeTaskStart(config, start).pipe(Effect.provideService(SystemInfo, scopedSystem)),
       );
@@ -1141,6 +1149,8 @@ describe('native task actions', () => {
       const complete = yield* readNativeWorkflowState(config, runId);
       expect(complete?.state.authoringSave).toBeUndefined();
       expect(EffectArray.map(complete?.state.operations ?? [], item => [item.intent.nameHint, item.status])).toEqual([
+        ['source', 'verified'],
+        ['index', 'verified'],
         ['source', 'verified'],
         ['index', 'verified'],
         ['plan-overview', 'verified'],

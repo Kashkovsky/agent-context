@@ -60,6 +60,7 @@ export function assertStage3StrictStateEnvelope(operation: 'path' | 'impact', va
           'progress',
           'refresh',
           'retryAfterMilliseconds',
+          'staleReadyOperations',
           'state',
           'timing',
           'type',
