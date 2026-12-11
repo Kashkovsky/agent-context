@@ -629,7 +629,7 @@ export const reviewSourceHint = (
         if (moved)
           return {
             sourceMoved:
-              'The checkout changed after this snapshot. Record a new snapshot of it, then review it in incremental mode (no findings to carry after a clean review).',
+              'The checkout changed after this snapshot. Record a new snapshot of it, then review it in the mode that its snapshot card names (recordingMode).',
             next: nativeNext.snapshot({runId, callerCwd: checkout}),
           };
         const phaseBranch = Option.getOrUndefined(

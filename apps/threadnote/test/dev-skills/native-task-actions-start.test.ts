@@ -2003,7 +2003,7 @@ describe('native task actions', () => {
           snapshotRef: String(recorded.snapshotRef),
           report: {...review, mode},
         });
-      expect(object(yield* record('incremental'))).toMatchObject({status: 'invalid'});
+      expect(yield* record('incremental').pipe(Effect.result)).toMatchObject({failure: {code: 'review-input-invalid'}});
       expect(object(yield* record('full'))).toMatchObject({status: 'recorded'});
       const runtime = (yield* readNativeWorkflowState(f.config, 'native-run'))?.state.cycle;
       expect(runtime?.snapshots[0]?.snapshot).toEqual(staleStored);
@@ -2389,16 +2389,16 @@ describe('native task actions', () => {
           ...priorReview,
           findings: [{...priorFinding, state: 'carried', reason: 'Retained and rechecked after base requalification.'}],
         };
-        const incrementalRefusal = object(
+        // A wrong recording mode is malformed input, so it is refused without an attempt.
+        expect(
           yield* runNativeTaskAction(f.config, {
             command: 'record-review',
             runId: 'native-run',
             callerCwd: f.repo,
             snapshotRef: requalifiedRef,
             report: {...requalifiedFullReport, mode: 'incremental'},
-          }),
-        );
-        expect(incrementalRefusal.status).toBe('invalid');
+          }).pipe(Effect.result),
+        ).toMatchObject({failure: {code: 'review-input-invalid'}});
         const afterInvalidReview = yield* readNativeWorkflowState(f.config, 'native-run');
         expect(afterInvalidReview?.state.cycle?.reviews).toHaveLength(historicalReviews.length);
         expect(afterInvalidReview?.state.cycle?.reviewLimits).toEqual(reviewLimits);
@@ -2717,12 +2717,14 @@ describe('native task actions', () => {
         ],
         findings: [],
       };
-      const incremental = yield* f.mutate('validate-review', {
-        snapshotId: candidate.snapshotId,
-        attemptId: 'p1-incremental-refused',
-        report: {...report, mode: 'incremental'},
-      });
-      expect(incremental).toMatchObject({status: 'error', code: 'invalid-cycle-review'});
+      const incremental = yield* f
+        .mutate('validate-review', {
+          snapshotId: candidate.snapshotId,
+          attemptId: 'p1-incremental-refused',
+          report: {...report, mode: 'incremental'},
+        })
+        .pipe(Effect.result);
+      expect(incremental).toMatchObject({failure: {code: 'review-input-invalid'}});
       const full = yield* f.mutate('validate-review', {
         snapshotId: candidate.snapshotId,
         attemptId: 'p1-full-review',
@@ -2735,11 +2737,8 @@ describe('native task actions', () => {
         candidate.snapshotId,
       ]);
       expect(EffectArray.map(runtime.reviews, entry => entry.snapshotId)).toEqual([candidate.snapshotId]);
-      expect(EffectArray.map(runtime.attempts, entry => entry.id)).toEqual([
-        'p1-incremental-refused',
-        'p1-full-review',
-      ]);
-      expect(EffectArray.map(runtime.attempts, entry => entry.status)).toEqual(['invalid', 'accepted']);
+      expect(EffectArray.map(runtime.attempts, entry => entry.id)).toEqual(['p1-full-review']);
+      expect(EffectArray.map(runtime.attempts, entry => entry.status)).toEqual(['accepted']);
     }).pipe(run),
   );
 
@@ -2834,19 +2833,43 @@ describe('native task actions', () => {
         },
       });
       const standardRunId = String(standardStart.taskRef);
-      // Compact confirmation chooses the first admission's delivery.
+      const approval = {
+        command: 'compact-confirm',
+        runId: standardRunId,
+        callerCwd: repo,
+        presentedIntentHash: String(standardStart.intentHash),
+        userDecision: 'approve',
+        userResponse: 'I approve this exact fixture change delivered as a PR.',
+        delivery: 'pr',
+      } as const;
+      // A missing base branch names the callable retry, which keeps the requested delivery and approval.
       expect(
-        yield* runNativeTaskAction(config, {
-          command: 'compact-confirm',
-          runId: standardRunId,
-          callerCwd: repo,
-          presentedIntentHash: String(standardStart.intentHash),
-          userDecision: 'approve',
-          userResponse: 'I approve this exact fixture change delivered as a PR.',
-          baseBranch: 'main',
-          delivery: 'pr',
-        }).pipe(Effect.provideService(SystemInfo, testSystem)),
-      ).toMatchObject({status: 'admitted'});
+        yield* runNativeTaskAction(config, approval).pipe(Effect.provideService(SystemInfo, testSystem)),
+      ).toMatchObject({
+        status: 'missing-input',
+        next: {
+          tool: 'workflow_task_compact_confirm',
+          arguments: {
+            presentedIntentHash: standardStart.intentHash,
+            delivery: 'pr',
+            userDecision: 'approve',
+            userResponse: approval.userResponse,
+            baseBranch: '<baseBranch>',
+          },
+          cli: expect.stringContaining('--base-branch'),
+        },
+      });
+      // Compact confirmation chooses the first admission's delivery.
+      const standardAdmitted = object(
+        yield* runNativeTaskAction(config, {...approval, baseBranch: 'main'}).pipe(
+          Effect.provideService(SystemInfo, testSystem),
+        ),
+      );
+      expect(standardAdmitted).toMatchObject({status: 'admitted', task: {next: {action: 'implement'}}});
+      // After admission the task card is the only next step; the authoring keeps its edit continuation, not the packet.
+      const admittedAuthoring = object(object(standardAdmitted.task).authoring);
+      expect(admittedAuthoring).toMatchObject({continuation: {tool: 'workflow_task_author'}});
+      for (const key of ['next', 'packet']) expect(admittedAuthoring).not.toHaveProperty(key);
       expect((yield* readNativeWorkflowState(config, standardRunId))?.state.cycle?.state.plan.delivery).toBe('pr');
       // The approved delivery stays with the run: another mode refuses early, and a replay keeps the approved mode.
       const confirmStandard = (fields: object) =>
