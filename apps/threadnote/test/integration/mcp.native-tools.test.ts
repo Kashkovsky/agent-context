@@ -1037,7 +1037,8 @@ describe('Threadnote MCP toolsets', () => {
         expect(status).toBeDefined();
         expect(Buffer.byteLength(JSON.stringify(status))).toBeLessThanOrEqual(500);
         expect(Buffer.byteLength(JSON.stringify(withoutWorkflowTaskTools))).toBeLessThanOrEqual(37_500);
-        expect(Buffer.byteLength(JSON.stringify(withoutMutatingWorkflowTaskTools))).toBeLessThanOrEqual(38_100);
+        // The remember_context project description (handoff default from callerCwd) adds 64 bytes: 38,100 -> 38,200.
+        expect(Buffer.byteLength(JSON.stringify(withoutMutatingWorkflowTaskTools))).toBeLessThanOrEqual(38_200);
         const semanticDescriptorBudgets = [
           ['semantic_capabilities', 512],
           ['semantic_query', 1024],
@@ -1122,7 +1123,8 @@ describe('Threadnote MCP toolsets', () => {
         // file (create-only tasks): +29 bytes, so both caps rise by 100 (73,400 -> 73,500 and 77,800 -> 77,900).
         // Merged wording drift reached 73,540 baseline and 78,080 whole-catalog bytes, and workflow_task_start now
         // names where installationTarget values come from (+14 bytes): 73,500 -> 73,600 and 77,900 -> 78,200.
-        expect(baselineCatalogBytes).toBeLessThanOrEqual(73_600);
+        // The remember_context project description adds 64 bytes: 73,600 -> 73,700 and 78,200 -> 78,300.
+        expect(baselineCatalogBytes).toBeLessThanOrEqual(73_700);
         const snapshotBytes = Buffer.byteLength(JSON.stringify(workflowTaskSnapshot));
         const sameLabelBranchBytes = snapshotBytes - Buffer.byteLength(JSON.stringify(baselineSnapshot));
         expect(sameLabelBranchBytes).toBeGreaterThan(0);
@@ -1130,14 +1132,14 @@ describe('Threadnote MCP toolsets', () => {
         // The unchanged 2,500-byte full snapshot guard above bounds this exact delta, including its comma.
         // Each added semantic descriptor contributes one comma to the nonempty compact JSON array.
         const composedCatalogLimit =
-          73_600 +
+          73_700 +
           sameLabelBranchBytes +
           EffectArray.reduce(semanticDescriptorBudgets, 0, (total, [, maximum]) => total + maximum) +
           semanticDescriptorBudgets.length;
         const fullCatalogBytes = Buffer.byteLength(JSON.stringify(tools.tools));
         expect(fullCatalogBytes).toBeLessThanOrEqual(composedCatalogLimit);
         // Published D57 already includes this branch and retains the stronger whole-catalog bound.
-        expect(fullCatalogBytes).toBeLessThanOrEqual(78_200);
+        expect(fullCatalogBytes).toBeLessThanOrEqual(78_300);
         process.stdout.write(
           `MCP_CATALOG_COMPOSITION ${JSON.stringify({baselineCatalogBytes, sameLabelBranchBytes, snapshotBytes, composedCatalogLimit, fullCatalogBytes})}\n`,
         );
@@ -2602,6 +2604,41 @@ describe('Threadnote MCP toolsets', () => {
         );
         expect(canonical.isError).not.toBe(true);
         expect(decodeReadStructuredContent(canonical.structuredContent).content).toBe(content);
+      },
+      {toolset: 'core'},
+    );
+  });
+  it('defaults a projectless remember_context handoff to the caller repository only', async () => {
+    await withMcpClient(
+      async (client, fixture) => {
+        const repository = join(fixture.root, 'handoff-default-repo');
+        await mkdir(repository, {recursive: true});
+        execFileSync('git', ['init', '-q'], {cwd: repository});
+        const store = async (args: Record<string, unknown>) => {
+          const result = await client.callTool(
+            {
+              arguments: {sourceAgentClient: 'integration-test', text: 'Default project evidence.', ...args},
+              name: 'remember_context',
+            },
+            undefined,
+            {timeout: 30000},
+          );
+          expect(result.isError, JSON.stringify(result)).not.toBe(true);
+          return String(result.structuredContent?.memoryUri);
+        };
+        const handoffUri = await store({callerCwd: repository, kind: 'handoff', topic: 'default-project'});
+        expect(handoffUri).toContain('/handoffs/active/handoff-default-repo/');
+        const explicitUri = await store({
+          callerCwd: repository,
+          kind: 'handoff',
+          project: 'explicit-project',
+          topic: 'explicit-project',
+        });
+        expect(explicitUri).toContain('/handoffs/active/explicit-project/');
+        const noCwdUri = await store({kind: 'handoff', topic: 'no-caller-cwd'});
+        expect(noCwdUri).not.toContain('handoff-default-repo');
+        const durableUri = await store({callerCwd: repository, kind: 'durable', topic: 'durable-default'});
+        expect(durableUri).not.toContain('handoff-default-repo');
       },
       {toolset: 'core'},
     );

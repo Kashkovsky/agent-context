@@ -31,6 +31,8 @@ export class WorkflowAutomationError extends Schema.TaggedError<
   code: Schema.String,
   message: Schema.String,
   retryable: Schema.optionalKey(Schema.Boolean),
+  /** Estimated wait before a busy or not-ready refusal is worth retrying. */
+  retryAfterMilliseconds: Schema.optionalKey(Schema.Finite),
   gate: Schema.optionalKey(Schema.String),
   detail: Schema.optionalKey(WorkflowRefusalDetailSchema),
   next: Schema.optionalKey(WorkflowNextCommandSchema),
@@ -42,6 +44,7 @@ export const workflowAutomationErrorEnvelope = (error: WorkflowAutomationError) 
   code: error.code,
   message: error.message,
   ...(error.retryable === undefined ? {} : {retryable: error.retryable}),
+  ...(error.retryAfterMilliseconds === undefined ? {} : {retryAfterMilliseconds: error.retryAfterMilliseconds}),
   ...(error.gate === undefined ? {} : {gate: error.gate}),
   ...(error.detail === undefined ? {} : {detail: error.detail}),
   ...(error.next === undefined ? {} : {next: error.next}),

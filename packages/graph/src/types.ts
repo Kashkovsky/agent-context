@@ -737,6 +737,8 @@ export interface CodeGraphQueryResult {
   readonly outsideScopeChangedPaths?: number;
   readonly edges: readonly CodeGraphEdge[];
   readonly freshness: 'current' | 'deferred' | 'stale';
+  /** Present when `freshness` is stale: why the served snapshot is not current evidence. */
+  readonly staleReason?: CodeGraphStaleReason;
   readonly nodes: readonly CodeGraphQueryNode[];
   readonly operation: 'explain' | 'impact' | 'neighbors' | 'node' | 'path' | 'query';
   readonly searchCoverage?: {

@@ -1,8 +1,9 @@
-import {Effect, Option, Path} from 'effect';
+import {Array as EffectArray, Effect, Option, Path} from 'effect';
 import {Argument, Flag} from 'effect/cli';
 import * as EffectString from 'effect/String';
 import {expandPath} from '@threadnote/platform/paths';
 import {SystemInfo} from '@threadnote/platform/system';
+import {applicationError, type ApplicationError} from '@threadnote/platform/errors';
 import {decodeCliStringFlagValue, registerCliBooleanFlag, registerCliValueFlag} from './invocation.js';
 
 export const describeFlag = <A>(flag: Flag.Flag<A>, description: string): Flag.Flag<A> =>
@@ -28,6 +29,36 @@ export const optional = <A>(flag: Flag.Flag<A>): Flag.Flag<A | undefined> =>
 
 export const optionalString = (name: string, description: string): Flag.Flag<string | undefined> =>
   optional(describeFlag(stringFlag(name), description));
+
+export const optionalPositional = (name: string, description: string): Argument.Argument<string | undefined> =>
+  Argument.String(name).pipe(
+    Argument.withDescription(description),
+    Argument.optional,
+    Argument.map(Option.getOrUndefined),
+  );
+
+/** Resolves a positional that duplicates a flag; supplying both fails with a usage error naming both forms. */
+export const resolvePositionalOrFlag = (options: {
+  readonly conflicts: boolean;
+  readonly flagNames: readonly string[];
+  readonly flagValue: string | undefined;
+  readonly operation: string;
+  readonly positional: string | undefined;
+  readonly positionalName: string;
+}): Effect.Effect<string | undefined, ApplicationError> =>
+  options.positional !== undefined && options.conflicts
+    ? Effect.fail(
+        applicationError(
+          options.operation,
+          new Error(
+            `Give the ${options.positionalName} either as an argument or with ${EffectArray.join(options.flagNames, ' or ')}, not both.`,
+          ),
+        ),
+      )
+    : Effect.succeed(options.positional ?? options.flagValue);
+
+export const callerCwdFlag = (description: string): Flag.Flag<string | undefined> =>
+  withValueAlias(optionalPath('caller-cwd', description), 'cwd', 'string');
 
 export const requiredString = (name: string, description: string): Flag.Flag<string> =>
   describeFlag(stringFlag(name), description);
