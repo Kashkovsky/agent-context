@@ -26,11 +26,13 @@ const ConflictRecord = Schema.Struct({
   /** The commit that the local version was based on, when the rebase knew it. */
   base: Schema.optionalKey(Schema.String),
   at: Schema.Finite,
+  /** When the operator marked the conflict resolved; a resolved record is not loaded at start. */
+  resolvedAt: Schema.optionalKey(Schema.Finite),
 });
 const decodeRecord = Schema.decodeUnknownOption(Schema.fromJsonString(ConflictRecord));
 
 export type TeamMemoryServerConflict = typeof ConflictRecord.Type;
-export type TeamMemoryConflictInput = Omit<TeamMemoryServerConflict, 'at' | 'id'>;
+export type TeamMemoryConflictInput = Omit<TeamMemoryServerConflict, 'at' | 'id' | 'resolvedAt'>;
 export type TeamMemoryConflictSummary = Pick<TeamMemoryServerConflict, 'at' | 'id' | 'reason' | 'relativePath' | 'uri'>;
 
 const CONFLICT_ID = /^tc-[0-9a-f]{24}$/u;
@@ -68,29 +70,60 @@ export const makeTeamMemoryConflictStore = Effect.fn('teamMemory.conflictStore')
     const id = EffectString.endsWith('.json')(entry) ? EffectString.slice(0, -'.json'.length)(entry) : '';
     if (!CONFLICT_ID.test(id)) continue;
     const record = yield* readRecord(id);
-    if (record?.id === id) summaries.set(id, {share: record.share, summary: summaryOf(record)});
+    if (record?.id === id && record.resolvedAt === undefined)
+      summaries.set(id, {share: record.share, summary: summaryOf(record)});
   }
   const services = yield* Effect.context<FileSystem.FileSystem>();
 
-  /** Records a conflict durably; returns false when the same conflict is already recorded. */
-  const record = (input: TeamMemoryConflictInput, at: number) =>
+  const writeRecord = (conflict: TeamMemoryServerConflict) =>
     Effect.gen(function* () {
-      const id = teamMemoryConflictId(input.share, input.relativePath, input.localContent);
-      if (summaries.has(id)) return false;
-      const conflict: TeamMemoryServerConflict = {...input, at, id};
-      const file = fileOf(id);
+      const file = fileOf(conflict.id);
       const temporary = `${file}.tmp`;
       yield* fs.writeFileString(temporary, JSON.stringify(conflict), {mode: 0o600});
       yield* syncWritableFile(fs, temporary);
       yield* fs.rename(temporary, file);
       yield* syncDirectoryBestEffort(fs, directory);
+    });
+
+  /**
+   * Records a conflict durably; returns false when the same conflict is already recorded. When the same lost
+   * version comes back with new write sequences, the record gains them.
+   */
+  const record = (input: TeamMemoryConflictInput, at: number) =>
+    Effect.gen(function* () {
+      const id = teamMemoryConflictId(input.share, input.relativePath, input.localContent);
+      if (summaries.has(id)) {
+        const existing = yield* readRecord(id);
+        if (
+          existing === undefined ||
+          EffectArray.every(input.sequences, sequence => existing.sequences.includes(sequence))
+        )
+          return false;
+        yield* writeRecord({...existing, sequences: EffectArray.union(existing.sequences, input.sequences)});
+        return false;
+      }
+      const conflict: TeamMemoryServerConflict = {...input, at, id};
+      yield* writeRecord(conflict);
       summaries.set(id, {share: input.share, summary: summaryOf(conflict)});
       return true;
+    }).pipe(Effect.provideContext(services));
+
+  /** Marks a conflict of a share resolved and returns it, or `undefined` when the share has no such open conflict. */
+  const resolve = (share: string, id: string, at: number) =>
+    Effect.gen(function* () {
+      if (!CONFLICT_ID.test(id) || summaries.get(id)?.share !== share) return undefined;
+      const existing = yield* readRecord(id);
+      if (existing === undefined) return undefined;
+      const resolved: TeamMemoryServerConflict = {...existing, resolvedAt: at};
+      yield* writeRecord(resolved);
+      summaries.delete(id);
+      return resolved;
     }).pipe(Effect.provideContext(services));
 
   return {
     directory,
     record,
+    resolve,
     /** The newest conflicts of a share first, at most `limit`, and the total count. */
     list: (share: string, limit = MAX_TEAM_MEMORY_CONFLICT_SUMMARIES) => {
       const all = EffectArray.sort(

@@ -8,6 +8,7 @@ export type ShareHealthReason =
   | 'recovering'
   | 'retrying'
   | 'unpushed-age'
+  | 'unchecked-files'
   | 'unpushed-count'
   | 'unresolved-files';
 
@@ -36,6 +37,8 @@ export interface ShareHealthInput {
   readonly permanentFailure: 'git-unavailable' | 'permanent-error' | undefined;
   /** Worktree files that a crash left uncommitted and that the writer could not prove; the operator decides. */
   readonly unresolvedFiles?: boolean;
+  /** Git status failed, so the writer could not check for such files. */
+  readonly uncheckedFiles?: boolean;
 }
 
 export interface ShareHealth {
@@ -63,6 +66,7 @@ export function evaluateShareHealth(
     return {reason: 'unpushed-age', state: 'stuck'};
   if (input.recovering) return {reason: 'recovering', state: 'degraded'};
   if (input.retrying) return {reason: 'retrying', state: 'degraded'};
+  if (input.uncheckedFiles === true) return {reason: 'unchecked-files', state: 'degraded'};
   if (input.unresolvedFiles === true) return {reason: 'unresolved-files', state: 'degraded'};
   return {state: 'healthy'};
 }

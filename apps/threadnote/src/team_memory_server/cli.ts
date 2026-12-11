@@ -11,6 +11,7 @@ import {
   optional,
   optionalChoice,
   optionalString,
+  requiredString,
 } from '../effect/cli/flags.js';
 
 const TEAM_MEMORY_SERVER_ROLES = ['all'] as const;
@@ -122,11 +123,16 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   const port = 'port' in address && typeof address.port === 'number' ? address.port : options.port;
   // The operator retry of a stuck share: loopback only, behind a per-run token in the data home.
   const adminServer = yield* BunHttpServer.make({hostname: admin.TEAM_MEMORY_ADMIN_HOST, port: options.adminPort});
-  yield* adminServer.serve(
-    admin.makeTeamMemoryAdminHandler(writer, yield* admin.issueTeamMemoryAdminToken(runtime.agentContextHome)),
-  );
   const adminAddress = adminServer.address;
   const adminPort = 'port' in adminAddress ? adminAddress.port : options.adminPort;
+  // Each admin request is signed for this bound port, so a relay on another port cannot use it.
+  yield* adminServer.serve(
+    admin.makeTeamMemoryAdminHandler(
+      writer,
+      yield* admin.issueTeamMemoryAdminToken(runtime.agentContextHome),
+      adminPort,
+    ),
+  );
   yield* admin.recordTeamMemoryAdminPort(runtime.agentContextHome, adminPort);
   yield* Console.error(
     `Threadnote team memory admin routes on http://${admin.TEAM_MEMORY_ADMIN_HOST}:${adminPort} (loopback only)`,
@@ -192,9 +198,32 @@ export function makeServeCommand(withRuntime: CliRuntimeRunner) {
   ).pipe(
     Command.withDescription('List the rebase conflicts of a share, or show one with the local and the Git version'),
   );
+  const resolveConflict = Command.make(
+    'resolve-conflict',
+    {
+      adminPort: adminCommandPortFlag(),
+      id: requiredString('id', 'Conflict ID to mark resolved'),
+      share: argument('share', 'Share ID'),
+    },
+    options =>
+      withRuntime(config =>
+        Effect.gen(function* () {
+          const {requestTeamMemoryConflictResolve} = yield* Effect.promise(() => import('./admin.js'));
+          yield* Console.log(
+            yield* requestTeamMemoryConflictResolve(
+              config.agentContextHome,
+              options.share,
+              options.id,
+              options.adminPort,
+              DEFAULT_TEAM_MEMORY_ADMIN_PORT,
+            ),
+          );
+        }),
+      ),
+  ).pipe(Command.withDescription('Mark one conflict of a share resolved after the operator recovered or dropped it'));
   const admin = Command.make('admin').pipe(
     Command.withDescription('Operator actions on the running team memory writer (loopback only)'),
-    Command.withSubcommands([retryShare, conflicts]),
+    Command.withSubcommands([retryShare, conflicts, resolveConflict]),
   );
   return Command.make(
     'serve',

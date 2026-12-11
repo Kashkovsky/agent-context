@@ -1,13 +1,18 @@
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Effect, FileSystem, Path, String as EffectString} from 'effect';
+import {Array as EffectArray, Clock, Effect, FileSystem, Path, String as EffectString} from 'effect';
 import * as HttpServerRequest from 'effect/http/HttpServerRequest';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
+import {sha256HexSync} from '@threadnote/platform/sha256';
 import {
   issueTeamMemoryAdminToken,
   makeTeamMemoryAdminHandler,
+  TEAM_MEMORY_ADMIN_NONCE_HEADER,
+  TEAM_MEMORY_ADMIN_SIGNATURE_HEADER,
+  TEAM_MEMORY_ADMIN_TIMESTAMP_HEADER,
   TEAM_MEMORY_ADMIN_TOKEN_PATH,
+  teamMemoryAdminSignature,
 } from '@threadnote/threadnote/team_memory_server/admin';
 import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
 import {
@@ -91,6 +96,15 @@ describe('share health', () => {
       });
       expect(evaluateShareHealth(input, 30 * MINUTE + 1)).toEqual({reason: 'unpushed-age', state: 'stuck'});
       expect(evaluateShareHealth({...input, pendingCommits: 0, retrying: false}, 0)).toEqual({state: 'healthy'});
+      const idle = {...input, pendingCommits: 0, retrying: false};
+      expect(evaluateShareHealth({...idle, uncheckedFiles: true, unresolvedFiles: true}, 0)).toEqual({
+        reason: 'unchecked-files',
+        state: 'degraded',
+      });
+      expect(evaluateShareHealth({...idle, unresolvedFiles: true}, 0)).toEqual({
+        reason: 'unresolved-files',
+        state: 'degraded',
+      });
       expect(DEFAULT_SHARE_HEALTH_LIMITS).toEqual({stuckAgeMilliseconds: 30 * MINUTE, stuckPendingCommits: 500});
     }),
   );
@@ -132,7 +146,7 @@ describe('share health', () => {
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
-  effectIt.effect('a permanent error stays stuck until the operator retry through the admin route', () =>
+  effectIt.effect('a permanent error stays stuck until the operator retry through the signed admin route', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -149,22 +163,47 @@ describe('share health', () => {
 
       const digest = yield* issueTeamMemoryAdminToken(home);
       const token = EffectString.trim(yield* fs.readFileString(path.join(home, ...TEAM_MEMORY_ADMIN_TOKEN_PATH)));
-      const admin = makeTeamMemoryAdminHandler(writer, digest);
-      const call = (authorization: string | undefined) =>
-        admin.pipe(
-          Effect.provideService(
-            HttpServerRequest.HttpServerRequest,
-            HttpServerRequest.fromWeb(
-              new Request('http://127.0.0.1/admin/shares/docs/retry', {
-                headers: authorization === undefined ? {} : {authorization},
-                method: 'POST',
-              }),
+      expect(digest).toBe(sha256HexSync(token));
+      const admin = makeTeamMemoryAdminHandler(writer, digest, 8081);
+      const route = '/admin/shares/docs/retry';
+      const signed = (nonce: string, overrides: {readonly port?: number; readonly timestamp?: number} = {}) =>
+        Effect.map(Clock.currentTimeMillis, now => {
+          const timestamp = overrides.timestamp ?? now;
+          return {
+            [TEAM_MEMORY_ADMIN_NONCE_HEADER]: nonce,
+            [TEAM_MEMORY_ADMIN_SIGNATURE_HEADER]: teamMemoryAdminSignature(digest, {
+              method: 'POST',
+              nonce,
+              path: route,
+              port: overrides.port ?? 8081,
+              timestamp,
+            }),
+            [TEAM_MEMORY_ADMIN_TIMESTAMP_HEADER]: String(timestamp),
+          };
+        });
+      const call = (headers: Readonly<Record<string, string>>) =>
+        Effect.map(
+          admin.pipe(
+            Effect.provideService(
+              HttpServerRequest.HttpServerRequest,
+              HttpServerRequest.fromWeb(new Request(`http://127.0.0.1${route}`, {headers, method: 'POST'})),
             ),
           ),
+          response => response.status,
         );
-      expect((yield* call(undefined)).status).toBe(401);
-      expect((yield* call('Bearer wrong-token')).status).toBe(401);
-      expect((yield* call(`Bearer ${token}`)).status).toBe(200);
+      const nonce = (digit: string) => EffectString.repeat(32)(digit);
+      expect(yield* call({})).toBe(401);
+      expect(yield* call({authorization: `Bearer ${token}`})).toBe(401);
+      // A relay on another port, a stale timestamp and a wrong key do not verify.
+      expect(yield* call(yield* signed(nonce('1'), {port: 9999}))).toBe(401);
+      expect(yield* call(yield* signed(nonce('2'), {timestamp: (yield* Clock.currentTimeMillis) - 61_000}))).toBe(401);
+      expect(
+        yield* call({...(yield* signed(nonce('3'))), [TEAM_MEMORY_ADMIN_SIGNATURE_HEADER]: sha256HexSync('forged')}),
+      ).toBe(401);
+      const good = yield* signed(nonce('4'));
+      expect(yield* call(good)).toBe(200);
+      // The same nonce is accepted once.
+      expect(yield* call(good)).toBe(401);
       yield* settle;
       expect(git.pushes()).toBe(2);
       expect(yield* docs(writer)).toMatchObject({share: 'docs', state: 'healthy', unpushedCommits: 0});

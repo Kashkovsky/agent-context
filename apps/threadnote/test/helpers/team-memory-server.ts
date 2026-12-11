@@ -1,4 +1,4 @@
-import {Array as EffectArray, Clock, Effect, FileSystem, Path, type Scope, String as EffectString} from 'effect';
+import {Array as EffectArray, Effect, FileSystem, Path, type Scope, String as EffectString} from 'effect';
 import * as HttpEffect from 'effect/http/HttpEffect';
 import type * as HttpServerRequest from 'effect/http/HttpServerRequest';
 import type {EffectMcpServerAdapter} from '@threadnote/threadnote/effect/ai/mcp';
@@ -152,9 +152,12 @@ export interface ScriptedGitCall {
   readonly args: readonly string[];
 }
 
+/** A full object name for scripted commit `index`. */
+export const scriptedSha = (index: number) => EffectString.padStart(40, '0')(index.toString(16));
+
 /**
  * A scripted share Git runner. `push` answers each push; every other command gets a plausible success: branch
- * `main`, nothing ahead of the remote, and a clean fetch and rebase.
+ * `main`, the commits since the last good push ahead of the remote, and a clean fetch and rebase.
  */
 export function makeScriptedShareGit(
   push: (worktree: string, attempt: number) => Effect.Effect<CommandResult>,
@@ -186,16 +189,10 @@ export function makeScriptedShareGit(
             }),
           );
         }
-        if (args[0] === 'log')
-          return Effect.map(Clock.currentTimeMillis, now => {
-            let output = '';
-            for (let index = 0; index < unpushed; index += 1) output += `${Math.floor(now / 1000)}\n`;
-            return gitResult(output);
-          });
         if (command === 'rev-parse --abbrev-ref HEAD') return Effect.succeed(gitResult('main\n'));
-        if (command === 'rev-parse HEAD') return Effect.succeed(gitResult(`head-${commits.length}\n`));
-        if (args[0] === 'rev-list') return Effect.succeed(gitResult(`${commits.length}\n`));
-        if (args[0] === 'merge-base') return Effect.succeed(gitResult('base\n'));
+        if (command === 'rev-parse HEAD') return Effect.succeed(gitResult(`${scriptedSha(commits.length)}\n`));
+        if (args[0] === 'rev-list') return Effect.succeed(gitResult(`${unpushed}\n`));
+        if (args[0] === 'merge-base') return Effect.succeed(gitResult(`${scriptedSha(0)}\n`));
         return Effect.succeed(gitResult());
       }),
   };

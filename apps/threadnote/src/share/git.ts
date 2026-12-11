@@ -1,5 +1,5 @@
 import {Array as EffectArray} from 'effect';
-import {Console, Context, Effect, FileSystem, Option, Path} from 'effect';
+import {Console, Context, Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {syncDirectoryBestEffort, syncWritableFile} from '@threadnote/platform/file/durability';
 
 import {CommandExecutor} from '@threadnote/platform/command';
@@ -468,6 +468,10 @@ export const publishShareGitChangeVerified = Effect.fn('share.publishShareGitCha
   return {...receipt, remoteCommit: published.remoteCommit, verified: true} satisfies ShareGitPublicationReceipt;
 });
 
+/** True for the failure of a shared write that refused to replace a worktree file that differs from the store. */
+export const isSharedWorktreeDiverged = (error: unknown) =>
+  Schema.is(ShareOperationError)(error) && error.reason === 'worktree-diverged';
+
 /**
  * True in the team memory writer: a shared worktree file is fsynced before its rename, and its directory after, so
  * the file that Git commits after a crash is never empty or torn. Laptop writes keep the default.
@@ -592,6 +596,7 @@ export function assertSharedWorktreeFileReady(
       if (options.allowCleanTrackedReplacement !== true || (!tracked && !dirty)) return;
       return yield* ShareOperationError.make({
         message: `Refusing to overwrite changed shared worktree file: ${safeRelativePath}. Sync or resolve the worktree conflict first.`,
+        reason: 'worktree-diverged',
       });
     }
     if (Option.isSome(yield* fs.readLink(targetPath).pipe(Effect.option))) {
@@ -623,6 +628,7 @@ export function assertSharedWorktreeFileReady(
       }
       return yield* ShareOperationError.make({
         message: `Refusing to overwrite changed shared worktree file: ${safeRelativePath}. Sync or resolve the worktree conflict first.`,
+        reason: 'worktree-diverged',
       });
     }
     if (expectedContent !== undefined && contentEquivalent(currentContent, expectedContent)) return;
@@ -631,6 +637,7 @@ export function assertSharedWorktreeFileReady(
     }
     return yield* ShareOperationError.make({
       message: `Refusing to overwrite changed shared worktree file: ${safeRelativePath}. Sync or resolve the worktree conflict first.`,
+      reason: 'worktree-diverged',
     });
   });
 }

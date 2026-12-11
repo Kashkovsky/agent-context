@@ -28,8 +28,8 @@ const WriteRecord = Schema.Struct({
   committed: Schema.Boolean,
   /**
    * The content key that lets a retry of the same content find this record. It has one meaning per kind: for a
-   * durable write, the SHA-256 of the canonical memory document content that Git committed (see
-   * `teamMemoryContentDigest`); for a handoff, the caller `contentHash` of the stored handoff. The two are never
+   * durable write, the versioned SHA-256 of the canonical memory document content that Git committed (see
+   * `teamMemoryContentDigest`; an older record without the version never proves a local write); for a handoff, the caller `contentHash` of the stored handoff. The two are never
    * compared with each other.
    */
   digest: Schema.optionalKey(Schema.String),
@@ -48,7 +48,14 @@ const ConflictRecord = Schema.Struct({
   sequences: Schema.Array(Schema.Int),
   at: Schema.Finite,
 });
-const JournalLine = Schema.Union([WriteRecord, PushedRecord, ConflictRecord]);
+/** The operator resolved the conflicts of these writes; they leave the conflict set and settle. */
+const ResolvedRecord = Schema.Struct({
+  type: Schema.Literal('resolved'),
+  share: Schema.String,
+  sequences: Schema.Array(Schema.Int),
+  at: Schema.Finite,
+});
+const JournalLine = Schema.Union([WriteRecord, PushedRecord, ConflictRecord, ResolvedRecord]);
 const decodeLine = Schema.decodeUnknownOption(Schema.fromJsonString(JournalLine));
 
 export type TeamMemoryWriteRecord = typeof WriteRecord.Type;
@@ -103,6 +110,8 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
   /** The committed writes of each share that the remote does not have yet, in sequence order. */
   const unpushed = new Map<string, Map<number, TeamMemoryWriteRecord>>();
   const conflicts = new Set<number>();
+  /** Conflict writes that the operator resolved: their status is `settled`, never `pushed`. */
+  const resolvedConflicts = new Set<number>();
   const pushedThrough = new Map<string, number>();
   const lastByShare = new Map<string, number>();
   let sequence = 0;
@@ -139,7 +148,14 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
         shareUnpushed!.delete(pushedSequence);
         release(record);
       }
-    } else
+    } else if (line.type === 'resolved')
+      for (const resolved of line.sequences) {
+        const record = retained.get(resolved);
+        if (!conflicts.delete(resolved)) continue;
+        resolvedConflicts.add(resolved);
+        if (record !== undefined) release(record);
+      }
+    else
       for (const conflicted of line.sequences) {
         const record = retained.get(conflicted);
         if (record === undefined) continue;
@@ -221,16 +237,30 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
           }),
         ).pipe(Effect.provideContext(services));
 
+  const markResolved = (share: string, sequences: readonly number[]) =>
+    sequences.length === 0
+      ? Effect.void
+      : Semaphore.withPermits(
+          lock,
+          1,
+        )(
+          Effect.gen(function* () {
+            yield* writeLine({type: 'resolved', share, sequences: [...sequences], at: yield* Clock.currentTimeMillis});
+          }),
+        ).pipe(Effect.provideContext(services));
+
   const isPushed = (record: TeamMemoryWriteRecord) =>
     record.committed &&
     record.share !== undefined &&
     !conflicts.has(record.sequence) &&
+    !resolvedConflicts.has(record.sequence) &&
     record.sequence <= (pushedThrough.get(record.share) ?? 0);
 
   return {
     append,
     markConflict,
     markPushed,
+    markResolved,
     file,
     isPushed,
     /** The last write record of a URI, for the sequence of an unchanged retry or a conflict. */
@@ -239,7 +269,7 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
     lastSequence: (share?: string) => (share === undefined ? sequence : (lastByShare.get(share) ?? 0)),
     operation: (operationSequence: number): TeamMemoryJournalOperation | undefined => {
       const record = retained.get(operationSequence);
-      if (record !== undefined)
+      if (record !== undefined && !resolvedConflicts.has(operationSequence))
         return {_tag: 'known', conflict: conflicts.has(record.sequence), pushed: isPushed(record), record};
       return operationSequence <= sequence ? {_tag: 'settled'} : undefined;
     },

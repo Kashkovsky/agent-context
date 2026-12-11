@@ -1,6 +1,8 @@
 import {it as effectIt} from '@effect/vitest';
 import {Duration, Effect, FileSystem, Path, Predicate, Schema, String as EffectString} from 'effect';
 import {describe, expect} from 'vitest';
+import {memoryRecordCallerContentHash} from '@threadnote/memory/content-hash';
+import {parseMemoryDocument} from '@threadnote/memory/document';
 import {CommandExecutor, isGitExecutable} from '@threadnote/platform/command';
 import {loadRecallIndexData} from '@threadnote/recall/index';
 import {EffectMcpServerRegistry} from '@threadnote/threadnote/effect/ai/mcp';
@@ -101,10 +103,10 @@ const countingGit = Effect.gen(function* () {
         counter.failCommits -= 1;
         return Effect.fail(WriterStopped.make({message: 'The writer stopped before the commit.'}));
       }),
-    run: (worktree, args) =>
+    run: (worktree, args, input) =>
       Effect.suspend(() => {
         if (args[0] === 'push') counter.pushes += 1;
-        return base.run(worktree, args);
+        return base.run(worktree, args, input);
       }),
   };
   return {counter, runner};
@@ -448,6 +450,15 @@ describe('team memory writer over a local bare Git remote', () => {
         expect(yield* git(fixture.bare, 'show', 'main:durable/projects/demo/runbook.md')).toContain(
           'Page the on-call engineer first.',
         );
+
+        // The operator resolves the conflict: it leaves the open listing and the journal conflict set.
+        const conflictId = String(listed?.conflicts[0]?.id);
+        expect(yield* writer.resolveShareConflict(SHARE, conflictId)).toMatchObject({id: conflictId, share: SHARE});
+        expect(yield* writer.shareConflicts(SHARE)).toMatchObject({conflicts: [], total: 0});
+        expect(yield* writer.resolveShareConflict(SHARE, conflictId)).toBeUndefined();
+        expect(yield* tool('memory_write_status', {operationId})).toMatchObject({
+          structuredContent: {state: 'settled'},
+        });
       }).pipe(provideTestLayer(ApplicationLayer)),
     180_000,
   );
@@ -597,6 +608,70 @@ describe('team memory writer over a local bare Git remote', () => {
   );
 
   effectIt.live(
+    'a laptop change to a memory the server never journaled reaches the store, and a stale same-content write never reverts it',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* makeWriterHome();
+        const remoteBefore = yield* remoteCommits(fixture.bare);
+        const oldText = 'The cache evicts entries after ten minutes.';
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const {tool, writer} = yield* startWriter(fixture, {batchWindowMilliseconds: 600_000});
+            yield* tool('remember_context', remember('cache', oldText));
+            yield* writer.retryShare(SHARE);
+            yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 1, 'the first push');
+          }),
+        );
+        // The server has no journal record of the memory, for example after a journal loss.
+        yield* fs.remove(`${fixture.home}/threadnote/team-memory/write-journal.jsonl`);
+        const oldStore = yield* fs.readFileString(storeFileOf(fixture));
+        const {tool, writer} = yield* startWriter(fixture, {batchWindowMilliseconds: 600_000});
+        yield* pushLaptopEdit(fixture, 'after ten minutes', 'after an hour');
+        // Another write makes the writer push, rebase cleanly on the laptop change, and push again.
+        const next = yield* tool('remember_context', remember('runbook', 'Page the on-call engineer first.'));
+        yield* writer.retryShare(SHARE);
+        yield* eventually(
+          tool('memory_write_status', {operationId: String(structured(next).operationId)}),
+          result => structured(result).state === 'pushed',
+          'the push after the rebase',
+        );
+        // Store follows Git after the rebase.
+        yield* eventually(
+          fs.readFileString(storeFileOf(fixture)),
+          content => EffectString.includes('after an hour')(content),
+          'the laptop version in the store',
+        );
+        // A store copy that did not follow Git, and a client that resends it unchanged.
+        yield* fs.writeFileString(storeFileOf(fixture), oldStore);
+        const commits = yield* worktreeCommits(fixture.worktree);
+        const stale = yield* tool('remember_context', remember('cache', oldText));
+        const cacheUri = EffectString.replace('runbook', 'cache')(String(structured(next).memoryUri));
+        const laptopRecord = parseMemoryDocument(
+          cacheUri,
+          yield* git(fixture.bare, 'show', 'main:durable/projects/demo/cache.md'),
+        );
+        expect(stale).toMatchObject({
+          isError: true,
+          structuredContent: {
+            contentHash: laptopRecord === undefined ? 'unparsed' : memoryRecordCallerContentHash(laptopRecord),
+            failureCode: 'memory-conflict',
+          },
+        });
+        yield* eventually(
+          tool('read_context', {uri: cacheUri}),
+          result => EffectString.includes('after an hour')(JSON.stringify(result)),
+          'the laptop version in the server read',
+        );
+        expect(yield* worktreeCommits(fixture.worktree)).toBe(commits);
+        yield* writer.retryShare(SHARE);
+        expect(yield* git(fixture.bare, 'show', 'main:durable/projects/demo/cache.md')).toContain('after an hour');
+        expect(yield* fs.readFileString(storeFileOf(fixture))).toContain('after an hour');
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
+
+  effectIt.live(
     'on start, only an owned memory file that parses and matches the store is committed; the rest is reported',
     () =>
       Effect.gen(function* () {
@@ -608,9 +683,11 @@ describe('team memory writer over a local bare Git remote', () => {
         yield* fs.writeFileString(`${fixture.worktree}/notes.md`, 'Operator notes.\n');
         const {writer} = yield* startWriter(fixture);
         expect((yield* writer.shareStatuses)[0]).toMatchObject({
+          operatorHint: expect.stringContaining(`threadnote serve admin retry-share ${SHARE}`),
           reason: 'unresolved-files',
           state: 'degraded',
           unresolvedFiles: ['durable/projects/demo/stray.md'],
+          unresolvedFilesTotal: 1,
         });
         expect(yield* worktreeCommits(fixture.worktree)).toBe(commits);
       }).pipe(provideTestLayer(ApplicationLayer)),

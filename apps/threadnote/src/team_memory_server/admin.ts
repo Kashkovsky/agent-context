@@ -1,4 +1,4 @@
-import {Array as EffectArray, Effect, FileSystem, Option, Path, Schema, String as EffectString} from 'effect';
+import {Array as EffectArray, Clock, Effect, FileSystem, Option, Path, Schema, String as EffectString} from 'effect';
 import * as FetchHttpClient from 'effect/http/FetchHttpClient';
 import * as HttpClient from 'effect/http/HttpClient';
 import * as HttpClientRequest from 'effect/http/HttpClientRequest';
@@ -22,10 +22,17 @@ export const TEAM_MEMORY_ADMIN_TOKEN_PATH = ['threadnote', 'team-memory', 'admin
 export const TEAM_MEMORY_ADMIN_PORT_PATH = ['threadnote', 'team-memory', 'admin.port'] as const;
 
 const ADMIN_SHARE_ROUTE =
-  /^\/admin\/shares\/(?<share>[a-z0-9][a-z0-9._-]*)\/(?<action>retry|conflicts)(?:\/(?<conflict>tc-[0-9a-f]{24}))?$/u;
-/** The unauthenticated identity route: it proves that the listener holds this run's token before the CLI sends it. */
-const ADMIN_IDENTITY_ROUTE = '/admin/identity';
+  /^\/admin\/shares\/(?<share>[a-z0-9][a-z0-9._-]*)\/(?<action>retry|conflicts)(?:\/(?<conflict>tc-[0-9a-f]{24})(?<resolve>\/resolve)?)?$/u;
 const NONCE = /^[0-9a-f]{32}$/u;
+const TIMESTAMP = /^\d{1,15}$/u;
+/** The signed admin request headers. The token itself never leaves the data home. */
+export const TEAM_MEMORY_ADMIN_NONCE_HEADER = 'x-threadnote-admin-nonce';
+export const TEAM_MEMORY_ADMIN_TIMESTAMP_HEADER = 'x-threadnote-admin-timestamp';
+export const TEAM_MEMORY_ADMIN_SIGNATURE_HEADER = 'x-threadnote-admin-signature';
+/** A signed request is accepted this long before or after its timestamp. */
+const ADMIN_REQUEST_WINDOW_MILLISECONDS = 60_000;
+/** The most nonces that the replay set keeps; a full set refuses new requests until old nonces expire. */
+const MAX_ADMIN_NONCES = 4096;
 const RETRY_FAILURE_CAUSES: readonly TeamMemoryRetryFailureCause[] = ['git-unavailable', 'journal-unavailable'];
 
 export class TeamMemoryAdminError extends Schema.TaggedError<TeamMemoryAdminError, {readonly brand: unique symbol}>()(
@@ -37,10 +44,25 @@ export interface TeamMemoryAdminTarget {
   readonly retryShare: (share: string) => Effect.Effect<TeamMemoryShareStatus | undefined, unknown>;
   readonly shareConflicts: (share: string) => Effect.Effect<TeamMemoryShareConflictList | undefined, unknown>;
   readonly shareConflict: (share: string, id: string) => Effect.Effect<TeamMemoryShareConflict | undefined, unknown>;
+  readonly resolveShareConflict: (share: string, id: string) => Effect.Effect<object | undefined, unknown>;
 }
 
-/** The identity proof of the admin listener for a nonce: an HMAC keyed by the digest of this run's token. */
-const identityProof = (tokenDigest: string, nonce: string) => hmacSha256Hex(tokenDigest, `threadnote-admin:${nonce}`);
+/**
+ * The signature of one admin request: an HMAC keyed by the SHA-256 digest of this run's token over the method, the
+ * path, the bound admin port, the timestamp in epoch milliseconds, and a random nonce. A relay on another port, a
+ * changed request, an old request or a replayed request does not verify.
+ */
+export const teamMemoryAdminSignature = (
+  tokenDigest: string,
+  request: {
+    readonly method: string;
+    readonly path: string;
+    readonly port: number;
+    readonly timestamp: number;
+    readonly nonce: string;
+  },
+) =>
+  hmacSha256Hex(tokenDigest, `${request.method}|${request.path}|${request.port}|${request.timestamp}|${request.nonce}`);
 
 const adminTokenPath = (path: Path.Path, agentContextHome: string) =>
   path.join(agentContextHome, ...TEAM_MEMORY_ADMIN_TOKEN_PATH);
@@ -88,34 +110,55 @@ export const readTeamMemoryAdminPort = Effect.fn('teamMemory.readAdminPort')(fun
 /**
  * The loopback admin routes of the writer. `POST /admin/shares/{id}/retry` is the operator retry of a share that is
  * `stuck` by a permanent error (D-STUCK-EXIT); a failure names a bounded `cause`. `GET /admin/shares/{id}/conflicts`
- * lists the newest rebase conflicts of a share without content, and `GET /admin/shares/{id}/conflicts/{conflict}`
- * shows one with both versions. Every share request needs the admin token from the data home, so only a process
- * with access to the writer volume, such as `threadnote serve admin` in the pod, can call it.
- * `GET /admin/identity?nonce=` needs no token: it proves that the listener holds this run's token, so the CLI never
- * sends the token to another process that took the port.
+ * lists the newest open rebase conflicts of a share without content, `GET /admin/shares/{id}/conflicts/{conflict}`
+ * shows one with both versions, and `POST .../{conflict}/resolve` marks it resolved. Every request is signed with
+ * the admin token from the data home and bound to the admin port (see `teamMemoryAdminSignature`), so only a
+ * process with access to the writer volume, such as `threadnote serve admin` in the pod, can call it, and the token
+ * is never sent.
  */
-export function makeTeamMemoryAdminHandler(target: TeamMemoryAdminTarget, tokenDigest: string) {
+export function makeTeamMemoryAdminHandler(target: TeamMemoryAdminTarget, tokenDigest: string, boundPort: number) {
+  /** Recent nonces and when they expire; a nonce is accepted once. */
+  const seen = new Map<string, number>();
+  const verify = (request: HttpServerRequest.HttpServerRequest, pathname: string, now: number) => {
+    for (const [nonce, expiresAt] of seen) if (expiresAt < now) seen.delete(nonce);
+    const nonce = request.headers[TEAM_MEMORY_ADMIN_NONCE_HEADER] ?? '';
+    const timestampText = request.headers[TEAM_MEMORY_ADMIN_TIMESTAMP_HEADER] ?? '';
+    const signature = request.headers[TEAM_MEMORY_ADMIN_SIGNATURE_HEADER] ?? '';
+    if (!NONCE.test(nonce) || !TIMESTAMP.test(timestampText)) return false;
+    const timestamp = Number(timestampText);
+    if (Math.abs(now - timestamp) > ADMIN_REQUEST_WINDOW_MILLISECONDS) return false;
+    const expected = teamMemoryAdminSignature(tokenDigest, {
+      method: request.method,
+      nonce,
+      path: pathname,
+      port: boundPort,
+      timestamp,
+    });
+    if (!constantTimeHexEqual(signature, expected)) return false;
+    if (seen.has(nonce) || seen.size >= MAX_ADMIN_NONCES) return false;
+    seen.set(nonce, timestamp + ADMIN_REQUEST_WINDOW_MILLISECONDS);
+    return true;
+  };
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    const [pathname = '', query = ''] = EffectString.split('?')(request.url);
-    if (pathname === ADMIN_IDENTITY_ROUTE) {
-      const nonce = new URLSearchParams(query).get('nonce') ?? '';
-      return NONCE.test(nonce)
-        ? HttpServerResponse.jsonUnsafe({proof: identityProof(tokenDigest, nonce)}, {status: 200})
-        : HttpServerResponse.jsonUnsafe({error: 'bad-nonce'}, {status: 400});
-    }
-    const authorization = request.headers.authorization ?? '';
-    const presented = EffectString.startsWith('Bearer ')(authorization)
-      ? EffectString.trim(EffectString.slice('Bearer '.length)(authorization))
-      : '';
-    if (presented.length === 0 || !constantTimeHexEqual(sha256HexSync(presented), tokenDigest))
+    const [pathname = ''] = EffectString.split('?')(request.url);
+    if (!verify(request, pathname, yield* Clock.currentTimeMillis))
       return HttpServerResponse.jsonUnsafe({error: 'unauthorized'}, {status: 401});
     const match = ADMIN_SHARE_ROUTE.exec(pathname);
     const share = match?.groups?.share;
     if (share === undefined) return HttpServerResponse.jsonUnsafe({error: 'not-found'}, {status: 404});
     if (match?.groups?.action === 'conflicts') {
-      if (request.method !== 'GET') return HttpServerResponse.jsonUnsafe({error: 'method-not-allowed'}, {status: 405});
       const id = match?.groups?.conflict;
+      if (match?.groups?.resolve !== undefined && id !== undefined) {
+        if (request.method !== 'POST')
+          return HttpServerResponse.jsonUnsafe({error: 'method-not-allowed'}, {status: 405});
+        const resolved = yield* Effect.result(target.resolveShareConflict(share, id));
+        if (resolved._tag === 'Failure') return HttpServerResponse.jsonUnsafe({error: 'resolve-failed'}, {status: 500});
+        return resolved.success === undefined
+          ? HttpServerResponse.jsonUnsafe({error: 'unknown-conflict'}, {status: 404})
+          : HttpServerResponse.jsonUnsafe(resolved.success, {status: 200});
+      }
+      if (request.method !== 'GET') return HttpServerResponse.jsonUnsafe({error: 'method-not-allowed'}, {status: 405});
       if (id !== undefined) {
         const shown = yield* Effect.result(target.shareConflict(share, id));
         if (shown._tag === 'Failure') return HttpServerResponse.jsonUnsafe({error: 'conflicts-failed'}, {status: 500});
@@ -127,7 +170,14 @@ export function makeTeamMemoryAdminHandler(target: TeamMemoryAdminTarget, tokenD
       if (listed._tag === 'Failure') return HttpServerResponse.jsonUnsafe({error: 'conflicts-failed'}, {status: 500});
       return listed.success === undefined
         ? HttpServerResponse.jsonUnsafe({error: 'unknown-share'}, {status: 404})
-        : HttpServerResponse.jsonUnsafe({...listed.success, share}, {status: 200});
+        : HttpServerResponse.jsonUnsafe(
+            {
+              ...listed.success,
+              share,
+              hint: `Show one conflict: threadnote serve admin conflicts ${share} --id <id>. Mark it resolved: threadnote serve admin resolve-conflict ${share} --id <id>.`,
+            },
+            {status: 200},
+          );
     }
     if (match?.groups?.conflict !== undefined)
       return HttpServerResponse.jsonUnsafe({error: 'not-found'}, {status: 404});
@@ -148,7 +198,7 @@ export function makeTeamMemoryAdminHandler(target: TeamMemoryAdminTarget, tokenD
   });
 }
 
-/** Calls one admin route of the writer in this pod with the admin token from the data home. */
+/** Calls one admin route of the writer in this pod, signed with the admin token from the data home. */
 const requestTeamMemoryAdmin = Effect.fn('teamMemory.requestAdmin')(function* (
   agentContextHome: string,
   method: 'GET' | 'POST',
@@ -180,25 +230,21 @@ const requestTeamMemoryAdmin = Effect.fn('teamMemory.requestAdmin')(function* (
         }),
       ),
     );
-  // The listener must prove that it holds this run's token before the token is sent.
   const nonce = EffectString.replaceAll('-', '')(randomUuidV4());
-  const identity = yield* send(HttpClientRequest.get(`http://${origin}${ADMIN_IDENTITY_ROUTE}?nonce=${nonce}`));
-  const proof = yield* identity.json.pipe(Effect.orElseSucceed(() => undefined));
-  if (
-    identity.status !== 200 ||
-    typeof proof !== 'object' ||
-    proof === null ||
-    !('proof' in proof) ||
-    typeof proof.proof !== 'string' ||
-    !constantTimeHexEqual(proof.proof, identityProof(sha256HexSync(token), nonce))
-  )
-    return yield* TeamMemoryAdminError.make({
-      message: `The listener on ${origin} is not this writer run: it could not prove the admin token. The token was not sent. Check the writer, or pass --admin-port.`,
-    });
+  const timestamp = yield* Clock.currentTimeMillis;
+  const signature = teamMemoryAdminSignature(sha256HexSync(token), {
+    method,
+    nonce,
+    path: route,
+    port: target,
+    timestamp,
+  });
   const url = `http://${origin}${route}`;
   const response = yield* send(
     (method === 'GET' ? HttpClientRequest.get(url) : HttpClientRequest.post(url)).pipe(
-      HttpClientRequest.setHeader('authorization', `Bearer ${token}`),
+      HttpClientRequest.setHeader(TEAM_MEMORY_ADMIN_NONCE_HEADER, nonce),
+      HttpClientRequest.setHeader(TEAM_MEMORY_ADMIN_TIMESTAMP_HEADER, String(timestamp)),
+      HttpClientRequest.setHeader(TEAM_MEMORY_ADMIN_SIGNATURE_HEADER, signature),
     ),
   );
   const body = yield* response.text.pipe(Effect.orElseSucceed(() => ''));
@@ -239,6 +285,22 @@ export const requestTeamMemoryShareConflicts = (
     agentContextHome,
     'GET',
     `/admin/shares/${encodeURIComponent(share)}/conflicts${conflict === undefined ? '' : `/${encodeURIComponent(conflict)}`}`,
+    port,
+    defaultPort,
+  );
+
+/** `threadnote serve admin resolve-conflict <id> --id <conflict>`: marks one conflict of a share resolved. */
+export const requestTeamMemoryConflictResolve = (
+  agentContextHome: string,
+  share: string,
+  conflict: string,
+  port: number | undefined,
+  defaultPort: number,
+) =>
+  requestTeamMemoryAdmin(
+    agentContextHome,
+    'POST',
+    `/admin/shares/${encodeURIComponent(share)}/conflicts/${encodeURIComponent(conflict)}/resolve`,
     port,
     defaultPort,
   );
