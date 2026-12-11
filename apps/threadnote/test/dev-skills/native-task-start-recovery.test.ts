@@ -252,7 +252,7 @@ describe('native task start recovery', () => {
       // A superseded process must not move the shared target to its own bundle.
       const superseded = yield* admit(supersededRoot);
       expect(superseded).toMatchObject({
-        failure: {code: 'needs-resources', message: expect.stringContaining('Restart the agent host')},
+        failure: {code: 'runtime-superseded', message: expect.stringContaining('threadnote workflow-automation')},
       });
       const skillRoot = (yield* statusDevSkills(config, {agent: 'codex'}).pipe(
         Effect.provideService(SystemInfo, executing(activeRoot)),
@@ -263,6 +263,8 @@ describe('native task start recovery', () => {
       // A user edit is never overwritten: the start still refuses.
       yield* f.fs.writeFileString(edited, original + '\nLocal note.\n');
       expect(yield* admit(activeRoot)).toMatchObject({failure: {code: 'needs-resources'}});
+      // The CLI cannot refresh an edited target either, so the stale runtime is not named as the cause.
+      expect(yield* admit(supersededRoot)).toMatchObject({failure: {code: 'needs-resources'}});
       expect(yield* f.fs.readFileString(edited)).toBe(original + '\nLocal note.\n');
       yield* f.fs.writeFileString(edited, original);
       const refreshed = yield* admit(activeRoot);
