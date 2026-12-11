@@ -94,7 +94,7 @@ describe('application indexer reclamation policy', () => {
       ),
   );
 
-  effectIt.effect('publishes a sparse dirty overlay before it drains retired payload', () =>
+  effectIt.effect('publishes a sparse dirty overlay after one bounded cleanup page', () =>
     withFixture(fixture =>
       Effect.gen(function* () {
         yield* fixture.indexer.index(fixture.options);
@@ -102,9 +102,8 @@ describe('application indexer reclamation policy', () => {
         yield* fixture.changeSource('sparseDirty');
         const overlay = yield* fixture.indexer.index(fixture.options);
         expect(overlay.materialization?.mode).toBe('incremental-overlay');
-        expect(EffectArray.map(fixture.events, event => event.type)).toEqual(['cleanup', 'incremental', 'cleanup']);
+        expect(EffectArray.map(fixture.events, event => event.type)).toEqual(['cleanup', 'incremental']);
         expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'deferred'}});
-        expect(fixture.events[2]).toMatchObject({cleanup: {mode: 'required'}});
       }),
     ),
   );

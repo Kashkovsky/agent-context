@@ -1047,13 +1047,14 @@ describe('Threadnote MCP toolsets', () => {
             !EffectArray.some(writerTools, writer => writer.name === tool.name),
         );
         // Preserve the P1 budgets for the catalog without the later workflow-task additions. The NAV04 navigate mode
-        // and its continuation argument add about 190 bytes to context_brief.
-        expect(Buffer.byteLength(JSON.stringify(priorCore))).toBeLessThanOrEqual(37_000);
+        // and its continuation argument add about 190 bytes to context_brief. The context_health responseFormat
+        // argument (#1378) adds about 160 bytes to this and the two larger catalogs below.
+        expect(Buffer.byteLength(JSON.stringify(priorCore))).toBeLessThanOrEqual(37_200);
         expect(status).toBeDefined();
         expect(Buffer.byteLength(JSON.stringify(status))).toBeLessThanOrEqual(500);
-        expect(Buffer.byteLength(JSON.stringify(withoutWorkflowTaskTools))).toBeLessThanOrEqual(37_500);
+        expect(Buffer.byteLength(JSON.stringify(withoutWorkflowTaskTools))).toBeLessThanOrEqual(37_700);
         // The remember_context project description (handoff default from callerCwd) adds 64 bytes: 38,100 -> 38,200.
-        expect(Buffer.byteLength(JSON.stringify(withoutMutatingWorkflowTaskTools))).toBeLessThanOrEqual(38_200);
+        expect(Buffer.byteLength(JSON.stringify(withoutMutatingWorkflowTaskTools))).toBeLessThanOrEqual(38_500);
         const semanticDescriptorBudgets = [
           ['semantic_capabilities', 512],
           // The typed request schema (#1350) lists every field and bound; the handler still decodes it.
@@ -1140,7 +1141,8 @@ describe('Threadnote MCP toolsets', () => {
         // Merged wording drift reached 73,540 baseline and 78,080 whole-catalog bytes, and workflow_task_start now
         // names where installationTarget values come from (+14 bytes): 73,500 -> 73,600 and 77,900 -> 78,200.
         // The remember_context project description adds 64 bytes: 73,600 -> 73,700 and 78,200 -> 78,300.
-        expect(baselineCatalogBytes).toBeLessThanOrEqual(73_700);
+        // The context_health responseFormat argument (#1378) adds about 170 bytes: 73,700 -> 73,900.
+        expect(baselineCatalogBytes).toBeLessThanOrEqual(73_900);
         const snapshotBytes = Buffer.byteLength(JSON.stringify(workflowTaskSnapshot));
         const sameLabelBranchBytes = snapshotBytes - Buffer.byteLength(JSON.stringify(baselineSnapshot));
         expect(sameLabelBranchBytes).toBeGreaterThan(0);
@@ -1148,15 +1150,15 @@ describe('Threadnote MCP toolsets', () => {
         // The unchanged 2,500-byte full snapshot guard above bounds this exact delta, including its comma.
         // Each added semantic descriptor contributes one comma to the nonempty compact JSON array.
         const composedCatalogLimit =
-          73_700 +
+          73_900 +
           sameLabelBranchBytes +
           EffectArray.reduce(semanticDescriptorBudgets, 0, (total, [, maximum]) => total + maximum) +
           semanticDescriptorBudgets.length;
         const fullCatalogBytes = Buffer.byteLength(JSON.stringify(tools.tools));
         expect(fullCatalogBytes).toBeLessThanOrEqual(composedCatalogLimit);
         // Published D57 already includes this branch and retains the stronger whole-catalog bound. The typed
-        // semantic_query request (#1350) adds about 900 bytes: 78,300 -> 79,300.
-        expect(fullCatalogBytes).toBeLessThanOrEqual(79_300);
+        // semantic_query request (#1350) adds about 900 bytes, and context_health responseFormat (#1378) about 170.
+        expect(fullCatalogBytes).toBeLessThanOrEqual(79_500);
         process.stdout.write(
           `MCP_CATALOG_COMPOSITION ${JSON.stringify({baselineCatalogBytes, sameLabelBranchBytes, snapshotBytes, composedCatalogLimit, fullCatalogBytes})}\n`,
         );
