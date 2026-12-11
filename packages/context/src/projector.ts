@@ -1546,7 +1546,8 @@ function requiredAgentGraphEvidenceItems(
   }
   const directContract = EffectArray.filter(
     [...logical.graph.contracts],
-    contract => contract.sourceRef === primaryCard.ref || contract.targetRef === primaryCard.ref,
+    contract =>
+      contract.targetRef === primaryCard.ref || (logical.mode === 'trace' && contract.sourceRef === primaryCard.ref),
   ).sort((left, right) => left.rank - right.rank || compareText(left.id, right.id))[0];
   const contractItem =
     directContract === undefined
@@ -1776,7 +1777,8 @@ function relationshipBundleItems(
   const primaryMemory = primaryRelationshipMemoryItem(logical, items, excludedKeys);
   const incidentContract = EffectArray.filter(
     [...logical.graph.contracts],
-    contract => contract.sourceRef === recovery.ref || contract.targetRef === recovery.ref,
+    contract =>
+      contract.targetRef === recovery.ref || (logical.mode === 'trace' && contract.sourceRef === recovery.ref),
   ).sort((left, right) => left.rank - right.rank || compareText(left.id, right.id))[0];
   const contractItem =
     incidentContract === undefined

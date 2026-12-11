@@ -381,11 +381,22 @@ function projectAgentAnswer(
     );
   }
   if (brief.mode === 'trace' || brief.mode === 'impact') {
-    const contract = brief.graph.contracts[0];
+    // Impact asks what breaks when the impacted card changes: only an incoming dependent answers it.
+    const impactedRef = [...brief.graph.cards].sort((left, right) => left.rank - right.rank)[0]?.ref;
+    const contract =
+      brief.mode === 'impact'
+        ? EffectOption.getOrUndefined(
+            EffectArray.findFirst(brief.graph.contracts, candidate => candidate.targetRef === impactedRef),
+          )
+        : brief.graph.contracts[0];
     if (contract === undefined) {
       return contextBriefAnswerWithSourceReadSignal(
         brief,
-        projectMissingAgentAnswer(brief, 'No direct relationship retained', cards[0]),
+        projectMissingAgentAnswer(
+          brief,
+          brief.mode === 'impact' ? 'No incoming dependent retained' : 'No direct relationship retained',
+          cards[0],
+        ),
       );
     }
     const label =
