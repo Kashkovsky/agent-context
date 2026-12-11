@@ -31,12 +31,14 @@ export const planCodeGraphBuildStorage = Effect.fn('codeGraph.planBuildStorage')
   databasePath: string,
   onProgress?: (progress: CodeGraphProgress) => Effect.Effect<void, unknown>,
   current: CodeGraphProgress = {phase: 'registering'},
+  /** The build's fresh-capacity probe; defaults to the system free-space reading. */
+  observe?: (directory: string) => Effect.Effect<number | undefined, unknown>,
 ) {
   const system = yield* SystemInfo;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const available = (directory: string) =>
-    system.availableDiskBytes(directory).pipe(Effect.orElseSucceed(() => undefined));
+    (observe ?? system.availableDiskBytes)(directory).pipe(Effect.orElseSucceed(() => undefined));
   const fileBytes = (file: string) =>
     fs.stat(file).pipe(
       Effect.map(info => Number(info.size)),

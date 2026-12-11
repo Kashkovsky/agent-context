@@ -5814,6 +5814,8 @@ describe('native code graph lifecycle', () => {
       expect(EffectRecord.fromEntries(probes)).toEqual({
         'cache code graph file facts': probesPerObservation,
         'cache materialized code graph file shards': probesPerObservation * 4,
+        // The storage preflight reads the graph database and temporary-files volumes once each.
+        'plan code graph build storage': 2,
         'stage persistent code graph facts': probesPerObservation * 3,
         'stage persistent code graph inventory': probesPerObservation,
         'stage persistent code graph workspace': probesPerObservation,
@@ -6072,6 +6074,8 @@ describe('native code graph lifecycle', () => {
       expect(EffectRecord.fromEntries(probes)).toEqual({
         'cache code graph file facts': probesPerObservation,
         'cache materialized code graph file shards': probesPerObservation * 4,
+        // The storage preflight reads the graph database and temporary-files volumes once each.
+        'plan code graph build storage': 2,
         'stage persistent code graph facts': probesPerObservation * 2,
         'stage persistent code graph inventory': probesPerObservation,
         'stage persistent code graph workspace': probesPerObservation,

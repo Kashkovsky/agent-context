@@ -119,8 +119,9 @@ effectIt.layer(layer)('command session', it => {
       const session = yield* open();
       const {pid} = JSON.parse(yield* session.request(text('last'), bounds));
       while (session.usable()) yield* Effect.sleep(10);
-      expect(system.isProcessRunning(pid)).toBe(false);
+      // The session retires when the child's output ends, which can precede its exit; close verifies the exit.
       yield* session.close;
+      expect(system.isProcessRunning(pid)).toBe(false);
       const chatty = yield* open({UNREQUESTED: '1'});
       // The unrequested line alone makes the session unusable, so a caller replaces it before its next request.
       while (chatty.usable()) yield* Effect.sleep(10);
