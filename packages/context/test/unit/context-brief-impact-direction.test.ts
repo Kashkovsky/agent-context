@@ -1,7 +1,8 @@
 import {describe, expect, it} from '@effect/vitest';
-import {Effect} from 'effect';
+import {Array as EffectArray, Effect} from 'effect';
 import * as EffectString from 'effect/String';
 import {compileContextBriefWith} from '../../src/compiler.js';
+import {worksetImpactContracts} from '../../src/graph/evidence.js';
 import {projectContextBriefAgentView} from '../../src/projector.js';
 import type {ContextBriefGraphEvidenceV1} from '../../src/types.js';
 
@@ -32,6 +33,29 @@ describe('context brief impact direction', () => {
       );
     }),
   );
+
+  it('workset impact keeps only contracts into the rank-first card; trace keeps all', () => {
+    const contract = (id: string, sourceRef: string, targetRef: string) => ({
+      authority: 'authoritative' as const,
+      evidence: {line: 76, path: 'src/Validator.java', repositoryKey: 'owner/repo'},
+      id,
+      provenance: 'resolved' as const,
+      rank: 0,
+      relation: 'calls' as const,
+      sourceRef,
+      targetRef,
+    });
+    const target = `cgs_${EffectString.repeat(32)('a')}`;
+    const other = `cgs_${EffectString.repeat(32)('e')}`;
+    const evidence = {
+      ...graphEvidence(),
+      contracts: [contract('outgoing', target, other), contract('incoming', other, target)],
+    };
+    expect(EffectArray.map(worksetImpactContracts({mode: 'impact'}, evidence).contracts, c => c.id)).toEqual([
+      'incoming',
+    ]);
+    expect(worksetImpactContracts({mode: 'trace'}, evidence).contracts).toHaveLength(2);
+  });
 });
 
 function graphEvidence(): ContextBriefGraphEvidenceV1 {
