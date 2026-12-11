@@ -27,7 +27,9 @@ import {codeGraphLayout} from '@threadnote/graph/layout';
 import {
   discoverCodeGraphTask,
   rankTaskPostings,
+  repositoryIdentityWords,
   taskDiscoveryTerms,
+  taskSearchQuery,
   type TaskDiscoveryBudget,
   type TaskPosting,
 } from '@threadnote/graph/query/task_discovery';
@@ -1639,5 +1641,53 @@ describe('ranked co-occurrence task read', () => {
     );
     expect(ranked[0]).toBe('postVoidEntry');
     expect(new Set(EffectArray.map(postings, row => row.id)).size).toBe(postings.length);
+  });
+});
+
+describe('task query repository identity words', () => {
+  const intellij = repositoryIdentityWords({
+    displayName: 'JetBrains/intellij-community',
+    gitCommonDirectory: '/battle/intellij-community/.git',
+  });
+  const queryWords = (query: string) => EffectString.split(' ')(query);
+
+  plainIt('drops the product word and keeps the task words', () => {
+    expect(intellij).toEqual(new Set(['jetbrains', 'intellij', 'community']));
+    const words = queryWords(
+      taskSearchQuery('Where does IntelliJ decide whether soft wraps are used for an editor?', intellij),
+    );
+    expect(words).not.toContain('IntelliJ');
+    expect(words).toEqual(expect.arrayContaining(['decide', 'soft', 'wraps', 'editor']));
+  });
+
+  plainIt('drops a pair of words that joins to the product word', () => {
+    const words = queryWords(
+      taskSearchQuery(
+        'Where does VS Code decide whether to show the Restricted Mode workspace trust banner?',
+        repositoryIdentityWords({displayName: 'microsoft/vscode'}),
+      ),
+    );
+    expect(words).not.toContain('VS');
+    expect(words).not.toContain('Code');
+    expect(words).toEqual(expect.arrayContaining(['Restricted', 'workspace', 'trust', 'banner']));
+  });
+
+  plainIt('keeps an identifier form and a task that has only identity words', () => {
+    expect(taskSearchQuery('`IntelliJ` soft wraps', intellij)).toContain('`IntelliJ`');
+    expect(taskSearchQuery('intellij.foo soft wraps', intellij)).toContain('intellij.foo');
+    expect(taskSearchQuery('IntelliJ', intellij)).toBe('IntelliJ');
+    expect(taskSearchQuery('VS Code?', repositoryIdentityWords({displayName: 'microsoft/vscode'}))).toBe('VS Code?');
+  });
+
+  plainIt('never uses a linked worktree folder name', () => {
+    expect(
+      repositoryIdentityWords({displayName: 'owner/threadnote', gitCommonDirectory: '/src/threadnote/.git'}),
+    ).toEqual(new Set(['owner', 'threadnote']));
+    expect(repositoryIdentityWords({displayName: '', gitCommonDirectory: '/srv/foo.git'})).toEqual(new Set(['foo']));
+  });
+
+  plainIt('excludes the product word from discovery terms', () => {
+    expect(taskDiscoveryTerms('intellij soft wraps editor')).toContain('intellij');
+    expect(taskDiscoveryTerms('intellij soft wraps editor', intellij)).not.toContain('intellij');
   });
 });

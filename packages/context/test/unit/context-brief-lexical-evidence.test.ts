@@ -55,6 +55,14 @@ describe('Context Brief lexical patterns', () => {
   });
 });
 
+describe('Context Brief lexical identity words', () => {
+  it('excludes the product word from the task words', () => {
+    const task = 'Where does intellij decide whether soft wraps are used for an editor?';
+    expect(contextBriefLexicalTaskWords(task).words).toContain('intellij');
+    expect(contextBriefLexicalTaskWords(task, new Set(['intellij'])).words).not.toContain('intellij');
+  });
+});
+
 describe('Context Brief lexical hits', () => {
   it('parses git grep records, keeping a path with a line feed and dropping malformed records', () => {
     const output = EffectArray.join(

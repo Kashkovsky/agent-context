@@ -87,22 +87,65 @@ const TASK_REQUEST_WORDS: ReadonlySet<string> = new Set([
   'update',
 ]);
 
+const NO_IDENTITY_WORDS: ReadonlySet<string> = new Set();
+
+/**
+ * Words that name the repository, such as the product name and the owner. They occur in package and namespace
+ * prefixes across the whole repository, so as a task word they flood a query. The names are the display name and the
+ * main checkout folder, never a linked worktree folder. Each name splits on `/`, `-`, `_`, `.` and spaces. Only
+ * lower case words of three letters or more stay.
+ */
+export function repositoryIdentityWords(identity: {
+  readonly displayName: string;
+  readonly gitCommonDirectory?: string;
+}): ReadonlySet<string> {
+  const names = [identity.displayName];
+  if (identity.gitCommonDirectory !== undefined) {
+    const segments = EffectArray.filter(
+      EffectString.split('/')(EffectString.replace(/\\/gu, '/')(identity.gitCommonDirectory)),
+      segment => segment.length > 0,
+    );
+    const last = segments[segments.length - 1];
+    if (last === '.git') names.push(segments[segments.length - 2] ?? '');
+    else if (last !== undefined) names.push(EffectString.replace(/\.git$/u, '')(last));
+  }
+  return new Set(
+    EffectArray.filter(
+      EffectArray.map(
+        EffectArray.flatMap(names, name => EffectString.split(/[/\-_.\s]+/u)(name)),
+        EffectString.toLowerCase,
+      ),
+      word => /^\p{L}{3,}$/u.test(word),
+    ),
+  );
+}
+
 /**
  * The task as a ranked symbol search query: the task words without question, function and request words, and
- * without trailing sentence punctuation. A token that is not only letters (an identifier in backticks, a call,
+ * without trailing sentence punctuation. A word that names the repository is also dropped, alone or as two
+ * adjacent words ("VS Code" for `vscode`). A token that is not only letters (an identifier in backticks, a call,
  * a path or a dotted name) stays as written, so an explicit identity still resolves. A task that has only such
  * words is returned unchanged.
  */
-export function taskSearchQuery(task: string): string {
+export function taskSearchQuery(task: string, identityWords: ReadonlySet<string> = NO_IDENTITY_WORDS): string {
   const tokens = EffectArray.map(EffectString.split(/\s+/u)(EffectString.trim(task)), token =>
     EffectString.replace(/[.,;:!?]+$/u, '')(token),
   );
-  const kept = EffectArray.filter(tokens, token => {
+  const isWord = (token: string | undefined): token is string => token !== undefined && /^\p{L}+$/u.test(token);
+  const kept: string[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    const next = tokens[index + 1];
+    if (isWord(token) && isWord(next) && identityWords.has(EffectString.toLowerCase(token + next))) {
+      index += 1;
+      continue;
+    }
     const word = EffectString.toLowerCase(token);
-    return (
-      token.length > 0 && !(/^\p{L}+$/u.test(token) && (TASK_STOP_WORDS.has(word) || TASK_REQUEST_WORDS.has(word)))
-    );
-  });
+    if (token.length === 0) continue;
+    if (isWord(token) && (TASK_STOP_WORDS.has(word) || TASK_REQUEST_WORDS.has(word) || identityWords.has(word)))
+      continue;
+    kept.push(token);
+  }
   return kept.length === 0 ? task : EffectArray.join(kept, ' ');
 }
 
@@ -110,9 +153,12 @@ export function taskSearchQuery(task: string): string {
  * Lexical terms of a task: the search query's discovery terms plus the singular of a plural task word
  * (`limits` -> `limit`, `entries` -> `entry`, `matches` -> `match`), because code names the thing, not the task's plural.
  */
-export function taskDiscoveryTerms(task: string): readonly string[] {
+export function taskDiscoveryTerms(
+  task: string,
+  identityWords: ReadonlySet<string> = NO_IDENTITY_WORDS,
+): readonly string[] {
   const terms = EffectArray.filter(
-    discoveryTerms(taskSearchQuery(EffectString.slice(0, 4_096)(task))),
+    discoveryTerms(taskSearchQuery(EffectString.slice(0, 4_096)(task), identityWords)),
     term => Buffer.byteLength(term, 'utf8') <= 128 && !TASK_STOP_WORDS.has(term),
   );
   const singulars = EffectArray.flatMap(terms, term =>
@@ -423,7 +469,10 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
       gaps.add('task-mixed-lexical-format-unsupported');
       return;
     }
-    const terms = taskDiscoveryTerms(input.task);
+    const terms = taskDiscoveryTerms(
+      input.task,
+      repositoryIdentityWords({displayName: input.observation.repository.displayName}),
+    );
     if (terms.length === 0) {
       gaps.add('task-no-terms');
       return;
