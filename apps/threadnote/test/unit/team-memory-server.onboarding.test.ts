@@ -1,10 +1,22 @@
 import {it as effectIt} from '@effect/vitest';
-import {Duration, Effect, Fiber, FileSystem, Path, Predicate, String as EffectString} from 'effect';
+import {
+  Array as EffectArray,
+  Duration,
+  Effect,
+  Fiber,
+  FileSystem,
+  Order,
+  Path,
+  Predicate,
+  Record as EffectRecord,
+  String as EffectString,
+} from 'effect';
 import {describe, expect} from 'vitest';
 import {loadRecallIndexData} from '@threadnote/recall/index';
 import {EffectMcpServerRegistry} from '@threadnote/threadnote/effect/ai/mcp';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {registerTeamMemoryTools} from '@threadnote/threadnote/mcp/server/index';
+import {readTeamsFile} from '@threadnote/threadnote/share/index';
 import {runShareInit} from '@threadnote/threadnote/share/admin';
 import {
   DEFAULT_TEAM_MEMORY_LIMITS,
@@ -175,6 +187,54 @@ describe('team memory config onboarding', () => {
         expect(JSON.stringify(yield* registry.invokeTool('read_context', {uri}))).toContain('every Friday at nine');
       }).pipe(provideTestLayer(ApplicationLayer)),
     180_000,
+  );
+
+  effectIt.live(
+    'two new shares onboarded in one pass both stay in the share registry',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-onboarding-two-'});
+        const memory = (topic: string) =>
+          `MEMORY\nkind: durable\nstatus: active\nproject: mobile-app\ntopic: ${topic}\nmemory_id: tn_${topic}\n\nSeed.\n`;
+        const docs = yield* makeBareRemote(root, 'docs', memory('docs_index'));
+        const mobile = yield* makeBareRemote(root, 'mobile', memory('release_train'));
+        const home = path.join(root, 'home');
+        yield* fs.makeDirectory(home, {recursive: true});
+        const runtime = {
+          account: 'local',
+          agentContextHome: home,
+          agentId: 'threadnote',
+          manifestPath: path.join(home, 'seed-manifest.yaml'),
+          user: USER,
+        };
+        const writer = yield* makeTeamMemoryWriter({
+          batchWindowMilliseconds: 0,
+          metrics: makeTeamMemoryMetrics(),
+          runtime,
+          shares: [],
+        });
+        const pass = yield* makeTeamMemoryOnboarding(runtime, writer);
+        // The server starts with both shares in the config, so their clones run in one pass at the same time.
+        yield* Fiber.joinAll(
+          yield* pass({
+            bearerTokenFile: 'token',
+            limits: DEFAULT_TEAM_MEMORY_LIMITS,
+            shares: [
+              {id: 'docs', remote: docs},
+              {id: 'mobile', remote: mobile},
+            ],
+          }),
+        );
+        expect(EffectArray.sort(EffectRecord.keys((yield* readTeamsFile(runtime)).teams), Order.String)).toEqual([
+          'docs',
+          'mobile',
+        ]);
+        expect(writer.hasShare('docs')).toBe(true);
+        expect(writer.hasShare('mobile')).toBe(true);
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    120_000,
   );
 
   effectIt.live(

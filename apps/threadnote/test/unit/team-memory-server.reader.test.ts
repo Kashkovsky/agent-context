@@ -219,7 +219,7 @@ describe('team memory reader', () => {
   );
 
   effectIt.live(
-    'a first snapshot behind the overlay of a reader that started without one only fills stale bodies',
+    'a first snapshot behind the overlay of a reader that started without one fills stale bodies and memories older than the feed',
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -234,13 +234,20 @@ describe('team memory reader', () => {
         expect(reader.sequences()).toEqual({overlaySequence: 3, snapshotSequence: 0});
         expect(reader.staleUris()).toEqual([durable('release-train').uri]);
 
-        // The writer publishes its first snapshot at sequence 2, behind the overlay.
-        yield* putSnapshot(objectStore, 2, {'release-train': memory('release-train', 'Trains leave on Friday.')});
+        // The writer publishes its first snapshot at sequence 2, behind the overlay. It also holds a memory that the
+        // writer had before its first feed record, from the clone of the share, and an older body of cache-policy.
+        yield* putSnapshot(objectStore, 2, {
+          'cache-policy': memory('cache-policy', 'Caches expire after an hour.'),
+          'deploy-window': memory('deploy-window', 'Deploys only before noon.'),
+          'release-train': memory('release-train', 'Trains leave on Friday.'),
+        });
+        expect(yield* content('deploy-window')).toBeUndefined();
         expect(yield* reader.checkSnapshot).toBe(true);
         expect(reader.sequences()).toEqual({overlaySequence: 3, snapshotSequence: 2});
         expect(reader.staleUris()).toEqual([]);
         expect(yield* content('release-train')).toContain('Friday');
         expect(yield* content('cache-policy')).toContain('after a day');
+        expect(yield* content('deploy-window')).toContain('before noon');
       }).pipe(provideTestLayer(ApplicationLayer)),
     120_000,
   );

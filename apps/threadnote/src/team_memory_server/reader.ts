@@ -110,6 +110,11 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
   };
   /** Memories whose newest change came without its body, by URI, with the sequence of that change. */
   const stale = new Map<string, number>();
+  /**
+   * The URIs that the feed changed while the reader had no snapshot. The first snapshot fills every other memory: the
+   * writer had them before its first feed record, for example from the clone of a share, and no record carries them.
+   */
+  const followedWithoutSnapshot = new Set<string>();
   /** The part hashes in the reader parts directory. */
   const cached = new Set<string>();
   /** The store changes of the step in the lock, for its index update. */
@@ -194,6 +199,7 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
   const applyRecord = (record: TeamMemoryChangeFeedRecord) =>
     Effect.gen(function* () {
       for (const change of record.changes) {
+        if (state.snapshot === undefined) followedWithoutSnapshot.add(change.uri);
         const allowed =
           record.kind === 'handoff'
             ? isHandoff(change.uri)
@@ -325,7 +331,16 @@ export const makeTeamMemoryReader = Effect.fnUntraced(function* (options: TeamMe
           stale.delete(uri);
           filledFrom = Math.min(filledFrom ?? sequence, sequence);
         }
+        if (first) {
+          // The memories that the writer had before the feed that the reader followed: no record names them.
+          for (const [uri, content] of entries) {
+            if (followedWithoutSnapshot.has(uri)) continue;
+            yield* writeStore(uri, content);
+            filledFrom = 0;
+          }
+        }
       }
+      followedWithoutSnapshot.clear();
       state.snapshot = manifest.sequence;
       // The parts directory keeps only the parts of this manifest, also the ones that a restart or a failed download left.
       const kept = new Set(EffectArray.map(manifest.parts, part => part.hash));

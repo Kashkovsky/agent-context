@@ -15,6 +15,12 @@ const SHARED_REPOSITORY_LOCK_OPTIONS = {
 
 interface SharedRepositoryLockOptions {
   readonly waitTimeoutMilliseconds?: number;
+  /**
+   * Recover at once a lease whose PID now runs as another process instance. The team memory server is PID 1 of its
+   * container, so after a crash restart the lease of the killed instance names the PID of the new one; without this,
+   * the new instance waits for the stale age (10 minutes) and its start fails before that.
+   */
+  readonly recoverReusedProcessIdImmediately?: boolean;
 }
 
 export type SharedRepositoryLockState = 'active' | 'available' | 'unhealthy';
@@ -178,10 +184,13 @@ export const acquireSharedRepositoryHomeLease = Effect.fn('share.acquireReposito
   const pathService = yield* Path.Path;
   const lockPath = sharedRepositoryLockPath(pathService, agentContextHome);
   const acquired = yield* Deferred.make<void>();
-  const lockOptions =
-    options.waitTimeoutMilliseconds === undefined
-      ? SHARED_REPOSITORY_LOCK_OPTIONS
-      : {...SHARED_REPOSITORY_LOCK_OPTIONS, waitTimeoutMilliseconds: options.waitTimeoutMilliseconds};
+  const lockOptions = {
+    ...SHARED_REPOSITORY_LOCK_OPTIONS,
+    ...(options.waitTimeoutMilliseconds === undefined
+      ? {}
+      : {waitTimeoutMilliseconds: options.waitTimeoutMilliseconds}),
+    ...(options.recoverReusedProcessIdImmediately === true ? {recoverReusedProcessIdImmediately: true} : {}),
+  };
   const holder = yield* Effect.forkScoped(
     withExclusiveFileLock(
       fs,

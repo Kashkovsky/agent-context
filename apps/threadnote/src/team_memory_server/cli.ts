@@ -91,8 +91,9 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
       import('./forward.js'),
     ]),
   );
-  // The server owns the data home for its lifetime: laptop share commands cannot run against it at the same time.
-  yield* acquireSharedRepositoryHomeLease(runtime.agentContextHome);
+  // The server owns the data home for its lifetime: laptop share commands cannot run against it at the same time. A
+  // restarted pod takes over the lease of its crashed instance at once, though both had the same PID.
+  yield* acquireSharedRepositoryHomeLease(runtime.agentContextHome, {recoverReusedProcessIdImmediately: true});
   const configSource = yield* makeTeamMemoryConfigSource(options.config);
   const platform = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   // Limits are read once here; a later change logs a warning and applies after a restart.

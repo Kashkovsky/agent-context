@@ -23,11 +23,15 @@ import type {TeamMemoryReader, TeamMemoryReaderSequences} from './reader.js';
 
 /** A write that reaches a reader while the writer restarts gets this retry hint. */
 export const TEAM_MEMORY_WRITER_UNAVAILABLE_RETRY_AFTER_MILLISECONDS = 5000;
+/** The gateway stops a call after this time; the answer of a reader must reach it before then. */
+const GATEWAY_CALL_LIMIT_SECONDS = 60;
 /**
  * A forwarded call that the writer does not answer in this time counts as a writer that is down. It is longer than the
- * tool deadline of the writer (50 seconds by default), so a slow write gets the writer answer, never `busy`.
+ * tool deadline of the writer (50 seconds by default), so a slow write gets the writer answer, never `busy`. It ends 2
+ * seconds before the gateway limit at the latest, so the agent gets `writer-answer-lost` and not a gateway timeout.
  */
-export const forwardTimeoutMilliseconds = (writerDeadlineSeconds: number) => (writerDeadlineSeconds + 10) * 1000;
+export const forwardTimeoutMilliseconds = (writerDeadlineSeconds: number) =>
+  Math.min(writerDeadlineSeconds + 5, GATEWAY_CALL_LIMIT_SECONDS - 2) * 1000;
 /** A read with `minSequence` waits this long for the overlay of the reader before it goes to the writer. */
 const TEAM_MEMORY_READER_MIN_SEQUENCE_WAIT_MILLISECONDS = 2000;
 /** A writer answer larger than this is not passed on; the caller gets an error. */

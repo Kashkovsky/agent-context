@@ -1,6 +1,15 @@
-import {Effect, Option} from 'effect';
+import * as BunServices from '@effect/platform-bun/BunServices';
+import {it as effectIt} from '@effect/vitest';
+import {Effect, FileSystem, Layer, Option, Path, Schema} from 'effect';
+import {TestClock} from 'effect/testing';
 import {afterEach, beforeEach, describe, expect, it} from 'vitest';
-import {observeSharedRepositoryHomeLock} from '@threadnote/threadnote/effect/share/lock';
+import {FileLockTimeout} from '@threadnote/platform/file/lock';
+import {
+  acquireSharedRepositoryHomeLease,
+  observeSharedRepositoryHomeLock,
+} from '@threadnote/threadnote/effect/share/lock';
+import {provideTestLayer} from '../helpers/effect-layer.js';
+import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {SystemInfo} from '@threadnote/platform/system';
 import {join, mkdir, mkdtemp, rm, writeFile} from '../helpers/effect-filesystem.js';
 import {runEffect} from '../helpers/effect-runtime.js';
@@ -42,6 +51,47 @@ describe('shared repository lock observation', () => {
 
     await expect(observeWithIdentity(home, Option.some('owner-start'))).resolves.toBe('unhealthy');
   });
+});
+
+describe('shared repository home lease', () => {
+  /** A lease that the crashed instance left: same PID as the new one, another process start. */
+  const leaseOfCrashedInstance = (recoverReusedProcessIdImmediately: boolean) =>
+    TestClock.withLive(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-shared-lease-'});
+        yield* fs.makeDirectory(path.join(home, 'threadnote'), {recursive: true});
+        yield* fs.writeFileString(
+          path.join(home, 'threadnote', 'shared-repository.lock'),
+          `${JSON.stringify({processId: process.pid, processStartIdentity: 'crashed-start', token: 'crashed', version: 1})}\n`,
+          {mode: 0o600},
+        );
+        const system = yield* SystemInfo;
+        return yield* acquireSharedRepositoryHomeLease(home, {
+          recoverReusedProcessIdImmediately,
+          waitTimeoutMilliseconds: 200,
+        }).pipe(
+          Effect.provideService(
+            SystemInfo,
+            SystemInfo.of({
+              ...system,
+              isProcessRunning: () => true,
+              processStartIdentity: () => Effect.succeed('restarted-start'),
+            }),
+          ),
+          Effect.result,
+        );
+      }),
+    ).pipe(provideTestLayer(TestSystemInfoLayer.pipe(Layer.provideMerge(BunServices.layer))));
+
+  effectIt.effect('a restarted server takes over the lease that its crashed instance left with the same PID', () =>
+    Effect.gen(function* () {
+      expect((yield* leaseOfCrashedInstance(true))._tag).toBe('Success');
+      const waited = yield* leaseOfCrashedInstance(false);
+      expect(waited._tag === 'Failure' && Schema.is(FileLockTimeout)(waited.failure)).toBe(true);
+    }),
+  );
 });
 
 async function writeOwnerLock(path: string, processStartIdentity: string): Promise<void> {

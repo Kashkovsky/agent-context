@@ -11,6 +11,7 @@ import {
   Predicate,
   Record as EffectRecord,
   Schema,
+  Semaphore,
   String as EffectString,
 } from 'effect';
 import {sha256HexSync} from '@threadnote/platform/sha256';
@@ -449,12 +450,14 @@ export interface TeamMemoryOnboardingTarget {
  * setup commit with the share backlog. An interrupted clone is recovered when it matches exactly. A store sync marker
  * is written before the clone and cleared only after the ingest, so an interrupted ingest makes the writer store
  * follow all of HEAD. A share without a remote, a read-only share, or a failed clone is left out and reported by
- * readiness; the next pass tries it again.
+ * readiness; the next pass tries it again. The clone reads the share registry before it and writes it after it, so
+ * concurrent onboardings pass one `registryLock`: without it, two new shares overwrite each other's registry entry.
  */
 export const onboardTeamMemoryShare = Effect.fnUntraced(function* (
   runtime: RuntimeConfig,
   share: TeamMemoryShare,
   writer: TeamMemoryOnboardingTarget,
+  registryLock?: Semaphore.Semaphore,
 ) {
   let team = (yield* readTeamsFile(runtime)).teams[share.id];
   if (team === undefined && share.remote !== undefined) {
@@ -462,13 +465,16 @@ export const onboardTeamMemoryShare = Effect.fnUntraced(function* (
     const [{recoverShareInit, runShareInit}, {clearShareOnboarding, markShareOnboarding}] = yield* Effect.promise(() =>
       Promise.all([import('../share/admin.js'), import('./reconcile.js')]),
     );
-    const cloned = yield* Effect.gen(function* () {
+    const clone = Effect.gen(function* () {
       yield* markShareOnboarding(runtime.agentContextHome, share.id);
       const options = {cloneConfig: SERVER_CLONE_CONFIG, push: false, setDefault: false, team: share.id};
       if (!(yield* recoverShareInit(runtime, remote, options))) yield* runShareInit(runtime, remote, options);
       yield* clearShareOnboarding(runtime.agentContextHome, share.id);
       return true;
-    }).pipe(catchLogged(`Team memory share ${share.id}: the clone of its remote failed.`, false));
+    });
+    const cloned = yield* (registryLock === undefined ? clone : Semaphore.withPermits(registryLock, 1)(clone)).pipe(
+      catchLogged(`Team memory share ${share.id}: the clone of its remote failed.`, false),
+    );
     if (!cloned) return;
     yield* Console.error(`Team memory share ${share.id} was cloned from its configured remote.`);
     team = (yield* readTeamsFile(runtime)).teams[share.id];
@@ -493,6 +499,7 @@ export const makeTeamMemoryOnboarding = Effect.fnUntraced(function* (
     FileSystem.FileSystem | Path.Path | Effect.Services<ReturnType<typeof onboardTeamMemoryShare>>
   >();
   const inFlight = new Set<string>();
+  const registryLock = yield* Semaphore.make(1);
   return (config: TeamMemoryServerConfig) =>
     Effect.gen(function* () {
       yield* writer.retainRefreshes(new Set(EffectArray.map(config.shares, share => share.id)));
@@ -500,7 +507,7 @@ export const makeTeamMemoryOnboarding = Effect.fnUntraced(function* (
       for (const share of config.shares) {
         if (writer.hasShare(share.id) || inFlight.has(share.id)) continue;
         inFlight.add(share.id);
-        const onboarding = onboardTeamMemoryShare(runtime, share, writer).pipe(
+        const onboarding = onboardTeamMemoryShare(runtime, share, writer, registryLock).pipe(
           Effect.timeoutOrElse({
             duration: TEAM_MEMORY_SHARE_ONBOARDING_TIMEOUT_MILLISECONDS,
             orElse: () => Effect.logError(`Team memory share ${share.id}: the onboarding timed out.`),
