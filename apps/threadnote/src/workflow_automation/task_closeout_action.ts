@@ -265,13 +265,22 @@ export const runNativeTaskFinish = (
           ),
         );
         const mismatches: string[] = [];
+        // Each refusal names the pinned values, so the caller can correct the proposal without decoding the plan.
+        const expected: string[] = [];
+        const expectedIds = (field: string, ids: readonly string[]) =>
+          expected.push(`${field}: ${JSON.stringify(ids)}`);
         if (
           !sameIds(
             EffectArray.map(proposed.phaseEvidence, item => item.id),
             EffectArray.map(validationInput.phases, item => item.id),
           )
-        )
+        ) {
           mismatches.push('phaseEvidence');
+          expectedIds(
+            'phaseEvidence ids',
+            EffectArray.map(validationInput.phases, item => item.id),
+          );
+        }
         for (const phaseInput of validationInput.phases) {
           const evidence = EffectArray.findFirst(proposed.phaseEvidence, item => item.id === phaseInput.id);
           if (
@@ -282,6 +291,7 @@ export const runNativeTaskFinish = (
             )
           ) {
             mismatches.push('acceptance');
+            expectedIds(`phase ${phaseInput.id} acceptance criteria`, phaseInput.acceptanceCriteria);
             break;
           }
         }
@@ -291,21 +301,31 @@ export const runNativeTaskFinish = (
             EffectArray.map(proposed.decisions, item => item.id),
             EffectArray.map(validationInput.decisions, item => item.id),
           )
-        )
+        ) {
           mismatches.push('decisions');
+          expectedIds(
+            'decision ids',
+            EffectArray.map(validationInput.decisions, item => item.id),
+          );
+        }
         if (
           !sameIds(
             EffectArray.map(proposed.scenarios, item => item.id),
             EffectArray.map(validationInput.scenarios, item => item.id),
           )
-        )
+        ) {
           mismatches.push('scenarios');
+          expectedIds(
+            'scenario ids',
+            EffectArray.map(validationInput.scenarios, item => item.id),
+          );
+        }
         if (state.plan.spec !== undefined && proposed.behaviorVerification === undefined)
           mismatches.push('behaviorVerification');
         if (mismatches.length > 0)
           return yield* fail(
             'invalid-closeout-proposal',
-            `Closeout proposal fields ${EffectArray.join(mismatches, ', ')} must match the pinned plan and spec. Correct the proposal and submit a new finish request.`,
+            `Closeout proposal fields ${EffectArray.join(mismatches, ', ')} must match the pinned plan and spec. Correct the proposal and submit a new finish request.${expected.length > 0 ? ` Expected ${EffectArray.join(expected, '; ')}.` : ''}`,
           );
         intentValidated = true;
       });

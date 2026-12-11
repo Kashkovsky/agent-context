@@ -781,6 +781,8 @@ describe('native task actions', () => {
       expect(invalidFinish).toMatchObject({failure: {code: 'invalid-closeout-proposal'}});
       if (invalidFinish._tag === 'Failure') {
         expect(String(object(invalidFinish.failure).message)).toContain('decisions, scenarios');
+        // The refusal names the pinned values, not only the field names.
+        expect(String(object(invalidFinish.failure).message)).toMatch(/Expected decision ids: \[.+\]; scenario ids: \[/u);
         expect(String(object(invalidFinish.failure).message)).not.toContain('unknown');
       }
       expect(yield* f.fs.readFileString(f.statePath())).toBe(beforeInvalidFinish);
