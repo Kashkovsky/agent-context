@@ -527,7 +527,7 @@ function terminateOrphanedSupersededWorkers(
 ): Effect.Effect<readonly number[]> {
   return Effect.gen(function* () {
     if (system.platform === 'win32') return [];
-    const candidates: {processId: number; identity: string}[] = [];
+    const candidates: OwnedProcess[] = [];
     for (const entry of yield* processTable) {
       if (entry.parentProcessId !== 1 || entry.processId === system.processId || excluded.has(entry.processId))
         continue;
@@ -542,28 +542,15 @@ function terminateOrphanedSupersededWorkers(
       );
       if (Option.isNone(executable)) continue;
       const identity = yield* observeProcessInstanceIdentity(system, entry.processId);
-      if (identity !== undefined) candidates.push({identity, processId: entry.processId});
+      if (identity !== undefined)
+        candidates.push({processId: entry.processId, processStartIdentity: Option.some(identity)});
     }
-    const signal = (candidate: {processId: number; identity: string}, name: NodeJS.Signals) =>
-      Effect.gen(function* () {
-        if (!system.isProcessRunning(candidate.processId)) return false;
-        if ((yield* observeProcessInstanceIdentity(system, candidate.processId)) !== candidate.identity) return false;
-        return yield* Effect.try({
-          try: () => {
-            system.signalProcess(candidate.processId, name);
-            return true;
-          },
-          catch: () => false,
-        }).pipe(Effect.orElseSucceed(() => false));
-      });
     const signaled: number[] = [];
-    for (const candidate of candidates) if (yield* signal(candidate, 'SIGTERM')) signaled.push(candidate.processId);
-    const iterations = Math.ceil(gracefulWaitMilliseconds / 100);
-    for (let iteration = 0; iteration < iterations; iteration += 1) {
-      if (EffectArray.every(candidates, candidate => !system.isProcessRunning(candidate.processId))) break;
-      yield* Effect.sleep(100);
+    for (const candidate of candidates) {
+      if (yield* signalLeaseIfStillOwned(system, candidate, 'SIGTERM')) signaled.push(candidate.processId);
     }
-    for (const candidate of candidates) yield* signal(candidate, 'SIGKILL');
+    yield* waitForLeasesToExit(system, candidates, gracefulWaitMilliseconds);
+    for (const candidate of candidates) yield* signalLeaseIfStillOwned(system, candidate, 'SIGKILL');
     return signaled.sort((left, right) => left - right);
   });
 }
@@ -586,9 +573,12 @@ const readStandaloneProcessTable: Effect.Effect<readonly StandaloneProcessTableE
   });
 });
 
+/** A process signaled only while its start identity is unchanged. */
+type OwnedProcess = Pick<ObservedStandaloneProcessLease, 'processId' | 'processStartIdentity'>;
+
 function signalLeaseIfStillOwned(
   system: SystemInfoShape,
-  lease: ObservedStandaloneProcessLease,
+  lease: OwnedProcess,
   signal: NodeJS.Signals,
 ): Effect.Effect<boolean> {
   return Effect.gen(function* () {
@@ -607,7 +597,7 @@ function signalLeaseIfStillOwned(
 
 function waitForLeasesToExit(
   system: SystemInfoShape,
-  leases: readonly ObservedStandaloneProcessLease[],
+  leases: readonly Pick<OwnedProcess, 'processId'>[],
   waitMilliseconds: number,
 ): Effect.Effect<void> {
   return Effect.gen(function* () {
