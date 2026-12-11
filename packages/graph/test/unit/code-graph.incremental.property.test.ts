@@ -15,6 +15,7 @@ import type {
   CodeGraphReference,
   CodeGraphSymbol,
 } from '@threadnote/graph/types';
+import {typescriptMemberKey} from '../../src/extractor_syntax.js';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 
@@ -306,6 +307,45 @@ describe('code graph incremental-overlay properties', () => {
         lookupKeys: typescriptPathLocalLookupKeys(path, scoped.name, scoped.qualifiedName, 'project-b', scoped.arity),
       }),
     ).toMatchObject({gate: 'scope-mismatch', published: true});
+  });
+
+  it('keeps the same-file this-member keys of a private method unpublished', () => {
+    const path = 'packages/private/src/fixture.ts';
+    const memberKey = typescriptMemberKey(path, 'instance', 'Fixture.privateMethod');
+    const method: CodeGraphSymbol = {
+      arity: 0,
+      contentHash: 'content',
+      exported: false,
+      id: 'local-private-method',
+      kind: 'method',
+      language: 'typescript',
+      lookupKeys: [memberKey, typescriptMemberKey(path, 'instance', 'Fixture.privateMethod', 'implementation')],
+      name: 'privateMethod',
+      path,
+      qualifiedName: 'Fixture.privateMethod',
+      resolutionDomain: 'typescript',
+      resolutionScopeId: 'project-a',
+      span: {column: 1, endColumn: 2, endLine: 1, line: 1},
+    };
+
+    expect(assessCodeGraphResolutionSymbolPublication(method)).toEqual({
+      gate: 'own-path-local',
+      lookupKeyForm: 'typescript-path-unscoped',
+      published: false,
+    });
+    // Workspace attribution scopes every TypeScript key, so production facts carry the scoped member form.
+    expect(
+      assessCodeGraphResolutionSymbolPublication({
+        ...method,
+        lookupKeys: [EffectString.replace('typescript:path:', 'typescript:project-a:path:')(memberKey)],
+      }),
+    ).toEqual({gate: 'own-path-local', lookupKeyForm: 'typescript-path-scoped', published: false});
+    expect(
+      assessCodeGraphResolutionSymbolPublication({
+        ...method,
+        lookupKeys: [typescriptMemberKey('src/other.ts', 'instance', 'Fixture.privateMethod')],
+      }),
+    ).toMatchObject({gate: 'foreign-path', published: true});
   });
 
   it('keeps non-exported rationale line shifts inside the changed-file resolution surface', () => {
