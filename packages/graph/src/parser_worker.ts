@@ -49,7 +49,11 @@ import {
   type ParserWorkerSourceSequenceResponse,
 } from './parser_worker_sequence.js';
 import {parserWorkerSpawnOptions} from './parser_worker_launch.js';
-import {ParserWorkerOwnershipUnknown, parserWorkerStartFailure} from './parser_worker_start_failure.js';
+import {
+  ParserWorkerOwnershipUnknown,
+  parserWorkerStartFailure,
+  type ParserWorkerUnprovenOwner,
+} from './parser_worker_start_failure.js';
 import {
   currentHardwareConcurrency,
   explicitParserWorkerCapacity,
@@ -426,11 +430,10 @@ export function codeGraphParserPoolLayer(
         const lockRange = (slot: ParserWorkerSlot) =>
           slot.role === 'native' ? {first: 0, count: nativeCapacity} : {first: nativeCapacity, count: generalCapacity};
         const degradedResult = (file: CodeGraphInventoryFile, cause: unknown): CodeGraphParserResult => {
-          const reason = Schema.is(ParserWorkerError)(cause) ? cause.reason : 'protocol';
-          const startFailure = Schema.is(ParserWorkerError)(cause) ? cause.startFailure : undefined;
+          const error = Schema.is(ParserWorkerError)(cause) ? cause : undefined;
           return {
-            degradationReason: reason,
-            ...(startFailure === undefined ? {} : {startFailure}),
+            degradationReason: error?.reason ?? 'protocol',
+            ...(error?.startFailure === undefined ? {} : {startFailure: error.startFailure}),
             degraded: true,
             facts: degradedFacts(file, cause),
             parseMilliseconds: 0,
@@ -949,7 +952,9 @@ class ParserWorkerSlot {
    * files and the build stops with an infrastructure error.
    */
   private closedError(): ParserWorkerError {
-    return this.retired ? ParserWorkerError.spawn(ParserWorkerOwnershipUnknown.make({owner: 'slot-retired'})) : ParserWorkerError.of('exit');
+    return this.retired
+      ? ParserWorkerError.spawn(ParserWorkerOwnershipUnknown.make({owner: 'slot-retired'}))
+      : ParserWorkerError.of('exit');
   }
 
   private cancelIdleEviction(): void {
@@ -1184,13 +1189,10 @@ class ParserWorkerConnection {
 
 // A failed original-owner completion remains charged for this process lifetime. Recreating
 // a pool cannot turn an unobserved child into capacity for unbounded replacement workers.
-let parserWorkerOwnershipUnknown = false;
-/** Which unproven owner blocks every later parser worker, for the start-failure diagnostic. */
-let parserWorkerOwnershipUnknownCause: 'close-timeout' | 'state-unknown' | 'drained-unproven' | 'compiler-owner' =
-  'state-unknown';
-const chargeUnknownOwnership = (cause: typeof parserWorkerOwnershipUnknownCause) => {
-  if (!parserWorkerOwnershipUnknown) parserWorkerOwnershipUnknownCause = cause;
-  parserWorkerOwnershipUnknown = true;
+/** The first unproven owner; it blocks every later parser worker for this process lifetime. */
+let parserWorkerOwnershipUnknown: ParserWorkerUnprovenOwner | undefined;
+const chargeUnknownOwnership = (owner: ParserWorkerUnprovenOwner) => {
+  parserWorkerOwnershipUnknown ??= owner;
 };
 /**
  * A `tsc --api` close that failed with its owner drained (slow or nonzero exit, stray output) is that session's own
@@ -1208,7 +1210,10 @@ async function spawnBunParserWorker(
   options: ParserWorkerSpawnOptions,
   signal?: AbortSignal,
 ): Promise<ParserWorkerProcess> {
-  if (parserWorkerOwnershipUnknown) throw ParserWorkerOwnershipUnknown.make({owner: parserWorkerOwnershipUnknownCause});
+  // A compiler owner that a failed session start left unproven blocks later workers like a failed close does.
+  chargeUnknownCompilerOwner();
+  if (parserWorkerOwnershipUnknown !== undefined)
+    throw ParserWorkerOwnershipUnknown.make({owner: parserWorkerOwnershipUnknown});
   const startupDeadline = options.startupDeadline ?? Date.now() + DEFAULT_REQUEST_TIMEOUT_MILLISECONDS;
   if (signal?.aborted) throw ParserWorkerError.of('abort');
   if (!Number.isFinite(startupDeadline) || startupDeadline <= Date.now()) throw ParserWorkerError.of('timeout');
@@ -1246,7 +1251,7 @@ async function spawnBunParserWorker(
     throw error;
   }
   let retainedUnknown = false;
-  let unprovenCause: 'state-unknown' | 'drained-unproven' = 'state-unknown';
+  let unprovenCause: ParserWorkerUnprovenOwner = 'state-unknown';
   const exited = (async () => {
     try {
       for (;;) {

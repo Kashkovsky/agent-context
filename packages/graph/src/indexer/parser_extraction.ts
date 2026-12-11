@@ -1,9 +1,9 @@
 import {Effect, Option} from 'effect';
-import * as EffectString from 'effect/String';
 import {serializeBoundedCodeGraphFact, type BoundedCodeGraphFact} from '../fact/budget.js';
 import type {CodeGraphInventoryFile} from '../types.js';
 import type {CodeGraphLanguagePackRegistryShape} from '../languages/registry.js';
 import {budgetParserWorkerFacts, type CodeGraphParserPoolShape, type CodeGraphParserResult} from '../parser_worker.js';
+import {isTransientParserWorkerStartFailure} from '../parser_worker_start_failure.js';
 import {TreeSitterRuntime, type TreeSitterRuntimeShape} from '../tree_sitter/runtime.js';
 import {CodeGraphIndexOperationError} from './shared.js';
 
@@ -130,6 +130,6 @@ function isRetryableStartFailure(result: CodeGraphParserResult): boolean {
   return (
     result.degraded &&
     result.degradationReason === 'spawn' &&
-    !EffectString.startsWith('ownership-unknown')(result.startFailure ?? '')
+    isTransientParserWorkerStartFailure(result.startFailure ?? 'launch-error')
   );
 }
