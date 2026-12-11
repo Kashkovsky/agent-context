@@ -3,7 +3,10 @@ import {serializeBoundedCodeGraphFact, type BoundedCodeGraphFact} from '../fact/
 import type {CodeGraphInventoryFile} from '../types.js';
 import type {CodeGraphLanguagePackRegistryShape} from '../languages/registry.js';
 import {budgetParserWorkerFacts, type CodeGraphParserPoolShape, type CodeGraphParserResult} from '../parser_worker.js';
-import {isTransientParserWorkerStartFailure} from '../parser_worker_start_failure.js';
+import {
+  isNativeTypeScriptAdmissionRefusal,
+  isTransientParserWorkerStartFailure,
+} from '../parser_worker_start_failure.js';
 import {TreeSitterRuntime, type TreeSitterRuntimeShape} from '../tree_sitter/runtime.js';
 import {CodeGraphIndexOperationError} from './shared.js';
 
@@ -89,6 +92,8 @@ export function parserInfrastructureRetry(options: CodeGraphParserExtractionOpti
   ): Effect.Effect<Observed, unknown> => {
     const reason = observed.result.degraded ? observed.result.degradationReason : undefined;
     if (reason !== 'spawn' && reason !== 'exit') return Effect.succeed(observed);
+    if (reason === 'spawn' && isNativeTypeScriptAdmissionRefusal(observed.result.startFailure))
+      return Effect.succeed(observed);
     return Effect.gen(function* () {
       const startedAt = performance.now();
       let result = serializeParserResult(yield* extractParserFacts(observed.file, options));
@@ -104,6 +109,8 @@ export function parserInfrastructureRetry(options: CodeGraphParserExtractionOpti
       };
       const key = observed.file.contentHash || observed.file.path;
       if (result.degraded) {
+        if (result.degradationReason === 'spawn' && isNativeTypeScriptAdmissionRefusal(result.startFailure))
+          return retried;
         if (result.degradationReason === 'spawn')
           return yield* CodeGraphIndexOperationError.make({
             message: `Code graph parser workers could not start for ${observed.file.path} (${result.startFailure ?? 'unknown cause'}). ${RETRY_HINT}`,
