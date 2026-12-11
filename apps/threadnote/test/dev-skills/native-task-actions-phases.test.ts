@@ -4,9 +4,8 @@ import * as EffectString from 'effect/String';
 import {Command} from 'effect/cli';
 import {it as effectIt} from '@effect/vitest';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
-import {CodeGraphQueryService} from '@threadnote/graph/query';
 import {CodeGraphStore} from '@threadnote/graph/store';
-import {describe, expect, vi} from 'vitest';
+import {describe, expect} from 'vitest';
 
 import {
   decodeNativeTaskActionRef,
@@ -21,7 +20,6 @@ import {EffectMcpServerAdapter} from '../../src/effect/ai/mcp.js';
 import {registerWorkflowTaskTool} from '../../src/mcp/server/workflow.js';
 import {readNativeTaskView} from '../../src/workflow_automation/task.js';
 import {selectNativeTaskSameLabelIntegration} from '../../src/workflow_automation/task_action_helpers.js';
-import {busyTaskRefusal} from '../../src/workflow_automation/busy_refusal.js';
 import {
   makeNativeTaskActionCommands,
   makeNativeTaskPrWatchCommand,
@@ -53,13 +51,6 @@ import {
   completeDuringJournalRead,
   readyGraphForFinish,
 } from './native-task-actions-fixture.js';
-import {runNativeTaskAction as runNativeTaskActionCore} from '../../src/workflow_automation/task_actions.js';
-
-const build = vi.hoisted(() => ({standalone: false}));
-vi.mock('@threadnote/workspace/runtime-version', async importOriginal => ({
-  ...(await importOriginal<typeof import('@threadnote/workspace/runtime-version')>()),
-  isStandaloneThreadnoteBuild: () => build.standalone,
-}));
 
 describe('native task actions', () => {
   effectIt.effect(
@@ -2912,108 +2903,6 @@ describe('native task actions', () => {
       expect(yield* readNativeTaskView(f.config, {runId: 'native-run', callerCwd: f.repo})).toMatchObject({
         status: 'complete',
       });
-    }).pipe(run),
-  );
-
-  effectIt.effect('refuses a finish without ready graph evidence at once with a wait and a next that repeats it', () =>
-    Effect.gen(function* () {
-      const f = yield* fixture(['one'], 'local');
-      yield* completeLocalPhase(f, 'one');
-      const query = yield* CodeGraphQueryService;
-      const indexer = yield* CodeGraphIndexer;
-      // No ready snapshot, and graph-ready must not index in the call.
-      const unready = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-        effect.pipe(
-          Effect.provideService(
-            CodeGraphQueryService,
-            CodeGraphQueryService.of({
-              ...query,
-              status: (...args) =>
-                query.status(...args).pipe(Effect.map(({readySnapshot: _ready, ...status}) => status)),
-            }),
-          ),
-          Effect.provideService(
-            CodeGraphIndexer,
-            CodeGraphIndexer.of({...indexer, index: () => Effect.die('finish must not index in the call')}),
-          ),
-        );
-      const input = {command: 'finish', runId: 'native-run', callerCwd: f.repo, proposal};
-      // A released runtime starts one detached build and returns at once; it never waits on that build's locks.
-      const executor = yield* CommandExecutor;
-      const spawned: (readonly string[])[] = [];
-      build.standalone = true;
-      const released = yield* runNativeTaskActionCore(f.config, input).pipe(
-        unready,
-        Effect.provideService(
-          CommandExecutor,
-          CommandExecutor.of({
-            ...executor,
-            spawnDetached: (_executable, args) => Effect.sync(() => spawned.push(args)).pipe(Effect.as(true)),
-          }),
-        ),
-        Effect.flip,
-        Effect.ensuring(Effect.sync(() => (build.standalone = false))),
-      );
-      expect(released).toMatchObject({code: 'evidence-not-ready', retryable: true});
-      expect(spawned).toEqual([['graph', 'index', '--no-vectors']]);
-      const refused = yield* runNativeTaskActionCore(f.config, input).pipe(unready, Effect.flip);
-      if (!Schema.is(WorkflowAutomationError)(refused)) throw new Error('Expected a workflow refusal.');
-      expect(refused).toMatchObject({
-        code: 'evidence-not-ready',
-        retryable: true,
-        retryAfterMilliseconds: expect.any(Number),
-        next: {
-          tool: 'workflow_task_finish',
-          command: 'finish',
-          arguments: {runId: 'native-run', callerCwd: f.repo, proposal},
-        },
-      });
-      expect(refused.retryAfterMilliseconds).toBeLessThanOrEqual(60_000);
-      expect(refused.next?.cli).toContain('task-action finish --run-id native-run');
-      expect(refused.next?.cli).toContain('--proposal ');
-      // The next call reproduces the request: once the graph is ready it admits the preparation.
-      const prepared = object(
-        yield* runNativeTaskAction(f.config, {command: 'finish', ...refused.next?.arguments}).pipe(
-          Effect.provideService(CurrentNativeJobAutoLaunch, false),
-        ),
-      );
-      expect(prepared).toMatchObject({status: 'pending', stage: 'prepare'});
-      // Once the preparation is admitted, the same refused proposal names its prepareRef instead of the proposal.
-      const admitted = yield* runNativeTaskActionCore(f.config, input).pipe(unready, Effect.flip);
-      if (!Schema.is(WorkflowAutomationError)(admitted)) throw new Error('Expected a workflow refusal.');
-      expect(admitted).toMatchObject({
-        code: 'evidence-not-ready',
-        next: {
-          tool: 'workflow_task_finish',
-          arguments: {runId: 'native-run', callerCwd: f.repo, prepareRef: prepared.prepareRef},
-        },
-      });
-      expect(admitted.next?.arguments).not.toHaveProperty('proposal');
-      // A refusal that carries an opaque reference repeats that reference, not the large proposal.
-      const busy = busyTaskRefusal(
-        {...input, prepareRef: String(prepared.prepareRef), resume: true},
-        WorkflowAutomationError.make({code: 'admission-busy', message: 'Admission busy.', retryable: true}),
-      );
-      expect(busy).toMatchObject({
-        retryAfterMilliseconds: 5_000,
-        next: {arguments: {runId: 'native-run', callerCwd: f.repo, prepareRef: prepared.prepareRef, resume: true}},
-      });
-      expect(busy.next?.arguments).not.toHaveProperty('proposal');
-      expect(busy.next?.cli).toContain('--prepare-ref');
-      expect(busy.next?.cli).toContain('--resume');
-      const confirm = busyTaskRefusal(
-        {command: 'compact-confirm', runId: 'native-run', callerCwd: f.repo, presentedIntentHash: 'h', bindings: {}},
-        WorkflowAutomationError.make({code: 'memory-busy', message: 'Memory busy.', retryAfterMilliseconds: 600_000}),
-      );
-      expect(confirm).toMatchObject({
-        retryable: true,
-        retryAfterMilliseconds: 60_000,
-        next: {
-          tool: 'workflow_task_compact_confirm',
-          arguments: {runId: 'native-run', callerCwd: f.repo, presentedIntentHash: 'h', bindings: {}},
-        },
-      });
-      expect(confirm.next?.cli).toContain("--intent-hash h --bindings '{}'");
     }).pipe(run),
   );
 

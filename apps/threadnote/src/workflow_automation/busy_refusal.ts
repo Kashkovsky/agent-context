@@ -1,5 +1,5 @@
 /** Busy and not-ready refusals: an estimated wait, and a `next` command that repeats the refused request. */
-import {Array as EffectArray, Predicate} from 'effect';
+import {Array as EffectArray, Predicate, Result} from 'effect';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import {shellQuote} from '@threadnote/platform/command';
@@ -16,9 +16,23 @@ export const busyRefusalCodes: ReadonlySet<string> = new Set([
 ]);
 const defaultBusyRetryMilliseconds = 5_000;
 /** One retry never waits longer than this; the caller polls again if the blocker remains. */
-const busyRetryCapMilliseconds = 60_000;
+export const busyRetryCapMilliseconds = 60_000;
 
 const repeatsRequest = 'After retryAfterMilliseconds, call next; it repeats this request.';
+const placeholderHints = [
+  ['<proposal>', 'In next.cli, replace <proposal> with the proposal JSON from next.arguments.'],
+  ['<bindingsFile>', 'In next.cli, replace <bindingsFile> with a file that holds the bindings from next.arguments.'],
+] as const;
+
+/** The job resume hint of a job lock refusal. A `next` that repeats the request replaces it. */
+export const jobResumeHint = (runId: string, jobId: string) =>
+  `Inspect status/result and existing canonical receipts, then resume job ${jobId} in run ${runId} with the same operation IDs after contention clears.`;
+const jobResumeHintPattern =
+  / ?Inspect status\/result and existing canonical receipts, then resume job \S+ in run \S+ with the same operation IDs after contention clears\./u;
+
+/** A prepared closeout continues at once by its reference; it does not wait for the contention that refused it. */
+const continuesPreparation = (next: WorkflowNextCommand | undefined) =>
+  next?.tool === 'workflow_task_finish' && typeof next.arguments.prepareRef === 'string';
 
 /**
  * A busy refusal is retryable and names its wait, capped for each retry. A `next` that repeats the request replaces
@@ -26,14 +40,20 @@ const repeatsRequest = 'After retryAfterMilliseconds, call next; it repeats this
  */
 export const withBusyRetry = (error: WorkflowAutomationError, next?: WorkflowNextCommand) => {
   if (!busyRefusalCodes.has(error.code)) return error;
-  const wait = error.retryAfterMilliseconds ?? defaultBusyRetryMilliseconds;
+  const wait = continuesPreparation(next) ? 0 : (error.retryAfterMilliseconds ?? defaultBusyRetryMilliseconds);
   const repeat = next ?? error.next;
+  const base = next ? EffectString.replace(jobResumeHintPattern, '')(error.message) : error.message;
+  const hints = next
+    ? EffectArray.filterMap(placeholderHints, ([token, hint]) =>
+        EffectString.includes(token)(next.cli) ? Result.succeed(hint) : Result.failVoid,
+      )
+    : [];
   return WorkflowAutomationError.make({
     code: error.code,
     message:
-      next && !EffectString.endsWith(repeatsRequest)(error.message)
-        ? `${error.message} ${repeatsRequest}`
-        : error.message,
+      next && !EffectString.includes(repeatsRequest)(base)
+        ? EffectArray.join([base, repeatsRequest, ...hints], ' ')
+        : base,
     retryable: true,
     retryAfterMilliseconds: Math.min(busyRetryCapMilliseconds, Math.max(0, Math.ceil(wait))),
     ...(error.gate === undefined ? {} : {gate: error.gate}),
@@ -93,7 +113,8 @@ const finishRetryNext = (input: Readonly<Record<string, unknown>>): WorkflowNext
       ['caller-cwd', args.callerCwd],
       ['finish-ref', args.finishRef],
       ['prepare-ref', args.prepareRef],
-      ['proposal', args.proposal],
+      // The proposal is in next.arguments; the CLI line names it by placeholder instead of repeating it.
+      ['proposal', args.proposal === undefined ? undefined : '<proposal>'],
       ['resume', args.resume],
     ]),
     arguments: args,

@@ -1,3 +1,4 @@
+import {jobResumeHint} from './busy_refusal.js';
 import {SecureRandom} from 'effect/crypto';
 import {
   Array as EffectArray,
@@ -59,8 +60,7 @@ const retryableContention = (error: unknown): error is WorkflowAutomationError =
   Schema.is(WorkflowAutomationError)(error) &&
   error.retryable === true &&
   ['memory-busy', 'admission-busy', 'state-busy', 'job-busy', 'evidence-busy'].includes(error.code);
-const resumeAfterContention = (runId: string, jobId: string) =>
-  `Inspect status/result and existing canonical receipts, then resume job ${jobId} in run ${runId} with the same operation IDs after contention clears.`;
+const resumeAfterContention = jobResumeHint;
 const id = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u));
 const hash = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
 const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;

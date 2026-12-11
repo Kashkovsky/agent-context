@@ -14,6 +14,7 @@ import type {WorkflowBinding} from '../workflow_memory/protocol.js';
 import {requireWorkflowGraphProjectHint, resolveWorkflowGraphScope} from '../workflow_memory/graph_scope.js';
 import {resolveWorkflowBinding} from '../workflow_memory/profile.js';
 import {nativeWorkflowError} from './memory.js';
+import {busyRetryCapMilliseconds} from './busy_refusal.js';
 import {shellQuote} from '../utils.js';
 
 /** The first readiness condition this status fails, in plain words; undefined means exact current ready evidence. */
@@ -51,14 +52,12 @@ const graphIndexArgs = (project: string | undefined) => [
 const graphIndexCommand = (project: string | undefined) =>
   `threadnote ${EffectArray.join(EffectArray.map(graphIndexArgs(project), shellQuote), ' ')}`;
 
-/** A graph refusal asks for a retry no later than this; the caller polls again while a build runs. */
-const workflowGraphRetryCapMilliseconds = 60_000;
 const workflowGraphRetryMilliseconds = 15_000;
 
 /** The wait one live build reports: its phase ETA, or one poll interval for each place ahead of it in the queue. */
 const buildWaitMilliseconds = (build: ObservedCodeGraphBuildStatus) =>
   Math.min(
-    workflowGraphRetryCapMilliseconds,
+    busyRetryCapMilliseconds,
     Math.max(
       1_000,
       Math.ceil(
@@ -67,11 +66,14 @@ const buildWaitMilliseconds = (build: ObservedCodeGraphBuildStatus) =>
     ),
   );
 
+const startedAtMilliseconds = (build: ObservedCodeGraphBuildStatus) => Date.parse(build.timestamps.startedAt) || 0;
+
 /**
- * Live builds that decide when this checkout's graph can be ready: any builder or waiter of this worktree, and any
- * whole-repository build, because the graph writer lock is shared by the repository. Unreadable status reads as none.
+ * Builds that decide when this checkout's graph can be ready: any live builder or waiter of this worktree, and any
+ * live whole-repository build, because the graph writer lock is shared by the repository. It also names the newest
+ * build of this worktree when that build failed or its owner exited. Unreadable status reads as no build.
  */
-const liveWorkflowGraphBuilds = Effect.fn('workflowAutomation.liveGraphBuilds')(
+const observeWorkflowGraphBuilds = Effect.fn('workflowAutomation.observeGraphBuilds')(
   function* (config: RuntimeConfig, status: CodeGraphStatus) {
     const path = yield* Path.Path;
     const {checkoutId, worktreeId} = status.identity;
@@ -82,38 +84,69 @@ const liveWorkflowGraphBuilds = Effect.fn('workflowAutomation.liveGraphBuilds')(
         ? []
         : [codeGraphLayout(path, config.agentContextHome, checkoutId, worktreeId, scopeId)]),
     ];
-    const statuses = EffectArray.flatten(yield* Effect.forEach(layouts, readCodeGraphBuildStatuses));
-    const live = EffectArray.dedupeWith(
-      EffectArray.filter(statuses, build => build.observation.liveness === 'active'),
+    const statuses = EffectArray.dedupeWith(
+      EffectArray.flatten(yield* Effect.forEach(layouts, readCodeGraphBuildStatuses)),
       (left: ObservedCodeGraphBuildStatus, right: ObservedCodeGraphBuildStatus) => left.buildId === right.buildId,
     );
+    const live = EffectArray.filter(statuses, build => build.observation.liveness === 'active');
+    const newest = EffectArray.reduce(
+      EffectArray.filter(statuses, build => build.identity.worktreeId === worktreeId),
+      undefined as ObservedCodeGraphBuildStatus | undefined,
+      (latest, build) => (latest && startedAtMilliseconds(latest) >= startedAtMilliseconds(build) ? latest : build),
+    );
+    const liveness = newest?.observation.liveness;
     return {
       own: EffectArray.some(live, build => build.identity.worktreeId === worktreeId),
       retryAfterMilliseconds: live.length
         ? Math.max(...EffectArray.map(live, buildWaitMilliseconds))
         : workflowGraphRetryMilliseconds,
+      ...(newest && (liveness === 'failed' || liveness === 'abandoned')
+        ? {
+            failed: {
+              startedAt: startedAtMilliseconds(newest),
+              reason:
+                liveness === 'failed'
+                  ? `it failed: ${newest.error?.summary ?? 'reason not reported'}`
+                  : `its process exited before it finished (${newest.observation.reason ?? 'owner-exited'})`,
+            },
+          }
+        : {}),
     };
   },
   // An invalid layout identity is a defect there; it still only means no build is known.
-  Effect.catchCause(() => Effect.succeed({own: false, retryAfterMilliseconds: workflowGraphRetryMilliseconds})),
+  Effect.catchCause(() =>
+    Effect.succeed({
+      own: false,
+      retryAfterMilliseconds: workflowGraphRetryMilliseconds,
+      failed: undefined as {readonly startedAt: number; readonly reason: string} | undefined,
+    }),
+  ),
 );
 
 const graphWarmIntervalMillis = 30_000;
+const graphWarmMarker = (config: RuntimeConfig, path: Path.Path, checkout: string) =>
+  path.join(config.agentContextHome, 'runtime', 'graph-warm', `${sha256HexSync(checkout)}.txt`);
 
-/**
- * Start a background graph index for a released build, at most once for each checkout every 30 seconds. A recent
- * start counts as warming. A spawn failure never fails the caller.
- */
+/** When this runtime last started a background graph index for the checkout, if ever. */
+const lastWorkflowGraphWarm = Effect.fn('workflowAutomation.lastGraphWarm')(
+  function* (config: RuntimeConfig, checkout: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const last = Number(yield* fs.readFileString(graphWarmMarker(config, path, checkout)));
+    return Number.isFinite(last) ? Option.some(last) : Option.none<number>();
+  },
+  Effect.catchCause(() => Effect.succeed(Option.none<number>())),
+);
+
+/** Start a detached background graph index for a released build and record when. A spawn failure never fails. */
 const warmWorkflowGraph = Effect.fn('workflowAutomation.warmGraph')(
   function* (config: RuntimeConfig, checkout: string, args: readonly string[]) {
     if (!isStandaloneThreadnoteBuild()) return false;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const system = yield* SystemInfo;
-    const marker = path.join(config.agentContextHome, 'runtime', 'graph-warm', `${sha256HexSync(checkout)}.txt`);
+    const marker = graphWarmMarker(config, path, checkout);
     const now = yield* Clock.currentTimeMillis;
-    const last = yield* fs.readFileString(marker).pipe(Effect.map(Number), Effect.option);
-    if (Option.isSome(last) && now - last.value < graphWarmIntervalMillis) return true;
     const started = yield* runDetachedCommandEffect(system.executablePath, args, {
       cwd: checkout,
       env: {...system.environment(), THREADNOTE_HOME: config.agentContextHome},
@@ -129,19 +162,51 @@ const warmWorkflowGraph = Effect.fn('workflowAutomation.warmGraph')(
 );
 
 /**
- * Make sure one background build will make this checkout's graph ready, and say how long to wait. A live builder or
- * waiter of this worktree is reused; otherwise a released build starts one. A source build cannot start one.
+ * What makes this checkout's graph ready: a live build of this worktree (reused), a background build started now, a
+ * build requested in the last 30 seconds that is not live yet, a failed newest build, or nothing. A failed or exited
+ * build newer than this runtime's last start is reported, never started again in a loop. A source build cannot start
+ * one.
  */
+type WorkflowGraphBuild =
+  | {readonly state: 'live' | 'started' | 'requested' | 'none'; readonly retryAfterMilliseconds: number}
+  | {readonly state: 'failed'; readonly reason: string; readonly retryAfterMilliseconds: number};
+
 const startWorkflowGraphBuild = Effect.fn('workflowAutomation.startGraphBuild')(function* (
   config: RuntimeConfig,
   checkout: string,
   args: readonly string[],
   status: CodeGraphStatus | undefined,
-) {
-  const live = status === undefined ? undefined : yield* liveWorkflowGraphBuilds(config, status);
-  const building = live?.own === true || (yield* warmWorkflowGraph(config, checkout, args));
-  return {building, retryAfterMilliseconds: live?.retryAfterMilliseconds ?? workflowGraphRetryMilliseconds};
+): Effect.fn.Return<WorkflowGraphBuild, never, CommandExecutor | FileSystem.FileSystem | Path.Path | SystemInfo> {
+  const builds = status === undefined ? undefined : yield* observeWorkflowGraphBuilds(config, status);
+  const wait = builds?.retryAfterMilliseconds ?? workflowGraphRetryMilliseconds;
+  if (builds?.own) return {state: 'live', retryAfterMilliseconds: wait};
+  const last = Option.getOrUndefined(yield* lastWorkflowGraphWarm(config, checkout));
+  if (builds?.failed && builds.failed.startedAt >= (last ?? 0))
+    return {state: 'failed', reason: builds.failed.reason, retryAfterMilliseconds: 0};
+  const now = yield* Clock.currentTimeMillis;
+  if (last !== undefined && now - last < graphWarmIntervalMillis)
+    return {state: 'requested', retryAfterMilliseconds: wait};
+  return (yield* warmWorkflowGraph(config, checkout, args))
+    ? {state: 'started', retryAfterMilliseconds: wait}
+    : {state: 'none', retryAfterMilliseconds: 0};
 });
+
+/** The plain-words state of the build, and the command to run first when no build will make the graph ready. */
+const graphBuildSentence = (build: WorkflowGraphBuild, command: string) => {
+  const run = `Run \`${command}\` from callerCwd first.`;
+  switch (build.state) {
+    case 'live':
+      return 'A background graph build runs for this checkout.';
+    case 'started':
+      return 'A background graph build started for this checkout.';
+    case 'requested':
+      return `A background graph build was requested less than 30 seconds ago, but it does not run now. If this repeats, run \`${command}\` from callerCwd first.`;
+    case 'failed':
+      return `The last graph build for this checkout did not finish: ${build.reason}. ${run}`;
+    case 'none':
+      return `No graph build runs for this checkout. ${run}`;
+  }
+};
 
 /**
  * A source-bound readiness check. It never indexes in the call: when the graph is not ready it makes sure one
@@ -178,12 +243,7 @@ export const makeWorkflowGraphAdapter = Effect.fn('workflowAutomation.graphAdapt
           const build = yield* startWorkflowGraphBuild(config, repo, graphIndexArgs(project?.name), status);
           return yield* WorkflowAutomationError.make({
             code: 'evidence-not-ready',
-            message:
-              `Graph evidence is not exact current: ${notReady}. ` +
-              (build.building
-                ? 'A background graph build runs for this checkout. '
-                : `Run \`${graphIndexCommand(project?.name)}\` from callerCwd. `) +
-              'Retry after retryAfterMilliseconds. Discovery must remain blocked.',
+            message: `Graph evidence is not exact current: ${notReady}. ${graphBuildSentence(build, graphIndexCommand(project?.name))}`,
             retryable: true,
             retryAfterMilliseconds: build.retryAfterMilliseconds,
           });
@@ -202,7 +262,7 @@ export const makeWorkflowGraphAdapter = Effect.fn('workflowAutomation.graphAdapt
           Schema.is(CodeGraphStoreBusyError)(error) || Schema.is(CodeGraphStoreTransientIoError)(error)
             ? WorkflowAutomationError.make({
                 code: 'evidence-busy',
-                message: 'The graph evidence store is busy. Preserve this run and retry after retryAfterMilliseconds.',
+                message: 'The graph evidence store is busy.',
                 retryable: true,
                 retryAfterMilliseconds: workflowGraphRetryMilliseconds,
               })
@@ -259,11 +319,12 @@ export const requireWorkflowGraphScope = Effect.fn('workflowAutomation.requireGr
     return {status, ready: isReady(status, [input.checkout, yield* fs.realPath(input.checkout)], binding.graphProject)};
   }).pipe(Effect.orElseSucceed(() => ({status: undefined, ready: false})));
   if (observed.ready) return;
-  const warming = (yield* startWorkflowGraphBuild(config, input.checkout, indexArgs, observed.status)).building;
+  const build = yield* startWorkflowGraphBuild(config, input.checkout, indexArgs, observed.status);
+  const warming = build.state === 'live' || build.state === 'started' || build.state === 'requested';
   if (input.policy === 'strict')
     return yield* WorkflowAutomationError.make({
       code: 'evidence-unavailable',
-      message: `A strict run requires an already-published ready graph; ${warming ? 'a background index started; run `threadnote graph status` from callerCwd to see when it is done, then retry' : `run \`${graphIndexCommand(project)}\` from callerCwd, then retry`}. No run was created.`,
+      message: `A strict run requires an already-published ready graph. ${graphBuildSentence(build, graphIndexCommand(project))} ${warming ? 'Run `threadnote graph status` from callerCwd to see when it is done, then retry.' : 'Then retry.'} No run was created.`,
       retryable: warming,
     });
 });
