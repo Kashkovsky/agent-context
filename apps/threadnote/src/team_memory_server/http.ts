@@ -17,6 +17,13 @@ import {
 import {makeTeamMemoryMetrics, type TeamMemoryMetrics, type TeamMemoryRoute} from './metrics.js';
 import {makeTeamMemoryRecallGate, teamMemoryToolHandlerWrapper, type TeamMemoryRecallGate} from './recall_gate.js';
 import {makeTeamMemorySessions, type TeamMemorySessions} from './sessions.js';
+import {
+  handleGitHubWebhook,
+  publishNotificationShare,
+  TEAM_MEMORY_GITHUB_WEBHOOK_PATH,
+  TEAM_MEMORY_PUBLISH_NOTIFICATION_MAX_BYTES,
+  TEAM_MEMORY_PUBLISH_NOTIFICATION_PATH,
+} from './webhook.js';
 import type {TeamMemoryWriter} from './write_pipeline.js';
 
 export const TEAM_MEMORY_MCP_PATH = '/mcp';
@@ -43,6 +50,11 @@ export interface TeamMemoryHttpAppOptions {
   readonly registerTools: (server: EffectMcpServerAdapter) => void;
   readonly version: string;
   readonly writer?: Pick<TeamMemoryWriter, 'shareGauges' | 'shareStatuses' | 'stuckShareNotices'>;
+  /**
+   * Signals that a share changed in Git, from a publish notification or a verified webhook; the writer refresh
+   * queue coalesces it. Without it, both routes are not found.
+   */
+  readonly requestRefresh?: (share: string) => Effect.Effect<boolean>;
 }
 
 export interface TeamMemoryHttpApp {
@@ -210,12 +222,71 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
         ? 'metrics'
         : pathname === TEAM_MEMORY_MCP_PATH
           ? 'mcp'
-          : 'other';
+          : pathname === TEAM_MEMORY_PUBLISH_NOTIFICATION_PATH
+            ? 'notify'
+            : pathname === TEAM_MEMORY_GITHUB_WEBHOOK_PATH
+              ? 'webhook'
+              : 'other';
+
+  /** The body bytes under a size limit, or `undefined` when the body is larger or cannot be read. */
+  const bodyBytes = (request: HttpServerRequest.HttpServerRequest, limit: number) =>
+    Effect.provideService(request.arrayBuffer, HttpIncomingMessage.MaxBodySize, ByteSize.bytes(limit)).pipe(
+      Effect.map(buffer => new Uint8Array(buffer)),
+      Effect.option,
+      Effect.map(Option.getOrUndefined),
+    );
+
+  /**
+   * The publish notification of a laptop, after its push. It needs no token: it carries only a share ID and can only
+   * queue a coalesced refresh. Every well-formed notification gets `202`, so the route does not tell which shares
+   * the writer serves.
+   */
+  const publishNotification = (
+    request: HttpServerRequest.HttpServerRequest,
+    requestRefresh: (share: string) => Effect.Effect<boolean>,
+  ) =>
+    Effect.gen(function* () {
+      if (request.method !== 'POST') return json({error: 'method-not-allowed'}, 405, {allow: 'POST'});
+      const body = yield* bodyBytes(request, TEAM_MEMORY_PUBLISH_NOTIFICATION_MAX_BYTES);
+      const share = body === undefined ? undefined : publishNotificationShare(new TextDecoder().decode(body));
+      if (share === undefined) return json({error: 'bad-request'}, 400);
+      yield* requestRefresh(share);
+      return json({status: 'accepted'}, 202);
+    });
+
+  /** The optional GitHub push webhook; see `handleGitHubWebhook`. A bad signature changes nothing. */
+  const githubWebhook = (
+    request: HttpServerRequest.HttpServerRequest,
+    requestRefresh: (share: string) => Effect.Effect<boolean>,
+  ) =>
+    Effect.gen(function* () {
+      const secret =
+        options.configSource.githubWebhookSecret === undefined
+          ? undefined
+          : yield* options.configSource.githubWebhookSecret;
+      if (secret === undefined) return json({error: 'not-found'}, 404);
+      if (request.method !== 'POST') return json({error: 'method-not-allowed'}, 405, {allow: 'POST'});
+      const body = yield* bodyBytes(request, options.limits.maxRequestBodyBytes);
+      if (body === undefined) return tooLarge;
+      const outcome = handleGitHubWebhook({
+        body,
+        event: request.headers['x-github-event'],
+        secret,
+        shares: (yield* options.configSource.current).shares,
+        signature: request.headers['x-hub-signature-256'],
+      });
+      for (const share of outcome.shares) yield* requestRefresh(share);
+      return json(outcome.body, outcome.status);
+    });
 
   const respond = (request: HttpServerRequest.HttpServerRequest, pathname: string) =>
     Effect.gen(function* () {
       if (pathname === '/healthz') return json({status: 'ok'}, 200);
       if (pathname === '/readyz') return yield* ready;
+      if (pathname === TEAM_MEMORY_PUBLISH_NOTIFICATION_PATH && options.requestRefresh !== undefined)
+        return yield* publishNotification(request, options.requestRefresh);
+      if (pathname === TEAM_MEMORY_GITHUB_WEBHOOK_PATH && options.requestRefresh !== undefined)
+        return yield* githubWebhook(request, options.requestRefresh);
       if (pathname !== '/metrics' && pathname !== TEAM_MEMORY_MCP_PATH && pathname !== TEAM_MEMORY_SHARE_HEALTH_PATH)
         return json({error: 'not-found'}, 404);
       if (!(yield* authorized(request))) return unauthorized;

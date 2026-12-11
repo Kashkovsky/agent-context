@@ -21,7 +21,10 @@ const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
 
 const TeamMemoryShareConfig = Schema.Struct({
   id: ShareId,
-  /** Not read in phase 1: the share registry holds the clone. Config onboarding (P4) clones from it. */
+  /**
+   * The Git remote of the share. A share that is not in the share registry yet is cloned from it (config
+   * onboarding), and a GitHub push webhook names the share by it.
+   */
   remote: Schema.optionalKey(Schema.String),
 });
 
@@ -37,6 +40,8 @@ const TeamMemoryLimitsConfig = Schema.Struct({
 const TeamMemoryServerConfigFile = Schema.Struct({
   version: Schema.Literal(1),
   bearerTokenFile: Schema.String.check(Schema.isMinLength(1)),
+  /** The secret of the optional GitHub push webhook; without it, the webhook route does not exist. */
+  githubWebhookSecretFile: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1))),
   shares: Schema.Array(TeamMemoryShareConfig).check(Schema.isMinLength(1)),
   limits: Schema.optionalKey(TeamMemoryLimitsConfig),
 });
@@ -70,6 +75,7 @@ export interface TeamMemoryShare {
 
 export interface TeamMemoryServerConfig {
   readonly bearerTokenFile: string;
+  readonly githubWebhookSecretFile?: string;
   readonly limits: TeamMemoryLimits;
   readonly shares: readonly TeamMemoryShare[];
 }
@@ -87,6 +93,11 @@ export interface TeamMemoryConfigSource {
    * is missing, empty or unreadable: the server then fails closed and refuses every authenticated request.
    */
   readonly bearerTokenDigest: Effect.Effect<string | undefined>;
+  /**
+   * The GitHub webhook secret, read again when its file changes. `undefined` when the config names no secret file,
+   * or the file is missing, empty or unreadable: the webhook route then does not exist.
+   */
+  readonly githubWebhookSecret?: Effect.Effect<string | undefined>;
 }
 
 /** Files are checked at most this often, so a request does not pay for a `stat` each time. */
@@ -156,6 +167,9 @@ export const parseTeamMemoryServerConfig = (text: string, configDirectory: strin
         return Effect.fail(TeamMemoryConfigError.make({message: 'Invalid team memory config: duplicate share id.'}));
       return Effect.succeed<TeamMemoryServerConfig>({
         bearerTokenFile: path.resolve(configDirectory, file.bearerTokenFile),
+        ...(file.githubWebhookSecretFile === undefined
+          ? {}
+          : {githubWebhookSecretFile: path.resolve(configDirectory, file.githubWebhookSecretFile)}),
         limits: {...DEFAULT_TEAM_MEMORY_LIMITS, ...file.limits},
         shares: EffectArray.map(file.shares, share => ({
           id: share.id,
@@ -172,6 +186,12 @@ interface TokenState {
   readonly checkedAt: number;
   readonly digest: string | undefined;
   readonly file: string;
+}
+
+interface SecretState {
+  readonly checkedAt: number;
+  readonly file: string | undefined;
+  readonly secret: string | undefined;
 }
 
 /** Reads the server config at start, and again whenever the file changes, without a restart. */
@@ -220,7 +240,23 @@ export const makeTeamMemoryConfigSource = Effect.fnUntraced(function* (configPat
       );
     return token.digest;
   });
-  return {current, bearerTokenDigest} satisfies TeamMemoryConfigSource;
+  // The webhook secret is read like the token: at most once per check interval, and again when the file changes.
+  let webhook: SecretState | undefined;
+  const githubWebhookSecret = Effect.gen(function* () {
+    const file = (yield* current).githubWebhookSecretFile;
+    const now = yield* Clock.currentTimeMillis;
+    if (
+      webhook !== undefined &&
+      webhook.file === file &&
+      now - webhook.checkedAt < TEAM_MEMORY_FILE_CHECK_INTERVAL_MILLISECONDS
+    )
+      return webhook.secret;
+    const text = file === undefined ? Option.none() : yield* Effect.option(fs.readFileString(file));
+    const trimmed = Option.isSome(text) ? EffectString.trim(text.value) : '';
+    webhook = {checkedAt: now, file, secret: trimmed.length === 0 ? undefined : trimmed};
+    return webhook.secret;
+  });
+  return {current, bearerTokenDigest, githubWebhookSecret} satisfies TeamMemoryConfigSource;
 });
 
 export type TeamMemoryNotReadyReason =
@@ -289,3 +325,49 @@ export function teamMemoryScope(
     shares: EffectArray.map(config.shares, share => ({root: cursorCloudMemoryRoot(user, share.id), team: share.id})),
   };
 }
+
+/** The config onboarding pass runs this often, so a share added to the config file is served without a restart. */
+export const TEAM_MEMORY_SHARE_ONBOARDING_INTERVAL_MILLISECONDS = 15_000;
+
+/** What config onboarding needs from the writer. */
+export interface TeamMemoryOnboardingTarget {
+  readonly hasShare: (share: string) => boolean;
+  readonly addShare: (share: {readonly id: string; readonly worktree: string}) => Effect.Effect<void>;
+}
+
+/**
+ * One config onboarding pass: each configured share that the writer does not serve yet is served. A share that is
+ * not in the share registry is cloned from its configured `remote` first, as `threadnote share init` does, without
+ * a push; the writer pushes its setup commit with the share backlog. An interrupted clone is recovered when it
+ * matches exactly. A share without a remote, a read-only share, or a failed clone is left out and reported by
+ * readiness; the next pass tries it again. The command and the tool catalog do not change: tools resolve the shares
+ * from the config on each call.
+ */
+export const onboardTeamMemoryShares = Effect.fnUntraced(function* (
+  runtime: RuntimeConfig,
+  config: TeamMemoryServerConfig,
+  writer: TeamMemoryOnboardingTarget,
+) {
+  const {recoverShareInit, runShareInit} = yield* Effect.promise(() => import('../share/admin.js'));
+  for (const share of config.shares) {
+    if (writer.hasShare(share.id)) continue;
+    let team = (yield* readTeamsFile(runtime)).teams[share.id];
+    if (team === undefined && share.remote !== undefined) {
+      const remote = share.remote;
+      const cloned = yield* Effect.gen(function* () {
+        const options = {push: false, setDefault: false, team: share.id};
+        if (!(yield* recoverShareInit(runtime, remote, options))) yield* runShareInit(runtime, remote, options);
+        return true;
+      }).pipe(
+        Effect.catchCause(cause =>
+          Effect.as(Effect.logError(`Team memory share ${share.id}: the clone of its remote failed.`, cause), false),
+        ),
+      );
+      if (!cloned) continue;
+      yield* Console.error(`Team memory share ${share.id} was cloned from its configured remote.`);
+      team = (yield* readTeamsFile(runtime)).teams[share.id];
+    }
+    if (team === undefined || shareTeamAccess(team) !== 'read-write') continue;
+    yield* writer.addShare({id: share.id, worktree: team.worktree});
+  }
+});

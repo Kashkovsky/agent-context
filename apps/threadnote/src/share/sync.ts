@@ -8,6 +8,7 @@ import {SystemInfo} from '@threadnote/platform/system';
 import {loadRecallMemoryIdentities} from '@threadnote/recall/index';
 import {refreshRecallDerivedIndexesAfterCanonicalMutation} from '@threadnote/recall/mcp/refresh';
 import {uriSegment} from '@threadnote/workspace/manifest';
+import {notifySharePublished, sharePublishNotificationEndpoint} from './publish_notification.js';
 
 import type {ShareRuntime, ShareSyncOptions, ShareTeamConfig} from '../types.js';
 
@@ -550,6 +551,13 @@ const runShareSyncForTeam = Effect.fn('share.runShareSyncForTeam')(function* (
   if (readOnly) {
     yield* Console.log(`Read-only shared team "${team.name}": push disabled.`);
   } else if (options.push !== false) {
+    // Only with a notification endpoint: whether this push brings new commits to the remote.
+    const notify =
+      !dryRun && (yield* sharePublishNotificationEndpoint) !== undefined
+        ? yield* runCommand(git, ['-C', worktree, 'rev-list', '--count', '@{u}..HEAD'], {allowFailure: true}).pipe(
+            Effect.map(ahead => ahead.exitCode === 0 && Number(Effect2.pipe(ahead.stdout, EffectString.trim)) > 0),
+          )
+        : false;
     const pushResult = dryRun
       ? undefined
       : yield* runCommand(git, ['-C', worktree, 'push', DEFAULT_GIT_REMOTE_NAME], {allowFailure: true});
@@ -559,7 +567,7 @@ const runShareSyncForTeam = Effect.fn('share.runShareSyncForTeam')(function* (
       throw ShareOperationError.make({
         message: `git push failed in ${worktree}: ${Effect2.pipe(pushResult.stderr, EffectString.trim) || Effect2.pipe(pushResult.stdout, EffectString.trim) || 'unknown error'}`,
       });
-    }
+    } else if (notify) yield* notifySharePublished(team.name);
   }
 });
 

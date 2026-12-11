@@ -141,6 +141,8 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
   commitMessage: string,
   options: {
     readonly dryRun?: boolean;
+    /** Server mode: the environment of every Git call, for example with the C locale. */
+    readonly env?: NodeJS.ProcessEnv;
     /** Server mode: fsync the Git objects and references of the stage and the commit. */
     readonly fsync?: boolean;
     readonly ignoreMissingRemovePaths?: boolean;
@@ -167,7 +169,8 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
           ...paths,
         ]
       : [...gitConfig, '-C', worktree, 'add', '--', ...paths];
-  const stageResult = yield* runGitCommand(dryRun, git, stageArgs, `git ${verb} failed`);
+  const commandOptions = options.env === undefined ? {} : {env: options.env};
+  const stageResult = yield* runGitCommand(dryRun, git, stageArgs, `git ${verb} failed`, commandOptions);
   if (stageResult) {
     messages.push(`git ${verb}: ${Effect2.pipe(stageResult.stdout, EffectString.trim) || 'ok'}`);
   }
@@ -181,7 +184,7 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
     const staged = yield* runCommand(
       git,
       ['-C', worktree, 'diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD', '--', ...paths],
-      {allowFailure: true},
+      {allowFailure: true, ...commandOptions},
     );
     if (staged.exitCode !== 0) {
       return yield* ShareOperationError.make({
@@ -195,7 +198,7 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
       const commitResult = yield* runCommand(
         git,
         [...gitConfig, '-C', worktree, 'commit', '-m', commitMessage, '--only', '--', ...commitPaths],
-        {allowFailure: true},
+        {allowFailure: true, ...commandOptions},
       );
       if (commitResult.exitCode !== 0) {
         const detail =
@@ -222,6 +225,7 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
     git,
     ['-C', worktree, 'push', DEFAULT_GIT_REMOTE_NAME],
     'git push failed',
+    commandOptions,
   );
   if (pushResult) {
     messages.push(
@@ -666,12 +670,13 @@ const runGitCommand = Effect.fn('share.runGitCommand')(function* (
   git: string,
   args: readonly string[],
   failureLabel: string,
+  options: {readonly env?: NodeJS.ProcessEnv} = {},
 ) {
   if (dryRun) {
     yield* Console.log(`Would run: ${formatShellCommand(git, args)}`);
     return undefined;
   }
-  const result = yield* runCommand(git, args, {allowFailure: true});
+  const result = yield* runCommand(git, args, {allowFailure: true, ...options});
   if (result.exitCode !== 0) {
     return yield* ShareOperationError.make({
       message: `${failureLabel}: ${Effect2.pipe(result.stderr, EffectString.trim) || Effect2.pipe(result.stdout, EffectString.trim) || 'unknown error'}`,

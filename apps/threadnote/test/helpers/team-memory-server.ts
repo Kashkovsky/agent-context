@@ -47,18 +47,23 @@ export function registerIdentityFixtureTool(server: EffectMcpServerAdapter): voi
   );
 }
 
+/** A configured share: its ID, or its ID and Git remote. */
+export type TeamMemoryFixtureShare = string | {readonly id: string; readonly remote: string};
+
 export const writeTeamMemoryFixtureConfig = Effect.fnUntraced(function* (
   configPath: string,
-  shares: readonly string[],
+  shares: readonly TeamMemoryFixtureShare[],
   limits: Partial<TeamMemoryLimits> = {},
+  extra: Readonly<Record<string, unknown>> = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   yield* fs.writeFileString(
     configPath,
     JSON.stringify({
+      ...extra,
       bearerTokenFile: 'token',
       limits,
-      shares: EffectArray.map(shares, id => ({id})),
+      shares: EffectArray.map(shares, share => (typeof share === 'string' ? {id: share} : share)),
       version: 1,
     }),
   );
@@ -70,7 +75,10 @@ export const makeTeamMemoryFixture = Effect.fnUntraced(function* (
     readonly limits?: Partial<TeamMemoryLimits>;
     readonly readiness?: TeamMemoryHttpAppOptions['readiness'];
     readonly registerTools?: (server: EffectMcpServerAdapter) => void;
-    readonly shares?: readonly string[];
+    readonly requestRefresh?: TeamMemoryHttpAppOptions['requestRefresh'];
+    readonly shares?: readonly TeamMemoryFixtureShare[];
+    /** A GitHub webhook secret, written to a file that the config names. */
+    readonly webhookSecret?: string;
     readonly writer?: TeamMemoryHttpAppOptions['writer'];
   } = {},
 ) {
@@ -78,7 +86,14 @@ export const makeTeamMemoryFixture = Effect.fnUntraced(function* (
   const path = yield* Path.Path;
   const directory = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-server-'});
   const configPath = path.join(directory, 'config.json');
-  yield* writeTeamMemoryFixtureConfig(configPath, options.shares ?? ['docs', 'mobile'], options.limits);
+  if (options.webhookSecret !== undefined)
+    yield* fs.writeFileString(path.join(directory, 'webhook-secret'), `${options.webhookSecret}\n`);
+  yield* writeTeamMemoryFixtureConfig(
+    configPath,
+    options.shares ?? ['docs', 'mobile'],
+    options.limits,
+    options.webhookSecret === undefined ? {} : {githubWebhookSecretFile: 'webhook-secret'},
+  );
   yield* fs.writeFileString(path.join(directory, 'token'), `${TEAM_MEMORY_FIXTURE_TOKEN}\n`);
   const configSource = yield* makeTeamMemoryConfigSource(configPath);
   const app = yield* makeTeamMemoryHttpApp({
@@ -87,6 +102,7 @@ export const makeTeamMemoryFixture = Effect.fnUntraced(function* (
     limits: {...DEFAULT_TEAM_MEMORY_LIMITS, ...options.limits},
     name: 'threadnote',
     ...(options.readiness === undefined ? {} : {readiness: options.readiness}),
+    ...(options.requestRefresh === undefined ? {} : {requestRefresh: options.requestRefresh}),
     registerTools: options.registerTools ?? registerIdentityFixtureTool,
     version: '1.0.0',
     ...(options.writer === undefined ? {} : {writer: options.writer}),
@@ -104,7 +120,12 @@ export const makeTeamMemoryFixture = Effect.fnUntraced(function* (
         headers.accept = 'application/json, text/event-stream';
       }
       const web = new Request(`http://team-memory.test${input.path ?? '/mcp'}`, {
-        body: input.body === undefined ? undefined : JSON.stringify(input.body),
+        body:
+          input.body === undefined
+            ? undefined
+            : typeof input.body === 'string'
+              ? input.body
+              : JSON.stringify(input.body),
         headers,
         method: input.method ?? (input.body === undefined ? 'GET' : 'POST'),
       });

@@ -278,6 +278,33 @@ describe('team memory write pipeline', () => {
       expect(structured(yield* write(writer, worktrees, 'mobile', 'sync'))).toMatchObject({share: 'mobile'});
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
+
+  effectIt.effect('an operator retry keeps rebase-stuck while the rebase still cannot be aborted', () =>
+    Effect.gen(function* () {
+      let midRebase = false;
+      const git = makeScriptedShareGit(
+        worktree => (EffectString.endsWith('docs')(worktree) ? fails(' ! [rejected] main -> main (fetch first)') : ok),
+        call => {
+          if (!EffectString.endsWith('docs')(call.worktree)) return undefined;
+          if (call.args[0] === 'rebase')
+            return Effect.sync(() => {
+              midRebase = true;
+              return gitResult('', 1, 'error: could not apply');
+            });
+          if (midRebase && EffectArray.join(call.args, ' ') === 'rev-parse --abbrev-ref HEAD')
+            return Effect.succeed(gitResult('HEAD\n'));
+          return undefined;
+        },
+      );
+      const {writer, worktrees} = yield* startWriter(git.runner);
+      yield* write(writer, worktrees, 'docs', 'first');
+      yield* until(
+        'a rebase-stuck docs share',
+        Effect.map(writer.shareStatuses, statuses => statuses[0]?.reason === 'rebase-stuck'),
+      );
+      expect(yield* writer.retryShare('docs')).toMatchObject({reason: 'rebase-stuck', state: 'stuck'});
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
 });
 
 effectIt.layer(TestSystemInfoLayer)('push failure classes', it => {

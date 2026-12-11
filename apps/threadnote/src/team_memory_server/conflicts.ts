@@ -1,6 +1,6 @@
 import {Array as EffectArray, Effect, FileSystem, Option, Order, Path, Schema, String as EffectString} from 'effect';
-import {syncDirectoryBestEffort, syncWritableFile} from '@threadnote/platform/file/durability';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {writeJsonFileDurably} from './lane.js';
 
 /**
  * The server conflict records, one JSON file per conflict in the writer data home. They are on the writer volume,
@@ -76,14 +76,7 @@ export const makeTeamMemoryConflictStore = Effect.fn('teamMemory.conflictStore')
   const services = yield* Effect.context<FileSystem.FileSystem>();
 
   const writeRecord = (conflict: TeamMemoryServerConflict) =>
-    Effect.gen(function* () {
-      const file = fileOf(conflict.id);
-      const temporary = `${file}.tmp`;
-      yield* fs.writeFileString(temporary, JSON.stringify(conflict), {mode: 0o600});
-      yield* syncWritableFile(fs, temporary);
-      yield* fs.rename(temporary, file);
-      yield* syncDirectoryBestEffort(fs, directory);
-    });
+    writeJsonFileDurably(fs, directory, fileOf(conflict.id), conflict);
 
   /**
    * Records a conflict durably; returns false when the same conflict is already recorded, open or resolved. When

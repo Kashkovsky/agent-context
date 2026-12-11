@@ -142,7 +142,7 @@ export function makePushLane(dependencies: LaneDependencies, reconciler: LaneRec
           const integrated = yield* reconciler
             .integrateRemote(lane, branch)
             .pipe(Effect.orElseSucceed(() => 'transient' as const));
-          if (integrated === 'ok') {
+          if (integrated === 'ok' || integrated === 'unchanged') {
             pushFirst = true;
             continue;
           }

@@ -11,7 +11,7 @@ import {
   String as EffectString,
 } from 'effect';
 import {parseMemoryDocument} from '@threadnote/memory/document';
-import {syncDirectoryBestEffort, syncWritableFile} from '@threadnote/platform/file/durability';
+import {syncDirectoryBestEffort} from '@threadnote/platform/file/durability';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {cursorCloudMemoryRoot} from '../cursor/cloud.js';
 import {prepareSharedInboundContentEffect, sharedMemoryIdentityConflict} from '../share/core.js';
@@ -31,6 +31,7 @@ import {
   sameContent,
   type StoreSyncMarker,
   type UnresolvedRemoteReason,
+  writeJsonFileDurably,
 } from './lane.js';
 
 /** Why an operator retry failed, as a bounded code. */
@@ -174,8 +175,19 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
     });
 
   /**
+   * Keeps a copy of a data home file that does not parse, next to it, for the operator. The copy is replaced by a
+   * later corrupt file of the same name.
+   */
+  const keepCorruptCopy = (file: string, text: string) =>
+    fs
+      .writeFileString(`${file}.corrupt`, text, {mode: 0o600})
+      .pipe(Effect.catchCause(cause => Effect.logError(`Could not keep a copy of the corrupt file ${file}.`, cause)));
+
+  /**
    * The marker of a share on disk, or `undefined`. A marker that does not parse still says that the store may lag
    * HEAD, so it becomes a full follow: the store follows every owned memory path of HEAD, and the marker clears.
+   * Its capture is lost with it, so a local version that the last rebase replaced may not be recorded as a conflict;
+   * the error log says so, and a copy of the file stays for the operator.
    */
   const readMarker = (lane: Lane) =>
     Effect.gen(function* () {
@@ -189,30 +201,19 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           from: decoded.value.from,
           since: decoded.value.since ?? now,
         } satisfies StoreSyncMarker;
+      yield* keepCorruptCopy(markerFile(lane), text.value);
       yield* Effect.logError(
-        `Team memory share ${lane.share}: the store sync marker does not parse; the store follows all of HEAD.`,
+        `Team memory share ${lane.share}: the store sync marker does not parse; the store follows all of HEAD. A local version that the last rebase replaced may not be recorded as a conflict; a copy of the marker is in ${markerFile(lane)}.corrupt.`,
       );
       return {capture: undefined, from: undefined, since: now} satisfies StoreSyncMarker;
     });
 
   /** Writes a durable copy of a marker; the file is replaced in one rename. */
   const writeMarker = (lane: Lane, marker: StoreSyncMarker) =>
-    Effect.gen(function* () {
-      const file = markerFile(lane);
-      const temporary = `${file}.tmp`;
-      yield* fs.makeDirectory(markerDirectory, {recursive: true, mode: 0o700});
-      yield* fs.writeFileString(
-        temporary,
-        JSON.stringify({
-          since: marker.since,
-          ...(marker.from === undefined ? {} : {from: marker.from}),
-          ...(marker.capture === undefined ? {} : {capture: marker.capture}),
-        }),
-        {mode: 0o600},
-      );
-      yield* syncWritableFile(fs, temporary);
-      yield* fs.rename(temporary, file);
-      yield* syncDirectoryBestEffort(fs, markerDirectory);
+    writeJsonFileDurably(fs, markerDirectory, markerFile(lane), {
+      since: marker.since,
+      ...(marker.from === undefined ? {} : {from: marker.from}),
+      ...(marker.capture === undefined ? {} : {capture: marker.capture}),
     });
 
   /** Makes the marker durable before Git changes HEAD, then sets it in memory. */
@@ -222,14 +223,28 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
       lane.storeSync = marker;
     });
 
-  /** The remote files that the store refused for good, as the last run left them. A file that does not parse is empty. */
+  /**
+   * The remote files that the store refused for good, as the last run left them. A file that does not parse loses
+   * the list: `corrupt` is true, a copy of the file stays for the operator, and the caller makes the store follow all
+   * of HEAD, which finds the refused files again.
+   */
   const readUnresolvedRemote = (lane: Lane) =>
     Effect.gen(function* () {
       const text = yield* fs.readFileString(unresolvedFile(lane)).pipe(Effect.option);
-      const decoded = Option.isNone(text) ? Option.none() : decodeUnresolvedRemoteFile(text.value);
-      return new Map<string, UnresolvedRemoteReason>(
-        Option.isNone(decoded) ? [] : EffectArray.map(decoded.value, entry => [entry.path, entry.reason] as const),
+      if (Option.isNone(text)) return {corrupt: false, files: new Map<string, UnresolvedRemoteReason>()};
+      const decoded = decodeUnresolvedRemoteFile(text.value);
+      if (Option.isSome(decoded))
+        return {
+          corrupt: false,
+          files: new Map<string, UnresolvedRemoteReason>(
+            EffectArray.map(decoded.value, entry => [entry.path, entry.reason] as const),
+          ),
+        };
+      yield* keepCorruptCopy(unresolvedFile(lane), text.value);
+      yield* Effect.logError(
+        `Team memory share ${lane.share}: the unresolved remote file list does not parse; the store follows all of HEAD to find the refused files again.`,
       );
+      return {corrupt: true, files: new Map<string, UnresolvedRemoteReason>()};
     });
 
   /** Makes the unresolved remote files of a lane durable, in the share lock. */
@@ -241,18 +256,12 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           yield* fs.remove(file, {force: true});
           return;
         }
-        const temporary = `${file}.tmp`;
-        yield* fs.makeDirectory(unresolvedDirectory, {recursive: true, mode: 0o700});
-        yield* fs.writeFileString(
-          temporary,
-          JSON.stringify(
-            EffectArray.map([...lane.unresolvedRemote], ([relativePath, reason]) => ({path: relativePath, reason})),
-          ),
-          {mode: 0o600},
+        yield* writeJsonFileDurably(
+          fs,
+          unresolvedDirectory,
+          file,
+          EffectArray.map([...lane.unresolvedRemote], ([relativePath, reason]) => ({path: relativePath, reason})),
         );
-        yield* syncWritableFile(fs, temporary);
-        yield* fs.rename(temporary, file);
-        yield* syncDirectoryBestEffort(fs, unresolvedDirectory);
       }),
     );
 
@@ -503,6 +512,18 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           Effect.provideContext(services),
         );
 
+  /** One `remote` journal record per followed memory file, with one fsync; see `TeamMemoryWriteRecord`. */
+  const journalRemoteChanges = (lane: Lane, relativePaths: readonly string[]) =>
+    journal.appendMany(
+      EffectArray.map(relativePaths, relativePath => ({
+        committed: false,
+        kind: 'remote' as const,
+        path: relativePath,
+        share: lane.share,
+        uri: `${lane.root}/${relativePath}`,
+      })),
+    );
+
   /**
    * Store follows Git: completes the store sync marker of a lane. In the share lock it records the lost local
    * versions if that is not done yet and lists the memory files of `from..HEAD`, or every owned path for a full
@@ -533,6 +554,12 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
       const replaced = yield* lane.lock(
         Effect.gen(function* () {
           if (lane.storeSync !== marker) return true;
+          // The remote changes that the store followed get journal records before the marker clears, so the change
+          // feed and `minSequence` reads see them. A crash between the two journals them again on the next follow.
+          yield* journalRemoteChanges(
+            lane,
+            EffectArray.filter(changed ?? [], file => !lane.unresolvedRemote.has(file)),
+          );
           yield* clearMarker(lane);
           return false;
         }),
@@ -610,8 +637,11 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
    *
    * It takes the share lock (`lane.lock`) itself, which is not reentrant: never call it inside that lock, for
    * example from a section that the writer `lockFor` runs.
+   *
+   * With `skipWhenContained`, as the refresh uses it, a remote branch that HEAD already contains changes nothing:
+   * no marker is set and no rebase runs, and the result is `unchanged`.
    */
-  const integrateRemote = (lane: Lane, branch: string) =>
+  const integrateRemote = (lane: Lane, branch: string, options: {readonly skipWhenContained?: boolean} = {}) =>
     Effect.gen(function* () {
       const upstream = `origin/${branch}`;
       const fetched = yield* git.run(lane.worktree, ['fetch', 'origin', branch]);
@@ -625,6 +655,12 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           const onto = parseGitSha(yield* git.run(lane.worktree, ['rev-parse', upstream]));
           if (localHead === undefined || onto === undefined) return 'transient' as const;
           if (isRebaseStuck(lane)) return 'permanent' as const;
+          if (options.skipWhenContained === true) {
+            const contained = (yield* git.run(lane.worktree, ['merge-base', '--is-ancestor', onto, localHead]))
+              .exitCode;
+            if (contained === 0) return 'unchanged' as const;
+            if (contained !== 1) return 'transient' as const;
+          }
           // A marker that the store has not followed yet keeps its start: the store lags since then. A capture that
           // is recorded starts again at this HEAD; one that is not keeps its start, as its lost versions still count.
           const existing = lane.storeSync;
@@ -689,7 +725,10 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           );
           if (start) {
             lane.storeSync = yield* readMarker(lane);
-            lane.unresolvedRemote = yield* readUnresolvedRemote(lane);
+            const unresolved = yield* readUnresolvedRemote(lane);
+            lane.unresolvedRemote = unresolved.files;
+            if (unresolved.corrupt && lane.storeSync === undefined)
+              yield* setMarker(lane, {capture: undefined, from: undefined, since: yield* Clock.currentTimeMillis});
           }
           let branch = yield* readBranch;
           if (branch === 'HEAD') {
@@ -697,7 +736,9 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
             branch = yield* readBranch;
           }
           if (branch.length === 0 || branch === 'HEAD' || lines(branch).length !== 1) {
-            lane.permanentFailure = 'git-unavailable';
+            // A rebase that still cannot be aborted keeps its reason, so the operator hint stays right.
+            lane.permanentFailure =
+              branch === 'HEAD' && lane.permanentFailure === 'rebase-stuck' ? 'rebase-stuck' : 'git-unavailable';
             return false;
           }
           const reread = start || lane.branch === undefined;
@@ -734,9 +775,34 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
         .pipe(Effect.mapError((): TeamMemoryRetryFailureCause => 'journal-unavailable'));
     });
 
+  /**
+   * The reconcile check of a share: true when the remote branch head differs from the remote-tracking ref, or HEAD
+   * does not contain that ref yet, for example after a refresh that fetched but did not integrate. It reads the
+   * remote head with `git ls-remote` and takes no share lock. A failed check is false; the next check runs later.
+   */
+  const remoteChanged = (lane: Lane) =>
+    Effect.gen(function* () {
+      const branch = lane.branch;
+      if (branch === undefined || lane.permanentFailure !== undefined) return false;
+      const listed = yield* git.run(lane.worktree, ['ls-remote', 'origin', `refs/heads/${branch}`]);
+      const remote = EffectString.split(/\s/u)(EffectString.trim(listed.stdout))[0] ?? '';
+      if (listed.exitCode !== 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(remote)) {
+        yield* Effect.logWarning(
+          `Team memory share ${lane.share}: the reconcile check could not read the remote head.`,
+        );
+        return false;
+      }
+      const tracked = parseGitSha(
+        yield* git.run(lane.worktree, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`]),
+      );
+      if (tracked !== remote) return true;
+      return (yield* git.run(lane.worktree, ['merge-base', '--is-ancestor', tracked, 'HEAD'])).exitCode !== 0;
+    }).pipe(Effect.orElseSucceed(() => false));
+
   return {
     integrateRemote,
     prepareLane,
+    remoteChanged,
     readStored,
     refreshStore,
     showAt,
@@ -745,7 +811,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
 });
 
 export type LaneReconciler = Effect.Success<ReturnType<typeof makeLaneReconciler>>;
-export type IntegrateRemoteResult = 'ok' | PushFailureClass;
+export type IntegrateRemoteResult = 'ok' | 'unchanged' | PushFailureClass;
 
 /** A new lane for a share. */
 export const makeLane = Effect.fnUntraced(function* (

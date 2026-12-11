@@ -17,7 +17,12 @@ export const TEAM_MEMORY_WRITE_JOURNAL_PATH = ['threadnote', 'team-memory', 'wri
 const WriteRecord = Schema.Struct({
   type: Schema.Literal('write'),
   sequence: Schema.Int,
-  kind: Schema.Literals(['durable', 'handoff']),
+  /**
+   * `durable` and `handoff` are writes through the server. `remote` is a change that a share refresh or a rebase
+   * brought in from Git: the store followed it, so later reads and the change feed see it. It is never committed by
+   * the writer and never pushed; its status is `settled`.
+   */
+  kind: Schema.Literals(['durable', 'handoff', 'remote']),
   uri: Schema.String,
   share: Schema.optionalKey(Schema.String),
   path: Schema.optionalKey(Schema.String),
@@ -107,6 +112,11 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
   /** The records in memory: the latest of each URI, the unpushed committed writes, and the conflict writes. */
   const retained = new Map<number, TeamMemoryWriteRecord>();
   const latestByUri = new Map<string, TeamMemoryWriteRecord>();
+  /**
+   * The latest `remote` record of each URI. It is kept apart, so a remote change never releases the record of a
+   * server write, whose status stays known; it is never an operation of its own.
+   */
+  const latestRemoteByUri = new Map<string, TeamMemoryWriteRecord>();
   /** The committed writes of each share that the remote does not have yet, in sequence order. */
   const unpushed = new Map<string, Map<number, TeamMemoryWriteRecord>>();
   const conflicts = new Set<number>();
@@ -125,7 +135,11 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
       retained.delete(record.sequence);
   };
   const apply = (line: typeof JournalLine.Type) => {
-    if (line.type === 'write') {
+    if (line.type === 'write' && line.kind === 'remote') {
+      latestRemoteByUri.set(line.uri, line);
+      if (line.share !== undefined) lastByShare.set(line.share, line.sequence);
+      sequence = Math.max(sequence, line.sequence);
+    } else if (line.type === 'write') {
       const previous = latestByUri.get(line.uri);
       retained.set(line.sequence, line);
       latestByUri.set(line.uri, line);
@@ -214,6 +228,43 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
       }),
     ).pipe(Effect.provideContext(services));
 
+  /**
+   * Appends several write records with one fsync, for the remote changes of one store follow. Each record takes the
+   * next sequence in order.
+   */
+  const appendMany = (entries: readonly TeamMemoryWriteAppend[]) =>
+    entries.length === 0
+      ? Effect.succeed([] as readonly TeamMemoryWriteRecord[])
+      : Semaphore.withPermits(
+          lock,
+          1,
+        )(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const at = yield* Clock.currentTimeMillis;
+              const records = EffectArray.map(entries, (entry): TeamMemoryWriteRecord => {
+                sequence += 1;
+                return {type: 'write', sequence, at, ...entry};
+              });
+              const created = !(yield* fs.exists(file));
+              const prefix = (yield* endsWithoutNewline) ? '\n' : '';
+              const handle = yield* fs.open(file, {flag: 'a', mode: 0o600});
+              yield* handle.writeAll(
+                new TextEncoder().encode(
+                  `${prefix}${EffectArray.join(
+                    EffectArray.map(records, record => `${JSON.stringify(record)}\n`),
+                    '',
+                  )}`,
+                ),
+              );
+              yield* handle.sync;
+              if (created) yield* syncDirectoryBestEffort(fs, directory);
+              for (const record of records) apply(record);
+              return records;
+            }),
+          ),
+        ).pipe(Effect.provideContext(services));
+
   const markPushed = (share: string, through: number) =>
     Semaphore.withPermits(
       lock,
@@ -258,13 +309,21 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
 
   return {
     append,
+    appendMany,
     markConflict,
     markPushed,
     markResolved,
     file,
     isPushed,
-    /** The last write record of a URI, for the sequence of an unchanged retry or a conflict. */
-    lastWriteForUri: (uri: string) => latestByUri.get(uri),
+    /**
+     * The last write record of a URI, for the sequence of an unchanged retry or a conflict: a server write, or the
+     * `remote` record of a refresh that changed the file later.
+     */
+    lastWriteForUri: (uri: string) => {
+      const local = latestByUri.get(uri);
+      const remote = latestRemoteByUri.get(uri);
+      return remote !== undefined && (local === undefined || remote.sequence > local.sequence) ? remote : local;
+    },
     /** The highest sequence of the share, or of every write when no share is given. */
     lastSequence: (share?: string) => (share === undefined ? sequence : (lastByShare.get(share) ?? 0)),
     operation: (operationSequence: number): TeamMemoryJournalOperation | undefined => {

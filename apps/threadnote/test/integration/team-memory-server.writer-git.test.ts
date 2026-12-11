@@ -15,6 +15,7 @@ import {
   makeTeamMemoryRecallGate,
   teamMemoryToolHandlerWrapper,
 } from '@threadnote/threadnote/team_memory_server/recall_gate';
+import type {ShareRefreshQueueOptions} from '@threadnote/threadnote/team_memory_server/refresh_queue';
 import type {ShareHealthLimits} from '@threadnote/threadnote/team_memory_server/share_health';
 import {
   makeDefaultShareGitRunner,
@@ -157,6 +158,7 @@ const startWriter = Effect.fnUntraced(function* (
     readonly batchWindowMilliseconds?: number;
     readonly healthLimits?: ShareHealthLimits;
     readonly metrics?: TeamMemoryMetrics;
+    readonly refresh?: ShareRefreshQueueOptions;
   } = {},
 ) {
   const metrics = options.metrics ?? makeTeamMemoryMetrics();
@@ -166,6 +168,7 @@ const startWriter = Effect.fnUntraced(function* (
     git: runner,
     ...(options.healthLimits === undefined ? {} : {healthLimits: options.healthLimits}),
     metrics,
+    ...(options.refresh === undefined ? {} : {refresh: options.refresh}),
     runtime: fixture.runtime,
     shares: [{id: SHARE, worktree: fixture.worktree}],
   });
@@ -643,7 +646,8 @@ describe('team memory writer over a local bare Git remote', () => {
         expect((yield* writer.shareConflicts(SHARE))?.total).toBe(1);
         expect(yield* fs.readFileString(storeFileOf(fixture))).toContain('after an hour');
         const next = yield* tool('remember_context', remember('runbook', 'Page the on-call engineer first.'));
-        expect(structured(next)).toMatchObject({pushState: 'pending'});
+        // The share accepts the write; with no batch window its push may finish before the receipt.
+        expect(['pending', 'pushed']).toContain(structured(next).pushState);
         yield* eventually(writer.shareStatuses, statuses => statuses[0]?.state === 'healthy', 'a healthy share');
         expect(yield* git(fixture.bare, 'show', 'main:durable/projects/demo/cache.md')).toContain('after an hour');
       }).pipe(provideTestLayer(ApplicationLayer)),
@@ -656,7 +660,11 @@ describe('team memory writer over a local bare Git remote', () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const fixture = yield* makeWriterHome();
-        const {counter, tool, writer} = yield* startWriter(fixture, {batchWindowMilliseconds: 600_000});
+        // The retry queues a refresh too; it waits here, so only the push lane rebases and the push count holds.
+        const {counter, tool, writer} = yield* startWriter(fixture, {
+          batchWindowMilliseconds: 600_000,
+          refresh: {debounceMilliseconds: 600_000},
+        });
         const remoteBefore = yield* remoteCommits(fixture.bare);
         const body = (last: string) => `Line one.\n\nLine two.\n\nLine three.\n\nLine four.\n\n${last}`;
         const first = yield* tool('remember_context', remember('cache', body('Line five.')));
@@ -917,7 +925,7 @@ describe('team memory writer over a local bare Git remote', () => {
   );
 
   effectIt.live(
-    'a store sync marker that does not parse makes the store follow all of HEAD before the share accepts writes',
+    'a store sync marker or an unresolved remote list that does not parse makes the store follow all of HEAD before the share accepts writes',
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -942,8 +950,26 @@ describe('team memory writer over a local bare Git remote', () => {
         yield* fs.remove(storeFileOf(fixture));
         yield* fs.makeDirectory(`${fixture.home}/threadnote/team-memory/store-sync`, {recursive: true});
         yield* fs.writeFileString(storeSyncMarkerOf(fixture), '{"from":');
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const {tool} = yield* startWriter(fixture);
+            expect(yield* fs.exists(storeSyncMarkerOf(fixture))).toBe(false);
+            // The torn file stays as a copy for the operator.
+            expect(yield* fs.readFileString(`${storeSyncMarkerOf(fixture)}.corrupt`)).toBe('{"from":');
+            expect(JSON.stringify(yield* tool('read_context', {uri: String(structured(first).memoryUri)}))).toContain(
+              'The cache evicts entries after ten minutes.',
+            );
+          }),
+        );
+
+        // A torn unresolved remote file list loses the list, so the store follows all of HEAD again.
+        const unresolvedFile = `${fixture.home}/threadnote/team-memory/unresolved-remote/${SHARE}.json`;
+        yield* fs.remove(storeFileOf(fixture));
+        yield* fs.makeDirectory(`${fixture.home}/threadnote/team-memory/unresolved-remote`, {recursive: true});
+        yield* fs.writeFileString(unresolvedFile, '[{"path":');
         const {tool} = yield* startWriter(fixture);
         expect(yield* fs.exists(storeSyncMarkerOf(fixture))).toBe(false);
+        expect(yield* fs.exists(`${unresolvedFile}.corrupt`)).toBe(true);
         expect(JSON.stringify(yield* tool('read_context', {uri: String(structured(first).memoryUri)}))).toContain(
           'The cache evicts entries after ten minutes.',
         );

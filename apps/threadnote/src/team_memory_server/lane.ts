@@ -2,14 +2,16 @@ import {
   Array as EffectArray,
   type Context,
   Effect,
-  type FileSystem,
+  FileSystem,
   type Path,
   type Queue,
   String as EffectString,
 } from 'effect';
 import {canonicalMemoryDocumentContent} from '@threadnote/memory/document';
 import {type BinaryCommandResult, type CommandResult, runBinaryCommandEffect} from '@threadnote/platform/command';
+import {syncDirectoryBestEffort, syncWritableFile} from '@threadnote/platform/file/durability';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {SystemInfo} from '@threadnote/platform/system';
 import type {ResourceStore} from '@threadnote/store/resource-store';
 import type {ShareWriteLock} from '../effect/share/lock.js';
 import {publishShareGitChange, SHARE_GIT_FSYNC_CONFIG, type writeSharedWorktreeFile} from '../share/git.js';
@@ -45,29 +47,59 @@ export interface ShareGitRunner {
   ) => Effect.Effect<readonly string[], unknown>;
 }
 
+/**
+ * The environment of server Git: the process environment with the C locale, so the Git messages that the writer
+ * parses, such as a missing path in `git show`, are English on every pod.
+ */
+export const shareGitEnvironment = Effect.gen(function* () {
+  const system = yield* SystemInfo;
+  return {...system.environment(), LANG: 'C', LC_ALL: 'C'} satisfies NodeJS.ProcessEnv;
+});
+
 export const makeDefaultShareGitRunner = Effect.fnUntraced(function* () {
   const services = yield* Effect.context<
+    | SystemInfo
     | Effect.Services<ReturnType<typeof runCommand>>
     | Effect.Services<ReturnType<typeof runBinaryCommandEffect>>
     | Effect.Services<ReturnType<typeof publishShareGitChange>>
   >();
+  const withEnvironment = <A, E, R>(run: (env: NodeJS.ProcessEnv) => Effect.Effect<A, E, R>) =>
+    Effect.flatMap(shareGitEnvironment, run).pipe(Effect.provideContext(services));
   return {
     commit: (worktree, relativePath, message) =>
-      publishShareGitChange(worktree, relativePath, message, {fsync: true, push: false}).pipe(
-        Effect.provideContext(services),
-      ),
+      withEnvironment(env => publishShareGitChange(worktree, relativePath, message, {env, fsync: true, push: false})),
     run: (worktree, args, input) =>
-      runCommand('git', [...SHARE_GIT_FSYNC_CONFIG, '-C', worktree, ...args], {
-        allowFailure: true,
-        ...(input === undefined ? {} : {input: new TextEncoder().encode(input)}),
-      }).pipe(Effect.provideContext(services)),
+      withEnvironment(env =>
+        runCommand('git', [...SHARE_GIT_FSYNC_CONFIG, '-C', worktree, ...args], {
+          allowFailure: true,
+          env,
+          ...(input === undefined ? {} : {input: new TextEncoder().encode(input)}),
+        }),
+      ),
     // A non-zero exit fails here; the callers fall back to `run`.
     runBytes: (worktree, args, input) =>
-      runBinaryCommandEffect('git', [...SHARE_GIT_FSYNC_CONFIG, '-C', worktree, ...args], {
-        ...(input === undefined ? {} : {input: new TextEncoder().encode(input)}),
-      }).pipe(Effect.provideContext(services)),
+      withEnvironment(env =>
+        runBinaryCommandEffect('git', [...SHARE_GIT_FSYNC_CONFIG, '-C', worktree, ...args], {
+          env,
+          ...(input === undefined ? {} : {input: new TextEncoder().encode(input)}),
+        }),
+      ),
   } satisfies ShareGitRunner;
 });
+
+/**
+ * Writes a JSON file of the writer data home durably: a temporary file is written and fsynced, then renamed over the
+ * file, and the directory is fsynced. A reader sees the old or the new content, never a torn file.
+ */
+export const writeJsonFileDurably = (fs: FileSystem.FileSystem, directory: string, file: string, value: unknown) =>
+  Effect.gen(function* () {
+    const temporary = `${file}.tmp`;
+    yield* fs.makeDirectory(directory, {recursive: true, mode: 0o700});
+    yield* fs.writeFileString(temporary, JSON.stringify(value), {mode: 0o600});
+    yield* syncWritableFile(fs, temporary);
+    yield* fs.rename(temporary, file);
+    yield* syncDirectoryBestEffort(fs, directory);
+  });
 
 /** One local commit that the remote does not have yet. Entries are compared by identity. */
 export interface PendingCommit {

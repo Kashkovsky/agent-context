@@ -1,4 +1,4 @@
-import {Array as Arr, Console, Effect, FileSystem, Path, Schema} from 'effect';
+import {Console, Effect, FileSystem, Path, Schedule, Schema} from 'effect';
 import {Command, Flag} from 'effect/cli';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import type {CliRuntimeRunner} from '../effect/cli_runtime_contract.js';
@@ -46,7 +46,13 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     return yield* TeamMemoryServeError.make({message: 'threadnote serve --http needs --config and --role.'});
   // Load the server stack only for this command, so other CLI commands do not pay for it.
   const [
-    {makeTeamMemoryConfigSource, teamMemoryScope, teamMemoryShareReadiness},
+    {
+      makeTeamMemoryConfigSource,
+      onboardTeamMemoryShares,
+      TEAM_MEMORY_SHARE_ONBOARDING_INTERVAL_MILLISECONDS,
+      teamMemoryScope,
+      teamMemoryShareReadiness,
+    },
     {makeTeamMemoryHttpApp},
     mcpServer,
     {currentPackageVersion},
@@ -55,7 +61,6 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     {makeTeamMemoryMetrics},
     {makeTeamMemoryWriter},
     admin,
-    {readTeamsFile},
   ] = yield* Effect.promise(() =>
     Promise.all([
       import('./config.js'),
@@ -67,7 +72,6 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
       import('./metrics.js'),
       import('./write_pipeline.js'),
       import('./admin.js'),
-      import('../share/index.js'),
     ]),
   );
   // The writer owns the data home for its lifetime: laptop share commands cannot run against it at the same time.
@@ -84,16 +88,20 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     Effect.provideContext(platform),
   );
   const metrics = makeTeamMemoryMetrics();
-  const teams = (yield* readTeamsFile(runtime)).teams;
-  // Shares are read once at start; a share added later needs a restart until the P4 refresh queue.
-  const writer = yield* makeTeamMemoryWriter({
-    metrics,
-    runtime,
-    shares: Arr.flatMap(initial.shares, share => {
-      const team = teams[share.id];
-      return team === undefined ? [] : [{id: share.id, worktree: team.worktree}];
-    }),
-  });
+  const writer = yield* makeTeamMemoryWriter({metrics, runtime, shares: []});
+  // Config onboarding: each configured share is served, cloned from its remote when it is not registered yet. The
+  // pass runs again on a schedule, so a share added to the config file needs no restart.
+  const onboard = Effect.flatMap(configSource.current, config => onboardTeamMemoryShares(runtime, config, writer));
+  yield* onboard;
+  yield* Effect.forkScoped(
+    Effect.repeat(
+      onboard.pipe(
+        Effect.catchCause(cause => Effect.logError('Team memory config onboarding failed.', cause)),
+        Effect.delay(TEAM_MEMORY_SHARE_ONBOARDING_INTERVAL_MILLISECONDS),
+      ),
+      Schedule.forever,
+    ),
+  );
   const startReadiness = yield* Effect.option(readiness);
   if (startReadiness._tag === 'Some' && startReadiness.value !== undefined)
     yield* Console.error(
@@ -107,6 +115,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     name: 'threadnote',
     productionLogHome: runtime.agentContextHome,
     readiness,
+    requestRefresh: writer.requestRefresh,
     registerTools: server =>
       mcpServer.registerTeamMemoryTools(server, runtime, {
         label: 'Team memory',

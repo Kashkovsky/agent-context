@@ -18,7 +18,7 @@ export const TEAM_MEMORY_METRIC_LABELS = [
   'tool',
 ] as const;
 
-export type TeamMemoryRoute = 'health' | 'mcp' | 'metrics' | 'other';
+export type TeamMemoryRoute = 'health' | 'mcp' | 'metrics' | 'notify' | 'other' | 'webhook';
 export type TeamMemoryToolResultClass = 'busy' | 'deadline' | 'error' | 'ok';
 export type TeamMemorySessionRejection = 'cap';
 export type TeamMemoryPushResult = 'auth' | 'ok' | 'permanent' | 'rejected' | 'transient';
