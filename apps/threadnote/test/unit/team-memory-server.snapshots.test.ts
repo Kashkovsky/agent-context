@@ -20,9 +20,14 @@ import {
   type TeamMemorySnapshotsOptions,
 } from '@threadnote/threadnote/team_memory_server/snapshots';
 import {provideTestLayer} from '../helpers/effect-layer.js';
-import {untilTrue} from '../helpers/team-memory-server.js';
 
 const encode = (text: string) => new TextEncoder().encode(text);
+
+/**
+ * Lets the scheduler fiber run until it waits on the feed queue or on the test clock; its steps between those waits
+ * do no I/O, so a bounded number of yields reaches the wait.
+ */
+const settle = Effect.repeat(Effect.yieldNow, {times: 100});
 
 /**
  * The snapshot publisher over a local object store, with a stub feed and stub parts: `feed.sequence` is what a flush
@@ -49,6 +54,7 @@ const makeStubSnapshots = Effect.fnUntraced(function* (
       ),
   };
   const uploads = yield* Queue.unbounded<TeamMemoryFeedUpload>();
+  const results = yield* Queue.unbounded<'error' | 'ok'>();
   const state = {
     feed: {sequence: 0},
     parts: [{bytes: encode('handoffs-1'), name: 'handoffs'}] as TeamMemorySnapshotPart[],
@@ -62,15 +68,28 @@ const makeStubSnapshots = Effect.fnUntraced(function* (
   const snapshots = yield* makeTeamMemorySnapshots({
     collect: Effect.sync(() => state.parts),
     flush: Effect.suspend(() =>
-      flushUploads ? Effect.as(report(1), state.feed.sequence) : Effect.succeed(state.feed.sequence),
+      flushUploads
+        ? Effect.andThen(
+            report(1),
+            Effect.sync(() => state.feed.sequence),
+          )
+        : Effect.succeed(state.feed.sequence),
     ),
     objectStore,
+    onResult: result => Queue.offer(results, result),
     uploads,
     ...overrides,
   });
+  // The scheduler reads its start time before the first clock move.
+  yield* settle;
   const snapshotKeys = () => local.list(SNAPSHOT_PREFIX);
   const snapshotCount = (count: number) => Effect.map(snapshotKeys(), keys => keys.length === count);
-  return {local, partPuts, report, snapshotCount, snapshotKeys, snapshots, state, uploads};
+  /**
+   * The result of the next scheduled publish. The scheduler reports it after it records the publish time, so a clock
+   * move after it counts from that time.
+   */
+  const nextResult = Effect.tap(Queue.take(results), () => settle);
+  return {local, nextResult, partPuts, report, snapshotCount, snapshotKeys, snapshots, state, uploads};
 });
 
 describe('team memory snapshots', () => {
@@ -79,24 +98,27 @@ describe('team memory snapshots', () => {
       const stub = yield* makeStubSnapshots();
       // No change, no snapshot.
       yield* TestClock.adjust(Duration.minutes(2));
-      yield* Effect.yieldNow;
+      yield* settle;
       expect(yield* stub.snapshotKeys()).toEqual([]);
 
       // After a quiet interval, the first change publishes at once.
       yield* stub.report(1);
-      yield* untilTrue('the first snapshot', () => stub.snapshotCount(1));
+      expect(yield* stub.nextResult).toBe('ok');
+      expect(yield* stub.snapshotKeys()).toHaveLength(1);
 
       // The next change waits until the interval since the last snapshot ends.
       yield* stub.report(1);
+      yield* settle;
       yield* TestClock.adjust(Duration.seconds(50));
-      yield* Effect.yieldNow;
+      yield* settle;
       expect(yield* stub.snapshotKeys()).toHaveLength(1);
       yield* TestClock.adjust(Duration.seconds(10));
-      yield* untilTrue('the second snapshot', () => stub.snapshotCount(2));
+      expect(yield* stub.nextResult).toBe('ok');
+      expect(yield* stub.snapshotKeys()).toHaveLength(2);
 
       // Without new changes, no snapshot follows.
       yield* TestClock.adjust(Duration.minutes(3));
-      yield* Effect.yieldNow;
+      yield* settle;
       expect(yield* stub.snapshotKeys()).toHaveLength(2);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
@@ -106,11 +128,12 @@ describe('team memory snapshots', () => {
       const stub = yield* makeStubSnapshots({earlyChanges: 200});
       yield* TestClock.adjust(Duration.minutes(2));
       yield* stub.report(1);
-      yield* untilTrue('the first snapshot', () => stub.snapshotCount(1));
+      expect(yield* stub.nextResult).toBe('ok');
       yield* stub.report(150);
       yield* stub.report(51);
       // No clock move: 201 changed memories publish at once.
-      yield* untilTrue('the early snapshot', () => stub.snapshotCount(2));
+      expect(yield* stub.nextResult).toBe('ok');
+      expect(yield* stub.snapshotCount(2)).toBe(true);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
@@ -119,9 +142,9 @@ describe('team memory snapshots', () => {
       const stub = yield* makeStubSnapshots({}, true);
       yield* TestClock.adjust(Duration.minutes(2));
       yield* stub.report(1);
-      yield* untilTrue('the first snapshot', () => stub.snapshotCount(1));
+      expect(yield* stub.nextResult).toBe('ok');
       yield* TestClock.adjust(Duration.minutes(3));
-      yield* Effect.yieldNow;
+      yield* settle;
       expect(yield* stub.snapshotKeys()).toHaveLength(1);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
@@ -179,31 +202,26 @@ describe('team memory snapshots', () => {
 
   effectIt.effect('the scheduler survives a defective snapshot, and waits while it is paused', () =>
     Effect.gen(function* () {
-      const results: string[] = [];
       const control = {defects: 1, paused: false};
       const collect = Effect.suspend(() => {
         if (control.defects === 0) return Effect.succeed([]);
         control.defects -= 1;
         return Effect.die(new Error('collect defect'));
       });
-      const scheduled = yield* makeStubSnapshots({
-        collect,
-        onResult: result => Effect.sync(() => results.push(result)),
-        paused: () => control.paused,
-      });
+      const scheduled = yield* makeStubSnapshots({collect, paused: () => control.paused});
       yield* TestClock.adjust(Duration.minutes(2));
       yield* scheduled.report(1);
-      yield* untilTrue('the failed snapshot', () => results.length === 1);
-      expect(results).toEqual(['error']);
+      expect(yield* scheduled.nextResult).toBe('error');
       control.paused = true;
       yield* scheduled.report(1);
+      yield* settle;
       yield* TestClock.adjust(Duration.minutes(3));
-      yield* Effect.yieldNow;
+      yield* settle;
       expect(yield* scheduled.snapshotKeys()).toEqual([]);
       control.paused = false;
       yield* TestClock.adjust(Duration.minutes(1));
-      yield* untilTrue('the snapshot after the pause', () => scheduled.snapshotCount(1));
-      expect(results).toEqual(['error', 'ok']);
+      expect(yield* scheduled.nextResult).toBe('ok');
+      expect(yield* scheduled.snapshotCount(1)).toBe(true);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 

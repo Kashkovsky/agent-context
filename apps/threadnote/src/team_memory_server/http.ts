@@ -52,6 +52,11 @@ export interface TeamMemoryHttpAppOptions {
   readonly version: string;
   readonly writer?: Pick<TeamMemoryWriter, 'shareGauges' | 'shareStatuses' | 'stuckShareNotices'>;
   /**
+   * The restored durable memories of a lost volume that still wait for their share; `/healthz/shares` reports them,
+   * as snapshots wait while any is pending.
+   */
+  readonly pendingRestores?: () => number;
+  /**
    * Signals that a share changed in Git, from a publish notification or a verified webhook; the writer refresh
    * queue coalesces it. Without it, both routes are not found.
    */
@@ -295,7 +300,13 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
         return json({error: 'not-found'}, 404);
       if (!(yield* authorized(request))) return unauthorized;
       if (pathname === TEAM_MEMORY_SHARE_HEALTH_PATH)
-        return json({shares: options.writer === undefined ? [] : yield* options.writer.shareStatuses}, 200);
+        return json(
+          {
+            shares: options.writer === undefined ? [] : yield* options.writer.shareStatuses,
+            ...(options.pendingRestores === undefined ? {} : {pendingRestores: options.pendingRestores()}),
+          },
+          200,
+        );
       if (pathname === '/metrics') {
         const gate = yield* recallGate.snapshot;
         const text = yield* metrics

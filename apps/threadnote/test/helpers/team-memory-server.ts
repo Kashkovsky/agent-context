@@ -83,6 +83,7 @@ export const writeTeamMemoryFixtureConfig = Effect.fnUntraced(function* (
 export const makeTeamMemoryFixture = Effect.fnUntraced(function* (
   options: {
     readonly limits?: Partial<TeamMemoryLimits>;
+    readonly pendingRestores?: TeamMemoryHttpAppOptions['pendingRestores'];
     readonly readiness?: TeamMemoryHttpAppOptions['readiness'];
     readonly registerTools?: (server: EffectMcpServerAdapter) => void;
     readonly requestRefresh?: TeamMemoryHttpAppOptions['requestRefresh'];
@@ -111,6 +112,7 @@ export const makeTeamMemoryFixture = Effect.fnUntraced(function* (
     instructions: 'Team memory fixture.',
     limits: {...DEFAULT_TEAM_MEMORY_LIMITS, ...options.limits},
     name: 'threadnote',
+    ...(options.pendingRestores === undefined ? {} : {pendingRestores: options.pendingRestores}),
     ...(options.readiness === undefined ? {} : {readiness: options.readiness}),
     ...(options.requestRefresh === undefined ? {} : {requestRefresh: options.requestRefresh}),
     registerTools: options.registerTools ?? registerIdentityFixtureTool,

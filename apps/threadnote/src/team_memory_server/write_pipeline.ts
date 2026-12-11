@@ -42,6 +42,7 @@ import {
   OWNED_MEMORY_DIRECTORY,
   OWNED_MEMORY_PATH,
   type ShareGitRunner,
+  parseGitSha,
   teamMemoryContentDigest,
   type UnresolvedRemoteReason,
 } from './lane.js';
@@ -883,66 +884,81 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         settleFailed: false,
         update: false,
       };
-      const outcome = yield* lane.lock(
-        Effect.gen(function* () {
-          if (lane.storeSync !== undefined || lane.permanentFailure !== undefined) return 'retry' as const;
-          const head = yield* reconciler.showAt(lane, 'HEAD', relativePath);
-          if (sameContent(head, content)) return 'in-git' as const;
-          const log = yield* git.run(lane.worktree, [
-            'log',
-            '--format=%H',
-            `-n${RESTORE_HISTORY_COMMITS}`,
-            'HEAD',
-            '--',
-            relativePath,
-          ]);
-          if (log.exitCode !== 0) return 'retry' as const;
-          const commits = lines(log.stdout);
-          const known = yield* reconciler.showMany(
-            lane,
-            EffectArray.map(commits, commit => [commit, relativePath] as const),
-          );
-          const inGit = (version: string | undefined) =>
-            version !== undefined &&
-            EffectArray.some(commits, commit => sameContent(known.get(`${commit}:${relativePath}`), version));
-          if (inGit(content)) return 'in-git' as const;
-          const base = EffectArray.findLast(versions.slice(0, -1), inGit);
-          if (sameContent(head, Option.getOrUndefined(base))) {
-            yield* writeSharedWorktreeFile(lane.worktree, relativePath, content);
-            yield* commitInLane(lane, call, true)(lane.worktree, relativePath, `cloud: restore ${relativePath}`);
-            call.refresh.push(relativePath);
-            return 'committed' as const;
-          }
-          yield* conflicts.record(
-            {
-              localContent: content,
-              reason: 'The writer volume was lost before this version reached Git, and Git changed the memory since.',
+      const outcome = yield* lane
+        .lock(
+          Effect.gen(function* () {
+            if (lane.storeSync !== undefined || lane.permanentFailure !== undefined) return 'retry' as const;
+            const head = yield* reconciler.showAt(lane, 'HEAD', relativePath);
+            if (sameContent(head, content)) return 'in-git' as const;
+            const log = yield* git.run(lane.worktree, [
+              'log',
+              '--format=%H',
+              `-n${RESTORE_HISTORY_COMMITS}`,
+              'HEAD',
+              '--',
               relativePath,
-              sequences: [],
-              share,
-              uri: `${lane.root}/${relativePath}`,
-              ...(head === undefined ? {} : {sharedContent: head}),
-              ...(Option.isSome(base) && base.value !== undefined ? {base: base.value} : {}),
-            },
-            yield* Clock.currentTimeMillis,
-          );
-          if (sequence !== undefined) yield* journal.markRestoredConflict([sequence]);
-          return 'conflict' as const;
-        }).pipe(
-          Effect.provideService(ShareWorktreeFileFsync, true),
-          Effect.provideService(ShareWorktreeRefuseMissingTracked, true),
-          Effect.provideContext(services),
-        ),
-      );
-      yield* reconciler.refreshStore(lane, call.refresh);
+            ]);
+            if (log.exitCode !== 0) return 'retry' as const;
+            const commits = lines(log.stdout);
+            const known = yield* reconciler.showMany(
+              lane,
+              EffectArray.map(commits, commit => [commit, relativePath] as const),
+            );
+            const inGit = (version: string | undefined) =>
+              version !== undefined &&
+              EffectArray.some(commits, commit => sameContent(known.get(`${commit}:${relativePath}`), version));
+            if (inGit(content)) return 'in-git' as const;
+            const base = EffectArray.findLast(versions.slice(0, -1), inGit);
+            if (sameContent(head, Option.getOrUndefined(base))) {
+              // The store sync marker is durable before the commit: a crash before the store follows leaves it, and
+              // the next start completes it, so a resumed restore that finds the version in Git never leaves the
+              // store stale.
+              yield* reconciler.markStoreLag(lane);
+              yield* writeSharedWorktreeFile(lane.worktree, relativePath, content);
+              yield* commitInLane(lane, call, true)(lane.worktree, relativePath, `cloud: restore ${relativePath}`);
+              return 'committed' as const;
+            }
+            yield* conflicts.record(
+              {
+                localContent: content,
+                reason: 'The writer volume was lost before this version reached Git, and Git changed the memory since.',
+                relativePath,
+                sequences: [],
+                share,
+                uri: `${lane.root}/${relativePath}`,
+                ...(head === undefined ? {} : {sharedContent: head}),
+                ...(Option.isSome(base) && base.value !== undefined ? {base: base.value} : {}),
+              },
+              yield* Clock.currentTimeMillis,
+            );
+            if (sequence !== undefined) yield* journal.markRestoredConflict([sequence]);
+            return 'conflict' as const;
+          }).pipe(
+            Effect.provideService(ShareWorktreeFileFsync, true),
+            Effect.provideService(ShareWorktreeRefuseMissingTracked, true),
+            Effect.provideContext(services),
+          ),
+        )
+        .pipe(
+          // Also after a failed commit. A store that did not follow keeps the marker: writes stay refused, and the push
+          // lane or the next start completes it.
+          Effect.ensuring(
+            Effect.suspend(() =>
+              lane.storeSync?.own === true ? Effect.asVoid(reconciler.storeFollowsGit(lane)) : Effect.void,
+            ),
+          ),
+        );
       return outcome;
     });
 
   /**
    * For a snapshot, in the share lock that the caller holds: the memory files among `paths` whose worktree content
-   * differs from the remote branch, each with its content on the remote branch (`undefined` when the remote branch
-   * does not have the file) and the sequence of its last write. Volume recovery uses that pushed version as the base
-   * of the unpushed one. Without a remote branch, every file is unpushed. It fails when Git cannot tell.
+   * differs from the last remote commit that HEAD contains (the merge base of HEAD and the remote branch), each with
+   * its content at that commit (`undefined` when it does not have the file) and the sequence of its last write.
+   * Volume recovery uses that pushed version as the base of the unpushed one. The merge base, not the remote-tracking
+   * tip: a fetch that is not integrated yet can hold a newer remote version, and taking it as the base would make
+   * recovery commit the writer version over it. Without a remote branch, every file is unpushed. It fails when Git
+   * cannot tell.
    */
   const unpushedBases = (share: string, paths: readonly string[]) =>
     Effect.gen(function* () {
@@ -951,34 +967,38 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       const upstream = `refs/remotes/origin/${lane.branch}`;
       const hasUpstream =
         (yield* git.run(lane.worktree, ['rev-parse', '--verify', '--quiet', upstream])).exitCode === 0;
-      let changed: readonly string[] = paths;
-      if (hasUpstream) {
-        const diff = yield* git.run(lane.worktree, [
-          'diff',
-          '--no-renames',
-          '--name-only',
-          '-z',
-          upstream,
-          '--',
-          OWNED_MEMORY_DIRECTORY,
-        ]);
-        if (diff.exitCode !== 0) return yield* Effect.fail('git-diff-failed' as const);
-        const differing = new Set(EffectString.split('\0')(diff.stdout));
-        changed = EffectArray.filter(paths, file => differing.has(file));
-      }
-      const bases = hasUpstream
-        ? yield* reconciler.showMany(
-            lane,
-            EffectArray.map(changed, file => [upstream, file] as const),
-          )
-        : new Map<string, string | undefined>();
+      if (!hasUpstream)
+        return new Map(
+          EffectArray.map(paths, file => {
+            const sequence = journal.lastWriteForUri(`${lane.root}/${file}`)?.sequence;
+            return [file, sequence === undefined ? {} : {sequence}] as const;
+          }),
+        );
+      const base = parseGitSha(yield* git.run(lane.worktree, ['merge-base', 'HEAD', upstream]));
+      if (base === undefined) return yield* Effect.fail('git-merge-base-failed' as const);
+      const diff = yield* git.run(lane.worktree, [
+        'diff',
+        '--no-renames',
+        '--name-only',
+        '-z',
+        base,
+        '--',
+        OWNED_MEMORY_DIRECTORY,
+      ]);
+      if (diff.exitCode !== 0) return yield* Effect.fail('git-diff-failed' as const);
+      const differing = new Set(EffectString.split('\0')(diff.stdout));
+      const changed = EffectArray.filter(paths, file => differing.has(file));
+      const bases = yield* reconciler.showMany(
+        lane,
+        EffectArray.map(changed, file => [base, file] as const),
+      );
       return new Map(
         EffectArray.map(changed, file => {
           const sequence = journal.lastWriteForUri(`${lane.root}/${file}`)?.sequence;
-          const base = bases.get(`${upstream}:${file}`);
+          const pushed = bases.get(`${base}:${file}`);
           return [
             file,
-            {...(base === undefined ? {} : {base}), ...(sequence === undefined ? {} : {sequence})},
+            {...(pushed === undefined ? {} : {base: pushed}), ...(sequence === undefined ? {} : {sequence})},
           ] as const;
         }),
       );

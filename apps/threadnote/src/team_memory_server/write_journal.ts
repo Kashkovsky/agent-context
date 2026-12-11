@@ -11,6 +11,7 @@ import {
   String as EffectString,
 } from 'effect';
 import {syncDirectoryBestEffort} from '@threadnote/platform/file/durability';
+import {randomHex} from './object_store.js';
 
 /** The journal file in the writer data home. It is on the writer volume and is never committed to Git. */
 export const TEAM_MEMORY_WRITE_JOURNAL_PATH = ['threadnote', 'team-memory', 'write-journal.jsonl'] as const;
@@ -74,6 +75,16 @@ const FloorRecord = Schema.Struct({
   previousEpoch: Schema.optionalKey(Schema.String),
   at: Schema.Finite,
 });
+/**
+ * The writer epoch of a journal that was created with one: the first line of every new journal. Operation IDs name
+ * it, so an epoch-less ID of an earlier volume that never reached the object store is never taken for a new write.
+ * A journal from before epochs has no such line and keeps its epoch-less IDs.
+ */
+const EpochRecord = Schema.Struct({
+  type: Schema.Literal('epoch'),
+  epoch: Schema.String,
+  at: Schema.Finite,
+});
 /** Volume recovery kept these writes of the lost volume as share conflicts: Git changed the memory since. */
 const RestoredConflictRecord = Schema.Struct({
   type: Schema.Literal('restored-conflict'),
@@ -86,6 +97,7 @@ const JournalLine = Schema.Union([
   ConflictRecord,
   ResolvedRecord,
   FloorRecord,
+  EpochRecord,
   RestoredConflictRecord,
 ]);
 
@@ -113,18 +125,11 @@ export type TeamMemoryJournalOperation =
     }
   | {readonly _tag: 'settled'};
 
-/** A new random writer epoch for a recovered journal: 8 lowercase hex digits. */
-const newWriterEpoch = Effect.sync(() =>
-  EffectArray.join(
-    EffectArray.map([...globalThis.crypto.getRandomValues(new Uint8Array(4))], byte =>
-      EffectString.padStart(2, '0')(byte.toString(16)),
-    ),
-    '',
-  ),
-);
+/** A new random writer epoch: 8 lowercase hex digits. */
+const newWriterEpoch = Effect.sync(() => randomHex(4));
 
-/** `tm-<sequence>` before any volume recovery, `tm-<epoch>-<sequence>` after one. */
-export const teamMemoryOperationId = (sequence: number, epoch?: string) =>
+/** `tm-<sequence>` for a journal from before epochs, `tm-<epoch>-<sequence>` otherwise. */
+const teamMemoryOperationId = (sequence: number, epoch?: string) =>
   epoch === undefined ? `tm-${sequence}` : `tm-${epoch}-${sequence}`;
 
 /** The epoch and the sequence of an operation ID; `undefined` for another ID. */
@@ -172,7 +177,10 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
   const pushedThrough = new Map<string, number>();
   const lastByShare = new Map<string, number>();
   let sequence = 0;
-  /** The epoch of this journal and the recovery that started it; both absent before any volume recovery. */
+  /**
+   * The epoch of this journal, absent only for a journal from before epochs, and the recovery that started it,
+   * absent before any volume recovery.
+   */
   let epoch: string | undefined;
   let recovered: {readonly floor: number; readonly previousEpoch: string | undefined} | undefined;
   /** Writes of the lost volume that volume recovery kept as share conflicts. */
@@ -187,7 +195,8 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
       retained.delete(record.sequence);
   };
   const apply = (line: JournalLineType) => {
-    if (line.type === 'floor') {
+    if (line.type === 'epoch') epoch ??= line.epoch;
+    else if (line.type === 'floor') {
       sequence = Math.max(sequence, line.sequence);
       if (recovered === undefined) {
         epoch = line.epoch;
@@ -237,9 +246,12 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
         if (record.share !== undefined) unpushed.get(record.share)?.delete(conflicted);
       }
   };
+  let decodedLines = 0;
   for (const raw of EffectString.split('\n')(text)) {
     const decoded = decodeLine(raw);
-    if (Option.isSome(decoded)) apply(decoded.value);
+    if (Option.isNone(decoded)) continue;
+    apply(decoded.value);
+    decodedLines += 1;
   }
   const lock = yield* Semaphore.make(1);
   /** Signals each append, for the change feed uploader. */
@@ -283,6 +295,12 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
       }),
     );
   const writeLine = (line: JournalLineType) => writeLines([line]);
+
+  // A new journal starts with its epoch. A journal without any line never gave out an operation ID.
+  if (decodedLines === 0)
+    yield* writeLine({type: 'epoch', epoch: yield* newWriterEpoch, at: yield* Clock.currentTimeMillis}).pipe(
+      Effect.provideContext(services),
+    );
 
   /**
    * Appends the write records of one batch with one fsync. The batch takes the next sequence, and every record of it
@@ -336,7 +354,8 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
         yield* writeLine({
           type: 'floor',
           sequence: Math.max(floor, sequence),
-          epoch: yield* newWriterEpoch,
+          // The journal was just created with its epoch; the recovery keeps it.
+          epoch: epoch ?? (yield* newWriterEpoch),
           ...(previousEpoch === undefined ? {} : {previousEpoch}),
           at: yield* Clock.currentTimeMillis,
         });
@@ -438,7 +457,7 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
     appendMany,
     /** Signals each append; the change feed uploader waits on it. */
     appended,
-    /** The writer epoch of this journal; `undefined` before any volume recovery. */
+    /** The writer epoch of this journal; `undefined` only for a journal from before epochs. */
     epoch: () => epoch,
     /** The volume recovery that started this journal: its floor and the epoch of the lost volume. */
     recovered: () => recovered,

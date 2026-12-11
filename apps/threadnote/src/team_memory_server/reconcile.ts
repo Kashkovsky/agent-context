@@ -1,6 +1,5 @@
 import {
   Array as EffectArray,
-  Cause,
   Clock,
   Effect,
   FileSystem,
@@ -18,6 +17,7 @@ import {cursorCloudMemoryRoot} from '../cursor/cloud.js';
 import {prepareSharedInboundContentEffect, sharedMemoryIdentityConflict} from '../share/core.js';
 import {applySharedWorktreeFilesToCanonicalStore} from '../share/sync.js';
 import {
+  catchLogged,
   classifyPushFailure,
   type Lane,
   type LaneDependencies,
@@ -527,14 +527,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           );
           return false;
         }).pipe(
-          Effect.catchCause(cause =>
-            Cause.hasInterrupts(cause)
-              ? Effect.interrupt
-              : Effect.as(
-                  Effect.logError(`Team memory share ${lane.share}: the store refresh from Git failed.`, cause),
-                  false,
-                ),
-          ),
+          catchLogged(`Team memory share ${lane.share}: the store refresh from Git failed.`, false),
           Effect.provideContext(services),
         );
 
@@ -582,22 +575,38 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           if (lane.storeSync !== marker) return true;
           // The remote changes that the store followed get journal records before the marker clears, so the change
           // feed and `minSequence` reads see them. A crash between the two journals them again on the next follow.
-          yield* journalRemoteChanges(
-            lane,
-            EffectArray.filter(changed ?? [], file => !lane.unresolvedRemote.has(file)),
-          );
+          if (marker.own !== true)
+            yield* journalRemoteChanges(
+              lane,
+              EffectArray.filter(changed ?? [], file => !lane.unresolvedRemote.has(file)),
+            );
           yield* clearMarker(lane);
           return false;
         }),
       );
       return replaced ? yield* storeFollowsGit(lane) : true;
-    }).pipe(
-      Effect.catchCause(cause =>
-        Cause.hasInterrupts(cause)
-          ? Effect.interrupt
-          : Effect.as(Effect.logError(`Team memory share ${lane.share}: the store did not follow Git.`, cause), false),
-      ),
-    );
+    }).pipe(catchLogged(`Team memory share ${lane.share}: the store did not follow Git.`, false));
+
+  /**
+   * Before a server commit that the store follows only after the share lock, such as a volume recovery restore: in
+   * the share lock, the store sync marker becomes durable from the current HEAD, so a crash before the store follows
+   * leaves the marker, and the next start completes it. The caller runs `storeFollowsGit` after the lock; the marker
+   * is `own`, so the follow journals no `remote` records. A marker that is set already is kept.
+   */
+  const markStoreLag = (lane: Lane) =>
+    Effect.gen(function* () {
+      if (lane.storeSync !== undefined) return lane.storeSync;
+      const head = parseGitSha(yield* git.run(lane.worktree, ['rev-parse', 'HEAD']));
+      if (head === undefined) return yield* Effect.fail('git-head-unknown' as const);
+      const marker: StoreSyncMarker = {
+        capture: undefined,
+        from: head,
+        own: true,
+        since: yield* Clock.currentTimeMillis,
+      };
+      yield* setMarker(lane, marker);
+      return marker;
+    });
 
   /**
    * Rebases the local commits on `upstream`. A conflicted file keeps the upstream version: `checkout --ours` where
@@ -708,10 +717,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           const head = parseGitSha(yield* git.run(lane.worktree, ['rev-parse', 'HEAD']));
           if (marker !== undefined && head !== undefined)
             yield* captureLostVersions(lane, marker, head).pipe(
-              Effect.catchCauseIf(
-                cause => !Cause.hasInterrupts(cause),
-                cause => Effect.logError(`Team memory share ${lane.share}: conflict capture failed.`, cause),
-              ),
+              catchLogged(`Team memory share ${lane.share}: conflict capture failed.`, undefined),
             );
           return ahead === undefined || head === undefined ? ('transient' as const) : ('ok' as const);
         }),
@@ -797,14 +803,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
       // the full follow. An empty list removes the file.
       if (corruptList && lane.storeSync === undefined)
         yield* writeUnresolvedRemote(lane).pipe(
-          Effect.catchCauseIf(
-            cause => !Cause.hasInterrupts(cause),
-            cause =>
-              Effect.logError(
-                `Team memory share ${lane.share}: the unresolved remote file list was not rewritten.`,
-                cause,
-              ),
-          ),
+          catchLogged(`Team memory share ${lane.share}: the unresolved remote file list was not rewritten.`, undefined),
         );
       // The files that the store refused for good are tried again, for example after a fix in Git.
       if (lane.unresolvedRemote.size > 0 && lane.storeSync === undefined)
@@ -850,6 +849,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
 
   return {
     integrateRemote,
+    markStoreLag,
     prepareLane,
     remoteChanged,
     readStored,

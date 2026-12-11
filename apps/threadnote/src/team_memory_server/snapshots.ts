@@ -2,7 +2,6 @@ import {Database} from 'bun:sqlite';
 import {gunzipSync} from 'node:zlib';
 import {
   Array as EffectArray,
-  Cause,
   Clock,
   Effect,
   FileSystem,
@@ -21,7 +20,7 @@ import {uriSegment} from '@threadnote/workspace/manifest';
 import type {ShareWriteLock} from '../effect/share/lock.js';
 import type {ShareRuntime} from '../types.js';
 import {CHANGE_FEED_PREFIX, changeFeedKeySequence} from './change_feed.js';
-import {OWNED_MEMORY_DIRECTORY, OWNED_MEMORY_PATH} from './lane.js';
+import {catchLogged, OWNED_MEMORY_DIRECTORY, OWNED_MEMORY_PATH} from './lane.js';
 import type {TeamMemoryObjectStore} from './object_store.js';
 
 /**
@@ -32,11 +31,11 @@ const SNAPSHOT_FORMAT = 1;
 export const SNAPSHOT_PREFIX = 'snapshots/';
 export const SNAPSHOT_PART_PREFIX = 'parts/';
 /** The writer publishes at most one snapshot in this window, and only when changes exist. */
-export const SNAPSHOT_INTERVAL_MILLISECONDS = 60_000;
+const SNAPSHOT_INTERVAL_MILLISECONDS = 60_000;
 /** More changed memories than this since the last snapshot publish one sooner. */
-export const SNAPSHOT_EARLY_CHANGES = 200;
+const SNAPSHOT_EARLY_CHANGES = 200;
 /** The snapshots that stay in the object store; older ones and the feed records that they cover are deleted. */
-export const SNAPSHOT_KEEP = 3;
+const SNAPSHOT_KEEP = 3;
 
 /** The temporary directory of consistent index copies in the writer data home. */
 const SNAPSHOT_TEMPORARY_PATH = ['threadnote', 'team-memory', 'snapshot-tmp'] as const;
@@ -108,18 +107,18 @@ export const encodeSnapshotArchive = (entries: readonly TeamMemorySnapshotArchiv
 /** An archive that inflates to more than this is refused, so a damaged or hostile part cannot exhaust memory. */
 const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
 
-export const decodeSnapshotArchive = (bytes: Uint8Array, maxBytes = MAX_ARCHIVE_BYTES) =>
+export const decodeSnapshotArchive = (bytes: Uint8Array) =>
   Option.getOrUndefined(
     Option.map(
       Option.liftThrowable(() =>
-        new TextDecoder().decode(gunzipSync(new Uint8Array(bytes), {maxOutputLength: maxBytes})),
+        new TextDecoder().decode(gunzipSync(new Uint8Array(bytes), {maxOutputLength: MAX_ARCHIVE_BYTES})),
       )(),
       text => Option.getOrUndefined(decodeArchiveText(text))?.entries,
     ),
   );
 
 /** A consistent copy of an index database failed. */
-export class TeamMemorySnapshotCopyError extends Schema.TaggedError<
+class TeamMemorySnapshotCopyError extends Schema.TaggedError<
   TeamMemorySnapshotCopyError,
   {readonly brand: unique symbol}
 >()('TeamMemorySnapshotCopyError', {message: Schema.String}) {}
@@ -349,7 +348,6 @@ export const makeTeamMemorySnapshots = Effect.fnUntraced(function* (options: Tea
   const interval = options.intervalMilliseconds ?? SNAPSHOT_INTERVAL_MILLISECONDS;
   const early = options.earlyChanges ?? SNAPSHOT_EARLY_CHANGES;
   const keep = Math.max(1, options.keep ?? SNAPSHOT_KEEP);
-  const scope = yield* Effect.scope;
   const lock = yield* Semaphore.make(1);
   /** Upload passes after the last snapshot sequence. */
   let passes: TeamMemoryFeedUpload[] = [];
@@ -437,19 +435,13 @@ export const makeTeamMemorySnapshots = Effect.fnUntraced(function* (options: Tea
       }
       const ok = yield* publish.pipe(
         Effect.as(true),
-        Effect.catchCauseIf(
-          cause => !Cause.hasInterrupts(cause),
-          cause =>
-            Effect.as(Effect.logError('The snapshot failed; the next one runs after the interval.', cause), false),
-        ),
+        catchLogged('The snapshot failed; the next one runs after the interval.', false),
       );
       lastAt = yield* Clock.currentTimeMillis;
       if (options.onResult !== undefined) yield* Effect.ignore(options.onResult(ok ? 'ok' : 'error'));
     }
   });
-  yield* Effect.forkIn(run, scope);
+  yield* Effect.forkScoped(run);
 
   return {publish};
 });
-
-export type TeamMemorySnapshots = Effect.Success<ReturnType<typeof makeTeamMemorySnapshots>>;

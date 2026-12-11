@@ -1,5 +1,15 @@
 import {it as effectIt} from '@effect/vitest';
-import {Deferred, Duration, Effect, FileSystem, Path, Predicate, Schema, String as EffectString} from 'effect';
+import {
+  Array as EffectArray,
+  Deferred,
+  Duration,
+  Effect,
+  FileSystem,
+  Path,
+  Predicate,
+  Schema,
+  String as EffectString,
+} from 'effect';
 import {describe, expect} from 'vitest';
 import {memoryRecordCallerContentHash} from '@threadnote/memory/content-hash';
 import {parseMemoryDocument} from '@threadnote/memory/document';
@@ -237,13 +247,13 @@ describe('team memory writer over a local bare Git remote', () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const fixture = yield* makeWriterHome();
-        const {counter, metrics, tool} = yield* startWriter(fixture, {batchWindowMilliseconds: 1500});
+        const {counter, metrics, tool, writer} = yield* startWriter(fixture, {batchWindowMilliseconds: 1500});
         const remoteBefore = yield* remoteCommits(fixture.bare);
 
         // P3-A1: the receipt returns after the local commit, while the remote has no new commit.
         const first = yield* tool('remember_context', remember('cache', 'The cache evicts entries after ten minutes.'));
         expect(structured(first)).toMatchObject({
-          operationId: 'tm-1',
+          operationId: writer.journal.operationId(1),
           persistence: 'shared-git-committed',
           pushState: 'pending',
           sequence: 1,
@@ -255,7 +265,7 @@ describe('team memory writer over a local bare Git remote', () => {
         // The remote has the commit before the push returns and the journal marks it.
         expect(
           yield* eventually(
-            tool('memory_write_status', {operationId: 'tm-1'}),
+            tool('memory_write_status', {operationId: writer.journal.operationId(1)}),
             result => structured(result).state === 'pushed',
             'the pushed mark',
           ),
@@ -390,7 +400,7 @@ describe('team memory writer over a local bare Git remote', () => {
           statuses => statuses[0]?.state === 'stuck',
           'the share to become stuck by age',
         );
-        expect(yield* tool('memory_write_status', {operationId: 'tm-1'})).toMatchObject({
+        expect(yield* tool('memory_write_status', {operationId: writer.journal.operationId(1)})).toMatchObject({
           structuredContent: {state: 'stuck'},
         });
         expect(yield* tool('remember_context', remember('other', 'Another note.'))).toMatchObject({
@@ -503,7 +513,7 @@ describe('team memory writer over a local bare Git remote', () => {
     () =>
       Effect.gen(function* () {
         const fixture = yield* makeWriterHome();
-        const {counter, tool} = yield* startWriter(fixture);
+        const {counter, tool, writer} = yield* startWriter(fixture);
         const text = 'The cache evicts entries after ten minutes.';
         counter.failCommits = 1;
         expect(yield* tool('remember_context', remember('cache', text))).toMatchObject({
@@ -515,7 +525,7 @@ describe('team memory writer over a local bare Git remote', () => {
         expect(structured(retry)).toMatchObject({sequence: 1, unchanged: true});
         expect(yield* worktreeCommits(fixture.worktree)).toBe(commits + 1);
         yield* eventually(
-          tool('memory_write_status', {operationId: 'tm-1'}),
+          tool('memory_write_status', {operationId: writer.journal.operationId(1)}),
           result => structured(result).state === 'pushed',
           'the recovered write in Git',
         );
@@ -545,7 +555,7 @@ describe('team memory writer over a local bare Git remote', () => {
         const {tool, writer} = yield* startWriter(fixture);
         yield* eventually(remoteCommits(fixture.bare), count => count === remoteBefore + 3, 'the recovery push');
         yield* eventually(writer.shareStatuses, statuses => statuses[0]?.state === 'healthy', 'a healthy share');
-        for (const operationId of ['tm-1', 'tm-2', 'tm-3'])
+        for (const operationId of EffectArray.map([1, 2, 3], sequence => writer.journal.operationId(sequence)))
           expect(yield* tool('memory_write_status', {operationId})).toMatchObject({
             structuredContent: {state: 'pushed'},
           });

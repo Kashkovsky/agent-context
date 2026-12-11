@@ -337,6 +337,67 @@ describe('team memory volume recovery', () => {
   );
 
   effectIt.live(
+    'an unpushed update whose remote change was fetched but not integrated before the snapshot restores as a conflict',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-recovery-fetched-'});
+        const remote = yield* makeBareShareRemote(root, SHARE, SEED);
+        const objectStore = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
+        const notePath = `durable/projects/${PROJECT}/fetched-note.md`;
+
+        const update = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const git = yield* makeControlledGit;
+            const first = yield* startWriter(root, 'volume-1', remote, objectStore, git.runner);
+            yield* first.remember('durable', 'fetched-note', 'The fetched note, first version.');
+            yield* eventually('the note in Git', remoteHas(remote, notePath));
+            yield* eventually(
+              'the push to settle',
+              Effect.map(first.role.writer.shareStatuses, statuses =>
+                EffectArray.every(statuses, status => status.unpushedCommits === 0),
+              ),
+            );
+            git.state.blockPush = true;
+            const written = yield* first.remember('durable', 'fetched-note', 'The fetched note, writer version.');
+
+            // A laptop changes the note; the writer fetches it but does not integrate it before the snapshot.
+            const laptop = path.join(root, 'laptop');
+            yield* runCommand('git', ['clone', remote, laptop]);
+            yield* gitIdentity(laptop);
+            const file = path.join(laptop, ...EffectString.split('/')(notePath));
+            yield* fs.writeFileString(
+              file,
+              EffectString.replace(
+                'The fetched note, first version.',
+                'The fetched note, laptop version.',
+              )(yield* fs.readFileString(file)),
+            );
+            yield* gitIn(laptop, 'commit', '-am', 'laptop edit');
+            yield* gitIn(laptop, 'push', 'origin', 'HEAD:main');
+            const worktree = first.role.writer.shareWorktree(SHARE);
+            if (worktree === undefined) return yield* Effect.die(new Error('The share is not served.'));
+            yield* gitIn(worktree, 'fetch', 'origin', 'main');
+            yield* first.role.snapshots.publish;
+            return written.operationId;
+          }),
+        );
+
+        const second = yield* startWriter(root, 'volume-2', remote, objectStore, (yield* makeControlledGit).runner);
+        yield* eventually(
+          'the recovery file to settle',
+          Effect.map(fs.exists(path.join(second.home, ...TEAM_MEMORY_RECOVERY_PATH)), exists => !exists),
+        );
+        // Git keeps the laptop version, and the writer version is a share conflict, never committed over it.
+        expect(yield* gitIn(remote, 'show', `main:${notePath}`)).toContain('laptop version');
+        expect(yield* second.status(update)).toMatchObject({state: 'conflict'});
+        expect(JSON.stringify(yield* second.role.writer.shareConflicts(SHARE))).toContain('fetched-note');
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    240_000,
+  );
+
+  effectIt.live(
     'ten publish notifications in one second cause one fetch, one change-feed record, and one snapshot, and the new memory reads at once',
     () =>
       Effect.gen(function* () {

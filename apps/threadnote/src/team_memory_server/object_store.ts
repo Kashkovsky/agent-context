@@ -105,6 +105,15 @@ export function makeS3ObjectStore(config: TeamMemoryS3Config): TeamMemoryObjectS
   };
 }
 
+/** `bytes` random bytes as lowercase hex digits. */
+export const randomHex = (bytes: number) =>
+  EffectArray.join(
+    EffectArray.map([...globalThis.crypto.getRandomValues(new Uint8Array(bytes))], byte =>
+      EffectString.padStart(2, '0')(byte.toString(16)),
+    ),
+    '',
+  );
+
 /** The temporary file of a local put: the key, then a unique suffix, so concurrent puts never share one. */
 const LOCAL_TEMPORARY = /\.tmp-[0-9a-f]{16}$/u;
 
@@ -127,13 +136,7 @@ export const makeLocalDirectoryObjectStore = Effect.fnUntraced(function* (root: 
         yield* checkKey('put', key);
         const file = fileOf(key);
         yield* fs.makeDirectory(path.dirname(file), {recursive: true}).pipe(mapped('put', key));
-        const suffix = EffectArray.join(
-          EffectArray.map([...globalThis.crypto.getRandomValues(new Uint8Array(8))], byte =>
-            EffectString.padStart(2, '0')(byte.toString(16)),
-          ),
-          '',
-        );
-        const temporary = `${file}.tmp-${suffix}`;
+        const temporary = `${file}.tmp-${randomHex(8)}`;
         yield* fs.writeFile(temporary, bytes).pipe(mapped('put', key));
         yield* syncWritableFile(fs, temporary).pipe(mapped('put', key));
         yield* fs.rename(temporary, file).pipe(

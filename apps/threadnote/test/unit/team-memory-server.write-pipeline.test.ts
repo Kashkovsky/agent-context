@@ -20,7 +20,9 @@ import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import type {SharedMemoryServerMode} from '@threadnote/threadnote/effect/share/lock';
 import {registerMemoryWriteStatusTool} from '@threadnote/threadnote/mcp/server/store';
 import {ShareOperationError} from '@threadnote/threadnote/share/core';
+import {ResourceStore} from '@threadnote/store/resource-store';
 import {makeTeamMemoryMetrics, type TeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
+import {TEAM_MEMORY_STORE_SYNC_PATH} from '@threadnote/threadnote/team_memory_server/reconcile';
 import {DEFAULT_REFRESH_DEBOUNCE_MILLISECONDS} from '@threadnote/threadnote/team_memory_server/refresh_queue';
 import {makeTeamMemoryWriteJournal} from '@threadnote/threadnote/team_memory_server/write_journal';
 import {
@@ -31,7 +33,7 @@ import {
 } from '@threadnote/threadnote/team_memory_server/write_pipeline';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
-import {fakeSharedWrite, gitResult, makeScriptedShareGit} from '../helpers/team-memory-server.js';
+import {fakeSharedWrite, gitResult, makeScriptedShareGit, scriptedSha} from '../helpers/team-memory-server.js';
 
 const USER = 'pipeline-user';
 const SHARES = ['docs', 'mobile'] as const;
@@ -177,7 +179,7 @@ describe('team memory write pipeline', () => {
       expect(events[0]).toContain(`fsync ${worktrees.docs}/durable/projects/demo/cache.md.`);
       expect(git.commits).toHaveLength(1);
       expect(structured(result)).toMatchObject({
-        operationId: 'tm-1',
+        operationId: writer.journal.operationId(1),
         pushState: 'pending',
         sequence: 1,
         share: 'docs',
@@ -576,12 +578,12 @@ describe('push retry by class', () => {
       for (let index = 0; index < 5; index += 1) yield* write(writer, worktrees, 'docs', 'cache');
       yield* until(
         'the last write in Git',
-        Effect.map(stateOf(writer, 'tm-5'), state => state === 'pushed'),
+        Effect.map(stateOf(writer, writer.journal.operationId(5)), state => state === 'pushed'),
       );
       expect(writer.journal.retainedRecords()).toBe(1);
       expect(writer.journal.unpushedWrites('docs')).toEqual([]);
-      expect(yield* stateOf(writer, 'tm-1')).toBe('settled');
-      expect(yield* stateOf(writer, 'tm-6')).toBeUndefined();
+      expect(yield* stateOf(writer, writer.journal.operationId(1))).toBe('settled');
+      expect(yield* stateOf(writer, writer.journal.operationId(6))).toBeUndefined();
       const reloaded = yield* makeTeamMemoryWriteJournal(home);
       expect(reloaded.retainedRecords()).toBe(1);
       expect(reloaded.lastSequence()).toBe(5);
@@ -622,8 +624,86 @@ describe('push retry by class', () => {
         shares: EffectArray.map(SHARES, id => ({id, worktree: worktrees[id]})),
       });
       expect(EffectArray.map(yield* writer.shareStatuses, status => status.unpushedCommits)).toEqual([2, 1]);
-      expect(yield* stateOf(writer, 'tm-1')).toBe('pending');
-      expect(yield* stateOf(writer, 'tm-2')).toBe('pending');
+      expect(yield* stateOf(writer, writer.journal.operationId(1))).toBe('pending');
+      expect(yield* stateOf(writer, writer.journal.operationId(2))).toBe('pending');
     }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect(
+    'a volume recovery restore makes the store sync marker durable before its commit, so the next start makes the store follow after a stop',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const store = yield* ResourceStore;
+        const {home, worktrees} = yield* makeHome();
+        const relativePath = 'durable/projects/demo/restored.md';
+        const content = 'MEMORY\ntopic: restored\n';
+        const uri = `${rootOf('docs')}/${relativePath}`;
+        const location = {account: 'local', home, user: USER};
+        const marker = path.join(home, ...TEAM_MEMORY_STORE_SYNC_PATH, 'docs.json');
+        // After the commit, the process stops before the store follows: Git can no longer read HEAD.
+        const state = {committed: false, stopped: false};
+        const scripted = makeScriptedShareGit(
+          () => ok,
+          call => {
+            const [command] = call.args;
+            if (command === 'show')
+              return Effect.succeed(
+                state.committed
+                  ? gitResult(content)
+                  : gitResult('', 128, `fatal: path '${relativePath}' does not exist in 'HEAD'\n`),
+              );
+            if (command === 'diff' && call.args.includes('--name-only'))
+              return Effect.succeed(gitResult(state.committed ? `${relativePath}\0` : ''));
+            if (command === 'rev-parse' && call.args[1] === 'HEAD' && state.stopped)
+              return fails('fatal: the process stopped');
+            return undefined;
+          },
+        );
+        const markerAtCommit: boolean[] = [];
+        const git: ShareGitRunner = {
+          ...scripted.runner,
+          commit: (worktree, file, message) =>
+            Effect.gen(function* () {
+              markerAtCommit.push(yield* Effect.orDie(fs.exists(marker)));
+              const output = yield* scripted.runner.commit(worktree, file, message);
+              state.committed = true;
+              state.stopped = true;
+              return output;
+            }),
+        };
+        const makeWriter = makeTeamMemoryWriter({
+          batchWindowMilliseconds: 0,
+          git,
+          metrics: makeTeamMemoryMetrics(),
+          runtime: runtimeFor(home),
+          shares: [{id: 'docs', worktree: worktrees.docs}],
+        });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const writer = yield* makeWriter;
+            expect(yield* writer.restoreDurable('docs', relativePath, [content])).toBe('committed');
+          }),
+        );
+        expect(markerAtCommit).toEqual([true]);
+        expect(yield* fs.exists(marker)).toBe(true);
+        expect(yield* Effect.exit(store.read(location, uri))).toMatchObject({_tag: 'Failure'});
+
+        // The next start completes the marker before the share accepts writes: the store follows the restored commit.
+        state.stopped = false;
+        const restart = scripted.calls.length;
+        yield* makeWriter;
+        expect(
+          EffectArray.some(
+            scripted.calls.slice(restart),
+            call =>
+              call.args[0] === 'diff' &&
+              call.args.includes(scriptedSha(0)) &&
+              call.args.includes(scriptedSha(1)) &&
+              call.args.includes('durable/projects'),
+          ),
+        ).toBe(true);
+      }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

@@ -127,6 +127,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     limits: initial.limits,
     metrics,
     name: 'threadnote',
+    pendingRestores: role.recovery.pendingCount,
     productionLogHome: runtime.agentContextHome,
     readiness,
     requestRefresh: writer.requestRefresh,

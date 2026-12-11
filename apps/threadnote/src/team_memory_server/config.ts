@@ -1,6 +1,5 @@
 import {
   Array as EffectArray,
-  Cause,
   Clock,
   Console,
   Effect,
@@ -16,6 +15,7 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {cursorCloudMemoryRoot, type CursorCloudMemoryScope, type CursorCloudShareScope} from '../cursor/cloud.js';
 import {readTeamsFile, shareTeamAccess} from '../share/index.js';
+import {catchLogged} from './lane.js';
 import type {TeamMemoryS3Config} from './object_store.js';
 
 /** Share IDs use the team-name rules of the share registry in the data home. */
@@ -410,13 +410,7 @@ export const onboardTeamMemoryShare = Effect.fnUntraced(function* (
       if (!(yield* recoverShareInit(runtime, remote, options))) yield* runShareInit(runtime, remote, options);
       yield* clearShareOnboarding(runtime.agentContextHome, share.id);
       return true;
-    }).pipe(
-      Effect.catchCauseIf(
-        cause => !Cause.hasInterrupts(cause),
-        cause =>
-          Effect.as(Effect.logError(`Team memory share ${share.id}: the clone of its remote failed.`, cause), false),
-      ),
-    );
+    }).pipe(catchLogged(`Team memory share ${share.id}: the clone of its remote failed.`, false));
     if (!cloned) return;
     yield* Console.error(`Team memory share ${share.id} was cloned from its configured remote.`);
     team = (yield* readTeamsFile(runtime)).teams[share.id];
@@ -453,10 +447,7 @@ export const makeTeamMemoryOnboarding = Effect.fnUntraced(function* (
             duration: TEAM_MEMORY_SHARE_ONBOARDING_TIMEOUT_MILLISECONDS,
             orElse: () => Effect.logError(`Team memory share ${share.id}: the onboarding timed out.`),
           }),
-          Effect.catchCauseIf(
-            cause => !Cause.hasInterrupts(cause),
-            cause => Effect.logError(`Team memory share ${share.id}: the onboarding failed.`, cause),
-          ),
+          catchLogged(`Team memory share ${share.id}: the onboarding failed.`, undefined),
           Effect.ensuring(
             Effect.sync(() => {
               inFlight.delete(share.id);

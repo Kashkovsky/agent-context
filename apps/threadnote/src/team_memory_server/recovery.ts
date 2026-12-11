@@ -1,6 +1,5 @@
 import {
   Array as EffectArray,
-  Cause,
   Effect,
   FileSystem,
   Option,
@@ -15,7 +14,7 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {cursorCloudMemoryRoot} from '../cursor/cloud.js';
 import {foldChangeFeedAfter, makeTeamMemoryChangeFeed, type TeamMemoryChangeFeedRecord} from './change_feed.js';
-import {OWNED_MEMORY_PATH, writeJsonFileDurably} from './lane.js';
+import {catchLogged, OWNED_MEMORY_PATH, writeJsonFileDurably} from './lane.js';
 import type {TeamMemoryMetrics} from './metrics.js';
 import type {TeamMemoryObjectStore} from './object_store.js';
 import {
@@ -38,6 +37,12 @@ import {makeTeamMemoryWriter, type TeamMemoryWriter, type TeamMemoryWriterOption
  * exists, removed entry by entry as each memory is settled in Git, so a crash during recovery resumes it.
  */
 export const TEAM_MEMORY_RECOVERY_PATH = ['threadnote', 'team-memory', 'recovery.json'] as const;
+
+/**
+ * The restored durable memories that recovery gave up because their share left the config, kept for the operator.
+ * Each drop adds its entries.
+ */
+export const TEAM_MEMORY_RECOVERY_DROPPED_PATH = ['threadnote', 'team-memory', 'recovery-dropped.json'] as const;
 
 /** The replay keeps at most this many recent versions of one memory; the newest one that Git has is the base. */
 const MAX_RESTORED_VERSIONS = 20;
@@ -62,6 +67,7 @@ const RecoveryFile = Schema.Struct({
   durables: Schema.Array(RestoredDurable),
 });
 const decodeRecoveryFile = Schema.decodeUnknownOption(Schema.fromJsonString(RecoveryFile));
+const decodeDroppedFile = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(RestoredDurable)));
 type RestoredDurableEntry = typeof RestoredDurable.Type;
 type RecoveryState = typeof RecoveryFile.Type;
 
@@ -92,7 +98,7 @@ interface Replay {
  * handoff under the handoff root and a durable memory whose URI is its share root and owned path are restored; any
  * other entry is refused and counted.
  */
-export const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
+const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
   runtime: TeamMemoryWriterOptions['runtime'],
   objectStore: TeamMemoryObjectStore,
 ) {
@@ -105,15 +111,21 @@ export const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
   const handoffsRoot = `${teamMemoryHandoffsRoot(runtime.user)}/`;
 
   const persistLock = yield* Semaphore.make(1);
-  /** Shares restore in their own fibers; one write of the recovery file runs at a time. */
-  const persist = (state: RecoveryState) =>
+  /**
+   * Writes the restored memories that still wait (`durables`) to the recovery file. Shares restore in their own
+   * fibers; one write runs at a time, and each writes the list as it is when the write starts, so a slower write
+   * never puts back an entry that another one removed.
+   */
+  const persist = (base: RecoveryState) =>
     Semaphore.withPermits(
       persistLock,
       1,
     )(
-      state.durables.length === 0
-        ? fs.remove(recoveryFile, {force: true})
-        : writeJsonFileDurably(fs, path.dirname(recoveryFile), recoveryFile, state),
+      Effect.suspend(() =>
+        durables.length === 0
+          ? fs.remove(recoveryFile, {force: true})
+          : writeJsonFileDurably(fs, path.dirname(recoveryFile), recoveryFile, {...base, durables}),
+      ),
     );
 
   const isHandoff = (uri: string) => EffectString.startsWith(handoffsRoot)(uri) && !/(?:^|\/)\.\.?(?:\/|$)/u.test(uri);
@@ -168,6 +180,8 @@ export const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
         addVersion(
           replay,
           {path: change.path, share: change.share, uri: change.uri},
+          // A remote change that the feed uploaded without its body (see `CHANGE_FEED_MAX_RECORD_BYTES`) is an
+          // unknown version: it is never a base, so a server write after it restores only as a share conflict.
           body ?? null,
           // A remote change is the version that Git holds; only a server write may be missing in Git.
           record.kind === 'durable',
@@ -309,9 +323,10 @@ export const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
   const restoreShareLoop = (writer: Pick<TeamMemoryWriter, 'restoreDurable'>, share: string, base: RecoveryState) =>
     Effect.gen(function* () {
       let wait = RESTORE_RETRY_MILLISECONDS;
+      let saved = true;
       for (;;) {
         const waiting = EffectArray.filter(durables, entry => entry.share === share);
-        if (waiting.length === 0) return;
+        if (waiting.length === 0 && saved) return;
         const settled = new Set<RestoredDurableEntry>();
         for (const entry of waiting) {
           const outcome = yield* writer
@@ -321,16 +336,7 @@ export const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
               EffectArray.map(entry.versions, version => version ?? undefined),
               entry.sequence,
             )
-            .pipe(
-              Effect.catchCauseIf(
-                cause => !Cause.hasInterrupts(cause),
-                cause =>
-                  Effect.as(
-                    Effect.logError(`Team memory volume recovery: ${entry.uri} was not restored yet.`, cause),
-                    'retry' as const,
-                  ),
-              ),
-            );
+            .pipe(catchLogged(`Team memory volume recovery: ${entry.uri} was not restored yet.`, 'retry' as const));
           if (outcome === 'conflict')
             yield* Effect.logWarning(
               `Team memory volume recovery: Git changed ${entry.uri} since the restored version; a share conflict keeps it.`,
@@ -338,27 +344,60 @@ export const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
           if (outcome !== 'retry' && outcome !== 'not-served') settled.add(entry);
         }
         durables = EffectArray.filter(durables, entry => !settled.has(entry));
-        yield* Effect.suspend(() => persist({...base, durables}));
-        if (EffectArray.every(durables, entry => entry.share !== share)) return;
+        // A failed write of the recovery file retries with the loop: a settled entry is not restored again, and the
+        // fiber ends only after the file no longer holds the entries of the share.
+        saved = yield* persist(base).pipe(
+          Effect.as(true),
+          catchLogged(`Team memory volume recovery: the recovery file of share ${share} was not written.`, false),
+        );
+        if (saved && EffectArray.every(durables, entry => entry.share !== share)) return;
         yield* Effect.sleep(wait);
         wait = Math.min(wait * 2, MAX_RESTORE_RETRY_MILLISECONDS);
       }
     });
 
+  /**
+   * Gives up the restored durable memories of shares that are not in `configured`, the shares of the current config:
+   * a share that left the config is never served again in this run, and its entries would keep the snapshots paused
+   * for good. The entries are added to the dropped file for the operator, and an error log names them.
+   */
+  const dropUnconfigured = (configured: ReadonlySet<string>) =>
+    Effect.gen(function* () {
+      if (restored === undefined) return;
+      const dropped = EffectArray.filter(durables, entry => !configured.has(entry.share));
+      if (dropped.length === 0) return;
+      const droppedFile = path.join(home, ...TEAM_MEMORY_RECOVERY_DROPPED_PATH);
+      const earlier = Option.getOrElse(
+        Option.flatMap(yield* fs.readFileString(droppedFile).pipe(Effect.option), decodeDroppedFile),
+        () => [] as readonly RestoredDurableEntry[],
+      );
+      yield* writeJsonFileDurably(fs, path.dirname(droppedFile), droppedFile, [...earlier, ...dropped]);
+      durables = EffectArray.filter(durables, entry => configured.has(entry.share));
+      yield* persist(restored);
+      yield* Effect.logError(
+        `Team memory volume recovery gave up ${dropped.length} restored durable memories of shares that left the config: ${EffectArray.join(
+          EffectArray.map(dropped, entry => entry.uri),
+          ', ',
+        )}. They are kept in ${droppedFile}.`,
+      );
+    }).pipe(catchLogged('Team memory volume recovery could not give up the memories of removed shares.', undefined));
+
   return {
+    dropUnconfigured,
     /** True while restored durable memories wait for a share. */
     pending: () => durables.length > 0,
+    /** The number of restored durable memories that wait for their share. */
+    pendingCount: () => durables.length,
     /** True while the write of the lost volume with this sequence waits to be restored. */
     pendingSequence: (sequence: number) => EffectArray.some(durables, entry => entry.sequence === sequence),
     restoreShare,
   };
 });
 
-export type TeamMemoryVolumeRecovery = Effect.Success<ReturnType<typeof restoreTeamMemoryVolume>>;
-
 /** The change feed and snapshot timings of the writer role; tests shorten them. */
 export interface TeamMemoryWriterRoleTuning {
   readonly feedUploadDelayMilliseconds: number;
+  readonly feedMaxRecordBytes: number;
   readonly snapshotIntervalMilliseconds: number;
   readonly snapshotEarlyChanges: number;
   readonly snapshotKeep: number;
@@ -409,6 +448,7 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
     ...(tuning.feedUploadDelayMilliseconds === undefined
       ? {}
       : {uploadDelayMilliseconds: tuning.feedUploadDelayMilliseconds}),
+    ...(tuning.feedMaxRecordBytes === undefined ? {} : {maxRecordBytes: tuning.feedMaxRecordBytes}),
   });
   const epoch = writer.journal.epoch();
   const snapshots = yield* makeTeamMemorySnapshots({
@@ -451,12 +491,9 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
       yield* writer.addShare(share);
       if (recovery.pending() && writer.hasShare(share.id))
         yield* Effect.forkIn(
-          recovery.restoreShare(writer, share.id).pipe(
-            Effect.catchCauseIf(
-              cause => !Cause.hasInterrupts(cause),
-              cause => Effect.logError(`Team memory volume recovery of share ${share.id} failed.`, cause),
-            ),
-          ),
+          recovery
+            .restoreShare(writer, share.id)
+            .pipe(catchLogged(`Team memory volume recovery of share ${share.id} failed.`, undefined)),
           scope,
         );
     });
@@ -464,7 +501,13 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
 
   return {
     feed,
-    onboarding: {addShare, hasShare: writer.hasShare, retainRefreshes: writer.retainRefreshes},
+    onboarding: {
+      addShare,
+      hasShare: writer.hasShare,
+      // Each config pass also gives up the restored memories of shares that left the config.
+      retainRefreshes: (configured: ReadonlySet<string>) =>
+        Effect.andThen(writer.retainRefreshes(configured), recovery.dropUnconfigured(configured)),
+    },
     recovery,
     snapshots,
     writer,

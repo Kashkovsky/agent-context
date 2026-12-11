@@ -1,5 +1,6 @@
 import {
   Array as EffectArray,
+  Cause,
   type Context,
   Effect,
   FileSystem,
@@ -89,6 +90,17 @@ export const makeDefaultShareGitRunner = Effect.fnUntraced(function* () {
 });
 
 /**
+ * Logs a failure or a defect with `message` and succeeds with `fallback`; an interrupt stays an interrupt, so the
+ * fiber still stops.
+ */
+export const catchLogged =
+  <B>(message: string, fallback: B) =>
+  <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A | B, never, R> =>
+    Effect.catchCause(self, cause =>
+      Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.as(Effect.logError(message, cause), fallback),
+    );
+
+/**
  * Writes a JSON file of the writer data home durably: a temporary file is written and fsynced, then renamed over the
  * file, and the directory is fsynced. A reader sees the old or the new content, never a torn file.
  */
@@ -126,6 +138,12 @@ export interface StoreSyncMarker {
   capture: {readonly from: string; readonly onto: string} | undefined;
   /** When the marker was first set, in epoch milliseconds; a marker older than the stuck age makes the share `stuck`. */
   readonly since: number;
+  /**
+   * True, in memory only, when the marker covers only commits of the server itself (a volume recovery restore), which
+   * have their own journal records, so the follow journals no `remote` records. A marker read after a crash lacks it
+   * and journals them again, which is harmless.
+   */
+  readonly own?: boolean;
 }
 
 /** Why the store cannot load a remote file. These refusals do not change when the apply is tried again. */
