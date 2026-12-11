@@ -166,7 +166,24 @@ describe('team memory scaled-deployment readers', () => {
         const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-scaled-'});
         const remote = yield* makeBareShareRemote(root, SHARE, SEED);
         const objectStore = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
-        const writer = yield* startWriter(root, remote, objectStore);
+        // Runs once when the writer clears the store sync marker of the notes share: after its journal batch, before
+        // the writer serves it.
+        const markerCleared: {hook?: Effect.Effect<void>} = {};
+        const hookedFs: FileSystem.FileSystem = {
+          ...fs,
+          remove: (file, options) =>
+            Effect.gen(function* () {
+              const hook = markerCleared.hook;
+              if (hook !== undefined && EffectString.endsWith(`/store-sync/${NOTES}.json`)(file)) {
+                markerCleared.hook = undefined;
+                yield* hook;
+              }
+              return yield* fs.remove(file, options);
+            }),
+        };
+        const writer = yield* startWriter(root, remote, objectStore).pipe(
+          Effect.provideService(FileSystem.FileSystem, hookedFs),
+        );
         // S-NEW-READER: before any write, the start snapshot holds the share clone, so a new reader is ready from it.
         // Once a later pass has onboarded it, the start snapshot publishes, and only once.
         expect(yield* writer.role.publishStartSnapshot([SHARE])).toBe('published');
@@ -193,11 +210,27 @@ describe('team memory scaled-deployment readers', () => {
         // scheduled snapshot hold the share at the feed head: its memories reach reader A, which follows the feed,
         // only through the change feed.
         yield* runShareInit(runtimeAt(path.join(root, 'writer')), notes, {push: false, setDefault: false, team: NOTES});
+        // A snapshot that starts after the journal batch of the share and before the writer serves it waits for the
+        // serve: a manifest whose sequence covers the batch without a part for the share would lose its memories.
+        const testScope = yield* Effect.scope;
+        const publish = writer.role.snapshots.publish;
+        const racing: {fiber?: Fiber.Fiber<Effect.Success<typeof publish>, Effect.Error<typeof publish>>} = {};
+        markerCleared.hook = Effect.gen(function* () {
+          racing.fiber = yield* Effect.forkIn(publish, testScope);
+          // With the lock, the publish waits for the serve; without it, it would finish here.
+          yield* Effect.ignore(Effect.timeoutOption(Fiber.await(racing.fiber), Duration.seconds(1)));
+        });
         yield* Fiber.joinAll(
           yield* (yield* makeTeamMemoryOnboarding(runtimeAt(path.join(root, 'writer')), writer.role.onboarding))(
             config(remote, notes),
           ),
         );
+        if (racing.fiber === undefined) return yield* Effect.die(new Error('the notes share journaled no batch'));
+        const raced = (yield* Fiber.join(racing.fiber)).manifest;
+        expect(
+          EffectArray.some(raced.parts, part => part.name === `share/${NOTES}`) ||
+            raced.sequence < writer.role.writer.journal.lastSequence(NOTES),
+        ).toBe(true);
         const unrelated = structured(
           yield* a.call('remember_context', {
             kind: 'durable',

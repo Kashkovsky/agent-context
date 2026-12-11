@@ -97,10 +97,7 @@ export const requireShareJournal = Effect.fnUntraced(function* (home: string, sh
   const path = yield* Path.Path;
   const file = storeSyncMarkerFile(path, home, share);
   const text = yield* fs.readFileString(file).pipe(Effect.option);
-  if (Option.isNone(text)) {
-    yield* writeJsonFileDurably(fs, path.dirname(file), file, {ingested: true, since: yield* Clock.currentTimeMillis});
-    return;
-  }
+  if (Option.isNone(text)) return yield* finishShareOnboarding(home, share);
   const decoded = decodeStoreSyncFile(text.value);
   if (Option.isNone(decoded) || decoded.value.from === undefined) return;
   yield* writeJsonFileDurably(fs, path.dirname(file), file, {

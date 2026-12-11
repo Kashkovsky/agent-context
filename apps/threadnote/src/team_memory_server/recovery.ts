@@ -500,11 +500,19 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
   });
 
   /**
-   * True once the start snapshot found every configured share served: the writer is running, and a share that it
-   * starts to serve after that was not served in this run, so its memories may be in no snapshot or feed record that
-   * readers at the head hold (it left the config before a snapshot of this or the last run, and came back).
+   * The configured shares that the start snapshot found served (see `publishStartSnapshot`); `undefined` until then.
+   * Once it is set, the writer is running, and a share that it starts to serve after that was not served in this run,
+   * so its memories may be in no snapshot or feed record that readers at the head hold (it left the config before a
+   * snapshot of this or the last run, and came back).
    */
-  let running = false;
+  let startSnapshotShares: ReadonlySet<string> | undefined;
+
+  /** The newest snapshot, or `undefined` without one; its manifest is `undefined` when it does not parse. */
+  const newestManifest = Effect.gen(function* () {
+    const newest = (yield* listSnapshotKeys(options.objectStore)).at(-1);
+    return newest === undefined ? undefined : {manifest: yield* readSnapshotManifest(options.objectStore, newest)};
+  });
+
   /**
    * True when the memories of a share that the writer starts to serve may be missing for readers at the feed head:
    * the writer is running, or the newest snapshot lacks the share (it left the config while the server was down, or
@@ -514,11 +522,13 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
    */
   const feedMayLackShare = (share: string) =>
     Effect.gen(function* () {
-      if (running) return true;
-      const newest = (yield* listSnapshotKeys(options.objectStore)).at(-1);
+      if (startSnapshotShares !== undefined) return true;
+      const newest = yield* newestManifest;
       if (newest === undefined) return false;
-      const manifest = yield* readSnapshotManifest(options.objectStore, newest);
-      return manifest === undefined || !EffectArray.some(manifest.parts, part => part.name === `share/${share}`);
+      return (
+        newest.manifest === undefined ||
+        !EffectArray.some(newest.manifest.parts, part => part.name === `share/${share}`)
+      );
     }).pipe(
       catchLogged(
         `Team memory share ${share}: the newest snapshot could not be read; its memories are journaled.`,
@@ -530,20 +540,35 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
    * Serves a share. When readers at the feed head may lack its memories (see `feedMayLackShare`), the store sync
    * marker first makes the writer journal its tracked memory files as one `remote` batch before it serves the share
    * (see `requireShareJournal`); a share that config onboarding cloned has that marker already.
+   *
+   * The check, the marker and the serve run in the snapshot publish lock. Otherwise a snapshot could publish between
+   * them: its sequence would cover the journaled batch while it has no part for the share, so a reader that starts
+   * from it, or adopts it while behind, would lose the memories of the share; and at the start, a snapshot without the
+   * share could publish after the check found the share in an older one. The cost: a snapshot waits for one
+   * `prepareLane`. That never publishes or waits for a publish, so the lock cannot deadlock. The restore runs after the
+   * lock.
    */
   const addShare = (share: {readonly id: string; readonly worktree: string}) =>
     Effect.gen(function* () {
-      if (!writer.hasShare(share.id) && (yield* feedMayLackShare(share.id))) {
-        // Without the marker the share is not served; the next onboarding pass tries again.
-        const marked = yield* requireShareJournal(runtime.agentContextHome, share.id).pipe(
-          Effect.as(true),
-          Effect.provideContext(services),
-          catchLogged(`Team memory share ${share.id}: the marker that journals its memories was not written.`, false),
-        );
-        if (!marked) return;
-      }
-      yield* writer.addShare(share);
-      if (recovery.pendingCount() > 0 && writer.hasShare(share.id))
+      const served = yield* snapshots.exclusive(
+        Effect.gen(function* () {
+          if (!writer.hasShare(share.id) && (yield* feedMayLackShare(share.id))) {
+            // Without the marker the share is not served; the next onboarding pass tries again.
+            const marked = yield* requireShareJournal(runtime.agentContextHome, share.id).pipe(
+              Effect.as(true),
+              Effect.provideContext(services),
+              catchLogged(
+                `Team memory share ${share.id}: the marker that journals its memories was not written.`,
+                false,
+              ),
+            );
+            if (!marked) return false;
+          }
+          yield* writer.addShare(share);
+          return true;
+        }),
+      );
+      if (served && recovery.pendingCount() > 0 && writer.hasShare(share.id))
         yield* Effect.forkIn(
           recovery
             .restoreShare(writer, share.id)
@@ -570,7 +595,6 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
    * snapshot schedule publishes the next ones. A share that left the config leaves that set, so it is checked again
    * when it returns; a failed publish is tried again on the next pass.
    */
-  let startSnapshotShares: ReadonlySet<string> | undefined;
   const publishStartSnapshot = (configured: readonly string[]) =>
     Effect.gen(function* () {
       const checked = startSnapshotShares;
@@ -582,8 +606,7 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
       if (!EffectArray.every(configured, share => writer.hasShare(share))) return 'shares-pending' as const;
       if (recovery.pendingCount() > 0) return 'recovery-pending' as const;
       const head = yield* feed.flush;
-      const newest = (yield* listSnapshotKeys(options.objectStore)).at(-1);
-      const manifest = newest === undefined ? undefined : yield* readSnapshotManifest(options.objectStore, newest);
+      const manifest = (yield* newestManifest)?.manifest;
       const parts = new Set(EffectArray.map(manifest?.parts ?? [], part => part.name));
       const outcome =
         manifest !== undefined &&
@@ -597,7 +620,6 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
           Effect.tap(() => Effect.ignore(options.metrics.snapshotPublish('ok'))),
         );
       startSnapshotShares = new Set(configured);
-      running = true;
       return outcome;
     });
 

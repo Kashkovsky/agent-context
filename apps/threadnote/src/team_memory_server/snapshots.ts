@@ -430,11 +430,11 @@ export const makeTeamMemorySnapshots = Effect.fnUntraced(function* (options: Tea
       for (const hash of parts) if (!referenced.has(hash)) yield* options.objectStore.delete(snapshotPartKey(hash));
     });
 
+  /** Runs an effect in the publish lock: no snapshot publishes while it runs. */
+  const exclusive = <A, E, R>(effect: Effect.Effect<A, E, R>) => Semaphore.withPermits(lock, 1)(effect);
+
   /** Publishes one snapshot now; returns its manifest and the number of parts that uploaded. */
-  const publish = Semaphore.withPermits(
-    lock,
-    1,
-  )(
+  const publish = exclusive(
     Effect.gen(function* () {
       const sequence = yield* options.flush;
       const parts = yield* options.collect;
@@ -494,5 +494,5 @@ export const makeTeamMemorySnapshots = Effect.fnUntraced(function* (options: Tea
   });
   yield* Effect.forkScoped(run);
 
-  return {publish};
+  return {exclusive, publish};
 });
