@@ -327,6 +327,35 @@ export const recordVerifiedCodeGraphLocalAssociation = Effect.fn('codeGraph.reco
   );
 });
 
+const alongsideUseRecord =
+  <B, RB>(record: Effect.Effect<B, never, RB>) =>
+  <A, E, R>(read: Effect.Effect<A, E, R>) =>
+    Effect.all([record, read], {concurrency: 2}).pipe(Effect.map(([, value]) => value));
+
+const recordCodeGraphLocalAssociationUse = (
+  threadnoteHome: string,
+  identity: RepositoryIdentity,
+  gitDirectory?: string,
+) => recordResolvedCodeGraphLocalAssociation(threadnoteHome, identity, {use: true}, gitDirectory);
+
+/**
+ * Run a read while it records best-effort real use for an identity the caller already resolved. The record runs
+ * alongside the read, is throttled by the freshness window, and never fails the read.
+ */
+export const withCodeGraphLocalAssociationUse = (threadnoteHome: string, identity: RepositoryIdentity) =>
+  alongsideUseRecord(recordCodeGraphLocalAssociationUse(threadnoteHome, identity));
+
+/** Like withCodeGraphLocalAssociationUse, but records at most once for every read the returned function pairs. */
+export const observeCodeGraphLocalAssociationUse = (
+  threadnoteHome: string,
+  identity: RepositoryIdentity,
+  gitDirectory?: string,
+) =>
+  Effect.map(
+    Effect.cached(recordCodeGraphLocalAssociationUse(threadnoteHome, identity, gitDirectory)),
+    alongsideUseRecord,
+  );
+
 /** Resolve and observe in one effect so cadence hits execute only one complete Git identity resolution. */
 export const resolveAndRecordCodeGraphLocalAssociation = Effect.fn('codeGraph.resolveAndRecordLocalAssociation')(
   function* (threadnoteHome: string, cwd: string, options: ResolveCodeGraphLocalAssociationOptions = {}) {
@@ -352,13 +381,13 @@ export const resolveAndRecordCodeGraphLocalAssociation = Effect.fn('codeGraph.re
 export const prepareCodeGraphLocalAssociationObservation = Effect.fn('codeGraph.prepareLocalAssociationObservation')(
   function* (threadnoteHome: string, cwd: string, observeMetadata?: RepositoryIdentityMetadataObserver) {
     const resolved = yield* resolveRepositoryIdentityDetail(cwd, observeMetadata);
-    const association = yield* Effect.cached(
-      recordResolvedCodeGraphLocalAssociation(threadnoteHome, resolved.identity, {use: true}, resolved.gitDirectory),
-    );
     return {
       identity: resolved.identity,
-      observeTogether: <A, E, R>(observation: Effect.Effect<A, E, R>) =>
-        Effect.all([association, observation], {concurrency: 2}).pipe(Effect.map(([, result]) => result)),
+      observeTogether: yield* observeCodeGraphLocalAssociationUse(
+        threadnoteHome,
+        resolved.identity,
+        resolved.gitDirectory,
+      ),
     };
   },
 );

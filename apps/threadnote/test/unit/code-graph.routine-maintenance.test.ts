@@ -243,6 +243,61 @@ describe('routine code graph maintenance', () => {
     }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
   );
 
+  effectIt.effect('sweeps only old orphan materialization spools during routine maintenance', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const fixture = yield* Effect.promise(() => routineFixture('threadnote-routine-orphan-spools-'));
+      const snapshotId = (digit: string) => `cgsn_${Effect2.pipe(digit, EffectString.repeat(40))}`;
+      const building = snapshotId('1');
+      const ready = snapshotId('2');
+      const retired = snapshotId('3');
+      const absent = snapshotId('4');
+      const young = snapshotId('5');
+      const linked = snapshotId('6');
+      const suffixedBuilding = `${snapshotId('7')}-direct`;
+      const failed = snapshotId('8');
+      yield* Effect.sync(() => {
+        const database = new Database(fixture.databasePath, {strict: true});
+        try {
+          seedRepository(database);
+          insertSnapshot(database, building, 'building');
+          insertSnapshot(database, suffixedBuilding, 'building');
+          insertSnapshot(database, ready, 'ready');
+          insertSnapshot(database, retired, 'retired');
+          insertSnapshot(database, failed, 'failed');
+        } finally {
+          database.close(false);
+        }
+      });
+      const spool = (id: string, suffix = '') =>
+        path.join(fixture.repositoryRoot, `materialization-spool-v3-${id}.sqlite${suffix}`);
+      const oldFiles = [
+        spool(building),
+        spool(suffixedBuilding),
+        spool(ready),
+        spool(ready, '-wal'),
+        spool(ready, '-shm'),
+        spool(retired),
+        spool(failed),
+        spool(absent),
+      ];
+      for (const file of [...oldFiles, spool(young)]) yield* fs.writeFileString(file, 'spool');
+      for (const file of oldFiles) yield* fs.utimes(file, 1, 1);
+      const outside = path.join(fixture.home, 'outside-spool.sqlite');
+      yield* fs.writeFileString(outside, 'spool');
+      yield* fs.utimes(outside, 1, 1);
+      yield* fs.symlink(outside, spool(linked));
+
+      const store = yield* CodeGraphStore;
+      yield* store.runRoutineMaintenance(fixture.databasePath, routineOptions(fixture));
+
+      const remaining = yield* Effect.forEach([...oldFiles, spool(young), spool(linked)], file => fs.exists(file));
+      expect(remaining).toEqual([true, true, false, false, false, false, false, false, true, true]);
+      expect(yield* fs.exists(outside)).toBe(true);
+    }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
+  );
+
   it('reclaims exactly one physical table page per tick and becomes idempotent', async () => {
     const fixture = await routineFixture('threadnote-routine-maintenance-page-');
     seedCleanupPages(fixture.databasePath);
@@ -2111,7 +2166,12 @@ function seedRepository(database: Database): void {
     .run(now, now);
 }
 
-function insertSnapshot(database: Database, id: string, state: 'ready' | 'retired', baseSnapshotId?: string): void {
+function insertSnapshot(
+  database: Database,
+  id: string,
+  state: 'building' | 'failed' | 'ready' | 'retired',
+  baseSnapshotId?: string,
+): void {
   const now = new Date().toISOString();
   database
     .query(

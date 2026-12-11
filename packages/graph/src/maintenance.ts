@@ -25,6 +25,7 @@ import {CODE_GRAPH_SCHEMA_VERSION} from './types.js';
 import {CODE_GRAPH_PERSISTENT_SCHEMA_CITATION_PREDECESSOR} from './store/schema/revision.js';
 import {RETAINED_BUILTIN_PARSER_CACHE_IDENTITIES} from './languages/registry.js';
 import {diagnoseCodeGraphDatabaseReadOnly} from './store/health.js';
+import {CODE_GRAPH_MATERIALIZATION_SPOOL_FILE_PATTERN} from './store/orphan_spool_sweep.js';
 import {diagnoseCodeGraphDatabase} from './deep_diagnostics.js';
 import {CODE_GRAPH_EXPLICIT_SCHEMA_PREPARATION_STEP_LIMIT} from './store/reconciliation/preparation.js';
 import {codeGraphSchemaMigrationPreservesIncompleteSnapshots} from './store/schema/migration.js';
@@ -138,8 +139,6 @@ type CodeGraphQuickCheck =
   {readonly health: CodeGraphDatabaseHealth; readonly state: 'checked'} | {readonly state: 'unreadable'};
 
 const OBSOLETE_GRAPH_FILE_PATTERN = /^graph-v([1-9]\d*)\.sqlite(?:-(wal|shm))?$/;
-const MATERIALIZATION_SPOOL_FILE_PATTERN =
-  /^materialization-spool-v(?:1|2|3)-(cgsn_[0-9a-f]{40}(?:-direct|-full-[0-9a-f]{16}|-lx2)?)\.sqlite(?:-(?:journal|shm|wal))?$/u;
 
 /**
  * Inventories obsolete checkout-local SQLite artifacts using directory metadata only.
@@ -1180,7 +1179,7 @@ function cleanTemporaryVectorFiles(
 
 /** @internal Exact basename parser shared with spool-repair property tests. */
 export function codeGraphTemporaryMaterializationSpoolSnapshotId(fileName: string): string | undefined {
-  return MATERIALIZATION_SPOOL_FILE_PATTERN.exec(fileName)?.[1];
+  return CODE_GRAPH_MATERIALIZATION_SPOOL_FILE_PATTERN.exec(fileName)?.[1];
 }
 
 function cleanTemporaryMaterializationSpoolFiles(
