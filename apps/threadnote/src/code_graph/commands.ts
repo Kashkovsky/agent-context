@@ -870,7 +870,7 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
     });
   }
   const vectorPolicy = options.noVectors === true ? 'off' : options.backgroundVectors === true ? 'background' : 'wait';
-  const reportInterruption = withCodeGraphIndexInterruptionReport(options, codeGraphRuntimeReplaced);
+  const withInterruptionReport = withCodeGraphIndexInterruptionReport(options, codeGraphRuntimeReplaced);
   if (options.json) {
     const reportProgress = yield* makeCodeGraphJsonProgressReporter({
       displayName: identity.displayName,
@@ -886,7 +886,7 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
         ...(route.state === 'selected' ? {project: route.project} : {}),
         threadnoteHome: config.agentContextHome,
       })
-      .pipe(reportInterruption);
+      .pipe(withInterruptionReport);
     yield* writeFinalCliOutput(JSON.stringify({type: 'code-graph-index', version: 1, ...summary}));
     return;
   }
@@ -908,7 +908,6 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
           threadnoteHome: config.agentContextHome,
         })
         .pipe(
-          reportInterruption,
           Effect.tap(summary =>
             update(
               `Ready · ${summary.snapshot.fileCount} files · ${summary.snapshot.symbolCount} symbols · ` +
@@ -917,7 +916,7 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
           ),
         ),
     ),
-  );
+  ).pipe(withInterruptionReport);
   yield* Console.log(
     `Code graph ready for ${summary.identity.displayName}: ${summary.snapshot.fileCount} file(s), ` +
       `${summary.snapshot.symbolCount} symbol(s), ${summary.snapshot.edgeCount} relationship(s); ` +

@@ -1,5 +1,5 @@
 import {Array as EffectArray, Console, Effect} from 'effect';
-import * as EffectString from 'effect/String';
+import {shellQuote} from '@threadnote/platform/command';
 import {activeInstalledRelease, executingInstalledRelease} from '../installations.js';
 
 /** The flags of a `graph index` run that a rerun must repeat. */
@@ -12,15 +12,12 @@ export interface CodeGraphIndexRerunOptions {
   readonly project?: string;
 }
 
-const shellArgument = (value: string) =>
-  /^[\w@%+=:,./-]+$/u.test(value) ? value : `'${EffectString.replaceAll("'", "'\\''")(value)}'`;
-
-export function codeGraphIndexRerunCommand(options: CodeGraphIndexRerunOptions): string {
+function codeGraphIndexRerunCommand(options: CodeGraphIndexRerunOptions): string {
   return EffectArray.join(
     [
       'threadnote graph index',
-      ...(options.cwd === undefined ? [] : [`--cwd ${shellArgument(options.cwd)}`]),
-      ...(options.project === undefined ? [] : [`--project ${shellArgument(options.project)}`]),
+      ...(options.cwd === undefined ? [] : [`--cwd ${shellQuote(options.cwd)}`]),
+      ...(options.project === undefined ? [] : [`--project ${shellQuote(options.project)}`]),
       ...(options.full === true ? ['--full'] : []),
       ...(options.noVectors === true ? ['--no-vectors'] : []),
       ...(options.backgroundVectors === true ? ['--background-vectors'] : []),
@@ -42,7 +39,11 @@ export function codeGraphIndexInterruptionMessage(
 export const codeGraphRuntimeReplaced = Effect.gen(function* () {
   const executing = yield* executingInstalledRelease();
   const active = yield* activeInstalledRelease();
-  return executing !== undefined && active !== undefined && executing.version !== active.version;
+  return (
+    executing !== undefined &&
+    active !== undefined &&
+    (executing.version !== active.version || executing.releaseRoot !== active.releaseRoot)
+  );
 }).pipe(Effect.orElseSucceed(() => false));
 
 /**
