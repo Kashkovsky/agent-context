@@ -44,6 +44,7 @@ import {
   argumentError,
   mcpErrorResult,
   normalizeOptionalMetadata,
+  optionalReplaceUri,
   optionalResourceUri,
   optionalResourceUriList,
   requiredText,
@@ -148,7 +149,7 @@ export function registerStoreTool(
       context: McpToolCallContext,
     ) {
       // Accept the same compact memories/ pointers that recall returns and read_context resolves.
-      const checkedReplaceUri = optionalResourceUri(replaceUri, name, 'replaceUri', {personalMemoryUser: config.user});
+      const checkedReplaceUri = optionalReplaceUri(replaceUri, name, config.user);
       if (!checkedReplaceUri.ok) {
         return checkedReplaceUri.error;
       }
