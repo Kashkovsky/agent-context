@@ -3,6 +3,7 @@ import {pipe as EffectArrayPipe} from 'effect';
 import {Array as EffectArray} from 'effect';
 import {Console, DateTime, Effect, Exit, FileSystem, Option, Path, Schema} from 'effect';
 import {SystemInfo, type SystemInfoShape} from '@threadnote/platform/system';
+import {CommandExecutor} from '@threadnote/platform/command';
 import {observeProcessInstanceIdentity, processInstanceIdentityMatches} from './process_identity.js';
 import {compareVersions} from '../release/version/compare.js';
 import {createMissingProcessFile} from './owned_file.js';
@@ -75,7 +76,16 @@ interface ObservedStandaloneProcessLease extends StandaloneProcessLease {
   readonly processStartIdentity: Option.Option<string>;
 }
 
+/** One row of the operating-system process table. */
+export interface StandaloneProcessTableEntry {
+  readonly command: string;
+  readonly parentProcessId: number;
+  readonly processId: number;
+}
+
 export interface SupersededStandaloneProcessTermination {
+  /** Orphaned worker processes of a superseded release that had no verified lease. */
+  readonly orphanedWorkers: readonly number[];
   readonly preserved: readonly StandaloneProcessLease[];
   readonly remaining: readonly StandaloneProcessLease[];
   readonly signaled: readonly StandaloneProcessLease[];
@@ -274,7 +284,13 @@ export const liveReleaseLeaseVersions = Effect.fn('installations.liveLeaseVersio
  * but never signaled.
  */
 export const terminateSupersededStandaloneProcesses = Effect.fn('installations.terminateSupersededProcesses')(
-  function* (activeVersion: string, options: {readonly gracefulWaitMilliseconds?: number} = {}) {
+  function* (
+    activeVersion: string,
+    options: {
+      readonly gracefulWaitMilliseconds?: number;
+      readonly processTable?: Effect.Effect<readonly StandaloneProcessTableEntry[]>;
+    } = {},
+  ) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const system = yield* SystemInfo;
@@ -336,7 +352,16 @@ export const terminateSupersededStandaloneProcesses = Effect.fn('installations.t
       }
     }
     yield* waitForLeasesToExit(system, verified, 1_000);
+    const orphanedWorkers = yield* terminateOrphanedSupersededWorkers(
+      system,
+      yield* supersededReleaseRoots(fs, path, installationRoot(path, system), activeVersion),
+      // Unverified superseded leases stay eligible: their orphaned workers are what this fallback retires.
+      new Set([...preservedIds, ...candidateIds, ...signaled.keys()]),
+      options.processTable ?? readStandaloneProcessTable,
+      boundedGracefulWait(options.gracefulWaitMilliseconds),
+    );
     return {
+      orphanedWorkers,
       preserved: EffectArray.map(preserved, publicLease).sort((left, right) => left.processId - right.processId),
       remaining: EffectArray.map(
         EffectArray.filter(verified, lease => system.isProcessRunning(lease.processId)),
@@ -471,6 +496,95 @@ export function explicitlyPreservedStandaloneProcessIds(
     ),
   );
 }
+
+/** Worker and background graph-index invocations; never an interactive command, the MCP broker or a server. */
+const STANDALONE_WORKER_COMMAND = /\s--threadnote-[a-z0-9-]+(\s|$)|\sgraph\s+index(\s|$)/u;
+
+const supersededReleaseRoots = Effect.fn('installations.supersededReleaseRoots')(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  installRoot: string,
+  activeVersion: string,
+) {
+  const real = yield* fs.realPath(installRoot).pipe(Effect.orElseSucceed(() => installRoot));
+  return (version: string) =>
+    version !== activeVersion && STANDALONE_RELEASE_VERSION_PATTERN.test(version)
+      ? [path.join(installRoot, 'versions', version), path.join(real, 'versions', version)]
+      : [];
+});
+
+/**
+ * Lease-less fallback for orphaned (reparented to init) workers of a superseded release. A worker
+ * whose lease is missing or unverifiable would otherwise survive retirement. Every signal is
+ * guarded by an unchanged process start identity.
+ */
+function terminateOrphanedSupersededWorkers(
+  system: SystemInfoShape,
+  releaseRoots: (version: string) => readonly string[],
+  excluded: ReadonlySet<number>,
+  processTable: Effect.Effect<readonly StandaloneProcessTableEntry[]>,
+  gracefulWaitMilliseconds: number,
+): Effect.Effect<readonly number[]> {
+  return Effect.gen(function* () {
+    if (system.platform === 'win32') return [];
+    const candidates: {processId: number; identity: string}[] = [];
+    for (const entry of yield* processTable) {
+      if (entry.parentProcessId !== 1 || entry.processId === system.processId || excluded.has(entry.processId))
+        continue;
+      if (!STANDALONE_WORKER_COMMAND.test(entry.command)) continue;
+      const version = /\/versions\/([^/\s]+)\/threadnote(\s|$)/u.exec(entry.command)?.[1];
+      if (version === undefined) continue;
+      const executable = EffectArray.findFirst(
+        releaseRoots(version),
+        root =>
+          entry.command === `${root}/threadnote` ||
+          Effect2.pipe(entry.command, EffectString.startsWith(`${root}/threadnote `)),
+      );
+      if (Option.isNone(executable)) continue;
+      const identity = yield* observeProcessInstanceIdentity(system, entry.processId);
+      if (identity !== undefined) candidates.push({identity, processId: entry.processId});
+    }
+    const signal = (candidate: {processId: number; identity: string}, name: NodeJS.Signals) =>
+      Effect.gen(function* () {
+        if (!system.isProcessRunning(candidate.processId)) return false;
+        if ((yield* observeProcessInstanceIdentity(system, candidate.processId)) !== candidate.identity) return false;
+        return yield* Effect.try({
+          try: () => {
+            system.signalProcess(candidate.processId, name);
+            return true;
+          },
+          catch: () => false,
+        }).pipe(Effect.orElseSucceed(() => false));
+      });
+    const signaled: number[] = [];
+    for (const candidate of candidates) if (yield* signal(candidate, 'SIGTERM')) signaled.push(candidate.processId);
+    const iterations = Math.ceil(gracefulWaitMilliseconds / 100);
+    for (let iteration = 0; iteration < iterations; iteration += 1) {
+      if (EffectArray.every(candidates, candidate => !system.isProcessRunning(candidate.processId))) break;
+      yield* Effect.sleep(100);
+    }
+    for (const candidate of candidates) yield* signal(candidate, 'SIGKILL');
+    return signaled.sort((left, right) => left - right);
+  });
+}
+
+/** `ps` rows of every process; an unreadable table yields no rows and so no fallback signals. */
+const readStandaloneProcessTable: Effect.Effect<readonly StandaloneProcessTableEntry[]> = Effect.gen(function* () {
+  const executor = yield* Effect.serviceOption(CommandExecutor);
+  if (Option.isNone(executor)) return [];
+  const result = yield* executor.value
+    .execute('ps', ['-axww', '-o', 'pid=,ppid=,command='], {
+      env: {LC_ALL: 'C', PATH: '/bin:/usr/bin'},
+      maxOutputBytes: 16 * 1024 * 1024,
+      timeoutMs: 10_000,
+    })
+    .pipe(Effect.orElseSucceed(() => undefined));
+  if (result === undefined || result.exitCode !== 0) return [];
+  return EffectArray.flatMap(EffectString.split('\n')(result.stdout), line => {
+    const match = /^\s*(\d+)\s+(\d+)\s+(.+)$/u.exec(line);
+    return match === null ? [] : [{command: match[3], parentProcessId: Number(match[2]), processId: Number(match[1])}];
+  });
+});
 
 function signalLeaseIfStillOwned(
   system: SystemInfoShape,
