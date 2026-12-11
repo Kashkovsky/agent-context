@@ -256,6 +256,7 @@ describe('routine code graph maintenance', () => {
       const young = snapshotId('5');
       const linked = snapshotId('6');
       const suffixedBuilding = `${snapshotId('7')}-direct`;
+      const failed = snapshotId('8');
       yield* Effect.sync(() => {
         const database = new Database(fixture.databasePath, {strict: true});
         try {
@@ -264,6 +265,7 @@ describe('routine code graph maintenance', () => {
           insertSnapshot(database, suffixedBuilding, 'building');
           insertSnapshot(database, ready, 'ready');
           insertSnapshot(database, retired, 'retired');
+          insertSnapshot(database, failed, 'failed');
         } finally {
           database.close(false);
         }
@@ -277,6 +279,7 @@ describe('routine code graph maintenance', () => {
         spool(ready, '-wal'),
         spool(ready, '-shm'),
         spool(retired),
+        spool(failed),
         spool(absent),
       ];
       for (const file of [...oldFiles, spool(young)]) yield* fs.writeFileString(file, 'spool');
@@ -290,7 +293,7 @@ describe('routine code graph maintenance', () => {
       yield* store.runRoutineMaintenance(fixture.databasePath, routineOptions(fixture));
 
       const remaining = yield* Effect.forEach([...oldFiles, spool(young), spool(linked)], file => fs.exists(file));
-      expect(remaining).toEqual([true, true, false, false, false, false, false, true, true]);
+      expect(remaining).toEqual([true, true, false, false, false, false, false, false, true, true]);
       expect(yield* fs.exists(outside)).toBe(true);
     }).pipe(provideTestLayer(ApplicationLayer), TestClock.withLive),
   );
@@ -2166,7 +2169,7 @@ function seedRepository(database: Database): void {
 function insertSnapshot(
   database: Database,
   id: string,
-  state: 'building' | 'ready' | 'retired',
+  state: 'building' | 'failed' | 'ready' | 'retired',
   baseSnapshotId?: string,
 ): void {
   const now = new Date().toISOString();
