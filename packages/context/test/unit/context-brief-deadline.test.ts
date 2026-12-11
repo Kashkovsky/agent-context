@@ -10,7 +10,11 @@ import {
   CONTEXT_BRIEF_READ_MILLISECONDS,
   type ContextBriefCompilerDependencies,
 } from '../../src/compiler.js';
-import {contextBriefGraphQueryDeadline, unavailableContextBriefGraphEvidence} from '../../src/graph/evidence.js';
+import {
+  CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS,
+  contextBriefGraphQueryDeadline,
+  unavailableContextBriefGraphEvidence,
+} from '../../src/graph/evidence.js';
 import {projectContextBrief} from '../../src/projector.js';
 import type {
   ContextBriefGraphEvidenceV1,
@@ -75,50 +79,69 @@ describe('Context Brief shared elapsed budgets', () => {
   effectIt.effect('gives a scaled graph source the maximum lane and the lanes after it one citation reserve', () =>
     Effect.gen(function* () {
       const fence = {kind: 'repository' as const, repositoryId: 'repository', snapshotId: 'snapshot'};
-      const start = yield* Clock.monotonicTimeNanos;
-      let base: ReadDeadline | undefined;
-      let graphLane: ReadDeadline | undefined;
-      let citationDeadline: ReadDeadline | undefined;
-      let logical: ContextBriefLogicalResultV1 | undefined;
-      const fiber = yield* compileContextBriefWith(
-        {
-          scaledGraphDeadline: true,
-          graphEvidence: (_plan, budget) =>
-            Effect.gen(function* () {
-              base = budget?.baseDeadline;
-              graphLane = budget?.deadline;
-              if (budget) budget.statusObserved = true;
-              // A large ready graph that the source allowed to query past the base deadline.
-              yield* Effect.sleep(9000);
-              return {
-                ...unavailableContextBriefGraphEvidence('graph-ready-snapshot-missing', 1),
-                citationValidationFence: fence,
-              };
-            }),
-          memoryEvidence: () => Effect.succeed(memory(cited)),
-          citationValidation: (_scope, _candidates, _fence, deadline) =>
-            Effect.sync(() => {
-              citationDeadline = deadline;
-              return [];
-            }),
-          projection: (value, budget, format) =>
-            Effect.sync(() => {
-              logical = value;
-              return projectContextBrief(value, budget, format);
-            }),
-        },
-        request,
-      ).pipe(Effect.forkScoped);
-      yield* TestClock.adjust(9000);
-      yield* Fiber.join(fiber);
-      const millis = (deadline: ReadDeadline | undefined) => Number((deadline!.expiresAtNanos - start) / 1_000_000n);
-      expect(millis(base)).toBe(CONTEXT_BRIEF_READ_MILLISECONDS);
-      expect(millis(graphLane)).toBe(
+      const run = (readySymbolCount: number, readMilliseconds: number) =>
+        Effect.gen(function* () {
+          const start = yield* Clock.monotonicTimeNanos;
+          let base: ReadDeadline | undefined;
+          let graphLane: ReadDeadline | undefined;
+          let citationDeadline: ReadDeadline | undefined;
+          let logical: ContextBriefLogicalResultV1 | undefined;
+          const fiber = yield* compileContextBriefWith(
+            {
+              scaledGraphDeadline: true,
+              graphEvidence: (_plan, budget) =>
+                Effect.gen(function* () {
+                  base = budget?.baseDeadline;
+                  graphLane = budget?.deadline;
+                  if (budget) {
+                    budget.statusObserved = true;
+                    budget.readySymbolCount = readySymbolCount;
+                  }
+                  // The source returned after the shared deadline, for example a large graph's size-scaled query.
+                  yield* Effect.sleep(readMilliseconds);
+                  return {
+                    ...unavailableContextBriefGraphEvidence('graph-ready-snapshot-missing', 1),
+                    citationValidationFence: fence,
+                  };
+                }),
+              memoryEvidence: () => Effect.succeed(memory(cited)),
+              citationValidation: (_scope, _candidates, _fence, deadline) =>
+                Effect.sync(() => {
+                  citationDeadline = deadline;
+                  return [];
+                }),
+              projection: (value, budget, format) =>
+                Effect.sync(() => {
+                  logical = value;
+                  return projectContextBrief(value, budget, format);
+                }),
+            },
+            request,
+          ).pipe(Effect.forkScoped);
+          yield* TestClock.adjust(readMilliseconds);
+          yield* Fiber.join(fiber);
+          const millis = (deadline: ReadDeadline | undefined) =>
+            deadline === undefined ? undefined : Number((deadline.expiresAtNanos - start) / 1_000_000n);
+          return {
+            base: millis(base),
+            graphLane: millis(graphLane),
+            citation: millis(citationDeadline),
+            gaps: logical?.coverage.gaps ?? [],
+          };
+        });
+      const large = yield* run(930_720, 9000);
+      expect(large.base).toBe(CONTEXT_BRIEF_READ_MILLISECONDS);
+      expect(large.graphLane).toBe(
         CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS - CONTEXT_BRIEF_CITATION_VALIDATION_RESERVE_MILLISECONDS,
       );
-      expect(millis(citationDeadline)).toBe(9000 + CONTEXT_BRIEF_CITATION_VALIDATION_RESERVE_MILLISECONDS);
-      expect(logical?.coverage.gaps).not.toContain('graph-read-budget-exhausted');
-      expect(logical?.coverage.gaps).not.toContain('memory-citation-budget-exhausted');
+      expect(large.citation).toBe(9000 + CONTEXT_BRIEF_CITATION_VALIDATION_RESERVE_MILLISECONDS);
+      expect(large.gaps).not.toContain('graph-read-budget-exhausted');
+      expect(large.gaps).not.toContain('memory-citation-budget-exhausted');
+      // A small graph earns no size-scaled time: a reply just after the shared deadline (worker skew) does not move
+      // the lanes after it past that deadline, so the brief stays inside the base.
+      const small = yield* run(CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS, CONTEXT_BRIEF_READ_MILLISECONDS + 100);
+      expect(small.citation).toBeUndefined();
+      expect(small.gaps).toContain('memory-citation-budget-exhausted');
     }),
   );
 
@@ -519,7 +542,10 @@ describe('Context Brief shared elapsed budgets', () => {
                   ? Effect.sleep(firstReadMilliseconds).pipe(
                       Effect.andThen(
                         Effect.sync(() => {
-                          if (budget) budget.statusObserved = true;
+                          if (budget) {
+                            budget.statusObserved = true;
+                            budget.readySymbolCount = 930_720;
+                          }
                           return firstRead;
                         }),
                       ),

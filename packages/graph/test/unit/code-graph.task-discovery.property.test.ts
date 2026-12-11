@@ -18,7 +18,9 @@ import {CODE_GRAPH_QUERY_INDEX_DEFINITIONS} from '@threadnote/graph/store/query/
 import {
   rankTaskPostings,
   selectTaskSeeds,
+  taskSeedScores,
   taskSearchQuery,
+  type TaskCandidate,
   type TaskPosting,
 } from '@threadnote/graph/query/task_discovery';
 
@@ -39,7 +41,7 @@ it('drops request and function words from a task search query and keeps explicit
   expect(taskSearchQuery('Add a new setting')).toBe('Add a new setting');
 });
 
-it('keeps body admission under bounded metadata decoy injection and finite input permutations', () => {
+it('keeps a body reservation under bounded metadata decoy injection and finite input permutations', () => {
   fc.assert(
     fc.property(
       fc.uniqueArray(fc.integer({min: 1, max: 1_000}), {maxLength: 127}),
@@ -71,8 +73,12 @@ it('keeps body admission under bounded metadata decoy injection and finite input
           {packageName: 'scope'},
         );
         const metadata = rankTaskPostings(reverse ? [...rows].reverse() : rows, 'metadata', {packageName: 'scope'});
-        const selected = selectTaskSeeds(metadata, body, limit);
-        expect(selected[0].id).toBe(id(0));
+        const selected = selectTaskSeeds([], metadata, body, limit);
+        // Metadata ranks before body, but a body-only candidate keeps its reserved seed under any metadata saturation.
+        expect(EffectArray.findFirstIndex(selected, candidate => candidate.id === id(0))).toEqual(
+          // One body-only candidate reserves one seed.
+          EffectOption.some(Math.min(decoys.length, limit - 1)),
+        );
         expect(selected.length).toBeLessThanOrEqual(limit);
         expect(new Set(EffectArray.map(selected, candidate => candidate.id)).size).toBe(selected.length);
         expect(EffectArray.map(metadata, candidate => candidate.id)).toEqual(
@@ -86,6 +92,53 @@ it('keeps body admission under bounded metadata decoy injection and finite input
     {numRuns: 40},
   );
 });
+it('ranks named code above co-occurrence noise for the vscode navigate task shapes', () => {
+  const candidate = (n: number, score: number, origin: TaskCandidate['origin']): TaskCandidate => ({
+    id: id(n),
+    score,
+    origin,
+  });
+  const order = (seeds: readonly TaskCandidate[]) => EffectArray.map(seeds, seed => seed.id);
+  // Terminal link suffix and markdown scroll sync: the rarest task words (misses, foo.ts, jumps) anchor noise in both
+  // origins. The named query result (terminalLinkParsing.ts, scroll-sync.ts) starts the first route.
+  const named = [candidate(1, 2, 'named'), candidate(2, 1, 'named')];
+  const noise = [candidate(10, 9, 'metadata'), candidate(11, 6, 'metadata')];
+  const bodyNoise = [candidate(20, 5, 'body'), candidate(21, 4, 'body')];
+  const linkSeeds = selectTaskSeeds(named, noise, bodyNoise, 12);
+  expect(order(linkSeeds)).toEqual([id(1), id(2), id(10), id(11), id(20), id(21)]);
+  // Restricted Mode trust banner: metadata names workspace.contribution.ts (10) and body matches only "whether" (4).
+  const trust = selectTaskSeeds([], [candidate(30, 10, 'metadata')], [candidate(31, 4, 'body')], 12);
+  expect(order(trust)).toEqual([id(30), id(31)]);
+  const trustScores = taskSeedScores(trust);
+  expect(trustScores.get(id(30))!).toBeGreaterThan(trustScores.get(id(31))!);
+  // trimTrailingWhitespace: a strong body co-occurrence (11) still ranks below the metadata match that names the
+  // participant (8).
+  const trim = selectTaskSeeds([], [candidate(40, 8, 'metadata')], [candidate(41, 11, 'body')], 12);
+  expect(order(trim)).toEqual([id(40), id(41)]);
+  // A candidate that more than one origin finds keeps its best origin once.
+  const shared = selectTaskSeeds(
+    [candidate(50, 1, 'named')],
+    [candidate(50, 3, 'metadata')],
+    [candidate(50, 4, 'body')],
+    12,
+  );
+  expect(EffectArray.map(shared, seed => [seed.id, seed.origin])).toEqual([[id(50), 'named']]);
+  // A named result that more co-occurrence lanes also found ranks first: a name-sharing decoy (SaveNoteLabel) that
+  // only metadata finds yields to the called implementation (SaveNote) that its body also localizes.
+  const both = selectTaskSeeds(
+    [candidate(60, 3, 'named'), candidate(61, 2, 'named'), candidate(62, 1, 'named')],
+    [candidate(60, 3, 'metadata'), candidate(61, 3, 'metadata')],
+    [candidate(61, 5, 'body')],
+    12,
+  );
+  expect(order(both)).toEqual([id(61), id(60), id(62)]);
+  // Every seed scores above an expanded neighbour (0.5), strictly in seed order.
+  const scores = EffectArray.map(linkSeeds, seed => taskSeedScores(linkSeeds).get(seed.id)!);
+  expect(scores).toEqual([...scores].sort((a, b) => b - a));
+  expect(new Set(scores).size).toBe(scores.length);
+  expect(Math.min(...scores)).toBeGreaterThan(0.5);
+});
+
 it('filters finite foreign/stale batches before candidate cut and never conflates lexical origins', () => {
   fc.assert(
     fc.property(fc.array(fc.boolean(), {minLength: 1, maxLength: 126}), flags => {

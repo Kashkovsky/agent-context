@@ -13,7 +13,11 @@ import {
   type NavigationProofEdge,
   type NavigationProofSymbol,
 } from '@threadnote/graph/navigation_facts';
-import type {TaskDiscoveryBudget} from '@threadnote/graph/query/task_discovery';
+import {
+  repositoryIdentityWords,
+  taskSearchQuery,
+  type TaskDiscoveryBudget,
+} from '@threadnote/graph/query/task_discovery';
 import type {
   CodeGraphEdge,
   CodeGraphQueryNode,
@@ -45,12 +49,6 @@ export interface NavigationReadRequestV1 {
   readonly maximumEstimatedTokens: number;
   /** Warm write-boundary follow-up: re-read only these effect nodes; task discovery does not run. */
   readonly followUp?: readonly NavigationEffectsLocator[];
-  /**
-   * Wall-clock epoch milliseconds at which the semantic step must start to keep its floor. When the application
-   * finds that semantic can run and this time is not past, the memory step ends before it; otherwise memory keeps
-   * only its own cap. Wall clock, because the worker's monotonic clock has a different origin.
-   */
-  readonly semanticFloorAt?: number;
 }
 
 export interface NavigationReadEvidenceV1 {
@@ -58,6 +56,11 @@ export interface NavigationReadEvidenceV1 {
   readonly identity: RepositoryIdentity;
   readonly observation: Pick<CodeGraphQueryResult, 'repository' | 'snapshot' | 'freshness'>;
   readonly repositoryIdentityKind: 'local' | 'remote';
+  /**
+   * Symbols in the ready snapshot the read used. The memory and semantic steps derive the same size-scaled deadline
+   * from it (`navigationGraphDeadline`); absent means the base deadline.
+   */
+  readonly readySymbolCount?: number;
   readonly input: NavigationInput;
   readonly proofLocators: readonly NavigationProofLocator[];
   /** Only the owner-symbol and call-edge fields the proofs are closed against, so the parent can re-validate them. */
@@ -138,9 +141,21 @@ export const readNavigationEvidence = Effect.fn('navigation.readEvidence')(funct
   const status = yield* withinReadDeadline(baseDeadline, readStatus);
   const ready = status.readySnapshot;
   if (ready === undefined) return unavailable('navigation-graph-ready-snapshot-missing');
-  const graphDeadline = contextBriefGraphQueryDeadline(baseDeadline, deadline, ready.symbolCount);
+  const graphDeadline = navigationGraphDeadline(baseDeadline, deadline, {readySymbolCount: ready.symbolCount});
   return yield* withinReadDeadline(graphDeadline, readReady(config, request, graphDeadline, status, ready));
 });
+
+/**
+ * The effective deadline of a navigate request: the size-scaled graph deadline the structural read used. The memory
+ * and semantic steps after the read end inside it, so a small graph's answer stays inside the base deadline.
+ */
+export function navigationGraphDeadline(
+  baseDeadline: ReadDeadline,
+  deadline: ReadDeadline,
+  evidence: Pick<NavigationReadEvidenceV1, 'readySymbolCount'>,
+): ReadDeadline {
+  return contextBriefGraphQueryDeadline(baseDeadline, deadline, evidence.readySymbolCount ?? 0);
+}
 
 /** Lease the ready snapshot and read it. The caller bounds the whole read by its graph deadline. */
 const readReady = Effect.fn('navigation.readReady')(function* (
@@ -237,6 +252,8 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     remainingEdges: NAVIGATION_INPUT_LIMITS.links,
     deadline,
   };
+  const namedSeedIds =
+    anchoredResult === undefined && paths.length === 0 ? yield* readNamedSeeds(request, status, ready) : [];
   const answer = yield* retrieveTaskNavigationAnswer({
     databasePath: status.databasePath,
     observation,
@@ -248,6 +265,7 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     maximumEstimatedTokens: request.maximumEstimatedTokens,
     ...(anchoredResult === undefined ? {} : {anchoredResult, anchorIds: nodeIds}),
     ...(anchoredResult === undefined && paths.length > 0 ? {paths} : {}),
+    ...(namedSeedIds.length > 0 ? {namedSeedIds} : {}),
   });
   const result = anchoredResult ?? answer.discovery!.result;
   const {input, proofLocators} = answer.structural;
@@ -258,6 +276,7 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     identity: replyIdentity(identity),
     observation: {repository: observation.repository, snapshot: observation.snapshot, freshness: observation.freshness},
     repositoryIdentityKind: identity.remoteIdentity === undefined ? 'local' : 'remote',
+    readySymbolCount: ready.symbolCount,
     input: withNavigationGaps(input, [...staleGaps, ...readGaps]),
     proofLocators,
     proofContext: {
@@ -277,6 +296,32 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     },
     anchors: semanticAnchors(input, result),
   } satisfies NavigationReadResultV1;
+});
+
+/** Named symbol seeds that one navigate read asks for: half of the 8 seeds that discovery admits at depth 1. */
+const NAMED_SEED_LIMIT = 4;
+
+/**
+ * The brief's ranked symbol search for the task: symbol names, qualified names and file stems, best first. Navigate
+ * seeds task discovery with these ids, so both modes start from the same named code. The read is lexical only and
+ * uses the leased ready snapshot, so it does no semantic search. A failed read gives no seeds; co-occurrence
+ * discovery still runs.
+ */
+const readNamedSeeds = Effect.fn('navigation.readNamedSeeds')(function* (
+  request: NavigationReadRequestV1,
+  status: CodeGraphStatus,
+  ready: NonNullable<CodeGraphStatus['readySnapshot']>,
+) {
+  const store = yield* CodeGraphStore;
+  const nodes = yield* store
+    .searchSymbols(
+      status.databasePath,
+      ready.id,
+      taskSearchQuery(EffectString.slice(0, 4_096)(request.task), repositoryIdentityWords(status.identity)),
+      NAMED_SEED_LIMIT,
+    )
+    .pipe(Effect.option);
+  return Option.isNone(nodes) ? [] : EffectArray.map(nodes.value, node => node.id);
 });
 
 /** Read each anchor's neighbourhood. Every anchor node is kept; neighbours fill the remaining limits. */

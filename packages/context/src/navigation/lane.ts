@@ -1,4 +1,4 @@
-import {Array as EffectArray, Clock, Effect, Schema} from 'effect';
+import {Array as EffectArray, Effect, Schema} from 'effect';
 import {
   AGENT_RESPONSE_ESTIMATED_BYTES_PER_TOKEN,
   type measureAgentToolResponse,
@@ -22,18 +22,23 @@ import {
 } from './continuation.js';
 import {navigationScopeKey, withNavigationGaps, type NavigationAnswerV1} from './model.js';
 import {projectNavigationAnswer, selectNavigationMemory, type NavigationProjection} from './project.js';
-import type {NavigationReadEvidenceV1, NavigationReadRequestV1, NavigationReadResultV1} from './read.js';
+import {
+  navigationGraphDeadline,
+  type NavigationReadEvidenceV1,
+  type NavigationReadRequestV1,
+  type NavigationReadResultV1,
+} from './read.js';
 import {parseContextBriefNavigationRequestV1, type ContextBriefNavigationRequestV1} from './request.js';
 import type {NavigationSemanticDependency, NavigationSemanticReadiness} from './semantic.js';
 
 export const CONTEXT_BRIEF_NAVIGATION_TYPE = 'context-brief-navigation' as const;
-/** Semantic enrichment ends this long after the request starts, or at the parent deadline when that is earlier. */
+/**
+ * Semantic enrichment ends this long after the structural evidence arrives, or at the read's effective graph deadline
+ * when that is earlier.
+ */
 export const NAVIGATION_SEMANTIC_MILLISECONDS = 1500;
 /** No semantic request starts with less time than one coordinator request needs. */
 export const NAVIGATION_SEMANTIC_MINIMUM_MILLISECONDS = 500;
-/** The semantic step must start this long after the request to keep its floor; memory never takes that time. */
-export const NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS =
-  NAVIGATION_SEMANTIC_MILLISECONDS - NAVIGATION_SEMANTIC_MINIMUM_MILLISECONDS;
 
 export interface NavigationLaneDependencies<NavigationR = never, SemanticR = never> {
   /**
@@ -119,16 +124,9 @@ export const compileContextBriefNavigationWith = Effect.fn('contextBrief.navigat
   SemanticR = never,
 >(dependencies: NavigationLaneDependencies<NavigationR, SemanticR>, input: unknown) {
   const request = parseContextBriefNavigationRequestV1(input);
-  const startedAt = yield* Clock.currentTimeMillis;
   const readDeadline = yield* makeReadDeadline(CONTEXT_BRIEF_READ_MILLISECONDS);
   // As in a brief: only a large ready graph earns time after the base deadline, up to the brief maximum.
   const maximumDeadline = yield* makeReadDeadline(CONTEXT_BRIEF_MAXIMUM_READ_MILLISECONDS);
-  // The read deadline started with the request, so the semantic step ends 1500 ms after the start.
-  const semanticDeadline: ReadDeadline = Object.freeze({
-    expiresAtNanos:
-      readDeadline.expiresAtNanos -
-      BigInt(CONTEXT_BRIEF_READ_MILLISECONDS - NAVIGATION_SEMANTIC_MILLISECONDS) * 1_000_000n,
-  });
   const continuation =
     request.continuation === undefined ? undefined : decodeNavigationContinuation(request.continuation.token);
   const invalid = (reason: string) => finish(request, {gaps: [], followUp: invalidatedNavigationEffects(reason)});
@@ -143,9 +141,7 @@ export const compileContextBriefNavigationWith = Effect.fn('contextBrief.navigat
     task: request.task,
     codeRefs: request.codeRefs,
     maximumEstimatedTokens: request.budgetTokens,
-    ...(continuation === undefined
-      ? {semanticFloorAt: startedAt + NAVIGATION_SEMANTIC_FLOOR_MILLISECONDS}
-      : {followUp: continuation.locators}),
+    ...(continuation === undefined ? {} : {followUp: continuation.locators}),
   };
   const evidence = yield* withinReadDeadline(
     maximumDeadline,
@@ -159,12 +155,22 @@ export const compileContextBriefNavigationWith = Effect.fn('contextBrief.navigat
     return continuation === undefined
       ? finish(request, {gaps: evidence.gaps})
       : invalid(evidence.gaps[0] ?? 'navigation-follow-up-unresolved');
+  // The semantic step starts when the structural evidence arrives and ends inside the same size-scaled deadline the
+  // read used: the base deadline for a small graph, a later one for a large graph.
+  const semanticDeadline = earlier(
+    yield* makeReadDeadline(NAVIGATION_SEMANTIC_MILLISECONDS),
+    navigationGraphDeadline(readDeadline, maximumDeadline, evidence),
+  );
   const enriched = yield* enrich(dependencies.navigationSemantic, readRequest, evidence, semanticDeadline);
   const answer = assembleNavigationAnswer(enriched);
   if (continuation !== undefined)
     return finish(request, {gaps: [], followUp: navigationEffectsDelta(continuation.summary, answer)});
   return project(request, answer, evidence);
 });
+
+function earlier(left: ReadDeadline, right: ReadDeadline): ReadDeadline {
+  return left.expiresAtNanos <= right.expiresAtNanos ? left : right;
+}
 
 /** The gap for an application hint that the semantic step cannot run; the floor check comes only after it. */
 const SEMANTIC_HINT_GAPS: Readonly<Record<Exclude<NavigationSemanticReadiness, 'ready'>, string>> = {
