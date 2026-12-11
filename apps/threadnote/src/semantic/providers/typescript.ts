@@ -196,7 +196,12 @@ export const makeTypeScriptSession = Effect.fn('semantic.makeTypeScriptSession')
       capabilities: {
         general: {positionEncodings: ['utf-16']},
         workspace: {configuration: true, workspaceEdit: {documentChanges: false}},
-        textDocument: {publishDiagnostics: {versionSupport: false}, definition: {linkSupport: true}},
+        textDocument: {
+          publishDiagnostics: {versionSupport: false},
+          definition: {linkSupport: true},
+          // Plaintext hover joins the signature and its documentation with no separator.
+          hover: {contentFormat: ['markdown', 'plaintext']},
+        },
       },
       initializationOptions: options.native
         ? {runExternalCode: false}
