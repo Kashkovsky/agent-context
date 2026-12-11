@@ -419,6 +419,23 @@ describe('navigation answer model', () => {
       links: [],
     });
     expect(EffectArray.map(single.nodes, item => item.id)).toEqual(['match-0']);
+    // A body-localized seed that ranks below every route file takes the last route.
+    const localized = assembleNavigationAnswer({
+      ...fixture(),
+      target: {kind: 'task'},
+      sources: files,
+      candidates: matched,
+      links: [],
+      taskSeedIds: EffectArray.map(matched, item => item.id),
+      taskLocalizedIds: ['match-6'],
+    });
+    expect(EffectArray.map(localized.nodes, item => item.id)).toEqual([
+      'match-0',
+      'match-1',
+      'match-2',
+      'match-3',
+      'match-6',
+    ]);
   });
   it('keeps evidenced task routes ahead of higher relevance name-only candidates (NAV01-C04)', () => {
     const input = fixture();

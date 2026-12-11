@@ -126,6 +126,11 @@ export interface NavigationInput {
    * best of them in each of up to `NAVIGATION_TASK_SEED_FILES` files, so one strong file cannot hide the others.
    */
   readonly taskSeedIds?: readonly string[];
+  /**
+   * Task target only: the task seeds that body discovery found. When the other seeds would fill every route file, the
+   * best of these keeps the last route, so code that only its body localizes stays in the answer.
+   */
+  readonly taskLocalizedIds?: readonly string[];
 }
 
 /** The most files whose best task-matched candidate starts a route in one task answer. */
