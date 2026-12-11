@@ -1210,10 +1210,11 @@ async function spawnBunParserWorker(
   options: ParserWorkerSpawnOptions,
   signal?: AbortSignal,
 ): Promise<ParserWorkerProcess> {
-  // A compiler owner that a failed session start left unproven blocks later workers like a failed close does.
-  chargeUnknownCompilerOwner();
   if (parserWorkerOwnershipUnknown !== undefined)
     throw ParserWorkerOwnershipUnknown.make({owner: parserWorkerOwnershipUnknown});
+  // An unproven compiler owner refuses every native session; report that, not a retryable compiler refusal.
+  if (options.nativeTypeScript && nativeTypeScriptOwnershipUnknown())
+    throw ParserWorkerOwnershipUnknown.make({owner: 'compiler-owner'});
   const startupDeadline = options.startupDeadline ?? Date.now() + DEFAULT_REQUEST_TIMEOUT_MILLISECONDS;
   if (signal?.aborted) throw ParserWorkerError.of('abort');
   if (!Number.isFinite(startupDeadline) || startupDeadline <= Date.now()) throw ParserWorkerError.of('timeout');
