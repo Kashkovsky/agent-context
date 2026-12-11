@@ -6044,7 +6044,7 @@ describe('Threadnote MCP toolsets', () => {
           });
         }
         const result = await client.callTool({
-          arguments: {callerCwd: fixture.root, kind: 'durable', project: 'threadnote'},
+          arguments: {callerCwd: fixture.root, kind: 'durable', project: 'threadnote', responseFormat: 'dual'},
           name: 'context_health',
         });
         expect(result.isError).not.toBe(true);
@@ -6058,6 +6058,16 @@ describe('Threadnote MCP toolsets', () => {
           expect.arrayContaining([
             expect.objectContaining({text: expect.stringContaining('Context health for threadnote')}),
             expect.objectContaining({text: expect.stringContaining('Active selector: kind=durable.')}),
+          ]),
+        );
+        const agentResult = await client.callTool({
+          arguments: {callerCwd: fixture.root, kind: 'durable', project: 'threadnote'},
+          name: 'context_health',
+        });
+        expect(agentResult.structuredContent).toBeUndefined();
+        expect(agentResult.content).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({text: expect.stringContaining('Context health for threadnote')}),
           ]),
         );
         for (const arguments_ of [
@@ -6082,7 +6092,7 @@ describe('Threadnote MCP toolsets', () => {
     await withMcpClient(
       async (client, fixture) => {
         const aggregate = await client.callTool({
-          arguments: {callerCwd: fixture.root, project: 'threadnote'},
+          arguments: {callerCwd: fixture.root, project: 'threadnote', responseFormat: 'dual'},
           name: 'context_health_aggregate',
         });
         expect(aggregate.isError).not.toBe(true);
@@ -6100,7 +6110,7 @@ describe('Threadnote MCP toolsets', () => {
           'utf8',
         );
         const emptyTeamSelection = await client.callTool({
-          arguments: {callerCwd: fixture.root, project: 'threadnote', team: []},
+          arguments: {callerCwd: fixture.root, project: 'threadnote', team: [], responseFormat: 'dual'},
           name: 'context_health_aggregate',
         });
         expect(emptyTeamSelection.isError).not.toBe(true);

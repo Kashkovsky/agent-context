@@ -2,7 +2,7 @@ import {Array as EffectArray, Option as EffectOption} from 'effect';
 import {Effect, FileSystem, Result, Schema} from 'effect';
 import {it as effectIt} from '@effect/vitest';
 import {TestClock} from 'effect/testing';
-import {describe, expect} from 'vitest';
+import {describe, expect, it} from 'vitest';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
 import {CodeGraphStore} from '@threadnote/graph/store';
 import {parseMemoryDocument} from '@threadnote/memory/document';
@@ -19,6 +19,7 @@ import {
 } from '@threadnote/workflow-automations/authoring';
 import {sha256HexSync} from '../../src/workflow_memory/native_digest.js';
 import {runWorkflowAutomation} from '../../src/workflow_automation/index.js';
+import {documentViews} from '../../src/workflow_automation/authoring_views.js';
 import {CurrentNativeOperationLimit} from '../../src/workflow_automation/store.js';
 import {CurrentNativeProgress} from './native-authoring-progress-diagnostics.js';
 import {nativeFixture, provideNative} from './native-automation-fixture.js';
@@ -531,6 +532,16 @@ describe('native authoring lifecycle', () => {
       });
     }).pipe(run),
   );
+
+  it('names each phase acceptance criterion in the plan validation view', () => {
+    const plan = EffectArray.findFirst(documentViews(smallPlan()), view => view.id === 'plan');
+    const validation = EffectOption.getOrThrow(
+      EffectArray.findFirst(EffectOption.getOrThrow(plan).document.sections, section => section.id === 'validation'),
+    );
+    expect(validation.body).toContain(
+      'The saved document reloads completely. Verify: Read the document by its verified root.',
+    );
+  });
 
   effectIt.effect('renders architecture prose as prose and keeps Mermaid diagrams fenced', () =>
     Effect.gen(function* () {
