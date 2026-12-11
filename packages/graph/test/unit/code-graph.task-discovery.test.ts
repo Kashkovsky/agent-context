@@ -962,7 +962,8 @@ effectIt.layer(citationPlatformLayer)(it => {
                         });
                         expect(budget.remainingReads).toBeGreaterThanOrEqual(0);
                         expect(budget.remainingBytes).toBeGreaterThanOrEqual(0);
-                        // A self-contained snapshot reads ranked co-occurrence anchors; an overlay keeps the 128-row merged cursor.
+                        // A self-contained snapshot examines up to the co-occurrence anchor-owner bound, not only the returned
+                        // postings; an overlay keeps the 128-row merged cursor.
                         const postingBound =
                           current.snapshot.baseSnapshotId === undefined ? TASK_COOCCURRENCE_ANCHOR_OWNERS : 128;
                         expect(acquired.evidence.counters.metadataPostings).toBeLessThanOrEqual(postingBound);
@@ -977,8 +978,16 @@ effectIt.layer(citationPlatformLayer)(it => {
                     );
                     expect(ordinary).toHaveLength(12);
                     expect(EffectArray.every(ordinary, node => node.name !== 'f' && node.name !== 'g')).toBe(true);
+                    // Metadata co-occurrence outranks a body-only match; the owner keeps its reserved body seed.
+                    const ownerIn = <N extends {readonly path: string; readonly name: string}>(
+                      result: {readonly nodes: readonly N[]},
+                      ownerPath: string = oracle.path,
+                    ) =>
+                      EffectOption.getOrUndefined(
+                        EffectArray.findFirst(result.nodes, node => node.path === ownerPath && node.name === 'f'),
+                      );
                     const first = yield* discover(summary);
-                    const owner = first.result.nodes[0];
+                    const owner = ownerIn(first.result)!;
                     expect(owner, JSON.stringify(first)).toMatchObject({
                       path: oracle.path,
                       name: 'f',
@@ -998,6 +1007,7 @@ effectIt.layer(citationPlatformLayer)(it => {
                         endLine: oracle.expectedNeighbor.span.endLine,
                       },
                     });
+                    expect(first.evidence.seedIds).toContain(owner.id);
                     expect(first.evidence.seedIds).not.toContain(caller!.id);
                     expect(
                       EffectArray.some(
@@ -1124,7 +1134,7 @@ effectIt.layer(citationPlatformLayer)(it => {
                     expect(inherited.materialization?.mode, JSON.stringify(inherited.materialization)).toBe(
                       'incremental-overlay',
                     );
-                    expect((yield* discover(inherited)).result.nodes[0]).toMatchObject({
+                    expect(ownerIn((yield* discover(inherited)).result)).toMatchObject({
                       id: owner.id,
                       contentHash: owner.contentHash,
                     });
@@ -1170,10 +1180,7 @@ effectIt.layer(citationPlatformLayer)(it => {
                       vectorPolicy: 'off',
                     });
                     const renamedResult = yield* discover(renamed);
-                    expect(renamedResult.result.nodes[0]).toMatchObject({
-                      path: `renamed.${oracle.language}`,
-                      name: 'f',
-                    });
+                    expect(ownerIn(renamedResult.result, `renamed.${oracle.language}`)).toBeDefined();
                     expect(EffectArray.some(renamedResult.result.nodes, node => node.path === oracle.path)).toBe(false);
                     const clean = yield* indexer.index({
                       cwd,

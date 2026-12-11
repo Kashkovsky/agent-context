@@ -6,10 +6,10 @@ import {CODE_GRAPH_NAVIGATION_FACT_VERSION, navigationProofEdgeSpan} from '../na
 import type {CodeGraphNavigationFacts, CodeGraphQueryResult, CodeGraphSpan} from '../types.js';
 
 /** The reviewed native TypeScript pack. A parser change requires renewed proof checks before admission. */
-export const NAVIGATION_PROOF_CACHE_IDENTITY = 'e67d8a4b6fb5a532e69bdc0459020cec4b995253fdca589fc18896f56579b9a5';
+export const NAVIGATION_PROOF_CACHE_IDENTITY = '9b95c98d0295ec8c4e87299f01f000ca2f34497b17eb059ac07c0097a6558501';
 /** The reviewed bundled TypeScript 5.9.3 pack. Its facts have separate provenance from the native pack. */
 export const BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY =
-  '5c9779ed42cfe394edb6c4d18a9989de95e5a486f5c81fdb53b03abd78be917f';
+  'c9728a73f78080e5fc8bcac81a61fe7d5a0e7262518dbfa54cc787d5ec84e2b8';
 /** The Python pack identity that carries open-write proofs; any Python pack policy change must update it. */
 export const PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY =
   'efd93c0047f27ed8e1793fcb9f9310489403332946b9f3d14fe29c570b99a045';
@@ -441,8 +441,8 @@ export const readCodeGraphNavigationFacts = Effect.fn('codeGraph.readNavigationF
 
 /**
  * The tree-sitter proof packs store no facts for a file without a write call, so a clean parse without facts is a
- * complete answer with no proofs. The TypeScript pack always stores facts for a clean parse, and a parser
- * diagnostic can hide a write call, so both of those keep the capability gap.
+ * complete answer with no proofs. A TypeScript row without facts stays unsupported for four cases: rows from older
+ * extractors, files with parse diagnostics, surface-only extraction, and fs usage the collector cannot prove.
  */
 function noWriteCallFacts(path: string, diagnostics: readonly string[]): CodeGraphNavigationFacts | undefined {
   const pack = navigationProofPack(path);

@@ -7,6 +7,7 @@ import type {CodeGraphFileRole} from '../languages/types.js';
 import {
   codeGraphInventoryExclusionReason,
   CODE_GRAPH_INVENTORY_ADMISSION_POLICY_VERSION,
+  isCodeGraphHiddenDirectory,
   type CodeGraphInventoryExclusionReason,
 } from './policy.js';
 import {compileThreadnoteIgnore, isIgnoredByThreadnote, type CompiledIgnoreRule} from '../threadnote_ignore.js';
@@ -157,7 +158,6 @@ const GENERATED_DIRECTORIES = new Set([
   'node_modules',
   'out',
 ]);
-const AUTHORED_DOT_DIRECTORIES = new Set(['.aspect']);
 // Keep the byte ceiling as the memory guard. A 128-entry cap fragments the
 // heavy-tail fixture into three `git cat-file` children even though its
 // content fits comfortably below that ceiling; on current Bun this startup
@@ -275,10 +275,7 @@ export function isPotentialOverlayCandidate(value: string, languagePacks: CodeGr
   for (let index = 0; index < segments.length - 1; index += 1) {
     const directory = segments[index];
     const normalized = Effect2.pipe(directory, EffectString.toLowerCase);
-    if (
-      (Effect2.pipe(directory, EffectString.startsWith('.')) && !AUTHORED_DOT_DIRECTORIES.has(normalized)) ||
-      normalized === 'node_modules'
-    ) {
+    if (isCodeGraphHiddenDirectory(directory) || normalized === 'node_modules') {
       return false;
     }
   }
@@ -317,9 +314,7 @@ export function repositoryPathExclusionReason(
       insideDeclaredSourceRoot = true;
     }
     const normalizedDirectory = Effect2.pipe(directory, EffectString.toLowerCase);
-    if (Effect2.pipe(directory, EffectString.startsWith('.')) && !AUTHORED_DOT_DIRECTORIES.has(normalizedDirectory)) {
-      return 'hidden-directory';
-    }
+    if (isCodeGraphHiddenDirectory(directory)) return 'hidden-directory';
     const bazelOutputLink = Effect2.pipe(normalizedDirectory, EffectString.startsWith('bazel-'));
     if (!bazelOutputLink && !PRUNED_DIRECTORIES.has(normalizedDirectory)) continue;
     // A generated-looking directory is authored source only when a manifest

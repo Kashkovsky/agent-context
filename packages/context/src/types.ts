@@ -41,6 +41,8 @@ export const CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS: readonly string[] = [
   'graph-read-budget-exhausted',
   'graph-status-deadline-exceeded',
 ];
+/** No ready graph exists: every graph gap that follows comes from this one, so trimming keeps it first. */
+export const CONTEXT_BRIEF_GRAPH_READY_SNAPSHOT_MISSING_GAP = 'graph-ready-snapshot-missing';
 export const CONTEXT_BRIEF_MODES = ['brief', 'locate', 'explain', 'trace', 'impact', 'resume'] as const;
 export const CONTEXT_BRIEF_DETAILS = ['compact', 'source'] as const;
 

@@ -25,6 +25,16 @@ export const CODE_GRAPH_INVENTORY_EXCLUSION_REASONS = [
   'high-signal-json-hard-cap',
 ] as const satisfies readonly CodeGraphInventoryExclusionReason[];
 
+const AUTHORED_DOT_DIRECTORIES = new Set(['.aspect']);
+
+/** Inventory always skips a hidden directory other than an authored dot directory. */
+export function isCodeGraphHiddenDirectory(directory: string): boolean {
+  return (
+    Effect.pipe(directory, EffectString.startsWith('.')) &&
+    !AUTHORED_DOT_DIRECTORIES.has(Effect.pipe(directory, EffectString.toLowerCase))
+  );
+}
+
 /**
  * Classify files that are deliberately absent from graph inventory. This check
  * uses only tree/stat metadata so callers can apply it before reading, hashing,

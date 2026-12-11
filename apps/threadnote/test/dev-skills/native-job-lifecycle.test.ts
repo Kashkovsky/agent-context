@@ -49,6 +49,9 @@ import {
   runNativeJobWorker,
 } from '../../src/workflow_automation/native_jobs.js';
 import {nativeFixture, provideNative} from './native-automation-fixture.js';
+import {contentionBlockedJob} from '../../src/workflow_automation/busy_refusal.js';
+import {nativeWorkflowError} from '../../src/workflow_automation/memory.js';
+import {MemoryCodeCitationCaptureError} from '@threadnote/context/citation/capture';
 import {nativeCloseoutFixture} from './native-closeout-fixture.js';
 import {runCloseout} from './native-closeout-diagnostics.js';
 
@@ -395,10 +398,11 @@ describe('native private job lifecycle', () => {
           );
           expect(yield* f.operations).toEqual(prefix);
         }
-        expect(object(yield* f.call({...f.base('job'), command: 'resume', jobId: f.jobId}))).toMatchObject({
-          jobId: f.jobId,
-          status: 'accepted',
-        });
+        const resumed = object(yield* f.call({...f.base('job'), command: 'resume', jobId: f.jobId}));
+        expect(resumed).toMatchObject({jobId: f.jobId, status: 'accepted'});
+        // A resumed job keeps no code or next action of its earlier block.
+        expect(resumed.code).toBeUndefined();
+        expect(resumed.nextAction).toBeUndefined();
         expect(object(yield* runNativeJobWorker(f.config, 'native-run', f.jobId, f.call)).status).toBe('completed');
         const completed = yield* f.operations;
         expect(completed.slice(0, prefix.length)).toEqual(prefix);
@@ -459,6 +463,8 @@ describe('native private job lifecycle', () => {
       const blocked = object(yield* runNativeJobWorker(f.config, 'native-run', f.jobId, f.call));
       expect(blocked).toMatchObject({jobId: f.jobId, status: 'blocked-with-progress', code: 'evidence-conflict'});
       expect(requiredString(blocked.nextAction)).toContain('re-review');
+      // The next action names the cause before the generic reconciliation step.
+      expect(requiredString(blocked.nextAction)).toMatch(/^Evidence changed .+ Reconcile the original source/u);
       expect(object(yield* f.call({...f.base('job'), command: 'result', jobId: f.jobId})).result).toBeUndefined();
     }).pipe(run),
   );
@@ -657,6 +663,79 @@ describe('native private job lifecycle', () => {
       expect(yield* f.call({...f.base('job'), command: 'result', jobId}).pipe(Effect.result)).toMatchObject({
         failure: {code: 'task-state-lost'},
       });
+    }).pipe(run),
+  );
+
+  effectIt.effect('blocks a job that lacks graph evidence with the cause, without a busy resume loop', () =>
+    Effect.gen(function* () {
+      const f = yield* nativeFixture();
+      const head = yield* commit(f.repo, 'source');
+      yield* (yield* CodeGraphIndexer).index({cwd: f.repo, threadnoteHome: f.home});
+      yield* f.init();
+      const source = {head, files: [{path: 'source.ts', sha256: sha256HexSync('export const fixture = true;\n')}]};
+      const work = {
+        ...f.base('authoring'),
+        command: 'save',
+        document: document(source, ['source.ts']),
+        ready: false,
+        expectedRevision: null,
+      };
+      const jobId = requiredString(object(yield* submit(f, work)).jobId);
+      const root = yield* f.fs.realPath(f.repo);
+      const fail = (error: MemoryCodeCitationCaptureError) => () => Effect.fail(nativeWorkflowError(error));
+      // A foreign capture failure keeps its own cause: local paths stay runnable and credentials are redacted.
+      const token = 'ghp_' + Effect2.pipe('a', EffectString.repeat(36));
+      const foreign = object(
+        yield* runNativeJobWorker(
+          f.config,
+          'native-run',
+          jobId,
+          fail(MemoryCodeCitationCaptureError.of(`Cannot read ${root}/source.ts with ${token}.`)),
+        ),
+      );
+      expect(foreign).toMatchObject({status: 'blocked-with-progress', code: 'evidence-unavailable'});
+      const foreignAction = requiredString(foreign.nextAction);
+      expect(foreignAction).toContain(`Cannot read ${root}/source.ts with `);
+      expect(foreignAction).not.toContain(token);
+      yield* f.call({...f.base('job'), command: 'resume', jobId});
+      // A capture that needs the checkout graph gets the admission refusal. A ready snapshot at HEAD already exists,
+      // so no background index can help: the block needs the user and is not resumed by polls.
+      const recovery = {
+        type: 'memory-code-citation-capture-recovery',
+        version: 1,
+        code: 'exact-current-evidence-unavailable',
+        indexingStarted: false,
+        observedGraph: {freshness: 'stale', readySnapshot: 'available', stale: true},
+        preparation: {
+          action: 'index-current-graph',
+          arguments: [],
+          command: 'threadnote graph index --no-vectors',
+          target: 'callerCwd',
+        },
+        recovery: 'prepare-current-graph',
+        retryCondition: 'after-current-graph-ready',
+        retryable: true,
+      } as const;
+      const blocked = object(
+        yield* runNativeJobWorker(
+          f.config,
+          'native-run',
+          jobId,
+          fail(MemoryCodeCitationCaptureError.of('No exact evidence.', recovery)),
+        ),
+      );
+      expect(blocked).toMatchObject({status: 'blocked-with-progress', code: 'job-capability'});
+      expect(contentionBlockedJob(blocked)).toBe(false);
+      const action = requiredString(blocked.nextAction);
+      expect(action).toContain(`No ready graph snapshot has the cited source of admitted commit ${head}`);
+      // A live job is indexed in its own checkout, never in a temporary worktree.
+      expect(action).toContain(`run \`threadnote graph index --no-vectors\` in ${root}.`);
+      expect(action).not.toContain('worktree add');
+      expect(action).toContain(`Then resume job ${jobId} in run native-run.`);
+      const resumed = object(yield* f.call({...f.base('job'), command: 'resume', jobId}));
+      expect(resumed).toMatchObject({status: 'accepted'});
+      expect(resumed.code).toBeUndefined();
+      expect(object(yield* runNativeJobWorker(f.config, 'native-run', jobId, f.call)).status).toBe('completed');
     }).pipe(run),
   );
 

@@ -19,6 +19,7 @@ import {
   busyTaskRefusal,
   contentionBlockedJob,
   defaultBusyRetryMilliseconds,
+  finishProposalPlaceholderHint,
   finishRetryNext,
 } from './busy_refusal.js';
 import {readNativeCloseoutJournal} from './closeout_store.js';
@@ -29,7 +30,7 @@ import {
   verifyNativeMergedPhaseHead,
 } from './cycle_delivery.js';
 import {runWorkflowAutomation} from './index.js';
-import {nativeJobId, readNativeCloseoutJobProposal} from './native_jobs.js';
+import {isNativeJobWitnessRefusal, nativeJobId, readNativeCloseoutJobProposal} from './native_jobs.js';
 import {nativeCloseoutDeliveredHead} from './closeout_source.js';
 import {
   readNativeTaskPhaseWatchIds,
@@ -473,6 +474,18 @@ export const runNativeTaskFinish = (
     }
     let proposalDigest = closeoutProposal ? sha256HexSync(stableJson(closeoutProposal)) : undefined;
     let expectedPreparedRevision: string | undefined;
+    // A refused source witness names the same finish with its proposal, without a busy wait: an unchanged repeat is
+    // refused the same way, so the caller calls next only after the cited source or its snapshots change.
+    const withWitnessRetry = (error: WorkflowAutomationError) => {
+      const proposal = request.proposal ?? closeoutProposal ?? retainedProposal;
+      if (proposal === undefined) return error;
+      const next = finishRetryNext({runId: request.runId, callerCwd: request.callerCwd, proposal});
+      return WorkflowAutomationError.make({
+        code: error.code,
+        message: `${error.message} After the cited source or its graph snapshot changes, call next; it repeats this finish with the proposal. ${finishProposalPlaceholderHint}`,
+        next,
+      });
+    };
     const jobRequest = (command: 'submit' | 'result' | 'resume', jobId?: string, work?: unknown) =>
       runWorkflowAutomation(config, {
         protocolVersion: 1,
@@ -483,7 +496,7 @@ export const runNativeTaskFinish = (
         generation: stored.state.generation,
         ...(jobId === undefined ? {} : {jobId}),
         ...(work === undefined ? {} : {work}),
-      });
+      }).pipe(Effect.catchIf(isNativeJobWitnessRefusal, error => Effect.fail(withWitnessRetry(error))));
     const prepareWork = closeoutProposal
       ? {
           protocolVersion: 1,

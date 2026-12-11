@@ -5,7 +5,10 @@ import * as FetchHttpClient from 'effect/http/FetchHttpClient';
 import {describe, expect} from 'vitest';
 import {CodeGraphEmbeddingIndex} from '@threadnote/graph/embedding';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
-import {CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT} from '@threadnote/graph/indexer/parser_extraction';
+import {
+  CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT,
+  CODE_GRAPH_PARSER_REPEATED_EXIT_LIMIT,
+} from '@threadnote/graph/indexer/parser_extraction';
 import {CodeGraphLanguagePackRegistry} from '@threadnote/graph/languages/registry';
 import {codeGraphLayout} from '@threadnote/graph/layout';
 import {CodeGraphMaintenanceCoordinator} from '@threadnote/graph/maintenance/coordinator';
@@ -72,7 +75,7 @@ const dependencies = Layer.mergeAll(
 
 type File = Parameters<CodeGraphParserPoolShape['extract']>[0];
 /** How a scripted worker treats each attempt of a file: `ok` parses it, a reason degrades it as that failure. */
-type Attempt = 'ok' | 'spawn' | 'exit';
+type Attempt = 'ok' | 'spawn' | 'spawn-unproven' | 'exit';
 
 const index = (fileCount: number, script: (path: string, attempt: number) => Attempt) =>
   Effect.gen(function* () {
@@ -130,7 +133,14 @@ const index = (fileCount: number, script: (path: string, attempt: number) => Att
           ? extract(file)
           : broken
               .extract(file, brokenHome)
-              .pipe(Effect.map(result => ({...result, degradationReason: outcome}) satisfies CodeGraphParserResult));
+              .pipe(
+                Effect.map(
+                  result =>
+                    (outcome === 'spawn-unproven'
+                      ? {...result, degradationReason: 'spawn', startFailure: 'ownership-unknown:close-timeout'}
+                      : {...result, degradationReason: outcome}) satisfies CodeGraphParserResult,
+                ),
+              );
       };
     const scriptedParser = CodeGraphParserPool.of({
       ...parser,
@@ -166,21 +176,35 @@ describe('parser infrastructure degradation', () => {
   effectIt.layer(dependencies)('with the indexer dependencies', it => {
     it.effect.each([
       {
-        name: 'parser workers cannot start',
+        name: 'an unproven earlier worker blocks every parser worker start',
         files: 3,
-        outcome: 'spawn' as const,
-        error: /could not start.*Retry the index/su,
+        script: () => 'spawn-unproven' as const,
+        error: /could not start for \S+ \(ownership-unknown:close-timeout\).*Retry the index/su,
       },
       {
-        name: 'more distinct files than the bound crash their workers after a retry',
+        name: 'more distinct files than the bound crash a worker that a fresh worker then parses',
         files: CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT + 1,
-        outcome: 'exit' as const,
-        error: /exited unexpectedly for 17 distinct files.*Retry the index/su,
+        script: (_path: string, attempt: number) => (attempt === 0 ? ('exit' as const) : ('ok' as const)),
+        error: /exited unexpectedly for 17 distinct files that a fresh worker then parsed.*Retry the index/su,
       },
-    ])('fails the build retryably instead of publishing a degraded graph when $name', ({files, outcome, error}) =>
+      {
+        name: 'more distinct files than the repeated-crash bound crash every fresh worker',
+        files: CODE_GRAPH_PARSER_REPEATED_EXIT_LIMIT + 1,
+        script: () => 'exit' as const,
+        error: /exited unexpectedly for 257 distinct files, also on a fresh worker.*Retry the index/su,
+      },
+    ])('fails the build retryably instead of publishing a degraded graph when $name', ({files, script, error}) =>
       Effect.gen(function* () {
-        const result = yield* index(files, () => outcome);
+        const result = yield* index(files, script);
         expect(result).toMatchObject({_tag: 'Failed', error: expect.stringMatching(error)});
+      }).pipe(TestClock.withLive),
+    );
+
+    it.effect('retries a worker that could not start after a backoff and publishes complete facts', () =>
+      Effect.gen(function* () {
+        const result = yield* index(2, (path, attempt) => (path === 'module_0.py' && attempt < 2 ? 'spawn' : 'ok'));
+        expect(result).toMatchObject({_tag: 'Published', degraded: 0});
+        expect(result.attempts.get('module_0.py')).toBe(3);
       }).pipe(TestClock.withLive),
     );
 
@@ -195,10 +219,11 @@ describe('parser infrastructure degradation', () => {
       }).pipe(TestClock.withLive),
     );
 
-    it.effect('keeps one file that always crashes its worker as a per-file degradation', () =>
+    it.effect('keeps files that crash a fresh worker again as recorded per-file degradations', () =>
       Effect.gen(function* () {
-        const result = yield* index(3, path => (path === 'module_1.py' ? 'exit' : 'ok'));
-        expect(result).toMatchObject({_tag: 'Published', degraded: 1});
+        const crashingFiles = CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT + 1;
+        const result = yield* index(crashingFiles, () => 'exit');
+        expect(result).toMatchObject({_tag: 'Published', degraded: crashingFiles});
       }).pipe(TestClock.withLive),
     );
   });

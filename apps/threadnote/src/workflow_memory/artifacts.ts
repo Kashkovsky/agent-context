@@ -423,6 +423,8 @@ export function withWorkflowProjectionCitations<A, E, R>(
   if (!refs.length || EffectArray.some(refs, ref => EffectString.startsWith('cgr_')(EffectString.trim(ref))))
     return use(ordinary);
   return Effect.gen(function* () {
+    // An anchored closeout job reuses the citations verified at admission, so it captures nothing live here.
+    if ((yield* CurrentNativeJobSourceView)?.anchored) return yield* use(ordinary);
     let active = true;
     return yield* withLocalMemoryCodeCitations(
       config,
@@ -641,8 +643,14 @@ const prepareWorkflowOperationWithCapture = Effect.fn('workflowMemory.prepareOpe
         'binding-drift',
         'Admitted source view does not belong to the original logical repository.',
       );
-    if (admitted && !promotion && stableJson(request.codeRefs ?? []) !== stableJson(admitted.citationRefs))
+    // A merged-PR closeout job reads a delivered commit that the live checkout may not have, so it reuses the
+    // citations verified at admission instead of a new capture. Other promotions still capture live evidence.
+    const anchoredCloseout = admitted?.anchored === true && Effect2.pipe(role, EffectString.startsWith('closeout-'));
+    const reuseAdmitted = admitted !== undefined && (!promotion || anchoredCloseout);
+    if (reuseAdmitted && stableJson(request.codeRefs ?? []) !== stableJson(admitted.citationRefs))
       return yield* workflowError('citation-drift', 'Child code references differ from the admitted citation witness.');
+    // The worker decoded the view only after validWitness proved each citation against its retained bytes.
+    const admittedCitations = reuseAdmitted ? admitted.citations : undefined;
     const foregroundReusable =
       foregroundAdmitted !== undefined &&
       role !== 'authoring-root' &&
@@ -662,8 +670,8 @@ const prepareWorkflowOperationWithCapture = Effect.fn('workflowMemory.prepareOpe
     // finalizer would rewrite bytes this run's receipts pin.
     const standardRun = yield* standardProfileBinding(config, state.binding.workflowRunId);
     const captured =
-      admitted && !promotion
-        ? {ok: true as const, citations: admitted.citations}
+      admittedCitations !== undefined
+        ? {ok: true as const, citations: admittedCitations}
         : foregroundReusable
           ? {ok: true as const, citations: foregroundAdmitted.citations}
           : yield* capture();

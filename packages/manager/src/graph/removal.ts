@@ -3,7 +3,8 @@ import type {ManagerDialogOptions} from '@threadnote/manager/dialog';
 import type {CodeGraphLocalDiagnosticsReport} from '@threadnote/graph/diagnostics';
 import type {GraphCatalog} from '../graph.js';
 
-export type ManagerGraphViewRemovalState = 'already-removed' | 'not-found' | 'ready' | 'removed' | 'stale-target';
+export type ManagerGraphViewRemovalState =
+  'already-removed' | 'in-use' | 'not-found' | 'ready' | 'removed' | 'stale-target';
 
 export interface ManagerGraphViewRemovalResponse {
   readonly approvalDigest: string;

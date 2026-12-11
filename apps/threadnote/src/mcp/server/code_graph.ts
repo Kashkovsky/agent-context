@@ -837,7 +837,9 @@ export function registerCodeGraphTool(
           return yield* queryTelemetry.stage(
             'graph.query.execute',
             'query-serialization',
-            Effect.sync(() => codeGraphRefreshResult(operation, refreshStatus)),
+            Effect.sync(() =>
+              codeGraphRefreshResult(operation, refreshStatus, undefined, firstSummary.readySnapshot !== undefined),
+            ),
           );
         }
         let refreshContinuity = read.status.refresh ?? refreshStatus?.refresh;
@@ -867,7 +869,9 @@ export function registerCodeGraphTool(
             return yield* queryTelemetry.stage(
               'graph.query.execute',
               'query-serialization',
-              Effect.sync(() => codeGraphRefreshResult(operation, retryStatus)),
+              Effect.sync(() =>
+                codeGraphRefreshResult(operation, retryStatus, undefined, secondSummary.readySnapshot !== undefined),
+              ),
             );
           }
           presentedRead = secondRead;
@@ -1680,10 +1684,14 @@ function codeGraphWorksetTopologyText(result: CodeGraphWorksetTopologyResultV1):
   );
 }
 
+/** Operations that read a stale ready snapshot while path and impact wait for a current graph. */
+const STALE_READY_OPERATIONS = ['query', 'node', 'neighbors', 'explain'] as const;
+
 function codeGraphRefreshResult(
   operation: 'explain' | 'impact' | 'neighbors' | 'node' | 'path' | 'query' | 'topology',
   status: CodeGraphRefreshStatus | undefined,
   continuity?: CodeGraphRefreshContinuity,
+  staleReadyAvailable = false,
 ): CallToolResult {
   const refresh = continuity ?? status?.refresh;
   if (status?.state === 'deferred') {
@@ -1729,6 +1737,8 @@ function codeGraphRefreshResult(
         : ` Estimated remaining time for this phase: about ${formatCodeGraphDuration(
             timing.estimatedPhaseRemainingMilliseconds,
           )} (${timing.estimateConfidence ?? 'low'} confidence).`;
+  // Strict operations wait for a current graph. A stale ready snapshot still serves the other operations now.
+  const staleReadyNow = staleReadyAvailable && (operation === 'impact' || operation === 'path');
   return attachAnonymousTelemetryReportedOutcome(
     {
       content: [
@@ -1736,10 +1746,16 @@ function codeGraphRefreshResult(
           type: 'text',
           text:
             `Code graph indexing is continuing in the background (${progressSummary ?? `phase: ${phase}`}).` +
+            (staleReadyNow
+              ? ` ${operation} needs a current graph, so it waits for this build. The previous ready snapshot ` +
+                `answers ${EffectArray.join(STALE_READY_OPERATIONS, ', ')} now and marks results stale.`
+              : '') +
             estimateSummary +
             (waitingOnWriter
               ? ' A database writer is active and build progress is unavailable; retry after it releases. '
-              : ` Retry this inspect_code_graph call in about ${retryAfterMilliseconds / 1_000} seconds for graph evidence. `) +
+              : timing?.estimatedPhaseRemainingMilliseconds === undefined
+                ? ' No time estimate is available. Run `threadnote graph status`, then retry this inspect_code_graph call. '
+                : ` Retry this inspect_code_graph call in about ${retryAfterMilliseconds / 1_000} seconds for graph evidence. `) +
             'Continue with targeted text/path search or other independent investigation while the graph builds; ' +
             'retry before making relationship-aware graph claims.',
         },
@@ -1750,6 +1766,7 @@ function codeGraphRefreshResult(
         phase,
         ...(compactProgress ? {progress: compactProgress} : {}),
         ...(waitingOnWriter ? {} : {retryAfterMilliseconds}),
+        ...(staleReadyNow ? {staleReadyOperations: [...STALE_READY_OPERATIONS]} : {}),
         state: 'indexing',
         ...(compactTiming ? {timing: compactTiming} : {}),
         type: 'code-graph-index-state',
@@ -1818,10 +1835,18 @@ export function codeGraphQueryTimeoutResult(
   readyReadStarted = false,
   mermaid = false,
 ): CallToolResult {
-  if (!readyReadStarted && (status?.state === 'deferred' || status?.state === 'indexing')) {
-    return codeGraphRefreshResult(operation, status);
+  // path and impact refuse a stale snapshot, so during a build they report the build, not a ready-read hint.
+  const strict = operation === 'impact' || operation === 'path';
+  if ((!readyReadStarted || strict) && (status?.state === 'deferred' || status?.state === 'indexing')) {
+    return codeGraphRefreshResult(operation, status, undefined, readyReadStarted);
   }
   const mermaidAction = `Retry the same inspect_code_graph request with output="mermaid" in about ${MCP_CODE_GRAPH_RETRY_FALLBACK_MILLISECONDS / 1_000} seconds. If it repeats, name a narrower subject.`;
+  const readyReadAction =
+    'Use the matching `threadnote graph` command with `--freshness ready --read-timeout-ms 120000` for a longer foreground read.';
+  const retryAction =
+    `Retry the same request in about ${MCP_CODE_GRAPH_RETRY_FALLBACK_MILLISECONDS / 1_000} seconds. If it repeats, run ` +
+    '`threadnote graph status`, then `threadnote doctor --dry-run`, and report the bounded diagnostic.';
+  const nextAction = mermaid ? mermaidAction : readyReadStarted ? readyReadAction : retryAction;
   return attachAnonymousTelemetryReportedOutcome(
     {
       content: [
@@ -1831,18 +1856,15 @@ export function codeGraphQueryTimeoutResult(
             ? `The Mermaid diagram read exceeded its MCP time budget. ${mermaidAction}`
             : readyReadStarted
               ? `Code graph ready-snapshot inspection exceeded this request's ${MCP_CODE_GRAPH_QUERY_TIMEOUT_MILLISECONDS / 1_000}-second MCP budget. ` +
-                'The ready snapshot remains available; use the matching `threadnote graph` command with `--freshness ready --read-timeout-ms 120000` for a longer foreground read.'
+                `The ready snapshot remains available. ${readyReadAction}`
               : `Code graph inspection exceeded this request's ${MCP_CODE_GRAPH_QUERY_TIMEOUT_MILLISECONDS / 1_000}-second ` +
-                `MCP budget. Retry the same request in about ${MCP_CODE_GRAPH_RETRY_FALLBACK_MILLISECONDS / 1_000} seconds. If it repeats, run ` +
-                '`threadnote graph status`, then ' +
-                '`threadnote doctor --dry-run`, and report the bounded diagnostic.',
+                `MCP budget. ${retryAction}`,
         },
       ],
       structuredContent: {
         operation,
-        ...(mermaid
-          ? {nextAction: mermaidAction, retryAfterMilliseconds: MCP_CODE_GRAPH_RETRY_FALLBACK_MILLISECONDS}
-          : {}),
+        nextAction,
+        ...(mermaid ? {retryAfterMilliseconds: MCP_CODE_GRAPH_RETRY_FALLBACK_MILLISECONDS} : {}),
         ...(readyReadStarted
           ? {readySnapshotAvailable: true}
           : {

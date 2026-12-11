@@ -278,9 +278,9 @@ it('binds finite TypeScript proof support to the exact registry identities indep
   );
   expect(packCacheIdentity(typeScriptLanguagePack('native'))).toBe(NAVIGATION_PROOF_CACHE_IDENTITY);
   expect(packCacheIdentity(typeScriptLanguagePack('bundled'))).toBe(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY);
-  expect(NAVIGATION_PROOF_CACHE_IDENTITY).toBe('e67d8a4b6fb5a532e69bdc0459020cec4b995253fdca589fc18896f56579b9a5');
+  expect(NAVIGATION_PROOF_CACHE_IDENTITY).toBe('9b95c98d0295ec8c4e87299f01f000ca2f34497b17eb059ac07c0097a6558501');
   expect(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY).toBe(
-    '5c9779ed42cfe394edb6c4d18a9989de95e5a486f5c81fdb53b03abd78be917f',
+    'c9728a73f78080e5fc8bcac81a61fe7d5a0e7262518dbfa54cc787d5ec84e2b8',
   );
 });
 native(

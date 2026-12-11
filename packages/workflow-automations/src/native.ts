@@ -195,6 +195,8 @@ export const NativeAuthoringSaveReservationSchema = Schema.Struct({
   journalBytesAtStart: boundedBytes,
   stateBytesAtStart: boundedBytes,
   reservedBytes: boundedBytes,
+  /** A compact draft's plan digest without its source snapshot; only a source change of that plan replaces it. */
+  compactPlanHash: Schema.optionalKey(digest),
 });
 export type NativeAuthoringSaveReservation = typeof NativeAuthoringSaveReservationSchema.Type;
 export const NativeCloseoutSaveReservationSchema = Schema.Struct({

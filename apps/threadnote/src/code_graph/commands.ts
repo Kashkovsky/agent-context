@@ -450,8 +450,13 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
       yield* renderReadySnapshotStatus(ready);
       return;
     }
+    // An active build of another worktree is that worktree's build, not this checkout's.
+    const buildLabel =
+      current.identity.worktreeId === identity.worktreeId
+        ? 'Build'
+        : `Build (worktree ${Effect2.pipe(current.identity.worktreeId, EffectString.slice(0, 8))})`;
     yield* Console.log(
-      `Build: ${current.state} · ${current.observation.liveness}${current.coordination?.progressSilent ? ' (progress silent)' : ''} · ${current.phase}/${current.subphase ?? 'unknown'}`,
+      `${buildLabel}: ${current.state} · ${current.observation.liveness}${current.coordination?.progressSilent ? ' (progress silent)' : ''} · ${current.phase}/${current.subphase ?? 'unknown'}`,
     );
     const ownerLine = renderBuildOwner(current);
     if (ownerLine !== undefined) yield* Console.log(ownerLine);

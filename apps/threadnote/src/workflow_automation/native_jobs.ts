@@ -21,6 +21,7 @@ import {
 } from '@threadnote/platform/file/lock';
 import {runBinaryCommandEffect, runCommandEffect, runDetachedCommandEffect} from '@threadnote/platform/command';
 import {SystemInfo} from '@threadnote/platform/system';
+import {redactCredentialText} from '@threadnote/platform/scrubber';
 import {codeGraphFileContentHashMatchesBytes} from '@threadnote/graph/content_identity';
 import {assertMemoryCodeCitation, type MemoryCodeCitationV1} from '@threadnote/memory/code/citation';
 import {decodeNativeAuthoringDocument, validateNativeAuthoring} from '@threadnote/workflow-automations/authoring';
@@ -35,7 +36,7 @@ import {
 } from '../workflow_memory/journal.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {captureMemoryCodeCitationsForMcp} from '../mcp/memory_code_citation.js';
-import {MemoryCodeCitationCaptureError} from '@threadnote/context/citation/capture';
+import {MemoryCodeCitationCaptureError, memoryCodeRefIsNeverIndexed} from '@threadnote/context/citation/capture';
 import {isMemoryCodeCitationRecovery} from '../memory/deferred/code_anchor_scope.js';
 import {shellQuote} from '../utils.js';
 import {workflowGraphProjectHint} from '../workflow_memory/graph_scope.js';
@@ -59,6 +60,31 @@ import type {NativeWorkflowState} from '@threadnote/workflow-automations/native'
 import * as EffectString from 'effect/String';
 import * as EffectRecord from 'effect/Record';
 const fail = (code: string, message: string) => WorkflowAutomationError.make({code, message});
+const jobFailureTextLimit = 2048;
+/**
+ * A bounded single-line cause from a foreign error for a job's next action. Job status is local, so local paths stay
+ * runnable; only credentials are redacted, before truncation can split one.
+ */
+const jobFailureText = (message: string) =>
+  Effect2.pipe(
+    redactCredentialText(message),
+    EffectString.replace(/\s+/gu, ' '),
+    EffectString.trim,
+    EffectString.slice(0, jobFailureTextLimit),
+  );
+/** The capture recovery that admission answers by preparing the checkout graph. */
+const graphPreparationRecovery = (failure: unknown) =>
+  Schema.is(MemoryCodeCitationCaptureError)(failure) &&
+  isMemoryCodeCitationRecovery(failure.recovery) &&
+  failure.recovery.code === 'exact-current-evidence-unavailable' &&
+  failure.recovery.recovery === 'prepare-current-graph' &&
+  failure.recovery.preparation.action === 'index-current-graph';
+const graphPreparationRefusals = new WeakSet<WorkflowAutomationError>();
+/** Marks a mapped refusal caused by that recovery, so a job worker prepares the graph as admission does. */
+export const markGraphPreparationRefusal = (error: WorkflowAutomationError, cause: unknown) => {
+  if (graphPreparationRecovery(cause)) graphPreparationRefusals.add(error);
+  return error;
+};
 const retryableContention = (error: unknown): error is WorkflowAutomationError =>
   Schema.is(WorkflowAutomationError)(error) &&
   error.retryable === true &&
@@ -496,7 +522,8 @@ function validWitness(value: unknown, bindingId: string): value is NativeJobSour
       );
       return (
         !file ||
-        citation.sourceCommit !== witness.head ||
+        // As at capture, an anchored witness may cite another commit's snapshot; the content hash proves the bytes.
+        (witness.anchored === undefined && citation.sourceCommit !== witness.head) ||
         citation.sourceDirty ||
         citation.evidenceRetention !== 'capsule-retained' ||
         !codeGraphFileContentHashMatchesBytes(
@@ -642,6 +669,8 @@ function validateStoredInput(input: StoredInput): readonly StoredObject[] {
   const objects = [witness.commitObject, witness.treeObject, ...EffectArray.map(witness.files, file => file.object)];
   const paths = new Set(EffectArray.map(witness.files, file => file.path));
   const citationPaths = new Set(EffectArray.map(witness.citations, citation => citation.path));
+  // An anchored witness also retains cited files that no graph indexes, with no graph citation.
+  const refPaths = new Set(witness.anchored ? witness.citationRefs : []);
   let expandedBytes = 0;
   let encodedBytes = 0;
   if (
@@ -666,7 +695,9 @@ function validateStoredInput(input: StoredInput): readonly StoredObject[] {
       file =>
         !nativeCycleRelativePath(file.path) ||
         file.object.type !== 'blob' ||
-        (!sourceFiles.has(file.path) && !citationPaths.has(file.path)) ||
+        (!sourceFiles.has(file.path) &&
+          !citationPaths.has(file.path) &&
+          !(refPaths.has(file.path) && memoryCodeRefIsNeverIndexed(file.path, file.object.size))) ||
         (sourceFiles.has(file.path) &&
           (file.object.size > sourceFileLimit || file.object.sha256 !== sourceFiles.get(file.path))),
     )
@@ -837,6 +868,14 @@ export const readNativeCloseoutJobProposal = Effect.fn('nativeJobs.readCloseoutJ
   return work.proposal;
 });
 
+const witnessRefusalMessage =
+  'The captured source witness failed independent verification. A repeat of the same request is refused the same way. No job was accepted.';
+/** The admission refusal of a captured source witness that fails its own independent verification. */
+export const isNativeJobWitnessRefusal = (error: unknown): error is WorkflowAutomationError =>
+  Schema.is(WorkflowAutomationError)(error) &&
+  error.code === 'job-capability' &&
+  error.message === witnessRefusalMessage;
+
 const writeInput = Effect.fn('nativeJobs.writeInput')(function* (
   config: RuntimeConfig,
   receipt: Envelope,
@@ -846,9 +885,18 @@ const writeInput = Effect.fn('nativeJobs.writeInput')(function* (
   const path = yield* Path.Path;
   const file = (yield* jobPath(config, receipt.runId, receipt.jobId, true))!;
   const inputFile = file + '.input.json';
+  // Both refusals are deterministic for the same request and source; neither is a busy retry.
+  const verified = yield* Effect.try({
+    try: () => decodeInput(input, receipt),
+    catch: () => fail('job-capability', witnessRefusalMessage),
+  });
   const manifest = yield* Effect.try({
-    try: () => storedInput(decodeInput(input, receipt)),
-    catch: () => fail('job-capability', 'The exact request and source exceed the bounded background object contract.'),
+    try: () => storedInput(verified),
+    catch: () =>
+      fail(
+        'job-capability',
+        'The exact request and source exceed the bounded background object contract. A repeat of the same request is refused the same way. No job was accepted.',
+      ),
   });
   const serialized = stableJson(manifest) + '\n';
   if (Buffer.byteLength(serialized) > witnessLimit)
@@ -960,40 +1008,65 @@ const gitSucceeds = (repo: string, args: readonly string[]) =>
 const graphIndexCommand = (project: string | undefined) =>
   `threadnote graph index --no-vectors${project === undefined ? '' : ` --project ${shellQuote(project)}`}`;
 /**
- * The refusal when no ready snapshot has the cited source of a delivered closeout. It is a busy refusal only while a
- * background index of the clean checkout HEAD can make one: HEAD is the delivered commit, or contains the delivery with
- * the same cited files, and no ready clean snapshot at HEAD exists yet. Otherwise it names commands that index the
- * delivered commit in a separate detached worktree, so the checkout stays as it is.
+ * The refusal when no ready snapshot has the cited source of a commit: a delivered closeout at admission, or the
+ * admitted source of a job whose capture needs the checkout graph. It is a busy refusal only while a background index
+ * of the clean checkout HEAD can make one: HEAD is that commit, or (for a delivery) contains it with the same cited
+ * files, and no ready clean snapshot at HEAD exists yet. Otherwise a delivery names commands that index the delivered
+ * commit in a separate detached worktree, and a live job names the index to run in its checkout. A failed or absent
+ * build never gives a busy refusal, so a job does not loop.
  */
-const deliveredEvidenceRefusal = Effect.fn('nativeJobs.deliveredEvidenceRefusal')(function* (
+const graphEvidenceRefusal = Effect.fn('nativeJobs.graphEvidenceRefusal')(function* (
   config: RuntimeConfig,
   root: string,
   project: string | undefined,
   anchored: string,
   mergeCommit: string | undefined,
   paths: readonly string[],
+  job?: {readonly runId: string; readonly jobId: string; readonly delivered: boolean; readonly closeout: boolean},
 ) {
+  const live = job !== undefined && !job.delivered;
   const head = yield* gitText(root, ['rev-parse', '--verify', 'HEAD']);
   const dirty = (yield* gitText(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none'])).length > 0;
+  // A live job reads its exact admitted HEAD, so only that HEAD can make its evidence.
   const contains =
-    (yield* graphShareCommitIsAncestor(root, anchored, head)) ||
-    (mergeCommit !== undefined && (yield* graphShareCommitIsAncestor(root, mergeCommit, head)));
+    !live &&
+    ((yield* graphShareCommitIsAncestor(root, anchored, head)) ||
+      (mergeCommit !== undefined && (yield* graphShareCommitIsAncestor(root, mergeCommit, head))));
   const sameFiles =
     head === anchored || (contains && (yield* gitSucceeds(root, ['diff', '--quiet', anchored, head, '--', ...paths])));
   const build = !dirty && sameFiles ? yield* warmWorkflowCheckoutGraph(config, root, project, head) : undefined;
-  const missing = `No ready graph snapshot has the cited source of delivered commit ${anchored}.`;
+  const missing = `No ready graph snapshot has the cited source of ${live ? 'admitted' : 'delivered'} commit ${anchored}.`;
+  const resume = job ? `resume job ${job.jobId} in run ${job.runId}` : undefined;
+  const retry = resume ? `Then ${resume}.` : 'Then retry the same request. No job was accepted.';
   // Only a build that runs or waits for another build makes the snapshot; a failed or absent one needs the user.
   if (build?.state === 'live' || build?.state === 'repository' || build?.state === 'started')
     return yield* WorkflowAutomationError.make({
       code: 'evidence-not-ready',
-      message: `${missing} The checkout ${root} has that source at HEAD ${head}. ${build.sentence} Retry after retryAfterMilliseconds. No job was accepted.`,
+      message: `${missing} The checkout ${root} has that source at HEAD ${head}. ${build.sentence} ${
+        !job
+          ? 'Retry after retryAfterMilliseconds. No job was accepted.'
+          : job.closeout
+            ? 'The same workflow_task_finish resumes the job after retryAfterMilliseconds.'
+            : `After about ${Math.ceil(build.retryAfterMilliseconds / 1000)} seconds, ${resume}.`
+      }`,
       retryable: true,
       retryAfterMilliseconds: build.retryAfterMilliseconds,
     });
   if (build)
     return yield* WorkflowAutomationError.make({
       code: 'job-capability',
-      message: `${missing} The checkout ${root} has that source at HEAD ${head}, but no background index will make it ready. ${build.sentence} Then retry the same request. No job was accepted.`,
+      message: `${missing} The checkout ${root} has that source at HEAD ${head}, but no background index will make it ready. ${build.sentence} ${retry}`,
+    });
+  if (live)
+    return yield* WorkflowAutomationError.make({
+      code: 'job-capability',
+      message: `${missing} The checkout ${root} ${
+        dirty
+          ? 'has uncommitted changes'
+          : head !== anchored
+            ? `is at HEAD ${head}`
+            : `already has a ready snapshot at HEAD ${head} without the cited source`
+      }. With ${anchored} checked out there and no uncommitted changes, run \`${graphIndexCommand(project)}\` in ${root}. ${retry}`,
     });
   const reason = dirty
     ? 'has uncommitted changes'
@@ -1010,7 +1083,7 @@ const deliveredEvidenceRefusal = Effect.fn('nativeJobs.deliveredEvidenceRefusal'
   const command = `${fetch}tmp=$(mktemp -d) && git -C ${repo} worktree add --detach "$tmp" ${anchored} && (cd "$tmp" && ${graphIndexCommand(project)}); git -C ${repo} worktree remove --force "$tmp"`;
   return yield* WorkflowAutomationError.make({
     code: 'job-capability',
-    message: `${missing} The checkout ${root} ${reason}, so no index was started there. This command indexes the delivered commit in a temporary detached worktree and then removes that worktree; the checkout stays as it is: \`${command}\`. Then retry the same request. No job was accepted.`,
+    message: `${missing} The checkout ${root} ${reason}, so no index was started there. This command indexes the delivered commit in a temporary detached worktree and then removes that worktree; the checkout stays as it is: \`${command}\`. ${retry}`,
   });
 });
 const gitText = (repo: string, args: readonly string[]) =>
@@ -1148,6 +1221,21 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
       'job-capability',
       'Qualified or cross-repository citations are unsupported for background admission.',
     );
+  // A merged delivery may cite a file no graph indexes; its blob retained below at the delivered commit is the proof.
+  const unindexed = new Set<string>();
+  for (const ref of anchored ? codeRefs : []) {
+    const entry = nativeCycleRelativePath(ref) ? yield* readNativeCycleTreeEntry(root, tree, ref) : undefined;
+    if (!entry || !['100644', '100755'].includes(entry.mode)) continue;
+    const size = Number(yield* gitText(root, ['cat-file', '-s', entry.blob]));
+    if (!memoryCodeRefIsNeverIndexed(ref, size)) continue;
+    if (size > witnessLimit)
+      return yield* fail(
+        'job-capability',
+        `The cited file ${ref} has ${size} bytes at delivered commit ${firstHead}, but a background closeout retains at most ${witnessLimit} bytes per cited file. Remove it from codeRefs or cite a smaller file. No job was accepted.`,
+      );
+    unindexed.add(ref);
+  }
+  const graphRefs = EffectArray.filter(codeRefs, ref => !unindexed.has(ref));
   const captured = yield* captureMemoryCodeCitationsForMcp(
     config,
     {
@@ -1158,24 +1246,17 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
         : {expectedProjectScope: {kind: 'selected-project' as const, project: state.graphProject}}),
       // A delivered closeout cites the delivered commit from any snapshot with the same cited content.
       ...(anchored === undefined ? {} : {deliveredCommit: firstHead, deliveredMergeCommit: delivery?.mergeCommit}),
-      refs: codeRefs,
+      refs: graphRefs,
     },
     'workflow-job',
   );
-  if (
-    !captured.ok &&
-    Schema.is(MemoryCodeCitationCaptureError)(captured.failure) &&
-    isMemoryCodeCitationRecovery(captured.failure.recovery) &&
-    captured.failure.recovery.code === 'exact-current-evidence-unavailable' &&
-    captured.failure.recovery.recovery === 'prepare-current-graph' &&
-    captured.failure.recovery.preparation.action === 'index-current-graph'
-  ) {
+  if (!captured.ok && graphPreparationRecovery(captured.failure)) {
     if (!anchored)
       return yield* fail(
         'job-capability',
         `Exact current citation evidence is unavailable. Run \`${graphIndexCommand(state.graphProject)}\` from the original checkout, then retry the same save unchanged. No job was accepted.`,
       );
-    return yield* deliveredEvidenceRefusal(config, root, state.graphProject, anchored, delivery?.mergeCommit, codeRefs);
+    return yield* graphEvidenceRefusal(config, root, state.graphProject, anchored, delivery?.mergeCommit, graphRefs);
   }
   if (!captured.ok)
     return yield* fail('job-capability', 'Exact current citation evidence could not be retained before acceptance.');
@@ -1195,6 +1276,7 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
     ...new Set([
       ...(document?.source ? EffectArray.map(document.source.files, file => file.path) : []),
       ...EffectArray.map(citations, citation => citation.path),
+      ...unindexed,
     ]),
   ];
   if (
@@ -1419,8 +1501,9 @@ export const runNativeJobWorker = Effect.fn('nativeJobs.worker')(function* <R>(
           ? {...admitted, anchored: true as const}
           : admitted;
       const firstStart = !current.state.started;
+      // A running job keeps no code or next action of an earlier block.
       current = yield* transition(config, runId, jobId, state => {
-        const {failure: _failure, ...rest} = state;
+        const {failure: _failure, code: _code, action: _action, ...rest} = state;
         return {...rest, status: 'running', started: true, updatedAt: Date.now()};
       });
       const boundary = Effect.gen(function* () {
@@ -1603,23 +1686,47 @@ export const runNativeJobWorker = Effect.fn('nativeJobs.worker')(function* <R>(
               ? 'The native receipt records verified canonical readback. Job completion still failed; inspect this exact operation before same-job resume.'
               : 'No verified canonical outcome is established for the failed call. Preserve the exact job and operation; inspect receipts before same-job resume.',
         };
-        const stop = code === 'job-stopped';
+        // A capture that needs the checkout graph warms it like admission; only a build that can finish is busy.
+        const evidence =
+          Schema.is(WorkflowAutomationError)(error) && graphPreparationRefusals.has(error)
+            ? yield* graphEvidenceRefusal(
+                config,
+                view.repo,
+                controller?.state.graphProject,
+                view.head,
+                view.anchored && controller?.state.cycle
+                  ? nativeCloseoutDelivery(controller.state.cycle.state)?.mergeCommit
+                  : undefined,
+                view.citationRefs,
+                {runId, jobId, delivered: view.anchored === true, closeout: closeoutWork(input.work)},
+              ).pipe(
+                Effect.flip,
+                Effect.map(refusal => (Schema.is(WorkflowAutomationError)(refusal) ? refusal : undefined)),
+              )
+            : undefined;
+        const blockedCode = evidence?.code ?? code;
+        const stop = blockedCode === 'job-stopped';
         const contended = retryableContention(error);
-        const blocked = /drift|conflict|approval|source|evidence|publication|busy/u.test(code);
+        const blocked =
+          evidence !== undefined || /drift|conflict|approval|source|evidence|publication|busy/u.test(code);
+        // Our own refusal names local commands to run, so it keeps its paths; a foreign message is bounded.
+        const cause = evidence ? redactCredentialText(evidence.message) : jobFailureText(error.message);
         current = yield* transition(config, runId, jobId, state => ({
           ...state,
           failure,
           status: stop ? 'stopped-with-progress' : blocked ? 'blocked-with-progress' : 'failed',
-          code,
+          code: blockedCode,
           action: stop
             ? 'Resume this exact job after reviewing partial receipts.'
-            : contended
-              ? `${error.code === 'evidence-busy' ? 'Evidence admission is busy.' : error.message} ${jobResumeHint(runId, jobId)}`
-              : code === 'job-source-drift'
-                ? error.message
-                : blocked
-                  ? 'Reconcile the original source, authority and canonical receipts; re-review before same-intent resume.'
-                  : 'Inspect canonical receipts and retry this exact job only after resolving the failure.',
+            : evidence
+              ? cause
+              : contended
+                ? `${error.code === 'evidence-busy' ? 'Evidence admission is busy.' : cause} ${jobResumeHint(runId, jobId)}`
+                : code === 'job-source-drift'
+                  ? cause
+                  : blocked
+                    ? `${cause} Reconcile the original source, authority and canonical receipts; re-review before same-intent resume.`
+                    : 'Inspect canonical receipts and retry this exact job only after resolving the failure.',
           updatedAt: Date.now(),
         }));
       }
@@ -1831,7 +1938,7 @@ export const runNativeJob = Effect.fn('nativeJobs.dispatch')(function* <R>(
     workerLockOptions,
     transition(config, runId, jobId, state => {
       if (state.status === 'completed') return state;
-      const {failure: _failure, ...rest} = state;
+      const {failure: _failure, code: _code, action: _action, ...rest} = state;
       return {...rest, stopRequested: false, status: 'accepted', updatedAt: Date.now()};
     }).pipe(Effect.map(reopened => ({reopened, active: false}))),
   ).pipe(

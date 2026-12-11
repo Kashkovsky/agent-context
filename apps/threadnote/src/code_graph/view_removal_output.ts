@@ -19,7 +19,9 @@ export function renderCodeGraphViewRemovalResult(result: CodeGraphViewRemovalAct
           ? `Native code graph view is already removed for ${target}.`
           : result.state === 'stale-target'
             ? `Refusing to remove native code graph view: the selected target is stale.`
-            : `Refusing to remove native code graph view: the selected target was not found.`;
+            : result.state === 'in-use'
+              ? `Native code graph view is in use and was kept for ${target}.`
+              : `Refusing to remove native code graph view: the selected target was not found.`;
   const cleanup =
     result.cleanup.vectors !== null
       ? [
@@ -45,6 +47,9 @@ export function codeGraphViewRemovalTargetFailure(result: CodeGraphViewRemovalAc
     return codeGraphViewRemovalTargetError(
       'The selected code graph view changed; refresh the view inventory and retry.',
     );
+  }
+  if (result.state === 'in-use') {
+    return codeGraphViewRemovalTargetError('The selected code graph view is in use and was kept.');
   }
   if (result.state === 'not-found') {
     return codeGraphViewRemovalTargetError('The selected code graph view does not exist; refresh the view inventory.');

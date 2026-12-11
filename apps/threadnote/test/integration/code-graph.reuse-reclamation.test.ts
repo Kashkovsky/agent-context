@@ -94,6 +94,32 @@ describe('application indexer reclamation policy', () => {
       ),
   );
 
+  effectIt.effect('publishes a sparse dirty overlay after one bounded cleanup page', () =>
+    withFixture(fixture =>
+      Effect.gen(function* () {
+        yield* fixture.indexer.index(fixture.options);
+        fixture.events.length = 0;
+        yield* fixture.changeSource('sparseDirty');
+        const overlay = yield* fixture.indexer.index(fixture.options);
+        expect(overlay.materialization?.mode).toBe('incremental-overlay');
+        expect(EffectArray.map(fixture.events, event => event.type)).toEqual(['cleanup', 'incremental']);
+        expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'deferred'}});
+      }),
+    ),
+  );
+
+  effectIt.effect('falls back to a full extraction when planning finds incomplete cached facts', () =>
+    withFixture(fixture =>
+      Effect.gen(function* () {
+        yield* fixture.indexer.index(fixture.options);
+        yield* fixture.changeSource('missingCachedFact');
+        fixture.hideCachedFactOnce('packages/a/file-5.ts');
+        const rebuilt = yield* fixture.indexer.index({...fixture.options, incrementalOverlay: false});
+        expect(rebuilt.materialization?.mode).toBe('full');
+      }),
+    ),
+  );
+
   effectIt.effect('makes bounded cleanup progress when a concurrent builder already completed the target', () =>
     withFixture(fixture =>
       Effect.gen(function* () {
@@ -290,6 +316,8 @@ const withFixture = Effect.fn(function* <A, E, R>(
     readonly events: Event[];
     readonly changeSource: (name: string) => Effect.Effect<void, unknown>;
     readonly git: (args: readonly string[]) => Effect.Effect<void, unknown>;
+    /** Hide one cached fact path from the next metadata-only cache read. */
+    readonly hideCachedFactOnce: (path: string) => void;
   }) => Effect.Effect<A, E, R>,
 ) {
   return yield* Effect.gen(function* () {
@@ -322,8 +350,24 @@ const withFixture = Effect.fn(function* <A, E, R>(
     yield* git(['add', '.']);
     yield* git(['commit', '-qm', 'initial']);
     const events: Event[] = [];
+    let hiddenCachedFact: string | undefined;
     const instrumented: CodeGraphStoreShape = {
       ...store,
+      loadCachedFacts: (databasePath, files, extractorSet, loadOptions) =>
+        store.loadCachedFacts(databasePath, files, extractorSet, loadOptions).pipe(
+          Effect.map(loaded => {
+            const hidden = hiddenCachedFact;
+            if (hidden === undefined || loadOptions?.decode !== false || loaded.keys?.has(hidden) !== true) {
+              return loaded;
+            }
+            hiddenCachedFact = undefined;
+            const facts = new Map(loaded.facts);
+            facts.delete(hidden);
+            const keys = new Set(loaded.keys);
+            keys.delete(hidden);
+            return {...loaded, facts, keys};
+          }),
+        ),
       retireIncompleteWorktreeSnapshots: (...args) =>
         Effect.sync(() => {
           events.push({
@@ -363,6 +407,9 @@ const withFixture = Effect.fn(function* <A, E, R>(
       },
       events,
       git,
+      hideCachedFactOnce: hiddenPath => {
+        hiddenCachedFact = hiddenPath;
+      },
       changeSource: name =>
         fs.writeFileString(path.join(sourceDirectory, 'file-0.ts'), `export function ${name}() { return 42; }\n`).pipe(
           Effect.tap(() => {

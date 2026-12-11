@@ -886,6 +886,7 @@ const ApiSchema11001 = Schema.Struct({
   snapshotFileCitationBaseIndexes: ApiSchema11006,
   snapshotFileCitationSchema: ApiSchema11021,
   readySnapshots: Schema.Finite,
+  retiredSnapshots: Schema.Finite,
   schemaVersion: Schema.optionalKey(ApiSchema109),
 });
 const ApiSchema11002 = Schema.Union([Schema.Undefined, ApiSchema11001]);
@@ -1179,6 +1180,7 @@ const ApiSchema11215 = Schema.Union([
   Schema.Literal('already-removed'),
   Schema.Literal('not-found'),
   Schema.Literal('stale-target'),
+  Schema.Literal('in-use'),
 ]);
 const ApiSchema11208 = Schema.Struct({state: ApiSchema11215});
 const ApiSchema7015 = Schema.Struct({approvalDigest: Schema.String, output: Schema.String, result: ApiSchema11208});
