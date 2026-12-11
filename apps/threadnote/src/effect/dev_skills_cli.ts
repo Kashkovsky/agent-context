@@ -62,6 +62,12 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
             : readCandidateDevSkillsUpdate(config, intent)
           ).pipe(Effect.flatMap(result => Console.log(JSON.stringify(result)))),
         ),
+    ).pipe(
+      Command.withDescription(
+        command === 'refresh-update'
+          ? 'Apply a prepared workflow update for the Threadnote updater'
+          : 'Report a prepared workflow update’s state for the Threadnote updater',
+      ),
     );
   const refresh = Command.make(
     'refresh-enrolled',
@@ -83,7 +89,7 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
     'list',
     {json: boolean('json', 'Print bundle and supported agent targets as JSON')},
     ({json}) => withRuntime(config => listDevSkills(config).pipe(Effect.flatMap(result => printCatalog(result, json)))),
-  );
+  ).pipe(Command.withDescription('List the bundled workflows and the agent targets that can install them'));
   const status = Command.make(
     'status',
     {
@@ -104,7 +110,12 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
           Effect.flatMap(result => printStatus(result, json)),
         );
       }),
-  );
+  ).pipe(Command.withDescription('Show installation state and workflow readiness for enrolled or selected targets'));
+  const actionDescriptions = {
+    install: 'Install the bundled workflows for an agent target',
+    update: 'Update an agent target to the bundled workflows',
+    remove: 'Remove the Threadnote-owned workflows from an agent target',
+  } as const;
   const actions = EffectArray.map(['install', 'update', 'remove'] as const, action =>
     Command.make(
       action,
@@ -126,7 +137,7 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
             Effect.flatMap(result => printPlan(result, json)),
           );
         }),
-    ),
+    ).pipe(Command.withDescription(actionDescriptions[action])),
   );
   return Command.make('dev-skills').pipe(
     Command.withDescription('Install and manage Threadnote development workflows for your agent host'),
