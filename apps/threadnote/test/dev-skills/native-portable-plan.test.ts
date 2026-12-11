@@ -1159,3 +1159,4 @@ effectIt.effect.each([
     }).pipe(TestClock.withLive, provideNative),
   {timeout: process.platform === 'win32' ? 180_000 : 120_000},
 );
+// CI probe: run Manager E2E and Windows smoke on main.

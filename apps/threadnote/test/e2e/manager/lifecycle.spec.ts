@@ -142,3 +142,4 @@ test('S01 runner timeout, interruption and retry replace fixtures during agent w
     }
   }
 });
+// CI probe: run Manager E2E and Windows smoke on main.
