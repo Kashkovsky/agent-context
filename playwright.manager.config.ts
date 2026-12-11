@@ -1,4 +1,8 @@
 import {defineConfig, devices} from '@playwright/test';
+import {removeGitRepositoryEnvironment} from '@threadnote/testing/git-environment';
+
+// Keep test git commands out of a repository that an inherited GIT_DIR names; see git-environment.ts.
+removeGitRepositoryEnvironment();
 
 const ci = process.env.CI === 'true' || process.env.CI === '1';
 

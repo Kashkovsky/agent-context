@@ -5,6 +5,10 @@ import {
   ciSerializedLongRunningTestGroups,
   type CiLongRunningTestGroupName,
 } from './tools/ci/vitest-plan.js';
+import {removeGitRepositoryEnvironment} from '@threadnote/testing/git-environment';
+
+// Keep test git commands out of a repository that an inherited GIT_DIR names; see git-environment.ts.
+removeGitRepositoryEnvironment();
 
 const lifecycleAlphaVerbs =
   'aliases|atomically|attaches|batches|builds|changes|coalesces|collapses|counts|falls|materializes|serves|shares';

@@ -79,37 +79,43 @@ describe('parser worker shutdown', () => {
       }).pipe(TestClock.withLive),
     );
 
-    it.effect('refuses current tasks and replacements after original worker completion stays unknown', () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const home = yield* fs.makeTempDirectoryScoped({prefix: 'parser-worker-unknown-'});
-        const worker = new ClosingWorker('unknown');
-        let spawned = 0;
-        const poolLayer = codeGraphParserPoolLayer({
-          capacity: 1,
-          spawnWorker: () => {
-            spawned++;
-            return worker;
-          },
-        }).pipe(Layer.provide(TestLayer));
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const context = yield* Layer.build(poolLayer);
-            const pool = Context.get(context, CodeGraphParserPool);
-            yield* pool.warm(home, 1);
-            yield* pool.trimIdle;
-            const result = yield* pool.extract(laterFile, home);
-            expect(result.degraded).toBe(true);
-            expect(result).toMatchObject({degradationReason: 'spawn', startFailure: 'ownership-unknown:slot-retired'});
-            yield* pool.warm(home, 1);
-            expect(spawned).toBe(1);
-            expect(worker.closeInputCalls).toBe(1);
-            expect(worker.killCalls).toBe(1);
-          }),
-        );
-        expect(worker.closeInputCalls).toBe(1);
-        expect(worker.killCalls).toBe(1);
-      }).pipe(TestClock.withLive),
+    it.effect(
+      'refuses current tasks and replacements after original worker completion stays unknown',
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const home = yield* fs.makeTempDirectoryScoped({prefix: 'parser-worker-unknown-'});
+          const worker = new ClosingWorker('unknown');
+          let spawned = 0;
+          const poolLayer = codeGraphParserPoolLayer({
+            capacity: 1,
+            spawnWorker: () => {
+              spawned++;
+              return worker;
+            },
+          }).pipe(Layer.provide(TestLayer));
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const context = yield* Layer.build(poolLayer);
+              const pool = Context.get(context, CodeGraphParserPool);
+              yield* pool.warm(home, 1);
+              yield* pool.trimIdle;
+              const result = yield* pool.extract(laterFile, home);
+              expect(result.degraded).toBe(true);
+              expect(result).toMatchObject({
+                degradationReason: 'spawn',
+                startFailure: 'ownership-unknown:slot-retired',
+              });
+              yield* pool.warm(home, 1);
+              expect(spawned).toBe(1);
+              expect(worker.closeInputCalls).toBe(1);
+              expect(worker.killCalls).toBe(1);
+            }),
+          );
+          expect(worker.closeInputCalls).toBe(1);
+          expect(worker.killCalls).toBe(1);
+        }).pipe(TestClock.withLive),
+      20_000,
     );
 
     fcEffectProp(

@@ -1045,7 +1045,8 @@ describe('code graph query budgets', () => {
 
       expect(result.nodes).toHaveLength(12);
       expect(result.warnings).not.toContain('Graph traversal reached its elapsed-time budget; results are partial.');
-      expect(calls).toEqual(['search', 'adjacency', 'hydration']);
+      // No documentation symbol is a seed, so the wider documentation page is a second lexical lookup outside the budget.
+      expect(calls).toEqual(['search', 'search', 'adjacency', 'hydration']);
     }),
   );
 

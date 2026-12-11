@@ -1,6 +1,7 @@
 import {SecureRandom} from 'effect/crypto';
 import {Array as EffectArray} from 'effect';
 import {Context, Effect, FileSystem, Layer, Option, Path, Predicate, Queue, Stdio, Stream, Schema, Scope} from 'effect';
+import {completesWithinObservedWait} from '@threadnote/platform/observed-wait';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {fromPromise, fromPromiseInterruptibleAwaiting} from '@threadnote/platform/errors';
 import {isFileLockTimeout, withExclusiveFileLock} from '@threadnote/platform/file/lock';
@@ -90,8 +91,8 @@ const DEFAULT_IDLE_TIMEOUT_MILLISECONDS = 60_000;
 const MAX_PROTOCOL_LINE_BYTES = 256 * 1_048_576;
 const STDERR_BYTES_LIMIT = 32 * 1_024;
 const WORKER_SHUTDOWN_TIMEOUT_MILLISECONDS = 500;
-/** After a missed graceful close, the kill and its completion proof get their own budget: a loaded host is slow. */
-const WORKER_KILL_COMPLETION_TIMEOUT_MILLISECONDS = 2_000;
+/** After a missed graceful close, the kill and its completion proof get their own budget of observed wait. */
+const WORKER_KILL_COMPLETION_TIMEOUT_MILLISECONDS = 10_000;
 const SLOT_RETRY_MILLISECONDS = 25;
 const SLOT_STALE_MILLISECONDS = 30_000;
 const PARSER_WORKER_PREWARM_CONCURRENCY = 4;
@@ -947,10 +948,7 @@ class ParserWorkerSlot {
     }
   }
 
-  /**
-   * A retired slot reports a worker that cannot start, not a worker crash, so later files do not count as crashing
-   * files and the build stops with an infrastructure error.
-   */
+  /** A retired slot cannot start a worker, so later files do not count as files that crash their worker. */
   private closedError(): ParserWorkerError {
     return this.retired
       ? ParserWorkerError.spawn(ParserWorkerOwnershipUnknown.make({owner: 'slot-retired'}))
@@ -1099,7 +1097,7 @@ class ParserWorkerConnection {
       this.stderrDone,
       Promise.resolve().then(() => this.reader.return?.()),
     ]);
-    if (!(await completesBeforeDeadline(completion, WORKER_KILL_COMPLETION_TIMEOUT_MILLISECONDS))) {
+    if (!(await completesWithinObservedWait(completion, WORKER_KILL_COMPLETION_TIMEOUT_MILLISECONDS))) {
       nativeParserWorkerUnknown.get(this.worker)?.();
       throw ParserWorkerError.of('exit');
     }

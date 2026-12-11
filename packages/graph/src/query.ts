@@ -22,6 +22,7 @@ import {
   withCodeGraphLocalAssociationUse,
 } from './local_provenance.js';
 import {compareCodeUnits} from './ordering.js';
+import {selectQuerySeeds} from './query/seed_selection.js';
 import {sanitizeCodeGraphPresentationText as sanitizeText} from './presentation_text.js';
 import {resolveRepositoryIdentity} from './repository.js';
 import {
@@ -1130,11 +1131,10 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
     const current = lexicalById.get(node.id);
     if (!current || node.score > current.score) lexicalById.set(node.id, node);
   }
+  const widerPage = store.searchSymbolsMany(databasePath, snapshotId, requestedSeedQueries, perSeedLimit * 2);
   const lexicalSeeds = impact
     ? fairImpactSeeds([...lexicalGroups, recovered.nodes], seedLimit)
-    : [...lexicalById.values()]
-        .sort((left, right) => right.score - left.score || compareCodeUnits(left.id, right.id))
-        .slice(0, seedLimit);
+    : yield* selectQuerySeeds(lexicalById.values(), query, seedLimit, normalizedPackageName ? undefined : widerPage);
   const semanticEligible =
     embedding !== undefined &&
     !timedOut &&
@@ -1160,7 +1160,8 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
               }),
           }),
         );
-  if (semanticEligible) {
+  // An ordinary query's optional wider documentation page is a lexical lookup too, so traversal starts its window here.
+  if (semanticEligible || !impact) {
     deadline = (yield* Clock.currentTimeMillis) + traversalTimeBudgetMilliseconds;
   }
   const semantic = semanticResult.scores;

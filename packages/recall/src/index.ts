@@ -283,6 +283,12 @@ interface LoadRecallIndexOptions extends RecallReadOptions {
   /** Enabled only from explicit recency wording in the original user query. */
   readonly recencyIntent?: boolean;
   readonly requiredUris?: readonly string[];
+  /**
+   * Scan every canonical source even when the index looks current, and reindex only sources whose size or
+   * modification time differ from the indexed record, plus added and removed ones. This catches edits made
+   * outside Threadnote (by hand or in another editor), which do not change the canonical mutation generation.
+   */
+  readonly scanSources?: boolean;
   /** Bypass the short freshness cache, but reindex only sources whose live metadata changed. */
   readonly validateNow?: boolean;
   readonly workspaceScope?: string;
@@ -445,6 +451,7 @@ const executeRecallIndexQuery = Effect.fn('recall.executeIndexQuery')(function* 
           forceRefresh: options.forceRefresh,
           includeInactive: options.includeInactive,
           onProgress: options.onProgress,
+          scanSources: 'scanSources' in options ? options.scanSources : undefined,
           validateNow: 'validateNow' in options ? options.validateNow : undefined,
         },
         activation,
@@ -1669,11 +1676,13 @@ const ensureRecallDatabaseFresh = Effect.fn('recall.ensureDatabaseFresh')(functi
     readonly forceRefresh?: boolean;
     readonly includeInactive: boolean;
     readonly onProgress?: (progress: RecallIndexProgress) => Effect.Effect<void, unknown>;
+    readonly scanSources?: boolean;
     readonly validateNow?: boolean;
   },
   activation?: RecallIndexActivation,
 ) {
   const required = (metadata: ReadonlyMap<string, string>, marker: RecallStaleMarker | undefined, canonical: string) =>
+    options.scanSources === true ||
     !recallScopeIsCurrent(metadata, config, options.includeInactive) ||
     !recallInventoryPolicyIsCurrent(metadata) ||
     recallIndexForegroundRefreshRequired(recallIndexForegroundFreshness(metadata, marker, canonical, options));
@@ -1757,7 +1766,8 @@ const ensureRecallDatabaseFresh = Effect.fn('recall.ensureDatabaseFresh')(functi
             options.includeInactive,
             force,
             base,
-            blockers.length === 0
+            // A source scan must see every file, so it never narrows to the marker's touched URIs.
+            blockers.length === 0 && options.scanSources !== true
               ? {kind: 'touched', contentGeneration: base.metadata.get('content_generation')!}
               : {kind: 'full'},
             options.onProgress,

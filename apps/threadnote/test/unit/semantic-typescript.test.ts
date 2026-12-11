@@ -1600,9 +1600,8 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
           )).status,
         ).toBe('ok');
         expect(yield* Fiber.join(hung)).toMatchObject({code: 'timeout'});
-        expect((yield* coordinator.status).failures).toContainEqual(
-          expect.objectContaining({cause: 'timeout', attempts: 1}),
-        );
+        // A timeout retires the session but is not a quarantine failure (#1349).
+        expect((yield* coordinator.status).failures).not.toContainEqual(expect.objectContaining({cause: 'timeout'}));
         yield* coordinator.closeView(actual);
         yield* fs.writeFileString(
           path.join(aRoot, 'tsconfig.json'),

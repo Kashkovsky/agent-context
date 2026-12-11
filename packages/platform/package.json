@@ -31,7 +31,8 @@
     "./windows_system": "./src/windows_system.ts",
     "./runtime-entrypoint": "./src/runtime-entrypoint.ts",
     "./validation": "./src/validation.ts",
-    "./crypto": "./src/crypto.ts"
+    "./crypto": "./src/crypto.ts",
+    "./observed-wait": "./src/observed_wait.ts"
   },
   "dependencies": {
     "effect": "4.1.4",
