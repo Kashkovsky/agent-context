@@ -147,7 +147,7 @@ const index = (fileCount: number, script: (path: string, attempt: number) => Att
     const summary = yield* indexer
       .index({cwd: repository, threadnoteHome: home, sourceOnly: true, vectorPolicy: 'off'})
       .pipe(Effect.result);
-    if (summary._tag === 'Failure') return {attempts, error: String(summary.failure), degraded: -1};
+    if (summary._tag === 'Failure') return {_tag: 'Failed' as const, attempts, error: String(summary.failure)};
     const layout = codeGraphLayout(
       path,
       home,
@@ -156,47 +156,49 @@ const index = (fileCount: number, script: (path: string, attempt: number) => Att
     );
     const graph = yield* store.loadGraph(layout.databasePath, summary.success.snapshot.id);
     return {
+      _tag: 'Published' as const,
       attempts,
-      error: undefined,
       degraded: EffectArray.filter(graph.symbols, symbol => symbol.resolutionDomain === 'degraded').length,
     };
   });
 
 describe('parser infrastructure degradation', () => {
   effectIt.layer(dependencies)('with the indexer dependencies', it => {
-    it.effect(
-      'fails the build retryably when parser workers cannot start, instead of publishing a degraded graph',
-      () =>
-        Effect.gen(function* () {
-          const outcome = yield* index(3, () => 'spawn');
-          expect(outcome.error).toMatch(/could not start.*Retry the index/su);
-        }).pipe(TestClock.withLive),
+    it.effect.each([
+      {
+        name: 'parser workers cannot start',
+        files: 3,
+        outcome: 'spawn' as const,
+        error: /could not start.*Retry the index/su,
+      },
+      {
+        name: 'more distinct files than the bound crash their workers after a retry',
+        files: CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT + 1,
+        outcome: 'exit' as const,
+        error: /exited unexpectedly for 17 distinct files.*Retry the index/su,
+      },
+    ])('fails the build retryably instead of publishing a degraded graph when $name', ({files, outcome, error}) =>
+      Effect.gen(function* () {
+        const result = yield* index(files, () => outcome);
+        expect(result).toMatchObject({_tag: 'Failed', error: expect.stringMatching(error)});
+      }).pipe(TestClock.withLive),
     );
 
     it.effect('retries a transient worker failure once and publishes complete facts', () =>
       Effect.gen(function* () {
-        const outcome = yield* index(3, (path, attempt) =>
+        const result = yield* index(3, (path, attempt) =>
           attempt > 0 ? 'ok' : path === 'module_0.py' ? 'spawn' : path === 'module_1.py' ? 'exit' : 'ok',
         );
-        expect(outcome.error).toBeUndefined();
-        expect(outcome.degraded).toBe(0);
-        expect(outcome.attempts.get('module_0.py')).toBe(2);
-        expect(outcome.attempts.get('module_2.py')).toBe(1);
+        expect(result).toMatchObject({_tag: 'Published', degraded: 0});
+        expect(result.attempts.get('module_0.py')).toBe(2);
+        expect(result.attempts.get('module_2.py')).toBe(1);
       }).pipe(TestClock.withLive),
     );
 
     it.effect('keeps one file that always crashes its worker as a per-file degradation', () =>
       Effect.gen(function* () {
-        const outcome = yield* index(3, path => (path === 'module_1.py' ? 'exit' : 'ok'));
-        expect(outcome.error).toBeUndefined();
-        expect(outcome.degraded).toBe(1);
-      }).pipe(TestClock.withLive),
-    );
-
-    it.effect('fails the build when more files than the bound crash their workers after a retry', () =>
-      Effect.gen(function* () {
-        const outcome = yield* index(CODE_GRAPH_PARSER_EXIT_DEGRADATION_LIMIT + 1, () => 'exit');
-        expect(outcome.error).toMatch(/exited unexpectedly.*Retry the index/su);
+        const result = yield* index(3, path => (path === 'module_1.py' ? 'exit' : 'ok'));
+        expect(result).toMatchObject({_tag: 'Published', degraded: 1});
       }).pipe(TestClock.withLive),
     );
   });

@@ -37,7 +37,7 @@ import {
 } from '../fact/budget.js';
 import {codeGraphContentIdentity, codeGraphExtractorSetIdentityFromPackProvenance} from '../graph_identity.js';
 import {CodeGraphIndexOperationError} from './shared.js';
-import {extractParserFacts, parserInfrastructureRetry} from './parser_extraction.js';
+import {extractParserFacts, parserInfrastructureRetry, serializeParserResult} from './parser_extraction.js';
 import {codeGraphFileProgressDimensions, emitContentProgress, type CodeGraphPendingCacheGroup} from './cache_flush.js';
 import type {CodeGraphIndexResourceGate} from './types.js';
 import type {DirectPersistentCapacityProtection, IncrementalOverlayAssessment} from './types.js';
@@ -534,13 +534,8 @@ export function cacheContentBatch(options: {
                     const parsed = yield* extractParserFacts(file, options, parserExtract);
                     const requestMilliseconds = Math.max(0, performance.now() - requestStartedAt);
                     const freshSerializationStartedAt = performance.now();
-                    const cacheFact = serializeBoundedCodeGraphFact(parsed.facts);
+                    const result = serializeParserResult(parsed);
                     serializationMilliseconds += Math.max(0, performance.now() - freshSerializationStartedAt);
-                    const result = {
-                      ...parsed,
-                      cacheFact,
-                      facts: cacheFact.facts,
-                    } satisfies CodeGraphParserResult & {readonly cacheFact: BoundedCodeGraphFact};
                     if (result.degraded) extractionDegradedFiles += 1;
                     if (!result.degraded && reuseKey !== undefined && expectedReuseCount(reuseKey) > 1) {
                       reusableExtractions.set(reuseKey, result);
