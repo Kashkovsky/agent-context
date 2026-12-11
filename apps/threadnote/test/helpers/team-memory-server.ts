@@ -351,8 +351,9 @@ export const useServerGitIdentity = Effect.fnUntraced(function* (root: string) {
   const path = yield* Path.Path;
   const config = path.join(root, 'server-gitconfig');
   yield* fs.writeFileString(config, yield* renderImageGitConfig());
-  yield* Effect.acquireRelease(Effect.sync(() => swapGlobalGitConfig(config)), previous =>
-    Effect.sync(() => void swapGlobalGitConfig(previous)),
+  yield* Effect.acquireRelease(
+    Effect.sync(() => swapGlobalGitConfig(config)),
+    previous => Effect.sync(() => void swapGlobalGitConfig(previous)),
   );
 });
 
