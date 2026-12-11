@@ -1754,7 +1754,7 @@ function codeGraphRefreshResult(
             (waitingOnWriter
               ? ' A database writer is active and build progress is unavailable; retry after it releases. '
               : timing?.estimatedPhaseRemainingMilliseconds === undefined
-                ? ' This phase has no time estimate yet; check `threadnote graph status` for progress before you retry this inspect_code_graph call. '
+                ? ' No time estimate is available. Run `threadnote graph status`, then retry this inspect_code_graph call. '
                 : ` Retry this inspect_code_graph call in about ${retryAfterMilliseconds / 1_000} seconds for graph evidence. `) +
             'Continue with targeted text/path search or other independent investigation while the graph builds; ' +
             'retry before making relationship-aware graph claims.',

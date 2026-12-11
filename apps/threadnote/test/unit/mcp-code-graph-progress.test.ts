@@ -838,7 +838,7 @@ describe('MCP code graph indexing progress', () => {
     expect(textContent(indexing.content[0])).toContain('in about 15 seconds');
     const {estimatedPhaseRemainingMilliseconds: _estimate, ...timingWithoutEstimate} = indexingStatus(60_000).timing;
     const noEstimate = codeGraphQueryTimeoutResult('query', {state: 'indexing', timing: timingWithoutEstimate});
-    expect(textContent(noEstimate.content[0])).toContain('no time estimate yet');
+    expect(textContent(noEstimate.content[0])).toContain('No time estimate is available');
     expect(textContent(noEstimate.content[0])).not.toContain('in about');
 
     const writerWaiting = codeGraphQueryTimeoutResult('query', {
