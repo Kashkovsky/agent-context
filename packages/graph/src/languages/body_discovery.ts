@@ -12,7 +12,8 @@ import type {
   CodeGraphSymbol,
 } from '../types.js';
 
-export const BODY_DISCOVERY_POLICY = 'body-discovery-v4-owner-presence-utf16-cursor-combined-64k-snake-parts';
+export const BODY_DISCOVERY_POLICY =
+  'body-discovery-v5-owner-presence-utf16-cursor-combined-64k-snake-parts-hyphen-dot-parts';
 export const BODY_DISCOVERY_PREFIX = '~body:v1:';
 export const BODY_DISCOVERY_WORK_BYTES = 65_536;
 export const BODY_DISCOVERY_WINDOW_BYTES = 4_096;
@@ -21,7 +22,9 @@ export const BODY_DISCOVERY_RECORD_BYTES = 65_536;
 
 /**
  * Lowercase terms of identifiers and words. A camelCase name is split into its words; a snake_case name gives its
- * whole token and its parts, so the task word "save" matches `save_note`.
+ * whole token and its parts, so the task word "save" matches `save_note`. A hyphenated or dotted token, such as the
+ * file name `scroll-sync.ts`, also gives its parts of three or more characters, so "scroll sync" matches it while a
+ * file extension such as `ts` adds no term.
  */
 export function discoveryTerms(value: string): readonly string[] {
   const tokens =
@@ -35,15 +38,16 @@ export function discoveryTerms(value: string): readonly string[] {
         ),
       ),
     ) ?? [];
-  return [
-    ...new Set(
-      EffectArray.flatMap(tokens, token =>
-        EffectString.includes('_')(token)
-          ? [token, ...EffectArray.filter(EffectString.split('_')(token), part => part.length >= 2)]
-          : [token],
-      ),
-    ),
-  ].slice(0, 32);
+  const words = EffectArray.flatMap(tokens, token =>
+    EffectString.includes('_')(token)
+      ? [token, ...EffectArray.filter(EffectString.split('_')(token), part => part.length >= 2)]
+      : [token],
+  );
+  // The parts of a hyphenated or dotted token come after every whole token, so the term cap keeps the whole tokens.
+  const parts = EffectArray.flatMap(tokens, token =>
+    EffectArray.filter(EffectString.split(/[-.]/u)(token), part => part.length >= 3 && part !== token),
+  );
+  return [...new Set([...words, ...parts])].slice(0, 32);
 }
 
 const position = (span: CodeGraphSpan) => ({line: span.line, column: span.column});

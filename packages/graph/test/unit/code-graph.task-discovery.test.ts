@@ -1597,10 +1597,14 @@ describe('ranked co-occurrence task read', () => {
       'Add a setting that limits the number of editor tabs per group',
       4,
     );
-    expect(ranked[0]).toMatch(/^(editorTabsLimit|tabsGroupLimit)$/u);
-    expect(EffectArray.some(postings, row => row.path !== null && EffectString.endsWith('/editor.ts')(row.path))).toBe(
-      false,
-    );
+    expect([...ranked.slice(0, 2)].sort()).toEqual(['editorTabsLimit', 'tabsGroupLimit']);
+    // An editor.ts owner enters only through the rare anchor `group`, never through frequent `editor` in path order.
+    expect(
+      EffectArray.every(
+        postings,
+        row => row.path === null || !EffectString.endsWith('/editor.ts')(row.path) || row.term === 'group',
+      ),
+    ).toBe(true);
   });
 
   plainIt('still reads the rarest anchor when the other anchor has more owners than its share', () => {
