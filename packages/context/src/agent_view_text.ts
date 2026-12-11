@@ -38,13 +38,8 @@ export function renderContextBriefText(brief: ContextBriefV1): string {
     EffectOption.map(EffectOption.fromNullishOr(view.recommendedFollowUps), followUps =>
       EffectArray.map(followUps, ({arguments: action, tool: _tool, ...followUp}) => ({
         ...followUp,
-        // The parser takes a graph-status callerCwd from the scope, so only a different one is repeated.
-        ...('callerCwd' in action &&
-        (followUp.operation !== 'graph-status' ||
-          action.callerCwd !== ('callerCwd' in view.scope ? view.scope.callerCwd : undefined))
-          ? {callerCwd: action.callerCwd}
-          : {}),
-        // The graph-status query repeats task terms, so the parser cannot rebuild it.
+        ...('callerCwd' in action ? {callerCwd: action.callerCwd} : {}),
+        // The parser cannot rebuild a task-term graph-status query, so keep it.
         ...('query' in action ? {query: action.query} : {}),
       })),
     ),

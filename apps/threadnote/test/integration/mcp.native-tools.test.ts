@@ -3451,8 +3451,8 @@ describe('Threadnote MCP toolsets', () => {
           expect(malformed.isError, JSON.stringify(malformed)).toBe(true);
           expect(JSON.stringify(malformed.content)).toContain(expectedMessage);
         }
-        // Dual output counts both channels. The task-term graph-status query (#1336) and a long macOS temporary
-        // callerCwd put the 800-token minimum envelope a few bytes over, so this bound uses 900.
+        // Dual output counts both channels. The text channel now repeats the task-term graph-status query (#1336),
+        // so with a long macOS temporary callerCwd the 800-token minimum envelope is about 20 bytes over.
         const budgetTokens = 900;
         const taskOnly = await client.callTool(
           {
