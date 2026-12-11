@@ -30,6 +30,7 @@ import {
 } from '../leases.js';
 import {pruneRetiredSnapshotRowsPage} from '../view_cleanup.js';
 import {runRoutineMaintenancePage} from '../routine_cleanup.js';
+import {sweepOrphanMaterializationSpools} from '../orphan_spool_sweep.js';
 import {type CodeGraphStoreRuntime} from '../runtime.js';
 import {type CodeGraphStoreShape} from '../shape.js';
 import {Array as EffectArray, Option as EffectOption} from 'effect';
@@ -52,6 +53,9 @@ export function makeCodeGraphStoreMaintenanceMethods(runtime: CodeGraphStoreRunt
         if (!(yield* fs.exists(databasePath))) {
           return {reason: 'database-missing', state: 'skipped'} as const;
         }
+        const routinePage = runRoutineMaintenancePage().pipe(
+          Effect.tap(() => sweepOrphanMaterializationSpools(databasePath)),
+        );
         const runPage = Effect.gen(function* () {
           // Purge owns the same checkout gate. Re-check only after acquiring
           // it and open SQLite within the critical section, so maintenance
@@ -59,7 +63,7 @@ export function makeCodeGraphStoreMaintenanceMethods(runtime: CodeGraphStoreRunt
           if (!(yield* fs.exists(databasePath))) {
             return {reason: 'database-missing', state: 'skipped'} as const;
           }
-          return yield* useDatabaseDirect(databasePath, runRoutineMaintenancePage());
+          return yield* useDatabaseDirect(databasePath, routinePage);
         });
         const withWriterLock = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
           withExclusiveFileLock(fs, writerLockPath, CODE_GRAPH_DETACHED_CLEANUP_LOCK_OPTIONS, effect);
@@ -96,7 +100,7 @@ export function makeCodeGraphStoreMaintenanceMethods(runtime: CodeGraphStoreRunt
                 const candidates = yield* selectPersistentBuildOwnerCandidates(sql);
                 return candidates.length > 0
                   ? ({candidates, kind: 'candidates'} as const)
-                  : ({kind: 'result', result: yield* runRoutineMaintenancePage()} as const);
+                  : ({kind: 'result', result: yield* routinePage} as const);
               }),
             );
           }),
