@@ -59,6 +59,11 @@ import * as Effect2 from 'effect';
 const ROOT_URL = new URL('..', import.meta.url);
 const GIT_COMMIT_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const COMMAND_TIMEOUT_MILLISECONDS = 30 * 60_000;
+const DEVELOPMENT_REPAIR_TIMEOUT_MILLISECONDS = 3 * 60 * 60_000;
+const DEVELOPMENT_RECALL_CATCH_UP_POLL = '20 seconds';
+const DEVELOPMENT_RECALL_CATCH_UP_POLLS = 9;
+/** Mirrors RECALL_CATCHING_UP_EXIT_CODE in apps/threadnote/src/lifecycle.ts (EX_TEMPFAIL). */
+const RECALL_CATCHING_UP_EXIT_CODE = 75;
 const DEVELOPMENT_RUNTIME_OWNER_FILE = 'development-runtime-owner.json';
 const DEVELOPMENT_RUNTIME_OWNER_SCHEMA_VERSION_V1 = 1 as const;
 const DEVELOPMENT_RUNTIME_OWNER_SCHEMA_VERSION = 2 as const;
@@ -949,8 +954,13 @@ export const runDevelopmentDoctorVerification = Effect.fn('developmentInstall.ru
   readonly runDoctor: () => Effect.Effect<DevelopmentDoctorResult, E, R>;
   readonly repair: () => Effect.Effect<void, E, R>;
   readonly retireSuperseded?: Effect.Effect<readonly number[], ScriptError | SupersededRetirementError, RR> | undefined;
+  /** One wait between doctor runs while background recall maintenance catches up. */
+  readonly catchUpWait?: Effect.Effect<void>;
+  readonly catchUpPolls?: number;
 }) {
   const {runDoctor, repair, retireSuperseded} = input;
+  const catchUpWait = input.catchUpWait ?? Effect.sleep(DEVELOPMENT_RECALL_CATCH_UP_POLL);
+  const catchUpPolls = input.catchUpPolls ?? DEVELOPMENT_RECALL_CATCH_UP_POLLS;
   const passed = (result: DevelopmentDoctorResult) =>
     result.exitCode === 0 && developmentDoctorFailureCount(result.stdout) === 0;
   const stillFailing = ScriptError.make({
@@ -968,7 +978,7 @@ export const runDevelopmentDoctorVerification = Effect.fn('developmentInstall.ru
       message: 'The activated development executable did not complete doctor verification.',
     });
   }
-  if (passed(initial)) return;
+  if (passed(initial)) return 'passed' as const;
 
   yield* repair();
   let current = yield* runDoctor();
@@ -995,20 +1005,28 @@ export const runDevelopmentDoctorVerification = Effect.fn('developmentInstall.ru
     }
   });
 
-  if (passed(current)) return;
+  if (passed(current)) return 'passed' as const;
   yield* retireIfBlocked;
-  if (passed(current)) return;
+  if (passed(current)) return 'passed' as const;
   if (!hasOnly(current, developmentDoctorHasOnlyConcurrentRecallProjectionFailures)) return yield* stillFailing;
 
   yield* repair();
   current = yield* runDoctor();
-  if (passed(current)) return;
+  if (passed(current)) return 'passed' as const;
   yield* retireIfBlocked;
-  if (passed(current)) return;
+  if (passed(current)) return 'passed' as const;
   if (retiredUnresolved !== undefined && hasOnly(current, developmentDoctorHasOnlySupersededRecallWorkerBlock)) {
     return yield* legacyBlockError(retiredUnresolved);
   }
-  return yield* stillFailing;
+  // Other sessions keep writing memories: background maintenance owns the rest, so wait a bounded time for it.
+  for (let poll = 0; poll < catchUpPolls; poll += 1) {
+    if (!hasOnly(current, developmentDoctorHasOnlyConcurrentRecallProjectionFailures)) return yield* stillFailing;
+    yield* catchUpWait;
+    current = yield* runDoctor();
+    if (passed(current)) return 'passed' as const;
+  }
+  if (!hasOnly(current, developmentDoctorHasOnlyConcurrentRecallProjectionFailures)) return yield* stillFailing;
+  return 'catching-up' as const;
 });
 
 const verifyActivatedDevelopmentRelease = Effect.fn('developmentInstall.verifyActivated')(function* <R>(
@@ -1028,18 +1046,37 @@ const verifyActivatedDevelopmentRelease = Effect.fn('developmentInstall.verifyAc
     ['development-install-repair', '--activate-integrations', '--expected-version', expectedVersion],
     commandOptions,
   );
-  yield* runDevelopmentDoctorVerification({
+  const outcome = yield* runDevelopmentDoctorVerification({
     runDoctor: () =>
       runCommandEffect(executable, ['doctor', '--dry-run', '--strict'], {...commandOptions, allowFailure: true}),
     repair: () =>
-      runCommandEffect(
-        executable,
-        ['development-install-repair', '--expected-version', expectedVersion],
-        commandOptions,
-      ).pipe(Effect.asVoid),
+      runCommandEffect(executable, ['development-install-repair', '--expected-version', expectedVersion], {
+        ...commandOptions,
+        allowFailure: true,
+        // A full re-embed can take long: show its progress and allow it the longer repair bound.
+        timeoutMs: DEVELOPMENT_REPAIR_TIMEOUT_MILLISECONDS,
+        onStdoutLine: line => void process.stderr.write(`  repair: ${line}\n`),
+      }).pipe(
+        Effect.flatMap(result =>
+          result.exitCode === 0 || result.exitCode === RECALL_CATCHING_UP_EXIT_CODE
+            ? Effect.void
+            : ScriptError.make({
+                message: `Development install repair failed with exit status ${result.exitCode}: ${developmentRepairOutputTail(result.stdout)}`,
+              }),
+        ),
+      ),
     retireSuperseded,
   });
+  if (outcome === 'catching-up')
+    yield* Console.error(
+      'Install complete; recall index catching up. Other sessions are still writing memories and background maintenance indexes their changes. Run `threadnote doctor` later to confirm.',
+    );
 });
+
+function developmentRepairOutputTail(stdout: string): string {
+  const lines = EffectArray.filter(Effect2.pipe(stdout, EffectString.trim, EffectString.split(/\r?\n/u)), Boolean);
+  return EffectArray.join(lines.slice(-5), ' | ') || 'no output';
+}
 
 function developmentDoctorFailureCount(stdout: string): number | undefined {
   const match = /(?:^|\r?\n)Summary: (\d+) failure\(s\), \d+ warning\(s\)(?:\r?\n|$)/u.exec(stdout);

@@ -993,7 +993,9 @@ describe('manager http API', () => {
     vi.mocked(isolatedIndex.runIsolatedCodeGraphIndexSnapshot).mockClear();
     vi.mocked(lifecycle.runRepair)
       .mockReset()
-      .mockImplementation((_config, options) => Console.log(options.dryRun ? 'repair dry run' : 'repair applied'));
+      .mockImplementation((_config, options) =>
+        Console.log(options.dryRun ? 'repair dry run' : 'repair applied').pipe(Effect.as({recall: undefined})),
+      );
     vi.mocked(memory.runArchive).mockReset();
     vi.mocked(memory.runForget).mockReset();
     vi.mocked(seeding.runSeed).mockClear();
@@ -4129,6 +4131,7 @@ describe('manager http API', () => {
         yield* Console.log(`${label} start`);
         yield* Effect.sleep('10 millis');
         yield* Console.log(`${label} end`);
+        return {recall: undefined};
       }),
     );
     const server = await startServer(config, 'secret');

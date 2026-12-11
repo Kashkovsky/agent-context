@@ -13,6 +13,7 @@ import {LocalModelRuntime, type LocalModelRuntimeShape} from '@threadnote/infere
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {SystemInfo} from '@threadnote/platform/system';
 import {
+  vectorProgressMessage,
   recallIndexMaintenanceShouldRetry,
   recallIndexRepairFailureDiagnostic,
   RECALL_INDEX_MAINTENANCE_GENERATION_RETRY_LIMIT,
@@ -178,6 +179,19 @@ const fixture = Effect.gen(function* () {
 });
 
 describe('development installer repair isolation', () => {
+  it('reports vector embedding progress with an ETA from the observed rate', () => {
+    const first = {at: 1_000, completed: 100};
+    expect(vectorProgressMessage({completed: 100, phase: 'embedding', reused: 40, total: 1_000}, first, 1_000)).toBe(
+      'Embedding recall chunks: 100/1000 (10%; 40 reused).',
+    );
+    expect(vectorProgressMessage({completed: 400, phase: 'embedding', reused: 40, total: 1_000}, first, 61_000)).toBe(
+      'Embedding recall chunks: 400/1000 (40%; 40 reused; about 2m 0s left).',
+    );
+    expect(vectorProgressMessage({chunkCount: 900, phase: 'activating'}, first, 61_000)).toBe(
+      'Activating vector recall index with 900 chunk(s).',
+    );
+  });
+
   it('projects typed recall failures without private error fields', () => {
     const privateText = 'PRIVATE_MESSAGE_PATH_SQL_BODY_TOKEN';
     const model = ModelLoadFailed.make({cause: new Error(privateText), message: privateText, modelId: privateText});
@@ -452,7 +466,7 @@ describe('development installer repair isolation', () => {
         runtime,
       );
       expect(embeddingAttempts).toBe(RECALL_INDEX_MAINTENANCE_GENERATION_RETRY_LIMIT + 1);
-      expect(Result.isSuccess(result.value)).toBe(true);
+      expect(Result.isSuccess(result.value) && result.value.success.recall).toBe('catching-up');
       expect(result.output).not.toContain('indexes are ready');
       expect(result.output).toContain('background maintenance indexes their changes');
       expect((yield* recallIndexStatus(f.config)).reason).toBe('canonical documents changed; run `threadnote repair`');

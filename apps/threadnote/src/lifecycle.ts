@@ -15,7 +15,7 @@ import {Array as EffectArray} from 'effect';
 import {queueAutomaticModelSetup} from './models/setup_lifecycle.js';
 import {stopModelSetup} from './models/setup.js';
 import {hasManagedCursorHooks} from './cursor/hooks.js';
-import {Cause, Console, Effect, FileSystem, Option, Path, Result, Schema} from 'effect';
+import {Cause, Clock, Console, Effect, FileSystem, Option, Path, Result, Schema} from 'effect';
 import {
   repairRegisteredAgentAdapters,
   removeRegisteredAgentAdaptersInTransaction,
@@ -93,6 +93,7 @@ import {
   rebuildVectorIndex,
   VectorCorpusGenerationChanged,
   vectorIndexStatus,
+  type VectorIndexProgress,
   type VectorIndexStatus,
 } from '@threadnote/recall/vector-index';
 import {
@@ -150,6 +151,32 @@ class LifecycleOperationError extends Schema.TaggedError<LifecycleOperationError
 
 const LAYOUT_RECEIPT = 'layout.json';
 export const RECALL_INDEX_MAINTENANCE_GENERATION_RETRY_LIMIT = 4;
+/** Exit status (EX_TEMPFAIL) of a repair whose recall indexes are still catching up with concurrent writes. */
+export const RECALL_CATCHING_UP_EXIT_CODE = 75;
+/** Foreground recall preparation finished, or rebuilt indexes wait for queued background catch-up. */
+export type RecallPreparationOutcome = 'ready' | 'catching-up';
+
+const formatDuration = (milliseconds: number) => {
+  const seconds = Math.max(0, Math.round(milliseconds / 1000));
+  const minutes = Math.floor(seconds / 60);
+  return minutes > 0 ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+};
+
+/** Vector rebuild progress with an ETA from the embedding rate since the first progress report. */
+export function vectorProgressMessage(
+  progress: VectorIndexProgress,
+  first: {readonly at: number; readonly completed: number} | undefined,
+  now: number,
+): string {
+  if (progress.phase === 'activating') return `Activating vector recall index with ${progress.chunkCount} chunk(s).`;
+  const percentage = progress.total === 0 ? 100 : Math.floor((progress.completed / progress.total) * 100);
+  const done = first === undefined ? 0 : progress.completed - first.completed;
+  const eta =
+    first !== undefined && done > 0 && now > first.at
+      ? `; about ${formatDuration(((now - first.at) / done) * (progress.total - progress.completed))} left`
+      : '';
+  return `Embedding recall chunks: ${progress.completed}/${progress.total} (${percentage}%; ${progress.reused} reused${eta}).`;
+}
 
 // Only typed metadata crosses this error boundary; driver messages and SQL do not.
 const RECALL_REPAIR_SQL_REASONS = new Set([
@@ -332,10 +359,23 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
       yield* verifyInputs;
       yield* Console.log(`Lexical recall prepared: ${index.corpusStatistics.documentCount} canonical document(s).`);
       yield* Console.log(`Embedding ${index.candidates.length} canonical document(s) with ${manifest.id}.`);
-      const result = yield* rebuildVectorIndex(config, manifest, index.candidates, {
-        corpusGeneration: index.generation,
-        currentCorpusGeneration: () => verifyInputs.pipe(Effect.andThen(currentRecallCorpusGeneration(config))),
-      });
+      const result = yield* Effect.acquireUseRelease(
+        startProgress('Embedding recall chunks.'),
+        progress => {
+          let first: {readonly at: number; readonly completed: number} | undefined;
+          return rebuildVectorIndex(config, manifest, index.candidates, {
+            corpusGeneration: index.generation,
+            currentCorpusGeneration: () => verifyInputs.pipe(Effect.andThen(currentRecallCorpusGeneration(config))),
+            onProgress: state =>
+              Effect.gen(function* () {
+                const now = yield* Clock.currentTimeMillis;
+                if (state.phase === 'embedding') first ??= {at: now, completed: state.completed};
+                yield* progress.update(vectorProgressMessage(state, first, now));
+              }).pipe(Effect.ignore),
+          });
+        },
+        progress => progress.stop,
+      );
       yield* verifyRecallIndexMaintenanceReadiness({
         manifestId: manifest.id,
         readLexicalStatus: () => recallIndexStatus(config, false),
@@ -360,7 +400,7 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
             () => Console.error('Background recall demand could not be cleared; run `threadnote repair`.'),
           ),
         );
-      return;
+      return 'ready';
     }
     if (recallIndexMaintenanceShouldRetry(attempt.failure, completedRetries)) continue;
     if (
@@ -368,7 +408,7 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
       isConcurrentRecallCorpusChange(attempt.failure) &&
       (yield* queueRecallCatchUpAfterConcurrentWrites(config))
     )
-      return;
+      return 'catching-up';
     return yield* Effect.fail(attempt.failure);
   }
 });
@@ -705,6 +745,7 @@ export const runRepair = Effect.fn('lifecycle.repair')(function* (config: Runtim
     repairLaunchers,
     dryRun || options.skipReleaseLifecycle === true,
   );
+  let recall: RecallPreparationOutcome | undefined;
   if (!dryRun) {
     const authorizationKey = yield* loadRecallVectorAuthorizationKey(config);
     const selection = yield* readModelSelection(config.agentContextHome);
@@ -720,7 +761,7 @@ export const runRepair = Effect.fn('lifecycle.repair')(function* (config: Runtim
         });
       }
     });
-    yield* prepareRecallIndexes(config, recallManifest, authorizationKey, verifyInputs).pipe(
+    recall = yield* prepareRecallIndexes(config, recallManifest, authorizationKey, verifyInputs).pipe(
       Effect.tapError(cause =>
         Console.error(`Recall repair failure diagnostic: ${JSON.stringify(recallIndexRepairFailureDiagnostic(cause))}`),
       ),
@@ -798,6 +839,7 @@ export const runRepair = Effect.fn('lifecycle.repair')(function* (config: Runtim
   if (options.postUpdate !== false) {
     yield* maybeRunPostUpdateAfterRepair(config, {dryRun});
   }
+  return {recall};
 });
 
 export const repairRegisteredMcpClients = Effect.fn('lifecycle.repairRegisteredMcpClients')(function* (
@@ -901,13 +943,14 @@ export const runDevelopmentInstallRepair = Effect.fn('lifecycle.developmentInsta
     }
   });
   yield* requireExpectedActive;
-  yield* runRepair(config, {
+  const result = yield* runRepair(config, {
     mcp: 'none',
     skipAgentIntegrations: true,
     postUpdate: false,
     skipReleaseLifecycle: true,
   });
   yield* requireExpectedActive;
+  return result.recall;
 });
 
 export function runDevelopmentInstallMaintenance(
