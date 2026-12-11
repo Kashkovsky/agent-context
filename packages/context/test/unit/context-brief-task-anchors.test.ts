@@ -551,6 +551,67 @@ describe('task-aligned ordinary Context Brief anchors', () => {
     }),
   );
 
+  effectIt.effect('keeps the base deadline for a large graph when a scoped-ready preview was sent', () =>
+    Effect.gen(function* () {
+      const ready = attachCodeGraphStatusObservation(
+        {
+          ...STATUS,
+          freshness: 'stale',
+          stale: true,
+          readySnapshot: {...STATUS.readySnapshot!, symbolCount: 2_000_000},
+        },
+        {
+          identity: STATUS.identity,
+          projectScopeObserved: true,
+          unverifiedScope: {
+            scope: {
+              closureDigest: 'closure',
+              definitionDigest: 'definition',
+              membershipDigest: 'members',
+              scopeKey: 'scope',
+            },
+          },
+        },
+      );
+      const node = sourceNode(`cgs_${Effect2.pipe('f', EffectString.repeat(32))}`, 'run', WORKFLOW, 'function');
+      const query = CodeGraphQueryService.of({
+        attachSharedReadySnapshot: () => Effect.die('No attach'),
+        // The preview answers at once from the unverified scope; the full read needs 7 s.
+        inspect: call =>
+          call.statusObservation?.unverifiedScope !== undefined
+            ? Effect.succeed({...queryResult({edges: [], nodes: [node], operation: 'query'}), freshness: 'stale'})
+            : Effect.sleep(7000).pipe(Effect.as(queryResult({edges: [], nodes: [node], operation: 'query'}))),
+        purge: () => Effect.die('No purge'),
+        status: (_home, _cwd, options) =>
+          (options?.onScopedReadyStatus?.(ready) ?? Effect.void).pipe(
+            Effect.as({...STATUS, readySnapshot: {...STATUS.readySnapshot!, symbolCount: 2_000_000}}),
+          ),
+        statusForIdentity: () => Effect.die('No status'),
+        statusForPublishedIdentity: () => Effect.die('No status'),
+      });
+      const previews: unknown[] = [];
+      const budget = {
+        remaining: 2,
+        primaryRemaining: 17,
+        baseDeadline: yield* makeReadDeadline(5000),
+        deadline: yield* makeReadDeadline(12_900),
+        onScopedReadyEvidence: (evidence: unknown) => Effect.sync(() => previews.push(evidence)),
+      };
+      const plan = planContextBrief({task: TASK, scope: {kind: 'repository', callerCwd: '/workspace/effect'}});
+      const fiber = yield* retrieveContextBriefGraphEvidence(CONFIG, plan.graph, undefined, budget).pipe(
+        Effect.provideService(CodeGraphQueryService, query),
+        provideFixtureServices,
+        Effect.result,
+        Effect.forkScoped,
+      );
+      yield* TestClock.adjust(7000);
+      const result = yield* Fiber.join(fiber);
+      expect(previews).toHaveLength(1);
+      // The parent answers with the preview at the base deadline instead of waiting for the scaled one.
+      expect(result._tag === 'Failure' && Schema.is(ReadDeadlineExceeded)(result.failure)).toBe(true);
+    }),
+  );
+
   it('breaks positive candidate ties deterministically and selects only one memory', () => {
     const graph = fromRepositoryQuery(queryResult({edges: [], nodes: [], operation: 'query'}));
     const a = {

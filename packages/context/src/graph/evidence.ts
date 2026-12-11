@@ -91,7 +91,8 @@ export interface ContextBriefGraphReadBudget {
   readonly deadline?: ReadDeadline;
   /**
    * Repository status must finish before this deadline. A larger ready graph then gets a query deadline scaled by its
-   * symbol count, never later than `deadline`. Without it, `deadline` bounds every phase.
+   * symbol count, never later than `deadline`, unless a scoped-ready preview was sent: the parent then answers with
+   * that preview at this deadline. Without it, `deadline` bounds every phase.
    */
   readonly baseDeadline?: ReadDeadline;
   /** Sticky: a repository read finished its status and attach phase before any deadline expiry. */
@@ -158,6 +159,8 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
   const query = yield* CodeGraphQueryService;
   const scopeOptions = {project: plan.scope.project, manifestPath: config.manifestPath};
   const emitScopedReady = readBudget?.onScopedReadyEvidence;
+  // The parent returns a sent preview when the full read ends at the base deadline, so it earns no extra time.
+  let previewSent = false;
   const baseDeadline = readBudget?.deadline === undefined ? undefined : readBudget.baseDeadline;
   const withinBase = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     baseDeadline === undefined ? effect : withinReadDeadline(baseDeadline, effect);
@@ -172,7 +175,10 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
             onScopedReadyStatus: ready =>
               Effect.gen(function* () {
                 const evidence = yield* retrieveScopedReadyPreview(query, config, plan, callerCwd, ready, readBudget);
-                if (evidence !== undefined) yield* emitScopedReady(evidence);
+                if (evidence !== undefined) {
+                  yield* emitScopedReady(evidence);
+                  previewSent = true;
+                }
               }).pipe(Effect.ignore),
           }),
     }),
@@ -201,7 +207,11 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
   const evidence = yield* baseDeadline === undefined
     ? read
     : withinReadDeadline(
-        contextBriefGraphQueryDeadline(baseDeadline, readBudget!.deadline!, status.readySnapshot?.symbolCount ?? 0),
+        contextBriefGraphQueryDeadline(
+          baseDeadline,
+          readBudget!.deadline!,
+          previewSent ? 0 : (status.readySnapshot?.symbolCount ?? 0),
+        ),
         read,
       );
   // A large checkout's skipped worktree observation leaves the status deferred: never present it as current.
