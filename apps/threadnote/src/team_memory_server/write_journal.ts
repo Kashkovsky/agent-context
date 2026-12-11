@@ -1,4 +1,14 @@
-import {Clock, Effect, FileSystem, Option, Path, Schema, Semaphore, String as EffectString} from 'effect';
+import {
+  Array as EffectArray,
+  Clock,
+  Effect,
+  FileSystem,
+  Option,
+  Path,
+  Schema,
+  Semaphore,
+  String as EffectString,
+} from 'effect';
 import {syncDirectoryBestEffort} from '@threadnote/platform/file/durability';
 
 /** The journal file in the writer data home. It is on the writer volume and is never committed to Git. */
@@ -16,7 +26,12 @@ const WriteRecord = Schema.Struct({
    * Handoffs are never committed.
    */
   committed: Schema.Boolean,
-  /** SHA-256 of the stored file, so a retry of the same content finds this record. */
+  /**
+   * The content key that lets a retry of the same content find this record. It has one meaning per kind: for a
+   * durable write, the SHA-256 of the canonical memory document content that Git committed (see
+   * `teamMemoryContentDigest`); for a handoff, the caller `contentHash` of the stored handoff. The two are never
+   * compared with each other.
+   */
   digest: Schema.optionalKey(Schema.String),
   at: Schema.Finite,
 });
@@ -230,6 +245,15 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
     },
     /** The number of records in memory; it stays bounded by URIs, unpushed writes and conflicts. */
     retainedRecords: () => retained.size,
+    /** The writes of a share that a conflict replaced in Git, oldest first. */
+    conflictWrites: (share: string): readonly TeamMemoryWriteRecord[] =>
+      EffectArray.flatMap(
+        [...conflicts].sort((left, right) => left - right),
+        conflicted => {
+          const record = retained.get(conflicted);
+          return record?.share === share ? [record] : [];
+        },
+      ),
     /** The committed writes of a share that the remote does not have yet, oldest first. */
     unpushedWrites: (share: string): readonly TeamMemoryWriteRecord[] => [...(unpushed.get(share)?.values() ?? [])],
   };

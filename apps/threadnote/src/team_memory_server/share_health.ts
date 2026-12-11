@@ -3,7 +3,13 @@ export type ShareHealthState = 'degraded' | 'healthy' | 'stuck';
 
 /** Why a share is not healthy. */
 export type ShareHealthReason =
-  'git-unavailable' | 'permanent-error' | 'recovering' | 'retrying' | 'unpushed-age' | 'unpushed-count';
+  | 'git-unavailable'
+  | 'permanent-error'
+  | 'recovering'
+  | 'retrying'
+  | 'unpushed-age'
+  | 'unpushed-count'
+  | 'unresolved-files';
 
 export interface ShareHealthLimits {
   /** The oldest unpushed commit may be this old before the share is `stuck`. */
@@ -28,6 +34,8 @@ export interface ShareHealthInput {
   readonly recovering: boolean;
   /** A permanent failure. Only the operator retry clears it. */
   readonly permanentFailure: 'git-unavailable' | 'permanent-error' | undefined;
+  /** Worktree files that a crash left uncommitted and that the writer could not prove; the operator decides. */
+  readonly unresolvedFiles?: boolean;
 }
 
 export interface ShareHealth {
@@ -55,5 +63,6 @@ export function evaluateShareHealth(
     return {reason: 'unpushed-age', state: 'stuck'};
   if (input.recovering) return {reason: 'recovering', state: 'degraded'};
   if (input.retrying) return {reason: 'retrying', state: 'degraded'};
+  if (input.unresolvedFiles === true) return {reason: 'unresolved-files', state: 'degraded'};
   return {state: 'healthy'};
 }

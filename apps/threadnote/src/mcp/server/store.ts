@@ -69,7 +69,7 @@ export function registerMemoryWriteStatusTool(
     {
       nativeFree: true,
       annotations: {readOnlyHint: false},
-      description: `${writer ? 'Write status: pending, pushed, conflict or stuck; or owned handoff status. ' : 'Owned handoff status. '}Resubmit only when state=failed and retrySafe=true; never for pending/unknown.`,
+      description: `${writer ? 'Write status: pending, pushed, conflict, stuck, settled (finished, record compacted) or stored (server handoff); or owned handoff status. ' : 'Owned handoff status. '}Resubmit only when state=failed and retrySafe=true; never for pending/unknown.`,
       inputSchema: {
         operationId: Schema.String,
         cancel: McpInput.boolean('Cancel before authorization'),

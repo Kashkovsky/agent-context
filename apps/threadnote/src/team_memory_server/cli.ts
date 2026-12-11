@@ -169,7 +169,11 @@ export function makeServeCommand(withRuntime: CliRuntimeRunner) {
   ).pipe(Command.withDescription('Ask the writer in this pod to retry a stuck share after access is restored'));
   const conflicts = Command.make(
     'conflicts',
-    {adminPort: adminCommandPortFlag(), share: argument('share', 'Share ID')},
+    {
+      adminPort: adminCommandPortFlag(),
+      id: optionalString('id', 'Conflict ID to show with both versions; default: list the newest conflicts'),
+      share: argument('share', 'Share ID'),
+    },
     options =>
       withRuntime(config =>
         Effect.gen(function* () {
@@ -178,13 +182,16 @@ export function makeServeCommand(withRuntime: CliRuntimeRunner) {
             yield* requestTeamMemoryShareConflicts(
               config.agentContextHome,
               options.share,
+              options.id,
               options.adminPort,
               DEFAULT_TEAM_MEMORY_ADMIN_PORT,
             ),
           );
         }),
       ),
-  ).pipe(Command.withDescription('List the rebase conflicts of a share with the local and the Git version'));
+  ).pipe(
+    Command.withDescription('List the rebase conflicts of a share, or show one with the local and the Git version'),
+  );
   const admin = Command.make('admin').pipe(
     Command.withDescription('Operator actions on the running team memory writer (loopback only)'),
     Command.withSubcommands([retryShare, conflicts]),

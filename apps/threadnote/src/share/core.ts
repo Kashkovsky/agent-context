@@ -338,11 +338,6 @@ export interface ResolvedTeam {
 }
 
 export interface ChangedFile {
-  /**
-   * The local version of a conflict whose native canonical store copy already follows Git, as the team memory
-   * writer records it after a rebase conflict. Without it, the native store holds the local version.
-   */
-  readonly localContent?: string;
   readonly path: string;
   readonly previousContent?: string;
   readonly previousRevision?: string;
@@ -547,7 +542,6 @@ const loadPendingReindexes = Effect.fn('share.loadPendingReindexes')(function* (
         (entry.status === 'added' || entry.status === 'removed' || entry.status === 'modified')
       ) {
         changes.push({
-          ...(typeof entry.localContent === 'string' ? {localContent: entry.localContent} : {}),
           path: entry.path,
           previousContent: typeof entry.previousContent === 'string' ? entry.previousContent : undefined,
           previousRevision: typeof entry.previousRevision === 'string' ? entry.previousRevision : undefined,

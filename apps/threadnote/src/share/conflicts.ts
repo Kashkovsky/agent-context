@@ -1,5 +1,5 @@
 import {Array as EffectArray, Option as EffectOption} from 'effect';
-import {Console, Effect, Result, Semaphore} from 'effect';
+import {Console, Effect, Result} from 'effect';
 
 import {applyScrubber} from '@threadnote/platform/scrubber';
 import {sha256Hex} from '@threadnote/platform/digest';
@@ -636,7 +636,7 @@ const inspectShareConflict = Effect.fn('share.inspectShareConflict')(function* (
 ) {
   const ov = NATIVE_RESOURCE_BACKEND;
   const uri = yield* workfileToResourceUri(config, team.config, change.path);
-  const localContent = change.localContent ?? (yield* readOptionalMemoryContent(config, ov, uri));
+  const localContent = yield* readOptionalMemoryContent(config, ov, uri);
   const shared = yield* readOptionalSharedConflictContent(uri, change);
   const previous = yield* readOptionalPreviousConflictContent(team.config.worktree, uri, change);
   const establishedMemoryId = establishedSharedMemoryIdentity(uri, localContent, previous.content);
@@ -864,40 +864,6 @@ const clearPendingShareConflict = Effect.fn('share.clearPendingShareConflict')(f
     state.pendingReindexes.delete(teamName);
   }
   yield* writePendingReindexes(config, state);
-});
-
-/** Serializes the server-mode conflict file updates of all shares in this process. */
-const serverConflictFileLock = Semaphore.makeUnsafe(1);
-
-/**
- * Adds shared memory files to the pending conflicts of a team, so `threadnote share conflicts` shows both versions:
- * the shared worktree holds the remote version and the native canonical store keeps the local one. The team
- * memory writer uses it when a rebase conflict on a memory file keeps the remote version in Git.
- */
-export const recordPendingShareConflicts = Effect.fn('share.recordPendingShareConflicts')(function* (
-  config: ShareRuntime,
-  teamName: string,
-  changes: readonly ChangedFile[],
-) {
-  if (changes.length === 0) return;
-  // Each share lane of the writer records its own conflicts; the semaphore keeps their read-modify-write of the one
-  // pending conflict file from losing an update.
-  yield* Semaphore.withPermits(
-    serverConflictFileLock,
-    1,
-  )(
-    Effect.gen(function* () {
-      const state = autoShareState(config);
-      yield* loadPendingReindexes(config, state);
-      const added = new Set(EffectArray.map(changes, change => change.relativePath));
-      const kept = EffectArray.filter(
-        state.pendingReindexes.get(teamName) ?? [],
-        change => !added.has(change.relativePath),
-      );
-      state.pendingReindexes.set(teamName, [...kept, ...changes]);
-      yield* writePendingReindexes(config, state);
-    }),
-  );
 });
 
 function conflictId(team: string, relativePath: string): string {

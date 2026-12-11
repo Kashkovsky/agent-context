@@ -13,17 +13,27 @@ import {
   String as EffectString,
 } from 'effect';
 import {memoryRecordCallerContentHash} from '@threadnote/memory/content-hash';
+import {canonicalMemoryDocumentContent, parseMemoryDocument} from '@threadnote/memory/document';
 import type {CommandResult} from '@threadnote/platform/command';
 import {syncDirectoryBestEffort, syncWritableFile} from '@threadnote/platform/file/durability';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {cursorCloudMemoryRoot} from '../cursor/cloud.js';
 import {makeShareWriteLocks, type SharedMemoryServerMode, type ShareWriteLock} from '../effect/share/lock.js';
-import {listShareConflicts, recordPendingShareConflicts, showShareConflict} from '../share/conflicts.js';
-import {publishShareGitChange, SHARE_GIT_FSYNC_CONFIG, writeSharedWorktreeFile} from '../share/git.js';
+import {
+  publishShareGitChange,
+  SHARE_GIT_FSYNC_CONFIG,
+  ShareWorktreeFileFsync,
+  writeSharedWorktreeFile,
+} from '../share/git.js';
 import {applySharedWorktreeFilesToCanonicalStore} from '../share/sync.js';
 import type {ShareRuntime} from '../types.js';
 import {runCommand} from '../utils.js';
+import {
+  makeTeamMemoryConflictStore,
+  type TeamMemoryConflictSummary,
+  type TeamMemoryServerConflict,
+} from './conflicts.js';
 import type {TeamMemoryMetrics, TeamMemoryPushResult, TeamMemoryShareGauge} from './metrics.js';
 import {routeDurableWrite, shareProjects, type DurableWriteRouteInput} from './routing.js';
 import {
@@ -147,6 +157,10 @@ export interface TeamMemoryShareStatus {
   readonly oldestUnpushedAgeSeconds?: number;
   /** The class of the last push attempt. */
   readonly lastPushResult?: TeamMemoryPushResult;
+  /** When the backoff wait after a failed push ends, in epoch milliseconds. */
+  readonly retryAt?: number;
+  /** Memory files that a crash left uncommitted and that the operator must check; empty when Git status failed. */
+  readonly unresolvedFiles?: readonly string[];
 }
 
 /** One local commit that the remote does not have yet. Entries are compared by identity. */
@@ -155,13 +169,25 @@ interface PendingCommit {
 }
 
 /** A local version of a memory file that a rebase conflict replaced with the remote version. */
-export interface TeamMemoryShareConflict {
-  readonly id: string;
-  readonly uri: string;
-  readonly relativePath: string;
-  readonly reason: string;
-  readonly localContent?: string;
-  readonly sharedContent?: string;
+export type TeamMemoryShareConflict = TeamMemoryServerConflict;
+
+/** The bounded conflict listing of one share: the newest summaries and the total count. */
+export interface TeamMemoryShareConflictList {
+  readonly conflicts: readonly TeamMemoryConflictSummary[];
+  readonly total: number;
+}
+
+/** The most uncommitted worktree paths that a share status names. */
+const MAX_UNRESOLVED_FILES = 20;
+
+/**
+ * A request to bring the native store and the journal in line with Git, under the share lock. `conflicted` names
+ * the files that a rebase resolved to the remote version; the journal names the others.
+ */
+interface ReconcileRequest {
+  readonly conflicted: readonly string[];
+  readonly base?: string;
+  readonly localHead?: string;
 }
 
 interface Lane {
@@ -180,7 +206,13 @@ interface Lane {
   recovering: boolean;
   permanentFailure: 'git-unavailable' | 'permanent-error' | undefined;
   backoffMilliseconds: number;
+  /** When the backoff wait of a failed push ends, in epoch milliseconds; `undefined` outside a backoff. */
+  retryAt: number | undefined;
   authRetried: boolean;
+  /** A reconcile that has not finished; no write of the share is marked `pushed` until it does. */
+  reconcile: ReconcileRequest | undefined;
+  /** Memory files that a crash left uncommitted and that do not match the store; `undefined` when unchecked. */
+  unresolvedFiles: readonly string[] | undefined;
 }
 
 interface WriteCall {
@@ -190,7 +222,30 @@ interface WriteCall {
   committedWithoutRecord: boolean;
   /** The write committed content that Git did not have, for example after a crash before the commit. */
   recovered: boolean;
+  /** An unchanged write found that Git replaced the stored content; it gets a `memory-conflict`. */
+  conflict?: {readonly contentHash?: string; readonly sequence: number};
+  /** Files whose native store copy must follow Git after the share lock is released. */
+  refresh: string[];
+  /** The unchanged-write settle failed. */
+  settleFailed: boolean;
 }
+
+/**
+ * The journal digest of durable content: the SHA-256 of the canonical memory document content, so a store copy
+ * and a worktree copy of the same memory compare equal.
+ */
+export const teamMemoryContentDigest = (content: string) => sha256HexSync(canonicalMemoryDocumentContent(content));
+
+const sameContent = (left: string | undefined, right: string | undefined) =>
+  left === undefined || right === undefined
+    ? left === right
+    : canonicalMemoryDocumentContent(left) === canonicalMemoryDocumentContent(right);
+
+/** The shared write refuses to replace a worktree file that differs from the store copy. */
+const WORKTREE_DIVERGED_MESSAGE = 'Refusing to overwrite changed shared worktree file';
+
+/** Memory files that the writer owns in a share worktree: durable project memories. */
+const OWNED_MEMORY_PATH = /^durable\/projects\/(?:[^/.][^/]*\/)+[^/.][^/]*\.md$/u;
 
 const lines = (text: string) => EffectArray.filter(EffectString.split('\n')(EffectString.trim(text)), Boolean);
 
@@ -226,14 +281,12 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
     | FileSystem.FileSystem
     | Path.Path
     | ResourceStore
-    | Effect.Services<ReturnType<typeof recordPendingShareConflicts>>
     | Effect.Services<ReturnType<typeof applySharedWorktreeFilesToCanonicalStore>>
-    | Effect.Services<ReturnType<typeof listShareConflicts>>
-    | Effect.Services<ReturnType<typeof showShareConflict>>
     | Effect.Services<ReturnType<typeof writeSharedWorktreeFile>>
   >();
   const git = options.git ?? (yield* makeDefaultShareGitRunner());
   const journal: TeamMemoryWriteJournal = yield* makeTeamMemoryWriteJournal(options.runtime.agentContextHome);
+  const conflicts = yield* makeTeamMemoryConflictStore(options.runtime.agentContextHome);
   const backoff = options.backoff ?? DEFAULT_PUSH_BACKOFF;
   const limits = options.healthLimits ?? DEFAULT_SHARE_HEALTH_LIMITS;
   const batchWindow = options.batchWindowMilliseconds ?? DEFAULT_PUSH_BATCH_WINDOW_MILLISECONDS;
@@ -253,11 +306,14 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       lock: locks.forShare(share.id),
       pending: [],
       permanentFailure: undefined,
+      reconcile: undefined,
       recovering: false,
+      retryAt: undefined,
       retryNow: yield* Queue.sliding<void>(1),
       retrying: false,
       root: cursorCloudMemoryRoot(options.runtime.user, share.id),
       share: share.id,
+      unresolvedFiles: undefined,
       wake: yield* Queue.sliding<void>(1),
       worktree: share.worktree,
     });
@@ -270,6 +326,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         permanentFailure: lane.permanentFailure,
         recovering: lane.recovering,
         retrying: lane.retrying,
+        unresolvedFiles: lane.unresolvedFiles === undefined || lane.unresolvedFiles.length > 0,
       },
       now,
       limits,
@@ -277,113 +334,303 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
 
   const wake = (lane: Lane) => Effect.asVoid(Queue.offer(lane.wake, undefined));
 
-  /** Waits for the backoff, or less when the operator retries the share. */
+  /** Waits for the batch window or a backoff, or less when the operator retries the share. */
   const retryOrWait = (lane: Lane, milliseconds: number) =>
     Queue.take(lane.retryNow).pipe(Effect.timeoutOrElse({duration: milliseconds, orElse: () => Effect.void}));
-  const backoffWait = (lane: Lane) => retryOrWait(lane, lane.backoffMilliseconds);
+
+  /**
+   * The backoff wait after a failed push. An operator retry that came while no wait ran is dropped first: the retry
+   * already reset the backoff and woke the share, so it cannot end this later backoff early.
+   */
+  const backoffWait = (lane: Lane) =>
+    Effect.gen(function* () {
+      yield* Queue.clear(lane.retryNow);
+      lane.retryAt = (yield* Clock.currentTimeMillis) + lane.backoffMilliseconds;
+      yield* retryOrWait(lane, lane.backoffMilliseconds).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            lane.retryAt = undefined;
+          }),
+        ),
+      );
+    });
 
   const relativePathOf = (lane: Lane, uri: string) =>
     EffectString.startsWith(`${lane.root}/`)(uri) ? EffectString.slice(lane.root.length + 1)(uri) : undefined;
 
   const pendingCommit = Effect.map(Clock.currentTimeMillis, (at): PendingCommit => ({at}));
 
-  /**
-   * Commits memory files that a crash left uncommitted in the worktree: tracked files with changes and new memory
-   * files. The worktree copy is the stored content, because a write fills the native store and then the worktree.
-   */
-  const commitLeftoverFiles = (lane: Lane) =>
+  /** The native store copy of a memory, or `undefined` when the store has none. */
+  const readStored = (uri: string) =>
     Effect.gen(function* () {
-      const status = yield* git.run(lane.worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
-      if (status.exitCode !== 0) return;
-      // Porcelain v1 with -z: `XY path`, one entry per NUL. Renames and deletions are left to the operator.
-      const leftovers = EffectArray.flatMap(EffectString.split('\0')(status.stdout), (entry: string) => {
-        const code = EffectString.slice(0, 2)(entry);
-        const file = EffectString.slice(3)(entry);
-        return EffectString.endsWith('.md')(file) && (code === '??' || /^(?:[ MA]M|[MA] )$/u.test(code)) ? [file] : [];
-      });
-      for (const file of leftovers) {
-        const messages = yield* git.commit(lane.worktree, file, `cloud: recover ${file}`);
-        if (!EffectArray.some(messages, line => EffectString.includes('nothing to commit')(line)))
-          lane.pending.push(yield* pendingCommit);
-      }
-    });
+      const store = yield* ResourceStore;
+      return yield* store.read(storeLocation, uri);
+    }).pipe(
+      Effect.orElseSucceed(() => undefined),
+      Effect.provideContext(services),
+    );
 
-  /**
-   * Reads the branch and, on start, the commits that are ahead of the remote. A Git rebase that a crash left open is
-   * aborted, and memory files that a crash left uncommitted are committed. Commits left by a crash make the share
-   * `degraded` (recovering) until the pipeline pushes them; only then is it `healthy` again. An operator retry keeps
-   * the backlog, so a push in flight cannot lose its place.
-   */
-  const prepareLane = (lane: Lane, start: boolean) =>
-    lane.lock(
-      Effect.gen(function* () {
-        const readBranch = Effect.map(git.run(lane.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']), head =>
-          head.exitCode === 0 ? EffectString.trim(head.stdout) : '',
-        );
-        let branch = yield* readBranch;
-        if (branch === 'HEAD') {
-          yield* git.run(lane.worktree, ['rebase', '--abort']);
-          branch = yield* readBranch;
-        }
-        if (branch.length === 0 || branch === 'HEAD') {
-          lane.permanentFailure = 'git-unavailable';
-          return;
-        }
-        const reread = start || lane.branch === undefined;
-        lane.branch = branch;
-        lane.permanentFailure = undefined;
-        if (!reread) return;
-        const ahead = yield* git.run(lane.worktree, ['log', '--format=%ct', `origin/${branch}..HEAD`]);
-        const times = ahead.exitCode === 0 ? EffectArray.reverse(lines(ahead.stdout)) : [];
-        lane.pending = EffectArray.map(times, (seconds): PendingCommit => ({at: Number(seconds) * 1000}));
-        yield* commitLeftoverFiles(lane);
-        if (lane.pending.length > 0) {
-          lane.recovering = true;
-          yield* wake(lane);
-        } else
-          yield* journal
-            .markPushed(lane.share, journal.lastSequence(lane.share))
-            .pipe(Effect.mapError((): TeamMemoryRetryFailureCause => 'journal-unavailable'));
-      }),
+  /** The content of a file at a commit, or `undefined` when the commit has no such file. */
+  const showAt = (lane: Lane, revision: string, relativePath: string) =>
+    Effect.map(git.run(lane.worktree, ['show', `${revision}:${relativePath}`]), shown =>
+      shown.exitCode === 0 ? shown.stdout : undefined,
     );
 
   /**
-   * Records a share conflict for each memory file that a rebase resolved to the remote version, with the local
-   * version from the commit before the rebase, and then brings the native store and the recall index in line with
-   * Git. Server reads and the next update base then match Git, and `share conflicts` still shows the local version.
+   * Commits memory files that a crash left uncommitted in the worktree. Only owned memory paths count, and only a
+   * file that parses and matches the native store, which a write fills before the worktree, is committed. Any
+   * other change stays for the operator and makes the share `degraded` with `unresolved-files`. It runs on start and
+   * on each operator retry, so a commit that failed is tried again.
    */
-  const recordConflict = (lane: Lane, base: string, localHead: string, files: readonly string[]) =>
+  const commitLeftoverFiles = (lane: Lane) =>
+    Effect.gen(function* () {
+      lane.unresolvedFiles = undefined;
+      const status = yield* git.run(lane.worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+      if (status.exitCode !== 0) {
+        yield* Effect.logError(`Team memory share ${lane.share}: git status failed; uncommitted files are unchecked.`);
+        return;
+      }
+      const unresolved: string[] = [];
+      // Porcelain v1 with -z: `XY path`, one entry per NUL. Renames and deletions are left to the operator.
+      for (const entry of EffectString.split('\0')(status.stdout)) {
+        if (entry.length < 4) continue;
+        const code = EffectString.slice(0, 2)(entry);
+        const file = EffectString.slice(3)(entry);
+        if (!OWNED_MEMORY_PATH.test(file)) continue;
+        const uri = `${lane.root}/${file}`;
+        const content = yield* fs.readFileString(path.join(lane.worktree, file)).pipe(Effect.option);
+        const stored = yield* readStored(uri);
+        const provable =
+          (code === '??' || /^(?:[ MA]M|[MA] )$/u.test(code)) &&
+          Option.isSome(content) &&
+          parseMemoryDocument(uri, content.value) !== undefined &&
+          stored !== undefined &&
+          sameContent(stored, content.value);
+        const committed = provable
+          ? yield* git.commit(lane.worktree, file, `cloud: recover ${file}`).pipe(
+              Effect.map(messages => {
+                const made = !EffectArray.some(messages, line => EffectString.includes('nothing to commit')(line));
+                return {made};
+              }),
+              Effect.orElseSucceed(() => undefined),
+            )
+          : undefined;
+        if (committed === undefined) {
+          unresolved.push(file);
+          yield* Effect.logError(
+            `Team memory share ${lane.share}: uncommitted worktree file ${file} is left for the operator (${provable ? 'commit failed' : 'it does not parse or match the store'}).`,
+          );
+        } else if (committed.made) lane.pending.push(yield* pendingCommit);
+      }
+      lane.unresolvedFiles = unresolved.slice(0, MAX_UNRESOLVED_FILES);
+    });
+
+  /**
+   * Records that Git lost the local version of one file: first the conflict record with both versions, then the
+   * `conflict` journal mark of the unpushed writes of the file. A failure in between leaves the writes unpushed,
+   * and the next reconcile records them again; the conflict record is idempotent.
+   */
+  const recordLostVersion = (
+    lane: Lane,
+    relativePath: string,
+    localContent: string | undefined,
+    sharedContent: string | undefined,
+    base: string | undefined,
+  ) =>
     Effect.gen(function* () {
       const sequences = EffectArray.map(
-        EffectArray.filter(journal.unpushedWrites(lane.share), record =>
-          EffectArray.contains(files, record.path ?? ''),
-        ),
+        EffectArray.filter(journal.unpushedWrites(lane.share), record => record.path === relativePath),
         record => record.sequence,
       );
-      const changes = yield* Effect.forEach(files, relativePath =>
-        Effect.map(git.run(lane.worktree, ['show', `${localHead}:${relativePath}`]), local => ({
-          ...(local.exitCode === 0 && local.stdout.length > 0 ? {localContent: local.stdout} : {}),
-          path: path.join(lane.worktree, relativePath),
-          previousRevision: base,
+      const created = yield* conflicts.record(
+        {
+          reason: 'A newer change to this memory reached Git first; Git keeps that version.',
           relativePath,
-          status: 'modified' as const,
-        })),
+          sequences,
+          share: lane.share,
+          uri: `${lane.root}/${relativePath}`,
+          ...(localContent === undefined ? {} : {localContent}),
+          ...(sharedContent === undefined ? {} : {sharedContent}),
+          ...(base === undefined ? {} : {base}),
+        },
+        yield* Clock.currentTimeMillis,
       );
-      yield* recordPendingShareConflicts(options.runtime, lane.share, changes);
-      yield* options.metrics.shareRebaseConflict(lane.share);
-      const failed = yield* applySharedWorktreeFilesToCanonicalStore(options.runtime, lane.share, changes);
-      if (failed.length > 0)
-        yield* Effect.logError(
-          `Team memory share ${lane.share}: ${failed.length} conflicted memory files still hold the local version in the native store.`,
-        );
-      // Last, so a `conflict` status means that the local version is already recoverable.
+      if (created) yield* options.metrics.shareRebaseConflict(lane.share);
       yield* journal.markConflict(lane.share, sequences);
     });
 
   /**
+   * Brings the journal in line with Git under the share lock and returns the files whose native store copy must
+   * follow Git. A file needs that when the store holds a local version that Git lost: a file that the rebase
+   * resolved to the remote version, or the latest unpushed or conflicted write of a URI whose content the store
+   * still holds but HEAD does not. Such a loss is recorded first (see `recordLostVersion`), so the write can never
+   * become `pushed`. The store copy itself changes later, outside the lock (see `refreshStore`). This also finds a
+   * conflict that a crash after the rebase left unrecorded.
+   */
+  const reconcileInLock = (lane: Lane, request: ReconcileRequest) =>
+    Effect.gen(function* () {
+      const candidates = new Map<string, TeamMemoryWriteRecord | undefined>();
+      for (const record of [...journal.unpushedWrites(lane.share), ...journal.conflictWrites(lane.share)])
+        if (record.path !== undefined && journal.lastWriteForUri(record.uri) === record)
+          candidates.set(record.path, record);
+      for (const file of request.conflicted)
+        if (!candidates.has(file)) candidates.set(file, journal.lastWriteForUri(`${lane.root}/${file}`));
+      const refresh: string[] = [];
+      for (const [relativePath, record] of candidates) {
+        const explicit = EffectArray.contains(request.conflicted, relativePath);
+        const head = yield* showAt(lane, 'HEAD', relativePath);
+        if (!explicit && head !== undefined && record?.digest === teamMemoryContentDigest(head)) continue;
+        const stored = yield* readStored(`${lane.root}/${relativePath}`);
+        const local =
+          explicit && request.localHead !== undefined
+            ? ((yield* showAt(lane, request.localHead, relativePath)) ?? stored)
+            : stored;
+        // Nothing was lost; a store copy that differs holds newer content that Git does not have yet.
+        if (sameContent(local, head)) continue;
+        const lost = explicit || (stored !== undefined && record?.digest === teamMemoryContentDigest(stored));
+        if (!lost) continue;
+        yield* recordLostVersion(lane, relativePath, local, head, request.base);
+        if (!sameContent(stored, head)) refresh.push(relativePath);
+      }
+      return refresh;
+    });
+
+  /**
+   * Makes the native store copy and the recall index of files follow Git, as a share sync does. It runs outside the
+   * share lock and can be interrupted; a failure is logged, the conflict stays recorded, and the next reconcile
+   * tries again.
+   */
+  const refreshStore = (lane: Lane, relativePaths: readonly string[]) =>
+    relativePaths.length === 0
+      ? Effect.void
+      : Effect.gen(function* () {
+          const changes = yield* Effect.forEach(relativePaths, relativePath =>
+            Effect.map(fs.exists(path.join(lane.worktree, relativePath)), present => ({
+              path: path.join(lane.worktree, relativePath),
+              relativePath,
+              status: present ? ('modified' as const) : ('removed' as const),
+            })),
+          );
+          const failed = yield* applySharedWorktreeFilesToCanonicalStore(options.runtime, lane.share, changes);
+          if (failed.length > 0)
+            yield* Effect.logError(
+              `Team memory share ${lane.share}: ${failed.length} conflicted memory files still hold the local version in the native store.`,
+            );
+        }).pipe(
+          Effect.catchCause(cause =>
+            Cause.hasInterrupts(cause)
+              ? Effect.interrupt
+              : Effect.logError(`Team memory share ${lane.share}: the store refresh after a conflict failed.`, cause),
+          ),
+          Effect.provideContext(services),
+        );
+
+  /** Runs the outstanding reconcile of a lane: the journal under the lock, then the store outside it. */
+  const reconcileLane = (lane: Lane) =>
+    Effect.gen(function* () {
+      const refresh = yield* lane.lock(
+        Effect.gen(function* () {
+          const request = lane.reconcile;
+          if (request === undefined) return [];
+          const files = yield* reconcileInLock(lane, request);
+          lane.reconcile = undefined;
+          return files;
+        }),
+      );
+      yield* refreshStore(lane, refresh);
+    });
+
+  const requestReconcile = (lane: Lane, request: ReconcileRequest) => {
+    const previous = lane.reconcile;
+    lane.reconcile =
+      previous === undefined
+        ? request
+        : {...previous, ...request, conflicted: EffectArray.union(previous.conflicted, request.conflicted)};
+  };
+
+  /** The commit times of the local commits that the remote does not have, oldest first; `undefined` when unknown. */
+  const unpushedCommitTimes = (lane: Lane, branch: string) =>
+    Effect.gen(function* () {
+      const ahead = yield* git.run(lane.worktree, ['log', '--format=%ct', `origin/${branch}..HEAD`]);
+      if (ahead.exitCode === 0) return EffectArray.reverse(lines(ahead.stdout));
+      const remote = yield* git.run(lane.worktree, [
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        `refs/remotes/origin/${branch}`,
+      ]);
+      if (remote.exitCode === 0) return undefined;
+      // The remote branch does not exist yet: every local commit is unpushed.
+      const all = yield* git.run(lane.worktree, ['log', '--format=%ct', 'HEAD']);
+      return all.exitCode === 0 ? EffectArray.reverse(lines(all.stdout)) : undefined;
+    });
+
+  /**
+   * Reads the branch and, on start, the commits that are ahead of the remote. A Git rebase that a crash left open is
+   * aborted, memory files that a crash left uncommitted are committed when the store proves them, and the journal is
+   * reconciled with Git. Commits left by a crash make the share `degraded` (recovering) until the pipeline pushes
+   * them; only then is it `healthy` again. When the backlog cannot be read, one push of HEAD settles it, and no write
+   * is marked `pushed` before. An operator retry keeps the backlog, so a push in flight cannot lose its place.
+   */
+  const prepareLane = (lane: Lane, start: boolean) =>
+    Effect.gen(function* () {
+      const refresh = yield* lane.lock(
+        Effect.gen(function* () {
+          const readBranch = Effect.map(git.run(lane.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']), head =>
+            head.exitCode === 0 ? EffectString.trim(head.stdout) : '',
+          );
+          let branch = yield* readBranch;
+          if (branch === 'HEAD') {
+            yield* git.run(lane.worktree, ['rebase', '--abort']);
+            branch = yield* readBranch;
+          }
+          if (branch.length === 0 || branch === 'HEAD') {
+            lane.permanentFailure = 'git-unavailable';
+            return [];
+          }
+          const reread = start || lane.branch === undefined;
+          lane.branch = branch;
+          lane.permanentFailure = undefined;
+          if (reread) {
+            const times = yield* unpushedCommitTimes(lane, branch);
+            lane.pending =
+              times === undefined
+                ? [yield* pendingCommit]
+                : EffectArray.map(times, (seconds): PendingCommit => ({at: Number(seconds) * 1000}));
+          }
+          yield* commitLeftoverFiles(lane);
+          requestReconcile(lane, {conflicted: []});
+          // A failed reconcile stays requested: the pipeline tries again, and nothing is marked `pushed` before.
+          const files = yield* reconcileInLock(lane, lane.reconcile ?? {conflicted: []}).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                lane.reconcile = undefined;
+              }),
+            ),
+            Effect.catchCauseIf(
+              cause => !Cause.hasInterrupts(cause),
+              cause => Effect.as(Effect.logError(`Team memory share ${lane.share}: reconcile failed.`, cause), []),
+            ),
+          );
+          if (!reread) return files;
+          if (lane.pending.length > 0 || lane.reconcile !== undefined) {
+            lane.recovering = lane.pending.length > 0;
+            yield* wake(lane);
+          } else
+            yield* journal
+              .markPushed(lane.share, journal.lastSequence(lane.share))
+              .pipe(Effect.mapError((): TeamMemoryRetryFailureCause => 'journal-unavailable'));
+          return files;
+        }),
+      );
+      yield* refreshStore(lane, refresh);
+    });
+
+  /**
    * Fetches, then rebases the unpushed commits on the remote branch. The fetch runs outside the share lock, so
-   * writes to the share go on while it waits on the network; only the local rebase and its ref update hold the lock.
-   * A file that conflicts keeps the remote version (see `recordConflict`); the operations that changed it become
+   * writes to the share go on while it waits on the network; only the local rebase, its ref update and the conflict
+   * records hold the lock. A file that conflicts keeps the remote version: its loss is recorded before the lock is
+   * released (see `reconcileInLock`), and the store follows Git after it. The operations that changed it become
    * `conflict`, and the other commits still push. A failed fetch returns its failure class.
    */
   const rebase = (lane: Lane, branch: string) =>
@@ -394,7 +641,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         const failure = classifyPushFailure(`${fetched.stderr}\n${fetched.stdout}`);
         return failure === 'rejected' ? ('transient' as const) : failure;
       }
-      return yield* lane.lock(
+      const rebased = yield* lane.lock(
         Effect.gen(function* () {
           const localHead = EffectString.trim((yield* git.run(lane.worktree, ['rev-parse', 'HEAD'])).stdout);
           const base = EffectString.trim((yield* git.run(lane.worktree, ['merge-base', 'HEAD', upstream])).stdout);
@@ -415,18 +662,35 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
           }
           if (result.exitCode !== 0) {
             yield* git.run(lane.worktree, ['rebase', '--abort']);
-            return 'transient' as const;
+            return {outcome: 'transient' as const, refresh: []};
           }
+          // Before the backlog shrinks: if the conflict records fail, the request stays, and no write is marked
+          // `pushed` until a later reconcile records them.
+          if (conflicted.size > 0) requestReconcile(lane, {base, conflicted: [...conflicted], localHead});
           const ahead = Number(
             EffectString.trim((yield* git.run(lane.worktree, ['rev-list', '--count', `${upstream}..HEAD`])).stdout),
           );
           if (Number.isInteger(ahead) && ahead >= 0)
             lane.pending = lane.pending.slice(Math.max(0, lane.pending.length - ahead));
-          if (conflicted.size > 0) yield* recordConflict(lane, base, localHead, [...conflicted]);
-          return 'ok' as const;
+          if (lane.reconcile === undefined) return {outcome: 'ok' as const, refresh: []};
+          const refresh = yield* reconcileInLock(lane, lane.reconcile);
+          lane.reconcile = undefined;
+          return {outcome: 'ok' as const, refresh};
         }),
       );
+      yield* refreshStore(lane, rebased.refresh);
+      return rebased.outcome;
     });
+
+  /** The push reached Git; a journal failure here only delays `pushed` until the next push marks it. */
+  const markPushedLogged = (lane: Lane, through: number) =>
+    journal
+      .markPushed(lane.share, through)
+      .pipe(
+        Effect.catchCause(cause =>
+          Effect.logError(`Team memory share ${lane.share}: pushed mark not journaled.`, cause),
+        ),
+      );
 
   /** One push of everything committed so far. */
   const pushOnce = (lane: Lane, branch: string) =>
@@ -449,25 +713,43 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       lane.recovering = false;
       lane.authRetried = false;
       lane.backoffMilliseconds = backoff.initialMilliseconds;
-      // The push reached Git; a journal failure here only delays `pushed` until the next push marks it.
-      yield* journal
-        .markPushed(lane.share, target.through)
-        .pipe(
-          Effect.catchCause(cause =>
-            Effect.logError(`Team memory share ${lane.share}: pushed mark not journaled.`, cause),
-          ),
-        );
+      // A conflict that is not recorded yet must not become `pushed`; the reconcile records it first.
+      if (lane.reconcile === undefined) yield* markPushedLogged(lane, target.through);
       return 'ok' as const;
     }).pipe(
       // A Git runner that cannot even start is a transient failure, not a lost pipeline.
       Effect.orElseSucceed(() => 'transient' as const),
     );
 
-  /** Pushes until the backlog is empty or a permanent failure stops the share. */
+  const waitAfterFailure = (lane: Lane) =>
+    Effect.gen(function* () {
+      lane.retrying = true;
+      yield* backoffWait(lane);
+      lane.backoffMilliseconds = Math.min(lane.backoffMilliseconds * 2, backoff.maxMilliseconds);
+    });
+
+  /**
+   * Reconciles and pushes until the backlog is empty or a permanent failure stops the share. With an empty backlog,
+   * every write journaled so far is in Git, so a write journaled while the last push ran is marked `pushed` too.
+   */
   const drain = (lane: Lane) =>
     Effect.gen(function* () {
       let rebases = 0;
-      while (lane.pending.length > 0 && lane.permanentFailure === undefined) {
+      while ((lane.pending.length > 0 || lane.reconcile !== undefined) && lane.permanentFailure === undefined) {
+        if (lane.reconcile !== undefined) {
+          const reconciled = yield* reconcileLane(lane).pipe(
+            Effect.as(true),
+            Effect.catchCauseIf(
+              cause => !Cause.hasInterrupts(cause),
+              cause => Effect.as(Effect.logError(`Team memory share ${lane.share}: reconcile failed.`, cause), false),
+            ),
+          );
+          if (!reconciled) {
+            yield* waitAfterFailure(lane);
+            continue;
+          }
+          if (lane.pending.length === 0) break;
+        }
         const branch = lane.branch;
         if (branch === undefined) return;
         let outcome: TeamMemoryPushResult = yield* pushOnce(lane, branch);
@@ -496,9 +778,12 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         }
         if (outcome === 'auth') yield* options.metrics.shareTokenFailure(lane.share);
         else lane.authRetried = false;
-        lane.retrying = true;
-        yield* backoffWait(lane);
-        lane.backoffMilliseconds = Math.min(lane.backoffMilliseconds * 2, backoff.maxMilliseconds);
+        yield* waitAfterFailure(lane);
+      }
+      if (lane.pending.length === 0 && lane.permanentFailure === undefined && lane.reconcile === undefined) {
+        lane.retrying = false;
+        lane.recovering = false;
+        yield* markPushedLogged(lane, journal.lastSequence(lane.share));
       }
     });
 
@@ -525,7 +810,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
 
   /**
    * The journal record of content that Git has. A new commit gets a new record. Without a new commit, Git already
-   * had the content: the last record of the URI is reused when it names the same file content, so a retry returns
+   * had the content: the last record of the URI is reused when it names the same content, so a retry returns
    * the original sequence; otherwise, for example after a crash between the commit and the journal append, the
    * content gets a committed record now. It is marked pushed at once when the share has no unpushed commits.
    */
@@ -541,7 +826,8 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         share: lane.share,
         uri,
       });
-      if (!committed && lane.pending.length === 0) yield* journal.markPushed(lane.share, record.sequence);
+      if (!committed && lane.pending.length === 0 && lane.reconcile === undefined)
+        yield* journal.markPushed(lane.share, record.sequence);
       return record;
     });
 
@@ -561,7 +847,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         // Git fsyncs its objects (core.fsync); the memory file and its directory are fsynced here.
         yield* syncWritableFile(fs, absolute);
         yield* syncDirectoryBestEffort(fs, path.dirname(absolute));
-        const digest = sha256HexSync(yield* fs.readFileString(absolute));
+        const digest = teamMemoryContentDigest(yield* fs.readFileString(absolute));
         const record = yield* recordFor(lane, `${lane.root}/${relativePath}`, relativePath, digest, committed);
         call.record = record;
         call.committedWithoutRecord = false;
@@ -574,31 +860,74 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       }).pipe(Effect.provideContext(services));
 
   /**
-   * An unchanged write compares with the native store, which is written before Git. Under the share lock, this
-   * proves that Git has the stored content: it copies the stored file to the worktree when they differ and commits
-   * it, which commits nothing when Git already has it. The write then gets the record of that content.
+   * Settles an unchanged write in the same share lock section as its write decision. The native store is written
+   * before Git, so the stored content is what Git must have. When the worktree holds the same content, the commit
+   * proves it (it commits nothing when Git has it). When the worktree differs, one rule decides:
+   *
+   * - If the last journal record of the URI names the stored content, Git had it in a commit and a rebase or a
+   *   conflict replaced it. The stored content is never committed over that newer version: an unpushed write
+   *   becomes a recorded `conflict`, and the write gets a `memory-conflict` with the Git hash. The store follows Git
+   *   after the lock (see `refreshStore`).
+   * - Otherwise Git never had the stored content, for example after a crash between the store and the worktree
+   *   write. The stored content is written to the worktree and committed.
    */
   const settleUnchanged = (lane: Lane, call: WriteCall, memoryUri: string) =>
-    lane
-      .lock(
-        Effect.gen(function* () {
-          const relativePath = relativePathOf(lane, memoryUri);
-          if (relativePath === undefined) return;
-          const store = yield* ResourceStore;
-          const stored = yield* store.read(storeLocation, memoryUri);
-          const file = path.join(lane.worktree, relativePath);
-          const current = yield* fs.readFileString(file).pipe(Effect.orElseSucceed(() => undefined));
-          if (current !== stored) yield* writeSharedWorktreeFile(lane.worktree, relativePath, stored);
-          yield* commitInLane(lane, call, true)(lane.worktree, relativePath, `cloud: update ${relativePath}`);
-        }),
-      )
-      .pipe(Effect.provideContext(services));
+    Effect.gen(function* () {
+      const relativePath = relativePathOf(lane, memoryUri);
+      if (relativePath === undefined) return;
+      const store = yield* ResourceStore;
+      const stored = yield* store.read(storeLocation, memoryUri);
+      const file = path.join(lane.worktree, relativePath);
+      const current = yield* fs.readFileString(file).pipe(Effect.orElseSucceed(() => undefined));
+      if (!sameContent(current, stored)) {
+        const last = journal.lastWriteForUri(memoryUri);
+        if (last?.committed === true && last.digest === teamMemoryContentDigest(stored)) {
+          if (!journal.isPushed(last)) yield* recordLostVersion(lane, relativePath, stored, current, undefined);
+          const record = current === undefined ? undefined : parseMemoryDocument(memoryUri, current);
+          call.conflict = {
+            sequence: last.sequence,
+            ...(record === undefined ? {} : {contentHash: memoryRecordCallerContentHash(record)}),
+          };
+          call.refresh.push(relativePath);
+          return;
+        }
+        yield* writeSharedWorktreeFile(lane.worktree, relativePath, stored);
+      }
+      yield* commitInLane(lane, call, true)(lane.worktree, relativePath, `cloud: update ${relativePath}`);
+    }).pipe(Effect.provideService(ShareWorktreeFileFsync, true), Effect.provideContext(services));
+
+  /** The unchanged result of a write, as the shared write returns it inside the share lock. */
+  const unchangedUri = (result: unknown) => {
+    if (!Predicate.isObject(result) || result.isError === true) return undefined;
+    const structured = result.structuredContent;
+    return Predicate.isObject(structured) && structured.unchanged === true && typeof structured.memoryUri === 'string'
+      ? structured.memoryUri
+      : undefined;
+  };
 
   const modeFor = (lane: Lane, call: WriteCall): SharedMemoryServerMode => ({
     commit: commitInLane(lane, call),
     impliedExpectedHash: (expected, existing) =>
       expected ?? (existing === undefined ? undefined : memoryRecordCallerContentHash(existing)),
-    lock: lane.lock,
+    // An unchanged write settles before the share lock is released, so no other write can come between.
+    lock: criticalSection =>
+      lane.lock(
+        Effect.tap(criticalSection, result => {
+          const memoryUri = unchangedUri(result);
+          return memoryUri === undefined || call.record !== undefined
+            ? Effect.void
+            : settleUnchanged(lane, call, memoryUri).pipe(
+                Effect.catchCause(cause =>
+                  Effect.andThen(
+                    Effect.sync(() => {
+                      call.settleFailed = true;
+                    }),
+                    Effect.logError(`Team memory share ${lane.share}: unchanged write not settled.`, cause),
+                  ),
+                ),
+              );
+        }),
+      ),
   });
 
   const shareStuck = (lane: Lane, health: ShareHealth) =>
@@ -608,13 +937,28 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       {share: lane.share, shareHealth: 'stuck', ...(health.reason === undefined ? {} : {reason: health.reason})},
     );
 
-  const receiptFields = (lane: Lane, record: TeamMemoryWriteRecord, now: number) => ({
-    operationId: teamMemoryOperationId(record.sequence),
-    pushState: journal.isPushed(record) ? ('pushed' as const) : ('pending' as const),
-    sequence: record.sequence,
-    share: lane.share,
-    shareHealth: healthOf(lane, now).state,
-  });
+  const receiptFields = (lane: Lane, record: TeamMemoryWriteRecord, now: number) => {
+    const operation = journal.operation(record.sequence);
+    return {
+      operationId: teamMemoryOperationId(record.sequence),
+      pushState:
+        operation?._tag === 'known' && operation.conflict
+          ? ('conflict' as const)
+          : journal.isPushed(record)
+            ? ('pushed' as const)
+            : ('pending' as const),
+      sequence: record.sequence,
+      share: lane.share,
+      shareHealth: healthOf(lane, now).state,
+    };
+  };
+
+  const worktreeDiverged = (lane: Lane) =>
+    teamMemoryWriteFailure(
+      'worktree-diverged',
+      `The server store and Git disagree on this memory in share ${lane.share}, for example after a crash between the two writes. Read the memory and write its current content again without a change: the server then commits the stored version or reports a memory-conflict with the Git hash. Then send your update with the new contentHash.`,
+      {share: lane.share},
+    );
 
   const journalUnavailable = teamMemoryWriteFailure(
     'journal-unavailable',
@@ -627,6 +971,11 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       const memoryUri = typeof structured.memoryUri === 'string' ? structured.memoryUri : undefined;
       if (result.isError === true) {
         if (call.committedWithoutRecord) return journalUnavailable;
+        if (
+          structured.failureCode === undefined &&
+          EffectString.includes(WORKTREE_DIVERGED_MESSAGE)(JSON.stringify(result.content))
+        )
+          return worktreeDiverged(lane);
         if (structured.failureCode !== 'memory-conflict') return withFailureCode(result, 'write-rejected');
         yield* options.metrics.memoryConflict;
         const last = memoryUri === undefined ? undefined : journal.lastWriteForUri(memoryUri);
@@ -635,8 +984,20 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
           structuredContent: {...structured, share: lane.share, ...(last ? {sequence: last.sequence} : {})},
         } satisfies CallToolResult;
       }
-      if (call.record === undefined && structured.unchanged === true && memoryUri !== undefined)
-        yield* settleUnchanged(lane, call, memoryUri);
+      if (call.conflict !== undefined) {
+        yield* options.metrics.memoryConflict;
+        return teamMemoryWriteFailure(
+          'memory-conflict',
+          `memory-conflict: ${memoryUri ?? 'the memory'} changed in Git after this content was written (current contentHash ${call.conflict.contentHash ?? 'none'}). Git keeps that version; the operator can recover yours from the share conflicts. Read the memory, merge, and write again with its contentHash.`,
+          {
+            share: lane.share,
+            sequence: call.conflict.sequence,
+            ...(memoryUri === undefined ? {} : {memoryUri}),
+            ...(call.conflict.contentHash === undefined ? {} : {contentHash: call.conflict.contentHash}),
+          },
+        );
+      }
+      if (call.settleFailed) return yield* Effect.fail('settle-failed' as const);
       const record = call.record;
       if (call.record !== undefined && call.update && expectedContentHash === undefined)
         yield* options.metrics.updateWithoutHash;
@@ -679,8 +1040,16 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         return teamMemoryWriteFailure('share-not-allowed', `Share ${share} is not served by this writer.`);
       const health = healthOf(lane, yield* Clock.currentTimeMillis);
       if (health.state === 'stuck') return shareStuck(lane, health);
-      const call: WriteCall = {committedWithoutRecord: false, recovered: false, update: false};
-      const result = yield* run(modeFor(lane, call));
+      const call: WriteCall = {
+        committedWithoutRecord: false,
+        recovered: false,
+        refresh: [],
+        settleFailed: false,
+        update: false,
+      };
+      const result = yield* run(modeFor(lane, call)).pipe(Effect.provideService(ShareWorktreeFileFsync, true));
+      // After the share lock: the store copy of a file that Git replaced follows Git.
+      yield* refreshStore(lane, call.refresh);
       return yield* receipt(lane, call, expectedContentHash, result);
     });
 
@@ -808,6 +1177,10 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
         ...(health.reason === undefined ? {} : {reason: health.reason}),
         ...(oldest === undefined ? {} : {oldestUnpushedAgeSeconds: Math.max(0, Math.floor((now - oldest) / 1000))}),
         ...(lane.lastPush === undefined ? {} : {lastPushResult: lane.lastPush}),
+        ...(lane.retryAt === undefined ? {} : {retryAt: lane.retryAt}),
+        ...(lane.unresolvedFiles === undefined || lane.unresolvedFiles.length > 0
+          ? {unresolvedFiles: lane.unresolvedFiles ?? []}
+          : {}),
       };
     });
   });
@@ -851,32 +1224,20 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
     }).pipe(Effect.provideContext(services));
 
   /**
-   * The share conflicts of one share with both versions, for the loopback admin route. The writer holds the
-   * data-home lock for its lifetime, so `threadnote share conflicts` cannot run while it serves.
+   * The newest conflicts of one share, as summaries without content, for the loopback admin route. It reads the
+   * server conflict records and takes no share lock. `undefined` when the writer does not serve the share.
    */
-  const shareConflicts = (share: string) =>
+  const shareConflicts = (share: string, limit?: number) =>
+    Effect.sync((): TeamMemoryShareConflictList | undefined =>
+      lanes.has(share) ? conflicts.list(share, limit) : undefined,
+    );
+
+  /** One conflict of a share with the local and the Git version, or `undefined`. */
+  const shareConflict = (share: string, id: string) =>
     Effect.gen(function* () {
-      const lane = lanes.get(share);
-      if (lane === undefined) return undefined;
-      return yield* lane.lock(
-        Effect.gen(function* () {
-          const summaries = yield* listShareConflicts(options.runtime, {team: share});
-          return yield* Effect.forEach(summaries, summary =>
-            Effect.map(
-              showShareConflict(options.runtime, summary.id, {team: share}),
-              (detail): TeamMemoryShareConflict => ({
-                id: detail.id,
-                reason: detail.reason,
-                relativePath: detail.relativePath,
-                uri: detail.uri,
-                ...(detail.localContent === undefined ? {} : {localContent: detail.localContent}),
-                ...(detail.sharedContent === undefined ? {} : {sharedContent: detail.sharedContent}),
-              }),
-            ),
-          );
-        }),
-      );
-    }).pipe(Effect.provideContext(services));
+      if (!lanes.has(share)) return undefined;
+      return yield* conflicts.get(share, id);
+    });
 
   for (const lane of lanes.values()) {
     yield* prepareLane(lane, true).pipe(
@@ -897,11 +1258,14 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
     journalHandoff,
     /**
      * The write lock of a share, for other share work such as the P4 refresh queue. It is the lock that durable
-     * writes, the rebase and the push snapshot take; `undefined` when the writer does not serve the share.
+     * writes, the rebase and the push snapshot take; `undefined` when the writer does not serve the share. It is not
+     * reentrant, and its critical section is not interruptible: never take it again inside a section, and keep
+     * network waits out of it.
      */
     lockFor: (share: string): ShareWriteLock | undefined => lanes.get(share)?.lock,
     retryShare,
     route,
+    shareConflict,
     shareConflicts,
     shareGauges: Effect.map(shareStatuses, statuses =>
       EffectArray.map(statuses, (status): TeamMemoryShareGauge => ({

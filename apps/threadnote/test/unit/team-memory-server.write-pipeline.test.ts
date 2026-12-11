@@ -119,12 +119,23 @@ const until = <E, R>(what: string, check: Effect.Effect<boolean, E, R>) =>
     return yield* Effect.die(new Error(`Timed out waiting for ${what}`));
   });
 
-/** True while a fiber sleeps on the test clock, for example in a push backoff. */
-const sleeping = TestClock.testClockWith(clock =>
-  Effect.sync(
-    () => Predicate.hasProperty(clock, 'sleeps') && EffectArray.isArray(clock.sleeps) && clock.sleeps.length > 0,
-  ),
-);
+/** True while a share waits in a push backoff, from the public share status. */
+const backingOff = (writer: Effect.Success<ReturnType<typeof makeTeamMemoryWriter>>) =>
+  Effect.map(writer.shareStatuses, statuses => EffectArray.some(statuses, status => status.retryAt !== undefined));
+
+/** Waits until a share is in a push backoff and the condition holds, then lets its wait start on the test clock. */
+const untilBackoff = (
+  what: string,
+  writer: Effect.Success<ReturnType<typeof makeTeamMemoryWriter>>,
+  condition: () => boolean,
+) =>
+  Effect.andThen(
+    until(
+      what,
+      Effect.map(backingOff(writer), waiting => waiting && condition()),
+    ),
+    TestClock.withLive(Effect.sleep('5 millis')),
+  );
 
 const stateOf = (writer: Effect.Success<ReturnType<typeof makeTeamMemoryWriter>>, operationId: string) =>
   Effect.map(writer.writeStatus(operationId), result => (result === undefined ? undefined : structured(result).state));
@@ -281,10 +292,7 @@ describe('push retry by class', () => {
       const receipt = yield* write(writer, worktrees, 'docs', 'cache');
       const operationId = String(structured(receipt).operationId);
       const backoffAfter = (count: number) =>
-        until(
-          `backoff after push ${count}`,
-          Effect.map(sleeping, waiting => waiting && attempts.length === count),
-        );
+        untilBackoff(`backoff after push ${count}`, writer, () => attempts.length === count);
       yield* backoffAfter(1);
       expect(yield* status(operationId)).toBe('pending');
       expect((yield* writer.shareStatuses)[0]).toMatchObject({share: 'docs', state: 'degraded'});
@@ -324,10 +332,7 @@ describe('push retry by class', () => {
       );
       expect(git.pushes()).toBe(2);
       yield* write(writer, worktrees, 'docs', 'second');
-      yield* until(
-        'the backoff after two 401 answers',
-        Effect.map(sleeping, waiting => waiting && git.pushes() === 4),
-      );
+      yield* untilBackoff('the backoff after two 401 answers', writer, () => git.pushes() === 4);
       yield* TestClock.adjust(2000);
       yield* until(
         'the push after the backoff',
@@ -381,7 +386,7 @@ describe('push retry by class', () => {
         state: 'stuck',
       });
       yield* TestClock.adjust(60 * 60 * 1000);
-      expect(yield* sleeping).toBe(false);
+      expect(yield* backingOff(writer)).toBe(false);
       expect(git.pushes()).toBe(1);
       expect(yield* writer.writeStatus(String(structured(receipt).operationId))).toMatchObject({
         structuredContent: {state: 'stuck'},
@@ -454,6 +459,44 @@ describe('push retry by class', () => {
       const reloaded = yield* makeTeamMemoryWriteJournal(home);
       expect(reloaded.retainedRecords()).toBe(1);
       expect(reloaded.lastSequence()).toBe(5);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('a backlog that Git cannot list never marks journaled writes pushed', () =>
+    Effect.gen(function* () {
+      const {home, worktrees} = yield* makeHome();
+      const before = yield* makeTeamMemoryWriteJournal(home);
+      for (const share of SHARES)
+        yield* before.append({
+          committed: true,
+          digest: 'digest',
+          kind: 'durable',
+          path: 'durable/projects/demo/cache.md',
+          share,
+          uri: `${rootOf(share)}/durable/projects/demo/cache.md`,
+        });
+      // docs: the remote branch is missing, so both local commits are unpushed. mobile: the ref exists, but the
+      // backlog query fails, so one push of HEAD must settle it.
+      const git = makeScriptedShareGit(
+        () => never,
+        call => {
+          if (call.args[0] === 'log' && call.args[2] === 'HEAD') return Effect.succeed(gitResult('2\n1\n'));
+          if (call.args[0] === 'log') return fails('fatal: bad revision');
+          if (call.args[0] === 'rev-parse' && call.args[1] === '--verify')
+            return EffectString.endsWith('docs')(call.worktree) ? fails('') : ok;
+          return undefined;
+        },
+      );
+      const writer = yield* makeTeamMemoryWriter({
+        batchWindowMilliseconds: 0,
+        git: git.runner,
+        metrics: makeTeamMemoryMetrics(),
+        runtime: runtimeFor(home),
+        shares: EffectArray.map(SHARES, id => ({id, worktree: worktrees[id]})),
+      });
+      expect(EffectArray.map(yield* writer.shareStatuses, status => status.unpushedCommits)).toEqual([2, 1]);
+      expect(yield* stateOf(writer, 'tm-1')).toBe('pending');
+      expect(yield* stateOf(writer, 'tm-2')).toBe('pending');
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

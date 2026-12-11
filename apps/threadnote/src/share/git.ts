@@ -1,5 +1,6 @@
 import {Array as EffectArray} from 'effect';
-import {Console, Effect, FileSystem, Option, Path} from 'effect';
+import {Console, Context, Effect, FileSystem, Option, Path} from 'effect';
+import {syncDirectoryBestEffort, syncWritableFile} from '@threadnote/platform/file/durability';
 
 import {CommandExecutor} from '@threadnote/platform/command';
 
@@ -467,6 +468,14 @@ export const publishShareGitChangeVerified = Effect.fn('share.publishShareGitCha
   return {...receipt, remoteCommit: published.remoteCommit, verified: true} satisfies ShareGitPublicationReceipt;
 });
 
+/**
+ * True in the team memory writer: a shared worktree file is fsynced before its rename, and its directory after, so
+ * the file that Git commits after a crash is never empty or torn. Laptop writes keep the default.
+ */
+export const ShareWorktreeFileFsync = Context.Reference<boolean>('threadnote/ShareWorktreeFileFsync', {
+  defaultValue: () => false,
+});
+
 export const writeSharedWorktreeFile = Effect.fn('share.writeSharedWorktreeFile')(function* (
   worktree: string,
   relativePath: string,
@@ -512,10 +521,13 @@ export const writeSharedWorktreeFile = Effect.fn('share.writeSharedWorktreeFile'
     });
   }
   const temporaryPath = `${targetPath}.${system.processId}.tmp`;
+  const fsync = yield* ShareWorktreeFileFsync;
   yield* fs.writeFileString(temporaryPath, content, {mode: 0o600});
-  yield* fs
-    .rename(temporaryPath, targetPath)
-    .pipe(Effect.ensuring(fs.remove(temporaryPath, {force: true}).pipe(Effect.ignore)));
+  yield* (fsync ? syncWritableFile(fs, temporaryPath) : Effect.void).pipe(
+    Effect.andThen(fs.rename(temporaryPath, targetPath)),
+    Effect.ensuring(fs.remove(temporaryPath, {force: true}).pipe(Effect.ignore)),
+  );
+  if (fsync) yield* syncDirectoryBestEffort(fs, path.dirname(targetPath));
   return targetPath;
 });
 
