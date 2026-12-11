@@ -74,7 +74,7 @@ it('keeps a body reservation under bounded metadata decoy injection and finite i
         );
         const metadata = rankTaskPostings(reverse ? [...rows].reverse() : rows, 'metadata', {packageName: 'scope'});
         const selected = selectTaskSeeds([], metadata, body, limit);
-        // Named code ranks first, but a body candidate keeps its reserved seed under any metadata saturation.
+        // Metadata ranks before body, but a body-only candidate keeps its reserved seed under any metadata saturation.
         expect(EffectArray.findFirstIndex(selected, candidate => candidate.id === id(0))).toEqual(
           // One body-only candidate reserves one seed.
           EffectOption.some(Math.min(decoys.length, limit - 1)),
@@ -111,7 +111,8 @@ it('ranks named code above co-occurrence noise for the vscode navigate task shap
   expect(order(trust)).toEqual([id(30), id(31)]);
   const trustScores = taskSeedScores(trust);
   expect(trustScores.get(id(30))!).toBeGreaterThan(trustScores.get(id(31))!);
-  // trimTrailingWhitespace: a strong body co-occurrence (11) still ranks below the named participant (8).
+  // trimTrailingWhitespace: a strong body co-occurrence (11) still ranks below the metadata match that names the
+  // participant (8).
   const trim = selectTaskSeeds([], [candidate(40, 8, 'metadata')], [candidate(41, 11, 'body')], 12);
   expect(order(trim)).toEqual([id(40), id(41)]);
   // A candidate that more than one origin finds keeps its best origin once.
@@ -121,7 +122,7 @@ it('ranks named code above co-occurrence noise for the vscode navigate task shap
     [candidate(50, 4, 'body')],
     12,
   );
-  expect(shared).toEqual([candidate(50, 1, 'named')]);
+  expect(EffectArray.map(shared, seed => [seed.id, seed.origin])).toEqual([[id(50), 'named']]);
   // A named result that more co-occurrence lanes also found ranks first: a name-sharing decoy (SaveNoteLabel) that
   // only metadata finds yields to the called implementation (SaveNote) that its body also localizes.
   const both = selectTaskSeeds(

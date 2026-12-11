@@ -1,7 +1,7 @@
 import {parseLexicalViewBinding, lexicalViewBindingMatches, isLexicalV2Snapshot} from '../store/lexical_projection.js';
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
-import {Clock, Effect} from 'effect';
+import {Clock, Effect, Order} from 'effect';
 import * as SqlClient from 'effect/sql/SqlClient';
 import {readDeadlineRemaining, withinReadDeadline, type ReadDeadline} from '@threadnote/platform/read_deadline';
 import {BODY_DISCOVERY_PREFIX, discoveryTerms} from '../languages/body_discovery.js';
@@ -301,10 +301,10 @@ export function selectTaskSeeds(
   const metadataIds = new Set(EffectArray.map(metadata, candidate => candidate.id));
   const bodyOnly = EffectArray.filter(body, candidate => !namedIds.has(candidate.id) && !metadataIds.has(candidate.id));
   const namedCap = limit - Math.min(bodyOnly.length, Math.ceil(limit / 4));
-  // As in brief fusion, a named result that more co-occurrence lanes also found ranks first; ties keep named order.
   const bodyIds = new Set(EffectArray.map(body, candidate => candidate.id));
   const lanes = (candidate: TaskCandidate) => Number(metadataIds.has(candidate.id)) + Number(bodyIds.has(candidate.id));
-  const namedFirst = [...named].sort((left, right) => lanes(right) - lanes(left));
+  // A stable sort keeps named order between equal lane counts.
+  const namedFirst = EffectArray.sort(named, Order.mapInput(Order.flip(Order.Number), lanes));
   for (const candidate of [...namedFirst, ...metadata]) add(candidate, namedCap);
   for (const candidate of [...body, ...metadata]) add(candidate, limit);
   return [...selected.values()];
