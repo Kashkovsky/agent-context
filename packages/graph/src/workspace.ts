@@ -1,6 +1,7 @@
 import {Array as EffectArray} from 'effect';
 import {Effect, Option} from 'effect';
 import {sha256HexSync} from '@threadnote/platform/sha256';
+import {parseTypeScriptPathLookupKey} from './typescript_lookup_key.js';
 import type {CodeGraphFileFacts, CodeGraphInventoryFile, CodeGraphReference, CodeGraphSymbol} from './types.js';
 import type {
   CodeGraphBuildWorkspace,
@@ -902,13 +903,12 @@ function attributeReference(
 }
 
 function typeScriptLookupPath(key: string): string | undefined {
-  const match =
-    /^typescript:(?:module:([^:]+)|path:([^:]+):(?:name|qualified|namespace-relative):[^:]+(?::(?:arity:\d+|implementation|merge-canonical))?)$/u.exec(
-      key,
-    );
-  if (!match) return undefined;
+  const parsed = parseTypeScriptPathLookupKey(key);
+  if (parsed !== undefined) return parsed.scope === undefined ? parsed.path : undefined;
+  const module = /^typescript:module:([^:]+)$/u.exec(key);
+  if (!module) return undefined;
   try {
-    return decodeURIComponent(match[1] ?? match[2]);
+    return decodeURIComponent(module[1]);
   } catch {
     return undefined;
   }
