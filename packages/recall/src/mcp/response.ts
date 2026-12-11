@@ -95,6 +95,8 @@ export interface RecallMcpStructuredContent {
     readonly budgetLimited?: true;
     readonly explain: boolean;
     readonly explainDetails?: 'included' | 'omitted-response-budget';
+    /** The nodeLimit at which ranking details fit the same budget, when they were omitted. */
+    readonly explainRetryNodeLimit?: number;
     readonly omittedResults: number;
     readonly returnedResults: number;
     readonly retryBudgetTokens?: number;
@@ -193,35 +195,48 @@ export function projectRecallMcpResponse(
     | undefined;
   let minimumBytes = Number.POSITIVE_INFINITY;
 
-  for (let count = 0; count <= logical.results.length; count += 1) {
-    const selectedUris = new Set(EffectArray.map(logical.results.slice(0, count), result => result.uri));
-    const receiptLimits = logical.memoryConnections
-      ? memoryConnectionReceiptLimits(logical.memoryConnections, selectedUris)
-      : [undefined];
-    for (const includeExplainDetails of explain ? [false, true] : [false]) {
-      for (const limits of receiptLimits) {
-        const structuredContent = renderStructuredContent(
-          logical,
-          hasLogicalActionableConnection,
-          warnings,
-          count,
-          budgetTokens,
-          explain,
-          includeExplainDetails,
-          limits,
-        );
-        for (const details of recallMcpDetailVariants(structuredContent, notices)) {
-          const text = renderRecallMcpTextForFormat(details.structuredContent, details.notices, responseFormat);
-          const measurement = measureRecallMcpResponse(details.structuredContent, text, responseFormat);
-          minimumBytes = Math.min(minimumBytes, measurement.totalBytes);
-          if (measurement.totalBytes <= projectionMaximumBytes) {
-            selected = {...details, measurement};
-            break;
+  const project = (detailModes: readonly boolean[], explainRetryNodeLimit: number | undefined) => {
+    for (let count = 0; count <= logical.results.length; count += 1) {
+      const selectedUris = new Set(EffectArray.map(logical.results.slice(0, count), result => result.uri));
+      const receiptLimits = logical.memoryConnections
+        ? memoryConnectionReceiptLimits(logical.memoryConnections, selectedUris)
+        : [undefined];
+      for (const includeExplainDetails of detailModes) {
+        for (const limits of receiptLimits) {
+          const structuredContent = renderStructuredContent(
+            logical,
+            hasLogicalActionableConnection,
+            warnings,
+            count,
+            budgetTokens,
+            explain,
+            includeExplainDetails,
+            limits,
+            explainRetryNodeLimit,
+          );
+          for (const details of recallMcpDetailVariants(structuredContent, notices)) {
+            const text = renderRecallMcpTextForFormat(details.structuredContent, details.notices, responseFormat);
+            const measurement = measureRecallMcpResponse(details.structuredContent, text, responseFormat);
+            minimumBytes = Math.min(minimumBytes, measurement.totalBytes);
+            if (measurement.totalBytes <= projectionMaximumBytes) {
+              selected = {...details, measurement};
+              break;
+            }
           }
         }
       }
     }
+  };
+  // More results keep priority over ranking details. When the details do not fit, the response names the
+  // nodeLimit at which they do, so an explain request at the maximum budget still has a way to get them.
+  let explainRetryNodeLimit: number | undefined;
+  if (explain) {
+    project([true], undefined);
+    const detailedCount = selected?.structuredContent.results.length ?? 0;
+    if (detailedCount > 0 && detailedCount < logical.results.length) explainRetryNodeLimit = detailedCount;
+    selected = undefined;
   }
+  project(explain ? [false, true] : [false], explainRetryNodeLimit);
   if (selected === undefined) throw AgentResponseBudgetTooSmallError.of(projectionMaximumBytes, minimumBytes);
   return {
     maximumBytes,
@@ -360,7 +375,11 @@ export function renderRecallMcpAgentText(
     }.`,
   );
   if (response.output.explainDetails === 'omitted-response-budget') {
-    lines.push('Ranking details were omitted by the response budget.');
+    lines.push(
+      response.output.explainRetryNodeLimit === undefined
+        ? 'Ranking details were omitted by the response budget. Narrow the recall inputs and retry with explain=true.'
+        : `Ranking details were omitted by the response budget. Retry recall_context with nodeLimit=${response.output.explainRetryNodeLimit} and explain=true to include them.`,
+    );
   }
   for (const [index, result] of response.results.entries()) {
     const rank = index + 1;
@@ -482,6 +501,7 @@ function renderStructuredContent(
   explainRequested: boolean,
   includeExplainDetails: boolean,
   receiptLimits: MemoryConnectionReceiptLimits | undefined,
+  explainRetryNodeLimit?: number,
 ): RecallMcpStructuredContent {
   const selected = logical.results.slice(0, count);
   const results = EffectArray.map(selected, hit => renderResult(hit, includeExplainDetails));
@@ -520,6 +540,9 @@ function renderStructuredContent(
         : {}),
       explain: explainRequested,
       ...(explainRequested ? {explainDetails: includeExplainDetails ? 'included' : 'omitted-response-budget'} : {}),
+      ...(explainRequested && !includeExplainDetails && explainRetryNodeLimit !== undefined
+        ? {explainRetryNodeLimit}
+        : {}),
       omittedResults,
       returnedResults: results.length,
       totalResults: logical.results.length,
