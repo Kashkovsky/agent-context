@@ -1,144 +1,232 @@
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Duration, Effect, FileSystem, Path, String as EffectString} from 'effect';
+import {Array as EffectArray, Duration, Effect, FileSystem, Option, Path, Queue, String as EffectString} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
-import {CHANGE_FEED_PREFIX} from '@threadnote/threadnote/team_memory_server/change_feed';
-import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
+import {CHANGE_FEED_PREFIX, changeFeedKey} from '@threadnote/threadnote/team_memory_server/change_feed';
 import {
   makeLocalDirectoryObjectStore,
   type TeamMemoryObjectStore,
 } from '@threadnote/threadnote/team_memory_server/object_store';
-import {startTeamMemoryWriterRole} from '@threadnote/threadnote/team_memory_server/recovery';
 import {
+  collectTeamMemorySnapshotParts,
+  decodeSnapshotArchive,
   decodeSnapshotManifest,
+  makeTeamMemorySnapshots,
   SNAPSHOT_PART_PREFIX,
   SNAPSHOT_PREFIX,
+  type TeamMemoryFeedUpload,
+  type TeamMemorySnapshotPart,
+  type TeamMemorySnapshotsOptions,
 } from '@threadnote/threadnote/team_memory_server/snapshots';
 import {provideTestLayer} from '../helpers/effect-layer.js';
-import {fakeSharedWrite, gitResult, makeScriptedShareGit, untilTrue} from '../helpers/team-memory-server.js';
+import {untilTrue} from '../helpers/team-memory-server.js';
 
-const USER = 'snapshot-user';
-const ROOT = `threadnote://user/${USER}/memories/shared/docs`;
+const encode = (text: string) => new TextEncoder().encode(text);
 
-/** A local object store that records the key of each put. */
-const countingStore = (store: TeamMemoryObjectStore) => {
-  const puts: string[] = [];
-  const counted: TeamMemoryObjectStore = {
-    ...store,
+/**
+ * The snapshot publisher over a local object store, with a stub feed and stub parts: `feed.sequence` is what a flush
+ * returns, `parts` is what a snapshot collects, and `report` sends an upload pass of the feed. With `flushUploads`,
+ * each flush uploads one more record and reports its pass before it returns, as the feed does.
+ */
+const makeStubSnapshots = Effect.fnUntraced(function* (
+  overrides: Partial<Omit<TeamMemorySnapshotsOptions, 'flush' | 'objectStore' | 'uploads'>> = {},
+  flushUploads = false,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-snapshots-'});
+  const local = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
+  const partPuts: string[] = [];
+  const objectStore: TeamMemoryObjectStore = {
+    ...local,
     put: (key, bytes) =>
       Effect.tap(
-        store.put(key, bytes),
+        local.put(key, bytes),
         Effect.sync(() => {
-          puts.push(key);
+          if (EffectString.startsWith(SNAPSHOT_PART_PREFIX)(key)) partPuts.push(key);
         }),
       ),
   };
-  return {counted, partPuts: () => EffectArray.filter(puts, key => EffectString.startsWith(SNAPSHOT_PART_PREFIX)(key))};
-};
+  const uploads = yield* Queue.unbounded<TeamMemoryFeedUpload>();
+  const state = {
+    feed: {sequence: 0},
+    parts: [{bytes: encode('handoffs-1'), name: 'handoffs'}] as TeamMemorySnapshotPart[],
+  };
+  /** The feed uploaded records through `through`, with `changes` changed memories. */
+  const report = (changes: number, through = state.feed.sequence + 1) =>
+    Effect.gen(function* () {
+      state.feed.sequence = through;
+      yield* Queue.offer(uploads, {changes, through});
+    });
+  const snapshots = yield* makeTeamMemorySnapshots({
+    collect: Effect.sync(() => state.parts),
+    flush: Effect.suspend(() =>
+      flushUploads ? Effect.as(report(1), state.feed.sequence) : Effect.succeed(state.feed.sequence),
+    ),
+    objectStore,
+    uploads,
+    ...overrides,
+  });
+  const snapshotKeys = () => local.list(SNAPSHOT_PREFIX);
+  const snapshotCount = (count: number) => Effect.map(snapshotKeys(), keys => keys.length === count);
+  return {local, partPuts, report, snapshotCount, snapshotKeys, snapshots, state, uploads};
+});
 
 describe('team memory snapshots', () => {
+  effectIt.effect('a snapshot publishes only after changes, and at most once in the interval', () =>
+    Effect.gen(function* () {
+      const stub = yield* makeStubSnapshots();
+      // No change, no snapshot.
+      yield* TestClock.adjust(Duration.minutes(2));
+      yield* Effect.yieldNow;
+      expect(yield* stub.snapshotKeys()).toEqual([]);
+
+      // After a quiet interval, the first change publishes at once.
+      yield* stub.report(1);
+      yield* untilTrue('the first snapshot', () => stub.snapshotCount(1));
+
+      // The next change waits until the interval since the last snapshot ends.
+      yield* stub.report(1);
+      yield* TestClock.adjust(Duration.seconds(50));
+      yield* Effect.yieldNow;
+      expect(yield* stub.snapshotKeys()).toHaveLength(1);
+      yield* TestClock.adjust(Duration.seconds(10));
+      yield* untilTrue('the second snapshot', () => stub.snapshotCount(2));
+
+      // Without new changes, no snapshot follows.
+      yield* TestClock.adjust(Duration.minutes(3));
+      yield* Effect.yieldNow;
+      expect(yield* stub.snapshotKeys()).toHaveLength(2);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('more than the early count of changed memories publishes a snapshot before the interval ends', () =>
+    Effect.gen(function* () {
+      const stub = yield* makeStubSnapshots({earlyChanges: 200});
+      yield* TestClock.adjust(Duration.minutes(2));
+      yield* stub.report(1);
+      yield* untilTrue('the first snapshot', () => stub.snapshotCount(1));
+      yield* stub.report(150);
+      yield* stub.report(51);
+      // No clock move: 201 changed memories publish at once.
+      yield* untilTrue('the early snapshot', () => stub.snapshotCount(2));
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('the changes that the snapshot flush uploads itself do not cause another snapshot', () =>
+    Effect.gen(function* () {
+      const stub = yield* makeStubSnapshots({}, true);
+      yield* TestClock.adjust(Duration.minutes(2));
+      yield* stub.report(1);
+      yield* untilTrue('the first snapshot', () => stub.snapshotCount(1));
+      yield* TestClock.adjust(Duration.minutes(3));
+      yield* Effect.yieldNow;
+      expect(yield* stub.snapshotKeys()).toHaveLength(1);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('a snapshot uploads only the parts whose hash changed', () =>
+    Effect.gen(function* () {
+      const stub = yield* makeStubSnapshots();
+      stub.state.parts = [
+        {bytes: encode('share-1'), name: 'share/docs'},
+        {bytes: encode('handoffs-1'), name: 'handoffs'},
+      ];
+      stub.state.feed.sequence = 1;
+      expect((yield* stub.snapshots.publish).uploaded).toBe(2);
+      stub.state.parts = [
+        {bytes: encode('share-2'), name: 'share/docs'},
+        {bytes: encode('handoffs-1'), name: 'handoffs'},
+      ];
+      stub.state.feed.sequence = 2;
+      const second = yield* stub.snapshots.publish;
+      expect(second.uploaded).toBe(1);
+      expect(EffectArray.map(second.manifest.parts, part => part.name)).toEqual(['share/docs', 'handoffs']);
+      stub.state.feed.sequence = 3;
+      expect((yield* stub.snapshots.publish).uploaded).toBe(0);
+      expect(stub.partPuts).toHaveLength(3);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
   effectIt.effect(
-    'a snapshot publishes at most once a minute and only after changes, sooner after 200 changes, uploads only changed parts, and retention keeps the last three',
+    'retention keeps the last snapshots, their parts, and the feed records after the oldest kept one',
     () =>
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-snapshots-'});
-        const home = path.join(root, 'home');
-        const worktree = path.join(home, 'shared', 'docs');
-        yield* fs.makeDirectory(path.join(worktree, 'durable', 'projects', 'demo'), {recursive: true});
-        const local = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
-        const {counted, partPuts} = countingStore(local);
-        const {writer} = yield* startTeamMemoryWriterRole({
-          batchWindowMilliseconds: 0,
-          git: makeScriptedShareGit(() => Effect.succeed(gitResult())).runner,
-          metrics: makeTeamMemoryMetrics(),
-          objectStore: counted,
-          runtime: {account: 'local', agentContextHome: home, agentId: 'threadnote', user: USER},
-          shares: [{id: 'docs', worktree}],
-        });
-        const snapshots = () => local.list(SNAPSHOT_PREFIX);
-        const snapshotCount = (count: number) => Effect.map(snapshots(), keys => keys.length === count);
-        const write = (topic: string) => writer.writeDurable('docs', undefined, fakeSharedWrite(worktree, topic, ROOT));
-        const feedHas = (sequence: number) =>
-          Effect.map(local.list(CHANGE_FEED_PREFIX), keys =>
-            EffectString.endsWith(`${sequence}.json`)(keys.at(-1) ?? ''),
-          );
-
-        // No change, no snapshot.
-        yield* TestClock.adjust(Duration.minutes(2));
-        yield* Effect.yieldNow;
-        expect(yield* snapshots()).toEqual([]);
-
-        // A: after a quiet minute, the first change publishes once its record uploaded.
-        yield* write('cache');
-        yield* TestClock.adjust(Duration.millis(1100));
-        yield* untilTrue('the first record', () => feedHas(1));
-        yield* untilTrue('snapshot A', () => snapshotCount(1));
-        // The share archive and the handoffs archive uploaded.
-        expect(partPuts()).toHaveLength(2);
-
-        // B: one more write waits a full minute after A.
-        yield* write('runbook');
-        yield* TestClock.adjust(Duration.millis(1100));
-        yield* untilTrue('the second record', () => feedHas(2));
-        yield* TestClock.adjust(Duration.seconds(50));
-        yield* Effect.yieldNow;
-        expect(yield* snapshots()).toHaveLength(1);
-        yield* TestClock.adjust(Duration.seconds(10));
-        yield* untilTrue('snapshot B', () => snapshotCount(2));
-        // Only the share archive changed; the handoffs archive has the same hash.
-        expect(partPuts()).toHaveLength(3);
-
-        // C: more than 200 changed memories publish a snapshot sooner than the minute.
-        yield* writer.journal.appendMany(
-          EffectArray.makeBy(201, index => ({
-            committed: false,
-            kind: 'remote' as const,
-            path: `durable/projects/demo/gone-${index}.md`,
-            share: 'docs',
-            uri: `${ROOT}/durable/projects/demo/gone-${index}.md`,
-          })),
-        );
-        yield* TestClock.adjust(Duration.millis(1100));
-        yield* untilTrue('the refresh record', () => feedHas(3));
-        yield* TestClock.adjust(Duration.seconds(5));
-        yield* untilTrue('snapshot C', () => snapshotCount(3));
-        // The worktree did not change, so no part uploaded.
-        expect(partPuts()).toHaveLength(3);
-
-        // D: retention keeps the last three snapshots, their parts, and the records after the oldest kept one.
-        yield* write('playbook');
-        yield* TestClock.adjust(Duration.millis(1100));
-        yield* untilTrue('the fourth record', () => feedHas(4));
-        yield* TestClock.adjust(Duration.seconds(60));
-        yield* untilTrue('snapshot D', () =>
-          Effect.map(snapshots(), keys => EffectString.endsWith('4.json')(keys.at(-1) ?? '')),
-        );
-        const kept = yield* snapshots();
-        expect(kept).toHaveLength(3);
+        const stub = yield* makeStubSnapshots({keep: 3});
+        for (let sequence = 1; sequence <= 4; sequence += 1) {
+          yield* stub.local.put(changeFeedKey(sequence), encode('{}'));
+          stub.state.feed.sequence = sequence;
+          stub.state.parts = [{bytes: encode(`share-${sequence}`), name: 'share/docs'}];
+          yield* stub.snapshots.publish;
+        }
+        const kept = yield* stub.snapshotKeys();
         const manifests = yield* Effect.forEach(kept, key =>
-          Effect.map(local.get(key), bytes => (bytes === undefined ? undefined : decodeSnapshotManifest(bytes))),
+          Effect.map(stub.local.get(key), bytes => (bytes === undefined ? undefined : decodeSnapshotManifest(bytes))),
         );
         expect(EffectArray.map(manifests, manifest => manifest?.sequence)).toEqual([2, 3, 4]);
         const referenced = new Set(
           EffectArray.flatMap(manifests, manifest => EffectArray.map(manifest?.parts ?? [], part => part.hash)),
         );
-        const parts = EffectArray.map(yield* local.list(SNAPSHOT_PART_PREFIX), key =>
+        const parts = EffectArray.map(yield* stub.local.list(SNAPSHOT_PART_PREFIX), key =>
           EffectString.slice(SNAPSHOT_PART_PREFIX.length)(key),
         );
         expect(new Set(parts)).toEqual(referenced);
         expect(parts).toHaveLength(3);
-        expect(yield* local.list(CHANGE_FEED_PREFIX)).toEqual([
-          'feed/0000000000000003.json',
-          'feed/0000000000000004.json',
-        ]);
-
-        // Without new changes, no snapshot follows.
-        yield* TestClock.adjust(Duration.minutes(3));
-        yield* Effect.yieldNow;
-        expect(yield* snapshots()).toEqual(kept);
+        expect(yield* stub.local.list(CHANGE_FEED_PREFIX)).toEqual([changeFeedKey(3), changeFeedKey(4)]);
       }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('the scheduler survives a defective snapshot, and waits while it is paused', () =>
+    Effect.gen(function* () {
+      const results: string[] = [];
+      const control = {defects: 1, paused: false};
+      const collect = Effect.suspend(() => {
+        if (control.defects === 0) return Effect.succeed([]);
+        control.defects -= 1;
+        return Effect.die(new Error('collect defect'));
+      });
+      const scheduled = yield* makeStubSnapshots({
+        collect,
+        onResult: result => Effect.sync(() => results.push(result)),
+        paused: () => control.paused,
+      });
+      yield* TestClock.adjust(Duration.minutes(2));
+      yield* scheduled.report(1);
+      yield* untilTrue('the failed snapshot', () => results.length === 1);
+      expect(results).toEqual(['error']);
+      control.paused = true;
+      yield* scheduled.report(1);
+      yield* TestClock.adjust(Duration.minutes(3));
+      yield* Effect.yieldNow;
+      expect(yield* scheduled.snapshotKeys()).toEqual([]);
+      control.paused = false;
+      yield* TestClock.adjust(Duration.minutes(1));
+      yield* untilTrue('the snapshot after the pause', () => scheduled.snapshotCount(1));
+      expect(results).toEqual(['error', 'ok']);
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('a share archive leaves out a memory file that is a symbolic link', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-snapshot-link-'});
+      const home = path.join(root, 'home');
+      const worktree = path.join(home, 'shared', 'docs');
+      const directory = path.join(worktree, 'durable', 'projects', 'demo');
+      yield* fs.makeDirectory(directory, {recursive: true});
+      yield* fs.writeFileString(path.join(directory, 'cache.md'), 'MEMORY\ntopic: cache\n');
+      const secret = path.join(root, 'credentials');
+      yield* fs.writeFileString(secret, 'token=do-not-upload\n');
+      yield* fs.symlink(secret, path.join(directory, 'leak.md'));
+      const parts = yield* collectTeamMemorySnapshotParts(
+        {account: 'local', agentContextHome: home, agentId: 'threadnote', user: 'snapshot-user'},
+        [{id: 'docs', root: 'threadnote://user/snapshot-user/memories/shared/docs', worktree}],
+      );
+      const archive = Option.getOrUndefined(EffectArray.findFirst(parts, part => part.name === 'share/docs'));
+      const entries = archive === undefined ? undefined : decodeSnapshotArchive(archive.bytes);
+      expect(EffectArray.map(entries ?? [], entry => entry.path)).toEqual(['durable/projects/demo/cache.md']);
+    }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

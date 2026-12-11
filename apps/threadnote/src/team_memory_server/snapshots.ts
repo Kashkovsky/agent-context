@@ -1,4 +1,5 @@
 import {Database} from 'bun:sqlite';
+import {gunzipSync} from 'node:zlib';
 import {
   Array as EffectArray,
   Cause,
@@ -27,15 +28,13 @@ import type {TeamMemoryObjectStore} from './object_store.js';
  * The format version of a snapshot manifest and its archives. Readers that read two formats deploy before a writer
  * that changes the format.
  */
-export const SNAPSHOT_FORMAT = 1;
+const SNAPSHOT_FORMAT = 1;
 export const SNAPSHOT_PREFIX = 'snapshots/';
 export const SNAPSHOT_PART_PREFIX = 'parts/';
 /** The writer publishes at most one snapshot in this window, and only when changes exist. */
 export const SNAPSHOT_INTERVAL_MILLISECONDS = 60_000;
 /** More changed memories than this since the last snapshot publish one sooner. */
 export const SNAPSHOT_EARLY_CHANGES = 200;
-/** Even after many changes, two snapshots are at least this far apart. */
-export const SNAPSHOT_MIN_SPACING_MILLISECONDS = 5000;
 /** The snapshots that stay in the object store; older ones and the feed records that they cover are deleted. */
 export const SNAPSHOT_KEEP = 3;
 
@@ -62,6 +61,8 @@ const Manifest = Schema.Struct({
   format: Schema.Literal(SNAPSHOT_FORMAT),
   /** Every change-feed record up to this sequence is in the snapshot; replay starts after it. */
   sequence: Schema.Int,
+  /** The writer epoch of the journal that published it; absent before any volume recovery. */
+  epoch: Schema.optionalKey(Schema.String),
   createdAt: Schema.Finite,
   parts: Schema.Array(ManifestPart),
 });
@@ -78,6 +79,12 @@ const ArchiveEntry = Schema.Struct({
   /** The worktree path of a durable memory in its share. */
   path: Schema.optionalKey(Schema.String),
   content: Schema.String,
+  /** True for a durable memory whose content the remote branch did not have yet when the snapshot was taken. */
+  unpushed: Schema.optionalKey(Schema.Boolean),
+  /** The content on the remote branch of an unpushed memory; absent when the remote branch has no such file. */
+  base: Schema.optionalKey(Schema.String),
+  /** The journal sequence of the last write of an unpushed memory. */
+  sequence: Schema.optionalKey(Schema.Int),
 });
 const Archive = Schema.Struct({format: Schema.Literal(SNAPSHOT_FORMAT), entries: Schema.Array(ArchiveEntry)});
 const decodeArchiveText = Schema.decodeUnknownOption(Schema.fromJsonString(Archive));
@@ -98,10 +105,15 @@ export const encodeSnapshotArchive = (entries: readonly TeamMemorySnapshotArchiv
     ),
   );
 
-export const decodeSnapshotArchive = (bytes: Uint8Array) =>
+/** An archive that inflates to more than this is refused, so a damaged or hostile part cannot exhaust memory. */
+const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
+
+export const decodeSnapshotArchive = (bytes: Uint8Array, maxBytes = MAX_ARCHIVE_BYTES) =>
   Option.getOrUndefined(
     Option.map(
-      Option.liftThrowable(() => new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(bytes))))(),
+      Option.liftThrowable(() =>
+        new TextDecoder().decode(gunzipSync(new Uint8Array(bytes), {maxOutputLength: maxBytes})),
+      )(),
       text => Option.getOrUndefined(decodeArchiveText(text))?.entries,
     ),
   );
@@ -122,6 +134,12 @@ export interface TeamMemorySnapshotPart {
 export const teamMemoryHandoffsRoot = (user: string) =>
   canonicalResourceUri('user', [uriSegment(user), 'memories', 'handoffs']);
 
+/** What the remote branch holds of an unpushed memory file; see `TeamMemoryWriter.unpushedBases`. */
+export interface TeamMemoryUnpushedBase {
+  readonly base?: string;
+  readonly sequence?: number;
+}
+
 /** A served share for a snapshot: its ID, its worktree and its root URI. */
 export interface TeamMemorySnapshotShare {
   readonly id: string;
@@ -129,7 +147,36 @@ export interface TeamMemorySnapshotShare {
   readonly root: string;
   /** The share write lock: the archive reads the worktree in it, so a rebase in flight never shows a partial state. */
   readonly lock?: ShareWriteLock;
+  /** The unpushed files among the given paths, read in the share lock; see `TeamMemoryWriter.unpushedBases`. */
+  readonly unpushed?: (paths: readonly string[]) => Effect.Effect<ReadonlyMap<string, TeamMemoryUnpushedBase>, unknown>;
 }
+
+/**
+ * A memory file of a share worktree, read only when it is a regular file whose real path stays in the worktree, so a
+ * committed symbolic link never makes the writer upload another local file. `undefined` when the file is missing,
+ * `null` when it is refused (logged).
+ */
+export const readWorktreeMemoryFile = Effect.fnUntraced(function* (worktree: string, relativePath: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const file = path.join(worktree, relativePath);
+  const info = yield* fs.lstat(file).pipe(
+    Effect.catchIf(
+      error => error.reason._tag === 'NotFound',
+      () => Effect.void,
+    ),
+  );
+  if (!info) return undefined;
+  const root = yield* fs.realPath(worktree);
+  const real = info.type === 'File' ? yield* fs.realPath(file) : undefined;
+  if (real === undefined || !EffectString.startsWith(`${root}${path.sep}`)(real)) {
+    yield* Effect.logWarning(
+      `Team memory: ${relativePath} in ${worktree} is not a regular file inside the worktree; it is left out.`,
+    );
+    return null;
+  }
+  return yield* fs.readFileString(real);
+});
 
 const SKIPPED_INDEX_FILE = /(?:-wal|-shm|-journal|\.lock|\.tmp|\.stale)$/u;
 
@@ -197,15 +244,41 @@ export const collectTeamMemorySnapshotParts = Effect.fnUntraced(function* (
       const files = yield* fs
         .readDirectory(directory, {recursive: true})
         .pipe(Effect.orElseSucceed(() => [] as string[]));
-      const entries: TeamMemorySnapshotArchiveEntry[] = [];
+      const read: {readonly path: string; readonly content: string}[] = [];
       for (const relative of files) {
         const relativePath = `${OWNED_MEMORY_DIRECTORY}/${EffectArray.join(EffectString.split(path.sep)(relative), '/')}`;
         if (!OWNED_MEMORY_PATH.test(relativePath)) continue;
-        const content = yield* fs.readFileString(path.join(share.worktree, relativePath)).pipe(Effect.option);
-        if (Option.isSome(content))
-          entries.push({content: content.value, path: relativePath, uri: `${share.root}/${relativePath}`});
+        const content = yield* readWorktreeMemoryFile(share.worktree, relativePath);
+        if (typeof content === 'string') read.push({content, path: relativePath});
       }
-      return entries;
+      // When Git cannot tell what is pushed, every file counts as unpushed without a base: recovery then checks each
+      // one against Git and keeps a version that Git changed as a share conflict.
+      const unpushed =
+        share.unpushed === undefined
+          ? undefined
+          : yield* share
+              .unpushed(EffectArray.map(read, file => file.path))
+              .pipe(
+                Effect.catchCause(cause =>
+                  Effect.as(
+                    Effect.logWarning(`The snapshot of share ${share.id} cannot tell which files are pushed.`, cause),
+                    undefined,
+                  ),
+                ),
+              );
+      return EffectArray.map(read, (file): TeamMemorySnapshotArchiveEntry => {
+        const entry = {content: file.content, path: file.path, uri: `${share.root}/${file.path}`};
+        if (unpushed === undefined) return {...entry, unpushed: true};
+        const known = unpushed.get(file.path);
+        return known === undefined
+          ? entry
+          : {
+              ...entry,
+              unpushed: true,
+              ...(known.base === undefined ? {} : {base: known.base}),
+              ...(known.sequence === undefined ? {} : {sequence: known.sequence}),
+            };
+      });
     });
     const entries = yield* share.lock === undefined ? readShare : share.lock(readShare);
     parts.push({bytes: encodeSnapshotArchive(entries), name: `share/${share.id}`});
@@ -225,79 +298,88 @@ export const collectTeamMemorySnapshotParts = Effect.fnUntraced(function* (
   return parts;
 });
 
+/** One upload pass of the change feed: the changed memories that it uploaded and its last sequence. */
+export interface TeamMemoryFeedUpload {
+  readonly changes: number;
+  readonly through: number;
+}
+
 export interface TeamMemorySnapshotsOptions {
   readonly objectStore: TeamMemoryObjectStore;
   /** Uploads the pending change-feed records and returns the last uploaded sequence. */
   readonly flush: Effect.Effect<number, unknown>;
   readonly collect: Effect.Effect<readonly TeamMemorySnapshotPart[], unknown>;
+  /** The upload passes of the change feed. */
+  readonly uploads: Queue.Dequeue<TeamMemoryFeedUpload>;
+  /** The writer epoch, recorded in each manifest. */
+  readonly epoch?: string;
+  /**
+   * While true, no scheduled snapshot publishes and so retention deletes nothing: volume recovery still needs the
+   * snapshot and the feed records that it restored from.
+   */
+  readonly paused?: () => boolean;
   readonly onResult?: (result: 'error' | 'ok') => Effect.Effect<void>;
   readonly intervalMilliseconds?: number;
   readonly earlyChanges?: number;
   readonly keep?: number;
 }
 
+const partHash = (key: string) => EffectString.slice(SNAPSHOT_PART_PREFIX.length)(key);
+
+/** The snapshot manifest at a key, or `undefined` when it is missing or does not parse. */
+export const readSnapshotManifest = (objectStore: TeamMemoryObjectStore, key: string) =>
+  Effect.map(objectStore.get(key), bytes => (bytes === undefined ? undefined : decodeSnapshotManifest(bytes)));
+
+/** The snapshot manifest keys, oldest first. */
+export const listSnapshotKeys = (objectStore: TeamMemoryObjectStore) =>
+  Effect.map(objectStore.list(SNAPSHOT_PREFIX), keys =>
+    EffectArray.filter(keys, key => EffectString.endsWith('.json')(key)),
+  );
+
 /**
- * The snapshot publisher of the writer. The change feed reports each upload; after changes, a snapshot publishes
- * when the interval since the last one ends, or sooner after more than `earlyChanges` changed memories. A snapshot
- * first uploads the pending feed records, so its sequence covers every change that it holds; the parts are content
- * addressed, so only a part whose hash changed uploads. Then retention keeps the last `keep` snapshots, the parts
- * that they name, and the feed records after the oldest of them. Snapshots are write-only in phase 1. The scheduler
- * fiber lives in the caller scope.
+ * The snapshot publisher of the writer. Each change-feed upload pass arrives on `uploads`; after changes, a snapshot
+ * publishes when the interval since the last one ends, or at once after more than `earlyChanges` changed memories. A
+ * snapshot first uploads the pending feed records, so its sequence covers every change that it holds, and a pass at
+ * or below that sequence no longer counts; the parts are content addressed, so only a part whose hash changed
+ * uploads. Then retention keeps the last `keep` snapshots, the parts that they name, and the feed records after the
+ * oldest of them. Snapshots are write-only in phase 1. The scheduler fiber lives in the caller scope and survives a
+ * failed or defective publish.
  */
 export const makeTeamMemorySnapshots = Effect.fnUntraced(function* (options: TeamMemorySnapshotsOptions) {
   const interval = options.intervalMilliseconds ?? SNAPSHOT_INTERVAL_MILLISECONDS;
   const early = options.earlyChanges ?? SNAPSHOT_EARLY_CHANGES;
   const keep = Math.max(1, options.keep ?? SNAPSHOT_KEEP);
   const scope = yield* Effect.scope;
-  const signal = yield* Queue.sliding<void>(1);
-  const earlySignal = yield* Queue.sliding<void>(1);
   const lock = yield* Semaphore.make(1);
-  let changed = 0;
-  let lastAt = yield* Clock.currentTimeMillis;
-  /** Part hashes that the object store holds; read once, then kept in step with uploads and deletes. */
-  let knownParts: Set<string> | undefined;
-  const manifests = new Map<string, TeamMemorySnapshotManifest>();
-
-  const manifestOf = (key: string) =>
-    Effect.gen(function* () {
-      const cached = manifests.get(key);
-      if (cached !== undefined) return cached;
-      const bytes = yield* options.objectStore.get(key);
-      const manifest = bytes === undefined ? undefined : decodeSnapshotManifest(bytes);
-      if (manifest !== undefined) manifests.set(key, manifest);
-      return manifest;
-    });
+  /** Upload passes after the last snapshot sequence. */
+  let passes: TeamMemoryFeedUpload[] = [];
+  let covered = 0;
+  const changed = () => EffectArray.reduce(passes, 0, (total, upload) => total + upload.changes);
+  const absorb = (upload: TeamMemoryFeedUpload) => {
+    if (upload.through > covered && upload.changes > 0) passes.push(upload);
+  };
 
   /** Deletes the snapshots before the kept set, then the feed records and the parts that no kept snapshot needs. */
-  const retain = Effect.gen(function* () {
-    const keys = EffectArray.filter(yield* options.objectStore.list(SNAPSHOT_PREFIX), key =>
-      EffectString.endsWith('.json')(key),
-    );
-    const kept = keys.slice(-keep);
-    const keptManifests = yield* Effect.forEach(kept, manifestOf);
-    if (EffectArray.some(keptManifests, manifest => manifest === undefined)) {
-      yield* Effect.logError('A kept snapshot manifest does not parse; retention deletes nothing.');
-      return;
-    }
-    for (const key of keys.slice(0, -keep)) {
-      yield* options.objectStore.delete(key);
-      manifests.delete(key);
-    }
-    const oldest = keptManifests[0]?.sequence ?? 0;
-    for (const key of yield* options.objectStore.list(CHANGE_FEED_PREFIX)) {
-      const sequence = changeFeedKeySequence(key);
-      if (sequence !== undefined && sequence <= oldest) yield* options.objectStore.delete(key);
-    }
-    const referenced = new Set(
-      EffectArray.flatMap(keptManifests, manifest => EffectArray.map(manifest?.parts ?? [], part => part.hash)),
-    );
-    for (const key of yield* options.objectStore.list(SNAPSHOT_PART_PREFIX)) {
-      const hash = EffectString.slice(SNAPSHOT_PART_PREFIX.length)(key);
-      if (referenced.has(hash)) continue;
-      yield* options.objectStore.delete(key);
-      knownParts?.delete(hash);
-    }
-  });
+  const retain = (parts: ReadonlySet<string>) =>
+    Effect.gen(function* () {
+      const keys = yield* listSnapshotKeys(options.objectStore);
+      const kept = keys.slice(-keep);
+      const keptManifests = yield* Effect.forEach(kept, key => readSnapshotManifest(options.objectStore, key));
+      if (EffectArray.some(keptManifests, manifest => manifest === undefined)) {
+        yield* Effect.logError('A kept snapshot manifest does not parse; retention deletes nothing.');
+        return;
+      }
+      for (const key of keys.slice(0, -keep)) yield* options.objectStore.delete(key);
+      const oldest = keptManifests[0]?.sequence ?? 0;
+      for (const key of yield* options.objectStore.list(CHANGE_FEED_PREFIX)) {
+        const sequence = changeFeedKeySequence(key);
+        if (sequence !== undefined && sequence <= oldest) yield* options.objectStore.delete(key);
+      }
+      const referenced = new Set(
+        EffectArray.flatMap(keptManifests, manifest => EffectArray.map(manifest?.parts ?? [], part => part.hash)),
+      );
+      for (const hash of parts) if (!referenced.has(hash)) yield* options.objectStore.delete(snapshotPartKey(hash));
+    });
 
   /** Publishes one snapshot now; returns its manifest and the number of parts that uploaded. */
   const publish = Semaphore.withPermits(
@@ -305,22 +387,16 @@ export const makeTeamMemorySnapshots = Effect.fnUntraced(function* (options: Tea
     1,
   )(
     Effect.gen(function* () {
-      const counted = changed;
       const sequence = yield* options.flush;
       const parts = yield* options.collect;
-      if (knownParts === undefined)
-        knownParts = new Set(
-          EffectArray.map(yield* options.objectStore.list(SNAPSHOT_PART_PREFIX), key =>
-            EffectString.slice(SNAPSHOT_PART_PREFIX.length)(key),
-          ),
-        );
+      const stored = new Set(EffectArray.map(yield* options.objectStore.list(SNAPSHOT_PART_PREFIX), partHash));
       let uploaded = 0;
       const manifestParts: (typeof ManifestPart.Type)[] = [];
       for (const part of parts) {
         const hash = sha256HexSync(part.bytes);
-        if (!knownParts.has(hash)) {
+        if (!stored.has(hash)) {
           yield* options.objectStore.put(snapshotPartKey(hash), part.bytes);
-          knownParts.add(hash);
+          stored.add(hash);
           uploaded += 1;
         }
         manifestParts.push({hash, name: part.name, size: part.bytes.length});
@@ -330,70 +406,50 @@ export const makeTeamMemorySnapshots = Effect.fnUntraced(function* (options: Tea
         format: SNAPSHOT_FORMAT,
         parts: manifestParts,
         sequence,
+        ...(options.epoch === undefined ? {} : {epoch: options.epoch}),
       };
-      const key = snapshotKey(sequence);
-      yield* options.objectStore.put(key, new TextEncoder().encode(JSON.stringify(manifest)));
-      manifests.set(key, manifest);
-      changed = Math.max(0, changed - counted);
-      yield* retain;
+      yield* options.objectStore.put(snapshotKey(sequence), new TextEncoder().encode(JSON.stringify(manifest)));
+      covered = Math.max(covered, sequence);
+      passes = EffectArray.filter(passes, upload => upload.through > covered);
+      yield* retain(stored);
       return {manifest, uploaded};
     }),
   );
 
   const run = Effect.gen(function* () {
+    let lastAt = yield* Clock.currentTimeMillis;
     for (;;) {
-      if (changed === 0) {
-        yield* Queue.take(signal);
+      const count = changed();
+      if (count === 0) {
+        absorb(yield* Queue.take(options.uploads));
         continue;
       }
-      const now = yield* Clock.currentTimeMillis;
-      const due = lastAt + interval;
-      if (changed <= early && now < due)
-        yield* Queue.take(earlySignal).pipe(Effect.timeoutOrElse({duration: due - now, orElse: () => Effect.void}));
-      const spacing = lastAt + SNAPSHOT_MIN_SPACING_MILLISECONDS - (yield* Clock.currentTimeMillis);
-      if (spacing > 0) yield* Effect.sleep(spacing);
-      yield* Queue.clear(earlySignal);
-      const result = yield* Effect.result(publish);
+      const wait = lastAt + interval - (yield* Clock.currentTimeMillis);
+      if (count <= early && wait > 0) {
+        const next = yield* Effect.timeoutOption(Queue.take(options.uploads), wait);
+        if (Option.isSome(next)) absorb(next.value);
+        continue;
+      }
+      if (options.paused?.() === true) {
+        yield* Effect.logWarning('The snapshot waits: volume recovery still needs the restored snapshot.');
+        yield* Effect.sleep(interval);
+        continue;
+      }
+      const ok = yield* publish.pipe(
+        Effect.as(true),
+        Effect.catchCauseIf(
+          cause => !Cause.hasInterrupts(cause),
+          cause =>
+            Effect.as(Effect.logError('The snapshot failed; the next one runs after the interval.', cause), false),
+        ),
+      );
       lastAt = yield* Clock.currentTimeMillis;
-      if (options.onResult !== undefined) yield* options.onResult(result._tag === 'Success' ? 'ok' : 'error');
-      if (result._tag === 'Failure')
-        yield* Effect.logError('The snapshot failed; the next one runs after the interval.', result.failure);
+      if (options.onResult !== undefined) yield* Effect.ignore(options.onResult(ok ? 'ok' : 'error'));
     }
-  }).pipe(
-    Effect.catchCause(cause =>
-      Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.logError('The snapshot publisher stopped.', cause),
-    ),
-  );
+  });
   yield* Effect.forkIn(run, scope);
 
-  return {
-    /** The change feed reports the changed memories of each upload. */
-    noteChanges: (count: number) =>
-      Effect.gen(function* () {
-        if (count <= 0) return;
-        changed += count;
-        yield* Queue.offer(signal, undefined);
-        if (changed > early) yield* Queue.offer(earlySignal, undefined);
-      }),
-    publish,
-    /** Changed memories since the last snapshot. */
-    pendingChanges: () => changed,
-  };
+  return {publish};
 });
 
 export type TeamMemorySnapshots = Effect.Success<ReturnType<typeof makeTeamMemorySnapshots>>;
-
-/** The latest snapshot manifest in the object store, or `undefined`. */
-export const readLatestSnapshot = (objectStore: TeamMemoryObjectStore) =>
-  Effect.gen(function* () {
-    const keys = EffectArray.filter(yield* objectStore.list(SNAPSHOT_PREFIX), key =>
-      EffectString.endsWith('.json')(key),
-    );
-    for (const key of EffectArray.reverse(keys)) {
-      const bytes = yield* objectStore.get(key);
-      const manifest = bytes === undefined ? undefined : decodeSnapshotManifest(bytes);
-      if (manifest !== undefined) return manifest;
-      yield* Effect.logError(`The snapshot manifest ${key} does not parse; an older snapshot is used.`);
-    }
-    return undefined;
-  });

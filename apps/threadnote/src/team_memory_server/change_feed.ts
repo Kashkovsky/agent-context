@@ -13,11 +13,7 @@ import {
 } from 'effect';
 import {writeJsonFileDurably} from './lane.js';
 import type {TeamMemoryObjectStore} from './object_store.js';
-import {
-  TEAM_MEMORY_WRITE_JOURNAL_PATH,
-  type TeamMemoryWriteJournal,
-  type TeamMemoryWriteRecord,
-} from './write_journal.js';
+import type {TeamMemoryWriteJournal, TeamMemoryWriteRecord} from './write_journal.js';
 
 /** The format version of a change-feed record. A reader that reads two formats deploys before a writer changes it. */
 export const CHANGE_FEED_FORMAT = 1;
@@ -63,6 +59,8 @@ const FeedChange = Schema.Struct({
 const FeedRecord = Schema.Struct({
   format: Schema.Literal(CHANGE_FEED_FORMAT),
   sequence: Schema.Int,
+  /** The writer epoch of the journal that wrote the batch; absent before any volume recovery. */
+  epoch: Schema.optionalKey(Schema.String),
   kind: Schema.Literals(['durable', 'handoff', 'remote', 'lost']),
   at: Schema.Finite,
   changes: Schema.Array(FeedChange),
@@ -80,7 +78,7 @@ export const decodeChangeFeedRecord = (bytes: Uint8Array) =>
 const Cursor = Schema.Struct({uploadedThrough: Schema.Int});
 const decodeCursor = Schema.decodeUnknownOption(Schema.fromJsonString(Cursor));
 
-/** Writes the upload cursor durably; volume recovery sets it to the last restored sequence. */
+/** Writes the upload cursor durably. */
 export const writeChangeFeedCursor = Effect.fnUntraced(function* (home: string, uploadedThrough: number) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -92,10 +90,13 @@ export interface TeamMemoryChangeFeedOptions {
   readonly home: string;
   readonly journal: TeamMemoryWriteJournal;
   readonly objectStore: TeamMemoryObjectStore;
-  /** The current body of a journaled change, or `undefined` when the memory is gone. */
-  readonly readBody: (record: TeamMemoryWriteRecord) => Effect.Effect<string | undefined>;
-  /** Called after each upload pass with the number of changed memories that it uploaded. */
-  readonly onUploaded?: (changes: number) => Effect.Effect<void>;
+  /**
+   * The current body of a journaled change, `undefined` when the memory is gone, or `null` when the file is refused
+   * (for example a symbolic link): the record leaves that change out. A failure fails the upload pass, which retries.
+   */
+  readonly readBody: (record: TeamMemoryWriteRecord) => Effect.Effect<string | undefined | null, unknown>;
+  /** Called after each upload pass with the number of changed memories that it uploaded and its last sequence. */
+  readonly onUploaded?: (changes: number, through: number) => Effect.Effect<void>;
   readonly onResult?: (result: 'error' | 'ok') => Effect.Effect<void>;
   readonly uploadDelayMilliseconds?: number;
 }
@@ -106,7 +107,8 @@ export interface TeamMemoryChangeFeedOptions {
  * snapshot. A receipt never waits for it: a write is acknowledged after the journal fsync, and its record uploads
  * after the upload delay. The cursor is durable in the data home, so a restart uploads every record that a crash or
  * an object store failure left behind. The body is read when the record uploads, so a record can carry a newer body
- * of the same memory; the replay of the feed in order still ends at the latest body.
+ * of the same memory; the replay of the feed in order still ends at the latest body. The cursor never starts below the
+ * journal floor of a volume recovery, so a lost cursor never replaces restored records with `lost` ones.
  *
  * The feed is write-only in phase 1. The uploader fiber lives in the caller scope.
  */
@@ -114,13 +116,19 @@ export const makeTeamMemoryChangeFeed = Effect.fnUntraced(function* (options: Te
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const cursorFile = path.join(options.home, ...TEAM_MEMORY_CHANGE_FEED_CURSOR_PATH);
-  const journalFile = path.join(options.home, ...TEAM_MEMORY_WRITE_JOURNAL_PATH);
   const delay = options.uploadDelayMilliseconds ?? CHANGE_FEED_UPLOAD_DELAY_MILLISECONDS;
   const cursorText = yield* fs.readFileString(cursorFile).pipe(Effect.option);
   const cursor = Option.flatMap(cursorText, decodeCursor);
   if (Option.isSome(cursorText) && Option.isNone(cursor))
     yield* Effect.logError(`The change feed cursor ${cursorFile} does not parse; every journaled batch uploads again.`);
-  let uploadedThrough = Option.isSome(cursor) ? cursor.value.uploadedThrough : 0;
+  let uploadedThrough = Math.max(
+    Option.isSome(cursor) ? cursor.value.uploadedThrough : 0,
+    options.journal.recovered()?.floor ?? 0,
+  );
+  const saveCursor = Effect.suspend(() =>
+    writeJsonFileDurably(fs, path.dirname(cursorFile), cursorFile, {uploadedThrough}),
+  );
+  const epoch = options.journal.epoch();
   /** The journal bytes that were read already. */
   let offset = 0;
   /** Journaled batches that are not uploaded yet, by sequence. */
@@ -149,15 +157,24 @@ export const makeTeamMemoryChangeFeed = Effect.fnUntraced(function* (options: Te
           format: CHANGE_FEED_FORMAT,
           kind: 'lost',
           sequence,
+          ...(epoch === undefined ? {} : {epoch}),
         } satisfies TeamMemoryChangeFeedRecord;
-      const changes = yield* Effect.forEach(batch, record =>
-        Effect.map(options.readBody(record), (body): TeamMemoryChangeFeedChange => ({
-          op: body === undefined ? 'delete' : 'upsert',
-          uri: record.uri,
-          ...(record.share === undefined ? {} : {share: record.share}),
-          ...(record.path === undefined ? {} : {path: record.path}),
-          ...(body === undefined ? {} : {body}),
-        })),
+      const changes = EffectArray.flatten(
+        yield* Effect.forEach(batch, record =>
+          Effect.map(options.readBody(record), (body): TeamMemoryChangeFeedChange[] =>
+            body === null
+              ? []
+              : [
+                  {
+                    op: body === undefined ? 'delete' : 'upsert',
+                    uri: record.uri,
+                    ...(record.share === undefined ? {} : {share: record.share}),
+                    ...(record.path === undefined ? {} : {path: record.path}),
+                    ...(body === undefined ? {} : {body}),
+                  },
+                ],
+          ),
+        ),
       );
       return {
         at: first.at,
@@ -165,6 +182,7 @@ export const makeTeamMemoryChangeFeed = Effect.fnUntraced(function* (options: Te
         format: CHANGE_FEED_FORMAT,
         kind: first.kind,
         sequence,
+        ...(epoch === undefined ? {} : {epoch}),
       } satisfies TeamMemoryChangeFeedRecord;
     });
 
@@ -179,7 +197,8 @@ export const makeTeamMemoryChangeFeed = Effect.fnUntraced(function* (options: Te
   )(
     Effect.gen(function* () {
       yield* collect;
-      const last = Math.max(uploadedThrough, ...pending.keys());
+      let last = uploadedThrough;
+      for (const sequence of pending.keys()) if (sequence > last) last = sequence;
       let changes = 0;
       const start = uploadedThrough;
       for (let sequence = uploadedThrough + 1; sequence <= last; sequence += 1) {
@@ -190,14 +209,21 @@ export const makeTeamMemoryChangeFeed = Effect.fnUntraced(function* (options: Te
         changes += record.changes.length;
       }
       if (uploadedThrough === start) return uploadedThrough;
-      yield* writeJsonFileDurably(fs, path.dirname(cursorFile), cursorFile, {uploadedThrough});
-      if (options.onUploaded !== undefined) yield* options.onUploaded(changes);
+      yield* saveCursor;
+      if (options.onUploaded !== undefined) yield* options.onUploaded(changes, uploadedThrough);
       return uploadedThrough;
     }).pipe(
       // The records that uploaded before a failure still count, so the cursor follows them.
-      Effect.onError(() =>
-        Effect.ignore(writeJsonFileDurably(fs, path.dirname(cursorFile), cursorFile, {uploadedThrough})),
-      ),
+      Effect.onError(() => Effect.ignore(saveCursor)),
+    ),
+  );
+
+  /** One upload pass; a failure or a defect is logged and reported, never ends the uploader. */
+  const pass = flush.pipe(
+    Effect.as(true),
+    Effect.catchCauseIf(
+      cause => !Cause.hasInterrupts(cause),
+      cause => Effect.as(Effect.logError('The change feed upload failed; it retries after a wait.', cause), false),
     ),
   );
 
@@ -207,10 +233,9 @@ export const makeTeamMemoryChangeFeed = Effect.fnUntraced(function* (options: Te
     let wait = 0;
     for (;;) {
       if (wait > 0) yield* Effect.sleep(wait);
-      const result = yield* Effect.result(flush);
-      if (options.onResult !== undefined) yield* options.onResult(result._tag === 'Success' ? 'ok' : 'error');
-      if (result._tag === 'Failure') {
-        yield* Effect.logError(`The change feed upload failed; it retries in ${retry} ms.`, result.failure);
+      const ok = yield* pass;
+      if (options.onResult !== undefined) yield* Effect.ignore(options.onResult(ok ? 'ok' : 'error'));
+      if (!ok) {
         wait = retry;
         retry = Math.min(retry * 2, MAX_RETRY_MILLISECONDS);
         continue;
@@ -219,17 +244,12 @@ export const makeTeamMemoryChangeFeed = Effect.fnUntraced(function* (options: Te
       yield* Queue.take(options.journal.appended);
       wait = delay;
     }
-  }).pipe(
-    Effect.catchCause(cause =>
-      Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.logError('The change feed uploader stopped.', cause),
-    ),
-  );
+  });
   yield* Effect.forkIn(run, scope);
 
   return {
     /** Uploads every journaled batch now and returns the last uploaded sequence; snapshots call it first. */
     flush,
-    journalFile,
     /** The last sequence in the object store. */
     uploadedThrough: () => uploadedThrough,
   };
@@ -237,19 +257,38 @@ export const makeTeamMemoryChangeFeed = Effect.fnUntraced(function* (options: Te
 
 export type TeamMemoryChangeFeed = Effect.Success<ReturnType<typeof makeTeamMemoryChangeFeed>>;
 
-/** The change-feed records after `after`, in sequence order; a record that does not parse is skipped and logged. */
-export const readChangeFeedAfter = (objectStore: TeamMemoryObjectStore, after: number) =>
+/** A change-feed record larger than this is refused by volume recovery. */
+const MAX_RECORD_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Volume recovery: reads the change-feed records after `after` one at a time, in sequence order, and hands each to
+ * `apply`, so memory holds one record at a time. It fails closed: a missing sequence, a record that is too large or
+ * does not parse, or a record whose sequence does not match its key fails with a reason, and the writer does not
+ * start. Returns the last sequence.
+ */
+export const foldChangeFeedAfter = <E, R>(
+  objectStore: TeamMemoryObjectStore,
+  after: number,
+  apply: (record: TeamMemoryChangeFeedRecord) => Effect.Effect<void, E, R>,
+) =>
   Effect.gen(function* () {
     const keys = EffectArray.filter(yield* objectStore.list(CHANGE_FEED_PREFIX), key => {
       const sequence = changeFeedKeySequence(key);
       return sequence !== undefined && sequence > after;
     });
-    const records: TeamMemoryChangeFeedRecord[] = [];
+    let last = after;
     for (const key of keys) {
+      const sequence = changeFeedKeySequence(key)!;
+      if (sequence !== last + 1)
+        return yield* Effect.fail(`the change feed has no record ${last + 1}; the next record is ${sequence}`);
       const bytes = yield* objectStore.get(key);
-      const record = bytes === undefined ? undefined : decodeChangeFeedRecord(bytes);
-      if (record === undefined) yield* Effect.logError(`The change-feed record ${key} does not parse; it is skipped.`);
-      else records.push(record);
+      if (bytes === undefined) return yield* Effect.fail(`the change-feed record ${key} is missing`);
+      if (bytes.length > MAX_RECORD_BYTES) return yield* Effect.fail(`the change-feed record ${key} is too large`);
+      const record = decodeChangeFeedRecord(bytes);
+      if (record === undefined || record.sequence !== sequence)
+        return yield* Effect.fail(`the change-feed record ${key} does not parse`);
+      yield* apply(record);
+      last = sequence;
     }
-    return records;
+    return last;
   });

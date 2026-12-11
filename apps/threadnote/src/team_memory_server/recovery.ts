@@ -5,6 +5,8 @@ import {
   FileSystem,
   Option,
   Path,
+  Predicate,
+  Queue,
   Schema,
   Semaphore,
   String as EffectString,
@@ -12,21 +14,21 @@ import {
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {cursorCloudMemoryRoot} from '../cursor/cloud.js';
-import {
-  makeTeamMemoryChangeFeed,
-  readChangeFeedAfter,
-  TEAM_MEMORY_CHANGE_FEED_CURSOR_PATH,
-  writeChangeFeedCursor,
-} from './change_feed.js';
-import {writeJsonFileDurably} from './lane.js';
+import {foldChangeFeedAfter, makeTeamMemoryChangeFeed, type TeamMemoryChangeFeedRecord} from './change_feed.js';
+import {OWNED_MEMORY_PATH, writeJsonFileDurably} from './lane.js';
 import type {TeamMemoryMetrics} from './metrics.js';
 import type {TeamMemoryObjectStore} from './object_store.js';
 import {
   collectTeamMemorySnapshotParts,
   decodeSnapshotArchive,
+  listSnapshotKeys,
   makeTeamMemorySnapshots,
-  readLatestSnapshot,
+  readSnapshotManifest,
+  readWorktreeMemoryFile,
   snapshotPartKey,
+  teamMemoryHandoffsRoot,
+  type TeamMemoryFeedUpload,
+  type TeamMemorySnapshotArchiveEntry,
 } from './snapshots.js';
 import {makeTeamMemoryWriteJournal, TEAM_MEMORY_WRITE_JOURNAL_PATH} from './write_journal.js';
 import {makeTeamMemoryWriter, type TeamMemoryWriter, type TeamMemoryWriterOptions} from './write_pipeline.js';
@@ -40,34 +42,55 @@ export const TEAM_MEMORY_RECOVERY_PATH = ['threadnote', 'team-memory', 'recovery
 /** The replay keeps at most this many recent versions of one memory; the newest one that Git has is the base. */
 const MAX_RESTORED_VERSIONS = 20;
 
-/** A share whose recovery answered `retry` tries again after this wait, at most this many times per onboarding. */
+/** A share whose recovery answered `retry` tries again after a wait that doubles up to the maximum. */
 const RESTORE_RETRY_MILLISECONDS = 5000;
-const RESTORE_ATTEMPTS = 60;
+const MAX_RESTORE_RETRY_MILLISECONDS = 60_000;
 
 const RestoredDurable = Schema.Struct({
   share: Schema.String,
   path: Schema.String,
   uri: Schema.String,
-  /** The bodies of the memory in feed order; `null` is a delete. */
+  /** The bodies of the memory in feed order; `null` is a delete or a memory that the remote branch did not have. */
   versions: Schema.Array(Schema.NullOr(Schema.String)),
+  /** The sequence of the write of the lost volume that the latest version comes from, when it is known. */
+  sequence: Schema.optionalKey(Schema.Int),
 });
-const RecoveryFile = Schema.Struct({floor: Schema.Int, durables: Schema.Array(RestoredDurable)});
+const RecoveryFile = Schema.Struct({
+  floor: Schema.Int,
+  /** The writer epoch of the lost volume, absent when its operation IDs had none. */
+  previousEpoch: Schema.optionalKey(Schema.String),
+  durables: Schema.Array(RestoredDurable),
+});
 const decodeRecoveryFile = Schema.decodeUnknownOption(Schema.fromJsonString(RecoveryFile));
 type RestoredDurableEntry = typeof RestoredDurable.Type;
+type RecoveryState = typeof RecoveryFile.Type;
 
 export class TeamMemoryRecoveryError extends Schema.TaggedError<
   TeamMemoryRecoveryError,
   {readonly brand: unique symbol}
 >()('TeamMemoryRecoveryError', {message: Schema.String}) {}
 
+/** The restore state while the snapshot and the feed replay: the latest versions by URI. */
+interface Replay {
+  readonly durables: Map<
+    string,
+    {share: string; path: string; versions: (string | null)[]; sequence?: number; restore: boolean}
+  >;
+  readonly handoffs: Map<string, string | undefined>;
+  rejected: number;
+}
+
 /**
  * Restores a lost writer volume from the object store, before the writer starts. It runs only on a data home without
  * a write journal, the sign of a new empty volume, or to resume a recovery that a crash cut short. It reads the
- * latest snapshot and the change-feed records after it, writes the handoffs to the store at once (they are never in
- * Git), and keeps the durable memories in the recovery file until their share is served (`restoreShare`). Then it
- * raises the journal floor and the feed cursor to the last restored sequence, so new writes continue the feed. Only
- * a batch that was acknowledged but never uploaded is missing. A snapshot part that is missing or whose hash does
- * not match fails the start: the writer never serves a partial restore.
+ * latest snapshot that restores whole (a missing or damaged part falls back to the next older kept snapshot) and the
+ * change-feed records after it, writes the handoffs to the store at once (they are never in Git), and keeps the
+ * durable memories that may be missing in Git in the recovery file until their share is served (`restoreShare`).
+ * Then the journal starts a new writer epoch above the last restored sequence, so new writes continue the feed and an
+ * operation of the lost volume is never taken for a new one. Only a batch that was acknowledged but never uploaded is
+ * missing. A missing or damaged feed record fails the start: the writer never serves a partial restore. Only a
+ * handoff under the handoff root and a durable memory whose URI is its share root and owned path are restored; any
+ * other entry is refused and counted.
  */
 export const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
   runtime: TeamMemoryWriterOptions['runtime'],
@@ -79,106 +102,214 @@ export const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
   const home = runtime.agentContextHome;
   const recoveryFile = path.join(home, ...TEAM_MEMORY_RECOVERY_PATH);
   const location = {account: runtime.account, home, user: runtime.user};
+  const handoffsRoot = `${teamMemoryHandoffsRoot(runtime.user)}/`;
 
   const persistLock = yield* Semaphore.make(1);
   /** Shares restore in their own fibers; one write of the recovery file runs at a time. */
-  const persist = (floor: number, durables: readonly RestoredDurableEntry[]) =>
+  const persist = (state: RecoveryState) =>
     Semaphore.withPermits(
       persistLock,
       1,
     )(
-      durables.length === 0
+      state.durables.length === 0
         ? fs.remove(recoveryFile, {force: true})
-        : writeJsonFileDurably(fs, path.dirname(recoveryFile), recoveryFile, {durables, floor}),
+        : writeJsonFileDurably(fs, path.dirname(recoveryFile), recoveryFile, state),
     );
 
+  const isHandoff = (uri: string) => EffectString.startsWith(handoffsRoot)(uri) && !/(?:^|\/)\.\.?(?:\/|$)/u.test(uri);
+  const isDurable = (share: string, relativePath: string, uri: string) =>
+    OWNED_MEMORY_PATH.test(relativePath) && uri === `${cursorCloudMemoryRoot(runtime.user, share)}/${relativePath}`;
+
+  const addVersion = (
+    replay: Replay,
+    change: {readonly share: string; readonly path: string; readonly uri: string},
+    body: string | null,
+    restore: boolean,
+    sequence: number | undefined,
+  ) => {
+    const entry = replay.durables.get(change.uri) ?? {path: change.path, restore, share: change.share, versions: []};
+    entry.versions.push(body);
+    if (entry.versions.length > MAX_RESTORED_VERSIONS) entry.versions.shift();
+    entry.restore = restore;
+    if (sequence === undefined) delete entry.sequence;
+    else entry.sequence = sequence;
+    replay.durables.set(change.uri, entry);
+  };
+
+  /** Applies one archive entry of a snapshot part. */
+  const applyArchiveEntry = (replay: Replay, partName: string, entry: TeamMemorySnapshotArchiveEntry) => {
+    if (partName === 'handoffs') {
+      if (isHandoff(entry.uri)) replay.handoffs.set(entry.uri, entry.content);
+      else replay.rejected += 1;
+      return;
+    }
+    const share = EffectString.slice('share/'.length)(partName);
+    if (entry.path === undefined || !isDurable(share, entry.path, entry.uri)) {
+      replay.rejected += 1;
+      return;
+    }
+    const change = {path: entry.path, share, uri: entry.uri};
+    // An unpushed memory starts from the version that the remote branch had, so recovery can tell whether Git
+    // moved since.
+    if (entry.unpushed === true) addVersion(replay, change, entry.base ?? null, false, undefined);
+    addVersion(replay, change, entry.content, entry.unpushed === true, entry.sequence);
+  };
+
+  /** Applies one change-feed record. */
+  const applyRecord = (replay: Replay, record: TeamMemoryChangeFeedRecord) => {
+    for (const change of record.changes) {
+      const body = change.op === 'delete' ? undefined : change.body;
+      if (record.kind === 'handoff') {
+        if (isHandoff(change.uri)) replay.handoffs.set(change.uri, body);
+        else replay.rejected += 1;
+      } else if (change.share === undefined || change.path === undefined) replay.rejected += 1;
+      else if (!isDurable(change.share, change.path, change.uri)) replay.rejected += 1;
+      else
+        addVersion(
+          replay,
+          {path: change.path, share: change.share, uri: change.uri},
+          body ?? null,
+          // A remote change is the version that Git holds; only a server write may be missing in Git.
+          record.kind === 'durable',
+          record.kind === 'durable' ? record.sequence : undefined,
+        );
+    }
+  };
+
+  /** Loads one snapshot whole, or fails with the reason. */
+  const loadSnapshot = (key: string) =>
+    Effect.gen(function* () {
+      const manifest = yield* readSnapshotManifest(objectStore, key);
+      if (manifest === undefined) return yield* Effect.fail('the manifest is missing or does not parse');
+      const replay: Replay = {durables: new Map(), handoffs: new Map(), rejected: 0};
+      for (const part of manifest.parts) {
+        if (part.name !== 'handoffs' && !EffectString.startsWith('share/')(part.name)) continue;
+        const bytes = yield* objectStore.get(snapshotPartKey(part.hash));
+        if (bytes === undefined || bytes.length !== part.size || sha256HexSync(bytes) !== part.hash)
+          return yield* Effect.fail(`part ${part.name} is missing or damaged`);
+        const entries = decodeSnapshotArchive(bytes);
+        if (entries === undefined) return yield* Effect.fail(`part ${part.name} does not decode`);
+        for (const entry of entries) applyArchiveEntry(replay, part.name, entry);
+      }
+      return {manifest, replay};
+    });
+
+  /** The newest snapshot that loads whole, after each newer one that does not; `undefined` without any snapshot. */
+  const loadNewestSnapshot = Effect.gen(function* () {
+    const keys = yield* listSnapshotKeys(objectStore);
+    for (const key of EffectArray.reverse(keys)) {
+      const loaded = yield* loadSnapshot(key).pipe(
+        Effect.catch(reason =>
+          Effect.as(
+            Effect.logError(`Team memory volume recovery: snapshot ${key} cannot be restored (${String(reason)}).`),
+            undefined,
+          ),
+        ),
+      );
+      if (loaded !== undefined) return loaded;
+    }
+    if (keys.length > 0)
+      return yield* TeamMemoryRecoveryError.make({
+        message: 'No kept snapshot can be restored; the writer does not start. Check the object store.',
+      });
+    return undefined;
+  });
+
   const recoveryText = yield* fs.readFileString(recoveryFile).pipe(Effect.option);
-  let state = Option.getOrUndefined(Option.flatMap(recoveryText, decodeRecoveryFile));
+  let state: RecoveryState | undefined = Option.getOrUndefined(Option.flatMap(recoveryText, decodeRecoveryFile));
   if (Option.isSome(recoveryText) && state === undefined)
     return yield* TeamMemoryRecoveryError.make({
       message: `The volume recovery file ${recoveryFile} does not parse; the writer does not start. Check it, or remove it to give up the durable memories that it holds.`,
     });
   const journalExists = yield* fs.exists(path.join(home, ...TEAM_MEMORY_WRITE_JOURNAL_PATH));
   if (state === undefined && !journalExists) {
-    const manifest = yield* readLatestSnapshot(objectStore);
-    const after = manifest?.sequence ?? 0;
-    const records = yield* readChangeFeedAfter(objectStore, after);
-    if (manifest !== undefined || records.length > 0) {
-      const durables = new Map<string, {share: string; path: string; versions: (string | null)[]}>();
-      const handoffs = new Map<string, string | undefined>();
-      for (const part of manifest?.parts ?? []) {
-        const isShare = EffectString.startsWith('share/')(part.name);
-        if (part.name !== 'handoffs' && !isShare) continue;
-        const bytes = yield* objectStore.get(snapshotPartKey(part.hash));
-        const entries =
-          bytes === undefined || sha256HexSync(bytes) !== part.hash ? undefined : decodeSnapshotArchive(bytes);
-        if (entries === undefined)
-          return yield* TeamMemoryRecoveryError.make({
-            message: `Snapshot ${after} part ${part.name} is missing or damaged; the writer does not start.`,
-          });
-        for (const entry of entries)
-          if (!isShare) handoffs.set(entry.uri, entry.content);
-          else if (entry.path !== undefined)
-            durables.set(entry.uri, {
-              path: entry.path,
-              share: EffectString.slice('share/'.length)(part.name),
-              versions: [entry.content],
-            });
-      }
-      let last = after;
-      for (const record of records) {
-        if (record.sequence !== last + 1)
-          yield* Effect.logWarning(
-            `The change feed has no record between ${last} and ${record.sequence}; those batches are not restored.`,
-          );
-        last = Math.max(last, record.sequence);
-        for (const change of record.changes) {
-          const body = change.op === 'delete' ? undefined : change.body;
-          if (record.kind === 'handoff') handoffs.set(change.uri, body);
-          else if (change.share !== undefined && change.path !== undefined) {
-            const entry = durables.get(change.uri) ?? {path: change.path, share: change.share, versions: []};
-            entry.versions.push(body ?? null);
-            if (entry.versions.length > MAX_RESTORED_VERSIONS) entry.versions.shift();
-            durables.set(change.uri, entry);
-          }
-        }
-      }
+    const snapshot = yield* loadNewestSnapshot;
+    const after = snapshot?.manifest.sequence ?? 0;
+    const replay: Replay = snapshot?.replay ?? {durables: new Map(), handoffs: new Map(), rejected: 0};
+    let records = 0;
+    let previousEpoch = snapshot?.manifest.epoch;
+    const last = yield* foldChangeFeedAfter(objectStore, after, record =>
+      Effect.sync(() => {
+        records += 1;
+        previousEpoch = record.epoch;
+        applyRecord(replay, record);
+      }),
+    ).pipe(
+      Effect.mapError(reason =>
+        Predicate.isString(reason)
+          ? TeamMemoryRecoveryError.make({
+              message: `Team memory volume recovery cannot replay the change feed: ${reason}. The writer does not start, so it never serves a partial restore. Restore the record in the object store, or remove the records from that sequence on to give up their batches.`,
+            })
+          : reason,
+      ),
+    );
+    if (snapshot !== undefined || records > 0) {
+      if (replay.rejected > 0)
+        yield* Effect.logError(
+          `Team memory volume recovery refused ${replay.rejected} entries whose URI is outside their handoff or share root.`,
+        );
       // Handoffs first: a crash before the recovery file repeats the whole recovery, which writes them again.
-      for (const [uri, content] of handoffs)
+      for (const [uri, content] of replay.handoffs)
         yield* content === undefined
           ? Effect.ignore(store.remove(location, uri))
           : Effect.asVoid(store.write(location, uri, content, {mode: 'upsert'}));
       state = {
-        durables: EffectArray.flatMap([...durables], ([uri, entry]) =>
-          entry.versions.at(-1) === null || entry.versions.length === 0 ? [] : [{...entry, uri}],
+        durables: EffectArray.flatMap([...replay.durables], ([uri, entry]) =>
+          !entry.restore || entry.versions.length === 0 || entry.versions.at(-1) === null
+            ? []
+            : [
+                {
+                  path: entry.path,
+                  share: entry.share,
+                  uri,
+                  versions: entry.versions,
+                  ...(entry.sequence === undefined ? {} : {sequence: entry.sequence}),
+                },
+              ],
         ),
         floor: last,
+        ...(previousEpoch === undefined ? {} : {previousEpoch}),
       };
       yield* writeJsonFileDurably(fs, path.dirname(recoveryFile), recoveryFile, state);
       yield* Effect.logWarning(
-        `Team memory volume recovery: restored snapshot ${after} and the change feed through ${last}: ${handoffs.size} handoffs, ${state.durables.length} durable memories to check against Git.`,
+        `Team memory volume recovery: restored snapshot ${after} and the change feed through ${last}: ${replay.handoffs.size} handoffs, ${state.durables.length} durable memories to check against Git.`,
       );
     }
   }
   if (state !== undefined) {
-    // The journal and the feed continue after the restored sequence; both steps are idempotent.
+    // The journal continues after the restored sequence in a new epoch; a resumed recovery keeps both.
     const journal = yield* makeTeamMemoryWriteJournal(home);
-    yield* journal.raiseFloor(state.floor);
-    const cursorFile = path.join(home, ...TEAM_MEMORY_CHANGE_FEED_CURSOR_PATH);
-    if (!(yield* fs.exists(cursorFile))) yield* writeChangeFeedCursor(home, state.floor);
+    yield* journal.raiseFloor(state.floor, state.previousEpoch);
     if (state.durables.length === 0) yield* fs.remove(recoveryFile, {force: true});
   }
+  const restored = state;
   let durables: readonly RestoredDurableEntry[] = state?.durables ?? [];
-  const floor = state?.floor ?? 0;
+  /** Shares whose restore fiber runs; a second onboarding of one of them starts no second fiber. */
+  const restoring = new Set<string>();
 
   /**
    * Brings the restored durable memories of one served share into Git through the writer pipeline (see
    * `restoreDurable`), and removes each settled one from the recovery file. A share that answers `retry`, for
-   * example while it refreshes its store, tries again after a wait.
+   * example while it refreshes its store, tries again after a wait that doubles up to a minute, for the process
+   * lifetime.
    */
   const restoreShare = (writer: Pick<TeamMemoryWriter, 'restoreDurable'>, share: string) =>
+    Effect.suspend(() => {
+      if (restored === undefined || restoring.has(share)) return Effect.void;
+      restoring.add(share);
+      return restoreShareLoop(writer, share, restored).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            restoring.delete(share);
+          }),
+        ),
+      );
+    });
+
+  const restoreShareLoop = (writer: Pick<TeamMemoryWriter, 'restoreDurable'>, share: string, base: RecoveryState) =>
     Effect.gen(function* () {
-      for (let attempt = 0; attempt < RESTORE_ATTEMPTS; attempt += 1) {
+      let wait = RESTORE_RETRY_MILLISECONDS;
+      for (;;) {
         const waiting = EffectArray.filter(durables, entry => entry.share === share);
         if (waiting.length === 0) return;
         const settled = new Set<RestoredDurableEntry>();
@@ -188,6 +319,7 @@ export const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
               share,
               entry.path,
               EffectArray.map(entry.versions, version => version ?? undefined),
+              entry.sequence,
             )
             .pipe(
               Effect.catchCauseIf(
@@ -206,73 +338,79 @@ export const restoreTeamMemoryVolume = Effect.fnUntraced(function* (
           if (outcome !== 'retry' && outcome !== 'not-served') settled.add(entry);
         }
         durables = EffectArray.filter(durables, entry => !settled.has(entry));
-        yield* Effect.suspend(() => persist(floor, durables));
+        yield* Effect.suspend(() => persist({...base, durables}));
         if (EffectArray.every(durables, entry => entry.share !== share)) return;
-        yield* Effect.sleep(RESTORE_RETRY_MILLISECONDS);
+        yield* Effect.sleep(wait);
+        wait = Math.min(wait * 2, MAX_RESTORE_RETRY_MILLISECONDS);
       }
     });
 
   return {
     /** True while restored durable memories wait for a share. */
     pending: () => durables.length > 0,
+    /** True while the write of the lost volume with this sequence waits to be restored. */
+    pendingSequence: (sequence: number) => EffectArray.some(durables, entry => entry.sequence === sequence),
     restoreShare,
   };
 });
 
 export type TeamMemoryVolumeRecovery = Effect.Success<ReturnType<typeof restoreTeamMemoryVolume>>;
 
+/** The change feed and snapshot timings of the writer role; tests shorten them. */
+export interface TeamMemoryWriterRoleTuning {
+  readonly feedUploadDelayMilliseconds: number;
+  readonly snapshotIntervalMilliseconds: number;
+  readonly snapshotEarlyChanges: number;
+  readonly snapshotKeep: number;
+}
+
 export interface TeamMemoryWriterRoleOptions extends Omit<TeamMemoryWriterOptions, 'metrics' | 'shares'> {
   readonly metrics: TeamMemoryMetrics;
   readonly objectStore: TeamMemoryObjectStore;
   readonly shares?: TeamMemoryWriterOptions['shares'];
-  /** Test seams for the change feed and the snapshot schedule. */
-  readonly feedUploadDelayMilliseconds?: number;
-  readonly snapshotIntervalMilliseconds?: number;
-  readonly snapshotEarlyChanges?: number;
-  readonly snapshotKeep?: number;
+  readonly tuning?: Partial<TeamMemoryWriterRoleTuning>;
 }
 
 /**
  * The writer role: volume recovery first, then the write pipeline, the change feed uploader and the snapshot
- * publisher, all in the caller scope. The returned onboarding target restores the durable memories of a lost volume
- * as each share is served.
+ * publisher, all in the caller scope. The feed reports each upload pass on a queue that the snapshot publisher reads.
+ * The returned onboarding target restores the durable memories of a lost volume as each share is served; until they
+ * are restored, no scheduled snapshot publishes, so the restored snapshot and feed records stay.
  */
 export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: TeamMemoryWriterRoleOptions) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
   const store = yield* ResourceStore;
   const runtime = options.runtime;
+  const tuning = options.tuning ?? {};
   const recovery = yield* restoreTeamMemoryVolume(runtime, options.objectStore);
-  const writer = yield* makeTeamMemoryWriter({...options, shares: []});
+  const writer = yield* makeTeamMemoryWriter({...options, restoredPending: recovery.pendingSequence, shares: []});
   const location = {account: runtime.account, home: runtime.agentContextHome, user: runtime.user};
   const scope = yield* Effect.scope;
   const services = yield* Effect.context<Effect.Services<ReturnType<typeof collectTeamMemorySnapshotParts>>>();
+  const uploads = yield* Queue.unbounded<TeamMemoryFeedUpload>();
 
-  /** The feed reports its uploads to the snapshots, which start after it because they flush it first. */
-  const uploads: {notify: (count: number) => Effect.Effect<void>} = {notify: () => Effect.void};
   const feed = yield* makeTeamMemoryChangeFeed({
     home: runtime.agentContextHome,
     journal: writer.journal,
     objectStore: options.objectStore,
     onResult: options.metrics.changeFeedUpload,
-    onUploaded: count => uploads.notify(count),
+    onUploaded: (changes, through) => Effect.asVoid(Queue.offer(uploads, {changes, through})),
     // A durable body is the worktree file that Git committed, read in the share lock, so a rebase in flight never
-    // shows a partial state. A handoff, or a share that is not served, reads the store.
+    // shows a partial state; only a regular file inside the worktree is read. A handoff, or a share that is not
+    // served, reads the store.
     readBody: record =>
       Effect.gen(function* () {
         const share = record.share;
         const worktree = share === undefined ? undefined : writer.shareWorktree(share);
         const lock = share === undefined ? undefined : writer.lockFor(share);
         if (worktree !== undefined && lock !== undefined && record.path !== undefined)
-          return Option.getOrUndefined(
-            yield* lock(fs.readFileString(path.join(worktree, record.path)).pipe(Effect.option)),
-          );
+          return yield* lock(readWorktreeMemoryFile(worktree, record.path));
         return Option.getOrUndefined(yield* store.read(location, record.uri).pipe(Effect.option));
-      }),
-    ...(options.feedUploadDelayMilliseconds === undefined
+      }).pipe(Effect.provideContext(services)),
+    ...(tuning.feedUploadDelayMilliseconds === undefined
       ? {}
-      : {uploadDelayMilliseconds: options.feedUploadDelayMilliseconds}),
+      : {uploadDelayMilliseconds: tuning.feedUploadDelayMilliseconds}),
   });
+  const epoch = writer.journal.epoch();
   const snapshots = yield* makeTeamMemorySnapshots({
     collect: Effect.gen(function* () {
       const statuses = yield* writer.shareStatuses;
@@ -287,6 +425,7 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
                 {
                   id: status.share,
                   root: cursorCloudMemoryRoot(runtime.user, status.share),
+                  unpushed: (paths: readonly string[]) => writer.unpushedBases(status.share, paths),
                   worktree,
                   ...(lock === undefined ? {} : {lock}),
                 },
@@ -297,13 +436,15 @@ export const startTeamMemoryWriterRole = Effect.fnUntraced(function* (options: T
     flush: feed.flush,
     objectStore: options.objectStore,
     onResult: options.metrics.snapshotPublish,
-    ...(options.snapshotIntervalMilliseconds === undefined
+    paused: recovery.pending,
+    uploads,
+    ...(epoch === undefined ? {} : {epoch}),
+    ...(tuning.snapshotIntervalMilliseconds === undefined
       ? {}
-      : {intervalMilliseconds: options.snapshotIntervalMilliseconds}),
-    ...(options.snapshotEarlyChanges === undefined ? {} : {earlyChanges: options.snapshotEarlyChanges}),
-    ...(options.snapshotKeep === undefined ? {} : {keep: options.snapshotKeep}),
+      : {intervalMilliseconds: tuning.snapshotIntervalMilliseconds}),
+    ...(tuning.snapshotEarlyChanges === undefined ? {} : {earlyChanges: tuning.snapshotEarlyChanges}),
+    ...(tuning.snapshotKeep === undefined ? {} : {keep: tuning.snapshotKeep}),
   });
-  uploads.notify = snapshots.noteChanges;
 
   const addShare = (share: {readonly id: string; readonly worktree: string}) =>
     Effect.gen(function* () {

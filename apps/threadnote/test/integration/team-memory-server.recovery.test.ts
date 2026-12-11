@@ -34,6 +34,7 @@ import {
   startTeamMemoryWriterRole,
   TEAM_MEMORY_RECOVERY_PATH,
   type TeamMemoryWriterRole,
+  type TeamMemoryWriterRoleOptions,
 } from '@threadnote/threadnote/team_memory_server/recovery';
 import {SNAPSHOT_PREFIX} from '@threadnote/threadnote/team_memory_server/snapshots';
 import {TEAM_MEMORY_PUBLISH_NOTIFICATION_PATH} from '@threadnote/threadnote/team_memory_server/webhook';
@@ -54,8 +55,8 @@ const PROJECT = 'mobile-app';
 const SEED =
   'MEMORY\nkind: durable\nstatus: active\nproject: mobile-app\ntopic: release-train\nmemory_id: tn_mobile_release_train\n\nThe mobile release train leaves every Thursday at noon.\n';
 
-const structured = (result: {readonly structuredContent?: unknown}): Readonly<Record<string, unknown>> =>
-  Predicate.isObject(result.structuredContent) ? result.structuredContent : {};
+const structured = (result: {readonly structuredContent?: unknown} | undefined): Readonly<Record<string, unknown>> =>
+  Predicate.isObject(result?.structuredContent) ? result.structuredContent : {};
 
 /** Polls a live condition every 100 ms, at most 60 seconds. */
 const eventually = <E, R>(what: string, check: Effect.Effect<boolean, E, R>) =>
@@ -91,7 +92,7 @@ const startWriter = Effect.fnUntraced(function* (
   remote: string,
   objectStore: TeamMemoryObjectStore,
   git: ShareGitRunner,
-  options: {readonly snapshotIntervalMilliseconds?: number} = {},
+  tuning: TeamMemoryWriterRoleOptions['tuning'] = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -112,7 +113,7 @@ const startWriter = Effect.fnUntraced(function* (
     metrics,
     objectStore,
     runtime,
-    ...options,
+    tuning,
   });
   yield* loadRecallIndexData(runtime, {includeInactive: false, validateNow: true});
   const config = {
@@ -148,7 +149,8 @@ const startWriter = Effect.fnUntraced(function* (
       structured,
     );
   const read = (uri: string) => Effect.map(registry.invokeTool('read_context', {uri}), JSON.stringify);
-  return {home, read, remember, role};
+  const status = (operationId: unknown) => Effect.map(role.writer.writeStatus(String(operationId)), structured);
+  return {home, read, remember, role, status};
 });
 
 const remoteHas = (remote: string, file: string) =>
@@ -213,7 +215,13 @@ describe('team memory volume recovery', () => {
             );
             // The volume is lost at once, before the feed uploads the last batch.
             expect(first.role.feed.uploadedThrough()).toBeLessThan(Number(lost.sequence));
-            return {after: String(after.memoryUri), before: String(before.memoryUri), lost: Number(lost.sequence)};
+            return {
+              after: String(after.memoryUri),
+              before: String(before.memoryUri),
+              lost: Number(lost.sequence),
+              lostOperation: lost.operationId,
+              missingOperation: missing.operationId,
+            };
           }),
         );
         expect(yield* remoteHas(remote, durablePath('missing-note'))).toBe(false);
@@ -247,6 +255,83 @@ describe('team memory volume recovery', () => {
         expect(records[2]).toMatchObject({changes: [{path: durablePath('missing-note')}], kind: 'durable'});
         const next = yield* second.remember('handoff', 'recovery-next', 'A handoff after the recovery.');
         expect(Number(next.sequence)).toBe(handoffs.lost + 1);
+        // The new volume writes in a new epoch: the lost operation reports `lost`, never the state of the restored
+        // commit that took its sequence, and the restored operation is settled.
+        expect(next.operationId).toMatch(/^tm-[0-9a-f]{8}-\d+$/u);
+        expect(yield* second.status(handoffs.lostOperation)).toMatchObject({state: 'lost'});
+        expect(yield* second.status(handoffs.missingOperation)).toMatchObject({state: 'settled'});
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    240_000,
+  );
+
+  effectIt.live(
+    'an update that was committed but not pushed restores when Git still has the pushed version, and is a conflict when Git changed it since',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-recovery-update-'});
+        const remote = yield* makeBareShareRemote(root, SHARE, SEED);
+        const objectStore = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
+        const durablePath = (topic: string) => `durable/projects/${PROJECT}/${topic}.md`;
+
+        // The first volume pushes two memories, then updates both while the share cannot push, publishes a snapshot
+        // that covers the updates, and is lost.
+        const updates = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const git = yield* makeControlledGit;
+            const first = yield* startWriter(root, 'volume-1', remote, objectStore, git.runner);
+            yield* first.remember('durable', 'kept-note', 'The kept note, first version.');
+            yield* first.remember('durable', 'raced-note', 'The raced note, first version.');
+            yield* eventually('both notes in Git', remoteHas(remote, durablePath('raced-note')));
+            yield* eventually(
+              'the pushes to settle',
+              Effect.map(first.role.writer.shareStatuses, statuses =>
+                EffectArray.every(statuses, status => status.unpushedCommits === 0),
+              ),
+            );
+            git.state.blockPush = true;
+            const kept = yield* first.remember('durable', 'kept-note', 'The kept note, second version.');
+            const raced = yield* first.remember('durable', 'raced-note', 'The raced note, second version.');
+            yield* first.role.snapshots.publish;
+            return {kept: kept.operationId, raced: raced.operationId};
+          }),
+        );
+        expect(yield* gitIn(remote, 'show', `main:${durablePath('kept-note')}`)).toContain('first version');
+
+        // A laptop changes the raced note in Git after the snapshot.
+        const laptop = path.join(root, 'laptop');
+        yield* runCommand('git', ['clone', remote, laptop]);
+        yield* gitIdentity(laptop);
+        const racedFile = path.join(laptop, ...EffectString.split('/')(durablePath('raced-note')));
+        yield* fs.writeFileString(
+          racedFile,
+          EffectString.replace(
+            'The raced note, first version.',
+            'The raced note, laptop version.',
+          )(yield* fs.readFileString(racedFile)),
+        );
+        yield* gitIn(laptop, 'commit', '-am', 'laptop edit');
+        yield* gitIn(laptop, 'push', 'origin', 'HEAD:main');
+
+        const second = yield* startWriter(root, 'volume-2', remote, objectStore, (yield* makeControlledGit).runner);
+        yield* eventually(
+          'the kept update in Git',
+          Effect.map(
+            runCommand('git', ['-C', remote, 'show', `main:${durablePath('kept-note')}`], {allowFailure: true}),
+            result => EffectString.includes('The kept note, second version.')(result.stdout),
+          ),
+        );
+        yield* eventually(
+          'the recovery file to settle',
+          Effect.map(fs.exists(path.join(second.home, ...TEAM_MEMORY_RECOVERY_PATH)), exists => !exists),
+        );
+        // Git keeps the laptop version; the restored update is a share conflict, and its operation says so.
+        expect(yield* gitIn(remote, 'show', `main:${durablePath('raced-note')}`)).toContain('laptop version');
+        expect(yield* second.status(updates.raced)).toMatchObject({state: 'conflict'});
+        expect(yield* second.status(updates.kept)).toMatchObject({state: 'settled'});
+        const conflicts = yield* second.role.writer.shareConflicts(SHARE);
+        expect(JSON.stringify(conflicts)).toContain('raced-note');
       }).pipe(provideTestLayer(ApplicationLayer)),
     240_000,
   );

@@ -1,5 +1,6 @@
 import {Console, Effect, FileSystem, Path, Schedule, Schema} from 'effect';
 import {Command, Flag} from 'effect/cli';
+import {SystemInfo} from '@threadnote/platform/system';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import type {CliRuntimeRunner} from '../effect/cli_runtime_contract.js';
 import {
@@ -17,6 +18,9 @@ import {
 const TEAM_MEMORY_SERVER_ROLES = ['all'] as const;
 const DEFAULT_TEAM_MEMORY_PORT = 8080;
 const DEFAULT_TEAM_MEMORY_ADMIN_PORT = 8081;
+
+/** The environment opt-in for a local directory object store, which does not survive the loss of the machine. */
+export const TEAM_MEMORY_ALLOW_LOCAL_OBJECT_STORE_ENV = 'THREADNOTE_TEAM_MEMORY_ALLOW_LOCAL_OBJECT_STORE';
 
 export const TEAM_MEMORY_SERVER_INSTRUCTIONS =
   'Threadnote team memory. Call recall_context at the start of a task and pass project. Results are unread threadnote:// pointers that name their share; read useful ones with read_context. At the end of a task, write a handoff with remember_context. Pass project, and pass share for a new durable project. Never store secrets, credentials, customer data, or raw logs.';
@@ -94,6 +98,13 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     );
   const metrics = makeTeamMemoryMetrics();
   const objectStoreConfig = initial.objectStore;
+  if (
+    'directory' in objectStoreConfig &&
+    (yield* SystemInfo).environment()[TEAM_MEMORY_ALLOW_LOCAL_OBJECT_STORE_ENV] !== '1'
+  )
+    return yield* TeamMemoryServeError.make({
+      message: `The writer role refuses the local directory object store ${objectStoreConfig.directory}: it does not survive the loss of this machine. Configure an S3 bucket, or set ${TEAM_MEMORY_ALLOW_LOCAL_OBJECT_STORE_ENV}=1 for local runs and tests.`,
+    });
   if ('directory' in objectStoreConfig)
     yield* Console.error(
       `Team memory object store is the local directory ${objectStoreConfig.directory}; it is for local runs and tests and does not survive the loss of this machine.`,

@@ -39,6 +39,7 @@ import {
   makeDefaultShareGitRunner,
   sameContent,
   MAX_UNRESOLVED_FILES,
+  OWNED_MEMORY_DIRECTORY,
   OWNED_MEMORY_PATH,
   type ShareGitRunner,
   teamMemoryContentDigest,
@@ -64,7 +65,6 @@ import {
 } from './share_health.js';
 import {
   makeTeamMemoryWriteJournal,
-  teamMemoryOperationId,
   teamMemoryOperationSequence,
   type TeamMemoryWriteJournal,
   type TeamMemoryWriteRecord,
@@ -93,8 +93,11 @@ export type TeamMemoryRestoreOutcome = 'committed' | 'conflict' | 'in-git' | 'no
 /** Volume recovery looks for a restored version in this many commits of the memory file. */
 const RESTORE_HISTORY_COMMITS = 200;
 
-/** `settled` is an older write whose record left memory: a durable write in Git, or a stored or replaced handoff. */
-export type TeamMemoryOperationState = 'conflict' | 'pending' | 'pushed' | 'settled' | 'stored' | 'stuck';
+/**
+ * `settled` is an older write whose record left memory: a durable write in Git, or a stored or replaced handoff.
+ * `lost` is a write of a lost writer volume whose batch never reached the change feed.
+ */
+export type TeamMemoryOperationState = 'conflict' | 'lost' | 'pending' | 'pushed' | 'settled' | 'stored' | 'stuck';
 
 export interface TeamMemoryWriterShare {
   readonly id: string;
@@ -119,6 +122,8 @@ export interface TeamMemoryWriterOptions {
    * never ends, so the refresh that an operator retry queues cannot race the push lane rebase that it checks.
    */
   readonly refreshDebounceMilliseconds?: number;
+  /** True when volume recovery still waits to bring this write of the lost volume into Git. */
+  readonly restoredPending?: (sequence: number) => boolean;
 }
 
 export interface TeamMemoryShareStatus {
@@ -442,7 +447,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
   const receiptFields = (lane: Lane, record: TeamMemoryWriteRecord, now: number) => {
     const operation = journal.operation(record.sequence);
     return {
-      operationId: teamMemoryOperationId(record.sequence),
+      operationId: journal.operationId(record.sequence),
       pushState:
         operation?._tag === 'known' && operation.conflict
           ? ('conflict' as const)
@@ -595,7 +600,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
               uri: structured.memoryUri,
               ...(digest === undefined ? {} : {digest}),
             });
-      const operationId = teamMemoryOperationId(record.sequence);
+      const operationId = journal.operationId(record.sequence);
       return {
         ...result,
         content: [
@@ -634,6 +639,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
     }).pipe(Effect.provideContext(services));
 
   const statusText: Readonly<Record<TeamMemoryOperationState, string>> = {
+    lost: 'The writer volume was lost before this write reached the change feed, so the server could not restore it. If it was pushed before the loss, Git has it. Read the memory, and write it again when it is missing.',
     conflict:
       'A newer change to the same memory reached Git first. Git and the server now hold that version; the operator can recover yours from the share conflicts. Read the memory, merge, and write again with its contentHash.',
     pending: 'The write is durable on the server and waits for its push. Do not resubmit it.',
@@ -645,16 +651,43 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       'The write is durable on the server, but its share is stuck and does not push. Do not resubmit it; operators are alerted.',
   };
 
+  const unknownOperation = (operationId: string) =>
+    teamMemoryWriteFailure('unknown-operation', `No team memory write has operationId ${operationId}.`, {
+      operationId,
+    });
+
+  /**
+   * The state of a write of the volume that the last recovery replaced. A sequence above the recovery floor never
+   * reached the feed and is `lost`; one at or below it was restored, so it is `conflict` when recovery kept it as a
+   * share conflict, `pending` while recovery still waits to bring it into Git, and `settled` otherwise. A write of an
+   * older volume is unknown.
+   */
+  const earlierEpochStatus = (operationId: string, epoch: string | undefined, sequence: number) => {
+    const recovered = journal.recovered();
+    if (recovered === undefined || epoch !== recovered.previousEpoch) return unknownOperation(operationId);
+    const state: TeamMemoryOperationState =
+      sequence > recovered.floor
+        ? 'lost'
+        : journal.isRestoredConflict(sequence)
+          ? 'conflict'
+          : options.restoredPending?.(sequence) === true
+            ? 'pending'
+            : 'settled';
+    return {
+      content: [{type: 'text' as const, text: `${operationId}: ${state}. ${statusText[state]}`}],
+      structuredContent: {operationId, retrySafe: false, sequence, state},
+    } satisfies CallToolResult;
+  };
+
   /** The state of a server write operation, or `undefined` when the ID is not a server operation. */
   const writeStatus = (operationId: string) =>
     Effect.gen(function* () {
-      const sequence = teamMemoryOperationSequence(operationId);
-      if (sequence === undefined) return undefined;
+      const parsed = teamMemoryOperationSequence(operationId);
+      if (parsed === undefined) return undefined;
+      const sequence = parsed.sequence;
+      if (parsed.epoch !== journal.epoch()) return earlierEpochStatus(operationId, parsed.epoch, sequence);
       const operation = journal.operation(sequence);
-      if (operation === undefined)
-        return teamMemoryWriteFailure('unknown-operation', `No team memory write has operationId ${operationId}.`, {
-          operationId,
-        });
+      if (operation === undefined) return unknownOperation(operationId);
       if (operation._tag === 'settled')
         return {
           content: [{type: 'text' as const, text: `${operationId}: settled. ${statusText.settled}`}],
@@ -825,9 +858,17 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
    * Git has is the base of the missing write: when HEAD still holds that base (or neither has the file), the latest
    * version is written to the worktree and committed like a write, with a journal record, and the push lane pushes
    * it. When Git changed the memory since that base, Git wins as in a rebase conflict: a conflict record keeps the
-   * restored version for the operator. A share that refreshes its store, or that is stuck, answers `retry`.
+   * restored version for the operator, and the journal marks `sequence`, the write of the lost volume, as a restored
+   * conflict. The snapshot puts the pushed version of an unpushed memory first in `versions`, so a memory whose
+   * update was committed but not pushed restores when Git still holds the pushed version. A share that refreshes its
+   * store, or that is stuck, answers `retry`.
    */
-  const restoreDurable = (share: string, relativePath: string, versions: readonly (string | undefined)[]) =>
+  const restoreDurable = (
+    share: string,
+    relativePath: string,
+    versions: readonly (string | undefined)[],
+    sequence?: number,
+  ) =>
     Effect.gen(function* () {
       const lane = lanes.get(share);
       if (lane === undefined) return 'not-served' as const;
@@ -885,6 +926,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
             },
             yield* Clock.currentTimeMillis,
           );
+          if (sequence !== undefined) yield* journal.markRestoredConflict([sequence]);
           return 'conflict' as const;
         }).pipe(
           Effect.provideService(ShareWorktreeFileFsync, true),
@@ -894,6 +936,52 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
       );
       yield* reconciler.refreshStore(lane, call.refresh);
       return outcome;
+    });
+
+  /**
+   * For a snapshot, in the share lock that the caller holds: the memory files among `paths` whose worktree content
+   * differs from the remote branch, each with its content on the remote branch (`undefined` when the remote branch
+   * does not have the file) and the sequence of its last write. Volume recovery uses that pushed version as the base
+   * of the unpushed one. Without a remote branch, every file is unpushed. It fails when Git cannot tell.
+   */
+  const unpushedBases = (share: string, paths: readonly string[]) =>
+    Effect.gen(function* () {
+      const lane = lanes.get(share);
+      if (lane === undefined || lane.branch === undefined) return yield* Effect.fail('share-branch-unknown' as const);
+      const upstream = `refs/remotes/origin/${lane.branch}`;
+      const hasUpstream =
+        (yield* git.run(lane.worktree, ['rev-parse', '--verify', '--quiet', upstream])).exitCode === 0;
+      let changed: readonly string[] = paths;
+      if (hasUpstream) {
+        const diff = yield* git.run(lane.worktree, [
+          'diff',
+          '--no-renames',
+          '--name-only',
+          '-z',
+          upstream,
+          '--',
+          OWNED_MEMORY_DIRECTORY,
+        ]);
+        if (diff.exitCode !== 0) return yield* Effect.fail('git-diff-failed' as const);
+        const differing = new Set(EffectString.split('\0')(diff.stdout));
+        changed = EffectArray.filter(paths, file => differing.has(file));
+      }
+      const bases = hasUpstream
+        ? yield* reconciler.showMany(
+            lane,
+            EffectArray.map(changed, file => [upstream, file] as const),
+          )
+        : new Map<string, string | undefined>();
+      return new Map(
+        EffectArray.map(changed, file => {
+          const sequence = journal.lastWriteForUri(`${lane.root}/${file}`)?.sequence;
+          const base = bases.get(`${upstream}:${file}`);
+          return [
+            file,
+            {...(base === undefined ? {} : {base}), ...(sequence === undefined ? {} : {sequence})},
+          ] as const;
+        }),
+      );
     });
 
   /**
@@ -1004,6 +1092,7 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
     /** The worktree of a served share, or `undefined`. */
     shareWorktree: (share: string) => lanes.get(share)?.worktree,
     stuckShareNotices,
+    unpushedBases,
     writeDurable,
     writeStatus,
   };

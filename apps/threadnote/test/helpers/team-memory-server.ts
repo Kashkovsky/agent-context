@@ -13,6 +13,11 @@ import {
 import {makeTeamMemoryHttpApp, type TeamMemoryHttpAppOptions} from '@threadnote/threadnote/team_memory_server/http';
 import type {CommandResult} from '@threadnote/platform/command';
 import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
+import {makeLocalDirectoryObjectStore} from '@threadnote/threadnote/team_memory_server/object_store';
+import {
+  startTeamMemoryWriterRole,
+  type TeamMemoryWriterRoleOptions,
+} from '@threadnote/threadnote/team_memory_server/recovery';
 import {makeTeamMemoryWriter, type ShareGitRunner} from '@threadnote/threadnote/team_memory_server/write_pipeline';
 import {runCommand} from '@threadnote/threadnote/utils';
 
@@ -258,6 +263,33 @@ export const startScriptedWriter = Effect.fnUntraced(function* (
     shares: [{id: 'docs', worktree}],
   });
 });
+
+/** A writer data home with one empty share worktree `docs` and a local object store beside it. */
+export const makeWriterRoleHome = Effect.fnUntraced(function* (user: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-role-'});
+  const home = path.join(root, 'home');
+  const worktree = path.join(home, 'shared', 'docs');
+  yield* fs.makeDirectory(path.join(worktree, 'durable', 'projects', 'demo'), {recursive: true});
+  const objectStore = yield* makeLocalDirectoryObjectStore(path.join(root, 'bucket'));
+  const runtime = {account: 'local', agentContextHome: home, agentId: 'threadnote', user};
+  return {home, objectStore, root, runtime, worktree};
+});
+
+export type WriterRoleHome = Effect.Success<ReturnType<typeof makeWriterRoleHome>>;
+
+/** The writer role over a role home, with scripted Git that succeeds; `overrides` replace its options. */
+export const startScriptedWriterRole = (home: WriterRoleHome, overrides: Partial<TeamMemoryWriterRoleOptions> = {}) =>
+  startTeamMemoryWriterRole({
+    batchWindowMilliseconds: 0,
+    git: makeScriptedShareGit(() => Effect.succeed(gitResult())).runner,
+    metrics: makeTeamMemoryMetrics(),
+    objectStore: home.objectStore,
+    runtime: home.runtime,
+    shares: [{id: 'docs', worktree: home.worktree}],
+    ...overrides,
+  });
 
 /** Lets the forked fibers run, without moving the test clock. */
 export const settleFibers = Effect.gen(function* () {

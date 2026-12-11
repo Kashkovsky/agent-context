@@ -113,6 +113,7 @@ const startServer = Effect.fnUntraced(function* (fixture: {configPath: string; h
             ...process.env,
             NO_COLOR: '1',
             THREADNOTE_ACCOUNT: 'local',
+            THREADNOTE_TEAM_MEMORY_ALLOW_LOCAL_OBJECT_STORE: '1',
             THREADNOTE_HOME: fixture.home,
             THREADNOTE_MANIFEST: fixture.manifestPath,
             THREADNOTE_USER: USER,

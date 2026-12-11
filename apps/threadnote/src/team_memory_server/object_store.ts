@@ -1,4 +1,4 @@
-import {Array as EffectArray, Effect, FileSystem, Option, Path, Schema, String as EffectString} from 'effect';
+import {Array as EffectArray, Duration, Effect, FileSystem, Option, Path, Schema, String as EffectString} from 'effect';
 import {syncDirectoryBestEffort, syncWritableFile} from '@threadnote/platform/file/durability';
 
 export class TeamMemoryObjectStoreError extends Schema.TaggedError<
@@ -23,7 +23,7 @@ export interface TeamMemoryObjectStore {
 /** The S3 settings of the writer role; credentials come from the environment that Bun reads. */
 export interface TeamMemoryS3Config {
   readonly bucket: string;
-  /** A key prefix inside the bucket, for example the deployment name. */
+  /** A key prefix inside the bucket, for example the deployment name; an empty prefix is no prefix. */
   readonly prefix?: string;
   readonly region?: string;
   readonly endpoint?: string;
@@ -43,9 +43,13 @@ const failure = (operation: string, key: string) => (cause: unknown) =>
     operation,
   });
 
+/** One S3 call fails after this time, so a hung connection never stops the change feed or a snapshot for good. */
+const S3_CALL_TIMEOUT = Duration.seconds(60);
+
 /**
- * The S3 object store with the Bun built-in client. Bun reads the credentials from `S3_ACCESS_KEY_ID` and
- * `S3_SECRET_ACCESS_KEY` or the `AWS_` names, so no secret is in the config file.
+ * The S3 object store with the Bun built-in client. Bun's `S3Client` takes credentials only from static options or
+ * from the environment (`S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_SESSION_TOKEN`, or the `AWS_` names); it
+ * does not read AWS profile files, instance metadata or web identity tokens. No secret is in the config file.
  */
 export function makeS3ObjectStore(config: TeamMemoryS3Config): TeamMemoryObjectStore {
   const client = new Bun.S3Client({
@@ -53,55 +57,60 @@ export function makeS3ObjectStore(config: TeamMemoryS3Config): TeamMemoryObjectS
     ...(config.region === undefined ? {} : {region: config.region}),
     ...(config.endpoint === undefined ? {} : {endpoint: config.endpoint}),
   });
-  const base = config.prefix === undefined ? '' : `${EffectString.replace(/\/+$/u, '')(config.prefix)}/`;
+  const prefix = EffectString.replace(/\/+$/u, '')(config.prefix ?? '');
+  const base = prefix === '' ? '' : `${prefix}/`;
   const full = (key: string) => `${base}${key}`;
+  const call = <A>(operation: string, key: string, run: () => Promise<A>) =>
+    Effect.tryPromise({catch: failure(operation, key), try: run}).pipe(
+      Effect.timeoutOrElse({
+        duration: S3_CALL_TIMEOUT,
+        orElse: () => Effect.fail(failure(operation, key)(new Error('The S3 call timed out.'))),
+      }),
+    );
   return {
     put: (key, bytes) =>
       Effect.andThen(
         checkKey('put', key),
-        Effect.tryPromise({catch: failure('put', key), try: () => client.write(full(key), bytes)}),
+        call('put', key, () => client.write(full(key), bytes)),
       ),
     get: key =>
       Effect.andThen(
         checkKey('get', key),
-        Effect.tryPromise({
-          catch: failure('get', key),
-          try: async () => {
-            const file = client.file(full(key));
-            if (!(await file.exists())) return undefined;
-            return new Uint8Array(await file.arrayBuffer());
-          },
+        call('get', key, async () => {
+          const file = client.file(full(key));
+          if (!(await file.exists())) return undefined;
+          return new Uint8Array(await file.arrayBuffer());
         }),
       ),
-    list: prefix =>
-      Effect.tryPromise({
-        catch: failure('list', prefix),
-        try: async () => {
-          const keys: string[] = [];
-          let continuationToken: string | undefined;
-          do {
-            const page = await client.list({
-              prefix: full(prefix),
-              ...(continuationToken === undefined ? {} : {continuationToken}),
-            });
-            for (const entry of page.contents ?? [])
-              if (EffectString.startsWith(base)(entry.key)) keys.push(EffectString.slice(base.length)(entry.key));
-            continuationToken = page.isTruncated === true ? page.nextContinuationToken : undefined;
-          } while (continuationToken !== undefined);
-          return keys.sort();
-        },
+    list: listPrefix =>
+      call('list', listPrefix, async () => {
+        const keys: string[] = [];
+        let continuationToken: string | undefined;
+        do {
+          const page = await client.list({
+            prefix: full(listPrefix),
+            ...(continuationToken === undefined ? {} : {continuationToken}),
+          });
+          for (const entry of page.contents ?? [])
+            if (EffectString.startsWith(base)(entry.key)) keys.push(EffectString.slice(base.length)(entry.key));
+          continuationToken = page.isTruncated === true ? page.nextContinuationToken : undefined;
+        } while (continuationToken !== undefined);
+        return keys.sort();
       }),
     delete: key =>
       Effect.andThen(
         checkKey('delete', key),
-        Effect.tryPromise({catch: failure('delete', key), try: () => client.delete(full(key))}),
+        call('delete', key, () => client.delete(full(key))),
       ),
   };
 }
 
+/** The temporary file of a local put: the key, then a unique suffix, so concurrent puts never share one. */
+const LOCAL_TEMPORARY = /\.tmp-[0-9a-f]{16}$/u;
+
 /**
- * An object store in a local directory, for tests and local runs. A put writes a temporary file, fsyncs it and
- * renames it over the key, so a reader sees a whole object or none.
+ * An object store in a local directory, for tests and local runs. A put writes a temporary file with a unique name,
+ * fsyncs it and renames it over the key, so a reader sees a whole object or none.
  */
 export const makeLocalDirectoryObjectStore = Effect.fnUntraced(function* (root: string) {
   const fs = yield* FileSystem.FileSystem;
@@ -118,17 +127,33 @@ export const makeLocalDirectoryObjectStore = Effect.fnUntraced(function* (root: 
         yield* checkKey('put', key);
         const file = fileOf(key);
         yield* fs.makeDirectory(path.dirname(file), {recursive: true}).pipe(mapped('put', key));
-        const temporary = `${file}.tmp-put`;
+        const suffix = EffectArray.join(
+          EffectArray.map([...globalThis.crypto.getRandomValues(new Uint8Array(8))], byte =>
+            EffectString.padStart(2, '0')(byte.toString(16)),
+          ),
+          '',
+        );
+        const temporary = `${file}.tmp-${suffix}`;
         yield* fs.writeFile(temporary, bytes).pipe(mapped('put', key));
         yield* syncWritableFile(fs, temporary).pipe(mapped('put', key));
-        yield* fs.rename(temporary, file).pipe(mapped('put', key));
+        yield* fs.rename(temporary, file).pipe(
+          mapped('put', key),
+          Effect.onError(() => Effect.ignore(fs.remove(temporary, {force: true}))),
+        );
         yield* syncDirectoryBestEffort(fs, path.dirname(file));
       }),
     get: key =>
       Effect.gen(function* () {
         yield* checkKey('get', key);
-        const read = yield* fs.readFile(fileOf(key)).pipe(Effect.option);
-        return Option.getOrUndefined(read);
+        // Only a missing file is a missing key; any other read failure is an error.
+        return yield* fs.readFile(fileOf(key)).pipe(
+          Effect.catchIf(
+            error => error.reason._tag === 'NotFound',
+            () => Effect.void,
+          ),
+          Effect.map(bytes => bytes ?? undefined),
+          mapped('get', key),
+        );
       }),
     list: prefix =>
       Effect.gen(function* () {
@@ -138,7 +163,7 @@ export const makeLocalDirectoryObjectStore = Effect.fnUntraced(function* (root: 
         const keys = EffectArray.map(entries, entry => EffectArray.join(EffectString.split(path.sep)(entry), '/'));
         const files: string[] = [];
         for (const key of keys) {
-          if (!EffectString.startsWith(prefix)(key) || EffectString.endsWith('.tmp-put')(key)) continue;
+          if (!EffectString.startsWith(prefix)(key) || LOCAL_TEMPORARY.test(key)) continue;
           const info = yield* fs.stat(fileOf(key)).pipe(Effect.option);
           if (Option.isSome(info) && info.value.type === 'File') files.push(key);
         }
