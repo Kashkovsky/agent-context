@@ -333,6 +333,13 @@ describe('code graph incremental-overlay properties', () => {
       lookupKeyForm: 'typescript-path-unscoped',
       published: false,
     });
+    // Workspace attribution scopes every TypeScript key, so production facts carry the scoped member form.
+    expect(
+      assessCodeGraphResolutionSymbolPublication({
+        ...method,
+        lookupKeys: [EffectString.replace('typescript:path:', 'typescript:project-a:path:')(memberKey)],
+      }),
+    ).toEqual({gate: 'own-path-local', lookupKeyForm: 'typescript-path-scoped', published: false});
     expect(
       assessCodeGraphResolutionSymbolPublication({
         ...method,
