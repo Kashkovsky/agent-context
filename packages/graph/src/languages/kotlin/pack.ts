@@ -3,6 +3,7 @@ import {Option} from 'effect';
 import type {Node} from 'web-tree-sitter';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {
+  declarationModifierText,
   extractTreeSitterFacts,
   TREE_SITTER_EXTRACTOR_POLICY_VERSION,
   type TreeSitterLanguageDefinition,
@@ -71,7 +72,7 @@ const definition: TreeSitterLanguageDefinition = {
     return name.text;
   },
   declarationQuery: DECLARATIONS,
-  exported: node => !/\bprivate\b/.test(header(node)),
+  exported: node => !/\bprivate\b/.test(declarationModifierText(node)),
   id: 'kotlin',
   importFromNode: node => parseJvmImport(node.text),
   lookupKeysForSymbol: jvmSymbolLookupKeys,
@@ -105,7 +106,7 @@ const definition: TreeSitterLanguageDefinition = {
 };
 
 const extractorVersion = sha256HexSync(
-  `tree-sitter-kotlin-v2-package-name-leaves\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${KOTLIN_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
+  `tree-sitter-kotlin-v3-modifier-visibility\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${KOTLIN_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
 );
 
 export const codeGraphLanguagePack: CodeGraphLanguagePack = {
