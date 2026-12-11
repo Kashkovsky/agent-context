@@ -4,7 +4,6 @@ import {
   FileSystem,
   Option,
   Path,
-  Random,
   Schema,
   Semaphore,
   String as EffectString,
@@ -14,38 +13,28 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {uriSegment} from '@threadnote/workspace/manifest';
 import {writeJsonFileDurably} from './lane.js';
-import {type ToolResultLike, withNotice} from './tool_notice.js';
+import {type ToolResultLike, withNotice} from './read_consistency.js';
 import {teamMemoryHandoffsRoot} from './snapshots.js';
 import type {TeamMemoryWriteAppend, TeamMemoryWriteJournal} from './write_journal.js';
 
 /**
  * The handoff URIs whose store change may be ahead of the journal: a cleanup step records them before it changes the
- * store, and a failed journal append records its batch. The next handoff batch journals them again.
+ * store, and a failed journal append records its batch. Later handoff batches journal them again.
  */
 const TEAM_MEMORY_PENDING_HANDOFF_JOURNAL_PATH = ['threadnote', 'team-memory', 'handoff-journal-pending.json'] as const;
 
-/**
- * One pending URI. `owner` names the cleanup step that marked it before its store change; an entry without an owner
- * has a complete store change. An owner that is not live in this process (a step that ended, or an earlier run)
- * counts as no owner.
- */
-const PendingEntry = Schema.Struct({owner: Schema.optional(Schema.String), uri: Schema.String});
-type PendingEntry = typeof PendingEntry.Type;
-
-const decodePending = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Array(Schema.Union([Schema.String, PendingEntry]))),
-);
+const decodePendingUris = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 type HandoffAppend = TeamMemoryWriteAppend & {readonly kind: 'handoff'};
 
 /**
  * The handoff journal of the writer: it keeps the change feed equal to the store when a handoff change and its
  * journal append do not both finish. The change feed reads the store for each journaled URI, so journaling a URI
- * again is always safe. `markPending` makes URIs durable before a store change and returns an owner; `append` journals
- * one batch with every pending URI first. After a successful append, it removes only the pending entries whose store
- * change is complete: entries without a live owner, and the entries of its own owner. So a batch of another writer
- * call never clears the URIs of a cleanup step that has not changed the store yet. A failed append keeps its URIs
- * pending, so the next batch or the next start journals them. `release` ends an owner when its step ends.
+ * again is always safe. `markPending` makes URIs durable before a store change; `append` journals one batch with
+ * every pending URI first. After a successful append, it removes from the pending file only the URIs that its own
+ * batch names, so a batch of another call never clears the URIs of a cleanup step that has not changed the store yet.
+ * A batch that names no URI clears every pending URI: the writer runs one at start, before any cleanup step, so it
+ * clears what a crashed step left. A failed append adds its URIs to the pending file.
  */
 export const makeTeamMemoryHandoffJournal = Effect.fnUntraced(function* (
   home: string,
@@ -55,47 +44,19 @@ export const makeTeamMemoryHandoffJournal = Effect.fnUntraced(function* (
   const path = yield* Path.Path;
   const file = path.join(home, ...TEAM_MEMORY_PENDING_HANDOFF_JOURNAL_PATH);
   const lock = yield* Semaphore.make(1);
-  // Owners are unique to this journal instance, so an owner in the file from an earlier run is never live.
-  const instance = (yield* Random.nextInt).toString(36);
-  const liveOwners = new Set<string>();
-  let nextOwner = 0;
   const read = Effect.map(fs.readFileString(file).pipe(Effect.option), text =>
-    EffectArray.map(
-      Option.getOrElse(Option.flatMap(text, decodePending), () => []),
-      (entry): PendingEntry => (typeof entry === 'string' ? {uri: entry} : entry),
-    ),
+    Option.getOrElse(Option.flatMap(text, decodePendingUris), () => [] as readonly string[]),
   );
-  const save = (entries: readonly PendingEntry[]) =>
-    entries.length === 0
+  const save = (uris: readonly string[]) =>
+    uris.length === 0
       ? fs.remove(file, {force: true})
-      : writeJsonFileDurably(
-          fs,
-          path.dirname(file),
-          file,
-          EffectArray.dedupeWith(entries, (left, right) => left.uri === right.uri && left.owner === right.owner),
-        );
-  const complete = (entry: PendingEntry, owner: string | undefined) =>
-    entry.owner === undefined || entry.owner === owner || !liveOwners.has(entry.owner);
+      : writeJsonFileDurably(fs, path.dirname(file), file, EffectArray.dedupe(uris));
 
   const markPending = (uris: readonly string[]) =>
-    Semaphore.withPermits(
-      lock,
-      1,
-    )(
-      Effect.gen(function* () {
-        const owner = `${instance}-${(nextOwner += 1)}`;
-        const pending = yield* read;
-        yield* save([...pending, ...EffectArray.map(uris, uri => ({owner, uri}))]);
-        liveOwners.add(owner);
-        return owner;
-      }),
-    );
-
-  /** Ends an owner: its remaining entries count as complete, so any later batch journals and clears them. */
-  const release = (owner: string) => Effect.sync(() => liveOwners.delete(owner));
+    Semaphore.withPermits(lock, 1)(Effect.flatMap(read, pending => save([...pending, ...uris])));
 
   /** Journals one batch, pending URIs first; `undefined` when there is nothing to journal. */
-  const append = (entries: readonly HandoffAppend[], owner?: string) =>
+  const append = (entries: readonly HandoffAppend[]) =>
     Semaphore.withPermits(
       lock,
       1,
@@ -105,30 +66,24 @@ export const makeTeamMemoryHandoffJournal = Effect.fnUntraced(function* (
         const named = new Set(EffectArray.map(entries, entry => entry.uri));
         const batch: readonly HandoffAppend[] = [
           ...EffectArray.map(
-            EffectArray.dedupe(
-              EffectArray.filter(
-                EffectArray.map(pending, entry => entry.uri),
-                uri => !named.has(uri),
-              ),
-            ),
+            EffectArray.filter(pending, uri => !named.has(uri)),
             (uri): HandoffAppend => ({committed: false, kind: 'handoff', uri}),
           ),
           ...entries,
         ];
         const uris = EffectArray.map(batch, entry => entry.uri);
         const records = yield* Effect.onError(journal.appendMany(batch), () =>
-          Effect.ignore(save([...pending, ...EffectArray.map(entries, entry => ({uri: entry.uri}))])),
+          Effect.ignore(save([...pending, ...named])),
         );
         const sequence = records[0]?.sequence;
         if (sequence === undefined) return undefined;
-        // A pending file that stays only journals its URIs once more.
         if (pending.length > 0)
-          yield* Effect.ignore(save(EffectArray.filter(pending, entry => !complete(entry, owner))));
+          yield* Effect.ignore(save(named.size === 0 ? [] : EffectArray.filter(pending, uri => !named.has(uri))));
         return {sequence, uris};
       }),
     );
 
-  return {append, markPending, release};
+  return {append, markPending};
 });
 
 /**

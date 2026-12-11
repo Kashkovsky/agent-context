@@ -48,31 +48,45 @@ describe('team memory Git credential helper', () => {
     expect(second.stdout).not.toContain('first-installation-token');
   });
 
-  it('ignores store and erase, and fails get without a readable token', async () => {
+  it('prints nothing for another host, plain http, store, or erase, and fails get without a readable token', async () => {
     const file = join(directory, 'token');
-    for (const operation of ['store', 'erase']) {
-      const result = spawnSync(HELPER, [operation], {
+    await replace(file, 'installation-token');
+    const run = (operation: string, request: string) =>
+      spawnSync(HELPER, [operation], {
         encoding: 'utf8',
         env: {...process.env, THREADNOTE_GIT_TOKEN_FILE: file},
-        input: `${REQUEST}`,
+        input: request,
       });
-      expect(result.status, operation).toBe(0);
-      expect(result.stdout, operation).toBe('');
+    for (const [operation, request] of [
+      ['get', 'protocol=https\nhost=gitlab.example.com\npath=team/docs.git\n\n'],
+      ['get', 'protocol=https\nhost=github.com.example.com\n\n'],
+      ['get', 'protocol=http\nhost=github.com\npath=team/docs.git\n\n'],
+      ['get', 'protocol=https\nhost=proxy.example.com:3128\n\n'],
+      ['store', REQUEST],
+      ['erase', REQUEST],
+    ] as const) {
+      const result = run(operation, request);
+      expect(result.status, `${operation} ${request}`).toBe(0);
+      expect(result.stdout, `${operation} ${request}`).toBe('');
     }
-    const missing = spawnSync(HELPER, ['get'], {
-      encoding: 'utf8',
-      env: {...process.env, THREADNOTE_GIT_TOKEN_FILE: file},
-      input: REQUEST,
-    });
-    expect(missing.status).not.toBe(0);
-    expect(missing.stdout).toBe('');
-    await writeFile(file, '\n');
-    const empty = spawnSync(HELPER, ['get'], {
-      encoding: 'utf8',
-      env: {...process.env, THREADNOTE_GIT_TOKEN_FILE: file},
-      input: REQUEST,
-    });
-    expect(empty.status).not.toBe(0);
-    expect(empty.stdout).toBe('');
+    // Git asks the helper only for https://github.com, as the image config scopes it.
+    const scoped = spawnSync(
+      'git',
+      ['-c', 'credential.helper=', '-c', `credential.https://github.com.helper=${HELPER}`, 'credential', 'fill'],
+      {
+        encoding: 'utf8',
+        env: {...process.env, GIT_TERMINAL_PROMPT: '0', THREADNOTE_GIT_TOKEN_FILE: file},
+        input: 'protocol=https\nhost=gitlab.example.com\n\n',
+      },
+    );
+    expect(scoped.stdout).not.toContain('installation-token');
+
+    for (const content of [undefined, '\n']) {
+      await rm(file, {force: true});
+      if (content !== undefined) await writeFile(file, content);
+      const result = run('get', REQUEST);
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).toBe('');
+    }
   });
 });

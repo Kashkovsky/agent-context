@@ -180,6 +180,9 @@ export function makeTeamMemoryMetrics(): TeamMemoryMetrics {
           yield* Metric.update(Metric.withAttributes(shareStuck, attributes), share.state === 'stuck' ? 1 : 0);
           yield* Metric.update(Metric.withAttributes(shareDegraded, attributes), share.state === 'degraded' ? 1 : 0);
           yield* Metric.update(Metric.withAttributes(shareUnpushed, attributes), share.unpushedCommits);
+          // Adding 0 creates the counter series of a share at 0, so `increase()` sees its first event.
+          yield* Metric.update(Metric.withAttributes(shareTokenFailures, attributes), 0);
+          yield* Metric.update(Metric.withAttributes(shareRebaseConflicts, attributes), 0);
         }
         return yield* PrometheusMetrics.format();
       }).pipe(inRegistry),

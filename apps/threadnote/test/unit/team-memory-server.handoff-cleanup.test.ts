@@ -175,16 +175,15 @@ describe('team memory daily handoff cleanup', () => {
         // The store change finishes; the journal append of the step fails.
         const failing = {
           ...role.writer,
-          journalHandoffChanges: (uris: readonly string[], owner?: string) =>
-            uris.length === 0 ? role.writer.journalHandoffChanges(uris, owner) : Effect.die(new Error('journal down')),
+          journalHandoffChanges: (uris: readonly string[]) =>
+            uris.length === 0 ? role.writer.journalHandoffChanges(uris) : Effect.die(new Error('journal down')),
         };
         expect(yield* runTeamMemoryHandoffCleanup(home.runtime, failing)).toEqual({archived: [], deleted: []});
         expect(role.writer.journal.lastSequence()).toBe(before);
         expect(yield* read(home, fixtures.blocked.uri)).toBeUndefined();
         expect(yield* archiveFiles(home)).toHaveLength(1);
 
-        // The next handoff batch journals the pending URIs from the store as it is; the next pass writes no second
-        // archive.
+        // The start-up batch journals the pending URIs from the store as it is; the next pass writes no second archive.
         yield* role.writer.journalHandoffChanges([]);
         yield* runTeamMemoryHandoffCleanup(home.runtime, role.writer);
         const archives = yield* archiveFiles(home);
@@ -270,18 +269,15 @@ describe('team memory pending handoff journal', () => {
         };
         const handoffJournal = yield* makeTeamMemoryHandoffJournal(home.home, journal);
         const fs = yield* FileSystem.FileSystem;
-        const decodePending = Schema.decodeUnknownEffect(
-          Schema.fromJsonString(Schema.Array(Schema.Struct({uri: Schema.String}))),
-        );
+        const decodePending = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
         const pendingUris = fs.readFileString(pendingFile(home.home)).pipe(
           Effect.orElseSucceed(() => '[]'),
           Effect.flatMap(decodePending),
           Effect.orDie,
-          Effect.map(EffectArray.map(entry => entry.uri)),
         );
 
         // A cleanup step marks its URIs before its store change.
-        const owner = yield* handoffJournal.markPending(['step-active', 'step-archive']);
+        yield* handoffJournal.markPending(['step-active', 'step-archive']);
         // A handoff write of another call journals its batch with the pending URIs, and keeps them pending.
         yield* handoffJournal.append([{committed: false, kind: 'handoff', uri: 'write'}]);
         expect(batches).toEqual([['step-active', 'step-archive', 'write']]);
@@ -293,19 +289,18 @@ describe('team memory pending handoff journal', () => {
           {committed: false, kind: 'handoff' as const, uri: 'step-active'},
           {committed: false, kind: 'handoff' as const, uri: 'step-archive'},
         ];
-        yield* Effect.exit(handoffJournal.append(own, owner));
-        yield* handoffJournal.release(owner);
+        yield* Effect.exit(handoffJournal.append(own));
         failNext = false;
         expect(new Set(yield* pendingUris)).toEqual(new Set(['step-active', 'step-archive']));
 
-        // The next batch journals them and clears them.
+        // A batch that names no URI, as at start, journals them and clears them.
         yield* handoffJournal.append([]);
         expect(batches[1]).toEqual(['step-active', 'step-archive']);
         expect(yield* pendingUris).toEqual([]);
 
         // A step whose own append succeeds clears its entries at once.
-        const second = yield* handoffJournal.markPending(['other']);
-        yield* handoffJournal.append([{committed: false, kind: 'handoff', uri: 'other'}], second);
+        yield* handoffJournal.markPending(['other']);
+        yield* handoffJournal.append([{committed: false, kind: 'handoff', uri: 'other'}]);
         expect(yield* pendingUris).toEqual([]);
       }).pipe(provideTestLayer(ApplicationLayer)),
   );

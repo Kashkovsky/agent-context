@@ -4,7 +4,10 @@ import {Effect, FileSystem, Option, Path, Schema, String as EffectString} from '
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {sha256HexSync} from '@threadnote/platform/sha256';
-import {TEAM_MEMORY_FILE_CHECK_INTERVAL_MILLISECONDS} from '@threadnote/threadnote/team_memory_server/config';
+import {
+  TEAM_MEMORY_FILE_CHECK_INTERVAL_MILLISECONDS,
+  teamMemoryEmbeddingReadiness,
+} from '@threadnote/threadnote/team_memory_server/config';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {bearerTokenMatches} from '@threadnote/threadnote/team_memory_server/http';
 import {provideTestLayer} from '../helpers/effect-layer.js';
@@ -178,6 +181,18 @@ describe('team memory server HTTP surface', () => {
       const readiness = yield* fixture.request({path: '/readyz', token: null});
       expect(readiness.status).toBe(503);
       expect(JSON.parse(readiness.body)).toEqual({reason: 'share-root-missing', status: 'not-ready'});
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('a failed embedding model provisioning keeps the server not ready', () =>
+    Effect.gen(function* () {
+      expect(yield* teamMemoryEmbeddingReadiness(Effect.void)).toBeUndefined();
+      const failure = yield* teamMemoryEmbeddingReadiness(Effect.fail('checksum mismatch'));
+      expect(failure).toMatchObject({detail: expect.stringContaining('checksum mismatch')});
+      const fixture = yield* makeTeamMemoryFixture({readiness: Effect.succeed(failure)});
+      const readiness = yield* fixture.request({path: '/readyz', token: null});
+      expect(readiness.status).toBe(503);
+      expect(JSON.parse(readiness.body)).toEqual({reason: 'embedding-model-unavailable', status: 'not-ready'});
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

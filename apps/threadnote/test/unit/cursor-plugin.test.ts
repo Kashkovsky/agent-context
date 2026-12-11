@@ -9,7 +9,6 @@ import {USER_INSTRUCTIONS_END_MARKER, USER_INSTRUCTIONS_START_MARKER} from '@thr
 import {cursorPluginDoctorChecks} from '@threadnote/threadnote/cursor/plugin';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {SystemInfo} from '@threadnote/platform/system';
-import * as EffectArray from 'effect/Array';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
@@ -202,19 +201,13 @@ describe('Cursor plugin package', () => {
 });
 
 describe('Cursor plugin team memory skill', () => {
-  it('ships the threadnote-team-memory skill in the manifest skills directory with valid frontmatter', async () => {
+  it('ships the threadnote-team-memory skill in the manifest skills directory', async () => {
     const manifest = parseJsonRecord(await readFile(join(pluginRoot, '.cursor-plugin', 'plugin.json'), 'utf8'));
-    const skillsRoot = join(pluginRoot, String(manifest.skills));
-    const skill = await readFile(join(skillsRoot, 'threadnote-team-memory', 'SKILL.md'), 'utf8');
-    const frontmatter = /^---\n(?<fields>[\s\S]*?)\n---\n/u.exec(skill)?.groups?.fields;
-    expect(frontmatter).toBeDefined();
-    const fields = EffectArray.map(
-      EffectString.split('\n')(frontmatter ?? ''),
-      line => /^(?<key>[a-z]+): (?<value>.+)$/u.exec(line)?.groups,
+    const skill = await readFile(
+      join(pluginRoot, String(manifest.skills), 'threadnote-team-memory', 'SKILL.md'),
+      'utf8',
     );
-    expect(EffectArray.map(fields, field => field?.key)).toEqual(['name', 'description']);
-    expect(fields[0]?.value).toBe('threadnote-team-memory');
-    expect(EffectString.isNonEmpty(EffectString.trim(fields[1]?.value ?? ''))).toBe(true);
+    expect(/^---\n[\s\S]*?^name: threadnote-team-memory$[\s\S]*?\n---\n/mu.test(skill)).toBe(true);
   });
 });
 

@@ -289,9 +289,9 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
    * Journals the handoff records of one batch, after their store change, with the handoff URIs that an earlier batch
    * left pending, then runs its index update; `undefined` when there was nothing to journal.
    */
-  const journalBatch = (entries: readonly (TeamMemoryWriteAppend & {readonly kind: 'handoff'})[], owner?: string) =>
+  const journalBatch = (entries: readonly (TeamMemoryWriteAppend & {readonly kind: 'handoff'})[]) =>
     Effect.gen(function* () {
-      const batch = yield* handoffJournal.append(entries, owner);
+      const batch = yield* handoffJournal.append(entries);
       if (batch === undefined) return undefined;
       return {outcome: yield* indexBatch(batch.sequence, batch.uris), sequence: batch.sequence};
     });
@@ -1147,21 +1147,12 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
     /**
      * Journals one handoff change of the server itself, such as a cleanup step, as one batch with the pending handoff
      * URIs, then updates the index. The store change comes first, so the change feed reads it. With no URI, it
-     * journals only the pending ones. `owner` is the value of `markHandoffsPending` for the same change.
+     * journals and clears every pending one; the writer does that only at start.
      */
-    journalHandoffChanges: (uris: readonly string[], owner?: string) =>
-      Effect.asVoid(
-        journalBatch(
-          EffectArray.map(uris, uri => ({committed: false, kind: 'handoff' as const, uri})),
-          owner,
-        ),
-      ),
-    /**
-     * Makes handoff URIs pending before a store change, so a failure before their journal batch loses no change.
-     * It returns the owner of the entries; call `releaseHandoffs` with it when the change ends.
-     */
+    journalHandoffChanges: (uris: readonly string[]) =>
+      Effect.asVoid(journalBatch(EffectArray.map(uris, uri => ({committed: false, kind: 'handoff' as const, uri})))),
+    /** Makes handoff URIs pending before a store change, so a failure before their journal batch loses no change. */
     markHandoffsPending: handoffJournal.markPending,
-    releaseHandoffs: handoffJournal.release,
     readConsistency,
     /**
      * The write lock of a share, for other share work such as the P4 refresh queue. It is the lock that durable

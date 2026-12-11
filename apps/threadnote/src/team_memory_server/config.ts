@@ -1,5 +1,6 @@
 import {
   Array as EffectArray,
+  Cause,
   Clock,
   Console,
   Effect,
@@ -27,9 +28,10 @@ const TeamMemoryShareConfig = Schema.Struct({
   id: ShareId,
   /**
    * The Git remote of the share. A share that is not in the share registry yet is cloned from it (config
-   * onboarding), and a GitHub push webhook names the share by it.
+   * onboarding), and a GitHub push webhook names the share by it. A plain `http://` remote is refused: the writer
+   * sends its Git token only over HTTPS.
    */
-  remote: Schema.optionalKey(Schema.String),
+  remote: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^(?!http:\/\/)/iu))),
 });
 
 const TeamMemoryLimitsConfig = Schema.Struct({
@@ -298,6 +300,7 @@ export const makeTeamMemoryConfigSource = Effect.fnUntraced(function* (configPat
 });
 
 export type TeamMemoryNotReadyReason =
+  | 'embedding-model-unavailable'
   | 'readiness-check-failed'
   | 'share-not-registered'
   | 'share-not-served'
@@ -310,6 +313,22 @@ export interface TeamMemoryNotReady {
   readonly detail: string;
   readonly reason: TeamMemoryNotReadyReason;
 }
+
+/**
+ * Runs the embedding model provisioning of the data home at start (R-SEMANTIC-RECALL). It returns `undefined` when the
+ * model is installed and selected, else the readiness failure, so `/readyz` reports it instead of a recall that
+ * silently uses only the lexical index.
+ */
+export const teamMemoryEmbeddingReadiness = <E, R>(provision: Effect.Effect<unknown, E, R>) =>
+  provision.pipe(
+    Effect.as(undefined),
+    Effect.catchCause(cause =>
+      Effect.succeed<TeamMemoryNotReady>({
+        detail: `the core embedding model could not be installed and selected: ${Cause.pretty(cause)}`,
+        reason: 'embedding-model-unavailable',
+      }),
+    ),
+  );
 
 /**
  * Checks that every configured share is registered, writable, has its local root on disk, and, with `served`, that

@@ -26,6 +26,8 @@ release payload.
 docker build -f deploy/team-memory/Dockerfile \
   --build-arg THREADNOTE_VERSION=<version> \
   --build-arg THREADNOTE_RELEASE_SHA256=<sha256> \
+  --build-arg THREADNOTE_GIT_APP_SLUG=<app slug> \
+  --build-arg THREADNOTE_GIT_APP_ID=<bot user id> \
   -t <registry>/threadnote-team-memory:<version> .
 ```
 
@@ -34,12 +36,48 @@ docker build -f deploy/team-memory/Dockerfile \
   asset of the release. It is required. The build fails when the archive has a different checksum.
 - `THREADNOTE_MODEL_SHA256` has the checksum of the bundled core embedding model as its default. The build fails when
   the release does not bundle that model. Change it only with a release that changes the model.
+- `THREADNOTE_GIT_APP_SLUG` and `THREADNOTE_GIT_APP_ID` are the slug of the GitHub App and the user ID of its bot
+  account (`GET https://api.github.com/users/<slug>%5Bbot%5D` returns it). They are required. The build writes them
+  into `deploy/team-memory/gitconfig`, which the image installs as `/etc/gitconfig`, so server commits have the author
+  `<slug>[bot] <<id>+<slug>[bot]@users.noreply.github.com>`.
 - Build one architecture per build, because the release checksum is per archive.
 
-Before you build, set the App slug and the bot user ID in `deploy/team-memory/gitconfig`. The image installs this
-file as `/etc/gitconfig`, with the Git credential helper `git-credential-token-file`. The image runs
-`threadnote serve --http --role all` as the non-root user `10001` on port 8080. The admin routes listen on the loopback
-port 8081 only.
+The image runs `threadnote serve --http --role all` as the non-root user `10001` on port 8080. The admin routes listen
+on the loopback port 8081 only.
+
+### Embedding model
+
+Recall uses the bundled core embedding model (`bge-small-en-v1.5-q8`). The build checks that the release bundles it
+with the pinned checksum. At each start, before it serves recall, the server installs the model from the executable
+into the data home, verifies its checksum, and selects it. This needs no network, and a start with an installed model
+only verifies it. If the install or the selection fails, `/readyz` answers 503 with the reason
+`embedding-model-unavailable`, and the server log has the cause. Fix the cause and restart the pod. If the data home
+already selects another embedding model, the server keeps that selection and installs that model instead.
+
+### Pod security context
+
+The volume of the data home must be writable by the user `10001`. Set this pod security context, so that the kubelet
+gives a new volume to the group `10001`:
+
+```yaml
+securityContext:
+  runAsUser: 10001
+  runAsGroup: 10001
+  runAsNonRoot: true
+  fsGroup: 10001
+containers:
+  - name: threadnote
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities: {drop: [ALL]}
+    volumeMounts:
+      - {name: data, mountPath: /var/lib/threadnote}
+      - {name: tmp, mountPath: /tmp}
+```
+
+With `readOnlyRootFilesystem`, mount an `emptyDir` at `/tmp` for Git and temporary files. The server writes only to the
+data home and to `/tmp`.
 
 ## Configuration
 
@@ -90,6 +128,14 @@ tests, never in the pilot.
 4. The credential helper reads the file on each fetch and push. A new token takes effect on the next Git call without a
    restart.
 
+The image config gives the helper to Git only for `https://github.com`, and the helper answers only a request with
+`protocol=https` and `host=github.com`. Thus the token never goes to another host, a redirect target, or a proxy. The
+server refuses a share `remote` that starts with `http://`.
+
+The server sets the Git transport settings in each share clone: a low-speed limit for HTTPS, and a `core.sshCommand`
+with `BatchMode`, a connect timeout, and keepalives for SSH. The clone setting wins over `GIT_SSH` and over a global
+`core.sshCommand`. Only the environment variable `GIT_SSH_COMMAND` overrides it.
+
 To rotate the App private key, make a new key in the App settings, update the External Secrets source, wait for the
 next token, and then delete the old key. To stop all access at once, suspend the App installation.
 
@@ -110,7 +156,8 @@ Keep the phase 1 limit: the `threadnote` share and one team share.
 
 ## Health and alerts
 
-- `/healthz` answers when the process runs. `/readyz` answers when every configured share is served.
+- `/healthz` answers when the process runs. `/readyz` answers when the embedding model is installed and every
+  configured share is served.
 - `/healthz/shares` (bearer token) gives the health of each share: `healthy`, `degraded`, or `stuck`, and the
   `pendingRestores` count of a volume recovery.
 - `/metrics` (bearer token) gives the Prometheus metrics.

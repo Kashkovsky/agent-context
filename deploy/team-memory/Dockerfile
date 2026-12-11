@@ -2,12 +2,14 @@
 #
 # The Threadnote team memory server image. It installs one published Threadnote release, verified with its SHA-256
 # checksum, and runs `threadnote serve --http` as a non-root user. The build fails when the release version or the
-# release checksum is not set, or when a checksum does not match. Build one architecture per build, from the
+# release checksum is not set, when a checksum does not match, or when the GitHub App bot identity is not set. Build one architecture per build, from the
 # repository root:
 #
 #   docker build -f deploy/team-memory/Dockerfile \
 #     --build-arg THREADNOTE_VERSION=<version> \
-#     --build-arg THREADNOTE_RELEASE_SHA256=<sha256 of threadnote-linux-<arch>.tar.gz> .
+#     --build-arg THREADNOTE_RELEASE_SHA256=<sha256 of threadnote-linux-<arch>.tar.gz> \
+#     --build-arg THREADNOTE_GIT_APP_SLUG=<GitHub App slug> \
+#     --build-arg THREADNOTE_GIT_APP_ID=<bot user ID of the App> .
 #
 # This image is not part of the laptop release payload.
 
@@ -61,6 +63,9 @@ RUN set -eu; \
 
 FROM debian:bookworm-slim AS runtime
 ARG THREADNOTE_VERSION
+# The GitHub App of the server commits: its slug, and the user ID of its bot account.
+ARG THREADNOTE_GIT_APP_SLUG
+ARG THREADNOTE_GIT_APP_ID
 LABEL org.opencontainers.image.title="threadnote-team-memory" \
   org.opencontainers.image.version="${THREADNOTE_VERSION}"
 RUN apt-get update \
@@ -73,6 +78,13 @@ RUN apt-get update \
 COPY --from=release /opt/threadnote /opt/threadnote
 COPY --chmod=0755 deploy/team-memory/git-credential-token-file /usr/local/bin/git-credential-token-file
 COPY --chmod=0644 deploy/team-memory/gitconfig /etc/gitconfig
+RUN set -eu; \
+  printf '%s' "${THREADNOTE_GIT_APP_SLUG:-}" | grep -Eq '^[a-z0-9][a-z0-9-]*$' \
+    || { echo 'Set --build-arg THREADNOTE_GIT_APP_SLUG to the GitHub App slug.' >&2; exit 1; }; \
+  printf '%s' "${THREADNOTE_GIT_APP_ID:-}" | grep -Eq '^[0-9]+$' \
+    || { echo 'Set --build-arg THREADNOTE_GIT_APP_ID to the bot user ID of the GitHub App.' >&2; exit 1; }; \
+  sed -i -e "s/<APP_SLUG>/${THREADNOTE_GIT_APP_SLUG}/g" -e "s/<APP_ID>/${THREADNOTE_GIT_APP_ID}/g" /etc/gitconfig; \
+  if grep -Fq '<APP_' /etc/gitconfig; then echo 'The Git config keeps a placeholder.' >&2; exit 1; fi
 RUN ln -s /opt/threadnote/threadnote /usr/local/bin/threadnote
 # The data home is the writer volume. The config, the bearer token, and the Git token are mounted files.
 ENV THREADNOTE_HOME=/var/lib/threadnote \

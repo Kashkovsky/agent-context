@@ -1000,13 +1000,26 @@ describe('team memory writer over a local bare Git remote', () => {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const fixture = yield* makeWriterHome();
-        // The writer clone gets the image config instead of its own identity.
-        const imageConfig = path.resolve('deploy/team-memory/gitconfig');
+        // The writer clone gets the image config instead of its own identity, with the App values that the image
+        // build substitutes.
+        const imageConfig = path.join(fixture.root, 'image-gitconfig');
+        yield* fs.writeFileString(
+          imageConfig,
+          EffectString.replaceAll(
+            '<APP_ID>',
+            '1234',
+          )(
+            EffectString.replaceAll(
+              '<APP_SLUG>',
+              'team-memory',
+            )(yield* fs.readFileString('deploy/team-memory/gitconfig')),
+          ),
+        );
         yield* git(fixture.worktree, 'config', '--unset', 'user.name');
         yield* git(fixture.worktree, 'config', '--unset', 'user.email');
         yield* git(fixture.worktree, 'config', 'include.path', imageConfig);
         const bot = `${yield* git(fixture.worktree, 'config', '--file', imageConfig, 'user.name')} <${yield* git(fixture.worktree, 'config', '--file', imageConfig, 'user.email')}>`;
-        expect(bot).toContain('[bot]');
+        expect(bot).toBe('team-memory[bot] <1234+team-memory[bot]@users.noreply.github.com>');
         const {tool} = yield* startWriter(fixture);
         const remoteBefore = yield* remoteCommits(fixture.bare);
         const gateway = {

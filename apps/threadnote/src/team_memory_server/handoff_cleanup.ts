@@ -50,7 +50,7 @@ const archiveUriFor = (activeUri: string, content: string) =>
  */
 export const runTeamMemoryHandoffCleanup = Effect.fnUntraced(function* (
   runtime: {readonly account: string; readonly agentContextHome: string; readonly user: string},
-  writer: Pick<TeamMemoryWriter, 'journal' | 'journalHandoffChanges' | 'markHandoffsPending' | 'releaseHandoffs'>,
+  writer: Pick<TeamMemoryWriter, 'journal' | 'journalHandoffChanges' | 'markHandoffsPending'>,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const store = yield* ResourceStore;
@@ -76,29 +76,25 @@ export const runTeamMemoryHandoffCleanup = Effect.fnUntraced(function* (
       continue;
     }
     const uris = archiveUri === undefined ? [entry.uri] : [entry.uri, archiveUri];
-    // The store change of the step, then its journal batch, which clears its pending URIs.
-    const change = (owner: string) =>
-      Effect.gen(function* () {
-        if (archiveUri !== undefined) {
-          const metadata = memoryArchiveMetadata(record.metadata, {
-            archivedFrom: entry.uri,
-            kind: 'handoff',
-            sourceAgentClient: 'threadnote',
-            timestamp: DateTime.formatIso(at),
-          });
-          const archive = yield* Effect.try(() =>
-            formatMemoryDocument('MEMORY', metadata, memoryArchiveBody(record.body)),
-          );
-          yield* store.write(location, archiveUri, archive, {mode: 'upsert'});
-        }
-        yield* store.remove(location, entry.uri);
-        yield* writer.journalHandoffChanges(uris, owner);
-      });
     const step = Effect.gen(function* () {
       const current = yield* store.read(location, entry.uri).pipe(Effect.option);
       if (Option.isNone(current) || current.value !== content) return false;
-      const owner = yield* writer.markHandoffsPending(uris);
-      yield* Effect.ensuring(change(owner), writer.releaseHandoffs(owner));
+      yield* writer.markHandoffsPending(uris);
+      if (archiveUri !== undefined) {
+        const metadata = memoryArchiveMetadata(record.metadata, {
+          archivedFrom: entry.uri,
+          kind: 'handoff',
+          sourceAgentClient: 'threadnote',
+          timestamp: DateTime.formatIso(at),
+        });
+        const archive = yield* Effect.try(() =>
+          formatMemoryDocument('MEMORY', metadata, memoryArchiveBody(record.body)),
+        );
+        yield* store.write(location, archiveUri, archive, {mode: 'upsert'});
+      }
+      yield* store.remove(location, entry.uri);
+      // The journal batch names the URIs of the step, so it clears them from the pending file.
+      yield* writer.journalHandoffChanges(uris);
       return true;
     });
     const done = yield* withMemoryUriLocks(fs, runtime.agentContextHome, [entry.uri, archiveUri], step).pipe(

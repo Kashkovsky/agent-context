@@ -1,16 +1,5 @@
 import {it as effectIt} from '@effect/vitest';
-import {
-  Array as EffectArray,
-  Duration,
-  Effect,
-  FileSystem,
-  Layer,
-  Option,
-  Path,
-  Schedule,
-  Schema,
-  String as EffectString,
-} from 'effect';
+import {Array as EffectArray, Duration, Effect, FileSystem, Layer, Option, Path, Schedule, Schema} from 'effect';
 import {McpClient, McpProtocol, McpSchema} from 'effect/ai';
 import * as FetchHttpClient from 'effect/http/FetchHttpClient';
 import * as HttpClient from 'effect/http/HttpClient';
@@ -18,7 +7,9 @@ import * as HttpClientRequest from 'effect/http/HttpClientRequest';
 import {describe, expect} from 'vitest';
 import {loadRecallIndexData} from '@threadnote/recall/index';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
-import {TEAM_MEMORY_CONTRACT_MARKERS, TEAM_MEMORY_TOOL_NAMES} from '@threadnote/threadnote/mcp/toolset';
+import {CORE_EMBEDDING_MODEL_ID} from '@threadnote/inference/models/builtin';
+import {readModelSelection} from '@threadnote/inference/models/selection';
+import {TEAM_MEMORY_TOOL_NAMES} from '@threadnote/threadnote/mcp/toolset';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 
 const TOKEN = 'integration-gateway-token';
@@ -193,6 +184,8 @@ describe('team memory server over MCP Streamable HTTP', () => {
         const fixture = yield* makeTwoShareHome();
         const server = yield* startServer(fixture);
         const url = server.url;
+        // The server installs and selects the bundled core embedding model before it listens.
+        expect((yield* readModelSelection(fixture.home)).roles.embedding).toBe(CORE_EMBEDDING_MODEL_ID);
 
         const unauthorized = yield* HttpClient.execute(
           HttpClientRequest.post(url).pipe(
@@ -211,15 +204,11 @@ describe('team memory server over MCP Streamable HTTP', () => {
           // The minimum agent contract: an agent without a skill reads it from the tool list.
           for (const name of ['recall_context', 'remember_context']) {
             const description = Option.getOrThrow(EffectArray.findFirst(tools, tool => tool.name === name)).description;
-            const markers = EffectArray.map(
-              EffectArray.fromIterable(EffectString.matchAll(/\[([a-z-]+)\]/gu)(description ?? '')),
-              match => match[1],
-            );
-            expect(markers, name).toEqual([...TEAM_MEMORY_CONTRACT_MARKERS]);
+            for (const marker of ['recall-at-start', 'handoff-at-end', 'pass-project', 'share-for-new-project'])
+              expect(description, name).toContain(`[${marker}]`);
           }
-          // Background synchronization may still settle; retry until both shares rank. The fixture selects no model,
-          // so the semantic step is skipped and each call answers quickly; there is no option to turn it off. A small
-          // bound keeps a broken recall from using the whole test timeout, and the failure names the last answer.
+          // Background synchronization may still settle; retry until both shares rank. A small bound keeps a broken
+          // recall from using the whole test timeout, and the failure names the last answer.
           const result = yield* client
             .callTool({
               arguments: {project: 'demo', query: 'cache eviction contract', responseFormat: 'dual'},

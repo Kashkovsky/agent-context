@@ -54,6 +54,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
       makeTeamMemoryConfigSource,
       makeTeamMemoryOnboarding,
       TEAM_MEMORY_SHARE_ONBOARDING_INTERVAL_MILLISECONDS,
+      teamMemoryEmbeddingReadiness,
       teamMemoryScope,
       teamMemoryShareReadiness,
     },
@@ -66,6 +67,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     {startTeamMemoryWriterRole},
     {makeLocalDirectoryObjectStore, makeS3ObjectStore},
     admin,
+    {provisionCoreEmbedding},
   ] = yield* Effect.promise(() =>
     Promise.all([
       import('./config.js'),
@@ -78,6 +80,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
       import('./recovery.js'),
       import('./object_store.js'),
       import('./admin.js'),
+      import('../models/core-embedding.js'),
     ]),
   );
   // The writer owns the data home for its lifetime: laptop share commands cannot run against it at the same time.
@@ -109,6 +112,11 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     yield* Console.error(
       `Team memory object store is the local directory ${objectStoreConfig.directory}; it is for local runs and tests and does not survive the loss of this machine.`,
     );
+  // Recall needs the embedding model in the data home. Provisioning installs the model bundled in the executable and
+  // selects it; it is idempotent, so each start verifies it. A failure keeps `/readyz` not ready.
+  const embedding = yield* teamMemoryEmbeddingReadiness(provisionCoreEmbedding(runtime));
+  if (embedding !== undefined)
+    yield* Console.error(`Team memory recall has no embedding model; /readyz reports not ready (${embedding.detail}).`);
   const role = yield* startTeamMemoryWriterRole({
     metrics,
     objectStore:
@@ -118,9 +126,12 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     runtime,
   });
   const writer = role.writer;
-  const readiness = Effect.flatMap(configSource.current, config =>
-    teamMemoryShareReadiness(runtime, config, writer.hasShare),
-  ).pipe(Effect.provideContext(platform));
+  const readiness =
+    embedding === undefined
+      ? Effect.flatMap(configSource.current, config => teamMemoryShareReadiness(runtime, config, writer.hasShare)).pipe(
+          Effect.provideContext(platform),
+        )
+      : Effect.succeed(embedding);
   const app = yield* makeTeamMemoryHttpApp({
     configSource,
     instructions: TEAM_MEMORY_SERVER_INSTRUCTIONS,

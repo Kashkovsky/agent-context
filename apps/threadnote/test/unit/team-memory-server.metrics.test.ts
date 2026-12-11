@@ -121,6 +121,19 @@ describe('team memory server metrics', () => {
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
+  effectIt.effect('a scrape exports the token failure and rebase conflict counters of each share at 0', () =>
+    Effect.gen(function* () {
+      const text = yield* makeTeamMemoryMetrics().scrape({
+        recallQueued: 0,
+        recallRunning: 0,
+        sessions: 0,
+        shares: [{share: 'docs', state: 'healthy', unpushedCommits: 0}],
+      });
+      expect(text).toContain('threadnote_share_push_token_failures_total{share="docs"} 0');
+      expect(text).toContain('threadnote_share_rebase_conflicts_total{share="docs"} 0');
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
   effectIt.effect('each alert rule parses and uses only exported metrics, with its for duration and severity', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

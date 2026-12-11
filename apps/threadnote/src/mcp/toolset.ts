@@ -1,5 +1,3 @@
-import {Array as EffectArray} from 'effect';
-
 export const DEFAULT_MCP_TOOLSET = 'core';
 export const MCP_TOOLSET_ENV = 'THREADNOTE_MCP_TOOLSET';
 
@@ -121,26 +119,8 @@ export const TEAM_MEMORY_TOOL_NAMES = [
 ] as const;
 
 /**
- * The minimum agent contract of the team memory tools (R-AGENT-GUIDANCE). Each rule has a stable marker in brackets,
- * so a client or a test can find it in a tool description.
+ * The minimum agent contract line of the team memory tool descriptions (R-AGENT-GUIDANCE). Each rule has a stable
+ * marker in brackets, so a client or a test can find it. `shareInput` names the share input.
  */
-export const TEAM_MEMORY_CONTRACT_MARKERS = [
-  'recall-at-start',
-  'handoff-at-end',
-  'pass-project',
-  'share-for-new-project',
-] as const;
-
-/** The contract line that the team memory tools add to their descriptions; `shareInput` names the share input. */
-export const teamMemoryContractText = (shareInput: string) => {
-  const rules: Record<(typeof TEAM_MEMORY_CONTRACT_MARKERS)[number], string> = {
-    'recall-at-start': 'call recall_context at the start of a task',
-    'handoff-at-end': 'write a handoff with remember_context at the end',
-    'pass-project': 'pass project on each call',
-    'share-for-new-project': `pass ${shareInput} for a new project`,
-  };
-  return `Contract: ${EffectArray.join(
-    EffectArray.map(TEAM_MEMORY_CONTRACT_MARKERS, marker => `[${marker}] ${rules[marker]}`),
-    '; ',
-  )}.`;
-};
+export const teamMemoryContractText = (shareInput: string) =>
+  `Contract: [recall-at-start] call recall_context at the start of a task; [handoff-at-end] write a handoff with remember_context at the end; [pass-project] pass project on each call; [share-for-new-project] pass ${shareInput} for a new project.`;

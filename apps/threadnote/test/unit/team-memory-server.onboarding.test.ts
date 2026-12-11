@@ -10,6 +10,7 @@ import {
   DEFAULT_TEAM_MEMORY_LIMITS,
   makeTeamMemoryConfigSource,
   makeTeamMemoryOnboarding,
+  parseTeamMemoryServerConfig,
   teamMemoryScope,
 } from '@threadnote/threadnote/team_memory_server/config';
 import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
@@ -34,6 +35,22 @@ const structured = (result: {readonly structuredContent?: unknown}): Readonly<Re
   Predicate.isObject(result.structuredContent) ? result.structuredContent : {};
 
 describe('team memory config onboarding', () => {
+  effectIt.effect('refuses a plain http share remote, and accepts https and ssh remotes', () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const parse = (remote: string) =>
+        parseTeamMemoryServerConfig(
+          JSON.stringify({bearerTokenFile: 'token', shares: [{id: 'docs', remote}], version: 1}),
+          '/config',
+          path,
+        ).pipe(Effect.result);
+      expect((yield* parse('http://github.com/team/docs.git'))._tag).toBe('Failure');
+      expect((yield* parse('HTTP://github.com/team/docs.git'))._tag).toBe('Failure');
+      expect((yield* parse('https://github.com/team/docs.git'))._tag).toBe('Success');
+      expect((yield* parse('git@github.com:team/docs.git'))._tag).toBe('Success');
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
   effectIt.live(
     'a new share entry in the config file is cloned and serves writes and recall without a restart',
     () =>
