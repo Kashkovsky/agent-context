@@ -93,8 +93,9 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   );
   // The server owns the data home for its lifetime: laptop share commands cannot run against it at the same time. A
   // crash restart in the same container takes over the lease of its crashed instance at once, though both had the
-  // same PID; another container waits for the stale age. When another process takes the lease, the server stops, so
-  // the orchestrator restarts it and two writers never run on one data home for longer than a heartbeat.
+  // same PID; another container waits for the stale age, because its PID checks prove nothing across PID namespaces.
+  // When another process takes the lease, the server stops at its next heartbeat (a third of the stale age, plus one
+  // retry of a failed refresh), so the orchestrator restarts it; two writers can overlap for up to that time.
   const instanceIdentity = yield* readContainerInstanceIdentity();
   const lease = yield* acquireSharedRepositoryHomeLease(
     runtime.agentContextHome,

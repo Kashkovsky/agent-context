@@ -53,8 +53,10 @@ export interface ExclusiveFileLockOptions {
   /**
    * An identity of the host instance (for example one container) that the token records. A lock whose owner
    * recorded the same instance identity and the PID of this process, as another process start, is recovered at
-   * once: its owner was an earlier process of this instance, so it is dead. Locks without the identity on either
-   * side keep the age gate.
+   * once: its owner was an earlier process of this instance, so it is dead. A lock whose owner recorded another
+   * instance identity (or whose owner recorded one when this process has none) is recovered only by the stale age:
+   * the owner can run in another PID namespace, so a PID that is not running here does not prove it dead. Locks
+   * whose owner recorded no identity keep the PID checks and the age gate.
    */
   readonly instanceIdentity?: string;
   /** Runs once when the heartbeat finds that the lock is no longer this holder's. */
@@ -454,11 +456,12 @@ function acquireRecoveryGuard(
   guardPath: string,
   options: Pick<
     ExclusiveFileLockOptions,
-    'allowUnverifiedStaleRecovery' | 'staleAfterMilliseconds' | 'useCanonicalProcessStartIdentity'
+    'allowUnverifiedStaleRecovery' | 'instanceIdentity' | 'staleAfterMilliseconds' | 'useCanonicalProcessStartIdentity'
   >,
 ): Effect.Effect<string | undefined, unknown, SecureRandom.SecureRandom | SystemInfo> {
   return Effect.gen(function* () {
-    const token = yield* fileLockToken(options.useCanonicalProcessStartIdentity === true);
+    // The guard records the instance identity too, so that a guard of another instance waits for the stale age.
+    const token = yield* fileLockToken(options.useCanonicalProcessStartIdentity === true, options.instanceIdentity);
     if (yield* tryWriteLockToken(fs, guardPath, token)) {
       return token;
     }
@@ -501,7 +504,10 @@ function staleDeadLockToken(
     const info = yield* fs.stat(path);
     if ((yield* readStableFileLockToken(path)) !== token) return undefined;
     const owner = fileLockOwner(token);
-    if (owner && !system.isProcessRunning(owner.processId)) {
+    // An owner of another instance (for example another container) can run in another PID namespace: this process
+    // cannot see its PID, so the PID checks prove nothing. Only the stale age recovers its lock.
+    const foreignOwner = owner?.instanceIdentity !== undefined && owner.instanceIdentity !== options.instanceIdentity;
+    if (owner && !foreignOwner && !system.isProcessRunning(owner.processId)) {
       return token;
     }
     if (
@@ -519,7 +525,7 @@ function staleDeadLockToken(
         return token;
       }
     }
-    if (owner?.processStartIdentity && options.recoverReusedProcessIdImmediately) {
+    if (owner?.processStartIdentity && !foreignOwner && options.recoverReusedProcessIdImmediately) {
       const currentStartIdentity = yield* selectedProcessStartIdentity(
         system,
         owner.processId,
@@ -534,6 +540,7 @@ function staleDeadLockToken(
     if (modifiedAt === undefined || now - modifiedAt <= options.staleAfterMilliseconds) {
       return undefined;
     }
+    if (foreignOwner) return token;
     if (owner?.processStartIdentity) {
       const currentStartIdentity = yield* selectedProcessStartIdentity(
         system,
@@ -615,10 +622,21 @@ function refreshFileLockLease(
   return Effect.gen(function* () {
     while (true) {
       yield* Effect.sleep(intervalMilliseconds);
-      const now = yield* DateTime.nowAsDate;
-      const refreshed = yield* fromPromise('fileLock.refreshStableLease', () =>
-        runtimeTouchBoundedStableRegularFile(lockPath, 4_096, new TextEncoder().encode(`${token}\n`), now),
-      ).pipe(Effect.orElseSucceed(() => false));
+      const refresh = Effect.gen(function* () {
+        const now = yield* DateTime.nowAsDate;
+        return yield* fromPromise('fileLock.refreshStableLease', () =>
+          runtimeTouchBoundedStableRegularFile(lockPath, 4_096, new TextEncoder().encode(`${token}\n`), now),
+        );
+      });
+      // A token mismatch is a loss at once. An I/O error is tried once more after a short delay before it is a loss.
+      const refreshed = yield* refresh.pipe(
+        Effect.catch(() =>
+          Effect.sleep(Math.min(1_000, intervalMilliseconds)).pipe(
+            Effect.andThen(refresh),
+            Effect.orElseSucceed(() => false),
+          ),
+        ),
+      );
       if (!refreshed) {
         onLost?.();
         return;

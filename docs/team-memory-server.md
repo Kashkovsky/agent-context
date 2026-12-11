@@ -276,6 +276,20 @@ restores whole, and the change feed after it. Only a batch that was acknowledged
 - When a share leaves the config before its restore finishes, the writer drops its restored memories and adds them to
   `threadnote/team-memory/recovery-dropped.json` on the volume. Read that file to recover them by hand.
 
+## Writer lease
+
+The writer holds a lease on its data home. A writer that stops cleanly releases the lease. When a writer stops without
+a release (a crash, a kill, or a node failure), the next writer takes the lease as follows:
+
+- A restart of the same container (the same boot and host name) takes the lease at once.
+- After a node reboot, a move to another node, or a recreated container (a new pod name), the new writer waits up to the
+  10-minute stale age of the lease. Until then, each start waits 30 seconds, fails, and the orchestrator restarts it
+  (a crash loop). This is expected; do not delete the lock file by hand while an earlier writer can still run.
+
+Do not run the server behind an init wrapper (for example `docker run --init`, Compose `init: true`, or
+`shareProcessNamespace`) together with `hostNetwork` or a fixed host name that two live pods share. Two such pods have
+the same container identity but different PID namespaces, so a new writer can take the lease of a live writer.
+
 ## Handoff cleanup
 
 The writer cleans up server handoffs a minute after the start and then once a day. A pass changes only handoffs on the

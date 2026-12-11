@@ -56,7 +56,11 @@ describe('shared repository lock observation', () => {
 describe('shared repository home lease', () => {
   const lockFile = (home: string) => join(home, 'threadnote', 'shared-repository.lock');
   /** A lease that an earlier process left with the PID of this one, as another process start. */
-  const acquireOverLease = (owner: {readonly instanceIdentity?: string}, instanceIdentity: string | undefined) =>
+  const acquireOverLease = (
+    owner: {readonly instanceIdentity?: string; readonly processId?: number},
+    instanceIdentity: string | undefined,
+    ownerRunning = true,
+  ) =>
     TestClock.withLive(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -66,7 +70,7 @@ describe('shared repository home lease', () => {
         yield* fs.makeDirectory(path.join(home, 'threadnote'), {recursive: true});
         yield* fs.writeFileString(
           lockFile(home),
-          `${JSON.stringify({...owner, processId: system.processId, processStartIdentity: 'earlier-start', token: 'earlier', version: 1})}\n`,
+          `${JSON.stringify({processId: system.processId, ...owner, processStartIdentity: 'earlier-start', token: 'earlier', version: 1})}\n`,
           {mode: 0o600},
         );
         const startIdentity = () => Effect.succeed('this-start');
@@ -79,7 +83,7 @@ describe('shared repository home lease', () => {
             SystemInfo.of({
               ...system,
               canonicalProcessStartIdentity: startIdentity,
-              isProcessRunning: () => true,
+              isProcessRunning: processId => processId === system.processId || ownerRunning,
               processStartIdentity: startIdentity,
             }),
           ),
@@ -106,6 +110,17 @@ describe('shared repository home lease', () => {
     Effect.gen(function* () {
       expect(timedOut(yield* acquireOverLease({}, 'boot/pod-a'))).toBe(true);
       expect(timedOut(yield* acquireOverLease({instanceIdentity: 'boot/pod-a'}, undefined))).toBe(true);
+    }),
+  );
+
+  effectIt.effect('an owner PID that is not running here proves only an owner of the same container dead', () =>
+    Effect.gen(function* () {
+      // Another container can run in another PID namespace, where this process does not see the owner PID.
+      const owner = {instanceIdentity: 'boot/pod-a', processId: 2_000_000_000};
+      expect(timedOut(yield* acquireOverLease(owner, 'boot/pod-b', false))).toBe(true);
+      expect(timedOut(yield* acquireOverLease(owner, undefined, false))).toBe(true);
+      expect((yield* acquireOverLease(owner, 'boot/pod-a', false))._tag).toBe('Success');
+      expect((yield* acquireOverLease({processId: 2_000_000_000}, 'boot/pod-b', false))._tag).toBe('Success');
     }),
   );
 
