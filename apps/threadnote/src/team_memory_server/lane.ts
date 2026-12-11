@@ -144,6 +144,12 @@ export interface StoreSyncMarker {
    * and journals them again, which is harmless.
    */
   readonly own?: boolean;
+  /**
+   * True after a config onboarding ingest (see `finishShareOnboarding`): the store has every owned memory file of
+   * HEAD (`from` is `undefined`), so the follow does not fill it again; it only journals the files as one `remote`
+   * batch, which the clone lacks. A rebase that replaces the marker drops it, and the store follows all of HEAD.
+   */
+  readonly ingested?: boolean;
 }
 
 /** Why the store cannot load a remote file. These refusals do not change when the apply is tried again. */
@@ -204,6 +210,11 @@ export interface LaneDependencies {
   readonly metrics: Pick<TeamMemoryMetrics, 'sharePush' | 'shareRebaseConflict' | 'shareTokenFailure'>;
   readonly runtime: ShareRuntime;
   readonly services: Context.Context<LaneServices>;
+  /**
+   * True while volume recovery still brings this memory file of a lost volume into Git (see
+   * `TeamMemoryWriterOptions.restoredPendingPath`).
+   */
+  readonly restoredPendingPath?: (share: string, path: string) => boolean;
 }
 
 /** The version prefix of the journal digest of durable content. */

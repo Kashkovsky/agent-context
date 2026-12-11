@@ -448,8 +448,9 @@ export interface TeamMemoryOnboardingTarget {
  * Onboards one configured share that the writer does not serve yet. A share that is not in the share registry is
  * cloned from its configured `remote` first, as `threadnote share init` does, without a push; the writer pushes its
  * setup commit with the share backlog. An interrupted clone is recovered when it matches exactly. A store sync marker
- * is written before the clone and cleared only after the ingest, so an interrupted ingest makes the writer store
- * follow all of HEAD. A share without a remote, a read-only share, or a failed clone is left out and reported by
+ * is written before the clone and replaced only after the ingest, so an interrupted ingest makes the writer store
+ * follow all of HEAD. The replacement makes the writer journal every memory file of the clone as one `remote` batch
+ * before it serves the share, so readers that follow the change feed get them. A share without a remote, a read-only share, or a failed clone is left out and reported by
  * readiness; the next pass tries it again. Concurrent onboardings pass one `registryLock` for the local registration
  * after the clone (the share registry update and the ingest): without it, two new shares overwrite each other's
  * registry entry. The clone itself runs outside the lock, so a stalled clone does not hold another share.
@@ -463,7 +464,7 @@ export const onboardTeamMemoryShare = Effect.fnUntraced(function* (
   let team = (yield* readTeamsFile(runtime)).teams[share.id];
   if (team === undefined && share.remote !== undefined) {
     const remote = share.remote;
-    const [{recoverShareInit, runShareInit}, {clearShareOnboarding, markShareOnboarding}] = yield* Effect.promise(() =>
+    const [{recoverShareInit, runShareInit}, {finishShareOnboarding, markShareOnboarding}] = yield* Effect.promise(() =>
       Promise.all([import('../share/admin.js'), import('./reconcile.js')]),
     );
     const cloned = yield* Effect.gen(function* () {
@@ -476,7 +477,7 @@ export const onboardTeamMemoryShare = Effect.fnUntraced(function* (
         team: share.id,
       };
       if (!(yield* recoverShareInit(runtime, remote, options))) yield* runShareInit(runtime, remote, options);
-      yield* clearShareOnboarding(runtime.agentContextHome, share.id);
+      yield* finishShareOnboarding(runtime.agentContextHome, share.id);
       return true;
     }).pipe(catchLogged(`Team memory share ${share.id}: the clone of its remote failed.`, false));
     if (!cloned) return;

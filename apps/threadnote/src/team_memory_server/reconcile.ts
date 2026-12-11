@@ -50,8 +50,9 @@ const storeSyncMarkerFile = (path: Path.Path, home: string, share: string) =>
 
 /**
  * Config onboarding: before the writer clones a share and fills the native store from it, a store sync marker
- * without a start says that the store may lag all of HEAD. Only a finished ingest clears it, so a crash or a failed
- * ingest leaves it, and the next `prepareLane` makes the store follow every owned memory path of HEAD.
+ * without a start says that the store may lag all of HEAD. Only a finished ingest replaces it (see
+ * `finishShareOnboarding`), so a crash or a failed ingest leaves it, and the next `prepareLane` makes the store follow
+ * every owned memory path of HEAD.
  */
 export const markShareOnboarding = Effect.fnUntraced(function* (home: string, share: string) {
   const fs = yield* FileSystem.FileSystem;
@@ -60,18 +61,24 @@ export const markShareOnboarding = Effect.fnUntraced(function* (home: string, sh
   yield* writeJsonFileDurably(fs, path.dirname(file), file, {since: yield* Clock.currentTimeMillis});
 });
 
-/** Clears the onboarding marker of a share after its ingest finished; the writer does not serve the share yet. */
-export const clearShareOnboarding = Effect.fnUntraced(function* (home: string, share: string) {
+/**
+ * Replaces the onboarding marker of a share after its ingest finished; the writer does not serve the share yet. The
+ * new marker is `ingested`: the store has every owned memory file of HEAD, but the clone has no journal records. So
+ * `prepareLane`, before the writer serves the share, journals each of them as one `remote` batch and clears the
+ * marker. The change feed then holds the memories of the new share before a snapshot can hold the share, so a reader
+ * that follows the feed gets them, and a crash before the batch journals them on the next start.
+ */
+export const finishShareOnboarding = Effect.fnUntraced(function* (home: string, share: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const file = storeSyncMarkerFile(path, home, share);
-  yield* fs.remove(file, {force: true});
-  yield* syncDirectoryBestEffort(fs, path.dirname(file));
+  yield* writeJsonFileDurably(fs, path.dirname(file), file, {ingested: true, since: yield* Clock.currentTimeMillis});
 });
 
 const StoreSyncFile = Schema.Struct({
   from: Schema.optionalKey(Schema.String),
   capture: Schema.optionalKey(Schema.Struct({from: Schema.String, onto: Schema.String})),
+  ingested: Schema.optionalKey(Schema.Boolean),
   since: Schema.optionalKey(Schema.Finite),
 });
 const decodeStoreSyncFile = Schema.decodeUnknownOption(Schema.fromJsonString(StoreSyncFile));
@@ -143,7 +150,7 @@ function unmergedStages(stdout: string) {
  * or a failure leaves it set, and the next drain, the start, or an operator retry completes it.
  */
 export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: LaneDependencies) {
-  const {conflicts, git, journal, metrics, runtime, services} = dependencies;
+  const {conflicts, git, journal, metrics, restoredPendingPath, runtime, services} = dependencies;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const storeLocation = {account: runtime.account, home: runtime.agentContextHome, user: runtime.user};
@@ -225,6 +232,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
         return {
           capture: decoded.value.capture,
           from: decoded.value.from,
+          ...(decoded.value.ingested === true && decoded.value.from === undefined ? {ingested: true} : {}),
           since: decoded.value.since ?? now,
         } satisfies StoreSyncMarker;
       yield* keepCorruptCopy(markerFile(lane), text.value);
@@ -240,6 +248,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
       since: marker.since,
       ...(marker.from === undefined ? {} : {from: marker.from}),
       ...(marker.capture === undefined ? {} : {capture: marker.capture}),
+      ...(marker.ingested === true ? {ingested: true} : {}),
     });
 
   /** Makes the marker durable before Git changes HEAD, then sets it in memory. */
@@ -403,19 +412,25 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
       return EffectArray.filter(EffectString.split('\0')(diff.stdout), file => OWNED_MEMORY_PATH.test(file));
     });
 
+  /** Every owned memory path that HEAD has; it fails when Git cannot list them. */
+  const trackedOwnedFiles = (lane: Lane) =>
+    Effect.gen(function* () {
+      const listed = yield* git.run(lane.worktree, ['ls-files', '-z', '--', OWNED_MEMORY_DIRECTORY]);
+      if (listed.exitCode !== 0) return yield* Effect.fail('git-ls-files-failed' as const);
+      return EffectArray.filter(EffectString.split('\0')(listed.stdout), file => OWNED_MEMORY_PATH.test(file));
+    });
+
   /**
    * Every owned memory path that HEAD or the native store has, for a full follow: the store then follows HEAD for
    * each of them, so a file that HEAD removed leaves the store too. It fails when Git or the store cannot tell.
    */
   const allOwnedFiles = (lane: Lane) =>
     Effect.gen(function* () {
-      const listed = yield* git.run(lane.worktree, ['ls-files', '-z', '--', OWNED_MEMORY_DIRECTORY]);
-      if (listed.exitCode !== 0) return yield* Effect.fail('git-ls-files-failed' as const);
+      const files = new Set(yield* trackedOwnedFiles(lane));
       const store = yield* ResourceStore;
       const stored = yield* store
         .list(storeLocation, `${lane.root}/${OWNED_MEMORY_DIRECTORY}`, {recursive: true})
         .pipe(Effect.catchTag('ResourceNotFound', () => Effect.succeed([])));
-      const files = new Set(EffectString.split('\0')(listed.stdout));
       for (const entry of stored)
         if (entry.type === 'file' && EffectString.startsWith(`${lane.root}/`)(entry.uri))
           files.add(EffectString.slice(lane.root.length + 1)(entry.uri));
@@ -544,28 +559,12 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
     );
 
   /**
-   * Journals every owned memory file of a lane as one `remote` batch, in the share lock. Config onboarding fills the
-   * store of a new share without journal records; this batch puts its memories in the change feed, so a reader that
-   * follows the feed gets them, and the next snapshot has a newer sequence that readers adopt. It fails when Git or
-   * the store cannot list the files.
-   */
-  const journalAllOwnedFiles = (lane: Lane) =>
-    lane.lock(
-      Effect.gen(function* () {
-        const files = yield* allOwnedFiles(lane);
-        yield* journalRemoteChanges(
-          lane,
-          EffectArray.filter(files, file => !lane.unresolvedRemote.has(file)),
-        );
-      }),
-    );
-
-  /**
    * Store follows Git: completes the store sync marker of a lane. In the share lock it records the lost local
    * versions if that is not done yet and lists the memory files of `from..HEAD`, or every owned path for a full
-   * follow; outside the lock the native store and the recall index follow them; in the lock again the marker is
-   * cleared. A file that the store refuses for good does not keep the marker (see `refreshStore`). When a newer
-   * rebase replaced the marker meanwhile, it starts again with that one. Returns true when the share has no marker
+   * follow; outside the lock the native store and the recall index follow them, except for an `ingested` marker; in
+   * the lock again the files get `remote` journal records and the marker is cleared. A file that the store refuses
+   * for good does not keep the marker (see `refreshStore`). When a newer rebase replaced the marker meanwhile, it
+   * starts again with that one. Returns true when the share has no marker
    * any more. A failure is logged and keeps the marker. It never runs on a worktree whose rebase could not be
    * aborted.
    *
@@ -583,10 +582,18 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
           const head = parseGitSha(yield* git.run(lane.worktree, ['rev-parse', 'HEAD']));
           if (head === undefined) return yield* Effect.fail('git-head-unknown' as const);
           yield* captureLostVersions(lane, marker, head);
+          // An `ingested` marker journals the memory files of the clone, except the ones that volume recovery still
+          // restores: their restore commit journals them, and the clone has an older version or none.
+          if (marker.ingested === true)
+            return EffectArray.filter(
+              yield* trackedOwnedFiles(lane),
+              file => restoredPendingPath?.(lane.share, file) !== true,
+            );
           return marker.from === undefined ? yield* allOwnedFiles(lane) : yield* changedFiles(lane, marker.from, head);
         }),
       );
-      if (changed !== undefined && !(yield* refreshStore(lane, changed))) return false;
+      // An `ingested` marker: the onboarding ingest filled the store already, so the follow only journals.
+      if (changed !== undefined && marker.ingested !== true && !(yield* refreshStore(lane, changed))) return false;
       const replaced = yield* lane.lock(
         Effect.gen(function* () {
           if (lane.storeSync !== marker) return true;
@@ -866,7 +873,6 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
 
   return {
     integrateRemote,
-    journalAllOwnedFiles,
     markStoreLag,
     prepareLane,
     remoteChanged,

@@ -135,6 +135,8 @@ export interface TeamMemoryWriterOptions {
   readonly restoredPending?: (sequence: number) => boolean;
   /** True when volume recovery gave up this restored write of the lost volume because its share left the config. */
   readonly restoredDropped?: (sequence: number) => boolean;
+  /** True when volume recovery still waits to bring this memory file of a share into Git. */
+  readonly restoredPendingPath?: (share: string, path: string) => boolean;
   /**
    * The recall index update after a server write. Production refreshes the derived recall indexes for the changed
    * URIs; tests can control it.
@@ -243,7 +245,15 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
     home: options.runtime.agentContextHome,
     user: options.runtime.user,
   };
-  const dependencies = {conflicts, git, journal, metrics: options.metrics, runtime: options.runtime, services};
+  const dependencies = {
+    conflicts,
+    git,
+    journal,
+    metrics: options.metrics,
+    runtime: options.runtime,
+    services,
+    ...(options.restoredPendingPath === undefined ? {} : {restoredPendingPath: options.restoredPendingPath}),
+  };
   const reconciler = yield* makeLaneReconciler(dependencies);
   const pushLane = makePushLane(dependencies, reconciler, {
     backoff,
@@ -1155,15 +1165,6 @@ export const makeTeamMemoryWriter = Effect.fnUntraced(function* (options: TeamMe
      */
     journalHandoffChanges: (uris: readonly string[]) =>
       Effect.asVoid(journalBatch(EffectArray.map(uris, uri => ({committed: false, kind: 'handoff' as const, uri})))),
-    /**
-     * Journals every owned memory file of a served share as one `remote` batch (see
-     * `LaneReconciler.journalAllOwnedFiles`); the start snapshot uses it for a share that the newest snapshot lacks.
-     * Nothing happens when the writer does not serve the share.
-     */
-    journalShareFiles: (share: string) => {
-      const lane = lanes.get(share);
-      return lane === undefined ? Effect.void : reconciler.journalAllOwnedFiles(lane);
-    },
     /** Makes handoff URIs pending before a store change, so a failure before their journal batch loses no change. */
     markHandoffsPending: handoffJournal.markPending,
     readConsistency,

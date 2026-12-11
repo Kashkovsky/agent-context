@@ -216,7 +216,7 @@ describe('team memory volume recovery', () => {
             yield* eventually('the pushed note in Git', remoteHas(remote, durablePath('pushed-note')));
             const before = yield* first.remember('handoff', 'recovery-before', 'Handoff written before the snapshot.');
             const snapshot = yield* first.role.snapshots.publish;
-            expect(snapshot.manifest.sequence).toBe(2);
+            expect(snapshot.manifest.sequence).toBe(3);
 
             git.state.blockPush = true;
             const missing = yield* first.remember(
@@ -226,7 +226,7 @@ describe('team memory volume recovery', () => {
             );
             const after = yield* first.remember('handoff', 'recovery-after', 'Handoff written after the snapshot.');
             yield* uploadedThrough(first.role, Number(after.sequence));
-            expect(Number(missing.sequence)).toBe(3);
+            expect(Number(missing.sequence)).toBe(4);
             const lost = yield* first.remember(
               'durable',
               'lost-note',
@@ -263,17 +263,20 @@ describe('team memory volume recovery', () => {
         expect(
           yield* second.read(`threadnote://user/${USER}/memories/shared/${SHARE}/${durablePath('missing-note')}`),
         ).toContain('This note waited for its push');
-        // The feed continues after the restored sequence: the restored commit is the next batch, and the sequence
-        // of the lost batch, which never reached the feed, goes to it.
-        yield* uploadedThrough(second.role, handoffs.lost);
+        // The feed continues after the restored sequence: the share clone of the new volume is the next batch, and the
+        // sequence of the lost batch, which never reached the feed, goes to it. The clone batch leaves out the file
+        // that recovery restores; the restored commit is the batch after it.
+        yield* uploadedThrough(second.role, handoffs.lost + 1);
         const records = yield* feedRecords(objectStore);
-        // Retention dropped the records that snapshot 2 covers.
-        expect(EffectArray.map(records, record => record.sequence)).toEqual([3, 4, 5]);
-        expect(records[2]).toMatchObject({changes: [{path: durablePath('missing-note')}], kind: 'durable'});
+        // Retention dropped the records that snapshot 3 covers.
+        expect(EffectArray.map(records, record => record.sequence)).toEqual([4, 5, 6, 7]);
+        expect(records[2]).toMatchObject({kind: 'remote'});
+        expect(JSON.stringify(records[2])).not.toContain('missing-note');
+        expect(records[3]).toMatchObject({changes: [{path: durablePath('missing-note')}], kind: 'durable'});
         const next = yield* second.remember('handoff', 'recovery-next', 'A handoff after the recovery.');
-        expect(Number(next.sequence)).toBe(handoffs.lost + 1);
-        // The new volume writes in a new epoch: the lost operation reports `lost`, never the state of the restored
-        // commit that took its sequence, and the restored operation is settled.
+        expect(Number(next.sequence)).toBe(handoffs.lost + 2);
+        // The new volume writes in a new epoch: the lost operation reports `lost`, never the state of the batch that
+        // took its sequence, and the restored operation is settled.
         expect(next.operationId).toMatch(/^tm-[0-9a-f]{8}-\d+$/u);
         expect(yield* second.status(handoffs.lostOperation)).toMatchObject({state: 'lost'});
         expect(yield* second.status(handoffs.missingOperation)).toMatchObject({state: 'settled'});
@@ -441,13 +444,14 @@ describe('team memory volume recovery', () => {
           requestRefresh: writer.role.writer.requestRefresh,
           shares: [SHARE],
         });
-        // The writer pushed its onboarding commit before the laptop clones.
+        // The writer pushed its onboarding commit, and the feed holds the clone batch, before the laptop clones.
         yield* eventually(
           'the onboarding push',
           Effect.map(writer.role.writer.shareStatuses, statuses =>
             EffectArray.every(statuses, status => status.unpushedCommits === 0),
           ),
         );
+        yield* uploadedThrough(writer.role, writer.role.writer.journal.lastSequence());
 
         // A laptop publishes a new memory and an edit from a second clone of the remote.
         const laptop = path.join(root, 'laptop');
@@ -479,15 +483,19 @@ describe('team memory volume recovery', () => {
           yield* Effect.sleep(Duration.millis(90));
         }
         yield* uploadedThrough(writer.role, feedBefore + 1);
+        // A snapshot of the clone batch alone may publish before the laptop change; it is not counted.
+        const laterSnapshots = Effect.map(objectStore.list(SNAPSHOT_PREFIX), keys =>
+          EffectArray.filter(keys, key => key !== snapshotKey(feedBefore)),
+        );
         yield* eventually(
           'one snapshot',
-          Effect.map(objectStore.list(SNAPSHOT_PREFIX), keys => keys.length === 1),
+          Effect.map(laterSnapshots, keys => keys.length === 1),
         );
         // Wait past another debounce and snapshot window: nothing more happens.
         yield* Effect.sleep(Duration.millis(4000));
         expect(git.state.fetches - fetchesBefore).toBe(1);
         expect(writer.role.feed.uploadedThrough()).toBe(feedBefore + 1);
-        const snapshots = yield* objectStore.list(SNAPSHOT_PREFIX);
+        const snapshots = yield* laterSnapshots;
         expect(snapshots).toHaveLength(1);
         expect(snapshots[0]).toMatch(new RegExp(`${feedBefore + 1}\\.json$`, 'u'));
         const records = EffectArray.flatMap(uploads, upload => {

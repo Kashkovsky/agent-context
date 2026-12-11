@@ -255,9 +255,10 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   // Config onboarding runs after the HTTP routes are up, so health checks answer while shares clone. Each
   // configured share is served, cloned from its remote when it is not registered yet, in its own fiber. The pass runs
   // again on a schedule, so a share added to the config file needs no restart; `/readyz` reports a share that is not
-  // served yet. After each pass, a bucket whose newest snapshot is behind the feed head or lacks a configured share
-  // gets the start snapshot once every configured share is served, so a reader that starts before the first write is
-  // ready from a snapshot with all shares.
+  // served yet; a newly cloned share has its memories in the change feed before it is served. After each pass, a
+  // bucket whose newest snapshot is behind the feed head or lacks a configured share gets the start snapshot once
+  // every configured share is served, so a reader that starts before the first write is ready from a snapshot with all
+  // shares.
   const onboard = yield* makeTeamMemoryOnboarding(runtime, role.onboarding);
   const onboardPass = Effect.gen(function* () {
     const config = yield* configSource.current;

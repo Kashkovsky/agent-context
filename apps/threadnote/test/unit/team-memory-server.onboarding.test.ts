@@ -174,8 +174,9 @@ describe('team memory config onboarding', () => {
         const sequenceBefore = writer.journal.lastSequence();
         expect(yield* writer.requestRefresh('mobile')).toBe(true);
         const uri = `threadnote://user/${USER}/memories/shared/mobile/durable/projects/mobile-app/release-train.md`;
+        // The onboarding batch journaled the clone already, so wait for the next sequence.
         for (let attempt = 0; attempt < 200; attempt += 1) {
-          if (writer.journal.lastWriteForUri(uri)?.kind === 'remote') break;
+          if (writer.journal.lastSequence() > sequenceBefore) break;
           yield* Effect.sleep(Duration.millis(100));
         }
         expect(writer.journal.lastWriteForUri(uri)).toMatchObject({

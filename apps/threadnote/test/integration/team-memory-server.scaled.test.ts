@@ -36,6 +36,7 @@ import {makeBareShareRemote, makeTeamMemoryFixture, teamMemoryJsonRpc} from '../
 
 const USER = 'scaled-user';
 const SHARE = 'docs';
+const NOTES = 'notes';
 const PROJECT = 'mobile-app';
 const SEED =
   'MEMORY\nkind: durable\nstatus: active\nproject: mobile-app\ntopic: release-train\nmemory_id: tn_mobile_release_train\n\nThe mobile release train leaves every Thursday at noon.\n';
@@ -62,10 +63,10 @@ const runtimeAt = (home: string) => ({
   user: USER,
 });
 
-const config = (remote: string) => ({
+const config = (remote: string, notes?: string) => ({
   bearerTokenFile: 'token',
   limits: DEFAULT_TEAM_MEMORY_LIMITS,
-  shares: [{id: SHARE, remote}],
+  shares: [{id: SHARE, remote}, ...(notes === undefined ? [] : [{id: NOTES, remote: notes}])],
 });
 
 /** The writer role, onboarded from the remote, behind a real HTTP server that `stop` closes. */
@@ -111,6 +112,7 @@ const startWriter = Effect.fnUntraced(function* (root: string, remote: string, o
 const startReader = Effect.fnUntraced(function* (
   home: string,
   remote: string,
+  notes: string,
   objectStore: TeamMemoryObjectStore,
   writerUrl: string,
   followMilliseconds = 100,
@@ -133,9 +135,9 @@ const startReader = Effect.fnUntraced(function* (
           registerTeamMemoryTools(server, runtime, {
             label: 'Team memory',
             reader,
-            resolve: () => Effect.succeed(teamMemoryScope(config(remote), USER)),
+            resolve: () => Effect.succeed(teamMemoryScope(config(remote, notes), USER)),
           }),
-        shares: [{id: SHARE, remote}],
+        shares: config(remote, notes).shares,
       });
       return {fixture, reader};
     }),
@@ -168,37 +170,53 @@ describe('team memory scaled-deployment readers', () => {
         // Once a later pass has onboarded it, the start snapshot publishes, and only once.
         expect(yield* writer.role.publishStartSnapshot([SHARE])).toBe('published');
         expect(yield* writer.role.publishStartSnapshot([SHARE])).toBe('current');
-        const first = yield* readSnapshotManifest(objectStore, (yield* listSnapshotKeys(objectStore))[0] ?? '');
-        // A share added to the config while the start snapshot is at the feed head: its clone has no feed records, so
-        // its memory files are journaled and a snapshot with a higher sequence, which readers adopt, holds them.
-        const notes = yield* makeBareShareRemote(root, 'notes', EffectString.replace('tn_mobile_', 'tn_notes_')(SEED));
-        yield* Fiber.joinAll(
-          yield* (yield* makeTeamMemoryOnboarding(runtimeAt(path.join(root, 'writer')), writer.role.onboarding))({
-            ...config(remote),
-            shares: [...config(remote).shares, {id: 'notes', remote: notes}],
-          }),
-        );
-        expect(yield* writer.role.publishStartSnapshot([SHARE, 'notes'])).toBe('published');
-        expect(yield* writer.role.publishStartSnapshot([SHARE, 'notes'])).toBe('current');
-        const snapshotKeys = yield* listSnapshotKeys(objectStore);
-        expect(snapshotKeys).toHaveLength(2);
-        const manifest = yield* readSnapshotManifest(objectStore, snapshotKeys[1] ?? '');
-        if (manifest === undefined || first === undefined)
-          return yield* Effect.die(new Error('the start snapshot manifest does not parse'));
-        expect(manifest.sequence).toBeGreaterThan(first.sequence);
-        expect(EffectArray.map(manifest.parts, part => part.name)).toContain('share/notes');
-        const snapshot = {manifest};
+        const snapshot = {
+          manifest: yield* readSnapshotManifest(objectStore, (yield* listSnapshotKeys(objectStore))[0] ?? ''),
+        };
+        if (snapshot.manifest === undefined) return yield* Effect.die(new Error('the start snapshot does not parse'));
         expect(EffectArray.some(snapshot.manifest.parts, part => EffectString.startsWith('index/')(part.name))).toBe(
           true,
         );
 
-        const a = yield* startReader(path.join(root, 'reader-a'), remote, objectStore, writer.url);
+        const notes = yield* makeBareShareRemote(root, NOTES, EffectString.replace('tn_mobile_', 'tn_notes_')(SEED));
+        const a = yield* startReader(path.join(root, 'reader-a'), remote, notes, objectStore, writer.url);
         // Reader B follows the feed in the background only after an hour, so it lags until a read with minSequence.
-        const b = yield* startReader(path.join(root, 'reader-b'), remote, objectStore, writer.url, 3_600_000);
+        const b = yield* startReader(path.join(root, 'reader-b'), remote, notes, objectStore, writer.url, 3_600_000);
         const seedUri = `threadnote://user/${USER}/memories/shared/${SHARE}/durable/projects/${PROJECT}/release-train.md`;
         const seed = yield* b.call('read_context', {responseFormat: 'dual', uri: seedUri});
         expect(text(seed)).toContain('every Thursday at noon');
         expect(readerMeta(seed)).toMatchObject({snapshotSequence: snapshot.manifest.sequence});
+
+        // A share added to the config at runtime. Before the next pass checks the start snapshot, a write to another
+        // share and a scheduled snapshot hold the new share at the feed head: the memories of its clone reach reader A,
+        // which follows the feed, only through the change feed.
+        yield* Fiber.joinAll(
+          yield* (yield* makeTeamMemoryOnboarding(runtimeAt(path.join(root, 'writer')), writer.role.onboarding))(
+            config(remote, notes),
+          ),
+        );
+        const unrelated = structured(
+          yield* a.call('remember_context', {
+            kind: 'durable',
+            project: PROJECT,
+            share: SHARE,
+            text: 'Release notes are drafted on Wednesday.',
+            topic: 'release-notes',
+          }),
+        );
+        yield* eventually(
+          'reader A to reach the unrelated write',
+          Effect.sync(() => a.reader.sequences().overlaySequence >= Number(unrelated.sequence)),
+        );
+        const scheduled = yield* writer.role.snapshots.publish;
+        expect(EffectArray.map(scheduled.manifest.parts, part => part.name)).toContain(`share/${NOTES}`);
+        expect(yield* writer.role.publishStartSnapshot([SHARE, NOTES])).toBe('current');
+        yield* eventually(
+          'reader A to recall the memory of the new share',
+          Effect.map(a.call('recall_context', {project: PROJECT, query: 'mobile release train Thursday'}), recalled =>
+            EffectString.includes(`shared/${NOTES}/`)(text(recalled)),
+          ),
+        );
 
         // P8-A1: a write through reader A, then a read with its receipt sequence through reader B.
         const receipt = structured(
@@ -266,12 +284,12 @@ describe('team memory scaled-deployment readers', () => {
         // P8-A4: consecutive stateless calls work across a reader restart and on a new reader that starts from the
         // newest snapshot.
         yield* a.stop;
-        const restarted = yield* startReader(path.join(root, 'reader-a'), remote, objectStore, writer.url);
+        const restarted = yield* startReader(path.join(root, 'reader-a'), remote, notes, objectStore, writer.url);
         expect(text(yield* restarted.call('read_context', {minSequence: Number(second.sequence), uri}))).toContain(
           'within one hour',
         );
         const latest = yield* writer.role.snapshots.publish;
-        const fresh = yield* startReader(path.join(root, 'reader-c'), remote, objectStore, writer.url);
+        const fresh = yield* startReader(path.join(root, 'reader-c'), remote, notes, objectStore, writer.url);
         expect(fresh.reader.sequences().snapshotSequence).toBe(latest.manifest.sequence);
         expect(yield* fs.exists(path.join(root, 'reader-c', 'indexes', 'lexical'))).toBe(true);
         expect(text(yield* fresh.call('recall_context', {project: PROJECT, query: 'hotfix release branch'}))).toContain(
