@@ -590,21 +590,33 @@ describe.skipIf(process.platform === 'win32')('Java coordinator registration', (
           ),
         ).toMatchObject({status: 'ok'});
         // A read past its caller's deadline was cancelled on the wire: the warm session stays and nothing counts
-        // toward the restart quarantine, so a later attach (readiness included) reuses it.
-        for (let attempt = 0; attempt < 2; attempt++)
-          expect(yield* Effect.flip(coordinator.use(attached.observation, 1000, timeout))).toMatchObject({
-            code: 'timeout',
-          });
+        // toward the restart quarantine, so a later attach (readiness included) reuses it. An answered read resets
+        // the count of consecutive read timeouts.
+        const read = (observation: typeof attached.observation) =>
+          coordinator.use(observation, 1000, api => api.query('symbols', observation, undefined, 1000));
+        const timedOut = (observation: typeof attached.observation) =>
+          Effect.flip(coordinator.use(observation, 1000, timeout));
+        expect(yield* timedOut(attached.observation)).toMatchObject({code: 'timeout'});
+        expect(yield* read(attached.observation)).toMatchObject({status: 'ok'});
+        expect(yield* timedOut(attached.observation)).toMatchObject({code: 'timeout'});
+        expect(yield* timedOut(attached.observation)).toMatchObject({code: 'timeout'});
         expect(yield* coordinator.status).toMatchObject({providers: 1, quarantined: 0, failures: []});
         expect(f.finishes()).toBe(0);
         const again = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main');
         expect(again.observation.provider.generation).toBe(attached.observation.provider.generation);
-        // A timeout for any other purpose still retires the session.
-        expect(yield* Effect.flip(coordinator.use(again.observation, 1000, timeout, 'prepare'))).toMatchObject({
-          code: 'timeout',
-        });
+        // A third read timeout in a row means the provider stopped answering: it is retired, still not quarantined.
+        expect(yield* timedOut(again.observation)).toMatchObject({code: 'timeout'});
         for (let attempt = 0; attempt < 100 && f.finishes() === 0; attempt++) yield* Effect.sleep(10);
         expect(f.finishes()).toBe(1);
+        expect(yield* coordinator.status).toMatchObject({quarantined: 0, failures: []});
+        // A timeout for any other purpose retires the session at once, and it is not quarantined either.
+        const replaced = yield* coordinator.attach(basis, f.text, 'java', 'prepared-main');
+        expect(yield* Effect.flip(coordinator.use(replaced.observation, 1000, timeout, 'prepare'))).toMatchObject({
+          code: 'timeout',
+        });
+        for (let attempt = 0; attempt < 100 && f.finishes() === 1; attempt++) yield* Effect.sleep(10);
+        expect(f.finishes()).toBe(2);
+        expect(yield* coordinator.status).toMatchObject({quarantined: 0, failures: []});
       }).pipe(TestClock.withLive),
     );
     layerIt.effect('a client that ends its attach request keeps the provider session', () =>

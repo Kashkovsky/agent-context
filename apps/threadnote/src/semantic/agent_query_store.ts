@@ -14,6 +14,7 @@ import {
 import {
   semanticAgentQueryKey,
   semanticProviderNotRunning,
+  semanticReadinessLimits,
   type SemanticAgentEndpointQuery,
   type SemanticAgentQueryResult,
   type SemanticReadinessSource,
@@ -43,7 +44,7 @@ const semanticQueryTimeout = (loading: boolean) => ({
   status: 'timeout' as const,
   reason: loading
     ? 'The semantic provider did not finish loading the project for this file within the query deadline; run semantic_readiness start for this file, wait until it reports ready, then retry the query'
-    : 'The semantic provider did not answer within the query deadline; retry with a larger request.milliseconds (at most 45000)',
+    : `The semantic provider did not answer within the query deadline; retry with a larger request.milliseconds (at most ${semanticReadinessLimits.maxQueryMilliseconds})`,
   evidence: null,
 });
 

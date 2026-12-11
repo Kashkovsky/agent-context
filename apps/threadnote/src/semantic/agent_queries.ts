@@ -43,6 +43,7 @@ import {
   SemanticAgentQueryResult,
   SemanticAgentReadOperation,
   semanticAgentQueryKey,
+  semanticReadinessLimits,
 } from './agent_query_protocol.js';
 import {semanticHostSelection, semanticSetupGap} from './host_catalog.js';
 import {relativeFileBase, resolveProjectPath, resolveWorktreeRoot} from './worktree_root.js';
@@ -102,8 +103,7 @@ const endpointFailure = (cause: string, nextAction?: string) =>
   );
 
 const compiledRuntimeIdentity = semanticCompiledRuntimeIdentity;
-const CLIENT_DEADLINE_EXPIRED =
-  'Semantic query deadline expired before a reply; if semantic_readiness for this file is not ready, start it and wait for ready, otherwise retry with a larger request.milliseconds (at most 45000)';
+const CLIENT_DEADLINE_EXPIRED = `Semantic query deadline expired before a reply; if semantic_readiness for this file is not ready, start it and wait for ready, otherwise retry with a larger request.milliseconds (at most ${semanticReadinessLimits.maxQueryMilliseconds})`;
 /** The coordinator deadline ends this much before the client deadline, so its reply that names the slow stage arrives. */
 const coordinatorReplyMargin = (milliseconds: number) => Math.min(500, Math.floor(milliseconds / 10));
 const MISSING_FILE =
@@ -639,9 +639,9 @@ export const runSemanticAgentViewWith = <ContextR = never>(
       const inside =
         (project === root || EffectString.startsWith(root + path.sep)(project)) &&
         EffectString.startsWith(project + path.sep)(file);
-      if (inside && !(yield* fs.exists(file))) return fail('invalid-request', MISSING_FILE);
+      if (!inside) return fail('invalid-request', 'Source must remain inside the canonical project');
+      if (!(yield* fs.exists(file))) return fail('invalid-request', MISSING_FILE);
       if (
-        !inside ||
         EffectString.split(path.sep)(file).includes('.git') ||
         (yield* fs.realPath(project)) !== project ||
         (yield* fs.realPath(file)) !== file ||
