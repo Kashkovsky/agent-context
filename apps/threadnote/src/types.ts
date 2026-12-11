@@ -160,6 +160,8 @@ export interface McpInstallOptions {
 }
 
 export interface RememberOptions {
+  /** Caller workspace; a handoff without a project defaults to its repository name. Omitted callers get no default. */
+  readonly callerCwd?: string;
   /** Graph-indexed repository-relative paths or stable code-graph refs captured as immutable code citations. */
   readonly codeRefs?: readonly string[];
   /** Drop keywords preserved from the replaced memory. Mutually exclusive with keywords and regenerateKeywords. */
