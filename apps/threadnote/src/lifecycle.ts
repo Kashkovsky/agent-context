@@ -369,6 +369,8 @@ export const prepareRecallIndexes = Effect.fn('lifecycle.prepareRecallIndexes')(
           loadRecallIndexData(config, {
             forceRefresh: !lexicalPublished,
             includeInactive: false,
+            // Repair always scans every source, so a reused index still picks up files edited outside Threadnote.
+            scanSources: options.repair === true,
             onProgress: state => progress.update(recallProgressMessage(state)).pipe(Effect.ignore),
           }),
         progress => progress.stop,

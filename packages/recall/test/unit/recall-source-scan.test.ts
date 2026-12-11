@@ -1091,7 +1091,7 @@ const legacyLinkFixture = Effect.fn('test.recallLegacyLinkFixture')(function* (o
   yield* write('a', 'tn_legacy_a', 'legacy source', uri('b'));
   yield* loadRecallIndexData(config, {includeInactive: false});
   expect(yield* legacyLinks).toEqual([{source_uri: uri('a'), target_memory_id: 'tn_legacy_b'}]);
-  return {uri, write, refresh, legacyLinks, oversized};
+  return {uri, write, refresh, legacyLinks, oversized, home, config, fs, path};
 });
 
 describe('Recall refresh publication', () => {
@@ -1111,6 +1111,31 @@ describe('Recall refresh publication', () => {
         yield* f.write('c', 'tn_legacy_b', 'duplicate identity');
         expect(yield* f.refresh('touched')).toEqual({scanned: 1, total: 1});
         expect(yield* f.legacyLinks).toEqual([{source_uri: f.uri('a'), target_memory_id: ''}]);
+      }).pipe(TestClock.withLive),
+    );
+    it.effect('reindexes only a file edited outside Threadnote when a load scans sources', () =>
+      Effect.gen(function* () {
+        const f = yield* legacyLinkFixture({});
+        const file = f.path.join(f.home, 'data', 'local', 'user', 'me', 'memories', 'durable', 'a.md');
+        const content = yield* f.fs.readFileString(file);
+        // A direct write bypasses the canonical store, so the canonical mutation generation stays unchanged.
+        yield* f.fs.writeFileString(file, `${EffectString.trimEnd(content)}\n\nquokka out-of-band marker\n`);
+        const load = (scanSources: boolean) =>
+          Effect.gen(function* () {
+            let indexing: {readonly scanned: number; readonly total: number} | undefined;
+            const data = yield* loadRecallIndexData(f.config, {
+              includeInactive: false,
+              scanSources,
+              onProgress: progress =>
+                Effect.sync(() => {
+                  if (progress.phase === 'indexing' && indexing === undefined)
+                    indexing = {scanned: progress.scanned, total: progress.total};
+                }),
+            });
+            return {indexing, found: EffectArray.some(data.candidates, c => EffectString.includes('quokka')(c.text))};
+          });
+        expect(yield* load(false)).toEqual({indexing: undefined, found: false});
+        expect(yield* load(true)).toEqual({indexing: {scanned: 2, total: 1}, found: true});
       }).pipe(TestClock.withLive),
     );
     it.effect('keeps a new memory beside an oversized document on the touched pass', () =>
