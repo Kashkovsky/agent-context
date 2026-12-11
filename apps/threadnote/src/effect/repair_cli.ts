@@ -1,7 +1,8 @@
 import {Console, Effect} from 'effect';
 import {Command} from 'effect/cli';
-import {applicationError, errorMessage} from '@threadnote/platform/errors';
-import {RECALL_CATCHING_UP_EXIT_CODE, runRepair} from '../lifecycle.js';
+import {applicationError} from '@threadnote/platform/errors';
+import {runRepair} from '../lifecycle.js';
+import {RECALL_CATCHING_UP_EXIT_CODE} from '../repair_status.js';
 import {codexOwnerRefreshInputError, runCodexOwnerRefresh} from '../mcp/codex_broker_reload.js';
 import {maybeNotifyUpdate} from '../release/index.js';
 import {boolean, defaultString, negatedBoolean, optionalString} from './cli/flags.js';
@@ -10,9 +11,7 @@ import {ensureLocalAiStarted, readLocalAiSettings, runLocalAiStart} from './loca
 
 /** Prints the catching-up repair status and sets the temporary-failure exit status of this CLI process. */
 export const reportRecallCatchingUp = Effect.gen(function* () {
-  yield* Console.log(
-    'Repair status: recall index catching up. Other sessions are still writing memories; background maintenance indexes their changes. Run `threadnote doctor` later to confirm.',
-  );
+  yield* Console.log('Repair status: recall index catching up (exit 75). Run `threadnote doctor` later to confirm.');
   yield* Effect.sync(() => {
     process.exitCode = RECALL_CATCHING_UP_EXIT_CODE;
   });
@@ -66,27 +65,15 @@ export function makeRepairCommand(withRuntimeEffect: CliRuntimeRunner) {
       return withRuntimeEffect(config =>
         Effect.gen(function* () {
           const result = yield* runRepair(config, options);
-          let localAiFailure: string | undefined;
-          if ((yield* readLocalAiSettings(config))?.enabled === true) {
-            if (options.dryRun) {
-              yield* runLocalAiStart(config, {dryRun: true});
-            } else {
-              yield* ensureLocalAiStarted(config).pipe(
-                Effect.catch(error =>
-                  Effect.sync(() => {
-                    localAiFailure = errorMessage(error);
-                  }),
-                ),
-              );
-            }
-          }
+          const localAi =
+            (yield* readLocalAiSettings(config))?.enabled !== true
+              ? undefined
+              : options.dryRun
+                ? yield* runLocalAiStart(config, {dryRun: true}).pipe(Effect.asVoid, Effect.result)
+                : yield* ensureLocalAiStarted(config).pipe(Effect.asVoid, Effect.result);
           yield* maybeNotifyUpdate(config, {dryRun: options.dryRun});
-          // Report the remaining repair state last, so its exit status reflects the whole repair.
-          if (localAiFailure !== undefined)
-            return yield* applicationError(
-              'repair local AI health',
-              new Error(`${localAiFailure} Run \`threadnote repair\` again.`),
-            );
+          // Report the remaining repair state last, so the exit status covers the whole repair.
+          if (localAi?._tag === 'Failure') return yield* applicationError('repair local AI health', localAi.failure);
           if (result.recall === 'catching-up') yield* reportRecallCatchingUp;
         }),
       );

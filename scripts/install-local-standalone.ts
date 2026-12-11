@@ -17,6 +17,7 @@ import {
   renderCommandShim,
 } from '@threadnote/threadnote/command-shim';
 import {runCommandEffect} from '@threadnote/platform/command';
+import {RECALL_CATCHING_UP_EXIT_CODE} from '@threadnote/threadnote/repair_status';
 import {captureConsole} from '@threadnote/threadnote/effect/console';
 import {reconcileActivatedCodexMcp, type CodexMcpActivationStatus} from '@threadnote/threadnote/mcp/index';
 import {sha256FileHex, sha256Hex} from '@threadnote/platform/digest';
@@ -62,8 +63,6 @@ const COMMAND_TIMEOUT_MILLISECONDS = 30 * 60_000;
 const DEVELOPMENT_REPAIR_TIMEOUT_MILLISECONDS = 3 * 60 * 60_000;
 const DEVELOPMENT_RECALL_CATCH_UP_POLL = '20 seconds';
 const DEVELOPMENT_RECALL_CATCH_UP_POLLS = 9;
-/** Mirrors RECALL_CATCHING_UP_EXIT_CODE in apps/threadnote/src/lifecycle.ts (EX_TEMPFAIL). */
-const RECALL_CATCHING_UP_EXIT_CODE = 75;
 const DEVELOPMENT_RUNTIME_OWNER_FILE = 'development-runtime-owner.json';
 const DEVELOPMENT_RUNTIME_OWNER_SCHEMA_VERSION_V1 = 1 as const;
 const DEVELOPMENT_RUNTIME_OWNER_SCHEMA_VERSION = 2 as const;
@@ -1019,14 +1018,18 @@ export const runDevelopmentDoctorVerification = Effect.fn('developmentInstall.ru
     return yield* legacyBlockError(retiredUnresolved);
   }
   // Other sessions keep writing memories: background maintenance owns the rest, so wait a bounded time for it.
-  for (let poll = 0; poll < catchUpPolls; poll += 1) {
-    if (!hasOnly(current, developmentDoctorHasOnlyConcurrentRecallProjectionFailures)) return yield* stillFailing;
+  for (let poll = 0; ; poll += 1) {
+    if (!hasOnly(current, developmentDoctorHasOnlyConcurrentRecallProjectionFailures)) {
+      if (retiredUnresolved !== undefined && hasOnly(current, developmentDoctorHasOnlySupersededRecallWorkerBlock))
+        return yield* legacyBlockError(retiredUnresolved);
+      return yield* stillFailing;
+    }
+    if (poll === catchUpPolls) return 'catching-up' as const;
     yield* catchUpWait;
     current = yield* runDoctor();
+    yield* retireIfBlocked;
     if (passed(current)) return 'passed' as const;
   }
-  if (!hasOnly(current, developmentDoctorHasOnlyConcurrentRecallProjectionFailures)) return yield* stillFailing;
-  return 'catching-up' as const;
 });
 
 const verifyActivatedDevelopmentRelease = Effect.fn('developmentInstall.verifyActivated')(function* <R>(
@@ -1069,7 +1072,7 @@ const verifyActivatedDevelopmentRelease = Effect.fn('developmentInstall.verifyAc
   });
   if (outcome === 'catching-up')
     yield* Console.error(
-      'Install complete; recall index catching up. Other sessions are still writing memories and background maintenance indexes their changes. Run `threadnote doctor` later to confirm.',
+      'Install status: complete; recall index catching up. Other sessions are still writing memories. Run `threadnote doctor` later to confirm.',
     );
 });
 

@@ -151,8 +151,6 @@ class LifecycleOperationError extends Schema.TaggedError<LifecycleOperationError
 
 const LAYOUT_RECEIPT = 'layout.json';
 export const RECALL_INDEX_MAINTENANCE_GENERATION_RETRY_LIMIT = 4;
-/** Exit status (EX_TEMPFAIL) of a repair whose recall indexes are still catching up with concurrent writes. */
-export const RECALL_CATCHING_UP_EXIT_CODE = 75;
 /** Foreground recall preparation finished, or rebuilt indexes wait for queued background catch-up. */
 export type RecallPreparationOutcome = 'ready' | 'catching-up';
 
