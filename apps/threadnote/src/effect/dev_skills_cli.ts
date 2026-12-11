@@ -87,7 +87,7 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
   const status = Command.make(
     'status',
     {
-      agent: optionalString('agent', 'Agent host alias or catalog surface; omit to inspect enrolled targets'),
+      agent: optionalString('agent', 'Agent target from dev-skills list; omit to inspect enrolled targets'),
       ...selectionFlags(),
       json: boolean('json', 'Print installation and workflow readiness as JSON'),
     },
