@@ -18,6 +18,7 @@ export function captureMemoryCodeCitationsForMcp(
     readonly refs: readonly string[];
     readonly allowStaleGraph?: boolean;
     readonly deliveredCommit?: string;
+    readonly deliveredMergeCommit?: string;
     readonly omitUnresolved?: boolean;
   },
   operation: string,

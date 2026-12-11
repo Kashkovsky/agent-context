@@ -957,4 +957,50 @@ describe('delivered-commit citation capture', () => {
       });
     }).pipe(provideTestLayer(StandaloneBrokerLayer)),
   );
+
+  // The delivered PR head stays on its branch; main holds a squash merge of it and a later commit that a main
+  // snapshot indexed. Only the merge commit links that snapshot to the delivery.
+  const captureSquashed = (withMergeCommit: boolean) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-squash-cite-'});
+      yield* fs.writeFileString(path.join(root, 'other.ts'), 'export {};\n');
+      yield* git(root, ['init', '-q', '-b', 'main']);
+      yield* git(root, ['add', '.']);
+      yield* git(root, ['commit', '-q', '-m', 'base']);
+      yield* git(root, ['checkout', '-q', '-b', 'feature']);
+      yield* fs.makeDirectory(path.join(root, 'src'), {recursive: true});
+      yield* fs.writeFileString(path.join(root, 'src', 'value.ts'), SOURCE);
+      yield* git(root, ['add', '.']);
+      yield* git(root, ['commit', '-q', '-m', 'delivered']);
+      const deliveredCommit = yield* git(root, ['rev-parse', 'HEAD']);
+      yield* git(root, ['checkout', '-q', 'main']);
+      yield* git(root, ['merge', '-q', '--squash', 'feature']);
+      yield* git(root, ['commit', '-q', '-m', 'squash']);
+      const mergeCommit = yield* git(root, ['rev-parse', 'HEAD']);
+      yield* fs.writeFileString(path.join(root, 'other.ts'), 'export const later = 1;\n');
+      yield* git(root, ['commit', '-q', '-am', 'later']);
+      const snapshotCommit = yield* git(root, ['rev-parse', 'HEAD']);
+      const fixture = citationFixture(root, {freshness: 'stale', stale: true, snapshotCommit});
+      return yield* captureMemoryCodeCitations(CONFIG, {
+        callerCwd: root,
+        refs: ['src/value.ts'],
+        deliveredCommit,
+        ...(withMergeCommit ? {deliveredMergeCommit: mergeCommit} : {}),
+      }).pipe(provideTestLayer(fixture.layer), Effect.result);
+    });
+
+  effectIt.effect('cites a squash-merged delivery from a main snapshot that contains its merge commit', () =>
+    Effect.gen(function* () {
+      expect(yield* captureSquashed(true)).toMatchObject({
+        _tag: 'Success',
+        success: [{path: 'src/value.ts', fileContentHash: {value: SOURCE_HASH}}],
+      });
+      expect(yield* captureSquashed(false)).toMatchObject({
+        _tag: 'Failure',
+        failure: {recovery: {code: 'exact-current-evidence-unavailable'}},
+      });
+    }).pipe(provideTestLayer(StandaloneBrokerLayer)),
+  );
 });

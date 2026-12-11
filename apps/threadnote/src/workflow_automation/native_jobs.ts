@@ -51,7 +51,10 @@ import {
   captureNativeCloseoutSource,
   nativeCloseoutAcceptsSource,
   nativeCloseoutDeliveredHead,
+  nativeCloseoutDelivery,
 } from './closeout_source.js';
+import {warmWorkflowCheckoutGraph} from './graph.js';
+import {graphShareCommitIsAncestor} from '@threadnote/graph/sharing/git';
 import type {NativeWorkflowState} from '@threadnote/workflow-automations/native';
 import * as EffectString from 'effect/String';
 import * as EffectRecord from 'effect/Record';
@@ -948,6 +951,68 @@ const withJobLock = <A, E, R>(
       ),
     );
   });
+const gitSucceeds = (repo: string, args: readonly string[]) =>
+  runCommandEffect('git', ['--no-optional-locks', '-C', repo, ...args], {
+    timeoutMs: 30_000,
+    maxOutputBytes: 4096,
+    allowFailure: true,
+  }).pipe(Effect.map(result => result.exitCode === 0));
+const graphIndexCommand = (project: string | undefined) =>
+  `threadnote graph index --no-vectors${project === undefined ? '' : ` --project ${shellQuote(project)}`}`;
+/**
+ * The refusal when no ready snapshot has the cited source of a delivered closeout. It is a busy refusal only while a
+ * background index of the clean checkout HEAD can make one: HEAD is the delivered commit, or contains the delivery with
+ * the same cited files, and no ready clean snapshot at HEAD exists yet. Otherwise it names commands that index the
+ * delivered commit in a separate detached worktree, so the checkout stays as it is.
+ */
+const deliveredEvidenceRefusal = Effect.fn('nativeJobs.deliveredEvidenceRefusal')(function* (
+  config: RuntimeConfig,
+  root: string,
+  project: string | undefined,
+  anchored: string,
+  mergeCommit: string | undefined,
+  paths: readonly string[],
+) {
+  const head = yield* gitText(root, ['rev-parse', '--verify', 'HEAD']);
+  const dirty = (yield* gitText(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none'])).length > 0;
+  const contains =
+    (yield* graphShareCommitIsAncestor(root, anchored, head)) ||
+    (mergeCommit !== undefined && (yield* graphShareCommitIsAncestor(root, mergeCommit, head)));
+  const sameFiles =
+    head === anchored || (contains && (yield* gitSucceeds(root, ['diff', '--quiet', anchored, head, '--', ...paths])));
+  const build = !dirty && sameFiles ? yield* warmWorkflowCheckoutGraph(config, root, project, head) : undefined;
+  const missing = `No ready graph snapshot has the cited source of delivered commit ${anchored}.`;
+  // Only a build that runs or waits for another build makes the snapshot; a failed or absent one needs the user.
+  if (build?.state === 'live' || build?.state === 'repository' || build?.state === 'started')
+    return yield* WorkflowAutomationError.make({
+      code: 'evidence-not-ready',
+      message: `${missing} The checkout ${root} has that source at HEAD ${head}. ${build.sentence} Retry after retryAfterMilliseconds. No job was accepted.`,
+      retryable: true,
+      retryAfterMilliseconds: build.retryAfterMilliseconds,
+    });
+  if (build)
+    return yield* WorkflowAutomationError.make({
+      code: 'job-capability',
+      message: `${missing} The checkout ${root} has that source at HEAD ${head}, but no background index will make it ready. ${build.sentence} Then retry the same request. No job was accepted.`,
+    });
+  const reason = dirty
+    ? 'has uncommitted changes'
+    : !contains
+      ? `is at HEAD ${head}, which does not contain the delivery`
+      : !sameFiles
+        ? `has other cited file content at HEAD ${head}`
+        : `already has a ready snapshot at HEAD ${head} without the delivered source`;
+  const repo = shellQuote(root);
+  const fetch = (yield* gitSucceeds(root, ['cat-file', '-e', `${anchored}^{commit}`]))
+    ? ''
+    : `git -C ${repo} fetch origin ${anchored} && `;
+  // The snapshot stays in the graph store after the temporary worktree is removed.
+  const command = `${fetch}tmp=$(mktemp -d) && git -C ${repo} worktree add --detach "$tmp" ${anchored} && (cd "$tmp" && ${graphIndexCommand(project)}); git -C ${repo} worktree remove --force "$tmp"`;
+  return yield* WorkflowAutomationError.make({
+    code: 'job-capability',
+    message: `${missing} The checkout ${root} ${reason}, so no index was started there. This command indexes the delivered commit in a temporary detached worktree and then removes that worktree; the checkout stays as it is: \`${command}\`. Then retry the same request. No job was accepted.`,
+  });
+});
 const gitText = (repo: string, args: readonly string[]) =>
   runCommandEffect('git', ['--no-optional-locks', '-C', repo, ...args], {timeoutMs: 30_000, maxOutputBytes: 4096}).pipe(
     Effect.map(result => EffectString.trim(result.stdout)),
@@ -1012,7 +1077,8 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
   const fs = yield* FileSystem.FileSystem;
   const root = yield* fs.realPath(repo);
   const cycle = work.action === 'closeout' ? state.cycle?.state : undefined;
-  const delivered = cycle ? nativeCloseoutDeliveredHead(cycle) : undefined;
+  const delivery = cycle ? nativeCloseoutDelivery(cycle) : undefined;
+  const delivered = delivery?.head;
   // A merged-PR closeout anchors on a commit: finish keeps the prepared source, prepare selects it like closeout does.
   const anchored =
     !cycle || !delivered
@@ -1091,7 +1157,7 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
         ? {}
         : {expectedProjectScope: {kind: 'selected-project' as const, project: state.graphProject}}),
       // A delivered closeout cites the delivered commit from any snapshot with the same cited content.
-      ...(anchored === undefined ? {} : {deliveredCommit: firstHead}),
+      ...(anchored === undefined ? {} : {deliveredCommit: firstHead, deliveredMergeCommit: delivery?.mergeCommit}),
       refs: codeRefs,
     },
     'workflow-job',
@@ -1103,13 +1169,14 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
     captured.failure.recovery.code === 'exact-current-evidence-unavailable' &&
     captured.failure.recovery.recovery === 'prepare-current-graph' &&
     captured.failure.recovery.preparation.action === 'index-current-graph'
-  )
-    return yield* fail(
-      'job-capability',
-      anchored && anchored !== (yield* gitText(root, ['rev-parse', '--verify', 'HEAD']))
-        ? `No ready graph snapshot has the cited source of delivered commit ${anchored}. Index a checkout whose cited files match that commit, such as the base branch after the merge, or run git switch --detach ${anchored} and \`threadnote graph index --no-vectors\`, then retry the same request. No job was accepted.`
-        : `Exact current citation evidence is unavailable. Run \`threadnote graph index --no-vectors${state.graphProject === undefined ? '' : ` --project ${shellQuote(state.graphProject)}`}\` from the original checkout, then retry the same save unchanged. No job was accepted.`,
-    );
+  ) {
+    if (!anchored)
+      return yield* fail(
+        'job-capability',
+        `Exact current citation evidence is unavailable. Run \`${graphIndexCommand(state.graphProject)}\` from the original checkout, then retry the same save unchanged. No job was accepted.`,
+      );
+    return yield* deliveredEvidenceRefusal(config, root, state.graphProject, anchored, delivery?.mergeCommit, codeRefs);
+  }
   if (!captured.ok)
     return yield* fail('job-capability', 'Exact current citation evidence could not be retained before acceptance.');
   const citations = captured.citations;

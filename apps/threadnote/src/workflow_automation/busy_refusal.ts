@@ -14,9 +14,21 @@ export const busyRefusalCodes: ReadonlySet<string> = new Set([
   'memory-busy',
   'state-busy',
 ]);
-const defaultBusyRetryMilliseconds = 5_000;
+/** The wait of a busy refusal that names none, and after a contention-blocked job resumed by itself. */
+export const defaultBusyRetryMilliseconds = 5_000;
 /** One retry never waits longer than this; the caller polls again if the blocker remains. */
 export const busyRetryCapMilliseconds = 60_000;
+
+/**
+ * A background job that only contention blocked: its code clears by itself. A stop request, a failure, or a block for
+ * another reason still needs an explicit resume. A resume runs the job once, so each poll resumes it at most once.
+ */
+export const contentionBlockedJob = (job: unknown) =>
+  Predicate.isObject(job) &&
+  job.status === 'blocked-with-progress' &&
+  job.stopRequested !== true &&
+  typeof job.code === 'string' &&
+  busyRefusalCodes.has(job.code);
 
 const repeatsRequest = 'After retryAfterMilliseconds, call next; it repeats this request.';
 const placeholderHints = [
@@ -115,7 +127,7 @@ const pick = (input: Readonly<Record<string, unknown>>, keys: ReadonlyArray<stri
  * The same finish again. An opaque finish or prepare reference replaces the proposal: it binds the proposal digest,
  * so the large proposal is not sent again. Before a reference exists the original proposal is repeated in full.
  */
-const finishRetryNext = (input: Readonly<Record<string, unknown>>): WorkflowNextCommand => {
+export const finishRetryNext = (input: Readonly<Record<string, unknown>>): WorkflowNextCommand => {
   const ref =
     typeof input.finishRef === 'string'
       ? {finishRef: input.finishRef}

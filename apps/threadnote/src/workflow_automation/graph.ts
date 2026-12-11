@@ -211,9 +211,33 @@ const startWorkflowGraphBuild = Effect.fn('workflowAutomation.startGraphBuild')(
     : {state: 'none', retryAfterMilliseconds: workflowGraphRetryMilliseconds};
 });
 
+/**
+ * Make sure one bounded background `graph index --no-vectors` runs for a checkout at `head`; the checkout is never
+ * moved. Undefined when a ready clean snapshot at `head` already exists, because another index would add nothing.
+ * Otherwise returns the build state, that state in plain words, and the wait that build reports.
+ */
+export const warmWorkflowCheckoutGraph = Effect.fn('workflowAutomation.warmCheckoutGraph')(function* (
+  config: RuntimeConfig,
+  checkout: string,
+  project: string | undefined,
+  head: string,
+) {
+  const status = yield* (yield* CodeGraphQueryService)
+    .status(config.agentContextHome, checkout, {manifestPath: config.manifestPath, ...(project ? {project} : {})})
+    .pipe(Effect.orElseSucceed(() => undefined));
+  const snapshot = status?.readySnapshot;
+  if (snapshot?.state === 'ready' && !snapshot.dirty && snapshot.commit === head) return undefined;
+  const build = yield* startWorkflowGraphBuild(config, checkout, graphIndexArgs(project), status);
+  return {
+    state: build.state,
+    sentence: graphBuildSentence(build, graphIndexCommand(project), checkout),
+    retryAfterMilliseconds: build.retryAfterMilliseconds,
+  };
+});
+
 /** The plain-words state of the build, and the command to run first when no build will make the graph ready. */
-const graphBuildSentence = (build: WorkflowGraphBuild, command: string) => {
-  const run = `Run \`${command}\` from callerCwd first.`;
+const graphBuildSentence = (build: WorkflowGraphBuild, command: string, checkout: string) => {
+  const run = `Run \`${command}\` in ${checkout} first.`;
   switch (build.state) {
     case 'live':
       return 'A background graph build runs for this checkout.';
@@ -222,7 +246,7 @@ const graphBuildSentence = (build: WorkflowGraphBuild, command: string) => {
     case 'started':
       return 'A background graph build started for this checkout.';
     case 'requested':
-      return `A background graph build was requested less than 30 seconds ago, but it does not run now. If this repeats, run \`${command}\` from callerCwd first.`;
+      return `A background graph build was requested less than 30 seconds ago, but it does not run now. If this repeats, run \`${command}\` in ${checkout} first.`;
     case 'failed':
       return `The last graph build for this checkout did not finish: ${build.reason}. ${run}`;
     case 'none':
@@ -265,7 +289,7 @@ export const makeWorkflowGraphAdapter = Effect.fn('workflowAutomation.graphAdapt
           const build = yield* startWorkflowGraphBuild(config, repo, graphIndexArgs(project?.name), status);
           return yield* WorkflowAutomationError.make({
             code: 'evidence-not-ready',
-            message: `Graph evidence is not exact current: ${notReady}. ${graphBuildSentence(build, graphIndexCommand(project?.name))}`,
+            message: `Graph evidence is not exact current: ${notReady}. ${graphBuildSentence(build, graphIndexCommand(project?.name), repo)}`,
             retryable: true,
             retryAfterMilliseconds: build.retryAfterMilliseconds,
           });
@@ -347,7 +371,7 @@ export const requireWorkflowGraphScope = Effect.fn('workflowAutomation.requireGr
   if (input.policy === 'strict')
     return yield* WorkflowAutomationError.make({
       code: 'evidence-unavailable',
-      message: `A strict run requires an already-published ready graph. ${graphBuildSentence(build, graphIndexCommand(project))} ${warming ? 'Run `threadnote graph status` from callerCwd to see when it is done, then retry.' : 'Then retry.'} No run was created.`,
+      message: `A strict run requires an already-published ready graph. ${graphBuildSentence(build, graphIndexCommand(project), input.checkout)} ${warming ? `Run \`threadnote graph status\` in ${input.checkout} to see when it is done, then retry.` : 'Then retry.'} No run was created.`,
       retryable: warming,
     });
 });
