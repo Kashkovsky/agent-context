@@ -31,6 +31,7 @@ import {
   type LocalRerankingRequest,
 } from '@threadnote/inference/engine/local-model-runtime';
 import type {LlamaCppDiagnostics} from '@threadnote/inference/engine/llama-cpp-engine';
+import {completesWithinObservedWait} from '@threadnote/platform/observed-wait';
 import {SystemInfo, type SystemInfoShape} from '@threadnote/platform/system';
 import {
   CallerReadCancellation,
@@ -588,7 +589,7 @@ class LocalModelWorkerPool {
           if (Schema.is(LocalModelWorkerTransportError)(error) && error.reason === 'cleanup-unconfirmed') throw error;
         },
       );
-      void completesBeforeDeadline(settled, WORKER_SHUTDOWN_DEADLINE_MS).then(confirmed => {
+      void completesWithinObservedWait(settled, WORKER_SHUTDOWN_DEADLINE_MS).then(confirmed => {
         signal.removeEventListener('abort', onAbort);
         reject(transportError(operation, confirmed ? 'exit' : 'cleanup-unconfirmed'));
       });
@@ -761,7 +762,7 @@ class LocalModelWorkerConnection {
         this.stderrClosed,
         this.pendingWrite?.catch(() => undefined),
       ]);
-      if (remaining <= 0 || !(await completesBeforeDeadline(closed, remaining)))
+      if (remaining <= 0 || !(await completesWithinObservedWait(closed, remaining)))
         throw transportError(operation, 'cleanup-unconfirmed');
       return;
     }
