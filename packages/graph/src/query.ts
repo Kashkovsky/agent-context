@@ -22,7 +22,7 @@ import {
   withCodeGraphLocalAssociationUse,
 } from './local_provenance.js';
 import {compareCodeUnits} from './ordering.js';
-import {queryLexicalCandidateLimit, selectQuerySeeds} from './query/seed_selection.js';
+import {selectQuerySeeds} from './query/seed_selection.js';
 import {sanitizeCodeGraphPresentationText as sanitizeText} from './presentation_text.js';
 import {resolveRepositoryIdentity} from './repository.js';
 import {
@@ -1061,7 +1061,7 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
         ? undefined
         : Effect2.pipe(effectOptionalString, EffectString.toLocaleLowerCase('en-US')),
   );
-  const lexicalCandidateLimit = queryLexicalCandidateLimit(perSeedLimit, normalizedPackageName !== undefined, impact);
+  const lexicalCandidateLimit = normalizedPackageName ? Math.min(500, Math.max(200, perSeedLimit * 20)) : perSeedLimit;
   const lexicalCandidateGroups = impactSelector?.path
     ? [yield* store.findSymbolsByPathAndName(databasePath, snapshotId, impactSelector.path, impactSelector.symbol)]
     : impactSelector && isStableCodeGraphNodeId(impactSelector.symbol)
@@ -1131,9 +1131,10 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
     const current = lexicalById.get(node.id);
     if (!current || node.score > current.score) lexicalById.set(node.id, node);
   }
+  const widerPage = store.searchSymbolsMany(databasePath, snapshotId, requestedSeedQueries, perSeedLimit * 2);
   const lexicalSeeds = impact
     ? fairImpactSeeds([...lexicalGroups, recovered.nodes], seedLimit)
-    : selectQuerySeeds(lexicalById.values(), normalizedPackageName ? [] : lexicalCandidateGroups, query, seedLimit);
+    : yield* selectQuerySeeds(lexicalById.values(), query, seedLimit, normalizedPackageName ? undefined : widerPage);
   const semanticEligible =
     embedding !== undefined &&
     !timedOut &&
