@@ -91,7 +91,12 @@ import {registerKnowledgeDeltaGitProposalTool, registerTopicMaintenanceGitPropos
 import {registerProcedurePublicationTools} from './procedure.js';
 import {registerActivationProofTool} from './activation.js';
 import {registerWorkflowTaskTool} from './workflow.js';
-import {memoryScopeWriter, resolveMemoryScope, type MemoryScopeSource} from './cursor_cloud_memory.js';
+import {
+  memoryScopeServerReads,
+  memoryScopeWriter,
+  resolveMemoryScope,
+  type MemoryScopeSource,
+} from './cursor_cloud_memory.js';
 import {
   runInstallSharedSkillTool,
   runListSharedSkillsTool,
@@ -208,7 +213,7 @@ export function registerTeamMemoryTools(
   scopeSource: MemoryScopeSource,
 ): void {
   const progressTiming: RecallProgressTiming = {heartbeatMilliseconds: MCP_PROGRESS_HEARTBEAT_MILLISECONDS};
-  const contract = teamMemoryContractText(memoryScopeWriter(scopeSource) ? 'share' : 'team');
+  const contract = teamMemoryContractText(memoryScopeServerReads(scopeSource) ? 'share' : 'team');
   registerSearchTool(
     server,
     config,
@@ -220,7 +225,12 @@ export function registerTeamMemoryTools(
   registerReadTool(server, config, 'read_context', 'Read a recalled threadnote:// pointer as evidence.', scopeSource);
   registerListTool(server, config, 'list_context', 'List a threadnote:// share directory.', scopeSource);
   registerStoreTool(server, config, 'remember_context', `Store memory. ${contract}`, scopeSource);
-  registerMemoryWriteStatusTool(server, config, memoryScopeWriter(scopeSource));
+  registerMemoryWriteStatusTool(
+    server,
+    config,
+    memoryScopeWriter(scopeSource),
+    'resolve' in scopeSource && scopeSource.reader !== undefined,
+  );
 }
 
 const MCP_STARTUP_TASK_LOG_WRITE_TIMEOUT_MILLISECONDS = 500;

@@ -64,10 +64,10 @@ const TeamMemoryServerConfigFile = Schema.Struct({
   /** The secret of the optional GitHub push webhook; without it, the webhook route does not exist. */
   githubWebhookSecretFile: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1))),
   /**
-   * The mounted GitHub App installation token file that the Git credential helper reads. The writer exports its age;
-   * the helper finds it through `THREADNOTE_GIT_TOKEN_FILE`.
+   * The internal URL of the writer service, for example `http://threadnote-writer:8080`. The reader role needs it: it
+   * forwards writes, and reads that its copy cannot serve yet, to the writer.
    */
-  gitTokenFile: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1))),
+  writerUrl: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^https?:\/\/[^/]+/u))),
   shares: Schema.Array(TeamMemoryShareConfig).check(Schema.isMinLength(1)),
   limits: Schema.optionalKey(TeamMemoryLimitsConfig),
   objectStore: Schema.optionalKey(TeamMemoryObjectStoreConfig),
@@ -103,8 +103,8 @@ export interface TeamMemoryShare {
 export interface TeamMemoryServerConfig {
   readonly bearerTokenFile: string;
   readonly githubWebhookSecretFile?: string;
-  /** The mounted Git token file, whose age the writer exports. */
-  readonly gitTokenFile?: string;
+  /** The writer service URL of the reader role. */
+  readonly writerUrl?: string;
   readonly limits: TeamMemoryLimits;
   /** The S3 bucket, or a local directory (an absolute path) for local runs and tests. */
   readonly objectStore?: TeamMemoryS3Config | {readonly directory: string};
@@ -201,7 +201,7 @@ export const parseTeamMemoryServerConfig = (text: string, configDirectory: strin
         ...(file.githubWebhookSecretFile === undefined
           ? {}
           : {githubWebhookSecretFile: path.resolve(configDirectory, file.githubWebhookSecretFile)}),
-        ...(file.gitTokenFile === undefined ? {} : {gitTokenFile: path.resolve(configDirectory, file.gitTokenFile)}),
+        ...(file.writerUrl === undefined ? {} : {writerUrl: file.writerUrl}),
         limits: {...DEFAULT_TEAM_MEMORY_LIMITS, ...file.limits},
         ...(file.objectStore === undefined
           ? {}
@@ -302,6 +302,7 @@ export const makeTeamMemoryConfigSource = Effect.fnUntraced(function* (configPat
 export type TeamMemoryNotReadyReason =
   | 'embedding-model-unavailable'
   | 'readiness-check-failed'
+  | 'reader-starting'
   | 'share-not-registered'
   | 'share-not-served'
   | 'share-not-writable'

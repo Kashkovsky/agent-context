@@ -9,6 +9,7 @@ import {
 } from '../../cursor/cloud.js';
 import {syncSharedReposBeforeAgentRead} from '../../effect/share.js';
 import {TeamMemoryServerReads} from '../../effect/share/lock.js';
+import type {TeamMemoryReadConsistency} from '../../team_memory_server/read_consistency.js';
 import type {TeamMemoryWriter} from '../../team_memory_server/write_pipeline.js';
 import type {RuntimeConfig} from './common.js';
 
@@ -19,10 +20,24 @@ export type MemoryScopeSource =
       readonly resolve: () => ReturnType<typeof resolveCursorCloudMemoryScope>;
       /** The team memory writer: durable writes take the server write path and get receipts. */
       readonly writer?: TeamMemoryWriter;
+      /**
+       * A phase 2 team memory reader: it serves the server reads from its copy. Writes never reach its tools; the
+       * reader routes them to the writer.
+       */
+      readonly reader?: TeamMemoryServerReads;
     };
+
+/** What the server read tools need from the writer or a reader: when recall includes a sequence. */
+export interface TeamMemoryServerReads {
+  readonly readConsistency: Pick<TeamMemoryReadConsistency, 'awaitSequence'>;
+}
 
 export const memoryScopeWriter = (source: MemoryScopeSource | undefined): TeamMemoryWriter | undefined =>
   source !== undefined && 'resolve' in source ? source.writer : undefined;
+
+/** The team memory server role of the scope, writer or reader; `undefined` outside the team memory server. */
+export const memoryScopeServerReads = (source: MemoryScopeSource | undefined): TeamMemoryServerReads | undefined =>
+  source !== undefined && 'resolve' in source ? (source.writer ?? source.reader) : undefined;
 
 export const resolveMemoryScope = Effect.fn('mcp.resolveMemoryScope')(function* (
   source: MemoryScopeSource | undefined,

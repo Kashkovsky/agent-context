@@ -11,7 +11,7 @@ import {EffectMcpServerRegistry, McpInput} from '../../effect/ai/mcp.js';
 import {errorMessage} from '@threadnote/platform/errors';
 import {argumentError, optionalResourceUri, type RuntimeConfig} from './common.js';
 import {
-  memoryScopeWriter,
+  memoryScopeServerReads,
   resolveMemoryScope,
   syncCursorCloudMemoryShares,
   type MemoryScopeSource,
@@ -45,7 +45,7 @@ export function registerListTool(
         nodeLimit: McpInput.integer('Maximum node count', {minimum: 1, maximum: 1000}),
         node_limit: McpInput.integer('Maximum node count', {minimum: 1, maximum: 1000}),
         ...(scopeSource ? {team: McpInput.string(`Configured ${profileLabel} share`)} : {}),
-        ...storeReadMinSequenceInput(memoryScopeWriter(scopeSource) !== undefined),
+        ...storeReadMinSequenceInput(memoryScopeServerReads(scopeSource) !== undefined),
       },
     },
     Effect.fn('mcp_server.callback')(function* ({all, nodeLimit, node_limit, recursive, simple, team, uri}) {

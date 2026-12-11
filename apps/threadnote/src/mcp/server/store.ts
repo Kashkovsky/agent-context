@@ -52,7 +52,13 @@ import {
   withStaleVersionNotice,
 } from './common.js';
 import {readMemoryRecordsByUri, writeCursorCloudSharedMemory, writeDurableMemory} from './memory.js';
-import {memoryScopeWriter, resolveMemoryScope, type MemoryScopeSource} from './cursor_cloud_memory.js';
+import {
+  memoryScopeServerReads,
+  memoryScopeWriter,
+  resolveMemoryScope,
+  type MemoryScopeSource,
+} from './cursor_cloud_memory.js';
+import {teamMemoryWriterUnavailableResult} from '../../team_memory_server/forward.js';
 import type {TeamMemoryWriter} from '../../team_memory_server/write_pipeline.js';
 import {teamMemorySourceAgentClient} from '../../team_memory_server/config.js';
 import {readScopedServerHandoff} from '../../team_memory_server/handoffs.js';
@@ -65,24 +71,28 @@ export function registerMemoryWriteStatusTool(
   server: EffectMcpServerRegistry,
   config: RuntimeConfig,
   writer?: TeamMemoryWriter,
+  /** A phase 2 reader: the reader routes the call to the writer, so the tool here only refuses it. */
+  reader = false,
 ): void {
   server.registerTool(
     'memory_write_status',
     {
       nativeFree: true,
       annotations: {readOnlyHint: false},
-      description: `${writer ? 'Write status: pending, pushed, conflict, stuck, settled (finished, record compacted) or stored (server handoff); or owned handoff status. ' : 'Owned handoff status. '}Resubmit only when state=failed and retrySafe=true; never for pending/unknown.`,
+      description: `${writer || reader ? 'Write status: pending, pushed, conflict, stuck, settled (finished, record compacted) or stored (server handoff); or owned handoff status. ' : 'Owned handoff status. '}Resubmit only when state=failed and retrySafe=true; never for pending/unknown.`,
       inputSchema: {
         operationId: Schema.String,
         cancel: McpInput.boolean('Cancel before authorization'),
       },
     },
     ({operationId, cancel}) =>
-      writer
-        ? Effect.filterOrElse(writer.writeStatus(operationId), Predicate.isNotUndefined, () =>
-            inspectHandoffSaveOperation(config, operationId, cancel),
-          )
-        : inspectHandoffSaveOperation(config, operationId, cancel),
+      reader && !writer
+        ? Effect.succeed(teamMemoryWriterUnavailableResult())
+        : writer
+          ? Effect.filterOrElse(writer.writeStatus(operationId), Predicate.isNotUndefined, () =>
+              inspectHandoffSaveOperation(config, operationId, cancel),
+            )
+          : inspectHandoffSaveOperation(config, operationId, cancel),
   );
 }
 
@@ -96,6 +106,8 @@ export function registerStoreTool(
   if (name === 'remember_context' && scopeSource === undefined) registerMemoryWriteStatusTool(server, config);
   const profileLabel = scopeSource?.label ?? 'Personal Cursor Cloud';
   const writer = memoryScopeWriter(scopeSource);
+  // A phase 2 reader has the writer tool schema; its writes go to the writer and never reach this handler.
+  const serverWrites = memoryScopeServerReads(scopeSource) !== undefined;
   const handoffDescription =
     name === 'remember_context'
       ? ' Handoff: task; decisions/invariants; verification; blockers/risks; next_step. CodeRefs enable compact resume. Skip Knowledge Delta review.'
@@ -135,8 +147,10 @@ export function registerStoreTool(
         text: McpInput.string(),
         sourceAgentClient: McpInput.string(),
         status: McpInput.literals(['active', 'archived', 'expired', 'superseded']),
-        ...(writer ? {share: McpInput.string('Target share for durable memory')} : {}),
-        ...(scopeSource && !writer ? {team: McpInput.string(`Target ${profileLabel} share for durable memory`)} : {}),
+        ...(serverWrites ? {share: McpInput.string('Target share for durable memory')} : {}),
+        ...(scopeSource && !serverWrites
+          ? {team: McpInput.string(`Target ${profileLabel} share for durable memory`)}
+          : {}),
         topic: McpInput.string(),
       },
     },
@@ -163,6 +177,7 @@ export function registerStoreTool(
       },
       context: McpToolCallContext,
     ) {
+      if (serverWrites && !writer) return teamMemoryWriterUnavailableResult();
       // Accept the same compact memories/ pointers that recall returns and read_context resolves.
       const checkedReplaceUri = optionalReplaceUri(replaceUri, name, config.user);
       if (!checkedReplaceUri.ok) {
@@ -467,7 +482,7 @@ export function registerStoreTool(
                     ).pipe(Effect.as(scopedMetadata)),
                 ),
               );
-        const written = yield* writeDurableMemory(config, {
+        const result = yield* writeDurableMemory(config, {
           bodyText: checkedText.value,
           deferRecallIndexRefresh: writer !== undefined,
           deferredCodeAnchor,
@@ -479,9 +494,12 @@ export function registerStoreTool(
           metadata: enrichedMetadata,
           replaceUri,
           serverHandoff: writer !== undefined && memoryKind === 'handoff',
+          // A server handoff gets a journal sequence in the URI locks and stays on the writer volume; it is never
+          // committed to Git.
+          ...(writer && memoryKind === 'handoff'
+            ? {inUriLocks: (stored: CallToolResult) => writer.journalHandoff(stored, replaceUri)}
+            : {}),
         });
-        // A server handoff gets a journal sequence and stays on the writer volume; it is never committed to Git.
-        const result = writer && memoryKind === 'handoff' ? yield* writer.journalHandoff(written, replaceUri) : written;
         const projectedResult =
           memoryScope && memoryKind === 'handoff'
             ? {

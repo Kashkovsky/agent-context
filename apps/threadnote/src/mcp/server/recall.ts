@@ -173,7 +173,7 @@ import {
   writeDurableMemory,
 } from './memory.js';
 import {
-  memoryScopeWriter,
+  memoryScopeServerReads,
   resolveMemoryScope,
   syncCursorCloudMemoryShares,
   type MemoryScopeSource,
@@ -903,7 +903,7 @@ export function registerSearchTool(
   scopeSource?: MemoryScopeSource,
 ): void {
   const profileLabel = scopeSource?.label ?? 'Personal Cursor Cloud';
-  const writer = memoryScopeWriter(scopeSource);
+  const serverReads = memoryScopeServerReads(scopeSource);
   server.registerTool(
     name,
     {
@@ -934,7 +934,7 @@ export function registerSearchTool(
           maximum: 1,
         }),
         ...(scopeSource ? {team: McpInput.string(`Configured ${profileLabel} share`)} : {}),
-        ...(writer
+        ...(serverReads
           ? {
               minSequence: McpInput.integer(RECALL_MIN_SEQUENCE_DESCRIPTION, {minimum: 0}),
               handoffScope: McpInput.string('Branch name or run ID; returns the active handoff of project with it'),
@@ -1088,7 +1088,7 @@ export function registerSearchTool(
           ),
         ),
       );
-      if (!writer) return yield* recall;
+      if (!serverReads) return yield* recall;
       // Phase 1 server recall: honor `minSequence` without rejecting, and return a handoff only for its exact
       // project and handoffScope. Ranked results never include handoffs: they stay within the share roots.
       const recallProject = normalizeOptionalMetadata(project);
@@ -1098,7 +1098,7 @@ export function registerSearchTool(
           : undefined;
       return withScopedHandoff(
         yield* recallAtSequence(
-          writer.readConsistency,
+          serverReads.readConsistency,
           typeof minSequence === 'number' ? minSequence : undefined,
           recall,
         ),
@@ -1599,9 +1599,9 @@ export function registerReadTool(
   scopeSource?: MemoryScopeSource,
 ): void {
   const profileLabel = scopeSource?.label ?? 'Personal Cursor Cloud';
-  const writer = memoryScopeWriter(scopeSource);
+  const serverReads = memoryScopeServerReads(scopeSource);
   // A server handoff is readable by URI for any caller; the server keeps handoffs out of recall ranking.
-  const extraReadRoots = writer ? [teamMemoryHandoffsRoot(config.user)] : [];
+  const extraReadRoots = serverReads ? [teamMemoryHandoffsRoot(config.user)] : [];
   const withinReadScope = (memoryScope: CursorCloudMemoryScope, uri: string) =>
     cursorCloudUriWithinScope(memoryScope, uri) ||
     EffectArray.some(extraReadRoots, root => resourceIdIsWithin(uri, root));
@@ -1619,7 +1619,7 @@ export function registerReadTool(
         sourceHash: McpInput.string('SHA-256 from the first page; required when offsetBytes > 0'),
         uri: McpInput.string('Memory pointer'),
         uris: McpInput.stringOrStrings('Memory pointers'),
-        ...storeReadMinSequenceInput(writer !== undefined),
+        ...storeReadMinSequenceInput(serverReads !== undefined),
       },
     },
     ({mode, offsetBytes, responseFormat, section, sourceHash, uri, uris}) => {

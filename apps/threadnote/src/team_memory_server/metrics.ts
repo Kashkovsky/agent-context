@@ -189,6 +189,11 @@ export function makeTeamMemoryMetrics(): TeamMemoryMetrics {
   };
 }
 
+/** The environment variable that names the Git token file, for the credential helper and the age gauge. */
+export const TEAM_MEMORY_GIT_TOKEN_FILE_ENV = 'THREADNOTE_GIT_TOKEN_FILE';
+/** The token file path that the image and the credential helper use when the variable is not set. */
+export const TEAM_MEMORY_DEFAULT_GIT_TOKEN_FILE = '/var/run/secrets/threadnote/git-token/token';
+
 /**
  * The age in seconds of the Git token file from its modification time, or -1 when the file is missing or has no
  * modification time. External Secrets replaces the file every 30 minutes, so the age stays below 30 minutes when the

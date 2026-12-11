@@ -64,11 +64,9 @@ export const makeTeamMemoryHandoffJournal = Effect.fnUntraced(function* (
       Effect.gen(function* () {
         const pending = yield* read;
         const named = new Set(EffectArray.map(entries, entry => entry.uri));
+        const remaining = EffectArray.filter(pending, uri => !named.has(uri));
         const batch: readonly HandoffAppend[] = [
-          ...EffectArray.map(
-            EffectArray.filter(pending, uri => !named.has(uri)),
-            (uri): HandoffAppend => ({committed: false, kind: 'handoff', uri}),
-          ),
+          ...EffectArray.map(remaining, (uri): HandoffAppend => ({committed: false, kind: 'handoff', uri})),
           ...entries,
         ];
         const uris = EffectArray.map(batch, entry => entry.uri);
@@ -77,8 +75,7 @@ export const makeTeamMemoryHandoffJournal = Effect.fnUntraced(function* (
         );
         const sequence = records[0]?.sequence;
         if (sequence === undefined) return undefined;
-        if (pending.length > 0)
-          yield* Effect.ignore(save(named.size === 0 ? [] : EffectArray.filter(pending, uri => !named.has(uri))));
+        if (pending.length > 0) yield* Effect.ignore(save(named.size === 0 ? [] : remaining));
         return {sequence, uris};
       }),
     );

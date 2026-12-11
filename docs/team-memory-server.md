@@ -1,6 +1,7 @@
 # Team memory server operator guide
 
-This guide is for the operator of the Threadnote team memory server in phase 1. The server gives remote agents, such as
+This guide is for the operator of the Threadnote team memory server in phase 1, and for the phase 2 split into reader
+replicas and one writer (see [Phase 2: readers and one writer](#phase-2-readers-and-one-writer)). The server gives remote agents, such as
 Cursor Cloud agents, the memory tools `recall_context`, `read_context`, `list_context`, `remember_context`, and
 `memory_write_status` through one MCP Gateway catalog entry. The agents need no Threadnote installation, no share
 clone, and no repository credential.
@@ -52,7 +53,9 @@ with the pinned checksum. At each start, before it serves recall, the server ins
 into the data home, verifies its checksum, and selects it. This needs no network, and a start with an installed model
 only verifies it. If the install or the selection fails, `/readyz` answers 503 with the reason
 `embedding-model-unavailable`, and the server log has the cause. Fix the cause and restart the pod. If the data home
-already selects another embedding model, the server keeps that selection and installs that model instead.
+already selects another embedding model, the server keeps that selection and installs that model instead. Only the core
+model is in the executable: a data home that selects another model downloads it at start, so that pod needs network
+egress to the model source.
 
 ### Pod security context
 
@@ -88,7 +91,6 @@ config resolve from the directory of the config file.
 {
   "version": 1,
   "bearerTokenFile": "/var/run/secrets/threadnote/bearer/token",
-  "gitTokenFile": "/var/run/secrets/threadnote/git-token/token",
   "objectStore": {"bucket": "<bucket>", "prefix": "<deployment>", "region": "<region>"},
   "shares": [
     {"id": "threadnote", "remote": "https://github.com/<org>/threadnote-memory.git"},
@@ -98,9 +100,12 @@ config resolve from the directory of the config file.
 ```
 
 - `bearerTokenFile`: the token that MCP Gateway sends. The server reads the file again when it changes.
-- `gitTokenFile`: the GitHub App installation token. The writer exports its age. Set the same path in the environment
-  variable `THREADNOTE_GIT_TOKEN_FILE`, which the credential helper reads. The image sets the default path above.
-- `objectStore`: the S3 bucket for the change feed and the snapshots. The writer does not start without it.
+- The GitHub App installation token file is named by the environment variable `THREADNOTE_GIT_TOKEN_FILE`. The image
+  sets it to `/var/run/secrets/threadnote/git-token/token`, which is also the default. The credential helper reads the
+  token from it, and the writer exports its age.
+- `objectStore`: the S3 bucket for the change feed and the snapshots. The server does not start without it.
+- `writerUrl`: only for the phase 2 reader role, the internal URL of the writer Service, for example
+  `http://threadnote-writer:8080`.
 - `limits` is optional. A change of `limits` applies only after a restart. Other config changes apply without a
   restart.
 
@@ -200,6 +205,43 @@ have.
 
 Before a release that changes the handoff format, take an EBS snapshot of the writer volume. Handoffs are only on the
 volume and in the object store, never in Git.
+
+## Phase 2: readers and one writer
+
+Phase 2 splits the one pod into reader replicas and one writer. Keep phase 1 (`--role all`) until you need more
+read capacity: the writer serves reads in the `all` role as before.
+
+| Workload | Kind        | Command                                 | Volume                       |
+| -------- | ----------- | --------------------------------------- | ---------------------------- |
+| Writer   | StatefulSet | `threadnote serve --http --role all`    | the writer volume (one, RWO) |
+| Readers  | Deployment  | `threadnote serve --http --role reader` | `emptyDir` for the data home |
+
+- The writer is a StatefulSet with one replica and the writer volume, as in phase 1. Give it its own Service, for
+  example `threadnote-writer`, and set that URL as `writerUrl` in the config of the readers.
+- The readers are a Deployment behind the Service that the catalog entry names. Scale it for read load. A reader keeps
+  no state that a restart loses: it starts from the newest snapshot in the object store and follows the change feed.
+  It needs read access to the bucket prefix, no Git access, and no Git token.
+- A reader serves only the stateless MCP protocol `2026-07-28`. A 2025 handshake gets `400`. Make sure that MCP Gateway
+  uses the stateless protocol upstream before you route agents to the readers.
+- A reader serves `recall_context`, `read_context`, and `list_context` from its copy. Each result has the snapshot and
+  overlay sequences in `_meta`.
+- A reader forwards `remember_context` and `memory_write_status` to the writer with the caller headers. A read with a
+  `minSequence` that the reader has not reached in 2 seconds goes to the writer too, so an agent reads its own writes.
+- While the writer restarts, a write through a reader returns `busy` with `retryAfterMs`, and nothing is written. A
+  read that needs the writer returns the reader copy with a staleness notice.
+- `/readyz` of a reader answers 503 with `reader-starting` until it has loaded the snapshot and the change feed.
+
+### Phase 2 rollout order
+
+Roll out readers before the writer. A reader reads the snapshot and change-feed format of its own release and of the
+next one, so new readers can serve the data of an old writer and of a new writer.
+
+1. Build the image of the new release.
+2. Roll out the reader Deployment with a rolling update. Recall stays available, because old and new readers serve at
+   the same time.
+3. Roll out the writer StatefulSet. During the writer restart, reads continue from the readers and writes return
+   `busy` with a retry hint.
+4. Read `/readyz` of the writer and of the readers, and `/healthz/shares` of the writer.
 
 ## Rollback
 

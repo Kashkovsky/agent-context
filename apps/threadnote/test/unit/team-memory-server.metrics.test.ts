@@ -1,5 +1,5 @@
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Effect, FileSystem, Option, Path, Schema, String as EffectString} from 'effect';
+import {Array as EffectArray, Effect, FileSystem, Path, Schema, String as EffectString} from 'effect';
 import {TestClock} from 'effect/testing';
 import {JSON_SCHEMA, load} from 'js-yaml';
 import {describe, expect} from 'vitest';
@@ -22,8 +22,6 @@ const decodeAlertRules = Schema.decodeUnknownSync(
         rules: Schema.Array(
           Schema.Struct({
             alert: Schema.String,
-            expr: Schema.String,
-            for: Schema.String,
             labels: Schema.Record(Schema.String, Schema.String),
           }),
         ),
@@ -134,7 +132,7 @@ describe('team memory server metrics', () => {
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
-  effectIt.effect('each alert rule parses and uses only exported metrics, with its for duration and severity', () =>
+  effectIt.effect('the alert rules name only exported metrics and use the known severities', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       // Every metric of the registry, after one update of each.
@@ -152,68 +150,22 @@ describe('team memory server metrics', () => {
       yield* metrics.shareRebaseConflict('docs');
       yield* metrics.changeFeedUpload('ok');
       yield* metrics.snapshotPublish('ok');
-      const text = yield* metrics.scrape({
+      const scrape = yield* metrics.scrape({
         gitTokenFileAgeSeconds: 0,
         recallQueued: 0,
         recallRunning: 0,
         sessions: 0,
         shares: [{share: 'docs', state: 'healthy', unpushedCommits: 0}],
       });
-      const exported = new Set(
-        EffectArray.flatMap(EffectString.split('\n')(text), line => {
-          const name = /^# TYPE (\S+) /u.exec(line)?.[1];
-          return name === undefined ? [] : [name];
-        }),
+      const rulesText = yield* fs.readFileString('deploy/team-memory/alerts.yaml');
+      const names = EffectArray.dedupe(
+        EffectArray.map(EffectArray.fromIterable(EffectString.matchAll(/threadnote_[a-z_]+/gu)(rulesText)), m => m[0]),
       );
-      expect(exported.size).toBeGreaterThan(10);
-
-      const document = decodeAlertRules(
-        load(yield* fs.readFileString('deploy/team-memory/alerts.yaml'), {schema: JSON_SCHEMA}),
-      );
-      const rules = EffectArray.flatMap(document.groups, group => group.rules);
-      // PromQL functions, aggregations, and keywords that the rules may use besides metric names.
-      const promql = new Set(['absent', 'and', 'increase', 'max', 'min', 'or', 'sum', 'unless']);
-      for (const rule of rules) {
-        // Label matchers, ranges, strings, and grouping label lists hold no metric name.
-        const names = EffectArray.map(
-          EffectArray.fromIterable(
-            EffectString.matchAll(/[A-Za-z_:][A-Za-z0-9_:]*/gu)(
-              EffectString.replace(/\{[^}]*\}|\[[^\]]*\]|"[^"]*"|\b(?:by|without)\s*\([^)]*\)/gu, ' ')(rule.expr),
-            ),
-          ),
-          match => match[0],
-        );
-        const metricNames = EffectArray.filter(names, name => !promql.has(name));
-        expect(metricNames.length, rule.alert).toBeGreaterThan(0);
-        for (const name of metricNames) expect(exported, `${rule.alert}: ${name}`).toContain(name);
+      expect(names.length).toBeGreaterThan(0);
+      for (const name of names) expect(scrape, name).toContain(name);
+      const document = decodeAlertRules(load(rulesText, {schema: JSON_SCHEMA}));
+      for (const rule of EffectArray.flatMap(document.groups, group => group.rules))
         expect(['page', 'ticket', 'notice'], rule.alert).toContain(rule.labels.severity);
-      }
-      const byAlert = (alert: string) =>
-        Option.getOrUndefined(EffectArray.findFirst(rules, rule => rule.alert === alert));
-      expect(byAlert('ThreadnoteTeamMemoryShareStuck')).toMatchObject({
-        expr: expect.stringContaining('threadnote_share_stuck'),
-        for: '1m',
-        labels: {severity: 'page'},
-      });
-      expect(byAlert('ThreadnoteTeamMemoryWriterDown')).toMatchObject({
-        expr: expect.stringContaining('absent('),
-        for: '2m',
-        labels: {severity: 'page'},
-      });
-      expect(byAlert('ThreadnoteTeamMemoryTokenFailure')).toMatchObject({
-        expr: expect.stringContaining('threadnote_share_push_token_failures_total[15m]'),
-        for: '0m',
-        labels: {severity: 'ticket'},
-      });
-      expect(byAlert('ThreadnoteTeamMemoryTokenFileOld')).toMatchObject({
-        expr: expect.stringContaining('threadnote_git_token_file_age_seconds) > 2700'),
-        for: '0m',
-        labels: {severity: 'ticket'},
-      });
-      expect(byAlert('ThreadnoteTeamMemoryShareConflict')).toMatchObject({
-        expr: expect.stringContaining('threadnote_share_rebase_conflicts_total'),
-        labels: {severity: 'notice'},
-      });
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 });

@@ -540,6 +540,11 @@ export interface WriteDurableMemoryParams {
   readonly replaceUri?: string;
   /** A team memory server handoff: its active file name is unique for the exact project and topic. */
   readonly serverHandoff?: boolean;
+  /**
+   * Runs on the result while the memory URI locks are still held, for example the journal append of a server handoff,
+   * so that a cleanup step of the same URI cannot run between the store change and the journal.
+   */
+  readonly inUriLocks?: (result: CallToolResult) => Effect.Effect<CallToolResult>;
   readonly skipMemoryIdentityLock?: boolean;
   readonly sharedPublication?: {
     readonly prepared: PreparedSharedMemoryWrite;
@@ -897,9 +902,10 @@ function writeDurableMemoryResolved(config: RuntimeConfig, params: WriteDurableM
     });
     const observer = yield* CurrentHandoffSaveObserver;
     if (observer) yield* observer.stage('canonical-wait');
+    const locked = params.inUriLocks === undefined ? mutation : Effect.flatMap(mutation, params.inUriLocks);
     return yield* params.deferredCodeAnchor
-      ? withDeferredCodeAnchorMutationLocks(fs, config, uris, mutation)
-      : withMemoryUriLocks(fs, config.agentContextHome, uris, mutation);
+      ? withDeferredCodeAnchorMutationLocks(fs, config, uris, locked)
+      : withMemoryUriLocks(fs, config.agentContextHome, uris, locked);
   });
   const serializedWrite =
     params.replaceUri && isInSharedNamespace(config, params.replaceUri)

@@ -17,6 +17,8 @@ import {
 import {
   gitTokenFileAgeSeconds,
   makeTeamMemoryMetrics,
+  TEAM_MEMORY_DEFAULT_GIT_TOKEN_FILE,
+  TEAM_MEMORY_GIT_TOKEN_FILE_ENV,
   type TeamMemoryMetrics,
   type TeamMemoryRoute,
 } from './metrics.js';
@@ -40,7 +42,16 @@ const BEARER_PREFIX = 'bearer ';
 const MCP_SESSION_ID_HEADER = 'mcp-session-id';
 const MCP_PROTOCOL_VERSION_HEADER = 'mcp-protocol-version';
 /** The stateless revision: no session, so no initialize admission and no need to parse the body here. */
-const MCP_STATELESS_PROTOCOL_VERSION = '2026-07-28';
+export const MCP_STATELESS_PROTOCOL_VERSION = '2026-07-28';
+
+/**
+ * The phase 2 routing of one stateless MCP call on a reader: it serves the call through `local`, or forwards it to the
+ * writer. See `makeTeamMemoryReaderRoute`.
+ */
+export type TeamMemoryMcpRoute = <E, R>(
+  request: {readonly headers: Readonly<Record<string, string | undefined>>; readonly body: string},
+  local: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>,
+) => Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>;
 
 export interface TeamMemoryHttpAppOptions {
   readonly configSource: TeamMemoryConfigSource;
@@ -66,6 +77,11 @@ export interface TeamMemoryHttpAppOptions {
    * queue coalesces it. Without it, both routes are not found.
    */
   readonly requestRefresh?: (share: string) => Effect.Effect<boolean>;
+  /**
+   * The reader role: only stateless `v2026_07_28` calls are served (a 2025 handshake or session gets `400`), and each
+   * call goes through this route.
+   */
+  readonly readerRoute?: TeamMemoryMcpRoute;
 }
 
 export interface TeamMemoryHttpApp {
@@ -138,6 +154,11 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
     }),
   );
   const services = yield* Effect.context<FileSystem.FileSystem | SystemInfo>();
+  // The writer exports the age of the token file that the credential helper reads, from the same variable and default.
+  const gitTokenFile =
+    options.writer === undefined
+      ? undefined
+      : ((yield* SystemInfo).environment()[TEAM_MEMORY_GIT_TOKEN_FILE_ENV] ?? TEAM_MEMORY_DEFAULT_GIT_TOKEN_FILE);
   const dispatch = (request: HttpServerRequest.HttpServerRequest) =>
     mcpHttp.pipe(
       Effect.provideService(HttpServerRequest.HttpServerRequest, request),
@@ -293,6 +314,37 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
       return json({shares: shares.length, status: 'accepted'}, 202);
     });
 
+  /**
+   * A reader serves only the stateless revision, so it keeps no session that a restart or another replica loses. A
+   * 2025 handshake, a session header or a call without the stateless revision header gets `400`.
+   */
+  const unsupportedProtocol = (request: HttpServerRequest.HttpServerRequest) =>
+    request.headers[MCP_SESSION_ID_HEADER] !== undefined ||
+    request.headers[MCP_PROTOCOL_VERSION_HEADER] !== MCP_STATELESS_PROTOCOL_VERSION;
+
+  const readerCall = (request: HttpServerRequest.HttpServerRequest, route: TeamMemoryMcpRoute) =>
+    Effect.gen(function* () {
+      if (unsupportedProtocol(request))
+        return json(
+          {
+            error: {
+              code: -32600,
+              data: {failureCode: 'unsupported-protocol-version', supportedVersions: [MCP_STATELESS_PROTOCOL_VERSION]},
+              message: `This team memory reader serves only the stateless MCP protocol ${MCP_STATELESS_PROTOCOL_VERSION}; it opens no 2025 session.`,
+            },
+            id: null,
+            jsonrpc: '2.0',
+          },
+          400,
+        );
+      if (request.method !== 'POST') return json({error: 'method-not-allowed'}, 405, {allow: 'POST'});
+      const read = yield* Effect.result(
+        Effect.provideService(request.text, HttpIncomingMessage.MaxBodySize, maxBodySize),
+      );
+      if (read._tag === 'Failure') return isBodyTooLarge(read.failure) ? tooLarge : json({error: 'bad-request'}, 400);
+      return yield* route({body: read.success, headers: request.headers}, dispatch(request));
+    });
+
   const respond = (request: HttpServerRequest.HttpServerRequest, pathname: string) =>
     Effect.gen(function* () {
       if (pathname === '/healthz') return json({status: 'ok'}, 200);
@@ -314,17 +366,16 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
         );
       if (pathname === '/metrics') {
         const gate = yield* recallGate.snapshot;
-        const tokenFile = options.writer === undefined ? undefined : (yield* options.configSource.current).gitTokenFile;
         const text = yield* metrics
           .scrape({
             recallQueued: gate.queued,
             recallRunning: gate.running,
             sessions: yield* sessions.count,
             ...(options.writer === undefined ? {} : {shares: yield* options.writer.shareGauges}),
-            ...(tokenFile === undefined
+            ...(gitTokenFile === undefined
               ? {}
               : {
-                  gitTokenFileAgeSeconds: yield* gitTokenFileAgeSeconds(tokenFile).pipe(
+                  gitTokenFileAgeSeconds: yield* gitTokenFileAgeSeconds(gitTokenFile).pipe(
                     Effect.provideContext(services),
                   ),
                 }),
@@ -332,6 +383,7 @@ export const makeTeamMemoryHttpApp = Effect.fnUntraced(function* (options: TeamM
           .pipe(Effect.provideContext(services));
         return HttpServerResponse.text(text, {contentType: 'text/plain; version=0.0.4; charset=utf-8'});
       }
+      if (options.readerRoute !== undefined) return yield* readerCall(request, options.readerRoute);
       const admission = yield* admissionBody(request);
       if (admission.tooLarge) return tooLarge;
       return yield* sessions.handle(

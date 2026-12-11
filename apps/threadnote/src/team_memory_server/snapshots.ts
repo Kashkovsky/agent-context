@@ -24,10 +24,13 @@ import {catchLogged, OWNED_MEMORY_DIRECTORY, OWNED_MEMORY_PATH} from './lane.js'
 import type {TeamMemoryObjectStore} from './object_store.js';
 
 /**
- * The format version of a snapshot manifest and its archives. Readers that read two formats deploy before a writer
- * that changes the format.
+ * The format version of a snapshot manifest and its archives that the writer writes. Readers read this format and the
+ * next one, so they deploy before a writer that changes the format. The next format may only add fields: a reader
+ * reads it with the fields of this format.
  */
-const SNAPSHOT_FORMAT = 1;
+export const SNAPSHOT_FORMAT = 1;
+export const SNAPSHOT_NEXT_FORMAT = 2;
+const SnapshotReadFormat = Schema.Literals([SNAPSHOT_FORMAT, SNAPSHOT_NEXT_FORMAT]);
 export const SNAPSHOT_PREFIX = 'snapshots/';
 export const SNAPSHOT_PART_PREFIX = 'parts/';
 /** The writer publishes at most one snapshot in this window, and only when changes exist. */
@@ -57,7 +60,7 @@ const ManifestPart = Schema.Struct({
 });
 
 const Manifest = Schema.Struct({
-  format: Schema.Literal(SNAPSHOT_FORMAT),
+  format: SnapshotReadFormat,
   /** Every change-feed record up to this sequence is in the snapshot; replay starts after it. */
   sequence: Schema.Int,
   /** The writer epoch of the journal that published it; absent before any volume recovery. */
@@ -85,7 +88,7 @@ const ArchiveEntry = Schema.Struct({
   /** The journal sequence of the last write of an unpushed memory. */
   sequence: Schema.optionalKey(Schema.Int),
 });
-const Archive = Schema.Struct({format: Schema.Literal(SNAPSHOT_FORMAT), entries: Schema.Array(ArchiveEntry)});
+const Archive = Schema.Struct({format: SnapshotReadFormat, entries: Schema.Array(ArchiveEntry)});
 const decodeArchiveText = Schema.decodeUnknownOption(Schema.fromJsonString(Archive));
 
 export type TeamMemorySnapshotArchiveEntry = typeof ArchiveEntry.Type;
@@ -341,7 +344,7 @@ export const listSnapshotKeys = (objectStore: TeamMemoryObjectStore) =>
  * snapshot first uploads the pending feed records, so its sequence covers every change that it holds, and a pass at
  * or below that sequence no longer counts; the parts are content addressed, so only a part whose hash changed
  * uploads. Then retention keeps the last `keep` snapshots, the parts that they name, and the feed records after the
- * oldest of them. Snapshots are write-only in phase 1. The scheduler fiber lives in the caller scope and survives a
+ * oldest of them. Phase 2 readers start from them. The scheduler fiber lives in the caller scope and survives a
  * failed or defective publish.
  */
 export const makeTeamMemorySnapshots = Effect.fnUntraced(function* (options: TeamMemorySnapshotsOptions) {

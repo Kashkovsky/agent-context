@@ -14,8 +14,12 @@ import {catchLogged, writeJsonFileDurably} from './lane.js';
 import type {TeamMemoryObjectStore} from './object_store.js';
 import type {TeamMemoryWriteJournal, TeamMemoryWriteRecord} from './write_journal.js';
 
-/** The format version of a change-feed record. A reader that reads two formats deploys before a writer changes it. */
+/**
+ * The format version of a change-feed record that the writer writes. Readers read it and the next one, so they deploy
+ * before a writer that changes it; the next format may only add fields.
+ */
 const CHANGE_FEED_FORMAT = 1;
+const CHANGE_FEED_NEXT_FORMAT = 2;
 
 /** The key prefix of the change-feed records in the object store. */
 export const CHANGE_FEED_PREFIX = 'feed/';
@@ -65,7 +69,7 @@ const FeedChange = Schema.Struct({
  * journal line never reached the disk; it has no changes and keeps the sequence contiguous.
  */
 const FeedRecord = Schema.Struct({
-  format: Schema.Literal(CHANGE_FEED_FORMAT),
+  format: Schema.Literals([CHANGE_FEED_FORMAT, CHANGE_FEED_NEXT_FORMAT]),
   sequence: Schema.Int,
   /** The writer epoch of the journal that wrote the batch; absent before any volume recovery. */
   epoch: Schema.optionalKey(Schema.String),
@@ -120,7 +124,7 @@ export interface TeamMemoryChangeFeedOptions {
  * of the same memory; the replay of the feed in order still ends at the latest body. The cursor never starts below the
  * journal floor of a volume recovery, so a lost cursor never replaces restored records with `lost` ones.
  *
- * The feed is write-only in phase 1. The uploader fiber lives in the caller scope.
+ * Phase 2 readers follow the feed as an overlay on a snapshot. The uploader fiber lives in the caller scope.
  */
 export const makeTeamMemoryChangeFeed = Effect.fnUntraced(function* (options: TeamMemoryChangeFeedOptions) {
   const fs = yield* FileSystem.FileSystem;

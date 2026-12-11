@@ -14,8 +14,12 @@ import {
   optionalString,
   requiredString,
 } from '../effect/cli/flags.js';
+import type {TeamMemoryHttpApp} from './http.js';
 
-const TEAM_MEMORY_SERVER_ROLES = ['all'] as const;
+/** `all` runs the writer and serves reads in one pod (phase 1); `reader` is a phase 2 stateless reader replica. */
+const TEAM_MEMORY_SERVER_ROLES = ['all', 'reader'] as const;
+/** A reader whose start failed tries again after this wait. */
+const READER_START_RETRY_MILLISECONDS = 5000;
 const DEFAULT_TEAM_MEMORY_PORT = 8080;
 const DEFAULT_TEAM_MEMORY_ADMIN_PORT = 8081;
 
@@ -68,6 +72,8 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     {makeLocalDirectoryObjectStore, makeS3ObjectStore},
     admin,
     {provisionCoreEmbedding},
+    {makeTeamMemoryReader},
+    {makeTeamMemoryForwarder, makeTeamMemoryReaderRoute},
   ] = yield* Effect.promise(() =>
     Promise.all([
       import('./config.js'),
@@ -81,19 +87,22 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
       import('./object_store.js'),
       import('./admin.js'),
       import('../models/core-embedding.js'),
+      import('./reader.js'),
+      import('./forward.js'),
     ]),
   );
-  // The writer owns the data home for its lifetime: laptop share commands cannot run against it at the same time.
+  // The server owns the data home for its lifetime: laptop share commands cannot run against it at the same time.
   yield* acquireSharedRepositoryHomeLease(runtime.agentContextHome);
   const configSource = yield* makeTeamMemoryConfigSource(options.config);
   const platform = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   // Limits are read once here; a later change logs a warning and applies after a restart.
   const initial = yield* configSource.current;
-  // Phase 1 runs the writer in every pod, and the writer never runs without volume recovery.
+  // Phase 1 runs the writer in every pod, and the writer never runs without volume recovery. A reader starts from the
+  // snapshots and follows the change feed.
   if (initial.objectStore === undefined)
     return yield* TeamMemoryServeError.make({
       message:
-        'The writer role needs objectStore in the team memory config: the change feed and the snapshots that restore a lost volume go there.',
+        'threadnote serve needs objectStore in the team memory config: the change feed and the snapshots go there.',
     });
   if ((yield* configSource.bearerTokenDigest) === undefined)
     yield* Console.error(
@@ -106,7 +115,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     (yield* SystemInfo).environment()[TEAM_MEMORY_ALLOW_LOCAL_OBJECT_STORE_ENV] !== '1'
   )
     return yield* TeamMemoryServeError.make({
-      message: `The writer role refuses the local directory object store ${objectStoreConfig.directory}: it does not survive the loss of this machine. Configure an S3 bucket, or set ${TEAM_MEMORY_ALLOW_LOCAL_OBJECT_STORE_ENV}=1 for local runs and tests.`,
+      message: `threadnote serve refuses the local directory object store ${objectStoreConfig.directory}: it does not survive the loss of this machine. Configure an S3 bucket, or set ${TEAM_MEMORY_ALLOW_LOCAL_OBJECT_STORE_ENV}=1 for local runs and tests.`,
     });
   if ('directory' in objectStoreConfig)
     yield* Console.error(
@@ -117,14 +126,62 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   const embedding = yield* teamMemoryEmbeddingReadiness(provisionCoreEmbedding(runtime));
   if (embedding !== undefined)
     yield* Console.error(`Team memory recall has no embedding model; /readyz reports not ready (${embedding.detail}).`);
-  const role = yield* startTeamMemoryWriterRole({
-    metrics,
-    objectStore:
-      'directory' in objectStoreConfig
-        ? yield* makeLocalDirectoryObjectStore(objectStoreConfig.directory)
-        : makeS3ObjectStore(objectStoreConfig),
-    runtime,
+  const objectStore =
+    'directory' in objectStoreConfig
+      ? yield* makeLocalDirectoryObjectStore(objectStoreConfig.directory)
+      : makeS3ObjectStore(objectStoreConfig);
+  const version = yield* currentPackageVersion().pipe(Effect.orElseSucceed(() => '0.0.0'));
+  const listen = Effect.fnUntraced(function* (handler: TeamMemoryHttpApp['handler']) {
+    const server = yield* BunHttpServer.make({hostname: options.host, port: options.port, idleTimeout: 120});
+    yield* server.serve(handler);
+    const address = server.address;
+    return 'port' in address && typeof address.port === 'number' ? address.port : options.port;
   });
+
+  if (options.role === 'reader') {
+    const writerUrl = initial.writerUrl;
+    if (writerUrl === undefined)
+      return yield* TeamMemoryServeError.make({
+        message: 'The reader role needs writerUrl in the team memory config: writes are forwarded to the writer.',
+      });
+    // A phase 2 reader: it keeps no state that a restart loses, so its data home can be an empty volume.
+    const reader = yield* makeTeamMemoryReader({objectStore, runtime});
+    yield* Effect.forkScoped(
+      Effect.andThen(
+        reader.start.pipe(
+          Effect.tapCause(cause => Effect.logError('Team memory reader start failed; it tries again.', cause)),
+          Effect.retry(Schedule.spaced(READER_START_RETRY_MILLISECONDS)),
+        ),
+        reader.run,
+      ),
+    );
+    const app = yield* makeTeamMemoryHttpApp({
+      configSource,
+      instructions: TEAM_MEMORY_SERVER_INSTRUCTIONS,
+      limits: initial.limits,
+      metrics,
+      name: 'threadnote',
+      productionLogHome: runtime.agentContextHome,
+      readerRoute: makeTeamMemoryReaderRoute({reader, forwarder: makeTeamMemoryForwarder(writerUrl)}),
+      readiness: Effect.sync(() =>
+        reader.ready()
+          ? embedding
+          : {detail: 'the reader has not loaded the snapshot and the change feed yet', reason: 'reader-starting'},
+      ),
+      registerTools: server =>
+        mcpServer.registerTeamMemoryTools(server, runtime, {
+          label: 'Team memory',
+          reader,
+          resolve: () => Effect.map(configSource.current, config => teamMemoryScope(config, runtime.user)),
+        }),
+      version,
+    });
+    const port = yield* listen(app.handler);
+    yield* Console.error(`Threadnote team memory server (role reader) listening on http://${options.host}:${port}/mcp`);
+    return yield* Effect.never;
+  }
+
+  const role = yield* startTeamMemoryWriterRole({metrics, objectStore, runtime});
   const writer = role.writer;
   const readiness =
     embedding === undefined
@@ -148,14 +205,11 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
         resolve: () => Effect.map(configSource.current, config => teamMemoryScope(config, runtime.user)),
         writer,
       }),
-    version: yield* currentPackageVersion().pipe(Effect.orElseSucceed(() => '0.0.0')),
+    version,
     writer,
   });
   yield* app.sessions.runSweeper;
-  const server = yield* BunHttpServer.make({hostname: options.host, port: options.port, idleTimeout: 120});
-  yield* server.serve(app.handler);
-  const address = server.address;
-  const port = 'port' in address && typeof address.port === 'number' ? address.port : options.port;
+  const port = yield* listen(app.handler);
   // The operator retry of a stuck share: loopback only, behind a per-run token in the data home.
   const adminServer = yield* BunHttpServer.make({hostname: admin.TEAM_MEMORY_ADMIN_HOST, port: options.adminPort});
   const adminAddress = adminServer.address;
@@ -283,7 +337,11 @@ export function makeServeCommand(withRuntime: CliRuntimeRunner) {
       port: describeFlag(integerFlag('port'), 'TCP port; 0 picks a free port').pipe(
         Flag.withDefault(DEFAULT_TEAM_MEMORY_PORT),
       ),
-      role: optionalChoice('role', TEAM_MEMORY_SERVER_ROLES, 'Server role; phase 1 runs every role in one process'),
+      role: optionalChoice(
+        'role',
+        TEAM_MEMORY_SERVER_ROLES,
+        'Server role: all (writer and reads in one pod) or reader (a phase 2 stateless reader)',
+      ),
     },
     options => withRuntime(config => runTeamMemoryServer(config, options)),
   ).pipe(
