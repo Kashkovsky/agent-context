@@ -6067,4 +6067,36 @@ describe('first delivery of an already merged PR', () => {
       }).pipe(run),
     windowsRealGitFixtureTimeout,
   );
+
+  effectIt.effect(
+    'refuses a later validated head that reverts the merged phase change',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture(['one'], 'pr');
+        yield* f.mutate('begin-phase', {phaseId: 'one'});
+        const source = f.path.join(f.repo, 'source.ts');
+        const original = yield* f.fs.readFileString(source);
+        yield* f.fs.writeFileString(source, original + 'export const pr = "merged";\n');
+        yield* f.git(['commit', '-qam', 'PR change']);
+        const merged = yield* rev(f, 'HEAD');
+        yield* reviewSource(f);
+        yield* f.fs.writeFileString(source, original);
+        yield* f.git(['commit', '-qam', 'Revert the PR change']);
+        yield* advanceMain(f, (git, dir) =>
+          Effect.gen(function* () {
+            yield* f.fs.writeFileString(f.path.join(dir, 'base.txt'), 'base\n');
+            yield* git(['add', 'base.txt']);
+            yield* git(['commit', '-qm', 'Unrelated base change']);
+          }),
+        );
+        yield* f.git(['merge', '-q', '--no-edit', 'main']);
+        const validationRef = yield* validate(f, 'Integrate the base after the revert.');
+        yield* advanceMain(f, git => git(['cherry-pick', merged]));
+        const squash = yield* rev(f, 'main');
+        expect(
+          yield* deliver(f, validationRef, merged, {head: merged, merge: squash}).pipe(Effect.result),
+        ).toMatchObject({failure: {code: 'merged-source-incomplete', message: expect.stringContaining('source.ts')}});
+      }).pipe(run),
+    windowsRealGitFixtureTimeout,
+  );
 });

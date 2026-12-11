@@ -62,7 +62,7 @@ export const selectNativeFirstMergedSource = Effect.fn('workflowAutomation.cycle
   if (prTree === proof.tree) {
     if (!current || !currentAccepted)
       return yield* fail('review-pending', 'Retain the current reviewed validation snapshot before delivery.');
-    return {prHead, prTree, ...currentSource, head: prHead, snapshot: current.snapshot};
+    return {prHead, prTree, ...currentSource, head: prHead, snapshot: current.snapshot, prSnapshot: current.snapshot};
   }
   const reviewed = (phaseHash: string) => {
     const snapshots = EffectArray.filter(
@@ -86,14 +86,18 @@ export const selectNativeFirstMergedSource = Effect.fn('workflowAutomation.cycle
   );
   const retainedSnapshot = retained ? reviewed(retained.phaseHash) : undefined;
   if (retained && retainedSnapshot)
-    return {prHead, prTree, head: prHead, tree: prTree, validation: retained.validation, snapshot: retainedSnapshot};
-  if (
-    current &&
-    currentAccepted &&
-    reviewed(proof.phaseHash) &&
-    (yield* nativeCommitDescends(repo, prHead, proof.head))
-  )
-    return {prHead, prTree, ...currentSource, snapshot: current.snapshot};
+    return {
+      prHead,
+      prTree,
+      head: prHead,
+      tree: prTree,
+      validation: retained.validation,
+      snapshot: retainedSnapshot,
+      prSnapshot: retainedSnapshot,
+    };
+  const prSnapshot = reviewed(proof.phaseHash);
+  if (current && currentAccepted && prSnapshot && (yield* nativeCommitDescends(repo, prHead, proof.head)))
+    return {prHead, prTree, ...currentSource, snapshot: current.snapshot, prSnapshot};
   return yield* fail(
     'merged-source-unreviewed',
     `The merged PR head ${prHead} has no accepted review and validation in phase ${phaseId}: its tree is not the validated tree, no retained validation has it, and the current validated head does not descend from it after an accepted review. A merged PR head cannot change: review the source that was merged and validate it or a later head that adds only base changes.`,
@@ -102,21 +106,28 @@ export const selectNativeFirstMergedSource = Effect.fn('workflowAutomation.cycle
 
 /**
  * When the current validation is not of the merged head tree, it must not hold phase changes that the merged PR does
- * not carry. Phase-owned paths must match the merge commit, or the snapshot base when that base already holds the
+ * not carry, and it must not revert any that it does. The paths owned by the phase in the merged head snapshot or in
+ * the current snapshot must match the merge commit, or the current snapshot base when that base already holds the
  * merge, so paths that only the base changed do not count.
  */
 const requireNativePhaseChangesMerged = Effect.fn('workflowAutomation.cycle.requirePhaseChangesMerged')(function* (
   repo: string,
   runtime: NativeCycleRuntime,
   phaseId: string,
+  prSnapshotId: string,
   mergeCommit: string,
   prUrl: string,
 ) {
   const proof = runtime.state.phases[phaseId];
+  const merged = EffectArray.findFirst(
+    runtime.snapshots,
+    entry => entry.snapshot.phaseId === phaseId && entry.snapshot.snapshotId === prSnapshotId,
+  );
   const latest = proof ? nativeCycleLatestSnapshot(runtime, phaseId, proof.phaseHash) : undefined;
-  if (!proof?.head || !latest || latest.snapshot.tree !== proof.tree)
-    return yield* fail('review-pending', 'Retain the current reviewed validation snapshot before delivery.');
-  const owned = nativeCyclePhaseOwnedPaths(latest);
+  if (!proof?.head || !latest || latest.snapshot.tree !== proof.tree || Option.isNone(merged))
+    return yield* fail('review-pending', 'Retain the reviewed snapshots of the merged and the validated source.');
+  const owned = [...new Set([...nativeCyclePhaseOwnedPaths(merged.value), ...nativeCyclePhaseOwnedPaths(latest)])];
+  // Without a pathspec Git would compare every path, including paths that only the base changed.
   if (owned.length === 0) return;
   const base = latest.snapshot.declaredBaseHead;
   const comparison = (yield* nativeCommitDescends(repo, mergeCommit, base)) ? base : mergeCommit;
@@ -176,7 +187,14 @@ export const verifyNativeFirstMergedDelivery = Effect.fn('workflowAutomation.cyc
     if (!mergeCommit || !gitObjectId.test(mergeCommit))
       return yield* fail('pr-source-mismatch', 'GitHub did not return the exact merge commit.');
     if (source.prTree !== runtime.state.phases[phase.id]?.tree)
-      yield* requireNativePhaseChangesMerged(repo, runtime, phase.id, mergeCommit, pr.url);
+      yield* requireNativePhaseChangesMerged(
+        repo,
+        runtime,
+        phase.id,
+        source.prSnapshot.snapshotId,
+        mergeCommit,
+        pr.url,
+      );
     const bound = yield* bindNativeCycleDeliveryBase(repo, phase.baseBranch, delivery);
     return {
       delivery: {...bound, mergedSource: {headSha: pr.headSha, mergeCommit}},
