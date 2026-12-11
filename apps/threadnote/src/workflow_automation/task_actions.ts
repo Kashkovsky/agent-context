@@ -88,6 +88,8 @@ import {
   nativeTaskStartMissingIntentMessage,
   nativeTaskStartShapeMessage,
   withConfirmArguments,
+  compactBindingsMessage,
+  phaseBindingsInput,
   nativeCompactAwaitingReview,
 } from './task_start_support.js';
 import {resumeReopenedNativeTaskPhase} from './task_reopen.js';
@@ -406,6 +408,8 @@ const runNativeTaskStartOnce = (config: RuntimeConfig, input: unknown) =>
     // runNativeTaskStart names every compact start before it gets here.
     const request = {...decoded, featureName: decoded.featureName ?? ''};
     // Delivery and bindings are chosen at compact-confirm, which owns the approval; start only returns them to repeat.
+    const bindingsMessage = compactBindingsMessage(request.bindings);
+    if (bindingsMessage) return yield* fail('invalid-request', bindingsMessage);
     const taskStartReference = request.taskRef ? decodeNativeTaskStartReference(request.taskRef) : undefined;
     if (request.taskRef && !taskStartReference)
       return yield* fail('invalid-task-ref', 'Provide a canonical run ID or current task-view reference.');
@@ -1025,7 +1029,7 @@ const runNativeTaskActionCore = (config: RuntimeConfig, input: unknown) =>
         return {
           status: 'missing-input',
           intentHash,
-          missingInputs: ['An exact branch/base-branch binding for every phase'],
+          missingInputs: [phaseBindingsInput(EffectArray.map(current.document.phases, phase => phase.id))],
         };
       const existingConfirmation = Predicate.isObject(current.metadata.confirmation)
         ? current.metadata.confirmation
