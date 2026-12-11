@@ -3,7 +3,7 @@ const OBSERVED_WAIT_WALL_LIMIT_FACTOR = 6;
 
 /**
  * Whether `promise` resolves within `milliseconds` of wait that this event loop actually observed. Each step counts
- * its real length, but at most one step, so a stalled loop on a loaded host does not use up the budget before the
+ * its real length, but at most two steps, so a stalled loop on a loaded host does not use up the budget before the
  * callbacks that settle the promise can run, and an unstalled wait matches the wall clock. Repeated stalls still end
  * at six times the budget of wall time. A rejected promise, or a budget that is not positive, counts as not completed.
  */
@@ -25,7 +25,7 @@ export async function completesWithinObservedWait(promise: Promise<unknown>, mil
     const outcome = await Promise.race([settled, step.promise]);
     clearTimeout(timer);
     if (outcome !== undefined) return outcome;
-    waited += Math.min(performance.now() - stepStart, OBSERVED_WAIT_STEP_MILLISECONDS);
+    waited += Math.min(performance.now() - stepStart, 2 * OBSERVED_WAIT_STEP_MILLISECONDS);
   }
   return false;
 }
