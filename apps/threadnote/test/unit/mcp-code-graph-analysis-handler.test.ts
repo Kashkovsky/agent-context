@@ -654,6 +654,33 @@ describe('registered analyze_code_graph snapshot resolution', () => {
     });
   }
 
+  effectIt.effect('names the stale-ready operations when impact waits for an indexing build', () => {
+    const stale = codeGraphStatus({ready: true, stale: true});
+    const harness = analyzeHandlerHarness({
+      attachResults: [],
+      refresh: false,
+      refreshStatus: indexingRefreshStatus(),
+      statuses: [stale],
+    });
+
+    return Effect.gen(function* () {
+      const result = yield* harness.invokeInspect({
+        callerCwd: stale.identity.repoRoot,
+        operation: 'impact',
+        query: 'value',
+        responseFormat: 'dual',
+      });
+
+      expect(result.structuredContent, JSON.stringify(result)).toMatchObject({
+        operation: 'impact',
+        staleReadyOperations: ['query', 'node', 'neighbors', 'explain'],
+        state: 'indexing',
+        type: 'code-graph-index-state',
+      });
+      expect(JSON.stringify(result.content)).toContain('impact needs a current graph');
+    }).pipe(provideTestLayer(harness.layer));
+  });
+
   effectIt.effect('serves stale ready evidence with reconnect recovery and skips resume discovery', () => {
     const stale = codeGraphStatus({ready: true, stale: true});
     const refreshStatus = reconnectRefreshStatus();
