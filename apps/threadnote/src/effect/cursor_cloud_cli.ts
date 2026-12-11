@@ -2,7 +2,7 @@ import type {Effect} from 'effect';
 import {Command, Flag} from 'effect/cli';
 import {cursorCloudRuntimeConfig, runCursorCloudStart, runCursorCloudVerify} from '../cursor/cloud.js';
 import type {CliRuntimeRunner} from './cli.js';
-import {boolean, defaultChoice, optionalString, repeatedString, requiredString} from './cli/flags.js';
+import {boolean, defaultChoice, optionalString, repeatedString, requiredPath} from './cli/flags.js';
 
 export function makeCursorCloudVerifyCommand(withRuntime: CliRuntimeRunner) {
   return Command.make(
@@ -10,7 +10,7 @@ export function makeCursorCloudVerifyCommand(withRuntime: CliRuntimeRunner) {
     {
       agentId: optionalString('agent-id', 'Stable identity; defaults to the saved personal profile'),
       user: optionalString('user', 'Stable Threadnote user; defaults to the saved personal profile'),
-      cwd: requiredString('cwd', 'Absolute Cursor Cloud checkout path used for local code-graph inspection'),
+      cwd: requiredPath('cwd', 'Cursor Cloud checkout path used for local code-graph inspection'),
       endpoint: optionalString('endpoint', 'Managed remote Streamable HTTP MCP endpoint'),
       json: boolean('json', 'Print a machine-readable verification receipt'),
       mode: makeCursorCloudModeFlag(defaultChoice),
@@ -31,7 +31,7 @@ export function makeCursorCloudStartCommand(withRuntime: CliRuntimeRunner) {
     {
       agentId: optionalString('agent-id', 'Stable identity; defaults to the saved personal profile'),
       user: optionalString('user', 'Stable Threadnote user; defaults to the saved personal profile'),
-      cwd: requiredString('cwd', 'Existing absolute personal Cursor checkout'),
+      cwd: requiredPath('cwd', 'Existing personal Cursor checkout'),
       json: boolean('json', 'Print a machine-readable verification receipt'),
       teams: repeatedString(
         'team',

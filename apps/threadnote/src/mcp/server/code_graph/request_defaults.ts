@@ -1,4 +1,5 @@
 import type {CodeGraphAnalysisBudget} from '@threadnote/graph/analysis';
+import {CODE_GRAPH_BOUNDED_TOPOLOGY_BUDGET} from '@threadnote/graph/analysis/configuration';
 import * as EffectString from 'effect/String';
 import * as Effect from 'effect';
 
@@ -40,19 +41,14 @@ export function codeGraphMcpRequestDefaults(
 export const MCP_CODE_GRAPH_TOOL_TIMEOUT_MILLISECONDS = 55_000;
 export const MCP_CODE_GRAPH_QUERY_TIMEOUT_MILLISECONDS = 55_000;
 export const MCP_CODE_GRAPH_RESPONSE_RESERVE_MILLISECONDS = 1_000;
-const MCP_CODE_GRAPH_ANALYSIS_MAXIMUM_NODE_VISITS = 100_000;
-const MCP_CODE_GRAPH_ANALYSIS_MAXIMUM_EDGE_VISITS = 1_000_000;
-const MCP_CODE_GRAPH_ANALYSIS_MAXIMUM_DISTINCT_EDGES = 500_000;
 
 /**
- * MCP analysis is admitted for every repository, but topology retention is
- * bounded independently from the complete CLI and Manager analysis surfaces.
+ * MCP analysis is admitted for every repository. It shares the CLI's count-bounded
+ * topology, with the MCP tool deadline as its elapsed-time stop.
  */
 export function codeGraphMcpAnalysisBudget(): CodeGraphAnalysisBudget {
   return {
     maxDurationMilliseconds: MCP_CODE_GRAPH_TOOL_TIMEOUT_MILLISECONDS - MCP_CODE_GRAPH_RESPONSE_RESERVE_MILLISECONDS,
-    maxEdges: MCP_CODE_GRAPH_ANALYSIS_MAXIMUM_DISTINCT_EDGES,
-    maxEdgeVisits: MCP_CODE_GRAPH_ANALYSIS_MAXIMUM_EDGE_VISITS,
-    maxNodes: MCP_CODE_GRAPH_ANALYSIS_MAXIMUM_NODE_VISITS,
+    ...CODE_GRAPH_BOUNDED_TOPOLOGY_BUDGET,
   };
 }

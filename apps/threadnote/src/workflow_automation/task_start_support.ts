@@ -7,7 +7,9 @@ import {
 } from '@threadnote/workflow-automations/authoring';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {stableJson} from '../workflow_memory/protocol.js';
-import {nativeNext, nativeNextCommand} from '@threadnote/workflow-automations/gates';
+import {busyRefusalCodes, startRetryNext, withBusyRetry, withSupersededRetry} from './busy_refusal.js';
+import {runtimeSupersededCode} from './task_admission.js';
+import {fillNativeNext, nativeNext, nativeNextCommand} from '@threadnote/workflow-automations/gates';
 import {NativeBranchBindingsSchema, NativeTaskStartRequestSchema} from '@threadnote/workflow-automations/task';
 
 export const decodeStoredBindings = (value: unknown) =>
@@ -18,6 +20,25 @@ export const compactBindingsMessage = (bindings: object | undefined) =>
   bindings === undefined || (EffectRecord.keys(bindings).length === 1 && NATIVE_COMPACT_PHASE_ID in bindings)
     ? undefined
     : `A compact plan has one phase, ${NATIVE_COMPACT_PHASE_ID}. Key bindings by that phase ID, not by project: {"${NATIVE_COMPACT_PHASE_ID}":{"branch":"<branch>","baseBranch":"<base>"}}.`;
+
+/** A compact confirm with no base branch returns the callable retry, keeping the call's delivery and approval. */
+export const missingCompactBaseBranch = (
+  scope: {readonly runId: string; readonly callerCwd: string},
+  intentHash: string,
+  request: {
+    readonly delivery?: string | undefined;
+    readonly userDecision?: string | undefined;
+    readonly userResponse?: string | undefined;
+  },
+) => ({
+  status: 'missing-input' as const,
+  intentHash,
+  missingInputs: ['baseBranch for the local cycle'],
+  next: fillNativeNext(
+    nativeNext.compactConfirm(scope, request.delivery === undefined ? ['baseBranch'] : ['delivery', 'baseBranch']),
+    {intentHash, delivery: request.delivery, userDecision: request.userDecision, userResponse: request.userResponse},
+  ),
+});
 
 /** Names the phase IDs that compact-confirm bindings must cover. */
 export const phaseBindingsInput = (phaseIds: ReadonlyArray<string>) =>
@@ -241,11 +262,11 @@ export const compactIntentDocumentMatch = (intent: NativeCompactIntent, value: u
 
 export const busyStartCodes = ['admission-busy', 'memory-busy'];
 
-/** A busy refusal can stop after part of the start was saved. Only the same start resumes that part. */
-export const withBusyStartGuidance = (error: WorkflowAutomationError) =>
-  busyStartCodes.includes(error.code)
-    ? WorkflowAutomationError.make({
-        ...error,
-        message: `${error.message} Retry workflow_task_start with the same arguments; it continues from where this start stopped.`,
-      })
-    : error;
+/**
+ * A busy refusal can stop after part of the start was saved. Only the same start resumes that part, so `next` repeats
+ * the original arguments.
+ */
+export const withBusyStartGuidance = (input: unknown, error: WorkflowAutomationError) =>
+  error.code === runtimeSupersededCode
+    ? withSupersededRetry(error, startRetryNext(input))
+    : withBusyRetry(error, busyRefusalCodes.has(error.code) ? startRetryNext(input) : undefined);

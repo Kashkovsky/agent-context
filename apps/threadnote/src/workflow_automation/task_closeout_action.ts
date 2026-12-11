@@ -1,16 +1,26 @@
 import {
   NativeCloseoutProposalSchema,
   NativeCloseoutWatchWorkSchema,
+  nativeCloseoutProposalPlaceholders,
   type NativeCloseoutProposal,
 } from '@threadnote/workflow-automations/closeout';
 import {nextNativeCycle} from '@threadnote/workflow-automations/cycle';
+import {nativeNext} from '@threadnote/workflow-automations/gates';
 import {decodeNativeTaskActionRef, encodeNativeTaskActionRef} from '@threadnote/workflow-automations/task';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {Effect, Array as EffectArray, Option, Predicate, Schema} from 'effect';
+import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import * as EffectString from 'effect/String';
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {stableJson} from '../workflow_memory/protocol.js';
-import {decodeJournal} from './closeout_request_schema.js';
+import {decodeJournal, readNativeCloseoutJobEpoch} from './closeout_request_schema.js';
+import {
+  busyRefusalCodes,
+  busyTaskRefusal,
+  contentionBlockedJob,
+  defaultBusyRetryMilliseconds,
+  finishRetryNext,
+} from './busy_refusal.js';
 import {readNativeCloseoutJournal} from './closeout_store.js';
 import {
   CurrentNativeCloseoutMerge,
@@ -20,6 +30,7 @@ import {
 } from './cycle_delivery.js';
 import {runWorkflowAutomation} from './index.js';
 import {nativeJobId, readNativeCloseoutJobProposal} from './native_jobs.js';
+import {nativeCloseoutDeliveredHead} from './closeout_source.js';
 import {
   readNativeTaskPhaseWatchIds,
   readNativeTaskPhaseWatch,
@@ -56,23 +67,25 @@ const taskJobSummary = (value: unknown): Record<string, unknown> => {
           nextAction:
             'The closeout journal advanced after this job started. Retry with resume:true and the same reference; while the same closeout is still in progress, the runtime continues it in a new job on its current revision.',
         }
-      : value.code === 'invalid-closeout' && value.status === 'failed'
-        ? {
-            nextAction:
-              'This preparation proposal cannot be retried. Match its phase evidence, decisions, and scenarios to the pinned plan and spec, then submit a corrected new finish request.',
-          }
-        : value.status === 'blocked-with-progress' ||
-            value.status === 'stopped-with-progress' ||
-            value.status === 'failed'
+      : value.code === 'job-source-drift' && typeof value.nextAction === 'string'
+        ? {nextAction: `${value.nextAction} Retry with resume:true and the same reference.`}
+        : value.code === 'invalid-closeout' && value.status === 'failed'
           ? {
               nextAction:
-                'Resolve the reported issue, then explicitly retry this task action with resume:true and the same reference.',
+                'This preparation proposal cannot be retried. Match its phase evidence, decisions, and scenarios to the pinned plan and spec, then submit a corrected new finish request.',
             }
-          : value.status === 'accepted'
-            ? {nextAction: 'Wait for this accepted task action, then query again with the same reference.'}
-            : value.status === 'running'
-              ? {nextAction: 'Wait for this task action, then query again with the same reference.'}
-              : {}),
+          : value.status === 'blocked-with-progress' ||
+              value.status === 'stopped-with-progress' ||
+              value.status === 'failed'
+            ? {
+                nextAction:
+                  'Resolve the reported issue, then explicitly retry this task action with resume:true and the same reference.',
+              }
+            : value.status === 'accepted'
+              ? {nextAction: 'Wait for this accepted task action, then query again with the same reference.'}
+              : value.status === 'running'
+                ? {nextAction: 'Wait for this task action, then query again with the same reference.'}
+                : {}),
   };
 };
 
@@ -185,6 +198,59 @@ const collectCloseoutWatchWork = (config: RuntimeConfig, runId: string, state: N
     return {watchWork: rows, ...(incomplete ? {watchWorkIncomplete: true as const} : {})};
   });
 
+type CloseoutValidationInput = typeof closeoutValidationInputSchema.Type;
+const proposalFields =
+  'architecture (summary, components, contracts, invariants, unknowns, deviations, codeRefs), architectureVerification, combinedChecks, phaseEvidence, scenarios, decisions';
+/**
+ * A finish without a proposal names the proposal fields. When the pinned phases are readable, its next carries a
+ * proposal template with the pinned ids and exact acceptance criteria; the proposal schema refuses every <...>
+ * placeholder, so the template cannot be submitted as it is. Otherwise next opens the task view.
+ */
+const missingProposalRefusal = (
+  request: Extract<NativeTaskActionRequest, {command: 'finish'}>,
+  specified: boolean,
+  input: CloseoutValidationInput | undefined,
+) => {
+  const scope = {runId: request.runId, callerCwd: request.callerCwd};
+  const fields = `The proposal has the fields ${proposalFields}${specified ? ', behaviorVerification' : ''}.`;
+  if (!input?.phases.length)
+    return WorkflowAutomationError.make({
+      code: 'invalid-request',
+      message: `workflow_task_finish needs the semantic closeout proposal, or its exact prepareRef or finishRef. ${fields} The pinned phases could not be read; next opens the task view.`,
+      next: nativeNext.view(scope),
+    });
+  const blank = nativeCloseoutProposalPlaceholders;
+  const template = {
+    architecture: {
+      summary: blank.summary,
+      components: [blank.component],
+      contracts: [],
+      invariants: [],
+      unknowns: [],
+      deviations: [],
+      codeRefs: [blank.codeRef],
+    },
+    architectureVerification: blank.architectureVerification,
+    combinedChecks: [{command: blank.command, result: 'passed', evidence: blank.evidence}],
+    phaseEvidence: EffectArray.map(input.phases, phase => ({
+      id: phase.id,
+      acceptance: EffectArray.map(phase.acceptanceCriteria, criterion => ({criterion, evidence: blank.evidence})),
+    })),
+    scenarios: EffectArray.map(input.scenarios, scenario => ({id: scenario.id, evidence: blank.evidence})),
+    decisions: EffectArray.map(input.decisions, decision => ({
+      id: decision.id,
+      implemented: blank.implemented,
+      rationale: blank.rationale,
+    })),
+    ...(specified ? {behaviorVerification: blank.behaviorVerification} : {}),
+  };
+  return WorkflowAutomationError.make({
+    code: 'invalid-request',
+    message: `workflow_task_finish needs the semantic closeout proposal, or its exact prepareRef or finishRef. ${fields} next.arguments.proposal is a template with the pinned phase ids, their exact acceptance criteria, and the scenario and decision ids: replace every <...> value with real evidence, then call next. In next.cli, replace <proposal> with the completed proposal JSON, quoted for the shell.`,
+    next: finishRetryNext({...scope, proposal: template}),
+  });
+};
+
 export const runNativeTaskFinish = (
   config: RuntimeConfig,
   request: Extract<NativeTaskActionRequest, {command: 'finish'}>,
@@ -199,11 +265,6 @@ export const runNativeTaskFinish = (
       return yield* fail('invalid-request', 'Continue one closeout reference at a time.');
     if (request.resume && !request.prepareRef && !request.finishRef)
       return yield* fail('invalid-request', 'Explicit job resume requires its exact prepareRef or finishRef.');
-    if (!request.prepareRef && !request.finishRef && request.proposal === undefined)
-      return yield* fail(
-        'invalid-request',
-        'Provide the semantic closeout proposal or its exact prepare/finish reference.',
-      );
     const generationHash = sha256HexSync(stored.state.generation);
     const decodedFinishRef = request.finishRef === undefined ? undefined : decodeNativeTaskActionRef(request.finishRef);
     const prepareRef = request.prepareRef === undefined ? undefined : decodeNativeTaskActionRef(request.prepareRef);
@@ -240,33 +301,49 @@ export const runNativeTaskFinish = (
           );
     if (nextNativeCycle(state).action !== 'complete')
       return yield* fail('finish-scope', 'Task finish requires the current canonical phase completion gate.');
+    const readValidationInput = Effect.gen(function* () {
+      const validation = yield* inCheckout(
+        runWorkflowAutomation(config, {
+          protocolVersion: 1,
+          executorVersion: 1,
+          action: 'closeout',
+          command: 'validation-input',
+          runId: request.runId,
+          generation: stored.state.generation,
+        }),
+        checkout,
+      );
+      return yield* Schema.decodeUnknownEffect(closeoutValidationInputSchema)(validation).pipe(
+        Effect.mapError(() => fail('closeout-not-ready', 'The canonical closeout validation inputs are unavailable.')),
+      );
+    });
+    if (!request.prepareRef && !request.finishRef && request.proposal === undefined)
+      return yield* missingProposalRefusal(
+        request,
+        state.plan.spec !== undefined,
+        Option.getOrUndefined(yield* Effect.option(readValidationInput)),
+      );
     let intentValidated = false;
     const validateIntent = (proposed: NativeCloseoutProposal) =>
       Effect.gen(function* () {
-        const validation = yield* inCheckout(
-          runWorkflowAutomation(config, {
-            protocolVersion: 1,
-            executorVersion: 1,
-            action: 'closeout',
-            command: 'validation-input',
-            runId: request.runId,
-            generation: stored.state.generation,
-          }),
-          checkout,
-        );
-        const validationInput = yield* Schema.decodeUnknownEffect(closeoutValidationInputSchema)(validation).pipe(
-          Effect.mapError(() =>
-            fail('closeout-not-ready', 'The canonical closeout validation inputs are unavailable.'),
-          ),
-        );
+        const validationInput = yield* readValidationInput;
         const mismatches: string[] = [];
+        // Each refusal names the pinned values, so the caller can correct the proposal without decoding the plan.
+        const expected: string[] = [];
+        const expectedIds = (field: string, ids: readonly string[]) =>
+          expected.push(`${field}: ${JSON.stringify(ids)}`);
         if (
           !sameIds(
             EffectArray.map(proposed.phaseEvidence, item => item.id),
             EffectArray.map(validationInput.phases, item => item.id),
           )
-        )
+        ) {
           mismatches.push('phaseEvidence');
+          expectedIds(
+            'phaseEvidence ids',
+            EffectArray.map(validationInput.phases, item => item.id),
+          );
+        }
         for (const phaseInput of validationInput.phases) {
           const evidence = EffectArray.findFirst(proposed.phaseEvidence, item => item.id === phaseInput.id);
           if (
@@ -277,6 +354,7 @@ export const runNativeTaskFinish = (
             )
           ) {
             mismatches.push('acceptance');
+            expectedIds(`phase ${phaseInput.id} acceptance criteria`, phaseInput.acceptanceCriteria);
             break;
           }
         }
@@ -286,21 +364,31 @@ export const runNativeTaskFinish = (
             EffectArray.map(proposed.decisions, item => item.id),
             EffectArray.map(validationInput.decisions, item => item.id),
           )
-        )
+        ) {
           mismatches.push('decisions');
+          expectedIds(
+            'decision ids',
+            EffectArray.map(validationInput.decisions, item => item.id),
+          );
+        }
         if (
           !sameIds(
             EffectArray.map(proposed.scenarios, item => item.id),
             EffectArray.map(validationInput.scenarios, item => item.id),
           )
-        )
+        ) {
           mismatches.push('scenarios');
+          expectedIds(
+            'scenario ids',
+            EffectArray.map(validationInput.scenarios, item => item.id),
+          );
+        }
         if (state.plan.spec !== undefined && proposed.behaviorVerification === undefined)
           mismatches.push('behaviorVerification');
         if (mismatches.length > 0)
           return yield* fail(
             'invalid-closeout-proposal',
-            `Closeout proposal fields ${EffectArray.join(mismatches, ', ')} must match the pinned plan and spec. Correct the proposal and submit a new finish request.`,
+            `Closeout proposal fields ${EffectArray.join(mismatches, ', ')} must match the pinned plan and spec. Correct the proposal and submit a new finish request.${expected.length > 0 ? ` Expected ${EffectArray.join(expected, '; ')}.` : ''}`,
           );
         intentValidated = true;
       });
@@ -407,6 +495,32 @@ export const runNativeTaskFinish = (
           proposal: closeoutProposal,
         }
       : undefined;
+    // A busy refusal before preparation names the preparation already admitted for this exact proposal, if any, so
+    // the caller continues it by reference instead of sending the proposal again.
+    const withAdmittedPrepareRef = (error: WorkflowAutomationError) =>
+      Effect.gen(function* () {
+        if (!prepareWork || !proposalDigest || !busyRefusalCodes.has(error.code)) return yield* error;
+        const digest = proposalDigest;
+        const prepareRef = yield* Effect.gen(function* () {
+          const epoch = yield* readNativeCloseoutJobEpoch(config, request.runId, stored.state.generation, 'prepare');
+          const jobId = nativeJobId(stored.state.bindingId, prepareWork, epoch);
+          yield* inCheckout(jobRequest('result', jobId), checkout);
+          return encodeNativeTaskActionRef({
+            version: 1,
+            kind: 'closeout-prepare',
+            runId: request.runId,
+            generationHash: sha256HexSync(stored.state.generation),
+            payloadDigest: digest,
+            jobId,
+          });
+        }).pipe(Effect.option);
+        return yield* Option.isSome(prepareRef)
+          ? busyTaskRefusal(
+              {command: 'finish', runId: request.runId, callerCwd: request.callerCwd, prepareRef: prepareRef.value},
+              error,
+            )
+          : error;
+      });
     const finishWorkAt = (revision: string) => ({
       protocolVersion: 1,
       executorVersion: 1,
@@ -416,6 +530,25 @@ export const runNativeTaskFinish = (
       generation: stored.state.generation,
       expectedRevision: revision,
     });
+    // A job that only contention blocked resumes by itself and the caller polls the same reference after the wait.
+    // The wait is capped, and each poll resumes the job at most once, so contention that persists never spins.
+    const afterContention = <
+      A extends {readonly status: string; readonly prepareRef?: string; readonly finishRef?: string},
+    >(
+      job: unknown,
+      pending: A,
+    ) =>
+      pending.status !== 'pending' || !contentionBlockedJob(job)
+        ? pending
+        : {
+            ...pending,
+            retryAfterMilliseconds: defaultBusyRetryMilliseconds,
+            next: finishRetryNext({
+              runId: request.runId,
+              callerCwd: request.callerCwd,
+              ...(pending.finishRef === undefined ? {prepareRef: pending.prepareRef} : {finishRef: pending.finishRef}),
+            }),
+          };
     // A finish job binds its work to the journal revision it started from, and the finish worker advances that
     // revision as it records each output. A replay of a stopped job after such progress can only refuse with
     // closeout-conflict, so a resume continues the same transaction in a new job bound to the current revision.
@@ -496,18 +629,25 @@ export const runNativeTaskFinish = (
       const status = Predicate.isObject(result) && typeof result.status === 'string' ? result.status : 'unknown';
       if (status !== 'completed') {
         if (status === 'blocked-with-progress' || status === 'stopped-with-progress' || status === 'failed') {
+          const contended = contentionBlockedJob(result);
           const continued = yield* continueFinishOnCurrentRevision(
             ref.jobId,
             ref.transactionId,
             ref.payloadDigest,
             request.finishRef,
-            request.resume === true,
+            request.resume === true || contended,
           );
-          if (continued) return continued;
-          if (!request.resume)
+          if (continued) return afterContention(result, continued);
+          if (!request.resume && !contended)
             return {status: 'blocked', stage: 'finish', finishRef: request.finishRef, job: taskJobSummary(result)};
           const resumed = yield* inCheckout(jobRequest('resume', ref.jobId), checkout);
-          return {status: 'pending', stage: 'finish', finishRef: request.finishRef, job: taskJobSummary(resumed)};
+          const pending = {
+            status: 'pending',
+            stage: 'finish',
+            finishRef: request.finishRef,
+            job: taskJobSummary(resumed),
+          };
+          return afterContention(result, pending);
         }
         if (status === 'accepted' || status === 'running') {
           if (!request.resume)
@@ -565,10 +705,17 @@ export const runNativeTaskFinish = (
             result.code === 'invalid-closeout'
           )
             return {status: 'blocked', stage: 'prepare', prepareRef: request.prepareRef, job: taskJobSummary(result)};
-          if (!request.resume)
+          const contended = contentionBlockedJob(result);
+          if (!request.resume && !contended)
             return {status: 'blocked', stage: 'prepare', prepareRef: request.prepareRef, job: taskJobSummary(result)};
           const resumed = yield* inCheckout(jobRequest('resume', ref.jobId), checkout);
-          return {status: 'pending', stage: 'prepare', prepareRef: request.prepareRef, job: taskJobSummary(resumed)};
+          const pending = {
+            status: 'pending',
+            stage: 'prepare',
+            prepareRef: request.prepareRef,
+            job: taskJobSummary(resumed),
+          };
+          return afterContention(result, pending);
         }
         if (status === 'accepted' || status === 'running') {
           if (!request.resume)
@@ -660,17 +807,19 @@ export const runNativeTaskFinish = (
             finishStatus === 'stopped-with-progress' ||
             finishStatus === 'failed'
           ) {
+            const contended = contentionBlockedJob(admittedFinish.success);
             const continued = yield* continueFinishOnCurrentRevision(
               admittedFinishJobId,
               journal.state.transactionId,
               proposalDigest,
               finishRef,
-              request.resume === true,
+              request.resume === true || contended,
             );
-            if (continued) return continued;
-            if (request.resume) {
+            if (continued) return afterContention(admittedFinish.success, continued);
+            if (request.resume || contended) {
               const resumed = yield* inCheckout(jobRequest('resume', admittedFinishJobId), checkout);
-              return {status: 'pending', stage: 'finish', finishRef, job: taskJobSummary(resumed)};
+              const pending = {status: 'pending', stage: 'finish', finishRef, job: taskJobSummary(resumed)};
+              return afterContention(admittedFinish.success, pending);
             }
             return {status: 'blocked', stage: 'finish', finishRef, job: taskJobSummary(admittedFinish.success)};
           }
@@ -691,24 +840,29 @@ export const runNativeTaskFinish = (
         );
       expectedPreparedRevision = preparedRevision;
     } else {
-      const graphResult = yield* inCheckout(
-        runWorkflowAutomation(config, {
-          protocolVersion: 1,
-          executorVersion: 1,
-          action: 'graph-ready',
-          runId: request.runId,
-          generation: stored.state.generation,
-        }),
-        checkout,
-      );
-      const graphValue: unknown = graphResult;
-      if (
-        !Predicate.isObject(graphValue) ||
-        graphValue.status !== 'ok' ||
-        !Predicate.isObject(graphValue.graph) ||
-        graphValue.graph.state !== 'ready'
-      )
-        return yield* fail('graph-not-ready', 'Refresh or repair current graph evidence before starting closeout.');
+      // A delivered closeout takes its code evidence at the delivered commit in the preparation job, so the live
+      // worktree graph does not need to be current.
+      const delivered = stored.state.cycle && nativeCloseoutDeliveredHead(stored.state.cycle.state) !== undefined;
+      if (!delivered) {
+        const graphResult = yield* inCheckout(
+          runWorkflowAutomation(config, {
+            protocolVersion: 1,
+            executorVersion: 1,
+            action: 'graph-ready',
+            runId: request.runId,
+            generation: stored.state.generation,
+          }),
+          checkout,
+        ).pipe(Effect.catch(cause => nativeWorkflowError(cause).pipe(withAdmittedPrepareRef)));
+        const graphValue: unknown = graphResult;
+        if (
+          !Predicate.isObject(graphValue) ||
+          graphValue.status !== 'ok' ||
+          !Predicate.isObject(graphValue.graph) ||
+          graphValue.graph.state !== 'ready'
+        )
+          return yield* fail('graph-not-ready', 'Refresh or repair current graph evidence before starting closeout.');
+      }
       if (!intentValidated) yield* validateIntent(proposed!);
       const submitted = yield* inCheckout(jobRequest('submit', undefined, prepareWork), checkout);
       const submittedValue: unknown = submitted;

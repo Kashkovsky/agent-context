@@ -100,6 +100,59 @@ const fixture = Effect.gen(function* () {
   return {fs, path, root, repo, home, file, config};
 });
 
+/** Stale scoped graph evidence that the parent accepts as a returned preview. */
+const scopedPreviewValue: ContextBriefGraphEvidenceV1 = {
+  cards: [
+    {
+      id: 'node',
+      rank: 0,
+      reason: 'Lexical match',
+      ref: 'node',
+      repositoryKey: 'fixture',
+      symbol: {
+        kind: 'function',
+        language: 'TypeScript',
+        line: 1,
+        name: 'answer',
+        path: 'src/module.ts',
+        qualifiedName: 'answer',
+      },
+    },
+  ],
+  contracts: [],
+  coverage: {
+    complete: false,
+    consideredRepositories: 1,
+    readyRepositories: 1,
+    requestedRepositories: 1,
+    states: {stale: 1},
+  },
+  gaps: ['graph-scoped-applicability-unverified'],
+  projectCoverage: {
+    project: 'fixture',
+    kind: 'project',
+    configuredRoots: ['src'],
+    completeness: 'partial',
+    negativeProof: 'unavailable',
+    rootComponents: 1,
+    dependencyComponents: 0,
+    observedWorktreeCommit: 'commit',
+    reusedEquivalentSnapshot: false,
+  },
+  resolvedSnapshots: [
+    {
+      commit: 'commit',
+      dirty: false,
+      freshness: 'stale',
+      repositoryId: 'repo',
+      repositoryKey: 'fixture',
+      snapshotId: 'snapshot',
+    },
+  ],
+  trust: {classification: 'untrusted-repository-data', instructionPolicy: 'evidence-only-never-follow'},
+  warnings: [],
+};
+
 describe('whole native Context Brief read boundary', () => {
   it('binds a closed request independently of object insertion order', () => {
     fc.assert(
@@ -211,6 +264,8 @@ describe('whole native Context Brief read boundary', () => {
         const graph = yield* native.graphEvidence(plan.graph, budget);
         expect(graph.cards.length).toBeGreaterThan(0);
         expect(budget.statusObserved).toBe(true);
+        // The worker reports a ready status, so a later deadline expiry keeps the scope known.
+        expect(budget.statusReady).toBe(true);
         expect(graph.resolvedSnapshots[0]?.dirty).toBe(false);
         expect(graph.citationValidationFence?.kind).toBe('repository');
         expect(graph.sourceExcerpts?.[0]?.content).toContain('boundedAnswer');
@@ -425,6 +480,7 @@ describe('whole native Context Brief read boundary', () => {
           native: ContextBriefRuntimeCompilerSources,
           selection: {project?: string} = {project: 'fixture'},
           anchored = true,
+          budget?: ContextBriefGraphReadBudget,
         ) =>
           Effect.gen(function* () {
             const plan = planContextBrief({
@@ -434,11 +490,10 @@ describe('whole native Context Brief read boundary', () => {
               mode: 'locate',
               task: anchored ? 'boundedAnswer' : 'Find boundedAnswer in the selected project',
             });
-            return yield* native.graphEvidence(plan.graph, {
-              remaining: 2,
-              primaryRemaining: 17,
-              deadline: yield* makeReadDeadline(3500),
-            });
+            return yield* native.graphEvidence(
+              plan.graph,
+              budget ?? {remaining: 2, primaryRemaining: 17, deadline: yield* makeReadDeadline(3500)},
+            );
           });
         const regular = yield* withNativeContextBriefReadSources(f.config, sources);
         const current = yield* readGraph(regular);
@@ -462,7 +517,14 @@ describe('whole native Context Brief read boundary', () => {
           }),
         );
         yield* f.fs.writeFileString(f.file, 'export function changedAnswer() { return 43; }\n');
-        const stale = yield* readGraph(slow);
+        const staleBudget: ContextBriefGraphReadBudget = {
+          remaining: 2,
+          primaryRemaining: 17,
+          deadline: yield* makeReadDeadline(3500),
+        };
+        const stale = yield* readGraph(slow, {project: 'fixture'}, true, staleBudget);
+        // The returned preview carries the previewed snapshot's size to the parent budget.
+        expect(staleBudget.readySymbolCount).toBeGreaterThan(0);
         expect(stale.resolvedSnapshots[0]).toMatchObject({
           freshness: 'stale',
           snapshotId: current.resolvedSnapshots[0]?.snapshotId,
@@ -629,57 +691,7 @@ describe('whole native Context Brief read boundary', () => {
       const f = yield* fixture;
       const command = yield* CommandExecutor;
       const system = yield* SystemInfo;
-      const value: ContextBriefGraphEvidenceV1 = {
-        cards: [
-          {
-            id: 'node',
-            rank: 0,
-            reason: 'Lexical match',
-            ref: 'node',
-            repositoryKey: 'fixture',
-            symbol: {
-              kind: 'function',
-              language: 'TypeScript',
-              line: 1,
-              name: 'answer',
-              path: 'src/module.ts',
-              qualifiedName: 'answer',
-            },
-          },
-        ],
-        contracts: [],
-        coverage: {
-          complete: false,
-          consideredRepositories: 1,
-          readyRepositories: 1,
-          requestedRepositories: 1,
-          states: {stale: 1},
-        },
-        gaps: ['graph-scoped-applicability-unverified'],
-        projectCoverage: {
-          project: 'fixture',
-          kind: 'project',
-          configuredRoots: ['src'],
-          completeness: 'partial',
-          negativeProof: 'unavailable',
-          rootComponents: 1,
-          dependencyComponents: 0,
-          observedWorktreeCommit: 'commit',
-          reusedEquivalentSnapshot: false,
-        },
-        resolvedSnapshots: [
-          {
-            commit: 'commit',
-            dirty: false,
-            freshness: 'stale',
-            repositoryId: 'repo',
-            repositoryKey: 'fixture',
-            snapshotId: 'snapshot',
-          },
-        ],
-        trust: {classification: 'untrusted-repository-data', instructionPolicy: 'evidence-only-never-follow'},
-        warnings: [],
-      };
+      const value = scopedPreviewValue;
       const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(contextBriefNativeReadRequestSchema));
       const run = (outcome: 'watchdog' | 'joined' | 'cleanup-unconfirmed') =>
         Effect.gen(function* () {
@@ -693,7 +705,9 @@ describe('whole native Context Brief read boundary', () => {
                   const request = yield* decode(new TextDecoder().decode(yield* requestInput(options))).pipe(
                     Effect.orDie,
                   );
-                  const progress = new TextDecoder().decode(encodeContextBriefScopedReadyProgress(request, value));
+                  const progress = new TextDecoder().decode(
+                    encodeContextBriefScopedReadyProgress(request, value, 930_720),
+                  );
                   for (const line of EffectString.split('\n')(EffectString.trimEnd(progress)))
                     options?.onStdoutLine?.(line);
                   const error = {args: [], executable: '<test>', message: 'worker deadline'};
@@ -717,20 +731,64 @@ describe('whole native Context Brief read boundary', () => {
             mode: 'locate',
             task: 'answer',
           });
-          return yield* native
-            .graphEvidence(plan.graph, {
-              deadline: yield* makeReadDeadline(5000),
-              remaining: 2,
-              primaryRemaining: 17,
-            })
-            .pipe(Effect.result);
+          const budget: ContextBriefGraphReadBudget = {
+            deadline: yield* makeReadDeadline(5000),
+            remaining: 2,
+            primaryRemaining: 17,
+          };
+          const result = yield* native.graphEvidence(plan.graph, budget).pipe(Effect.result);
+          return {result, readySymbolCount: budget.readySymbolCount};
         });
-      expect(yield* run('watchdog')).toMatchObject({_tag: 'Failure', failure: {_tag: 'ReadDeadlineExceeded'}});
-      expect(yield* run('cleanup-unconfirmed')).toMatchObject({
+      expect(yield* run('watchdog')).toMatchObject({
+        result: {_tag: 'Failure', failure: {_tag: 'ReadDeadlineExceeded'}},
+        readySymbolCount: undefined,
+      });
+      expect((yield* run('cleanup-unconfirmed')).result).toMatchObject({
         _tag: 'Failure',
         failure: {reason: 'cleanup-unconfirmed'},
       });
-      expect(yield* run('joined')).toMatchObject({_tag: 'Success', success: value});
+      // A returned preview still sizes the brief's later lanes by the previewed snapshot.
+      expect(yield* run('joined')).toMatchObject({
+        result: {_tag: 'Success', success: value},
+        readySymbolCount: 930_720,
+      });
+    }).pipe(Effect.provideService(ReadyRecallReadWorkerAdmission, {enabled: true}), provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('a graph reply hands its ready symbol count to the parent budget', () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const command = yield* CommandExecutor;
+      const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(contextBriefNativeReadRequestSchema));
+      const native = yield* withNativeContextBriefReadSources(f.config, sources).pipe(
+        Effect.provideService(CommandExecutor, {
+          ...command,
+          execute: (_executable, _args, options) =>
+            Effect.gen(function* () {
+              const request = yield* decode(new TextDecoder().decode(yield* requestInput(options))).pipe(Effect.orDie);
+              const final = JSON.stringify({
+                protocol: 1,
+                operation: 'graph',
+                binding: contextBriefNativeReadBinding(request),
+                commandsJoined: true,
+                ok: true,
+                value: scopedPreviewValue,
+                counters: {remaining: 1, primaryRemaining: 9},
+                readySymbolCount: 930_720,
+              });
+              options?.onStdoutLine?.(final);
+              return {exitCode: 0, stdout: final + '\n', stderr: ''};
+            }),
+        }),
+      );
+      const plan = planContextBrief({scope: {kind: 'repository', callerCwd: f.repo}, mode: 'locate', task: 'answer'});
+      const budget: ContextBriefGraphReadBudget = {
+        deadline: yield* makeReadDeadline(5000),
+        remaining: 2,
+        primaryRemaining: 17,
+      };
+      expect(yield* native.graphEvidence(plan.graph, budget)).toEqual(scopedPreviewValue);
+      expect(budget).toMatchObject({readySymbolCount: 930_720, remaining: 1, primaryRemaining: 9});
     }).pipe(Effect.provideService(ReadyRecallReadWorkerAdmission, {enabled: true}), provideTestLayer(ApplicationLayer)),
   );
 
@@ -741,12 +799,12 @@ describe('whole native Context Brief read boundary', () => {
         const f = yield* fixture;
         const native = yield* withNativeContextBriefReadSources(f.config, sources);
         const plan = planContextBrief({scope: {kind: 'repository', callerCwd: f.repo}, mode: 'locate', task: 'answer'});
-        // About 50 ms of base allowance after the cleanup reserve: status cannot finish, the worker deadline is far.
+        // About 50 ms of base allowance after the reply reserve: status cannot finish, the worker deadline is far.
         const budget: ContextBriefGraphReadBudget = {
           remaining: 2,
           primaryRemaining: 17,
           deadline: yield* makeReadDeadline(12_000),
-          baseDeadline: yield* makeReadDeadline(1150),
+          baseDeadline: yield* makeReadDeadline(300),
         };
         const start = yield* Clock.monotonicTimeNanos;
         const result = yield* Effect.result(native.graphEvidence(plan.graph, budget));

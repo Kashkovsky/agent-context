@@ -455,7 +455,9 @@ describe('lexical vector preparation source', () => {
         // A new text version and the derivation that comes with it; unchanged sources keep their stored text.
         yield* Effect.acquireRelease(
           Effect.sync(() => [
-            vi.spyOn(Candidate, 'RECALL_CANDIDATE_TEXT_VERSION', 'get').mockReturnValue(2),
+            vi
+              .spyOn(Candidate, 'RECALL_CANDIDATE_TEXT_VERSION', 'get')
+              .mockReturnValue(RECALL_CANDIDATE_TEXT_VERSION + 1),
             vi.spyOn(Scrubber, 'redactSensitiveText').mockImplementation(text => `${text}\n\nDerived again.`),
           ]),
           spies => Effect.sync(() => EffectArray.forEach(spies, spy => spy.mockRestore())),
@@ -473,6 +475,15 @@ describe('lexical vector preparation source', () => {
   for (const previous of ['absent', 'legacy'] as const)
     effectIt.effect(`writes the derivation record after a ${previous} publication of the current version`, () =>
       Effect.gen(function* () {
+        // A publication without a record derived the legacy version; this case needs it to be the current one.
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi
+              .spyOn(Candidate, 'RECALL_CANDIDATE_TEXT_VERSION', 'get')
+              .mockReturnValue(Candidate.LEGACY_RECALL_CANDIDATE_TEXT_VERSION),
+          ),
+          spy => Effect.sync(() => spy.mockRestore()),
+        );
         const f = yield* walkFixture;
         const valid = Effect.map(f.lexicalDerivation, rows => {
           const [derivation, generation] = rows;
@@ -549,6 +560,16 @@ describe('lexical vector preparation source', () => {
         memory('Rotate password=hunter2-correct-horse before release.'),
       ],
       [externalResourceUri(externalMetadata), renderExternalResource(externalMetadata, 'External body text.')],
+      [
+        'threadnote://user/test/memories/durable/projects/threadnote/workflow-golden-plan.md',
+        memory(
+          '# Golden plan\n\nVisible plan text.\n\n<!-- threadnote-authoring:v1 {"kind":"plan","title":"Golden"} -->',
+        ),
+      ],
+      [
+        'threadnote://user/test/memories/durable/projects/threadnote/workflow-golden-history-0.md',
+        memory('# Golden — Retirement history\n\n<!-- threadnote-authoring:v1 {"kind":"history","title":"Golden"} -->'),
+      ],
     ];
     expect(
       {
@@ -557,13 +578,15 @@ describe('lexical vector preparation source', () => {
       },
       'The stored candidate text changed: increase RECALL_CANDIDATE_TEXT_VERSION, then pin the new texts here.',
     ).toEqual({
-      version: 1,
+      version: 2,
       texts: [
         '# Plain\n\nPlain resource text.\n',
         '# Config\n\napi_key = [REDACTED]\nGITHUB_TOKEN=[REDACTED]\n',
         'A memory body.\n\nWith a second paragraph.',
         'Rotate password=[REDACTED] before release.',
         'External body text.',
+        '# Golden plan\n\nVisible plan text.\n',
+        '',
       ],
     });
   });

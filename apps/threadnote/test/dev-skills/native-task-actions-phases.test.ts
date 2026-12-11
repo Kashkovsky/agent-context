@@ -6,6 +6,7 @@ import {it as effectIt} from '@effect/vitest';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
 import {CodeGraphStore} from '@threadnote/graph/store';
 import {describe, expect} from 'vitest';
+
 import {
   decodeNativeTaskActionRef,
   encodeNativeTaskActionRef,
@@ -48,6 +49,7 @@ import {
   packet,
   proposal,
   completeDuringJournalRead,
+  readyGraphForFinish,
 } from './native-task-actions-fixture.js';
 
 describe('native task actions', () => {
@@ -371,16 +373,16 @@ describe('native task actions', () => {
           ],
           findings: [{...blocker, state: 'carried'}],
         });
-        const incremental = object(
+        // A wrong recording mode is malformed input, so it stores no attempt.
+        expect(
           yield* runNativeTaskAction(f.config, {
             command: 'record-review',
             runId: 'native-run',
             callerCwd: f.repo,
             snapshotRef: String(applied.snapshotRef),
             report: publicReport('incremental'),
-          }),
-        );
-        expect(incremental.status).toBe('invalid');
+          }).pipe(Effect.result),
+        ).toMatchObject({failure: {code: 'review-input-invalid'}});
         const full = object(
           yield* runNativeTaskAction(f.config, {
             command: 'record-review',
@@ -786,6 +788,8 @@ describe('native task actions', () => {
       expect(invalidFinish).toMatchObject({failure: {code: 'invalid-closeout-proposal'}});
       if (invalidFinish._tag === 'Failure') {
         expect(String(object(invalidFinish.failure).message)).toContain('decisions, scenarios');
+        // The refusal names the pinned values, not only the field names.
+        expect(String(object(invalidFinish.failure).message)).toMatch(/Expected decision ids: \[.+\]; scenario ids: \[/u);
         expect(String(object(invalidFinish.failure).message)).not.toContain('unknown');
       }
       expect(yield* f.fs.readFileString(f.statePath())).toBe(beforeInvalidFinish);
@@ -831,7 +835,10 @@ describe('native task actions', () => {
         failedJobBeforeRetry,
       );
       const finishThroughMcp = (input: Record<string, unknown>) =>
-        mcp.invokeTool('workflow_task_finish', input).pipe(Effect.provideService(CurrentNativeJobAutoLaunch, false));
+        readyGraphForFinish(f.config, {command: 'finish', ...input}).pipe(
+          Effect.andThen(mcp.invokeTool('workflow_task_finish', input)),
+          Effect.provideService(CurrentNativeJobAutoLaunch, false),
+        );
       let lostPrepareAcknowledgment: Record<string, unknown> | undefined;
       const lostPrepare = yield* finishThroughMcp({runId: 'native-run', callerCwd: f.repo, proposal: readbackProposal}).pipe(
         Effect.tap(value => Effect.sync(() => (lostPrepareAcknowledgment = object(object(value).structuredContent)))),
@@ -1548,6 +1555,7 @@ describe('native task actions', () => {
       );
       expect(completedView.next).toMatchObject({action: 'complete', tool: 'workflow_task_finish'});
       const multiPhaseProposal = {...proposal, phaseEvidence};
+      yield* readyGraphForFinish(f.config, {command: 'finish', callerCwd: f.repo, proposal: multiPhaseProposal});
       const submittedEnvelope = object(
         yield* mcp
           .invokeTool('workflow_task_finish', {

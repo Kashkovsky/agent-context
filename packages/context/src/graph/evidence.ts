@@ -9,12 +9,13 @@ import {
 } from '@threadnote/platform/read_deadline';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
 import {
+  isCodeGraphGitTimeout,
   isCodeGraphStoreError,
   type CodeGraphEdge,
   type CodeGraphQueryResult,
   type CodeGraphStatus,
 } from '@threadnote/graph/types';
-import {taskSearchQuery} from '@threadnote/graph/query/task_discovery';
+import {repositoryIdentityWords, taskSearchQuery} from '@threadnote/graph/query/task_discovery';
 import {queryCodeGraphWorksetV2, type QueryCodeGraphWorksetV2OptionsV1} from '@threadnote/graph/workset/query_v2';
 import type {CodeGraphWorksetEvidenceProjectionV2} from '@threadnote/graph/workset/evidence';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
@@ -25,6 +26,7 @@ import type {
   ContextBriefPlanV1,
   ContextBriefSnapshotV1,
 } from '../types.js';
+import {CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP} from '../types.js';
 import {
   contextBriefAnchoredRepositoryGraphResultMatches,
   contextBriefAnchoredRepositoryGraphRequests,
@@ -47,11 +49,16 @@ const CONTEXT_BRIEF_GRAPH_READ_FAILED_WARNING =
   'One or more exact anchored graph reads failed after bounded retry; results are partial.';
 const CONTEXT_BRIEF_GRAPH_QUERY_READ_FAILED_WARNING =
   'The ready graph query failed after bounded retry; results are partial.';
+const CONTEXT_BRIEF_GIT_TIMEOUT_WARNING =
+  'Git timed out while it read the repository identity; retry the graph status when the file system responds.';
 
 /** A brief skips the untracked-file scan of a checkout with more indexed files than this and says so. */
 export const CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT = 100_000;
-/** Graphs up to this many symbols keep the base brief deadline. */
-export const CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS = 1_000_000;
+/**
+ * Graphs up to this many symbols keep the base brief deadline. A graph of about 930k symbols needs about 9 s for status
+ * plus task discovery, so scaling starts well below that size.
+ */
+export const CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS = 100_000;
 /** Extra graph query time for each symbol above the base size: 5 s for each further million symbols. */
 const CONTEXT_BRIEF_GRAPH_EXTENSION_NANOS_PER_SYMBOL = 5_000n;
 const CONTEXT_BRIEF_WORKTREE_UNVERIFIED_WARNING =
@@ -81,18 +88,32 @@ class ContextBriefGraphBudgetExhausted extends Schema.TaggedError<
 export interface ContextBriefGraphReadBudget {
   remaining: number;
   primaryRemaining: number;
-  readonly deadline?: ReadDeadline;
+  /** The compiler ends it at the shared deadline after the first read: only that read earns size-scaled time. */
+  deadline?: ReadDeadline;
   /**
    * Repository status must finish before this deadline. A larger ready graph then gets a query deadline scaled by its
    * symbol count, never later than `deadline`. Without it, `deadline` bounds every phase.
    */
-  readonly baseDeadline?: ReadDeadline;
+  baseDeadline?: ReadDeadline;
   /** Sticky: a repository read finished its status and attach phase before any deadline expiry. */
   statusObserved?: boolean;
+  /** Sticky: the finished status phase found a ready snapshot, so a later expiry still has a known scope. */
+  statusReady?: boolean;
+  /**
+   * Symbols in the ready snapshot the finished status phase found. Only a graph above the base symbol count earns
+   * size-scaled time, so only then may the lanes after it run past the shared deadline.
+   */
+  readySymbolCount?: number;
   /** Native worker only: report the completed status phase to the parent before inspection starts. */
-  readonly onStatusObserved?: () => Effect.Effect<void>;
-  /** Native worker only: send separately bounded evidence while current applicability is pending. */
-  readonly onScopedReadyEvidence?: (evidence: ContextBriefGraphEvidenceV1) => Effect.Effect<void>;
+  readonly onStatusObserved?: (ready: boolean) => Effect.Effect<void>;
+  /**
+   * Native worker only: send separately bounded evidence while current applicability is pending, with the symbol
+   * count of the ready snapshot it read, so a returned preview still tells the parent the graph size.
+   */
+  readonly onScopedReadyEvidence?: (
+    evidence: ContextBriefGraphEvidenceV1,
+    readySymbolCount: number,
+  ) => Effect.Effect<void>;
 }
 
 /** Read only ready graph state. This boundary may borrow compatible shared evidence, but never builds or requests maintenance. */
@@ -125,13 +146,14 @@ const retrieveWorksetGraphEvidence = Effect.fn('contextBrief.retrieveWorksetGrap
     evidenceCards: plan.evidenceCards,
     maximumEstimatedTokens: plan.maximumEstimatedTokens,
     nodeLimit: plan.nodeLimit,
+    // A workset spans several repositories, so it has no single repository identity.
     query: taskSearchQuery(plan.query),
     worksetName: plan.scope.name,
   };
   const result = yield* deadline === undefined
     ? queryCodeGraphWorksetV2(config, options)
     : withinReadDeadline(deadline, queryCodeGraphWorksetV2(config, options));
-  const evidence = fromWorksetProjection(result.structuredContent);
+  const evidence = worksetImpactContracts(plan, fromWorksetProjection(result.structuredContent));
   return plan.detail === 'source' ? withSourceGap(evidence, 'graph-source-scope-unsupported') : evidence;
 });
 
@@ -151,7 +173,7 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
   const baseDeadline = readBudget?.deadline === undefined ? undefined : readBudget.baseDeadline;
   const withinBase = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     baseDeadline === undefined ? effect : withinReadDeadline(baseDeadline, effect);
-  let status = yield* withinBase(
+  const observed = yield* withinBase(
     query.status(config.agentContextHome, callerCwd, {
       ...scopeOptions,
       requestMaintenance: false,
@@ -162,11 +184,19 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
             onScopedReadyStatus: ready =>
               Effect.gen(function* () {
                 const evidence = yield* retrieveScopedReadyPreview(query, config, plan, callerCwd, ready, readBudget);
-                if (evidence !== undefined) yield* emitScopedReady(evidence);
+                if (evidence !== undefined && ready.readySnapshot !== undefined)
+                  yield* emitScopedReady(evidence, ready.readySnapshot.symbolCount);
               }).pipe(Effect.ignore),
           }),
     }),
-  );
+  ).pipe(Effect.catchIf(isCodeGraphGitTimeout, () => Effect.void));
+  if (observed === undefined) {
+    return {
+      ...unavailableContextBriefGraphEvidence(CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP, 1, {failed: 1}),
+      warnings: [CONTEXT_BRIEF_GIT_TIMEOUT_WARNING],
+    };
+  }
+  let status = observed;
   if (status.readySnapshot === undefined) {
     status = yield* withinBase(
       query.attachSharedReadySnapshot(config.agentContextHome, status.identity, status, {
@@ -177,7 +207,9 @@ const retrieveRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveReposito
   }
   if (readBudget !== undefined) {
     readBudget.statusObserved = true;
-    if (readBudget.onStatusObserved !== undefined) yield* readBudget.onStatusObserved();
+    readBudget.statusReady = status.readySnapshot !== undefined;
+    if (status.readySnapshot !== undefined) readBudget.readySymbolCount = status.readySnapshot.symbolCount;
+    if (readBudget.onStatusObserved !== undefined) yield* readBudget.onStatusObserved(readBudget.statusReady);
   }
   const read = retrieveReadyRepositoryGraphEvidence(query, config, plan, callerCwd, status, sourceEvidence, readBudget);
   const evidence = yield* baseDeadline === undefined
@@ -220,7 +252,7 @@ const retrieveScopedReadyPreview = Effect.fn('contextBrief.retrieveScopedReadyPr
     ...(stableId
       ? {operation: 'node', nodeId: ref}
       : ref === undefined
-        ? {operation: 'query', query: taskSearchQuery(plan.query)}
+        ? {operation: 'query', query: taskSearchQuery(plan.query, repositoryIdentityWords(status.identity))}
         : {operation: 'impact', query: ref, seedQueries: [ref], seedQueryCount: 1}),
     refresh: false,
     requestMaintenance: false,
@@ -438,7 +470,7 @@ const retrieveReadyRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveRea
         edgeLimit: plan.edgeLimit,
         nodeLimit: plan.nodeLimit,
         operation: 'query',
-        query: taskSearchQuery(plan.query),
+        query: taskSearchQuery(plan.query, repositoryIdentityWords(status.identity)),
         refresh: false,
         requestMaintenance: false,
         statusObservation: observationFromCodeGraphStatus(status),
@@ -467,8 +499,29 @@ const retrieveReadyRepositoryGraphEvidence = Effect.fn('contextBrief.retrieveRea
       plan,
     );
   }
-  return yield* repositoryEvidenceWithSources(result.success, status, plan, sourceEvidence);
+  return yield* repositoryEvidenceWithSources(taskQueryImpactEdges(plan, result.success), status, plan, sourceEvidence);
 });
+
+/**
+ * Impact asks what breaks when the matched target changes. A task-only search returns edges in both
+ * directions around its matches, so impact keeps only edges into the top match: its incoming dependents.
+ * Anchored impact reads are already incoming-only traversals and do not pass through here.
+ */
+function taskQueryImpactEdges(plan: ContextBriefPlanV1['graph'], result: CodeGraphQueryResult): CodeGraphQueryResult {
+  if (plan.mode !== 'impact') return result;
+  const target = result.nodes[0]?.id;
+  return {...result, edges: EffectArray.filter(result.edges, edge => edge.targetId === target)};
+}
+
+/** The workset search is task-only too: impact keeps only contracts into the rank-first card. */
+export function worksetImpactContracts(
+  plan: Pick<ContextBriefPlanV1['graph'], 'mode'>,
+  evidence: ContextBriefGraphEvidenceV1,
+): ContextBriefGraphEvidenceV1 {
+  if (plan.mode !== 'impact') return evidence;
+  const target = evidence.cards[0]?.ref;
+  return {...evidence, contracts: EffectArray.filter(evidence.contracts, contract => contract.targetRef === target)};
+}
 
 const repositoryEvidenceWithSources = Effect.fn('contextBrief.repositoryEvidenceWithSources')(function* <R = never>(
   result: CodeGraphQueryResult,
@@ -678,6 +731,17 @@ export function unavailableContextBriefGraphEvidence(
     trust: TRUST,
     warnings: [],
   };
+}
+
+/** The read deadline ended after graph status: a ready snapshot keeps its scope known, but no evidence was read. */
+export function budgetExhaustedContextBriefGraphEvidence(statusReady: boolean): ContextBriefGraphEvidenceV1 {
+  const evidence = unavailableContextBriefGraphEvidence('graph-read-budget-exhausted', 1);
+  return statusReady
+    ? {
+        ...evidence,
+        coverage: {...evidence.coverage, consideredRepositories: 1, readyRepositories: 1, states: {ready: 1}},
+      }
+    : evidence;
 }
 
 function unavailableReadyRepositoryGraphEvidence(

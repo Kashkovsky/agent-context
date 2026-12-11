@@ -80,13 +80,23 @@ export {
   selectCodeGraphVectorRetirementMarkerCandidate,
 } from './retirement.js';
 
-class CodeGraphVectorMaintenanceError extends Schema.TaggedError<
+export class CodeGraphVectorMaintenanceError extends Schema.TaggedError<
   CodeGraphVectorMaintenanceError,
   {readonly brand: unique symbol}
 >()('CodeGraphVectorMaintenanceError', {
   cause: Schema.optionalKey(Schema.Defect()),
   message: Schema.String,
+  /**
+   * `deadline`: the unit time budget expired. `concurrent-change`: another writer changed the cursor, inventory or
+   * target during the unit. Both end the unit; the next maintenance request runs it again.
+   */
+  reason: Schema.optionalKey(Schema.Literals(['deadline', 'concurrent-change'])),
 }) {}
+
+/** The structured reason of a vector maintenance failure, when the thrower named one. */
+export function codeGraphVectorMaintenanceReason(cause: unknown): 'concurrent-change' | 'deadline' | undefined {
+  return Schema.is(CodeGraphVectorMaintenanceError)(cause) ? cause.reason : undefined;
+}
 
 const VECTOR_DATABASE_NAME = CODE_GRAPH_VECTOR_DATABASE_FILENAME;
 const VECTOR_DIRECTORY_ENTRY_LIMIT = 66;
@@ -611,6 +621,7 @@ function runCodeGraphOrdinaryVectorMaintenanceWithCursor(
               ) {
                 return yield* CodeGraphVectorMaintenanceError.make({
                   message: 'Code graph ordinary vector cursor filesystem changed.',
+                  reason: 'concurrent-change',
                 });
               }
               yield* writeOrdinaryVectorCursorCas(fs, path, crypto, authority, cursorToken, intentToken);
@@ -695,6 +706,7 @@ function runCodeGraphOrdinaryVectorMaintenanceWithCursor(
               ) {
                 return yield* CodeGraphVectorMaintenanceError.make({
                   message: 'Code graph ordinary vector checkpoint authority changed.',
+                  reason: 'concurrent-change',
                 });
               }
               if (!verifyCompletion) {
@@ -718,6 +730,7 @@ function runCodeGraphOrdinaryVectorMaintenanceWithCursor(
                   ) {
                     return yield* CodeGraphVectorMaintenanceError.make({
                       message: 'Code graph ordinary vector inventory changed.',
+                      reason: 'concurrent-change',
                     });
                   }
                   let observedDirty = false;
@@ -735,6 +748,7 @@ function runCodeGraphOrdinaryVectorMaintenanceWithCursor(
                   ) {
                     return yield* CodeGraphVectorMaintenanceError.make({
                       message: 'Code graph ordinary vector inventory changed.',
+                      reason: 'concurrent-change',
                     });
                   }
                   if (preparation.afterFinalVerificationBeforeCursorCas !== undefined) {
@@ -1009,6 +1023,7 @@ function revalidateOrdinaryVectorCursorAuthority(
     ) {
       return yield* CodeGraphVectorMaintenanceError.make({
         message: 'Code graph ordinary vector cursor directory changed identity.',
+        reason: 'concurrent-change',
       });
     }
     for (const target of [authority.cursorPath, authority.temporaryPath]) {
@@ -1021,6 +1036,7 @@ function revalidateOrdinaryVectorCursorAuthority(
       if (Option.isSome(targetInfo) && targetInfo.value.type !== 'File') {
         return yield* CodeGraphVectorMaintenanceError.make({
           message: 'Code graph ordinary vector cursor authority changed type.',
+          reason: 'concurrent-change',
         });
       }
     }
@@ -1098,7 +1114,10 @@ function writeOrdinaryVectorCursorCas(
       observed.state === 'invalid' ||
       (observed.state === 'cursor' ? observed.cursorToken : undefined) !== expectedToken
     ) {
-      return yield* CodeGraphVectorMaintenanceError.make({message: 'Code graph ordinary vector cursor CAS changed.'});
+      return yield* CodeGraphVectorMaintenanceError.make({
+        message: 'Code graph ordinary vector cursor CAS changed.',
+        reason: 'concurrent-change',
+      });
     }
     if (nextToken === undefined) {
       if (observed.state === 'cursor') {
@@ -1106,6 +1125,7 @@ function writeOrdinaryVectorCursorCas(
         if (info.type !== 'File') {
           return yield* CodeGraphVectorMaintenanceError.make({
             message: 'Code graph ordinary vector cursor changed type.',
+            reason: 'concurrent-change',
           });
         }
         yield* removeOrdinaryVectorCursorFileIfOwned(
@@ -1135,6 +1155,7 @@ function writeOrdinaryVectorCursorCas(
     if (temporaryInfo.type !== 'File') {
       return yield* CodeGraphVectorMaintenanceError.make({
         message: 'Code graph ordinary vector cursor temporary changed type.',
+        reason: 'concurrent-change',
       });
     }
     temporaryIdentity = vectorDatabaseFileIdentity(temporaryInfo);
@@ -1147,6 +1168,7 @@ function writeOrdinaryVectorCursorCas(
     ) {
       return yield* CodeGraphVectorMaintenanceError.make({
         message: 'Code graph ordinary vector cursor CAS changed before publication.',
+        reason: 'concurrent-change',
       });
     }
     yield* revalidateOrdinaryVectorCursorAuthority(fs, path, authority);
@@ -1158,6 +1180,7 @@ function writeOrdinaryVectorCursorCas(
     ) {
       return yield* CodeGraphVectorMaintenanceError.make({
         message: 'Code graph ordinary vector cursor temporary changed identity.',
+        reason: 'concurrent-change',
       });
     }
     yield* fs.rename(authority.temporaryPath, authority.cursorPath);
@@ -1203,6 +1226,7 @@ function removeOrdinaryVectorCursorFileIfOwned(
     ) {
       return yield* CodeGraphVectorMaintenanceError.make({
         message: 'Code graph ordinary vector cursor file changed identity.',
+        reason: 'concurrent-change',
       });
     }
     yield* revalidateOrdinaryVectorCursorAuthority(fs, path, authority);
@@ -1219,6 +1243,7 @@ function removeOrdinaryVectorCursorFileIfOwned(
     ) {
       return yield* CodeGraphVectorMaintenanceError.make({
         message: 'Code graph ordinary vector cursor file changed before removal.',
+        reason: 'concurrent-change',
       });
     }
     yield* fs.remove(file, {force: false});
@@ -1254,7 +1279,10 @@ function ensureOrdinaryVectorUnitDeadline(
     ordinaryVectorMonotonicMilliseconds(preparation) < preparation.deadlineMonotonicMilliseconds
       ? Effect.void
       : Effect.fail(
-          CodeGraphVectorMaintenanceError.make({message: 'Code graph ordinary vector maintenance deadline expired.'}),
+          CodeGraphVectorMaintenanceError.make({
+            reason: 'deadline',
+            message: 'Code graph ordinary vector maintenance deadline expired.',
+          }),
         ),
   );
 }
@@ -1262,7 +1290,12 @@ function ensureVectorUnitDeadline(preparation: CodeGraphRemovedViewVectorUnitPre
   return Effect.suspend(() =>
     (preparation.monotonicMilliseconds?.() ?? performance.now()) < preparation.deadlineMonotonicMilliseconds
       ? Effect.void
-      : Effect.fail(CodeGraphVectorMaintenanceError.make({message: 'Code graph vector cleanup deadline expired.'})),
+      : Effect.fail(
+          CodeGraphVectorMaintenanceError.make({
+            reason: 'deadline',
+            message: 'Code graph vector cleanup deadline expired.',
+          }),
+        ),
   );
 }
 
@@ -1828,10 +1861,16 @@ const validateVectorDatabaseCandidate = Effect.fn('codeGraph.validateVectorDatab
     {concurrency: 1},
   );
   if (vectorInfo.type !== 'Directory' || modelInfo.type !== 'Directory' || databaseInfo.type !== 'File') {
-    return yield* CodeGraphVectorMaintenanceError.make({message: 'Code graph vector cleanup target changed type.'});
+    return yield* CodeGraphVectorMaintenanceError.make({
+      message: 'Code graph vector cleanup target changed type.',
+      reason: 'concurrent-change',
+    });
   }
   if (!sameVectorDatabaseFileIdentity(candidate.fileIdentity, vectorDatabaseFileIdentity(databaseInfo))) {
-    return yield* CodeGraphVectorMaintenanceError.make({message: 'Code graph vector cleanup target changed identity.'});
+    return yield* CodeGraphVectorMaintenanceError.make({
+      message: 'Code graph vector cleanup target changed identity.',
+      reason: 'concurrent-change',
+    });
   }
   const [canonicalVectorRoot, canonicalModelRoot, canonicalDatabasePath] = yield* Effect.all(
     [fs.realPath(candidate.vectorRoot), fs.realPath(candidate.modelRoot), fs.realPath(candidate.databasePath)],

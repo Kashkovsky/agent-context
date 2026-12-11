@@ -1,7 +1,7 @@
 import {parseLexicalViewBinding, lexicalViewBindingMatches, isLexicalV2Snapshot} from '../store/lexical_projection.js';
 import * as EffectArray from 'effect/Array';
 import * as EffectString from 'effect/String';
-import {Clock, Effect} from 'effect';
+import {Clock, Effect, Order} from 'effect';
 import * as SqlClient from 'effect/sql/SqlClient';
 import {readDeadlineRemaining, withinReadDeadline, type ReadDeadline} from '@threadnote/platform/read_deadline';
 import {BODY_DISCOVERY_PREFIX, discoveryTerms} from '../languages/body_discovery.js';
@@ -13,6 +13,7 @@ import {
   taskPostingStatement,
   taskPostingV2Statement,
   taskHeaderStatement,
+  taskEligibleStatement,
   taskNodeStatement,
 } from '../store/query/core.js';
 import {edgeFromRow, symbolFromRow} from '../store/rows.js';
@@ -87,22 +88,82 @@ const TASK_REQUEST_WORDS: ReadonlySet<string> = new Set([
   'update',
 ]);
 
+const NO_IDENTITY_WORDS: ReadonlySet<string> = new Set();
+
+/**
+ * Words that name the repository, such as the product name and the owner. They occur in package and namespace
+ * prefixes across the whole repository, so as a task word they flood a query. The names are the remote display name
+ * (`owner/name`) and the main checkout folder from the Git common directory. A display name without `/` is the
+ * checkout folder, which can be a linked worktree folder, so it never counts. Each name splits on `/`, `-`, `_`, `.`
+ * and spaces. The words are lower-cased. Words under three letters or with non-letters are ignored.
+ */
+export function repositoryIdentityWords(identity: {
+  readonly displayName?: string;
+  readonly gitCommonDirectory?: string;
+}): ReadonlySet<string> {
+  const names =
+    identity.displayName !== undefined && EffectString.includes('/')(identity.displayName)
+      ? [identity.displayName]
+      : [];
+  if (identity.gitCommonDirectory !== undefined) {
+    const segments = EffectArray.filter(
+      EffectString.split('/')(EffectString.replace(/\\/gu, '/')(identity.gitCommonDirectory)),
+      segment => segment.length > 0,
+    );
+    const last = segments[segments.length - 1];
+    if (last === '.git') names.push(segments[segments.length - 2] ?? '');
+    else if (last !== undefined) names.push(EffectString.replace(/\.git$/u, '')(last));
+  }
+  return new Set(
+    EffectArray.filter(
+      EffectArray.map(
+        EffectArray.flatMap(names, name => EffectString.split(/[/\-_.\s]+/u)(name)),
+        EffectString.toLowerCase,
+      ),
+      word => /^\p{L}{3,}$/u.test(word),
+    ),
+  );
+}
+
 /**
  * The task as a ranked symbol search query: the task words without question, function and request words, and
- * without trailing sentence punctuation. A token that is not only letters (an identifier in backticks, a call,
- * a path or a dotted name) stays as written, so an explicit identity still resolves. A task that has only such
+ * without trailing sentence punctuation. A word that names the repository is also dropped, alone or as two
+ * adjacent words ("VS Code" for `vscode`). A token that is not only letters (an identifier in backticks, a call,
+ * a path or a dotted name) stays as written, so an explicit identity still resolves. If no word is left, the query
+ * keeps the repository words and drops only question, function and request words. A task that has only such
  * words is returned unchanged.
  */
-export function taskSearchQuery(task: string): string {
-  const tokens = EffectArray.map(EffectString.split(/\s+/u)(EffectString.trim(task)), token =>
-    EffectString.replace(/[.,;:!?]+$/u, '')(token),
+export function taskSearchQuery(task: string, identityWords: ReadonlySet<string> = NO_IDENTITY_WORDS): string {
+  const tokens = EffectArray.filter(
+    EffectArray.map(EffectString.split(/\s+/u)(EffectString.trim(task)), token =>
+      EffectString.replace(/[.,;:!?]+$/u, '')(token),
+    ),
+    token => token.length > 0,
   );
-  const kept = EffectArray.filter(tokens, token => {
+  const isWord = (token: string | undefined): token is string => token !== undefined && /^\p{L}+$/u.test(token);
+  const isStopOrRequestWord = (token: string) => {
     const word = EffectString.toLowerCase(token);
-    return (
-      token.length > 0 && !(/^\p{L}+$/u.test(token) && (TASK_STOP_WORDS.has(word) || TASK_REQUEST_WORDS.has(word)))
-    );
-  });
+    return isWord(token) && (TASK_STOP_WORDS.has(word) || TASK_REQUEST_WORDS.has(word));
+  };
+  const pairStarts = new Set(
+    EffectArray.filter(
+      EffectArray.range(0, tokens.length - 2),
+      index =>
+        isWord(tokens[index]) &&
+        isWord(tokens[index + 1]) &&
+        identityWords.has(EffectString.toLowerCase(tokens[index] + tokens[index + 1])),
+    ),
+  );
+  const withoutIdentity = EffectArray.filter(
+    tokens,
+    (token, index) =>
+      !isStopOrRequestWord(token) &&
+      !(isWord(token) && identityWords.has(EffectString.toLowerCase(token))) &&
+      !pairStarts.has(index) &&
+      !pairStarts.has(index - 1),
+  );
+  const kept =
+    withoutIdentity.length > 0 ? withoutIdentity : EffectArray.filter(tokens, token => !isStopOrRequestWord(token));
   return kept.length === 0 ? task : EffectArray.join(kept, ' ');
 }
 
@@ -110,9 +171,12 @@ export function taskSearchQuery(task: string): string {
  * Lexical terms of a task: the search query's discovery terms plus the singular of a plural task word
  * (`limits` -> `limit`, `entries` -> `entry`, `matches` -> `match`), because code names the thing, not the task's plural.
  */
-export function taskDiscoveryTerms(task: string): readonly string[] {
+export function taskDiscoveryTerms(
+  task: string,
+  identityWords: ReadonlySet<string> = NO_IDENTITY_WORDS,
+): readonly string[] {
   const terms = EffectArray.filter(
-    discoveryTerms(taskSearchQuery(EffectString.slice(0, 4_096)(task))),
+    discoveryTerms(taskSearchQuery(EffectString.slice(0, 4_096)(task), identityWords)),
     term => Buffer.byteLength(term, 'utf8') <= 128 && !TASK_STOP_WORDS.has(term),
   );
   const singulars = EffectArray.flatMap(terms, term =>
@@ -146,6 +210,11 @@ export interface TaskDiscoveryRequest {
   readonly packageName?: string;
   readonly paths?: readonly string[];
   readonly depth?: 0 | 1 | 2;
+  /**
+   * Node ids of the ranked named symbol query (symbol names, qualified names and file stems), best first. The brief
+   * reads the same query, so navigate starts from the same named code before co-occurrence candidates.
+   */
+  readonly namedSeedIds?: readonly string[];
 }
 export interface TaskPosting {
   readonly id: string;
@@ -164,7 +233,7 @@ export interface TaskPosting {
 export interface TaskCandidate {
   readonly id: string;
   readonly score: number;
-  readonly origin: 'metadata' | 'body';
+  readonly origin: 'named' | 'metadata' | 'body';
 }
 const POSTING_BYTES = 32_768;
 const NODE_BYTES = 32_768;
@@ -213,20 +282,38 @@ export function rankTaskPostings(
   );
 }
 
-/** Body admission is independent of metadata saturation, with deterministic scoped deduplication. */
+/**
+ * One fused seed order: named query results, then metadata co-occurrence, then body co-occurrence. Named code
+ * (symbol names, qualified names, file stems) therefore outranks a body-only match. A named result that more
+ * co-occurrence lanes also found ranks first. Up to a quarter of the limit, at least one seed, stays reserved for
+ * body-only candidates, so code that only its body localizes still gets a seed. A candidate keeps its first origin.
+ */
 export function selectTaskSeeds(
+  named: readonly TaskCandidate[],
   metadata: readonly TaskCandidate[],
   body: readonly TaskCandidate[],
   limit: number,
 ): readonly TaskCandidate[] {
   const selected = new Map<string, TaskCandidate>();
-  const add = (candidate: TaskCandidate) => {
-    if (!selected.has(candidate.id) && selected.size < limit) selected.set(candidate.id, candidate);
+  const add = (candidate: TaskCandidate, cap: number) => {
+    if (!selected.has(candidate.id) && selected.size < cap) selected.set(candidate.id, candidate);
   };
-  for (const candidate of body.slice(0, Math.max(1, Math.ceil(limit / 2)))) add(candidate);
-  for (const candidate of metadata) add(candidate);
-  for (const candidate of body) add(candidate);
+  const namedIds = new Set(EffectArray.map(named, candidate => candidate.id));
+  const metadataIds = new Set(EffectArray.map(metadata, candidate => candidate.id));
+  const bodyOnly = EffectArray.filter(body, candidate => !namedIds.has(candidate.id) && !metadataIds.has(candidate.id));
+  const namedCap = limit - Math.min(bodyOnly.length, Math.ceil(limit / 4));
+  const bodyIds = new Set(EffectArray.map(body, candidate => candidate.id));
+  const lanes = (candidate: TaskCandidate) => Number(metadataIds.has(candidate.id)) + Number(bodyIds.has(candidate.id));
+  // A stable sort keeps named order between equal lane counts.
+  const namedFirst = EffectArray.sort(named, Order.mapInput(Order.flip(Order.Number), lanes));
+  for (const candidate of [...namedFirst, ...metadata]) add(candidate, namedCap);
+  for (const candidate of [...body, ...metadata]) add(candidate, limit);
   return [...selected.values()];
+}
+
+/** Relevance of a seed follows its fused rank, above the 0.5 of an expanded neighbour. */
+export function taskSeedScores(seeds: readonly TaskCandidate[]): ReadonlyMap<string, number> {
+  return new Map(EffectArray.map(seeds, (seed, index) => [seed.id, 1 + seeds.length - index]));
 }
 
 export const acquireTaskDiscoveryRead = (budget: TaskDiscoveryBudget) =>
@@ -423,7 +510,10 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
       gaps.add('task-mixed-lexical-format-unsupported');
       return;
     }
-    const terms = taskDiscoveryTerms(input.task);
+    const terms = taskDiscoveryTerms(
+      input.task,
+      repositoryIdentityWords({displayName: input.observation.repository.displayName}),
+    );
     if (terms.length === 0) {
       gaps.add('task-no-terms');
       return;
@@ -478,7 +568,27 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
         gaps.add(`task-${origin}-posting-cap-reached`);
       origins[origin] = rankTaskPostings(postings, origin, input);
     }
-    seeds = selectTaskSeeds(origins.metadata, origins.body, seedLimit);
+    const requestedNamed = EffectArray.filter(input.namedSeedIds ?? [], id => ID.test(id)).slice(
+      0,
+      Math.ceil(seedLimit / 2),
+    );
+    // Named ids pass the same eligible rule as posting rows, in the order that the caller gave.
+    const eligibleNamed = new Set<string>();
+    if (requestedNamed.length > 0) {
+      const statement = taskEligibleStatement(snapshotId, base, requestedNamed);
+      const rows = yield* read(
+        sql.unsafe<{readonly id: string | null; readonly transfer_valid: number}>(statement.text, statement.parameters),
+        requestedNamed.length * 256 + 1024,
+      );
+      for (const row of rows) if (row.transfer_valid === 1 && row.id !== null) eligibleNamed.add(row.id);
+    }
+    const namedIds = EffectArray.filter(requestedNamed, id => eligibleNamed.has(id));
+    const named = EffectArray.map(namedIds, (id, index): TaskCandidate => ({
+      id,
+      score: namedIds.length - index,
+      origin: 'named',
+    }));
+    seeds = selectTaskSeeds(named, origins.metadata, origins.body, seedLimit);
     const hydrate = (ids: readonly string[], scores: ReadonlyMap<string, number>) =>
       Effect.gen(function* () {
         const admitted = EffectArray.filter([...new Set(ids)], id => !nodes.has(id)).slice(0, budget.remainingNodes);
@@ -540,7 +650,7 @@ export const discoverCodeGraphTask = Effect.fn('codeGraph.discoverTask')(functio
       });
     yield* hydrate(
       EffectArray.map(seeds, seed => seed.id),
-      new Map(EffectArray.map(seeds, seed => [seed.id, seed.origin === 'body' ? 100 + seed.score : seed.score])),
+      taskSeedScores(seeds),
     );
     let frontier = [...nodes.keys()];
     for (let step = 0; step < depth && frontier.length > 0; step += 1) {

@@ -36,6 +36,7 @@ import {ApplicationLayer} from '../../src/effect/runtime.js';
 import {registerSemanticTool, registerSemanticQueryTool} from '../../src/mcp/server/semantic.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {TestClock} from 'effect/testing';
+import {McpProtocol, McpTest} from 'effect/ai';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
 import {CodeGraphQueryService} from '@threadnote/graph/query';
 import {ResourceStore} from '@threadnote/store/resource-store';
@@ -66,6 +67,7 @@ import {loadRecallIndexData} from '@threadnote/recall/index';
 import {
   contextBriefNativeReadResponseSchema,
   CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS,
+  CONTEXT_BRIEF_NATIVE_READ_STATUS_READY_PROGRESS,
   prestartContextBriefNativeReadWorkers,
 } from '../../src/context_brief/native_read_boundary.js';
 import {CONTEXT_BRIEF_NATIVE_READ_WORKER_ARGUMENT} from '../../src/worker_protocol.js';
@@ -481,7 +483,11 @@ const memoryContextFixture = Effect.gen(function* () {
         : {
             ...options,
             onStdoutLine: (line: string) => {
-              if (line === CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS) graphStatusObserved = true;
+              if (
+                line === CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS ||
+                line === CONTEXT_BRIEF_NATIVE_READ_STATUS_READY_PROGRESS
+              )
+                graphStatusObserved = true;
               options?.onStdoutLine?.(line);
             },
           };
@@ -1445,6 +1451,43 @@ describe('semantic capability discovery', () => {
       expect(dual.content).toEqual(agent.content);
       expect(dual.structuredContent).toEqual(canonical);
     }),
+  );
+  effectIt.effect('semantic_query advertises a typed request and refuses an unknown operation at the schema', () =>
+    Effect.gen(function* () {
+      const registry = new EffectMcpServerRegistry();
+      registerSemanticQueryTool(registry, {
+        account: 'local',
+        user: 'test',
+        agentId: 'test',
+        agentContextHome: '/unused',
+        manifestPath: '/unused/manifest.json',
+      });
+      const client = yield* McpTest.makeClient(registry.registrationLayer(), {protocols: [McpProtocol.v2025_11_25]});
+      const tool = Option.getOrThrow(
+        EffectArray.findFirst((yield* client.listTools()).tools, entry => entry.name === 'semantic_query'),
+      );
+      expect(tool.inputSchema).toMatchObject({
+        properties: {
+          request: {
+            properties: {
+              operation: {enum: expect.arrayContaining(['definition', 'context'])},
+              position: {properties: {line: expect.anything(), character: expect.anything()}},
+            },
+          },
+        },
+      });
+      const base = {callerCwd: '/unused', file: 'source.kt', language: 'kotlin'};
+      const unknown = yield* client.callTool({
+        name: 'semantic_query',
+        arguments: {request: {...base, operation: 'frobnicate'}},
+      });
+      expect(unknown.isError).toBe(true);
+      const known = yield* client.callTool({
+        name: 'semantic_query',
+        arguments: {request: {...base, operation: 'symbols'}},
+      });
+      expect(known.isError).not.toBe(true);
+    }).pipe(provideTestLayer(ApplicationLayer)),
   );
   effectIt.effect('semantic status inspects the current folder when the request omits callerCwd', () =>
     Effect.gen(function* () {

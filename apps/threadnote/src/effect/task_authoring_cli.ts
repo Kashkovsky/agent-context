@@ -1,6 +1,6 @@
 import {Console, Effect, FileSystem, Path, Record, Schema} from 'effect';
 import {Command} from 'effect/cli';
-import {integerFlag, optional, optionalChoice, optionalString, requiredChoice, requiredString} from './cli/flags.js';
+import {integerFlag, optional, optionalChoice, optionalString, requiredChoice, requiredPath} from './cli/flags.js';
 import type {CliRuntimeRunner} from './cli.js';
 import {runNativeTaskAuthoring} from '../workflow_automation/task_authoring.js';
 import {WorkflowAutomationError, workflowAutomationErrorEnvelope} from '@threadnote/workflow-automations/contracts';
@@ -20,7 +20,7 @@ export const makeNativeTaskAuthoringCommand = (withRuntime: CliRuntimeRunner) =>
         ['start', 'read', 'save', 'decide', 'admit', 'share', 'job'],
         'Business authoring action',
       ),
-      callerCwd: requiredString('caller-cwd', 'Absolute original checkout'),
+      callerCwd: requiredPath('caller-cwd', 'Original checkout'),
       featureName: optionalString('feature-name', 'Stable feature name for start'),
       kind: optionalChoice('kind', ['spec', 'plan'], 'Document kind for start'),
       contentFile: optionalString('content-file', 'Business JSON artifact; omit native metadata'),

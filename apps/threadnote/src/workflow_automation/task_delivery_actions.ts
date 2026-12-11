@@ -9,7 +9,7 @@ import {
   nativeCycleCoverage,
   nativeCycleCoverageAccepts,
   nativeCycleLatestSnapshot,
-  nativeCycleReviewBasis,
+  nativeCycleReviewContext,
 } from '@threadnote/workflow-automations/cycle-runtime';
 import {validateNativeCycleReview} from '@threadnote/workflow-automations/cycle-review';
 import {decodeNativeTaskActionRef, encodeNativeTaskActionRef} from '@threadnote/workflow-automations/task';
@@ -30,6 +30,7 @@ import {
   verifyNativePrRepository,
   verifyNativeCyclePrDeliveryIdentity,
 } from './cycle_delivery.js';
+import {CurrentNativeFirstMergedDelivery, selectNativeFirstMergedSource} from './cycle_first_merged_delivery.js';
 import {captureNativeCycleSource} from './cycle_git.js';
 import {runWorkflowAutomation} from './index.js';
 import {stopSupersededStandalonePrWatch} from './standalone_pr_watch.js';
@@ -243,7 +244,25 @@ export const runNativeTaskPrDelivery = (
     // A tree validated dirty gets its commit only after validation. The cycle executor accepts a clean HEAD that
     // carries the exact validated tree and descends from the snapshot head, so the PR binds to that commit.
     let deliveryHead = proof.head;
-    if (!proof.delivery) {
+    let deliveredTree = proof.tree;
+    let deliveredSnapshot = snapshots[0].snapshot;
+    // A first merged receipt can bind a later validated head that adds only base changes to the frozen PR head.
+    let expectedPrHead = proof.delivery?.pr?.headSha;
+    // A merged PR head is frozen, so its first receipt binds the reviewed source that head carries, not live source.
+    const firstMerge = !proof.delivery && request.pr.state === 'merged';
+    if (firstMerge) {
+      const merged = yield* selectNativeFirstMergedSource(
+        checkout,
+        runtime,
+        ref.phaseId,
+        request.pr.url,
+        request.pr.headSha,
+      );
+      deliveryHead = merged.head;
+      deliveredTree = merged.tree;
+      deliveredSnapshot = merged.snapshot;
+      expectedPrHead = merged.prHead;
+    } else if (!proof.delivery) {
       const sourceReady = unwrapCycle(
         yield* inCheckout(
           runWorkflowAutomation(
@@ -264,21 +283,21 @@ export const runNativeTaskPrDelivery = (
         );
       deliveryHead = sourceReady.head;
     }
-    if (request.pr.headSha !== deliveryHead)
+    if (request.pr.headSha !== (expectedPrHead ?? deliveryHead))
       return yield* fail('pr-source-mismatch', 'The supplied PR head must match the validated phase head.');
     const supplied = {
       phaseId: ref.phaseId,
       phaseHash: ref.phaseHash,
       delivery: 'pr' as const,
       headSha: deliveryHead,
-      validatedTree: proof.tree,
+      validatedTree: deliveredTree,
       commitEvidence: request.commitEvidence,
       pr: request.pr,
       ...nativeCyclePublicationField(publication),
     };
     const providerIdentity = proof.delivery
       ? proof.delivery.providerIdentity
-      : yield* verifyNativeCyclePrDeliveryIdentity(checkout, supplied);
+      : yield* verifyNativeCyclePrDeliveryIdentity(checkout, {...supplied, headSha: request.pr.headSha});
     const receipt = yield* Schema.decodeEffect(NativeCycleDeliverySchema, {onExcessProperty: 'error'})({
       ...(userAuthority ? {userAuthority} : {}),
       ...(providerIdentity ? {providerIdentity} : {}),
@@ -286,7 +305,7 @@ export const runNativeTaskPrDelivery = (
       phaseHash: ref.phaseHash,
       delivery: 'pr',
       headSha: deliveryHead,
-      validatedTree: proof.tree,
+      validatedTree: deliveredTree,
       commitEvidence: request.commitEvidence,
       pr: request.pr,
       ...nativeCyclePublicationField(publication),
@@ -339,27 +358,27 @@ export const runNativeTaskPrDelivery = (
       payloadDigest: deliveryDigest,
       delivery: receipt,
     });
-    yield* verifyNativeCyclePrDeliveryIdentity(checkout, receipt);
-    if (request.pr.state === 'open') yield* bindNativeCycleDeliveryBase(checkout, phase.baseBranch, receipt);
-    const afterIdentity = unwrapCycle(
-      yield* inCheckout(
-        runWorkflowAutomation(
-          config,
-          cycleRequest(stored, {
-            command: 'publication-ready',
-            phaseId: ref.phaseId,
-            ...nativeCyclePublicationField(publication),
-          }),
+    if (!firstMerge) {
+      yield* verifyNativeCyclePrDeliveryIdentity(checkout, receipt);
+      if (request.pr.state === 'open') yield* bindNativeCycleDeliveryBase(checkout, phase.baseBranch, receipt);
+      const afterIdentity = unwrapCycle(
+        yield* inCheckout(
+          runWorkflowAutomation(
+            config,
+            cycleRequest(stored, {
+              command: 'publication-ready',
+              phaseId: ref.phaseId,
+              ...nativeCyclePublicationField(publication),
+            }),
+          ),
+          checkout,
         ),
-        checkout,
-      ),
-    );
+      );
+      if (afterIdentity.head !== deliveryHead || afterIdentity.tree !== proof.tree)
+        return yield* fail('source-drift', 'Source or canonical task changed during remote PR verification.');
+    }
     const latestBeforeDelivery = yield* readNativeWorkflowState(config, request.runId);
-    if (
-      afterIdentity.head !== deliveryHead ||
-      afterIdentity.tree !== proof.tree ||
-      latestBeforeDelivery?.revision !== stored.revision
-    )
+    if (latestBeforeDelivery?.revision !== stored.revision)
       return yield* fail('source-drift', 'Source or canonical task changed during remote PR verification.');
     if (request.pr.state === 'open') {
       return {
@@ -393,7 +412,7 @@ export const runNativeTaskPrDelivery = (
             ...nativeCyclePublicationField(publication),
             expectedRevision: stored.revision,
           }),
-        ),
+        ).pipe(Effect.provideService(CurrentNativeFirstMergedDelivery, firstMerge)),
         checkout,
       ),
     );
@@ -402,11 +421,17 @@ export const runNativeTaskPrDelivery = (
     if (
       !persisted ||
       !persisted.pr ||
-      stableJson({...persisted, pr: {...persisted.pr, baseRefBinding: undefined}}) !== stableJson(finalReceipt)
+      (firstMerge && !persisted.mergedSource) ||
+      stableJson({...persisted, pr: {...persisted.pr, baseRefBinding: undefined}, mergedSource: undefined}) !==
+        stableJson(finalReceipt)
     )
       return yield* fail('delivery-not-recorded', 'The canonical PR receipt and authority readback do not match.');
+    // The delivery reference names the reviewed snapshot of the delivered tree, which a reopened phase can retain.
     const persistedRef = encodeNativeTaskActionRef({
       ...ref,
+      snapshotId: deliveredSnapshot.snapshotId,
+      sourceHead: deliveredSnapshot.head,
+      sourceTree: deliveredSnapshot.tree,
       kind: 'delivery',
       payloadDigest: sha256HexSync(stableJson(persisted)),
       delivery: persisted,
@@ -503,7 +528,10 @@ const verifyNativeTaskMaintenance = Effect.fn('workflowAutomation.task.verifyMai
   if (coverage._tag !== 'reviewed' || coverage.match !== 'exact' || coverage.blocked || coverage.blockingWaiver)
     return yield* invalid('The exact maintenance snapshot needs independent review with no blocker or waiver.');
   yield* Effect.try({
-    try: () => validateNativeCycleReview(snapshot, coverage.review, nativeCycleReviewBasis(runtime, snapshot)),
+    try: () => {
+      const basis = nativeCycleReviewContext(runtime, snapshot);
+      return validateNativeCycleReview(snapshot, coverage.review, basis.previous, basis.findingBasis);
+    },
     catch: () => invalid('The maintenance snapshot does not have a valid independent review.'),
   });
   const git = (repo: string, args: readonly string[], maxOutputBytes?: number) =>

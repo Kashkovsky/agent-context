@@ -1,14 +1,19 @@
 import {Array as EffectArray} from 'effect';
 import {it as effectIt} from '@effect/vitest';
-import {Cause, Deferred, Effect, Exit, Fiber} from 'effect';
+import {Clock, DateTime, Deferred, Effect, Fiber, Path} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect, vi} from 'vitest';
-import {CodeGraphIndexer} from '@threadnote/graph/indexer';
 import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
 import {SystemInfo} from '@threadnote/platform/system';
 import {CodeGraphQueryService} from '@threadnote/graph/query';
 import {attachCodeGraphStatusObservation} from '@threadnote/graph/query/contract';
-import {CodeGraphStoreBusyError, type CodeGraphIndexSummary, type CodeGraphStatus} from '@threadnote/graph/types';
+import {makeCodeGraphBuildReporter} from '@threadnote/graph/build_status';
+import {codeGraphLayout} from '@threadnote/graph/layout';
+import {
+  CODE_GRAPH_BUILDER_ADMISSION_CLASS_ENV,
+  withCodeGraphBuilderAdmission,
+} from '@threadnote/graph/builder/admission';
+import {CodeGraphStoreBusyError, type CodeGraphStatus} from '@threadnote/graph/types';
 import {makeWorkflowGraphAdapter, requireWorkflowGraphScope} from '../../src/workflow_automation/graph.js';
 import type {WorkflowBinding} from '../../src/workflow_memory/protocol.js';
 import {nativeFixture, provideNative} from './native-automation-fixture.js';
@@ -22,6 +27,11 @@ vi.mock('@threadnote/workspace/runtime-version', async importOriginal => ({
 }));
 
 const run = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(TestClock.withLive, provideNative);
+const released = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.sync(() => (build.standalone = true)).pipe(
+    Effect.andThen(effect),
+    Effect.ensuring(Effect.sync(() => (build.standalone = false))),
+  );
 
 const graphStatus = (
   repo: string,
@@ -68,12 +78,6 @@ const graphStatus = (
   } satisfies CodeGraphStatus;
 };
 
-const completedIndex = (status: CodeGraphStatus): CodeGraphIndexSummary => {
-  const snapshot = status.readySnapshot;
-  if (!snapshot) throw new Error('Expected a ready snapshot in the graph test fixture');
-  return {diagnostics: [], durationMs: 0, identity: status.identity, reusedFiles: 0, skippedFiles: 0, snapshot};
-};
-
 const bindingFor = (f: Effect.Success<ReturnType<typeof nativeFixture>>): WorkflowBinding => ({
   bindingId: Effect2.pipe('1', EffectString.repeat(64)),
   workflowRunId: 'native-v1-graph-test',
@@ -90,17 +94,17 @@ const bindingFor = (f: Effect.Success<ReturnType<typeof nativeFixture>>): Workfl
   artifactLifetime: 'local-home',
 });
 
+/** The adapter over a fixed status sequence; detached spawns are recorded, never run. */
 const makeReady = Effect.fn('test.workflowAutomationGraph.makeReady')(function* (
   f: Effect.Success<ReturnType<typeof nativeFixture>>,
   statusSequence: readonly CodeGraphStatus[],
-  index: (
-    options: Parameters<Parameters<typeof CodeGraphIndexer.of>[0]['index']>[0],
-  ) => Effect.Effect<CodeGraphIndexSummary, unknown>,
   binding: WorkflowBinding = bindingFor(f),
 ) {
   const query = yield* CodeGraphQueryService;
-  const indexer = yield* CodeGraphIndexer;
+  const commands = yield* CommandExecutor;
   let statusCalls = 0;
+  const spawned: (readonly string[])[] = [];
+  const admissionClasses: (string | undefined)[] = [];
   const observedQuery = CodeGraphQueryService.of({
     ...query,
     status: () => {
@@ -109,22 +113,51 @@ const makeReady = Effect.fn('test.workflowAutomationGraph.makeReady')(function* 
       return Effect.succeed(status);
     },
   });
-  let indexCalls = 0;
-  const observedIndexer = CodeGraphIndexer.of({
-    ...indexer,
-    index: options => {
-      indexCalls++;
-      return index(options);
-    },
-  });
   const adapter = yield* makeWorkflowGraphAdapter(f.config, binding).pipe(
     Effect.provideService(CodeGraphQueryService, observedQuery),
-    Effect.provideService(CodeGraphIndexer, observedIndexer),
+    Effect.provideService(
+      CommandExecutor,
+      CommandExecutor.of({
+        ...commands,
+        spawnDetached: (_executable, args, options) =>
+          Effect.sync(() => {
+            spawned.push(args);
+            admissionClasses.push(options?.env?.[CODE_GRAPH_BUILDER_ADMISSION_CLASS_ENV]);
+          }).pipe(Effect.as(true)),
+      }),
+    ),
   );
+  return {adapter, admissionClasses, spawned, statusCalls: () => statusCalls};
+});
+
+/** A stale status whose identity has the hex ids a build status layout requires. */
+const hexStale = (repo: string) => {
+  const base = graphStatus(repo, {stale: true});
   return {
-    adapter,
-    counts: () => ({indexCalls, statusCalls}),
+    ...base,
+    identity: {
+      ...base.identity,
+      checkoutId: Effect2.pipe('c', EffectString.repeat(64)),
+      repositoryId: Effect2.pipe('b', EffectString.repeat(64)),
+      worktreeId: Effect2.pipe('d', EffectString.repeat(64)),
+    },
   };
+};
+
+const reporterFor = Effect.fn('test.workflowAutomationGraph.reporter')(function* (
+  f: Effect.Success<ReturnType<typeof nativeFixture>>,
+  status: CodeGraphStatus,
+  scopeId?: string,
+) {
+  const path = yield* Path.Path;
+  const layout = codeGraphLayout(
+    path,
+    f.config.agentContextHome,
+    status.identity.checkoutId,
+    status.identity.worktreeId,
+    scopeId,
+  );
+  return yield* makeCodeGraphBuildReporter(status.identity, layout);
 });
 
 describe('native workflow graph adapter', () => {
@@ -132,12 +165,14 @@ describe('native workflow graph adapter', () => {
     Effect.gen(function* () {
       const f = yield* nativeFixture();
       const stale = graphStatus(f.repo, {stale: true, staleReason: 'extractor-changed'});
-      const fixture = yield* makeReady(f, [stale], () => Effect.succeed(completedIndex(stale)));
+      const fixture = yield* makeReady(f, [stale]);
       const result = yield* fixture.adapter.ready(f.repo).pipe(Effect.flip);
-      expect(result).toMatchObject({code: 'evidence-not-ready', retryable: true});
+      // A source build cannot start a background build, so the refusal names the command to run first.
+      expect(result).toMatchObject({code: 'evidence-not-ready', retryable: true, retryAfterMilliseconds: 15_000});
       expect(result.message).toContain('stale (extractor-changed)');
       expect(result.message).toContain('`threadnote graph index --no-vectors`');
-      expect(fixture.counts()).toEqual({indexCalls: 1, statusCalls: 2});
+      expect(fixture.spawned).toEqual([]);
+      expect(fixture.statusCalls()).toBe(1);
     }).pipe(run),
   );
 
@@ -168,7 +203,7 @@ describe('native workflow graph adapter', () => {
       );
       const binding = {...bindingFor(f), graphProject: 'Alpha'};
       const full = graphStatus(f.repo);
-      const wrong = yield* makeReady(f, [full], () => Effect.succeed(completedIndex(full)), binding);
+      const wrong = yield* makeReady(f, [full], binding);
       expect(yield* wrong.adapter.ready(f.repo).pipe(Effect.result)).toMatchObject({
         failure: {code: 'evidence-not-ready'},
       });
@@ -180,12 +215,12 @@ describe('native workflow graph adapter', () => {
           projectScope: {project: {name: 'Alpha', uri: 'threadnote://resources/repos/alpha'}},
         },
       );
-      const right = yield* makeReady(f, [selected], () => Effect.die('index must not run'), binding);
+      const right = yield* makeReady(f, [selected], binding);
       expect(yield* right.adapter.ready(f.repo)).toMatchObject({state: 'ready'});
     }).pipe(run),
   );
 
-  effectIt.effect('prepares only the bound project and refuses when its manifest entry disappears', () =>
+  effectIt.effect('refuses an unready bound project without indexing and when its manifest entry disappears', () =>
     Effect.gen(function* () {
       const f = yield* nativeFixture();
       yield* runCommandEffect('git', [
@@ -215,20 +250,10 @@ describe('native workflow graph adapter', () => {
       );
       const binding = {...bindingFor(f), graphProject: 'Alpha'};
       const stale = graphStatus(f.repo, {stale: true});
-      let optionsSeen: unknown;
-      const fixture = yield* makeReady(
-        f,
-        [stale],
-        options => {
-          optionsSeen = options;
-          return Effect.succeed(completedIndex(stale));
-        },
-        binding,
-      );
-      expect(yield* fixture.adapter.ready(f.repo).pipe(Effect.result)).toMatchObject({
-        failure: {code: 'evidence-not-ready'},
-      });
-      expect(optionsSeen).toMatchObject({project: {name: 'Alpha'}});
+      const fixture = yield* makeReady(f, [stale], binding);
+      const refused = yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
+      expect(refused).toMatchObject({code: 'evidence-not-ready'});
+      expect(fixture.spawned).toEqual([['graph', 'index', '--no-vectors', '--project', 'Alpha']]);
       yield* f.fs.writeFileString(
         f.config.manifestPath,
         JSON.stringify({
@@ -256,7 +281,6 @@ describe('native workflow graph adapter', () => {
           }),
         );
         const query = yield* CodeGraphQueryService;
-        const indexer = yield* CodeGraphIndexer;
         const commands = yield* CommandExecutor;
         const system = yield* SystemInfo;
         let status: CodeGraphStatus = graphStatus(f.repo, {stale: true});
@@ -286,10 +310,6 @@ describe('native workflow graph adapter', () => {
               CodeGraphQueryService.of({...query, status: () => Effect.succeed(status)}),
             ),
             Effect.provideService(
-              CodeGraphIndexer,
-              CodeGraphIndexer.of({...indexer, index: () => Effect.die('start must not index')}),
-            ),
-            Effect.provideService(
               CommandExecutor,
               CommandExecutor.of({
                 ...commands,
@@ -305,11 +325,6 @@ describe('native workflow graph adapter', () => {
         expect(yield* provide(scope('strict')).pipe(Effect.result)).toMatchObject({
           failure: {code: 'evidence-unavailable'},
         });
-        const released = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-          Effect.sync(() => (build.standalone = true)).pipe(
-            Effect.andThen(effect),
-            Effect.ensuring(Effect.sync(() => (build.standalone = false))),
-          );
         // A spawn failure never fails start, and it does not hold back the next warm-up.
         const succeed = spawn;
         spawn = () => Effect.die('spawn failed');
@@ -350,7 +365,7 @@ describe('native workflow graph adapter', () => {
     Effect.gen(function* () {
       const f = yield* nativeFixture();
       const current = graphStatus(f.repo);
-      const fixture = yield* makeReady(f, [current], () => Effect.die('index must not run for a current graph'));
+      const fixture = yield* makeReady(f, [current]);
       const ready = yield* fixture.adapter.ready(f.repo);
       expect(ready).toEqual({
         state: 'ready',
@@ -360,123 +375,132 @@ describe('native workflow graph adapter', () => {
         repositoryRoot: f.repo,
         dirty: false,
       });
-      expect(fixture.counts()).toEqual({indexCalls: 0, statusCalls: 1});
+      expect(fixture.spawned).toEqual([]);
+      expect(fixture.statusCalls()).toBe(1);
     }).pipe(run),
   );
 
-  effectIt.effect('prepares a stale graph once and accepts only its fresh recheck', () =>
+  effectIt.effect('starts one background build for a stale graph and refuses at once with its wait', () =>
     Effect.gen(function* () {
       const f = yield* nativeFixture();
-      const stale = graphStatus(f.repo, {stale: true});
-      const current = graphStatus(f.repo);
-      let optionsSeen: unknown;
-      const fixture = yield* makeReady(f, [stale, current], options => {
-        optionsSeen = options;
-        return Effect.succeed(completedIndex(stale));
-      });
-      expect(yield* fixture.adapter.ready(f.repo)).toMatchObject({state: 'ready', snapshotId: 'snapshot-fixture'});
-      expect(fixture.counts()).toEqual({indexCalls: 1, statusCalls: 2});
-      expect(optionsSeen).toMatchObject({cwd: f.repo, threadnoteHome: f.home, ensureVectors: false});
+      const fixture = yield* makeReady(f, [graphStatus(f.repo, {stale: true})]);
+      const refused = yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
+      expect(refused).toMatchObject({code: 'evidence-not-ready', retryable: true, retryAfterMilliseconds: 15_000});
+      expect(refused.message).toContain('A background graph build started');
+      expect(fixture.spawned).toEqual([['graph', 'index', '--no-vectors']]);
+      // Background admission keeps one background builder per repository.
+      expect(fixture.admissionClasses).toEqual(['background']);
+      // Within 30 seconds no second build starts, and with no live build the refusal does not claim one runs.
+      const again = yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
+      expect(again.message).toContain('does not run now');
+      expect(again.message).toContain('`threadnote graph index --no-vectors`');
+      expect(fixture.spawned).toHaveLength(1);
     }).pipe(run),
   );
 
-  effectIt.effect('awaits owned preparation beyond the former cutoff before checking current evidence', () =>
+  effectIt.effect('reuses a live builder of the worktree and reports its queued wait', () =>
+    Effect.gen(function* () {
+      const f = yield* nativeFixture();
+      const stale = hexStale(f.repo);
+      const builder = yield* reporterFor(f, stale);
+      const enqueuedAt = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+      yield* builder.admission({admissionClass: 'background', enqueuedAt, position: 3, size: 4});
+      yield* builder.progress({phase: 'waiting', reason: 'database-writer'});
+      const fixture = yield* makeReady(f, [stale]);
+      const refused = yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
+      // Three places in the queue at one 15-second poll each.
+      expect(refused).toMatchObject({code: 'evidence-not-ready', retryable: true, retryAfterMilliseconds: 45_000});
+      expect(refused.message).toContain('A background graph build runs');
+      expect(JSON.stringify(refused)).not.toContain('PID');
+      expect(fixture.spawned).toEqual([]);
+    }).pipe(run),
+  );
+
+  effectIt.effect('reports a failed background build with the command to run instead of starting it again', () =>
     Effect.gen(function* () {
       const f = yield* nativeFixture().pipe(TestClock.withLive);
-      const stale = graphStatus(f.repo, {stale: true});
-      const current = graphStatus(f.repo);
-      const started = yield* Deferred.make<void>();
-      const release = yield* Deferred.make<void>();
-      let optionsSeen: unknown;
-      const fixture = yield* makeReady(f, [stale, current], options =>
-        Effect.gen(function* () {
-          optionsSeen = options;
-          yield* Deferred.succeed(started, undefined);
-          yield* Deferred.await(release);
-          return completedIndex(stale);
-        }),
-      );
-      const preparation = yield* fixture.adapter.ready(f.repo).pipe(Effect.forkScoped);
-      yield* Deferred.await(started);
-      yield* TestClock.adjust(175_001);
-      expect(preparation.pollUnsafe()).toBeUndefined();
-      expect(fixture.counts()).toEqual({indexCalls: 1, statusCalls: 1});
-      expect(optionsSeen).toMatchObject({cwd: f.repo, threadnoteHome: f.home, ensureVectors: false});
-      yield* Deferred.succeed(release, undefined);
-      expect(yield* Fiber.join(preparation)).toMatchObject({state: 'ready', snapshotId: 'snapshot-fixture'});
-      expect(fixture.counts()).toEqual({indexCalls: 1, statusCalls: 2});
+      const stale = hexStale(f.repo);
+      const fixture = yield* makeReady(f, [stale]);
+      expect(yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip)).toMatchObject({
+        code: 'evidence-not-ready',
+      });
+      expect(fixture.spawned).toHaveLength(1);
+      // The started build fails after the start; later refusals report it, also after the 30-second spacing.
+      yield* TestClock.adjust(1);
+      const builder = yield* reporterFor(f, stale);
+      yield* builder.fail(new Error('synthetic extractor failure'));
+      yield* TestClock.adjust(30_001);
+      const refused = yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
+      expect(refused).toMatchObject({code: 'evidence-not-ready', retryable: true, retryAfterMilliseconds: 15_000});
+      expect(refused.message).toContain('did not finish: it failed');
+      expect(refused.message).toContain(`Run \`threadnote graph index --no-vectors\` in ${f.repo} first.`);
+      expect(refused.message).not.toContain('runs for this checkout');
+      expect(fixture.spawned).toHaveLength(1);
     }).pipe(provideNative),
   );
 
-  effectIt.effect('caller interruption finalizes held preparation without a late ready result', () =>
+  effectIt.effect('waits for a live build of another worktree and does not report a refused builder as failed', () =>
     Effect.gen(function* () {
       const f = yield* nativeFixture().pipe(TestClock.withLive);
-      const stale = graphStatus(f.repo, {stale: true});
-      const started = yield* Deferred.make<void>();
+      const stale = hexStale(f.repo);
+      const fixture = yield* makeReady(f, [stale]);
+      yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
+      expect(fixture.spawned).toHaveLength(1);
+      yield* TestClock.adjust(30_001);
+      // A linked worktree runs a scoped background build of the same repository; the checkout read does not see it.
+      const other = {...stale, identity: {...stale.identity, worktreeId: Effect2.pipe('e', EffectString.repeat(64))}};
+      const otherBuild = yield* reporterFor(f, other, `code-graph-scope:${Effect2.pipe('f', EffectString.repeat(64))}`);
+      const admitted = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
-      let finalized = 0;
-      let readyResults = 0;
-      const fixture = yield* makeReady(f, [stale, graphStatus(f.repo)], () =>
-        Deferred.succeed(started, undefined).pipe(
-          Effect.andThen(Deferred.await(release)),
-          Effect.as(completedIndex(stale)),
-          Effect.ensuring(Effect.sync(() => finalized++)),
+      const admission = (worktreeId: string, effect: Effect.Effect<void>) =>
+        withCodeGraphBuilderAdmission(
+          {
+            admissionClass: 'background',
+            identity: {checkoutId: stale.identity.checkoutId, worktreeId},
+            threadnoteHome: f.config.agentContextHome,
+          },
+          effect,
+        ).pipe(TestClock.withLive);
+      const otherAdmission = yield* admission(
+        other.identity.worktreeId,
+        Deferred.succeed(admitted, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(admitted);
+      // The builder this worktree started is refused by builder admission and records that refusal.
+      const refusal = yield* admission(stale.identity.worktreeId, Effect.void).pipe(Effect.flip);
+      yield* (yield* reporterFor(f, stale)).fail(refusal);
+      const waiting = yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
+      expect(waiting).toMatchObject({code: 'evidence-not-ready', retryable: true, retryAfterMilliseconds: 15_000});
+      expect(waiting.message).toContain('A graph build of this repository runs in another worktree');
+      expect(waiting.message).toContain('retry in about 15 seconds');
+      expect(waiting.message).not.toContain('did not finish');
+      expect(fixture.spawned).toHaveLength(1);
+      // When the other build ends, the refused builder does not read as a failure and a new build starts.
+      yield* otherBuild.fail(new Error('synthetic other worktree failure'));
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(otherAdmission);
+      const restarted = yield* fixture.adapter.ready(f.repo).pipe(released, Effect.flip);
+      expect(restarted.message).toContain('A background graph build started');
+      expect(fixture.spawned).toHaveLength(2);
+    }).pipe(provideNative),
+  );
+
+  effectIt.effect('surfaces typed graph store contention as retryable evidence-busy with a wait', () =>
+    Effect.gen(function* () {
+      const f = yield* nativeFixture();
+      const query = yield* CodeGraphQueryService;
+      const adapter = yield* makeWorkflowGraphAdapter(f.config, bindingFor(f)).pipe(
+        Effect.provideService(
+          CodeGraphQueryService,
+          CodeGraphQueryService.of({...query, status: () => Effect.fail(CodeGraphStoreBusyError.of('synthetic busy'))}),
         ),
       );
-      const preparation = yield* fixture.adapter.ready(f.repo).pipe(
-        Effect.tap(() => Effect.sync(() => readyResults++)),
-        Effect.forkScoped,
-      );
-      yield* Deferred.await(started);
-      yield* TestClock.adjust(175_001);
-      yield* Fiber.interrupt(preparation);
-      const exit = yield* Fiber.await(preparation);
-      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
-      expect(finalized).toBe(1);
-      expect(fixture.counts()).toEqual({indexCalls: 1, statusCalls: 1});
-      yield* Deferred.succeed(release, undefined);
-      yield* TestClock.adjust(175_001);
-      expect(readyResults).toBe(0);
-      expect(finalized).toBe(1);
-      expect(fixture.counts()).toEqual({indexCalls: 1, statusCalls: 1});
-    }).pipe(provideNative),
-  );
-
-  effectIt.effect('fails closed after one preparation when the recheck has stale or mismatched source identity', () =>
-    Effect.gen(function* () {
-      const f = yield* nativeFixture();
-      const stale = graphStatus(f.repo, {stale: true});
-      for (const invalid of [
-        graphStatus(f.repo, {stale: true}),
-        graphStatus(f.repo, {wrongHead: true}),
-        graphStatus(f.repo, {wrongRoot: true}),
-      ]) {
-        const fixture = yield* makeReady(f, [stale, invalid], () => Effect.succeed(completedIndex(stale)));
-        const failed = yield* fixture.adapter.ready(f.repo).pipe(Effect.result);
-        expect(failed).toMatchObject({
-          _tag: 'Failure',
-          failure: {code: 'evidence-not-ready', retryable: true},
-        });
-        expect(fixture.counts()).toEqual({indexCalls: 1, statusCalls: 2});
-      }
-    }).pipe(run),
-  );
-
-  effectIt.effect('surfaces typed graph writer contention as retryable evidence-busy', () =>
-    Effect.gen(function* () {
-      const f = yield* nativeFixture();
-      const stale = graphStatus(f.repo, {stale: true});
-      const fixture = yield* makeReady(f, [stale], () => Effect.fail(CodeGraphStoreBusyError.of('synthetic busy')));
-      const failed = yield* fixture.adapter.ready(f.repo).pipe(Effect.result);
-      expect(failed).toMatchObject({
-        _tag: 'Failure',
-        failure: {
-          _tag: 'WorkflowAutomationError',
-          code: 'evidence-busy',
-          retryable: true,
-        },
+      expect(yield* adapter.ready(f.repo).pipe(Effect.flip)).toMatchObject({
+        _tag: 'WorkflowAutomationError',
+        code: 'evidence-busy',
+        retryable: true,
+        retryAfterMilliseconds: 15_000,
       });
-      expect(fixture.counts()).toEqual({indexCalls: 1, statusCalls: 1});
     }).pipe(run),
   );
 });

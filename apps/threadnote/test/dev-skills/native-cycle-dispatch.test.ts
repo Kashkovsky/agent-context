@@ -284,7 +284,7 @@ describe('native cycle lifecycle', () => {
         const invalid = yield* f.mutate('validate-review', {
           snapshotId: f.snapshot.snapshotId,
           attemptId: 'malformed-1',
-          report: {...f.report, mode: 'incremental'},
+          report: {...f.report, snapshotTree: '0000000000000000000000000000000000000000'},
         });
         expect(invalid).toMatchObject({status: 'error', code: 'invalid-cycle-review'});
         const afterInvalid = yield* f.fs.readFileString(f.statePath());

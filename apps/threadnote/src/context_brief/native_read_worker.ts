@@ -32,6 +32,7 @@ import {
   CONTEXT_BRIEF_NATIVE_READ_INPUT_BYTES,
   CONTEXT_BRIEF_NATIVE_READ_OUTPUT_BYTES,
   CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS,
+  CONTEXT_BRIEF_NATIVE_READ_STATUS_READY_PROGRESS,
   contextBriefNativeReadBinding,
   contextBriefNativeReadRequestSchema,
   contextBriefNativeReadResponseSchema,
@@ -121,12 +122,16 @@ export const serveContextBriefNativeRead = Effect.fn('contextBrief.serveNativeRe
   request: ContextBriefNativeReadRequest,
   progress?: Pick<ContextBriefGraphReadBudget, 'onStatusObserved' | 'onScopedReadyEvidence'>,
 ) {
+  // The allowances start when this worker starts: its start-up and stdin read are outside them. A prestarted spare
+  // keeps that time small in the MCP server; a one-shot CLI read pays a cold start.
   const deadline = yield* makeReadDeadline(request.remainingMilliseconds);
   const baseDeadline =
-    request.operation === 'graph' && request.baseRemainingMilliseconds !== undefined
+    request.operation === 'navigation'
       ? yield* makeReadDeadline(request.baseRemainingMilliseconds)
-      : undefined;
-  const budget = {
+      : request.operation === 'graph' && request.baseRemainingMilliseconds !== undefined
+        ? yield* makeReadDeadline(request.baseRemainingMilliseconds)
+        : undefined;
+  const budget: ContextBriefGraphReadBudget = {
     remaining: request.operation === 'graph' ? request.counters.remaining : 0,
     primaryRemaining: request.operation === 'graph' ? request.counters.primaryRemaining : 0,
     deadline,
@@ -178,6 +183,7 @@ export const serveContextBriefNativeRead = Effect.fn('contextBrief.serveNativeRe
           operation: request.operation,
           value,
           counters: {remaining: budget.remaining, primaryRemaining: budget.primaryRemaining},
+          ...(budget.readySymbolCount === undefined ? {} : {readySymbolCount: budget.readySymbolCount}),
           ...(request.semantic === undefined ? {} : {semantic}),
         };
       }
@@ -269,7 +275,7 @@ export const serveContextBriefNativeRead = Effect.fn('contextBrief.serveNativeRe
           ...fields,
           ok: true as const,
           operation: request.operation,
-          value: yield* readNavigationEvidenceWithMemory(request.config, request.request, deadline),
+          value: yield* readNavigationEvidenceWithMemory(request.config, request.request, deadline, baseDeadline!),
         };
     }
   }).pipe(
@@ -328,6 +334,7 @@ export const contextBriefNativeReadWorkerProgram = Effect.gen(function* () {
   const request = yield* readRequest;
   const stdout = (yield* Stdio.Stdio).stdout({endOnDone: false});
   const progress = new TextEncoder().encode(`${CONTEXT_BRIEF_NATIVE_READ_STATUS_PROGRESS}\n`);
+  const readyProgress = new TextEncoder().encode(`${CONTEXT_BRIEF_NATIVE_READ_STATUS_READY_PROGRESS}\n`);
   let progressBytes = 0;
   const writeProgress = (bytes: Uint8Array) =>
     Stream.run(Stream.make(bytes), stdout).pipe(
@@ -340,10 +347,10 @@ export const contextBriefNativeReadWorkerProgram = Effect.gen(function* () {
     );
   // The parent observes completed progress before the worker can stall in synchronous reads.
   const response = yield* serveContextBriefNativeRead(request, {
-    onStatusObserved: () => writeProgress(progress),
-    onScopedReadyEvidence: evidence =>
+    onStatusObserved: ready => writeProgress(ready ? readyProgress : progress),
+    onScopedReadyEvidence: (evidence, readySymbolCount) =>
       Effect.suspend(() => {
-        const bytes = encodeContextBriefScopedReadyProgress(request, evidence);
+        const bytes = encodeContextBriefScopedReadyProgress(request, evidence, readySymbolCount);
         return bytes === undefined ? Effect.void : writeProgress(bytes);
       }),
   });

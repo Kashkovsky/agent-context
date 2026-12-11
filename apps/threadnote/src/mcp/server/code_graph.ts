@@ -8,6 +8,8 @@ import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {Clock, Effect, Option, Path, Schema} from 'effect';
 import {EffectMcpServerAdapter, McpInput} from '../../effect/ai/mcp.js';
 import {
+  codeGraphIndexCommand,
+  codeGraphScopedProject,
   CodeGraphQueryService,
   renderCodeGraphResult,
   type CodeGraphQueryTelemetryObserver,
@@ -30,7 +32,7 @@ import {CODE_GRAPH_RELATIONS} from '@threadnote/graph/fact/validation';
 import {neighborSeedNodeId} from '@threadnote/graph/query/selector';
 import type {CodeGraphDiagramResources} from '../code_graph_diagram_resource.js';
 import {codeGraphDiagramMcpResponse, MCP_DIAGRAM_DEFAULT_TOKENS} from '../code_graph_diagram_projection.js';
-import type {CodeGraphProgress, CodeGraphQueryResult} from '@threadnote/graph/types';
+import type {CodeGraphProgress, CodeGraphQueryResult, CodeGraphStaleReason} from '@threadnote/graph/types';
 import type {CodeGraphWorksetQueryResult} from '@threadnote/graph/workset/query';
 import {
   continueCodeGraphWorksetQueryV2,
@@ -92,6 +94,7 @@ import {
   anonymousTelemetryDiagnosticFromCodeGraphRefreshFailure,
   attachAnonymousTelemetryDiagnostic,
   attachAnonymousTelemetryReportedOutcome,
+  copyAnonymousTelemetryMetadata,
 } from '../../telemetry/diagnostic.js';
 import {
   codeGraphMcpRequestDefaults,
@@ -934,6 +937,15 @@ export function registerCodeGraphTool(
                 ),
               ),
         ),
+        // Clients show structuredContent in place of text, so agent-format state results stay text-only.
+        Effect.map(result =>
+          selectedResponseFormat === 'agent' && 'structuredContent' in result && result.structuredContent !== undefined
+            ? copyAnonymousTelemetryMetadata(
+                {content: result.content, ...('isError' in result && result.isError ? {isError: true} : {})},
+                result,
+              )
+            : result,
+        ),
       );
     },
   );
@@ -1579,13 +1591,17 @@ export function codeGraphResultWithRefreshContinuity(
   refresh?: CodeGraphRefreshContinuity,
 ): CodeGraphQueryResult {
   if (result.freshness !== 'stale') return result;
-  const warning = codeGraphRefreshContinuityWarning(refreshStatus, refresh);
+  const warning = codeGraphRefreshContinuityWarning(refreshStatus, refresh, {
+    reason: result.staleReason,
+    project: codeGraphScopedProject(result),
+  });
   return result.warnings.includes(warning) ? result : {...result, warnings: [...result.warnings, warning]};
 }
 
 export function codeGraphRefreshContinuityWarning(
   refreshStatus: CodeGraphRefreshStatus | undefined,
   refresh?: CodeGraphRefreshContinuity,
+  stale?: {readonly reason?: CodeGraphStaleReason; readonly project?: string},
 ): string {
   const warning =
     refreshStatus?.state === 'deferred'
@@ -1599,7 +1615,8 @@ export function codeGraphRefreshContinuityWarning(
             ? 'Serving the existing stale ready snapshot while refresh continues in the background.'
             : refreshStatus?.state === 'indexing'
               ? 'Serving the existing stale ready snapshot while code graph refresh continues in the background.'
-              : 'Serving the existing stale ready snapshot while background refresh discovery is pending; continue bounded discovery and use `path` or `impact` when current graph evidence is required.';
+              : // The command comes before the long tail, so the 320-character bound cuts the tail first.
+                `Serving the existing stale ready snapshot${stale?.reason === undefined ? '' : ` (${stale.reason})`}; run \`${codeGraphIndexCommand(stale?.project)}\` to refresh it. Background refresh discovery is pending: continue bounded discovery and use \`path\` or \`impact\` when current graph evidence is required.`;
   return compactMcpText(warning, 320);
 }
 
@@ -1804,8 +1821,7 @@ export function codeGraphQueryTimeoutResult(
   if (!readyReadStarted && (status?.state === 'deferred' || status?.state === 'indexing')) {
     return codeGraphRefreshResult(operation, status);
   }
-  const mermaidAction =
-    'Retry the same inspect_code_graph request with output="mermaid" after the suggested delay. If it repeats, name a narrower subject.';
+  const mermaidAction = `Retry the same inspect_code_graph request with output="mermaid" in about ${MCP_CODE_GRAPH_RETRY_FALLBACK_MILLISECONDS / 1_000} seconds. If it repeats, name a narrower subject.`;
   return attachAnonymousTelemetryReportedOutcome(
     {
       content: [
@@ -1817,7 +1833,7 @@ export function codeGraphQueryTimeoutResult(
               ? `Code graph ready-snapshot inspection exceeded this request's ${MCP_CODE_GRAPH_QUERY_TIMEOUT_MILLISECONDS / 1_000}-second MCP budget. ` +
                 'The ready snapshot remains available; use the matching `threadnote graph` command with `--freshness ready --read-timeout-ms 120000` for a longer foreground read.'
               : `Code graph inspection exceeded this request's ${MCP_CODE_GRAPH_QUERY_TIMEOUT_MILLISECONDS / 1_000}-second ` +
-                'MCP budget. Retry the same request after the suggested delay. If it repeats, run ' +
+                `MCP budget. Retry the same request in about ${MCP_CODE_GRAPH_RETRY_FALLBACK_MILLISECONDS / 1_000} seconds. If it repeats, run ` +
                 '`threadnote graph status`, then ' +
                 '`threadnote doctor --dry-run`, and report the bounded diagnostic.',
         },

@@ -18,6 +18,7 @@ import {
   LEGACY_RECALL_CANDIDATE_TEXT_VERSION,
   RECALL_CANDIDATE_TEXT_VERSION,
   recallExactSearchText,
+  recallTermCandidate,
 } from './candidate.js';
 import {loadCanonicalResourcePolicy, verifyCanonicalResource} from './canonical_resource.js';
 import {
@@ -207,12 +208,13 @@ export const prepareRecallDatabase = Effect.fn('recall.prepareDatabase')(functio
               externalManifest?.fetchedAt,
             );
             const memoryLinkProjection = deriveIndexedRecallMemoryLinks(memory);
-            const postings = candidatePostings(candidate);
+            const terms = recallTermCandidate(candidate);
+            const postings = candidatePostings(terms);
             return {
               candidate,
               codeLinks: deriveIndexedRecallCodeLinks(memory?.metadata.codeCitations ?? []),
-              documentLength: recallDocumentTerms(candidate).length,
-              exactSearchText: recallExactSearchText(candidate),
+              documentLength: recallDocumentTerms(terms).length,
+              exactSearchText: recallExactSearchText(terms),
               memoryLinks: memoryLinkProjection.links,
               memoryLinksTruncated: memoryLinkProjection.truncated,
               postings,

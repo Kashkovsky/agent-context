@@ -117,7 +117,14 @@ export function documentViews(
               EffectArray.flatMap(document.phases, item =>
                 EffectArray.map(
                   item.acceptance,
-                  acceptance => item.id + '/' + acceptance.id + ': ' + compact(acceptance.verification, 120),
+                  acceptance =>
+                    item.id +
+                    '/' +
+                    acceptance.id +
+                    ': ' +
+                    compact(acceptance.criterion, 400) +
+                    ' Verify: ' +
+                    compact(acceptance.verification, 120),
                 ),
               ),
             ),

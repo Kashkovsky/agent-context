@@ -92,6 +92,16 @@ describe('development workflows CLI', () => {
       await f.call(args);
       expect(await snapshot(f.root)).toEqual(before);
     }
+    // Every subcommand row in help carries a description.
+    const help = (await f.call(['dev-skills', '--help'])).stdout;
+    const rows = EffectArray.flatMap(Effect.pipe(help, EffectString.split('\n')), line => {
+      const match = /^ {2}([a-z-]+)(?: +(\S.*))?$/u.exec(line);
+      return match === null ? [] : [[match[1], match[2]] as const];
+    });
+    expect(EffectArray.map(rows, ([name]) => name)).toEqual(
+      expect.arrayContaining(['list', 'status', 'install', 'update', 'remove', 'refresh-update', 'update-status']),
+    );
+    expect(EffectArray.filter(rows, ([, description]) => description === undefined)).toEqual([]);
     for (const args of [
       ['dev-skills', 'install', '--agent', 'unknown-host'],
       ['dev-skills', 'install', '--agent', 'aider'],

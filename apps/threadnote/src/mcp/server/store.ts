@@ -36,6 +36,7 @@ import {
 } from '../../cursor/cloud.js';
 import {resourceIdIsWithin} from '@threadnote/store/resource-id';
 import {resolveWorkspaceComponentContext} from '../../utils.js';
+import {resolveMemoryProject} from '../../memory/project_default.js';
 import {withCodeAnchorFinalizationAnonymousTelemetry} from '../../telemetry/code_anchor_finalization.js';
 import {captureMemoryCodeCitationsForMcp} from '../memory_code_citation.js';
 import {
@@ -43,6 +44,7 @@ import {
   argumentError,
   mcpErrorResult,
   normalizeOptionalMetadata,
+  optionalReplaceUri,
   optionalResourceUri,
   optionalResourceUriList,
   requiredText,
@@ -102,7 +104,7 @@ export function registerStoreTool(
         keywords: McpInput.stringOrStrings('Explicit search keywords; no smoke', {
           maximumItems: 32,
         }),
-        project: McpInput.string(),
+        project: McpInput.string('Namespace; handoff default: repo name from callerCwd'),
         references: McpInput.stringOrStrings('Memory URI(s)'),
         relations: Schema.optionalKey(
           Schema.Array(
@@ -147,7 +149,7 @@ export function registerStoreTool(
       context: McpToolCallContext,
     ) {
       // Accept the same compact memories/ pointers that recall returns and read_context resolves.
-      const checkedReplaceUri = optionalResourceUri(replaceUri, name, 'replaceUri', {personalMemoryUser: config.user});
+      const checkedReplaceUri = optionalReplaceUri(replaceUri, name, config.user);
       if (!checkedReplaceUri.ok) {
         return checkedReplaceUri.error;
       }
@@ -260,7 +262,7 @@ export function registerStoreTool(
       }
       const metadata: MemoryMetadata = {
         kind: memoryKind,
-        project: normalizeOptionalMetadata(project),
+        project: yield* resolveMemoryProject({callerCwd, kind: memoryKind, project}),
         references: checkedReferences.value,
         schemaVersion: MEMORY_SCHEMA_VERSION,
         sourceAgentClient: sourceAgentClient ?? 'mcp',

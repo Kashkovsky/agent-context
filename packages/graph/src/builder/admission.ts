@@ -16,6 +16,7 @@ import {
   type CodeGraphBuilderAdmissionIdentity,
   type CodeGraphBuilderAdmissionQueue,
 } from './admission_scheduler.js';
+import {CodeGraphRefreshDemandSuperseded} from '../refresh/demand.js';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
@@ -44,6 +45,11 @@ const TICKET_COUNT_MAXIMUM = 256;
 const ADMISSION_RETRY_MILLISECONDS = 25;
 const LEDGER_LOCK_WAIT_MILLISECONDS = 5_000;
 const SLOT_STALE_MILLISECONDS = 15_000;
+/**
+ * A detached background builder can outlive the MCP host that started it, so its queue wait plus build is bounded.
+ * A later refresh demand starts a new builder from the retained snapshot.
+ */
+export const CODE_GRAPH_BACKGROUND_BUILDER_TIME_BOUND = '60 minutes';
 
 class CodeGraphBuilderAdmissionError extends Schema.TaggedError<
   CodeGraphBuilderAdmissionError,
@@ -69,7 +75,7 @@ export function withCodeGraphBuilderAdmission<A, E, R>(
   },
   effect: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E | unknown, R | SecureRandom.SecureRandom | FileSystem.FileSystem | Path.Path | SystemInfo> {
-  return Effect.gen(function* () {
+  const admitted = Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const system = yield* SystemInfo;
@@ -126,6 +132,18 @@ export function withCodeGraphBuilderAdmission<A, E, R>(
       ticket => removeOwnedTicket(fs, path, options.threadnoteHome, ticket).pipe(Effect.ignore),
     );
   });
+  if (options.admissionClass !== 'background') return admitted;
+  return admitted.pipe(
+    Effect.timeoutOrElse({
+      duration: CODE_GRAPH_BACKGROUND_BUILDER_TIME_BOUND,
+      orElse: () =>
+        Effect.fail(
+          CodeGraphRefreshDemandSuperseded.make({
+            message: `Background code graph build exceeded ${CODE_GRAPH_BACKGROUND_BUILDER_TIME_BOUND}; a later refresh starts again.`,
+          }),
+        ),
+    }),
+  );
 }
 
 const createTicket = Effect.fn('codeGraph.builderAdmission.createTicket')(function* (
@@ -168,6 +186,21 @@ const createTicket = Effect.fn('codeGraph.builderAdmission.createTicket')(functi
     codeGraphBuilderAdmissionLockPath(path, threadnoteHome),
     Effect.scoped(
       Effect.gen(function* () {
+        // One background builder per repository: a queued or running one already refreshes it.
+        if (admissionClass === 'background' && identity !== undefined) {
+          const queued = yield* scanTickets(fs, path, system, threadnoteHome);
+          const running = yield* activeSlotTickets(fs, path, system, threadnoteHome);
+          if (
+            EffectArray.some(
+              [...queued, ...running],
+              existing => existing?.admissionClass === 'background' && existing.checkoutId === identity.checkoutId,
+            )
+          ) {
+            return yield* CodeGraphRefreshDemandSuperseded.make({
+              message: 'A background code graph builder for this repository is already queued or running.',
+            });
+          }
+        }
         const file = yield* fs.open(temporaryPath, {flag: 'wx', mode: 0o600});
         yield* file.writeAll(new TextEncoder().encode(serialized));
         yield* file.sync;
@@ -357,14 +390,26 @@ function sameAdmissionFileInfo(left: FileSystem.File.Info, right: FileSystem.Fil
   );
 }
 
-const activeCheckouts = Effect.fn('codeGraph.builderAdmission.activeCheckouts')(function* (
+const activeCheckouts = (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  system: SystemInfoShape,
+  threadnoteHome: string,
+  exceptSlot?: 0 | 1,
+) =>
+  activeSlotTickets(fs, path, system, threadnoteHome, exceptSlot).pipe(
+    Effect.map(tickets => EffectArray.map(tickets, ticket => ticket?.checkoutId)),
+  );
+
+/** Tickets of the live slot owners; undefined marks a live owner whose ticket could not be read. */
+const activeSlotTickets = Effect.fn('codeGraph.builderAdmission.activeSlotTickets')(function* (
   fs: FileSystem.FileSystem,
   path: Path.Path,
   system: SystemInfoShape,
   threadnoteHome: string,
   exceptSlot?: 0 | 1,
 ) {
-  const active: Array<string | undefined> = [];
+  const active: Array<BuilderAdmissionTicket | undefined> = [];
   for (const slot of [0, 1] as const) {
     if (slot === exceptSlot) continue;
     const slotPath = codeGraphBuilderAdmissionSlotPath(path, threadnoteHome, slot);
@@ -375,7 +420,7 @@ const activeCheckouts = Effect.fn('codeGraph.builderAdmission.activeCheckouts')(
     }
     if (yield* ticketOwnerIsDead(system, {...owner.value, admissionClass: 'background', createdAt: 0})) continue;
     const ownership = yield* readSlotOwnership(fs, slotPath).pipe(Effect.orElseSucceed(() => undefined));
-    active.push(ownership?.lockToken === owner.value.token ? ownership.ticket.checkoutId : undefined);
+    active.push(ownership?.lockToken === owner.value.token ? ownership.ticket : undefined);
   }
   return active;
 });

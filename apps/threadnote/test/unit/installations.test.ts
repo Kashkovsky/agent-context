@@ -732,6 +732,92 @@ describe('standalone release lifecycle', () => {
       }),
   );
 
+  effectIt.effect('stops only orphaned lease-less workers of a superseded release', () =>
+    Effect.gen(function* () {
+      const result = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const baseSystem = yield* SystemInfo;
+          const temporaryRoot = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-process-orphans-'});
+          const installRoot = yield* fs.realPath(temporaryRoot).pipe(Effect.map(root => path.join(root, 'install')));
+          const preservedBroker = 43_005;
+          yield* writeProcessLease(
+            fs,
+            path,
+            installRoot,
+            '4.0.0',
+            preservedBroker,
+            'broker',
+            undefined,
+            'preserve-session',
+          );
+          const executable = (version: string) => path.join(installRoot, 'versions', version, 'threadnote');
+          const table = [
+            {
+              processId: 43_001,
+              parentProcessId: 1,
+              command: `${executable('4.0.0')} --threadnote-recall-embedding-worker-v1 --home h`,
+            },
+            {
+              processId: 43_002,
+              parentProcessId: 1,
+              command: `${executable('4.0.0')} --home h graph index --no-vectors --cwd c`,
+            },
+            {
+              processId: 43_003,
+              parentProcessId: 1,
+              command: `${executable('4.0.1')} --threadnote-recall-embedding-worker-v1`,
+            },
+            {
+              processId: 43_004,
+              parentProcessId: 7,
+              command: `${executable('4.0.0')} --threadnote-recall-embedding-worker-v1`,
+            },
+            {
+              processId: preservedBroker,
+              parentProcessId: 1,
+              command: `${executable('4.0.0')} --threadnote-mcp-broker-test`,
+            },
+            {processId: 43_006, parentProcessId: 1, command: `${executable('4.0.0')} recall find`},
+            {
+              processId: 43_007,
+              parentProcessId: 1,
+              command: `/elsewhere/versions/4.0.0/threadnote --threadnote-worker`,
+            },
+          ];
+          const running = new Set(EffectArray.map(table, entry => entry.processId));
+          const signals: Array<readonly [number, NodeJS.Signals]> = [];
+          const testSystem = SystemInfo.of({
+            ...baseSystem,
+            environment: () => ({...baseSystem.environment(), THREADNOTE_INSTALL_ROOT: installRoot}),
+            isProcessRunning: candidate => running.has(candidate),
+            processId: 99_999,
+            processStartIdentity: candidate =>
+              Effect.succeed(candidate === preservedBroker ? 'broker' : `start-${candidate}`),
+            signalProcess: (candidate, signal) => {
+              signals.push([candidate, signal]);
+              running.delete(candidate);
+            },
+          });
+
+          const termination = yield* terminateSupersededStandaloneProcesses('4.0.1', {
+            gracefulWaitMilliseconds: 0,
+            processTable: Effect.succeed(table),
+          }).pipe(Effect.provideService(SystemInfo, testSystem));
+          return {signals, termination};
+        }),
+      ).pipe(provideTestLayer(ApplicationLayer));
+
+      expect(result.termination.orphanedWorkers).toEqual([43_001, 43_002]);
+      expect(result.signals).toEqual([
+        [43_001, 'SIGTERM'],
+        [43_002, 'SIGTERM'],
+      ]);
+      expect(EffectArray.map(result.termination.preserved, lease => lease.processId)).toEqual([43_005]);
+    }),
+  );
+
   effectIt.effect('reports but never signals superseded leases without verifiable process identity', () =>
     Effect.gen(function* () {
       const result = yield* Effect.scoped(

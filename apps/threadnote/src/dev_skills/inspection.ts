@@ -24,6 +24,37 @@ import {Option as EffectOption} from 'effect';
 export const generationRoot = (path: Path.Path, skillRoot: string, digest: string) =>
   path.join(physicalDirectory(path, skillRoot), 'generations', digest);
 /**
+ * Previous generations an install or update keeps besides the new current one. They serve sessions that still
+ * read an older rendering and authoring jobs that resume against their pinned generation.
+ */
+export const DEV_SKILLS_RETAINED_PREVIOUS_GENERATIONS = 7;
+/**
+ * The ownership a generation install leaves: receipt order is install order, the installed digest moves to the end
+ * and only the most recent generations stay owned. The previous current generation always stays, because receipts
+ * written before pruning kept a reinstalled digest at its first position. An unchanged current generation within
+ * bounds keeps its exact receipt order, so a repeated install stays a no-op.
+ */
+export function retainGenerations(
+  before: Readonly<Record<string, DevSkillsManifest>> | undefined,
+  currentDigest: string | undefined,
+  manifest: DevSkillsManifest,
+) {
+  const keys = EffectRecord.keys(before ?? {});
+  if (currentDigest === manifest.digest && keys.length <= DEV_SKILLS_RETAINED_PREVIOUS_GENERATIONS + 1)
+    return {generations: {...before}, pruned: [] as string[]};
+  const previous =
+    currentDigest !== undefined && currentDigest !== manifest.digest && before?.[currentDigest] ? [currentDigest] : [];
+  const ordered = [
+    ...EffectArray.filter(keys, key => key !== manifest.digest && key !== currentDigest),
+    ...previous,
+    manifest.digest,
+  ];
+  const kept = ordered.slice(-(DEV_SKILLS_RETAINED_PREVIOUS_GENERATIONS + 1));
+  const generations: Record<string, DevSkillsManifest> = {};
+  for (const key of kept) generations[key] = key === manifest.digest ? manifest : before![key];
+  return {generations, pruned: ordered.slice(0, ordered.length - kept.length)};
+}
+/**
  * Renders root placeholders with `/` separators: a Windows backslash is a CommonMark escape in a link destination.
  * Pass `path.sep` to reproduce the native rendering that receipts written before this rule still hold.
  */

@@ -6,7 +6,8 @@ import {Deferred, Effect, Fiber, Ref} from 'effect';
 import fc from 'fast-check';
 import {describe, expect} from 'vitest';
 import {
-  deferredCodeGraphMaintenanceFailureMessage,
+  codeGraphMaintenanceFailureMessage,
+  codeGraphVectorMaintenanceFailure,
   CODE_GRAPH_MAINTENANCE_AUTOMATIC_TAIL_MILLISECONDS,
   CODE_GRAPH_MAINTENANCE_AUTOMATIC_TAIL_UNITS,
   CODE_GRAPH_MAINTENANCE_LANES,
@@ -21,6 +22,8 @@ import {
 } from '@threadnote/graph/maintenance/coordinator';
 import type {CodeGraphRoutineMaintenanceResult} from '@threadnote/graph/store';
 import {CodeGraphStoreError, type RepositoryIdentity} from '@threadnote/graph/types';
+import {CodeGraphVectorMaintenanceError} from '@threadnote/graph/vector/maintenance';
+import {FileLockTimeout} from '@threadnote/platform/file/lock';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
@@ -34,7 +37,8 @@ describe('code graph maintenance lanes', () => {
         ['no-space', 'free-space', 'free disk space'],
         ['unknown', 'diagnose', 'run threadnote doctor'],
       ] as const) {
-        const message = deferredCodeGraphMaintenanceFailureMessage(
+        const message = codeGraphMaintenanceFailureMessage(
+          'deferred',
           CodeGraphStoreError.of('/private/secret raw SQL', {
             code,
             recovery,
@@ -47,6 +51,44 @@ describe('code graph maintenance lanes', () => {
         expect(message).not.toContain('/private');
         expect(message).not.toContain('raw SQL');
       }
+    }),
+  );
+
+  effectIt.effect('keeps the cause and retry of vector retirement failures instead of an unknown reason', () =>
+    Effect.sync(() => {
+      const observed = (cause: unknown) => {
+        const error = codeGraphVectorMaintenanceFailure(cause);
+        return {
+          code: error.code,
+          message: codeGraphMaintenanceFailureMessage('deferred', error),
+          retryable: error.retryable,
+        };
+      };
+      const lockTimeout = FileLockTimeout.make({lockPath: '/private/home/lock', message: 'Lock is held.'});
+      const deadline = CodeGraphVectorMaintenanceError.make({message: 'Deadline expired.', reason: 'deadline'});
+      const cursorRace = CodeGraphVectorMaintenanceError.make({
+        message: 'Code graph ordinary vector cursor CAS changed.',
+        reason: 'concurrent-change',
+      });
+
+      expect(observed(lockTimeout)).toMatchObject({code: 'busy', retryable: true});
+      expect(observed(deadline)).toMatchObject({code: 'transient-io', retryable: true});
+      expect(observed(deadline).message).toContain('operation=code graph vector retirement timeout');
+      expect(observed(cursorRace)).toMatchObject({code: 'busy', retryable: true});
+      expect(observed(cursorRace).message).toContain('operation=code graph vector retirement concurrent change');
+      expect(observed(cursorRace).message).toContain('retry=next-request');
+      expect(observed(CodeGraphVectorMaintenanceError.make({message: 'Threadnote home is invalid.'}))).toMatchObject({
+        code: 'unknown',
+        retryable: false,
+      });
+      expect(observed({code: 'SQLITE_BUSY'})).toMatchObject({code: 'busy', retryable: true});
+      const unclassified = observed(new Error('/private/home raw failure'));
+      expect(unclassified).toMatchObject({code: 'unknown', retryable: false});
+      expect(unclassified.message).toContain('operation=maintain code graph vector retirement');
+      expect(unclassified.message).toContain('retry=no');
+      expect(unclassified.message).not.toContain('/private');
+      expect(observed(lockTimeout).message).toContain('retry=next-request');
+      expect(observed(lockTimeout).message).not.toContain('/private');
     }),
   );
 

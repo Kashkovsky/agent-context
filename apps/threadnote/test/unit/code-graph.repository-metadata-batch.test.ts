@@ -293,15 +293,19 @@ describe('repository metadata batching', () => {
               expect(options?.timeoutMs).toBe(30_000);
             }).pipe(Effect.andThen(Effect.fail(failure))),
         });
-        expect(
-          yield* resolveRepositoryIdentityDetail('/unused').pipe(
-            Effect.provideService(CommandExecutor, failing),
-            Effect.flip,
-          ),
-        ).toMatchObject({
-          _tag: 'CodeGraphRepositoryError',
-          message: `Not a Git repository: ${failure.message}`,
-        });
+        const error = yield* resolveRepositoryIdentityDetail('/unused').pipe(
+          Effect.provideService(CommandExecutor, failing),
+          Effect.flip,
+        );
+        expect(error._tag).toBe('CodeGraphRepositoryError');
+        if (failure._tag === 'CommandTimedOut') {
+          // A timeout leaves the checkout unknown: it is retryable and never reported as a missing repository.
+          expect(error).toMatchObject({reason: 'git-timeout'});
+          expect(error.message).not.toMatch(/^Not a Git repository/u);
+        } else {
+          expect(error).toMatchObject({message: `Not a Git repository: ${failure.message}`});
+          expect(error).not.toHaveProperty('reason');
+        }
         expect(calls).toBe(1);
       }
     }).pipe(provideTestLayer(platformLayer), TestClock.withLive),

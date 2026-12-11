@@ -12,7 +12,7 @@ import {
 } from 'effect';
 import {TestClock} from 'effect/testing';
 import * as FetchHttpClient from 'effect/http/FetchHttpClient';
-import {describe, expect} from 'vitest';
+import {describe, expect, it as plainIt} from 'vitest';
 import {CodeGraphEmbeddingIndex} from '@threadnote/graph/embedding';
 import {CodeGraphIndexer} from '@threadnote/graph/indexer';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
@@ -27,7 +27,7 @@ import {makeReadDeadline} from '@threadnote/platform/read_deadline';
 import {SystemInfo} from '@threadnote/platform/system';
 import {citationPlatformLayer} from '../helpers/citation-platform.js';
 import {assembleNavigationAnswer} from '../../src/navigation/assemble.js';
-import {admitNavigationRead, readNavigationEvidence} from '../../src/navigation/read.js';
+import {admitNavigationRead, namedSeedIds, readNavigationEvidence} from '../../src/navigation/read.js';
 
 const platform = Layer.effect(
   SystemInfo,
@@ -140,6 +140,7 @@ const prepared = (files: Readonly<Record<string, string>>) =>
     ) =>
       Effect.gen(function* () {
         const deadline = yield* makeReadDeadline(30_000);
+        const baseDeadline = yield* makeReadDeadline(30_000);
         return yield* readNavigationEvidence(
           config,
           {
@@ -150,6 +151,7 @@ const prepared = (files: Readonly<Record<string, string>>) =>
             ...(followUp === undefined ? {} : {followUp}),
           },
           deadline,
+          baseDeadline,
         ).pipe(Effect.provideService(CodeGraphQueryService, query));
       });
     return {cwd, home, query, read};
@@ -201,6 +203,8 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
           // The fixture has no Git remote: the strict worker reply must not carry an undefined optional key.
           expect(taskOnly.identity).not.toHaveProperty('remoteIdentity');
           expect(taskOnly.repositoryIdentityKind).toBe('local');
+          // The lane derives the read's size-scaled deadline from the ready snapshot's symbol count.
+          expect(taskOnly.readySymbolCount).toBe(status.readySnapshot?.symbolCount);
           expect(admitNavigationRead(taskOnly)).toBe(taskOnly);
           const anchored = yield* read(task, [hub.id]);
           expect(anchored.status).toBe('ok');
@@ -265,4 +269,14 @@ effectIt.layer(dependencies)('navigation read from a prepared graph', it => {
       ),
     );
   });
+});
+
+plainIt('keeps the brief seed order for named seeds: score first, then id, and the top four', () => {
+  const node = (id: string, score: number) => ({id, score});
+  expect(namedSeedIds([node('e', 1), node('c', 3), node('b', 3), node('a', 2), node('d', 5), node('f', 0.5)])).toEqual([
+    'd',
+    'b',
+    'c',
+    'a',
+  ]);
 });

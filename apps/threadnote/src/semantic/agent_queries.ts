@@ -43,6 +43,7 @@ import {
   SemanticAgentQueryResult,
   SemanticAgentReadOperation,
   semanticAgentQueryKey,
+  semanticReadinessLimits,
 } from './agent_query_protocol.js';
 import {semanticHostSelection, semanticSetupGap} from './host_catalog.js';
 import {relativeFileBase, resolveProjectPath, resolveWorktreeRoot} from './worktree_root.js';
@@ -93,7 +94,7 @@ const endpointFailure = (cause: string, nextAction?: string) =>
     cause === 'invalid'
       ? 'Position or target is invalid for the selected source view; a given position is zero-based {line,character}'
       : cause === 'timeout'
-        ? 'Semantic query deadline expired'
+        ? CLIENT_DEADLINE_EXPIRED
         : cause === 'rejected' || cause === 'stale'
           ? 'Source view or analysis prerequisites changed; start a new query'
           : cause === 'conflict'
@@ -102,6 +103,12 @@ const endpointFailure = (cause: string, nextAction?: string) =>
   );
 
 const compiledRuntimeIdentity = semanticCompiledRuntimeIdentity;
+const CLIENT_DEADLINE_EXPIRED = `Semantic query deadline expired before a reply; if semantic_readiness for this file is not ready, start it and wait for ready, otherwise retry with a larger request.milliseconds (at most ${semanticReadinessLimits.maxQueryMilliseconds})`;
+/** The coordinator deadline ends this much before the client deadline, so its reply that names the slow stage arrives. */
+const coordinatorReplyMargin = (milliseconds: number) => Math.min(500, Math.floor(milliseconds / 10));
+const OUTSIDE_PROJECT = 'Source must remain inside the canonical project';
+const MISSING_FILE =
+  'The file does not exist on disk; semantic reads and views need a saved file inside the project. Save the new file first';
 
 /** Host-only injectable ports. Public JSON cannot supply these dependencies or their authority. */
 export interface SemanticAgentQueryHost<ContextR = never> {
@@ -183,7 +190,11 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
     ? Math.min(request.maxBytes ?? 8192, (request.budgetTokens ?? 1500) * AGENT_RESPONSE_ESTIMATED_BYTES_PER_TOKEN)
     : (request.maxBytes ?? 3200);
   const remaining = Effect.gen(function* () {
-    return Math.max(1, (request.milliseconds ?? 10000) - ((yield* Clock.currentTimeMillis) - startedAt));
+    const milliseconds = request.milliseconds ?? 10000;
+    return Math.max(
+      1,
+      milliseconds - coordinatorReplyMargin(milliseconds) - ((yield* Clock.currentTimeMillis) - startedAt),
+    );
   });
   if (operation === 'diagnostics' && request.position !== undefined)
     return fail('invalid-request', 'Diagnostics reports the attached document; omit position');
@@ -209,9 +220,10 @@ const executeSemanticAgentQueryWith = Effect.fn('semantic.agentQueryWith')(funct
   if (resolvedFile._tag === 'Failure')
     return fail('invalid-request', 'File must identify a valid local file URI or project path');
   const filePath = resolvedFile.success;
+  if (!contained(worktreePath, projectPath) || !contained(projectPath, filePath))
+    return fail('invalid-request', 'The file and project must remain inside the selected canonical worktree');
+  if (!(yield* fs.exists(filePath))) return fail('invalid-request', MISSING_FILE);
   if (
-    !contained(worktreePath, projectPath) ||
-    !contained(projectPath, filePath) ||
     filePath === projectPath ||
     (yield* fs.realPath(filePath)) !== filePath ||
     (yield* fs.stat(filePath)).type !== 'File'
@@ -541,7 +553,7 @@ export const runSemanticAgentQueryWith = <ContextR = never>(
       () => Effect.fail(LspFault.make({code: 'prerequisite'})),
     ),
     Effect.timeoutOption(Schema.is(SemanticAgentQuery)(input) ? (input.milliseconds ?? 10000) : 45000),
-    Effect.map(result => (result._tag === 'None' ? fail('timeout', 'Semantic query deadline expired') : result.value)),
+    Effect.map(result => (result._tag === 'None' ? fail('timeout', CLIENT_DEADLINE_EXPIRED) : result.value)),
     Effect.catch(error =>
       Effect.succeed(
         fail(
@@ -554,7 +566,7 @@ export const runSemanticAgentQueryWith = <ContextR = never>(
             ? semanticProfileGuidance(error)
             : Schema.is(LspFault)(error)
               ? error.code === 'timeout'
-                ? 'Semantic query deadline expired'
+                ? CLIENT_DEADLINE_EXPIRED
                 : unavailableReason(error.code)
               : 'Semantic read prerequisites are unavailable; inspect the selected host profile and source view',
         ),
@@ -625,15 +637,18 @@ export const runSemanticAgentViewWith = <ContextR = never>(
             Effect.flatMap(url => path.fromFileUrl(url)),
           )
         : path.resolve(relativeFileBase(cwd, project, parsed.project), parsed.file);
+      const inside =
+        (project === root || EffectString.startsWith(root + path.sep)(project)) &&
+        EffectString.startsWith(project + path.sep)(file);
+      if (!inside) return fail('invalid-request', OUTSIDE_PROJECT);
+      if (!(yield* fs.exists(file))) return fail('invalid-request', MISSING_FILE);
       if (
-        !(project === root || EffectString.startsWith(root + path.sep)(project)) ||
-        !EffectString.startsWith(project + path.sep)(file) ||
         EffectString.split(path.sep)(file).includes('.git') ||
         (yield* fs.realPath(project)) !== project ||
         (yield* fs.realPath(file)) !== file ||
         (yield* fs.stat(file)).type !== 'File'
       )
-        return fail('invalid-request', 'Source must remain inside the canonical project');
+        return fail('invalid-request', OUTSIDE_PROJECT);
       scope = {
         project: canonicalFileUri((yield* path.toFileUrl(project)).href),
         uri: canonicalFileUri((yield* path.toFileUrl(file)).href),

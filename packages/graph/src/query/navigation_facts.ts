@@ -6,17 +6,17 @@ import {CODE_GRAPH_NAVIGATION_FACT_VERSION, navigationProofEdgeSpan} from '../na
 import type {CodeGraphNavigationFacts, CodeGraphQueryResult, CodeGraphSpan} from '../types.js';
 
 /** The reviewed native TypeScript pack. A parser change requires renewed proof checks before admission. */
-export const NAVIGATION_PROOF_CACHE_IDENTITY = '66df646322402dfbfaefff1d0fff0bd5e0e07da6536e3e33e9c5c8a622cb5949';
+export const NAVIGATION_PROOF_CACHE_IDENTITY = 'e67d8a4b6fb5a532e69bdc0459020cec4b995253fdca589fc18896f56579b9a5';
 /** The reviewed bundled TypeScript 5.9.3 pack. Its facts have separate provenance from the native pack. */
 export const BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY =
-  'ead817bc4dd6964da4ba97c19533e5e9d6fe3a8eebfd52be6356c71ac60d88fc';
+  '5c9779ed42cfe394edb6c4d18a9989de95e5a486f5c81fdb53b03abd78be917f';
 /** The Python pack identity that carries open-write proofs; any Python pack policy change must update it. */
 export const PYTHON_NAVIGATION_PROOF_CACHE_IDENTITY =
-  '51bfc8ef085abe472dd6b4422c4f20fb43bd1d6e6df55eadbe4db129fd17794c';
+  'efd93c0047f27ed8e1793fcb9f9310489403332946b9f3d14fe29c570b99a045';
 /** The Go, Rust and Java pack identities that carry qualified standard-library write proofs. */
-export const GO_NAVIGATION_PROOF_CACHE_IDENTITY = 'ff9841e6fd704248713320af4046f0104675d46f2acf776b87d737baaffc51f8';
-export const RUST_NAVIGATION_PROOF_CACHE_IDENTITY = '78c9ef8c941f3b3721f7dffc571e9556ac6252d31830b3ee9ed30743065e73bf';
-export const JAVA_NAVIGATION_PROOF_CACHE_IDENTITY = 'fcb9253f0e86aaf915a256ea2741684723f223a080942aab1c7b65a6cc45db92';
+export const GO_NAVIGATION_PROOF_CACHE_IDENTITY = '6b079146899fdfaf9f8469acf5389dcbd72f4f21a5eeb630448a96afe1b6b171';
+export const RUST_NAVIGATION_PROOF_CACHE_IDENTITY = 'af4b750ecc2a56d7d686cfa83a04e84cb4e85e9691c484920a40f0b20028226d';
+export const JAVA_NAVIGATION_PROOF_CACHE_IDENTITY = '6be6bc60f85671645fb5023323f95b6be7115add1f51dad97eb0b3093a2ad2eb';
 /**
  * The extractor pack that owns proofs for a path; other files have no navigation proof capability.
  * These extensions mirror the TypeScript, Python, Go, Rust and Java pack matchers.

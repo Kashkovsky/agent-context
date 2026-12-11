@@ -13,9 +13,9 @@ import {makeSemanticCommand} from './semantic_cli.js';
 import {makeSetupCommand, setupCommandMetadata} from './setup_cli.js';
 import {guidanceCommandMetadata, makeGuidanceCommand} from './guidance_cli.js';
 import {makeDevelopmentInstallRepairCommand} from './development_install_cli.js';
-import {makeRepairCommand} from './repair_cli.js';
+import {makeRepairCommand, reportRecallCatchingUp} from './repair_cli.js';
 import {runCursorHook} from '../cursor/hook_runner.js';
-import {Console, Effect, Option, Schema} from 'effect';
+import {Console, Effect, Schema} from 'effect';
 import {Argument, CliError, Command, Flag} from 'effect/cli';
 import {THREADNOTE_MCP_NAME} from '../constants.js';
 import {makeComposerAttachFlags} from './composer/attach_flags.js';
@@ -58,7 +58,7 @@ import {
   parseMemoryStatus,
   runRead,
   runRecall,
-  runRemember,
+  runRememberFromCli,
 } from '../memory/index.js';
 import {runRecallFeedback} from '../recall/feedback_commands.js';
 import {makeCloseoutCommand} from './closeout_cli.js';
@@ -187,6 +187,7 @@ import {
 import {
   argument,
   boolean,
+  callerCwdFlag,
   defaultChoice,
   defaultString,
   describeFlag,
@@ -195,11 +196,14 @@ import {
   optional,
   optionalArgument,
   optionalChoice,
+  optionalPath,
   optionalString,
   repeatedString,
   requiredChoice,
   requiredString,
   withValueAlias,
+  optionalPositional,
+  resolvePositionalOrFlag,
 } from './cli/flags.js';
 import {
   codeGraphCliBounds as graphBounds,
@@ -390,7 +394,9 @@ const postUpdate = Command.make(
 
 const developmentInstallRepair = makeDevelopmentInstallRepairCommand(options =>
   withRuntimeEffect(config =>
-    runDevelopmentInstallMaintenance(config, options.expectedVersion, options.activateIntegrations),
+    runDevelopmentInstallMaintenance(config, options.expectedVersion, options.activateIntegrations).pipe(
+      Effect.flatMap(recall => (recall === 'catching-up' ? reportRecallCatchingUp : Effect.void)),
+    ),
   ),
 );
 
@@ -757,19 +763,12 @@ const graphImpact = Command.make(
     nodeLimit: graphBounds.nodeLimit,
     project: graphBounds.project,
     query: optionalString('query', 'Local selector, or cgr_ / repository:cgp_ endpoint with --workset'),
-    target: Argument.String('target').pipe(
-      Argument.withDescription('Same as --query: a symbol, path or selector to trace'),
-      Argument.optional,
-    ),
+    target: optionalPositional('target', 'Same as --query: a symbol, path or selector to trace'),
     workset: optionalString('workset', 'Trace reverse impact across a prepared workset generation'),
   },
-  ({target, ...options}) => {
-    // `graph impact <symbol>` reads like the other graph commands; --query stays the explicit form.
-    const query = options.query ?? Option.getOrUndefined(target);
-    return withRuntimeEffect(config =>
-      runCodeGraphImpact(config, {...options, ...(query === undefined ? {} : {query})}),
-    );
-  },
+  // `graph impact <symbol>` reads like the other graph commands; --query stays the explicit form.
+  ({target, ...options}) =>
+    withRuntimeEffect(config => runCodeGraphImpact(config, {...options, query: options.query ?? target})),
 ).pipe(Command.withDescription('Trace reverse impact from a symbol, path, or Git diff'));
 
 const graphTopology = Command.make(
@@ -1239,6 +1238,7 @@ const codexResumeHook = hooksCli.makeCodexResumeHookCommand(options =>
 const remember = Command.make(
   'remember',
   {
+    callerCwd: callerCwdFlag('Workspace for citations, component scope and the handoff project default'),
     codeRefs: repeatedString(
       'code-ref',
       'Graph-indexed repository-relative path, cgs_ symbol, or cgr_ qualified ref to cite; repeat for multiple',
@@ -1260,7 +1260,7 @@ const remember = Command.make(
       'Memory lifecycle kind',
       'durable',
     ),
-    project: optionalString('project', 'Project/repo/topic namespace for lifecycle-aware storage'),
+    project: optionalString('project', 'Project namespace; default for --kind handoff: the caller repository name'),
     regenerateKeywords: boolean(
       'regenerate-keywords',
       'Discard preserved keywords and regenerate them; personal memories only',
@@ -1275,7 +1275,7 @@ const remember = Command.make(
       'replace-uri',
       'string',
     ),
-    sourceAgentClient: defaultString('source-agent-client', 'Originating agent client name', 'codex'),
+    sourceAgentClient: defaultString('source-agent-client', 'Originating agent client name', 'cli'),
     status: defaultChoice(
       'status',
       ['active', 'archived', 'expired', 'superseded'],
@@ -1284,11 +1284,23 @@ const remember = Command.make(
     ),
     stdin: boolean('stdin', 'Read memory text from stdin'),
     text: optionalString('text', 'Memory text to store'),
+    textArgument: optionalPositional('text', 'Same as --text: memory text to store'),
     topic: optionalString('topic', 'Stable topic name for an active project/topic memory'),
   },
-  ({keyword, ...rest}) =>
-    withMutationRuntimeEffect(config =>
-      runRemember(config, {...rest, ...(keyword.length > 0 ? {keywords: [...keyword]} : {})}),
+  ({keyword, textArgument, ...rest}) =>
+    resolvePositionalOrFlag({
+      conflicts: rest.text !== undefined || rest.stdin,
+      flagNames: ['--text', '--stdin'],
+      flagValue: rest.text,
+      operation: 'remember',
+      positional: textArgument,
+      positionalName: 'memory text',
+    }).pipe(
+      Effect.flatMap(text =>
+        withMutationRuntimeEffect(config =>
+          runRememberFromCli(config, {...rest, text, ...(keyword.length > 0 ? {keywords: [...keyword]} : {})}),
+        ),
+      ),
     ),
 ).pipe(Command.withDescription('Store a durable engineering memory in the native Threadnote store'));
 
@@ -1359,11 +1371,7 @@ const enrichMemories = Command.make(
 const recall = Command.make(
   'recall',
   {
-    callerCwd: withValueAlias(
-      optionalString('caller-cwd', 'Absolute caller workspace path for current repo/branch resolution'),
-      'cwd',
-      'string',
-    ),
+    callerCwd: callerCwdFlag('Caller workspace path for current repo/branch resolution'),
     dryRun: boolean('dry-run', 'Print the native query without searching'),
     includeArchived: boolean('include-archived', 'Include archived memories in recall results'),
     inferScope: negatedBoolean('infer-scope', 'Disable implicit project, repository, URI and workset scope selection'),
@@ -1382,6 +1390,7 @@ const recall = Command.make(
       'Exact project plus projectless guidance; default all configured projects in caller checkout',
     ),
     query: optionalString('query', 'Search query; optional when --memory-ref supplies an explicit navigation seed'),
+    queryArgument: optionalPositional('query', 'Same as --query: search query'),
     relationTypes: repeatedString(
       'relation-type',
       'Filter one-hop expansion by relation type; repeat for multiple types',
@@ -1394,7 +1403,15 @@ const recall = Command.make(
     uri: optionalString('uri', 'Restrict search to a threadnote:// URI'),
     workset: optionalString('workset', 'Recall across a named seed-manifest workset'),
   },
-  options => withMutationRuntimeEffect(config => runRecall(config, options)),
+  ({queryArgument, ...options}) =>
+    resolvePositionalOrFlag({
+      conflicts: options.query !== undefined,
+      flagNames: ['--query'],
+      flagValue: options.query,
+      operation: 'recall',
+      positional: queryArgument,
+      positionalName: 'recall query',
+    }).pipe(Effect.flatMap(query => withMutationRuntimeEffect(config => runRecall(config, {...options, query})))),
 ).pipe(Command.withDescription('Search shared Threadnote context'));
 
 const recallFeedback = makeRecallFeedbackCommand(options =>
@@ -1485,7 +1502,7 @@ const handoff = Command.make(
       'require-current-code-refs',
       'Fail before writing unless every code reference has exact-current graph evidence',
     ),
-    sourceAgentClient: defaultString('source-agent-client', 'Originating agent client name', 'codex'),
+    sourceAgentClient: defaultString('source-agent-client', 'Originating agent client name', 'cli'),
     task: optionalString('task', 'Current task summary'),
     tests: optionalString('tests', 'Tests or checks run'),
     timestamped: boolean('timestamped', 'Store a historical timestamped handoff'),
@@ -1564,7 +1581,7 @@ const cursorCloudBootstrap = Command.make(
   'bootstrap',
   {
     ...cursorCloudIdentityFlags,
-    cwd: optionalString('cwd', 'Absolute checkout path prepared for local graph inspection'),
+    cwd: optionalPath('cwd', 'Checkout path prepared for local graph inspection'),
     dryRun: boolean('dry-run', 'Preview configuration without changing or synchronizing the share'),
     noDevSkills: boolean('no-dev-skills', 'Persist disabled development workflow enrollment'),
     endpoint: optionalString('endpoint', 'Managed remote Streamable HTTP MCP endpoint'),

@@ -895,7 +895,10 @@ describe('recall MCP response projection', () => {
     expect(projected.structuredContent.output).toMatchObject({
       explain: true,
       explainDetails: 'omitted-response-budget',
+      explainRetryNodeLimit: 1,
     });
+    // The agent text names the nodeLimit at which ranking details fit the same budget.
+    expect(projected.text).toContain('Retry recall_context with nodeLimit=1 and explain=true to include them.');
     expect(projected.structuredContent).not.toHaveProperty('queryExpansions');
     expect(projected.structuredContent.confidence).toMatchObject({
       basis: 'explicit-memory-connection',

@@ -25,6 +25,7 @@ import type {
 import {
   CodeGraphStoreBusyError,
   type CodeGraphInventoryFile,
+  type CodeGraphSnapshot,
   type CodeGraphStatus,
   type CodeGraphStoreFailure,
   type CodeGraphSymbol,
@@ -624,6 +625,8 @@ function citationFixture(
     readonly stale?: boolean;
     readonly statusFor?: (cwd: string, observeWorktree: boolean | undefined) => CodeGraphStatus;
     readonly withoutReadySnapshot?: boolean;
+    readonly snapshotAtCommit?: CodeGraphSnapshot;
+    readonly snapshotCommit?: string;
   } = {},
 ) {
   const file: CodeGraphInventoryFile = {
@@ -676,7 +679,7 @@ function citationFixture(
       ? {}
       : {
           readySnapshot: {
-            commit: COMMIT,
+            commit: statusOptions.snapshotCommit ?? COMMIT,
             completedAt: '2026-08-26T00:00:00.000Z',
             dirty: false,
             edgeCount: 0,
@@ -749,6 +752,8 @@ function citationFixture(
         ? Effect.sync(() => evidence(request))
         : Effect.fail(statusOptions.evidenceFailure),
     releaseSnapshotLease: () => Effect.sync(() => void ++released),
+    readySnapshotForCommit: () => Effect.succeed(statusOptions.snapshotAtCommit),
+    recentReadySnapshotsForRepository: () => Effect.succeed([]),
   } satisfies Partial<CodeGraphStoreShape>;
   const readStatus: Parameters<typeof CodeGraphQueryService.of>[0]['status'] = (_home, cwd, options) =>
     Effect.sync(() => statusOptions.statusFor?.(cwd, options?.observeWorktree) ?? status);
@@ -884,6 +889,117 @@ describe('stale-tolerant citation capture', () => {
       expect(result).toMatchObject({
         _tag: 'Failure',
         failure: {recovery: {code: 'exact-current-evidence-unavailable', indexingStarted: false}},
+      });
+    }).pipe(provideTestLayer(StandaloneBrokerLayer)),
+  );
+});
+
+describe('delivered-commit citation capture', () => {
+  const git = (root: string, args: readonly string[]) =>
+    Effect.sync(() => {
+      const result = Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], {
+        cwd: root,
+      });
+      if (result.exitCode !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr.toString()}`);
+      return EffectString.trim(result.stdout.toString());
+    });
+  // The delivered commit holds `delivered`; the snapshot indexed SOURCE at a later commit (or, when `unrelated`, at a
+  // commit that does not contain the delivery); the worktree then moved on.
+  const capture = (delivered: string, unrelated = false) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-delivered-cite-'});
+      yield* fs.makeDirectory(path.join(root, 'src'), {recursive: true});
+      yield* fs.writeFileString(path.join(root, 'src', 'value.ts'), delivered);
+      yield* git(root, ['init', '-q']);
+      yield* git(root, ['add', '.']);
+      yield* git(root, ['commit', '-q', '-m', 'delivered']);
+      const deliveredCommit = yield* git(root, ['rev-parse', 'HEAD']);
+      if (unrelated) yield* git(root, ['checkout', '-q', '--orphan', 'unrelated']);
+      yield* fs.writeFileString(path.join(root, 'other.ts'), 'export {};\n');
+      yield* git(root, ['add', '.']);
+      yield* git(root, ['commit', '-q', '-m', 'later']);
+      const snapshotCommit = yield* git(root, ['rev-parse', 'HEAD']);
+      yield* fs.writeFileString(path.join(root, 'src', 'value.ts'), '// the worktree moved on\n');
+      const fixture = citationFixture(root, {freshness: 'stale', stale: true, snapshotCommit});
+      return yield* captureMemoryCodeCitations(CONFIG, {
+        callerCwd: root,
+        refs: ['src/value.ts'],
+        deliveredCommit,
+      }).pipe(provideTestLayer(fixture.layer), Effect.result);
+    });
+
+  effectIt.effect('cites a delivered file from a snapshot with the same content at another commit', () =>
+    Effect.gen(function* () {
+      const result = yield* capture(SOURCE);
+      expect(result).toMatchObject({
+        _tag: 'Success',
+        success: [{path: 'src/value.ts', fileContentHash: {value: SOURCE_HASH}}],
+      });
+    }).pipe(provideTestLayer(StandaloneBrokerLayer)),
+  );
+
+  effectIt.effect('refuses a snapshot whose commit does not contain the delivered commit', () =>
+    Effect.gen(function* () {
+      expect(yield* capture(SOURCE, true)).toMatchObject({
+        _tag: 'Failure',
+        failure: {recovery: {code: 'exact-current-evidence-unavailable'}},
+      });
+    }).pipe(provideTestLayer(StandaloneBrokerLayer)),
+  );
+
+  effectIt.effect('refuses when no snapshot has the delivered content', () =>
+    Effect.gen(function* () {
+      expect(yield* capture(SOURCE + '// changed in the delivery\n')).toMatchObject({
+        _tag: 'Failure',
+        failure: {recovery: {code: 'exact-current-evidence-unavailable', indexingStarted: false}},
+      });
+    }).pipe(provideTestLayer(StandaloneBrokerLayer)),
+  );
+
+  // The delivered PR head stays on its branch; main holds a squash merge of it and a later commit that a main
+  // snapshot indexed. Only the merge commit links that snapshot to the delivery.
+  const captureSquashed = (withMergeCommit: boolean) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-squash-cite-'});
+      yield* fs.writeFileString(path.join(root, 'other.ts'), 'export {};\n');
+      yield* git(root, ['init', '-q', '-b', 'main']);
+      yield* git(root, ['add', '.']);
+      yield* git(root, ['commit', '-q', '-m', 'base']);
+      yield* git(root, ['checkout', '-q', '-b', 'feature']);
+      yield* fs.makeDirectory(path.join(root, 'src'), {recursive: true});
+      yield* fs.writeFileString(path.join(root, 'src', 'value.ts'), SOURCE);
+      yield* git(root, ['add', '.']);
+      yield* git(root, ['commit', '-q', '-m', 'delivered']);
+      const deliveredCommit = yield* git(root, ['rev-parse', 'HEAD']);
+      yield* git(root, ['checkout', '-q', 'main']);
+      yield* git(root, ['merge', '-q', '--squash', 'feature']);
+      yield* git(root, ['commit', '-q', '-m', 'squash']);
+      const mergeCommit = yield* git(root, ['rev-parse', 'HEAD']);
+      yield* fs.writeFileString(path.join(root, 'other.ts'), 'export const later = 1;\n');
+      yield* git(root, ['commit', '-q', '-am', 'later']);
+      const snapshotCommit = yield* git(root, ['rev-parse', 'HEAD']);
+      const fixture = citationFixture(root, {freshness: 'stale', stale: true, snapshotCommit});
+      return yield* captureMemoryCodeCitations(CONFIG, {
+        callerCwd: root,
+        refs: ['src/value.ts'],
+        deliveredCommit,
+        ...(withMergeCommit ? {deliveredMergeCommit: mergeCommit} : {}),
+      }).pipe(provideTestLayer(fixture.layer), Effect.result);
+    });
+
+  effectIt.effect('cites a squash-merged delivery from a main snapshot that contains its merge commit', () =>
+    Effect.gen(function* () {
+      expect(yield* captureSquashed(true)).toMatchObject({
+        _tag: 'Success',
+        success: [{path: 'src/value.ts', fileContentHash: {value: SOURCE_HASH}}],
+      });
+      expect(yield* captureSquashed(false)).toMatchObject({
+        _tag: 'Failure',
+        failure: {recovery: {code: 'exact-current-evidence-unavailable'}},
       });
     }).pipe(provideTestLayer(StandaloneBrokerLayer)),
   );

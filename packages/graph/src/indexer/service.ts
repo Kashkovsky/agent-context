@@ -50,6 +50,7 @@ import {
   writerSessionOptions,
 } from './build.js';
 import {withSharedCodeGraphRequestGate} from './request/gate.js';
+import {codeGraphSessionAdmissionWaitOptions, withCodeGraphSessionAdmissionWait} from './session_admission.js';
 import {completedConcurrentSnapshot, codeGraphSnapshotExtractorSetCurrent} from './concurrent_snapshot.js';
 import {assessIncrementalOverlay, assessIncrementalOverlayCompatibility} from './incremental.js';
 import {attemptSparseReusableOverlay} from './sparse.js';
@@ -648,8 +649,8 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                 if (yield* codeGraphMaintenanceIntentActive(options.threadnoteHome)) {
                   return yield* RepositoryMaintenanceInterrupted.make({});
                 }
-                const build = store
-                  .withSession(
+                const build = withCodeGraphSessionAdmissionWait(
+                  store.withSession(
                     layout.databasePath,
                     Effect.gen(function* () {
                       const startedAt = yield* Clock.currentTimeMillis;
@@ -1492,60 +1493,57 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                       () => reporter.progress(lastActiveProgress),
                       buildResources.resources,
                     ),
-                  )
-                  .pipe(
-                    Effect.onInterrupt(() =>
-                      reporter.fail(CodeGraphIndexOperationError.make({message: CODE_GRAPH_INTERRUPTED_BUILD_SUMMARY})),
-                    ),
-                    Effect.tap(summary =>
-                      withCodeGraphIndexTiming(
-                        options.onTiming,
-                        'admission',
-                        Effect.gen(function* () {
-                          if ((yield* observeCodeGraphAdmissionEnvironment(initialIdentity)) !== admissionEnvironment) {
-                            return yield* WorktreeChangedDuringIndex.make({});
-                          }
-                          yield* recordCodeGraphSnapshotAdmission(
-                            layout,
-                            summary.snapshot,
-                            admissionEnvironment,
-                            languagePacks,
-                            ensureVectors,
-                            scopeEvidence === undefined
-                              ? undefined
-                              : {scope: codeGraphScopeAdmissionEvidence(scopeEvidence)},
+                  ),
+                  codeGraphSessionAdmissionWaitOptions(fs, layout, options.onProgress),
+                ).pipe(
+                  Effect.onInterrupt(() =>
+                    reporter.fail(CodeGraphIndexOperationError.make({message: CODE_GRAPH_INTERRUPTED_BUILD_SUMMARY})),
+                  ),
+                  Effect.tap(summary =>
+                    withCodeGraphIndexTiming(
+                      options.onTiming,
+                      'admission',
+                      Effect.gen(function* () {
+                        if ((yield* observeCodeGraphAdmissionEnvironment(initialIdentity)) !== admissionEnvironment) {
+                          return yield* WorktreeChangedDuringIndex.make({});
+                        }
+                        yield* recordCodeGraphSnapshotAdmission(
+                          layout,
+                          summary.snapshot,
+                          admissionEnvironment,
+                          languagePacks,
+                          ensureVectors,
+                          scopeEvidence === undefined
+                            ? undefined
+                            : {scope: codeGraphScopeAdmissionEvidence(scopeEvidence)},
+                        );
+                        if (scopeEvidence !== undefined) {
+                          yield* store.recordScopeApplicability(
+                            layout.databasePath,
+                            summary.snapshot.id,
+                            scopeEvidence,
+                            scope,
                           );
-                          if (scopeEvidence !== undefined) {
-                            yield* store.recordScopeApplicability(
-                              layout.databasePath,
-                              summary.snapshot.id,
-                              scopeEvidence,
-                              scope,
-                            );
-                          }
-                        }),
-                      ),
+                        }
+                      }),
                     ),
-                    Effect.map(summary =>
-                      withCodeGraphDeferredCompletionReporter(
-                        summary,
-                        completed =>
-                          withCodeGraphIndexTiming(
-                            options.onTiming,
-                            'reporter-completion',
-                            reporter.complete(completed),
-                          ),
-                        reporter.heartbeat,
-                        cause =>
-                          reporter.fail(
-                            Cause.hasInterruptsOnly(cause)
-                              ? CodeGraphIndexOperationError.make({message: CODE_GRAPH_INTERRUPTED_BUILD_SUMMARY})
-                              : Cause.squash(cause),
-                          ),
-                      ),
+                  ),
+                  Effect.map(summary =>
+                    withCodeGraphDeferredCompletionReporter(
+                      summary,
+                      completed =>
+                        withCodeGraphIndexTiming(options.onTiming, 'reporter-completion', reporter.complete(completed)),
+                      reporter.heartbeat,
+                      cause =>
+                        reporter.fail(
+                          Cause.hasInterruptsOnly(cause)
+                            ? CodeGraphIndexOperationError.make({message: CODE_GRAPH_INTERRUPTED_BUILD_SUMMARY})
+                            : Cause.squash(cause),
+                        ),
                     ),
-                    Effect.tapError(cause => reporter.fail(cause)),
-                  );
+                  ),
+                  Effect.tapError(cause => reporter.fail(cause)),
+                );
                 return yield* build;
               }),
               {
@@ -1782,8 +1780,8 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                 if (yield* codeGraphMaintenanceIntentActive(options.threadnoteHome)) {
                   return yield* RepositoryMaintenanceInterrupted.make({});
                 }
-                return yield* store
-                  .withSession(
+                return yield* withCodeGraphSessionAdmissionWait(
+                  store.withSession(
                     layout.databasePath,
                     Effect.gen(function* () {
                       const {identity: currentIdentity} = yield* resolveAndRecordCodeGraphLocalAssociation(
@@ -1887,14 +1885,15 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                       () => reporter.progress(lastActiveProgress),
                       buildResources.resources,
                     ),
-                  )
-                  .pipe(
-                    Effect.onInterrupt(() =>
-                      reporter.fail(CodeGraphIndexOperationError.make({message: CODE_GRAPH_INTERRUPTED_BUILD_SUMMARY})),
-                    ),
-                    Effect.tap(result => reporter.completeSnapshot(result.lease.snapshot)),
-                    Effect.tapError(cause => reporter.fail(cause)),
-                  );
+                  ),
+                  codeGraphSessionAdmissionWaitOptions(fs, layout, options.onProgress),
+                ).pipe(
+                  Effect.onInterrupt(() =>
+                    reporter.fail(CodeGraphIndexOperationError.make({message: CODE_GRAPH_INTERRUPTED_BUILD_SUMMARY})),
+                  ),
+                  Effect.tap(result => reporter.completeSnapshot(result.lease.snapshot)),
+                  Effect.tapError(cause => reporter.fail(cause)),
+                );
               }),
               {
                 onAcquired: () => reporter.markWorktreeLockHeld(true),

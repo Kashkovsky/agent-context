@@ -2,6 +2,7 @@ import {Option} from 'effect';
 import type {Node} from 'web-tree-sitter';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {
+  declarationModifierText,
   extractTreeSitterFacts,
   TREE_SITTER_EXTRACTOR_POLICY_VERSION,
   type TreeSitterLanguageDefinition,
@@ -47,7 +48,7 @@ const REFERENCES = `
 const definition: TreeSitterLanguageDefinition = {
   asset: JAVA_GRAMMAR,
   declarationQuery: DECLARATIONS,
-  exported: node => !/\bprivate\b/.test(header(node)),
+  exported: node => !/\bprivate\b/.test(declarationModifierText(node)),
   id: 'java',
   importFromNode: node => parseJvmImport(node.text),
   lookupKeysForSymbol: jvmSymbolLookupKeys,
@@ -70,7 +71,7 @@ const definition: TreeSitterLanguageDefinition = {
 };
 
 const extractorVersion = sha256HexSync(
-  `tree-sitter-java-v4-package-name-leaves\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${JAVA_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
+  `tree-sitter-java-v5-modifier-visibility\n${TREE_SITTER_EXTRACTOR_POLICY_VERSION}\n${JAVA_GRAMMAR.sha256}\n${DECLARATIONS}\n${METADATA}\n${REFERENCES}`,
 );
 
 export const codeGraphLanguagePack: CodeGraphLanguagePack = {
@@ -101,9 +102,4 @@ function importTarget(value: string): string {
 function supertypeTarget(node: Node): string {
   const erased = node.type === 'generic_type' ? (node.namedChildren[0]?.text ?? node.text) : node.text;
   return Effect.pipe(erased, EffectString.replace(/\s+/g, ''));
-}
-
-function header(node: Node): string {
-  // oxlint-disable-next-line effecttsgo/prefer-effect-string -- The native split limit truncates results; Effect String split has no limit parameter.
-  return node.text.split(/[{\n]/, 1)[0] ?? '';
 }

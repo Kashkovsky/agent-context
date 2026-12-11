@@ -79,7 +79,12 @@ describe('deferred code-anchor state model', () => {
         const observations = new Map([
           [
             intent.callerCwd,
-            {state: 'present' as const, repositoryId: intent.repositoryId, worktreeId: intent.worktreeId},
+            {
+              state: 'present' as const,
+              repoRoot: '/repo',
+              repositoryId: intent.repositoryId,
+              worktreeId: intent.worktreeId,
+            },
           ],
         ]);
         expect(
@@ -256,7 +261,12 @@ describe('deferred code-anchor state model', () => {
           string,
           | {readonly state: 'missing'}
           | {readonly state: 'unobserved'}
-          | {readonly state: 'present'; readonly repositoryId: string; readonly worktreeId: string}
+          | {
+              readonly state: 'present';
+              readonly repoRoot: string;
+              readonly repositoryId: string;
+              readonly worktreeId: string;
+            }
         >();
         for (const [index, item] of input.intents.entries()) {
           const intent = intents[index];
@@ -270,15 +280,17 @@ describe('deferred code-anchor state model', () => {
             item.identity === 'mismatch'
               ? {
                   state: 'present',
+                  repoRoot: '/repo',
                   repositoryId: intent.repositoryId,
                   worktreeId: Effect2.pipe('9', EffectString.repeat(64)),
                 }
-              : {state: 'present', repositoryId: intent.repositoryId, worktreeId: intent.worktreeId},
+              : {state: 'present', repoRoot: '/repo', repositoryId: intent.repositoryId, worktreeId: intent.worktreeId},
           );
         }
         if (input.siblingPresent) {
           identityByCwd.set('/repo-sibling', {
             state: 'present',
+            repoRoot: '/repo',
             repositoryId: Effect2.pipe('1', EffectString.repeat(64)),
             worktreeId: Effect2.pipe('5', EffectString.repeat(64)),
           });
@@ -366,6 +378,7 @@ describe('deferred code-anchor state model', () => {
             '/repo',
             {
               state: 'present' as const,
+              repoRoot: '/repo',
               repositoryId: Effect2.pipe('1', EffectString.repeat(64)),
               worktreeId: Effect2.pipe('2', EffectString.repeat(64)),
             },
@@ -394,6 +407,7 @@ describe('deferred code-anchor state model', () => {
           '/repo',
           {
             state: 'present' as const,
+            repoRoot: '/repo',
             repositoryId: Effect2.pipe('1', EffectString.repeat(64)),
             worktreeId: Effect2.pipe('2', EffectString.repeat(64)),
           },

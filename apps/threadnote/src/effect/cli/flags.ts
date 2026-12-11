@@ -1,5 +1,9 @@
-import {Option} from 'effect';
+import {Array as EffectArray, Effect, Option, Path} from 'effect';
 import {Argument, Flag} from 'effect/cli';
+import * as EffectString from 'effect/String';
+import {expandPath} from '@threadnote/platform/paths';
+import {SystemInfo} from '@threadnote/platform/system';
+import {applicationError, type ApplicationError} from '@threadnote/platform/errors';
 import {decodeCliStringFlagValue, registerCliBooleanFlag, registerCliValueFlag} from './invocation.js';
 
 export const describeFlag = <A>(flag: Flag.Flag<A>, description: string): Flag.Flag<A> =>
@@ -26,8 +30,60 @@ export const optional = <A>(flag: Flag.Flag<A>): Flag.Flag<A | undefined> =>
 export const optionalString = (name: string, description: string): Flag.Flag<string | undefined> =>
   optional(describeFlag(stringFlag(name), description));
 
+export const optionalPositional = (name: string, description: string): Argument.Argument<string | undefined> =>
+  Argument.String(name).pipe(
+    Argument.withDescription(description),
+    Argument.optional,
+    Argument.map(Option.getOrUndefined),
+  );
+
+/** Resolves a positional that duplicates a flag; supplying both fails with a usage error naming both forms. */
+export const resolvePositionalOrFlag = (options: {
+  readonly conflicts: boolean;
+  readonly flagNames: readonly string[];
+  readonly flagValue: string | undefined;
+  readonly operation: string;
+  readonly positional: string | undefined;
+  readonly positionalName: string;
+}): Effect.Effect<string | undefined, ApplicationError> =>
+  options.positional !== undefined && options.conflicts
+    ? Effect.fail(
+        applicationError(
+          options.operation,
+          new Error(
+            `Give the ${options.positionalName} either as an argument or with ${EffectArray.join(options.flagNames, ' or ')}, not both.`,
+          ),
+        ),
+      )
+    : Effect.succeed(options.positional ?? options.flagValue);
+
+export const callerCwdFlag = (description: string): Flag.Flag<string | undefined> =>
+  withValueAlias(optionalPath('caller-cwd', description), 'cwd', 'string');
+
 export const requiredString = (name: string, description: string): Flag.Flag<string> =>
   describeFlag(stringFlag(name), description);
+
+// A relative or `~` path resolves like the rest of the CLI: against the caller directory that the launcher exports, or
+// the process directory. A blank value stays blank so that the command can apply its own default.
+const resolvedPath = (flag: Flag.Flag<string>): Flag.Flag<string> =>
+  flag.pipe(
+    Flag.mapEffect(value =>
+      Effect.gen(function* () {
+        const trimmed = EffectString.trim(value);
+        if (EffectString.isEmpty(trimmed)) return value;
+        const system = yield* Effect.serviceOption(SystemInfo);
+        return Option.isSome(system)
+          ? yield* expandPath(trimmed).pipe(Effect.provideService(SystemInfo, system.value))
+          : (yield* Path.Path).resolve(trimmed);
+      }),
+    ),
+  );
+
+export const optionalPath = (name: string, description: string): Flag.Flag<string | undefined> =>
+  optional(describeFlag(resolvedPath(stringFlag(name)), description));
+
+export const requiredPath = (name: string, description: string): Flag.Flag<string> =>
+  describeFlag(resolvedPath(stringFlag(name)), description);
 
 export const defaultString = (name: string, description: string, value: string): Flag.Flag<string> =>
   describeFlag(stringFlag(name), description).pipe(Flag.withDefault(value));

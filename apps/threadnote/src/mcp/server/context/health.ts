@@ -20,6 +20,8 @@ import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {errorMessage} from '@threadnote/platform/errors';
 import {argumentError, mcpErrorResult, requiredText} from '../common.js';
 
+const responseFormat = McpInput.literals(['agent', 'dual'], 'Default agent; dual adds structured content.');
+
 export function registerContextHealthTool(server: EffectMcpServerAdapter, config: RuntimeConfig): void {
   server.registerTool(
     'context_health',
@@ -36,10 +38,11 @@ export function registerContextHealthTool(server: EffectMcpServerAdapter, config
         ),
         kind: McpInput.literals(CONTEXT_HEALTH_MEMORY_KINDS, 'Optional exact memory kind'),
         project: McpInput.string('Required project/repo namespace'),
+        responseFormat,
         topic: McpInput.string('Optional exact memory topic; may be combined with kind'),
       },
     },
-    ({after, callerCwd, findingCategory, kind, project, topic}) => {
+    ({after, callerCwd, findingCategory, kind, project, responseFormat: format, topic}) => {
       const checkedProject = requiredText(project, 'context_health', 'project', {
         callerCwd: '/workspace/project',
         project: 'threadnote',
@@ -69,7 +72,7 @@ export function registerContextHealthTool(server: EffectMcpServerAdapter, config
         });
         return {
           content: [{type: 'text' as const, text: renderContextHealth(report, selector)}],
-          structuredContent: report,
+          ...(format === 'dual' ? {structuredContent: report} : {}),
         };
       }).pipe(Effect.catch(error => Effect.succeed(mcpErrorResult(error))));
     },
@@ -84,12 +87,13 @@ export function registerContextHealthTool(server: EffectMcpServerAdapter, config
       inputSchema: {
         callerCwd: McpInput.string('Required absolute repository or worktree path for personal citation evidence'),
         project: McpInput.string('Required project/repo namespace'),
+        responseFormat,
         team: McpInput.stringOrStrings('Configured Git team snapshot(s); omit for every configured team', {
           maximumItems: 32,
         }),
       },
     },
-    ({callerCwd, project, team}) => {
+    ({callerCwd, project, responseFormat: format, team}) => {
       const checkedProject = requiredText(project, 'context_health_aggregate', 'project', {
         callerCwd: '/workspace/project',
         project: 'threadnote',
@@ -112,7 +116,7 @@ export function registerContextHealthTool(server: EffectMcpServerAdapter, config
         });
         return {
           content: [{type: 'text' as const, text: renderContextHealthAggregate(aggregate)}],
-          structuredContent: aggregate,
+          ...(format === 'dual' ? {structuredContent: aggregate} : {}),
         };
       }).pipe(Effect.catch(error => Effect.succeed(mcpErrorResult(error))));
     },

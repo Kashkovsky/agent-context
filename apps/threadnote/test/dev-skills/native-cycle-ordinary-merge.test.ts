@@ -588,12 +588,14 @@ describe('ordinary merge native qualification', () => {
         expect(patch).toContain('"current"');
         for (const path of [...f.inherited, ...f.two]) expect(patch).not.toContain(`b/${path}`);
         expect(
-          (yield* f.mutate('validate-review', {
-            snapshotId: snapshot.snapshotId,
-            attemptId: 'incremental-refused',
-            report: report(snapshot, 'incremental'),
-          })).status,
-        ).toBe('error');
+          yield* f
+            .mutate('validate-review', {
+              snapshotId: snapshot.snapshotId,
+              attemptId: 'incremental-refused',
+              report: report(snapshot, 'incremental'),
+            })
+            .pipe(Effect.result),
+        ).toMatchObject({failure: {code: 'review-input-invalid'}});
         expect(
           (yield* f.mutate('validate-review', {
             snapshotId: snapshot.snapshotId,
@@ -1147,12 +1149,14 @@ describe('same-label rewritten-base native qualification', () => {
         yield* f.mutate('snapshot', f.fields);
         expect(yield* f.fs.readFileString(f.statePath())).toBe(beforeRetry);
         expect(
-          (yield* f.mutate('validate-review', {
-            snapshotId: snapshot.snapshotId,
-            attemptId: 'incremental',
-            report: report(snapshot, 'incremental'),
-          })).status,
-        ).toBe('error');
+          yield* f
+            .mutate('validate-review', {
+              snapshotId: snapshot.snapshotId,
+              attemptId: 'incremental',
+              report: report(snapshot, 'incremental'),
+            })
+            .pipe(Effect.result),
+        ).toMatchObject({failure: {code: 'review-input-invalid'}});
         yield* f.mutate('validate-review', {
           snapshotId: snapshot.snapshotId,
           attemptId: 'current-full',
@@ -1301,12 +1305,14 @@ describe('same-label rewritten-base native qualification', () => {
         for (const key of ['baselines', 'reviews', 'attempts', 'reviewLimits', 'reviewExpansions', 'plans'] as const)
           expect(continued[key]).toEqual(beforeOrdinary[key]);
         expect(
-          (yield* f.mutate('validate-review', {
-            snapshotId: ordinary.snapshotId,
-            attemptId: 'ordinary-incremental',
-            report: report(ordinary, 'incremental'),
-          })).status,
-        ).toBe('error');
+          yield* f
+            .mutate('validate-review', {
+              snapshotId: ordinary.snapshotId,
+              attemptId: 'ordinary-incremental',
+              report: report(ordinary, 'incremental'),
+            })
+            .pipe(Effect.result),
+        ).toMatchObject({failure: {code: 'review-input-invalid'}});
         const carriedFindings = EffectArray.map(blockedReport.findings, finding => ({...finding, state: 'carried'}));
         expect(
           (yield* f.mutate('validate-review', {
@@ -1353,20 +1359,18 @@ describe('same-label rewritten-base native qualification', () => {
         for (const key of ['baselines', 'reviews', 'attempts', 'reviewLimits', 'reviewExpansions', 'plans'] as const)
           expect(advanced[key]).toEqual(beforeSecondOrdinary[key]);
         expect(nativeCyclePhaseReviewUsage(advanced, 'one')).toEqual(usedBudget);
+        // A wrong recording mode is malformed input, so it stores no attempt.
         expect(
-          (yield* f.mutate('validate-review', {
-            snapshotId: latest.snapshotId,
-            attemptId: 'second-ordinary-incremental',
-            report: {...report(latest, 'incremental'), findings: carriedFindings},
-          })).status,
-        ).toBe('error');
+          yield* f
+            .mutate('validate-review', {
+              snapshotId: latest.snapshotId,
+              attemptId: 'second-ordinary-incremental',
+              report: {...report(latest, 'incremental'), findings: carriedFindings},
+            })
+            .pipe(Effect.result),
+        ).toMatchObject({failure: {code: 'review-input-invalid'}});
         const rejectedIncremental = yield* f.read();
-        expect(rejectedIncremental.attempts.slice(0, -1)).toEqual(advanced.attempts);
-        expect(rejectedIncremental.attempts.at(-1)).toMatchObject({
-          id: 'second-ordinary-incremental',
-          snapshotId: latest.snapshotId,
-          status: 'invalid',
-        });
+        expect(rejectedIncremental.attempts).toEqual(advanced.attempts);
         expect(rejectedIncremental.reviews).toEqual(advanced.reviews);
         expect(nativeCyclePhaseReviewUsage(rejectedIncremental, 'one')).toEqual(usedBudget);
         expect(

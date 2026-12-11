@@ -396,6 +396,16 @@ export function nativeCycleReviewContext(
   snapshot: typeof NativeCycleSnapshotSchema.Type,
 ): ReturnType<typeof nativeCycleSourceReviewBasis> {
   // Tree snapshots bind their ledger through an explicit review basis rather than source ancestry.
+  if (snapshot.version === 4 && snapshot.findingBasis) {
+    const basisId = snapshot.findingBasis.snapshotId;
+    const prior = EffectOption.getOrUndefined(
+      EffectArray.findFirst(runtime.snapshots, entry => entry.snapshot.snapshotId === basisId),
+    )?.snapshot;
+    const review = EffectOption.getOrUndefined(
+      EffectArray.findFirst(runtime.reviews, entry => entry.snapshotId === basisId),
+    )?.report;
+    return prior && review ? {findingBasis: {snapshot: prior, review}} : {};
+  }
   return snapshot.invalidTailMergeQualificationV1 || snapshot.version === 4
     ? {previous: nativeCycleReviewBasis(runtime, snapshot)}
     : nativeCycleSourceReviewBasis(
@@ -744,6 +754,18 @@ export function decodeNativeCycleRuntime(input: unknown): NativeCycleRuntime {
         (basis.intentHash ?? basis.phaseHash) !== snapshot.intentHash
       )
         fail('A tree snapshot review basis must be an earlier reviewed snapshot under the same phase intent.');
+    }
+    if (snapshot.findingBasis) {
+      const basis = snapshots.get(snapshot.findingBasis.snapshotId)?.snapshot;
+      if (
+        !basis ||
+        !capturedSnapshots.has(basis.snapshotId) ||
+        !reviews.has(basis.snapshotId) ||
+        basis.tree !== snapshot.findingBasis.tree ||
+        basis.phaseId !== snapshot.phaseId ||
+        (basis.intentHash ?? basis.phaseHash) !== snapshot.intentHash
+      )
+        fail('A tree snapshot finding basis must be an earlier reviewed snapshot under the same phase intent.');
     }
     if (snapshot.supersedes) {
       const prior = snapshots.get(snapshot.supersedes)?.snapshot;

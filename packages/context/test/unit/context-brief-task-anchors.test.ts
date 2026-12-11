@@ -7,7 +7,7 @@ import * as BunServices from '@effect/platform-bun/BunServices';
 import {citationSystemInfoLayer} from '../helpers/citation-platform.js';
 import {TestClock} from 'effect/testing';
 import fc from 'fast-check';
-import {CodeGraphStoreTransientIoError} from '@threadnote/graph/types';
+import {CodeGraphRepositoryError, CodeGraphStoreTransientIoError} from '@threadnote/graph/types';
 import {contextBriefTaskGraphAnchors} from '../../src/memory-evidence.js';
 import {fromRepositoryQuery} from '../../src/graph/evidence.js';
 import {planContextBrief} from '../../src/planner.js';
@@ -434,6 +434,35 @@ describe('task-aligned ordinary Context Brief anchors', () => {
     }),
   );
 
+  effectIt.effect('reports a Git timeout during graph status as a retryable gap, not a missing repository', () =>
+    Effect.gen(function* () {
+      const statusFailure = (reason?: 'git-timeout') =>
+        CodeGraphQueryService.of({
+          attachSharedReadySnapshot: () => Effect.die('No attach'),
+          inspect: () => Effect.die('No inspect after a failed status'),
+          purge: () => Effect.die('No purge'),
+          status: () =>
+            Effect.fail(CodeGraphRepositoryError.make({message: 'fixture git failure', ...(reason ? {reason} : {})})),
+          statusForIdentity: () => Effect.die('No status'),
+          statusForPublishedIdentity: () => Effect.die('No status'),
+        });
+      const plan = planContextBrief({task: TASK, scope: {kind: 'repository', callerCwd: '/workspace/effect'}});
+      const evidence = yield* retrieveContextBriefGraphEvidence(CONFIG, plan.graph).pipe(
+        Effect.provideService(CodeGraphQueryService, statusFailure('git-timeout')),
+        provideFixtureServices,
+      );
+      expect(evidence.gaps).toEqual(['graph-git-timeout']);
+      expect(evidence.coverage).toMatchObject({complete: false, readyRepositories: 0, requestedRepositories: 1});
+      // Any other repository error keeps its failure for the caller.
+      const other = yield* retrieveContextBriefGraphEvidence(CONFIG, plan.graph).pipe(
+        Effect.provideService(CodeGraphQueryService, statusFailure()),
+        provideFixtureServices,
+        Effect.flip,
+      );
+      expect(other).toMatchObject({_tag: 'CodeGraphRepositoryError'});
+    }),
+  );
+
   effectIt.effect('abstains when the shared primary budget is exhausted', () =>
     Effect.gen(function* () {
       const query = CodeGraphQueryService.of({
@@ -517,7 +546,7 @@ describe('task-aligned ordinary Context Brief anchors', () => {
       expect(evidence?.cards.length).toBeGreaterThan(0);
       expect(evidence?.gaps).toContain('graph-worktree-unverified');
       expect(evidence?.resolvedSnapshots[0]?.freshness).not.toBe('fresh');
-      const small = yield* read(900_000);
+      const small = yield* read(90_000);
       expect(small.result._tag === 'Failure' && Schema.is(ReadDeadlineExceeded)(small.result.failure)).toBe(true);
     }),
   );

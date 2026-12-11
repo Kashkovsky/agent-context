@@ -2,6 +2,7 @@ import {SecureRandom} from 'effect/crypto';
 import {Array as EffectArray, Option as EffectOption} from 'effect';
 import {Clock, Context, Deferred, Effect, Exit, FileSystem, Layer, Path, SynchronizedRef, Schema} from 'effect';
 import {CommandExecutor} from '@threadnote/platform/command';
+import {isFileLockTimeout} from '@threadnote/platform/file/lock';
 import {SystemInfo} from '@threadnote/platform/system';
 import {maintainCodeGraphBuildHistoryUnit} from '../build_status.js';
 import {
@@ -16,6 +17,7 @@ import {
 import {cleanupCodeGraphRemovedViewBuildStatusUnit} from '../removed_view/build_cleanup.js';
 import {codeGraphLayout} from '../layout.js';
 import {CodeGraphStore, type CodeGraphRoutineMaintenanceResult} from '../store.js';
+import {classifyCodeGraphStoreFailure, codeGraphStoreBusyFailure, privacySafeOperation} from '../store/failure.js';
 import {
   codeGraphMaintenanceIntentActive,
   CodeGraphMaintenanceActiveError,
@@ -30,6 +32,7 @@ import {
 import {
   CODE_GRAPH_ORDINARY_VECTOR_UNIT_DEADLINE_MILLISECONDS,
   type CodeGraphOrdinaryVectorMaintenanceUnitResult,
+  codeGraphVectorMaintenanceReason,
   runCodeGraphOrdinaryVectorMaintenanceUnit,
   withPreparedCodeGraphRemovedViewVectorUnit,
 } from '../vector/maintenance.js';
@@ -44,8 +47,14 @@ import {codeGraphAnonymousTelemetryComponent, CodeGraphObservability} from '../r
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
-/** Only typed recovery categories reach logs; raw storage messages may contain private paths. */
-export function deferredCodeGraphMaintenanceFailureMessage(error: CodeGraphStoreFailure): string {
+/**
+ * Only typed recovery categories and bounded operation labels reach logs; raw storage messages may contain private
+ * paths. `retry=next-request` means the next maintenance request runs the unit again without user action.
+ */
+export function codeGraphMaintenanceFailureMessage(
+  stage: 'deferred' | 'requested',
+  error: CodeGraphStoreFailure,
+): string {
   const actions = {
     defer: 'wait for foreground work to finish and retry',
     diagnose: 'run threadnote doctor and inspect graph storage health',
@@ -57,7 +66,46 @@ export function deferredCodeGraphMaintenanceFailureMessage(error: CodeGraphStore
     'reconnect-runtime': 'restart Threadnote with the current runtime',
     'retry-read-only': 'retry after the current graph writer releases its lease',
   } as const;
-  return `Deferred code graph maintenance failed: stage=deferred-maintenance; reason=${error.code}; action=${actions[error.recovery]}.`;
+  const label = stage === 'deferred' ? 'Deferred' : 'Requested';
+  return `${label} code graph maintenance failed: stage=${stage}-maintenance; reason=${error.code}; operation=${privacySafeOperation(error.operation)}; retry=${error.retryable ? 'next-request' : 'no'}; action=${actions[error.recovery]}.`;
+}
+
+const VECTOR_RETIREMENT_OPERATION = 'maintain code graph vector retirement';
+
+/**
+ * Keep the cause of a vector retirement unit failure: lock contention, unit deadline, a concurrent change by another
+ * writer, or classified storage evidence.
+ */
+export function codeGraphVectorMaintenanceFailure(cause: unknown): CodeGraphStoreFailure {
+  if (isFileLockTimeout(cause)) return codeGraphStoreBusyFailure(VECTOR_RETIREMENT_OPERATION);
+  switch (codeGraphVectorMaintenanceReason(cause)) {
+    case 'deadline':
+      return CodeGraphStoreError.of('Code graph vector retirement reached its unit deadline.', {
+        code: 'transient-io',
+        operation: 'code graph vector retirement timeout',
+        recovery: 'defer',
+        retryable: true,
+      });
+    case 'concurrent-change':
+      return CodeGraphStoreError.of('Another writer changed code graph vector retirement state during the unit.', {
+        code: 'busy',
+        operation: 'code graph vector retirement concurrent change',
+        recovery: 'defer',
+        retryable: true,
+      });
+    case undefined:
+      return classifyCodeGraphStoreFailure(VECTOR_RETIREMENT_OPERATION, cause);
+  }
+}
+
+/** Another writer replaced or removed the graph view after this unit selected it; a later unit selects again. */
+function codeGraphMaintenanceTargetChanged(message: string): CodeGraphStoreError {
+  return CodeGraphStoreError.of(message, {
+    code: 'busy',
+    operation: 'revalidate code graph maintenance target',
+    recovery: 'defer',
+    retryable: true,
+  });
 }
 
 export const CODE_GRAPH_MAINTENANCE_PENDING_DATABASE_LIMIT = 128;
@@ -251,7 +299,7 @@ export class CodeGraphMaintenanceCoordinator extends Context.Service<
         Effect.gen(function* () {
           const inspected = yield* inspectCodeGraphViewDatabaseTarget(input.threadnoteHome, input.checkoutId);
           if (inspected.state !== 'ready' || inspected.databasePath !== input.databasePath) {
-            return yield* CodeGraphStoreError.of('Code graph cleanup database target changed.');
+            return yield* codeGraphMaintenanceTargetChanged('Code graph cleanup database target changed.');
           }
           if (yield* codeGraphMaintenanceIntentActive(input.threadnoteHome)) {
             return yield* CodeGraphMaintenanceActiveError.of();
@@ -405,7 +453,9 @@ export class CodeGraphMaintenanceCoordinator extends Context.Service<
               Effect.gen(function* () {
                 const inspected = yield* inspectCodeGraphViewDatabaseTarget(input.threadnoteHome, input.checkoutId);
                 if (inspected.state !== 'ready' || inspected.databasePath !== input.databasePath) {
-                  return yield* CodeGraphStoreError.of('Code graph database target changed before index preparation.');
+                  return yield* codeGraphMaintenanceTargetChanged(
+                    'Code graph database target changed before index preparation.',
+                  );
                 }
                 if (yield* codeGraphMaintenanceIntentActive(input.threadnoteHome)) {
                   return yield* CodeGraphMaintenanceActiveError.of();
@@ -480,7 +530,7 @@ export class CodeGraphMaintenanceCoordinator extends Context.Service<
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
           Effect.provideService(SystemInfo, system),
-          Effect.mapError(() => CodeGraphStoreError.of('Could not maintain code graph vector retirement.')),
+          Effect.mapError(codeGraphVectorMaintenanceFailure),
         );
       const runOrdinaryMaintenance = yield* makeCodeGraphOrdinaryMaintenanceRunner({
         routine: runRoutineMaintenance,
@@ -498,7 +548,9 @@ export class CodeGraphMaintenanceCoordinator extends Context.Service<
             Effect.provideService(FileSystem.FileSystem, fs),
             Effect.provideService(Path.Path, path),
             Effect.provideService(SystemInfo, system),
-            Effect.mapError(() => CodeGraphStoreError.of('Could not inspect code graph maintenance coordination.')),
+            Effect.mapError(cause =>
+              classifyCodeGraphStoreFailure('inspect code graph maintenance coordination', cause),
+            ),
           ),
         {
           onDeferredFailure: error =>
@@ -851,7 +903,7 @@ export const makeCodeGraphMaintenanceCoordinator = Effect.fn('codeGraph.makeMain
         if (next !== undefined) {
           yield* execute(next.input, next.completion, next.budget).pipe(
             Effect.tapError(error =>
-              Effect.logWarning(deferredCodeGraphMaintenanceFailureMessage(error)).pipe(
+              Effect.logWarning(codeGraphMaintenanceFailureMessage('deferred', error)).pipe(
                 Effect.andThen(
                   onDeferredFailure === undefined
                     ? Effect.void
@@ -989,7 +1041,7 @@ export const makeCodeGraphMaintenanceCoordinator = Effect.fn('codeGraph.makeMain
         if (decision.state === 'queued') return;
         yield* execute(input, decision.completion, budget).pipe(
           Effect.interruptible,
-          Effect.tapError(error => Effect.logWarning(`Requested code graph maintenance failed (${error.code}).`)),
+          Effect.tapError(error => Effect.logWarning(codeGraphMaintenanceFailureMessage('requested', error))),
           Effect.ignore,
           Effect.forkIn(scope),
         );

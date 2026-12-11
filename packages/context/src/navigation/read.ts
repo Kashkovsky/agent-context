@@ -1,14 +1,24 @@
 import {Array as EffectArray, Effect, FileSystem, Option, Path} from 'effect';
 import * as EffectString from 'effect/String';
-import {ReadDeadlineExceeded, readDeadlineRemaining, type ReadDeadline} from '@threadnote/platform/read_deadline';
+import {
+  ReadDeadlineExceeded,
+  readDeadlineRemaining,
+  withinReadDeadline,
+  type ReadDeadline,
+} from '@threadnote/platform/read_deadline';
 import {CodeGraphQueryService, observationFromCodeGraphStatus} from '@threadnote/graph/query';
 import {CodeGraphStore} from '@threadnote/graph/store';
+import {compareCodeUnits} from '@threadnote/graph/ordering';
 import {
   parseNavigationFacts,
   type NavigationProofEdge,
   type NavigationProofSymbol,
 } from '@threadnote/graph/navigation_facts';
-import type {TaskDiscoveryBudget} from '@threadnote/graph/query/task_discovery';
+import {
+  repositoryIdentityWords,
+  taskSearchQuery,
+  type TaskDiscoveryBudget,
+} from '@threadnote/graph/query/task_discovery';
 import type {
   CodeGraphEdge,
   CodeGraphQueryNode,
@@ -17,7 +27,7 @@ import type {
   RepositoryIdentity,
 } from '@threadnote/graph/types';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
-import {CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT} from '../graph/evidence.js';
+import {CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT, contextBriefGraphQueryDeadline} from '../graph/evidence.js';
 import type {ContextBriefNavigationMemoryProjects} from '../memory-evidence.js';
 import type {ContextBriefMemoryRetrievalV1, ContextBriefScopeV1} from '../types.js';
 import {navigationRelativePath, type NavigationEffectsLocator} from './continuation.js';
@@ -40,12 +50,6 @@ export interface NavigationReadRequestV1 {
   readonly maximumEstimatedTokens: number;
   /** Warm write-boundary follow-up: re-read only these effect nodes; task discovery does not run. */
   readonly followUp?: readonly NavigationEffectsLocator[];
-  /**
-   * Wall-clock epoch milliseconds at which the semantic step must start to keep its floor. When the application
-   * finds that semantic can run and this time is not past, the memory step ends before it; otherwise memory keeps
-   * only its own cap. Wall clock, because the worker's monotonic clock has a different origin.
-   */
-  readonly semanticFloorAt?: number;
 }
 
 export interface NavigationReadEvidenceV1 {
@@ -53,6 +57,11 @@ export interface NavigationReadEvidenceV1 {
   readonly identity: RepositoryIdentity;
   readonly observation: Pick<CodeGraphQueryResult, 'repository' | 'snapshot' | 'freshness'>;
   readonly repositoryIdentityKind: 'local' | 'remote';
+  /**
+   * Symbols in the ready snapshot the read used. The memory and semantic steps derive the same size-scaled deadline
+   * from it (`navigationGraphDeadline`); absent means the base deadline.
+   */
+  readonly readySymbolCount?: number;
   readonly input: NavigationInput;
   readonly proofLocators: readonly NavigationProofLocator[];
   /** Only the owner-symbol and call-edge fields the proofs are closed against, so the parent can re-validate them. */
@@ -103,28 +112,60 @@ function replyIdentity(identity: RepositoryIdentity): RepositoryIdentity {
 /**
  * Read the structural navigation evidence from the shared READY graph snapshot only. It never indexes, refreshes,
  * requests maintenance or extends the caller's deadline. The native worker and the in-process fallback both call it.
+ *
+ * The brief's size-scaled policy applies: status must finish before `baseDeadline`, and the read of a ready graph then
+ * ends at `contextBriefGraphQueryDeadline`, never later than `deadline`.
  */
 export const readNavigationEvidence = Effect.fn('navigation.readEvidence')(function* (
   config: RuntimeConfig,
   request: NavigationReadRequestV1,
   deadline: ReadDeadline,
+  baseDeadline: ReadDeadline,
 ) {
-  if ((yield* readDeadlineRemaining(deadline)) <= 0) return yield* ReadDeadlineExceeded.make({});
+  if ((yield* readDeadlineRemaining(baseDeadline)) <= 0) return yield* ReadDeadlineExceeded.make({});
   const query = yield* CodeGraphQueryService;
   const scopeOptions = {project: request.scope.project, manifestPath: config.manifestPath};
-  // As for the brief: above the file limit, skip the worktree scan; the status is then deferred, never current.
-  let status: CodeGraphStatus = yield* query.status(config.agentContextHome, request.scope.callerCwd, {
-    ...scopeOptions,
-    requestMaintenance: false,
-    worktreeObservationFileLimit: CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT,
-  });
-  if (status.readySnapshot === undefined)
-    status = yield* query.attachSharedReadySnapshot(config.agentContextHome, status.identity, status, {
-      allowBorrowedStale: false,
+  const readStatus = Effect.gen(function* () {
+    // As for the brief: above the file limit, skip the worktree scan; the status is then deferred, never current.
+    const observed: CodeGraphStatus = yield* query.status(config.agentContextHome, request.scope.callerCwd, {
+      ...scopeOptions,
       requestMaintenance: false,
+      worktreeObservationFileLimit: CONTEXT_BRIEF_WORKTREE_OBSERVATION_FILE_LIMIT,
     });
+    return observed.readySnapshot !== undefined
+      ? observed
+      : yield* query.attachSharedReadySnapshot(config.agentContextHome, observed.identity, observed, {
+          allowBorrowedStale: false,
+          requestMaintenance: false,
+        });
+  });
+  const status = yield* withinReadDeadline(baseDeadline, readStatus);
   const ready = status.readySnapshot;
   if (ready === undefined) return unavailable('navigation-graph-ready-snapshot-missing');
+  const graphDeadline = navigationGraphDeadline(baseDeadline, deadline, {readySymbolCount: ready.symbolCount});
+  return yield* withinReadDeadline(graphDeadline, readReady(config, request, graphDeadline, status, ready));
+});
+
+/**
+ * The effective deadline of a navigate request: the size-scaled graph deadline the structural read used. The memory
+ * and semantic steps after the read end inside it, so a small graph's answer stays inside the base deadline.
+ */
+export function navigationGraphDeadline(
+  baseDeadline: ReadDeadline,
+  deadline: ReadDeadline,
+  evidence: Pick<NavigationReadEvidenceV1, 'readySymbolCount'>,
+): ReadDeadline {
+  return contextBriefGraphQueryDeadline(baseDeadline, deadline, evidence.readySymbolCount ?? 0);
+}
+
+/** Lease the ready snapshot and read it. The caller bounds the whole read by its graph deadline. */
+const readReady = Effect.fn('navigation.readReady')(function* (
+  config: RuntimeConfig,
+  request: NavigationReadRequestV1,
+  deadline: ReadDeadline,
+  status: CodeGraphStatus,
+  ready: NonNullable<CodeGraphStatus['readySnapshot']>,
+) {
   const store = yield* CodeGraphStore;
   const remaining = yield* readDeadlineRemaining(deadline);
   if (remaining <= 0) return yield* ReadDeadlineExceeded.make({});
@@ -212,6 +253,8 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     remainingEdges: NAVIGATION_INPUT_LIMITS.links,
     deadline,
   };
+  const namedSeedIds =
+    anchoredResult === undefined && paths.length === 0 ? yield* readNamedSeeds(request, deadline, status, ready) : [];
   const answer = yield* retrieveTaskNavigationAnswer({
     databasePath: status.databasePath,
     observation,
@@ -223,6 +266,7 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     maximumEstimatedTokens: request.maximumEstimatedTokens,
     ...(anchoredResult === undefined ? {} : {anchoredResult, anchorIds: nodeIds}),
     ...(anchoredResult === undefined && paths.length > 0 ? {paths} : {}),
+    ...(namedSeedIds.length > 0 ? {namedSeedIds} : {}),
   });
   const result = anchoredResult ?? answer.discovery!.result;
   const {input, proofLocators} = answer.structural;
@@ -233,6 +277,7 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     identity: replyIdentity(identity),
     observation: {repository: observation.repository, snapshot: observation.snapshot, freshness: observation.freshness},
     repositoryIdentityKind: identity.remoteIdentity === undefined ? 'local' : 'remote',
+    readySymbolCount: ready.symbolCount,
     input: withNavigationGaps(input, [...staleGaps, ...readGaps]),
     proofLocators,
     proofContext: {
@@ -253,6 +298,46 @@ const readLeased = Effect.fn('navigation.readLeased')(function* (
     anchors: semanticAnchors(input, result),
   } satisfies NavigationReadResultV1;
 });
+
+/** Named symbol seeds that one navigate read asks for: half of the 8 seeds that discovery admits at depth 1. */
+const NAMED_SEED_LIMIT = 4;
+/** The lexical page of the brief's ranked symbol query (`min(nodeLimit, 12)` seeds in the graph query). */
+const NAMED_SEED_PAGE = 12;
+
+/**
+ * The brief's ranked lexical symbol search for the task: symbol names, qualified names and file stems. Navigate reads
+ * the same page and keeps the same order (score, then id), so its named seeds are the brief's top lexical seeds. The
+ * brief can also add semantic seeds; navigate does not. The read uses the leased ready snapshot. A read that the
+ * deadline leaves no time for, or that fails, gives no seeds; co-occurrence discovery still runs.
+ */
+const readNamedSeeds = Effect.fn('navigation.readNamedSeeds')(function* (
+  request: NavigationReadRequestV1,
+  deadline: ReadDeadline,
+  status: CodeGraphStatus,
+  ready: NonNullable<CodeGraphStatus['readySnapshot']>,
+) {
+  if ((yield* readDeadlineRemaining(deadline)) <= 0) return [];
+  const store = yield* CodeGraphStore;
+  const nodes = yield* store
+    .searchSymbols(
+      status.databasePath,
+      ready.id,
+      taskSearchQuery(EffectString.slice(0, 4_096)(request.task), repositoryIdentityWords(status.identity)),
+      NAMED_SEED_PAGE,
+    )
+    .pipe(Effect.option);
+  return Option.isNone(nodes) ? [] : namedSeedIds(nodes.value);
+});
+
+/** The brief's lexical seed order: score, highest first, then id. */
+export function namedSeedIds(nodes: readonly {readonly id: string; readonly score: number}[]): readonly string[] {
+  return EffectArray.map(
+    [...nodes]
+      .sort((left, right) => right.score - left.score || compareCodeUnits(left.id, right.id))
+      .slice(0, NAMED_SEED_LIMIT),
+    node => node.id,
+  );
+}
 
 /** Read each anchor's neighbourhood. Every anchor node is kept; neighbours fill the remaining limits. */
 const readAnchors = Effect.fn('navigation.readAnchors')(function* (

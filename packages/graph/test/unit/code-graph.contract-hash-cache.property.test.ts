@@ -36,9 +36,9 @@ function packState(pack: CodeGraphLanguagePack): string {
 describe('code graph pure contract digest caches', () => {
   it('preserves retained catalog contract and language-pack digests', () => {
     expect(fixturePack.id).toBe('apex');
-    expect(packCacheIdentity(fixturePack)).toBe('465d8849dcc8577df0861790d6b924cb59195b2fdfb7e894b41a17aac42d4ad4');
+    expect(packCacheIdentity(fixturePack)).toBe('1708c323f0a563abb1fbb1a9a485bdeea9efd9825951d2929566cb0e48ab8398');
     expect(packDerivationIdentity(fixturePack)).toBe(
-      '12282a992a37e0ee96c57c5e0deff267cb357e31889aa14f73fac7883e24cfa5',
+      '689dd803ee17125d3f7b3750e1c1512a225e06d8cc2862e3bccf9c416f901313',
     );
     expect(codeGraphInventoryReuseContract(BUILTIN_LANGUAGE_PACK_REGISTRY, false)).toBe(
       '1feefb92a50bab0c7fde218feca02ef1dfceeb1e08abd1fd1807b2322b83fc5a',

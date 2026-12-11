@@ -115,6 +115,8 @@ const treeSnapshotFields = {
   /** Legacy `git patch-id`; kept only so earlier tree snapshots decode, and never matched. */
   patchId: Schema.optionalKey(gitObject),
   reviewBasis: Schema.optionalKey(Schema.Struct({snapshotId: id, tree: gitObject})),
+  /** The latest reviewed snapshot whose findings a full review must carry, resolve or reject; never with reviewBasis. */
+  findingBasis: Schema.optionalKey(Schema.Struct({snapshotId: id, tree: gitObject})),
 } as const;
 
 /** The most changed paths one snapshot may record. */
@@ -159,9 +161,11 @@ export const NativeCycleSnapshotSchema = Schema.Struct({
         snapshot.outOfPlan !== undefined ||
         snapshot.changeDigest !== undefined ||
         snapshot.patchId !== undefined ||
-        snapshot.reviewBasis !== undefined)) ||
+        snapshot.reviewBasis !== undefined ||
+        snapshot.findingBasis !== undefined)) ||
     (snapshot.version === 4 &&
-      (snapshot.previous !== undefined ||
+      ((snapshot.reviewBasis !== undefined && snapshot.findingBasis !== undefined) ||
+        snapshot.previous !== undefined ||
         snapshot.previousTree !== undefined ||
         snapshot.rebase !== undefined ||
         snapshot.baseRequalification !== undefined ||
@@ -436,14 +440,49 @@ const requireReviewLanes = (review: NativeCycleReview) => {
 };
 
 /**
- * Check the report shape and required lanes without source or history. A failure here is malformed input, not a
- * review attempt. A reviewer violation passes, so that validation records it as an invalid attempt.
+ * Check the report shape, mode, required lanes and, when the earlier review is given, that each of its blocking
+ * findings has a disposition. A failure here is malformed input, not a review attempt. A reviewer violation passes,
+ * so that validation records it as an invalid attempt.
  */
-export function checkNativeCycleReviewInput(snapshot: NativeCycleSnapshot, input: unknown): NativeCycleReview {
+export function checkNativeCycleReviewInput(
+  snapshot: NativeCycleSnapshot,
+  input: unknown,
+  ledger?: NativeCycleReview,
+): NativeCycleReview {
   const review = decodeNativeCycleReview(input);
-  if (!reviewerViolation(snapshot, review)) requireReviewLanes(review);
+  requireRecordingMode(snapshot, review);
+  if (!reviewerViolation(snapshot, review)) {
+    requireReviewLanes(review);
+    requireDispositions(ledger, review);
+  }
   return review;
 }
+
+/** The blocking findings of an earlier review, which the next review must carry, resolve or reject. */
+export const nativeCycleOpenFindingIds = (ledger?: NativeCycleReview): string[] =>
+  EffectArray.map(EffectArray.filter(ledger?.findings ?? [], nativeCycleBlockingFinding), finding => finding.id);
+
+const requireDispositions = (ledger: NativeCycleReview | undefined, review: NativeCycleReview) => {
+  const reported = new Set(EffectArray.map(review.findings, finding => finding.id));
+  const missing = EffectArray.filter(nativeCycleOpenFindingIds(ledger), id => !reported.has(id));
+  if (missing.length > 0)
+    fail(
+      `Prior blocking findings ${EffectArray.join(missing, ', ')} have no disposition. Report each one as carried, resolved or rejected with a reason.`,
+    );
+};
+
+/** The recording mode follows the snapshot alone, so a wrong mode is malformed input and never a review attempt. */
+const requireRecordingMode = (snapshot: NativeCycleSnapshot, review: NativeCycleReview) => {
+  const mode = nativeCycleReviewRecordingMode(snapshot);
+  if (review.mode !== mode)
+    fail(
+      mode === 'incremental'
+        ? 'This snapshot has a reviewed basis, so record mode incremental.'
+        : `This snapshot needs a full review, so record mode full.${
+            snapshot.findingBasis ? ' Carry, resolve or reject the findings of the earlier review.' : ''
+          }`,
+    );
+};
 
 export function validateNativeCycleReview(
   snapshot: NativeCycleSnapshot,
@@ -516,13 +555,7 @@ function checkNativeCycleReviewHistory(
     review.snapshotTree !== snapshot.tree
   )
     fail('The review names another snapshot, tree or phase. Review the current immutable snapshot.');
-  const mode = nativeCycleReviewRecordingMode(snapshot);
-  if (review.mode !== mode)
-    fail(
-      mode === 'incremental'
-        ? 'This snapshot has a reviewed basis, so record mode incremental.'
-        : 'This snapshot needs a full review, so record mode full.',
-    );
+  requireRecordingMode(snapshot, review);
   const selected = new Set(review.selected),
     lanes = new Set(EffectArray.map(review.lanes, lane => lane.name));
   if (!selected.has(nativeCycleOrchestratorLane) && !selected.has(nativeCycleCorrectnessLane))
@@ -561,11 +594,23 @@ function checkNativeCycleReviewHistory(
         (previous.snapshot.intentHash ?? previous.snapshot.phaseHash) !== snapshot.intentHash)
     )
       fail('Review history does not match the review basis under the same phase intent.');
+    const ledgerBasis = snapshot.findingBasis;
+    if (!!ledgerBasis !== !!findingBasis) fail('The earlier review whose findings this review carries is required.');
+    if (
+      ledgerBasis &&
+      findingBasis &&
+      (findingBasis.snapshot.snapshotId !== ledgerBasis.snapshotId ||
+        findingBasis.snapshot.tree !== ledgerBasis.tree ||
+        findingBasis.snapshot.phaseId !== snapshot.phaseId ||
+        findingBasis.snapshot.repo !== snapshot.repo ||
+        (findingBasis.snapshot.intentHash ?? findingBasis.snapshot.phaseHash) !== snapshot.intentHash)
+    )
+      fail('Review history does not match the finding basis under the same phase intent.');
   } else if ((snapshot.previous || snapshot.supersedes) && !previous && !snapshot.unreviewedSupersession)
     fail('Prior review evidence is required.');
   if (snapshot.version !== 4 && snapshot.unreviewedSupersession && previous)
     fail('Unreviewed supersession cannot claim a prior accepted review.');
-  // A tree snapshot's ledger is its explicit review basis; legacy unreviewed supersession retains its ancestor's.
+  // A tree snapshot's ledger is its review or finding basis; legacy unreviewed supersession retains its ancestor's.
   if (snapshot.version !== 4 && snapshot.unreviewedSupersession && findingBasis === undefined)
     fail('Unreviewed supersession requires its retained ancestral finding basis.');
   if (snapshot.previous && snapshot.supersedes) fail('A snapshot has one source predecessor.');
@@ -609,6 +654,7 @@ function checkNativeCycleReviewHistory(
     fail('Review history does not match the source predecessor.');
   if (
     findingBasis &&
+    snapshot.version !== 4 &&
     (!snapshot.unreviewedSupersession ||
       findingBasis.snapshot.phaseId !== snapshot.phaseId ||
       findingBasis.snapshot.baseTree !== snapshot.baseTree ||
@@ -660,25 +706,15 @@ function checkNativeCycleReviewHistory(
     );
   if (unmatched.length > 0)
     fail(
-      previous
-        ? `Findings ${EffectArray.join(unmatched, ', ')} are resolved or carried but have no matching ID in the predecessor review. Reuse the prior finding ID, or report them as new or rejected.`
-        : `This ${review.mode} review has no predecessor review, so findings cannot be resolved or carried (${EffectArray.join(unmatched, ', ')}). Report open findings as new or rejected.`,
+      ledger
+        ? `Findings ${EffectArray.join(unmatched, ', ')} are resolved or carried but have no matching ID in the earlier review. Reuse the earlier finding ID, or report them as new or rejected.`
+        : `No earlier review was recorded for this snapshot, so findings cannot be resolved or carried (${EffectArray.join(unmatched, ', ')}). Report open findings as new.`,
     );
   if (reintroduced.length > 0)
     fail(
       `Findings ${EffectArray.join(reintroduced, ', ')} already exist in the predecessor review. Report them as carried, resolved or rejected instead of new.`,
     );
-  const missing = EffectArray.filter(
-    [...prior.values()],
-    finding => nativeCycleBlockingFinding(finding) && !seen.has(finding.id),
-  );
-  if (missing.length > 0)
-    fail(
-      `Prior blocking findings ${EffectArray.join(
-        EffectArray.map(missing, finding => finding.id),
-        ', ',
-      )} have no disposition. Report each one as carried, resolved or rejected with a reason.`,
-    );
+  requireDispositions(ledger?.review, review);
   const active = EffectArrayPipe(review.findings, __effectArrayValues =>
     EffectArray.filter(
       __effectArrayValues,

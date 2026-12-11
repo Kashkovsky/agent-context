@@ -48,6 +48,7 @@ import {
 } from '@threadnote/graph/query/contract';
 import {measureAgentToolResponse} from '@threadnote/protocol/agent-response';
 import {formatCodeGraphMcpResponse} from '@threadnote/threadnote/mcp/code_graph_projection';
+import {renderCodeGraphResult} from '@threadnote/graph/query';
 import {codeGraphDiagramMcpResponse} from '../../src/mcp/code_graph_diagram_projection.js';
 import {makeCodeGraphDiagramResources} from '../../src/mcp/code_graph_diagram_resource.js';
 import {codeGraphRefreshContinuityWarning, registerCodeGraphTool} from '../../src/mcp/server/code_graph.js';
@@ -560,10 +561,15 @@ describe('MCP code graph indexing progress', () => {
       const diagram = yield* server
         .invokeTool('inspect_code_graph', {...args, output: 'mermaid'})
         .pipe(Effect.provideContext(ports));
-      expect(diagram.structuredContent).toMatchObject({state: 'indexing', phase: 'waiting'});
+      expect(diagram.structuredContent).toBeUndefined();
       expect(textContent(diagram.content[0])).toContain('A database writer is active');
       const legacy = yield* server.invokeTool('inspect_code_graph', args).pipe(Effect.provideContext(ports));
-      expect(legacy.structuredContent).toMatchObject({state: 'unavailable', reason: 'no-ready-snapshot'});
+      expect(legacy.structuredContent).toBeUndefined();
+      expect(textContent(legacy.content[0])).toContain('threadnote graph index');
+      const dual = yield* server
+        .invokeTool('inspect_code_graph', {...args, responseFormat: 'dual'})
+        .pipe(Effect.provideContext(ports));
+      expect(dual.structuredContent).toMatchObject({state: 'unavailable', reason: 'no-ready-snapshot'});
       expect(observed).toBe(1);
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
@@ -578,12 +584,72 @@ describe('MCP code graph indexing progress', () => {
     expect(codeGraphResultWithRefreshContinuity(continued, indexingStatus(60_000))).toBe(continued);
   });
 
+  it('names the stale reason and the refresh step in CLI text, MCP text and agent text', () => {
+    const result = {
+      ...verboseCodeGraphResult(),
+      freshness: 'stale' as const,
+      staleReason: 'worktree-changed' as const,
+      warnings: [],
+    };
+    const cli = renderCodeGraphResult(result);
+    expect(cli).toContain('(stale: worktree-changed)');
+    expect(cli).toMatch(/^Next: .*`threadnote graph index`/mu);
+    const continued = codeGraphResultWithRefreshContinuity(result, undefined);
+    expect(continued.warnings).toHaveLength(1);
+    expect(continued.warnings[0]).toContain('(worktree-changed)');
+    expect(continued.warnings[0]).toContain('`threadnote graph index`');
+    const response = codeGraphMcpResponse(continued, 1_500);
+    expect(response.structuredContent).toMatchObject({freshness: 'stale', staleReason: 'worktree-changed'});
+    const agent = (formatCodeGraphMcpResponse(response, 'agent').content[0] as {readonly text: string}).text;
+    expect(agent).toContain('(worktree-changed)');
+    // MCP keeps one recovery voice: the continuity warning, not a second Next line.
+    expect(response.text).not.toMatch(/^Next: /mu);
+    expect(agent).not.toMatch(/^Next: /mu);
+    // A current result has no refresh step.
+    const current = renderCodeGraphResult({...verboseCodeGraphResult(), freshness: 'current'});
+    expect(current).not.toMatch(/^Next: /mu);
+  });
+
+  it('names the project in the refresh step of a project-scoped stale result', () => {
+    const base = verboseCodeGraphResult();
+    const coverage = {
+      project: 'web app',
+      kind: 'project' as const,
+      configuredRoots: [],
+      rootComponents: 1,
+      dependencyComponents: 0,
+      completeness: 'complete' as const,
+      negativeProof: 'selected-graph-only' as const,
+      observedWorktreeCommit: base.snapshot.commit,
+      reusedEquivalentSnapshot: false,
+    };
+    const result = {
+      ...base,
+      freshness: 'stale' as const,
+      staleReason: 'scope-changed' as const,
+      projectCoverage: coverage,
+      warnings: [],
+    };
+    // CLI and MCP both name the scoped index command, so an agent does not refresh the wrong graph.
+    expect(renderCodeGraphResult(result)).toContain("`threadnote graph index --project 'web app'`");
+    expect(codeGraphResultWithRefreshContinuity(result, undefined).warnings[0]).toContain(
+      "`threadnote graph index --project 'web app'`",
+    );
+    // A long project name still keeps the whole command inside the bounded MCP warning.
+    const longProject = Effect2.pipe('feature-', EffectString.repeat(16));
+    const long = codeGraphResultWithRefreshContinuity(
+      {...result, projectCoverage: {...coverage, project: longProject}},
+      undefined,
+    );
+    expect(long.warnings[0]).toContain(`\`threadnote graph index --project ${longProject}\``);
+  });
+
   it('labels stale ready evidence with bounded background-discovery guidance', () => {
     const result = {...verboseCodeGraphResult(), freshness: 'stale' as const, warnings: []};
     const continued = codeGraphResultWithRefreshContinuity(result, undefined);
 
     expect(continued.warnings).toEqual([
-      'Serving the existing stale ready snapshot while background refresh discovery is pending; continue bounded discovery and use `path` or `impact` when current graph evidence is required.',
+      'Serving the existing stale ready snapshot; run `threadnote graph index` to refresh it. Background refresh discovery is pending: continue bounded discovery and use `path` or `impact` when current graph evidence is required.',
     ]);
   });
 

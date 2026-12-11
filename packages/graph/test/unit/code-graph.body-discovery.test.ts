@@ -76,6 +76,24 @@ export function ownerFacts(file: CodeGraphInventoryFile, spans: readonly CodeGra
 it('splits camelCase words and gives snake_case tokens with their parts', () => {
   expect(discoveryTerms('saveNote save_note_file')).toEqual(['save', 'note', 'save_note_file', 'file']);
   expect(discoveryTerms('__init__ a_b')).toEqual(['__init__', 'init', 'a_b']);
+  // A hyphenated or dotted file name also gives its parts of three or more characters, after the whole tokens.
+  expect(discoveryTerms('preview-src/scroll-sync.ts')).toEqual([
+    'preview-src',
+    'scroll-sync.ts',
+    'preview',
+    'src',
+    'scroll',
+    'sync',
+  ]);
+  expect(discoveryTerms('self.save_note')).toEqual([
+    'self.save_note',
+    'self.save',
+    'note',
+    'self',
+    'save_note',
+    'save',
+  ]);
+  expect(discoveryTerms('this.editor.revealLine')).toEqual(['this.editor.reveal', 'line', 'this', 'editor', 'reveal']);
 });
 
 it('keeps ownerless structured facts relocatable without adding private body evidence', () => {
@@ -255,12 +273,14 @@ it('keeps metadata and body key spaces separate and preserves legacy facts', () 
   expect(serializeBoundedCodeGraphFact(raw).facts.derivationInputs).toBeUndefined();
 });
 it('binds finite TypeScript proof support to the exact registry identities independently', () => {
-  expect(BODY_DISCOVERY_POLICY).toBe('body-discovery-v4-owner-presence-utf16-cursor-combined-64k-snake-parts');
+  expect(BODY_DISCOVERY_POLICY).toBe(
+    'body-discovery-v5-owner-presence-utf16-cursor-combined-64k-snake-parts-hyphen-dot-parts',
+  );
   expect(packCacheIdentity(typeScriptLanguagePack('native'))).toBe(NAVIGATION_PROOF_CACHE_IDENTITY);
   expect(packCacheIdentity(typeScriptLanguagePack('bundled'))).toBe(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY);
-  expect(NAVIGATION_PROOF_CACHE_IDENTITY).toBe('66df646322402dfbfaefff1d0fff0bd5e0e07da6536e3e33e9c5c8a622cb5949');
+  expect(NAVIGATION_PROOF_CACHE_IDENTITY).toBe('e67d8a4b6fb5a532e69bdc0459020cec4b995253fdca589fc18896f56579b9a5');
   expect(BUNDLED_TYPESCRIPT_NAVIGATION_PROOF_CACHE_IDENTITY).toBe(
-    'ead817bc4dd6964da4ba97c19533e5e9d6fe3a8eebfd52be6356c71ac60d88fc',
+    '5c9779ed42cfe394edb6c4d18a9989de95e5a486f5c81fdb53b03abd78be917f',
   );
 });
 native(

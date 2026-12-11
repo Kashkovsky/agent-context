@@ -246,8 +246,12 @@ export const nativeNext = {
     );
   },
   finish: (scope: NativeNextScope) => sameShape('workflow_task_finish', 'finish', 'task-action finish', scope),
-  compactConfirm: (scope: NativeNextScope) =>
-    nativeNextCommand(
+  /** `inputs` names further placeholders, such as a `baseBranch` the confirmation still needs. */
+  compactConfirm: (scope: NativeNextScope, inputs: ReadonlyArray<string> = []) => {
+    const extra = EffectRecord.fromEntries(
+      EffectArray.map(inputs, name => [name, nativeNextPlaceholder(name)] as const),
+    );
+    return nativeNextCommand(
       'workflow_task_compact_confirm',
       'compact-confirm',
       {
@@ -257,6 +261,7 @@ export const nativeNext = {
           intentHash: nativeNextPlaceholder('intentHash'),
           userDecision: nativeNextPlaceholder('userDecision'),
           userResponse: nativeNextPlaceholder('userResponse'),
+          ...extra,
         },
       },
       {
@@ -264,8 +269,10 @@ export const nativeNext = {
         presentedIntentHash: nativeNextPlaceholder('intentHash'),
         userDecision: nativeNextPlaceholder('userDecision'),
         userResponse: nativeNextPlaceholder('userResponse'),
+        ...extra,
       },
-    ),
+    );
+  },
   /** The compact plan review is a second compact-confirm that carries only `review`. */
   compactPlanReview: (scope: NativeNextScope, presentedIntentHash: string, documentHash: string) => {
     const review = {
@@ -417,6 +424,7 @@ export const withNativeNext = (error: WorkflowAutomationError, next: WorkflowNex
       code: error.code,
       message: error.message,
       ...(error.retryable === undefined ? {} : {retryable: error.retryable}),
+      ...(error.retryAfterMilliseconds === undefined ? {} : {retryAfterMilliseconds: error.retryAfterMilliseconds}),
       ...(error.gate === undefined ? {} : {gate: error.gate}),
       ...(error.detail === undefined ? {} : {detail: error.detail}),
       next,

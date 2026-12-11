@@ -5,7 +5,11 @@ import {it as effectIt} from '@effect/vitest';
 import {Array as EffectArray, Clock, Deferred, Effect, Fiber, FileSystem, Layer, Path, Ref} from 'effect';
 import {TestClock} from 'effect/testing';
 import {afterEach, beforeEach, describe, expect} from 'vitest';
-import {withCodeGraphBuilderAdmission} from '@threadnote/graph/builder/admission';
+import {
+  CODE_GRAPH_BACKGROUND_BUILDER_TIME_BOUND,
+  withCodeGraphBuilderAdmission,
+} from '@threadnote/graph/builder/admission';
+import {CodeGraphRefreshDemandSuperseded} from '@threadnote/graph/refresh/demand';
 import {codeGraphBuilderAdmissionRoot, codeGraphBuilderAdmissionSlotPath} from '@threadnote/graph/layout';
 import {withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {SystemInfo} from '@threadnote/platform/system';
@@ -13,6 +17,7 @@ import {mkdtemp, rm} from '../helpers/effect-filesystem.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 
+const digest = (character: string) => Effect2.pipe(character, EffectString.repeat(64));
 const BUILDER_ADMISSION_TEST_LAYER = TestSystemInfoLayer.pipe(Layer.provideMerge(BunServices.layer));
 
 describe('code graph home builder admission', () => {
@@ -294,5 +299,64 @@ describe('code graph home builder admission', () => {
         expect(yield* fs.readDirectory(codeGraphBuilderAdmissionRoot(path, home))).toEqual([]);
       }).pipe(provideTestLayer(BUILDER_ADMISSION_TEST_LAYER)),
     ),
+  );
+  effectIt.effect('refuses a second background builder for one repository and keeps current-required work', () =>
+    TestClock.withLive(
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const identity = (worktreeId: string) => ({checkoutId: digest('a'), worktreeId});
+        const first = yield* withCodeGraphBuilderAdmission(
+          {admissionClass: 'background', identity: identity(digest('1')), threadnoteHome: home},
+          Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+
+        const duplicate = yield* withCodeGraphBuilderAdmission(
+          {admissionClass: 'background', identity: identity(digest('2')), threadnoteHome: home},
+          Effect.succeed('built'),
+        ).pipe(Effect.flip);
+        // The scheduler may queue same-repository current-required work behind the running build; it is never refused.
+        const current = yield* withCodeGraphBuilderAdmission(
+          {admissionClass: 'current-required', identity: identity(digest('2')), threadnoteHome: home},
+          Effect.succeed('built'),
+        ).pipe(Effect.forkChild);
+        const otherRepository = yield* withCodeGraphBuilderAdmission(
+          {
+            admissionClass: 'background',
+            identity: {checkoutId: digest('b'), worktreeId: digest('3')},
+            threadnoteHome: home,
+          },
+          Effect.succeed('built'),
+        );
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(first);
+        const currentResult = yield* Fiber.join(current);
+        const afterRelease = yield* withCodeGraphBuilderAdmission(
+          {admissionClass: 'background', identity: identity(digest('2')), threadnoteHome: home},
+          Effect.succeed('built'),
+        );
+
+        expect(duplicate).toBeInstanceOf(CodeGraphRefreshDemandSuperseded);
+        expect([currentResult, otherRepository, afterRelease]).toEqual(['built', 'built', 'built']);
+      }).pipe(provideTestLayer(BUILDER_ADMISSION_TEST_LAYER)),
+    ),
+  );
+
+  effectIt.effect('ends a background build that exceeds its time bound as superseded', () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const fiber = yield* withCodeGraphBuilderAdmission(
+        {
+          admissionClass: 'background',
+          identity: {checkoutId: digest('c'), worktreeId: digest('4')},
+          threadnoteHome: home,
+        },
+        Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+      ).pipe(Effect.flip, Effect.forkChild);
+      yield* Deferred.await(started);
+      yield* TestClock.adjust(CODE_GRAPH_BACKGROUND_BUILDER_TIME_BOUND);
+      expect(yield* Fiber.join(fiber)).toBeInstanceOf(CodeGraphRefreshDemandSuperseded);
+    }).pipe(provideTestLayer(BUILDER_ADMISSION_TEST_LAYER)),
   );
 });

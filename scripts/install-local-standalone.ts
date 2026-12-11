@@ -17,6 +17,7 @@ import {
   renderCommandShim,
 } from '@threadnote/threadnote/command-shim';
 import {runCommandEffect} from '@threadnote/platform/command';
+import {RECALL_CATCHING_UP_EXIT_CODE} from '@threadnote/threadnote/repair_status';
 import {captureConsole} from '@threadnote/threadnote/effect/console';
 import {reconcileActivatedCodexMcp, type CodexMcpActivationStatus} from '@threadnote/threadnote/mcp/index';
 import {sha256FileHex, sha256Hex} from '@threadnote/platform/digest';
@@ -59,6 +60,9 @@ import * as Effect2 from 'effect';
 const ROOT_URL = new URL('..', import.meta.url);
 const GIT_COMMIT_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const COMMAND_TIMEOUT_MILLISECONDS = 30 * 60_000;
+const DEVELOPMENT_REPAIR_TIMEOUT_MILLISECONDS = 3 * 60 * 60_000;
+const DEVELOPMENT_RECALL_CATCH_UP_POLL = '20 seconds';
+const DEVELOPMENT_RECALL_CATCH_UP_POLLS = 9;
 const DEVELOPMENT_RUNTIME_OWNER_FILE = 'development-runtime-owner.json';
 const DEVELOPMENT_RUNTIME_OWNER_SCHEMA_VERSION_V1 = 1 as const;
 const DEVELOPMENT_RUNTIME_OWNER_SCHEMA_VERSION = 2 as const;
@@ -282,7 +286,7 @@ export const installLocalStandalone = Effect.fn('developmentInstall.run')(functi
     );
     if (result.preservedMcpSessionProcesses > 0) {
       yield* Console.log(
-        `${result.preservedMcpSessionProcesses} live session process(es) remain pinned to their prior release. MCP transports promote behind their stable transport; PR watch collectors keep their release until the watch ends.`,
+        `${result.preservedMcpSessionProcesses} live session process(es) from earlier releases stay alive by design. An MCP transport starts the active release on its next request; a PR watch collector keeps its release until the watch ends.`,
       );
     }
     const processStateUnknown = EffectArray.some(
@@ -747,16 +751,7 @@ export const activateLocalStandaloneRelease = Effect.fn('developmentInstall.acti
     ).pipe(
       Effect.catchCause(healthCause => {
         const inner = Cause.squash(healthCause);
-        const error: LegacyRecallWorkerBlockError | SupersededRetirementError | ScriptError =
-          Schema.is(LegacyRecallWorkerBlockError)(inner) || Schema.is(SupersededRetirementError)(inner)
-            ? inner
-            : ScriptError.make({
-                cause: inner,
-                message:
-                  'The exact-HEAD development release is active, but doctor verification still failed after repair. ' +
-                  'The prior release was preserved for diagnosis.',
-              });
-        return Effect.fail(error);
+        return Effect.fail(developmentVerificationError(inner));
       }),
     );
 
@@ -949,8 +944,13 @@ export const runDevelopmentDoctorVerification = Effect.fn('developmentInstall.ru
   readonly runDoctor: () => Effect.Effect<DevelopmentDoctorResult, E, R>;
   readonly repair: () => Effect.Effect<void, E, R>;
   readonly retireSuperseded?: Effect.Effect<readonly number[], ScriptError | SupersededRetirementError, RR> | undefined;
+  /** One wait between doctor runs while background recall maintenance catches up. */
+  readonly catchUpWait?: Effect.Effect<void>;
+  readonly catchUpPolls?: number;
 }) {
   const {runDoctor, repair, retireSuperseded} = input;
+  const catchUpWait = input.catchUpWait ?? Effect.sleep(DEVELOPMENT_RECALL_CATCH_UP_POLL);
+  const catchUpPolls = input.catchUpPolls ?? DEVELOPMENT_RECALL_CATCH_UP_POLLS;
   const passed = (result: DevelopmentDoctorResult) =>
     result.exitCode === 0 && developmentDoctorFailureCount(result.stdout) === 0;
   const stillFailing = ScriptError.make({
@@ -968,12 +968,9 @@ export const runDevelopmentDoctorVerification = Effect.fn('developmentInstall.ru
       message: 'The activated development executable did not complete doctor verification.',
     });
   }
-  if (passed(initial)) return;
+  if (passed(initial)) return 'passed' as const;
 
-  yield* repair();
-  let current = yield* runDoctor();
-  let retiredUnresolved: readonly number[] | undefined;
-  const legacyBlockError = (unresolved: readonly number[]) =>
+  const legacyBlockError = (unresolved: readonly number[] = []) =>
     LegacyRecallWorkerBlockError.make({
       message:
         'The recall embedding worker block remains after identity-verified superseded process cleanup' +
@@ -984,31 +981,28 @@ export const runDevelopmentDoctorVerification = Effect.fn('developmentInstall.ru
         'confirm `threadnote doctor --dry-run --strict` passes, then rerun the installer. ' +
         'Worker control state was not reset.',
     });
-  const retireIfBlocked = Effect.gen(function* () {
-    if (retiredUnresolved !== undefined || retireSuperseded === undefined) return;
-    if (!hasOnly(current, developmentDoctorHasOnlySupersededRecallWorkerBlock)) return;
-    retiredUnresolved = yield* retireSuperseded;
-    yield* repair();
-    current = yield* runDoctor();
-    if (hasOnly(current, developmentDoctorHasOnlySupersededRecallWorkerBlock)) {
-      return yield* legacyBlockError(retiredUnresolved);
-    }
-  });
+  // Superseded workers can hold recall worker control and fail the repair, so retire them before it.
+  const retiredUnresolved = retireSuperseded === undefined ? undefined : yield* retireSuperseded;
+  const persistentBlock = (result: DevelopmentDoctorResult) =>
+    retiredUnresolved !== undefined && hasOnly(result, developmentDoctorHasOnlySupersededRecallWorkerBlock);
 
-  if (passed(current)) return;
-  yield* retireIfBlocked;
-  if (passed(current)) return;
+  yield* repair();
+  let current = yield* runDoctor();
+  if (passed(current)) return 'passed' as const;
+  if (persistentBlock(current)) return yield* legacyBlockError(retiredUnresolved);
   if (!hasOnly(current, developmentDoctorHasOnlyConcurrentRecallProjectionFailures)) return yield* stillFailing;
 
   yield* repair();
   current = yield* runDoctor();
-  if (passed(current)) return;
-  yield* retireIfBlocked;
-  if (passed(current)) return;
-  if (retiredUnresolved !== undefined && hasOnly(current, developmentDoctorHasOnlySupersededRecallWorkerBlock)) {
-    return yield* legacyBlockError(retiredUnresolved);
+  // Other sessions keep writing memories: background maintenance owns the rest, so wait a bounded time for it.
+  for (let poll = 0; ; poll += 1) {
+    if (passed(current)) return 'passed' as const;
+    if (persistentBlock(current)) return yield* legacyBlockError(retiredUnresolved);
+    if (!hasOnly(current, developmentDoctorHasOnlyConcurrentRecallProjectionFailures)) return yield* stillFailing;
+    if (poll === catchUpPolls) return 'catching-up' as const;
+    yield* catchUpWait;
+    current = yield* runDoctor();
   }
-  return yield* stillFailing;
 });
 
 const verifyActivatedDevelopmentRelease = Effect.fn('developmentInstall.verifyActivated')(function* <R>(
@@ -1028,18 +1022,59 @@ const verifyActivatedDevelopmentRelease = Effect.fn('developmentInstall.verifyAc
     ['development-install-repair', '--activate-integrations', '--expected-version', expectedVersion],
     commandOptions,
   );
-  yield* runDevelopmentDoctorVerification({
+  const outcome = yield* runDevelopmentDoctorVerification({
     runDoctor: () =>
       runCommandEffect(executable, ['doctor', '--dry-run', '--strict'], {...commandOptions, allowFailure: true}),
     repair: () =>
-      runCommandEffect(
-        executable,
-        ['development-install-repair', '--expected-version', expectedVersion],
-        commandOptions,
-      ).pipe(Effect.asVoid),
+      runCommandEffect(executable, ['development-install-repair', '--expected-version', expectedVersion], {
+        ...commandOptions,
+        allowFailure: true,
+        // A full re-embed can take long: show its progress and allow it the longer repair bound.
+        timeoutMs: DEVELOPMENT_REPAIR_TIMEOUT_MILLISECONDS,
+        onStdoutLine: line => void process.stderr.write(`  repair: ${line}\n`),
+      }).pipe(
+        Effect.flatMap(result =>
+          result.exitCode === 0 || result.exitCode === RECALL_CATCHING_UP_EXIT_CODE
+            ? Effect.void
+            : ScriptError.make({message: developmentRepairFailureMessage(result)}),
+        ),
+      ),
     retireSuperseded,
   });
+  if (outcome === 'catching-up')
+    yield* Console.error(
+      'Install status: complete; recall index catching up. Other sessions are still writing memories. Run `threadnote doctor` later to confirm.',
+    );
 });
+
+/** Typed verification errors pass through; any other failure keeps its own message as the named cause. */
+export function developmentVerificationError(
+  inner: unknown,
+): LegacyRecallWorkerBlockError | SupersededRetirementError | ScriptError {
+  if (Schema.is(LegacyRecallWorkerBlockError)(inner) || Schema.is(SupersededRetirementError)(inner)) return inner;
+  return ScriptError.make({
+    cause: inner,
+    message:
+      'The exact-HEAD development release is active, but doctor verification still failed after repair. ' +
+      'The prior release was preserved for diagnosis.' +
+      (Schema.is(ScriptError)(inner) ? ` Cause: ${inner.message}` : ''),
+  });
+}
+
+/** The repair's own error goes to stderr; stdout holds only progress lines. */
+export function developmentRepairFailureMessage(result: {
+  readonly exitCode: number;
+  readonly stderr: string;
+  readonly stdout: string;
+}): string {
+  const tail = developmentRepairOutputTail(result.stderr) ?? developmentRepairOutputTail(result.stdout) ?? 'no output';
+  return `Development install repair failed with exit status ${result.exitCode}: ${tail}`;
+}
+
+function developmentRepairOutputTail(output: string): string | undefined {
+  const lines = EffectArray.filter(Effect2.pipe(output, EffectString.trim, EffectString.split(/\r?\n/u)), Boolean);
+  return EffectArray.join(lines.slice(-5), ' | ') || undefined;
+}
 
 function developmentDoctorFailureCount(stdout: string): number | undefined {
   const match = /(?:^|\r?\n)Summary: (\d+) failure\(s\), \d+ warning\(s\)(?:\r?\n|$)/u.exec(stdout);

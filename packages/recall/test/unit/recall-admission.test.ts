@@ -204,6 +204,20 @@ effectIt.effect('rebuilds the proof after an earlier child write and rejects a n
   }).pipe(provide, TestClock.withLive),
 );
 
+effectIt.effect('prepares again when one canonical write moves the cut during preparation', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    let prepares = 0;
+    const prepare = Effect.gen(function* () {
+      prepares++;
+      yield* f.resolve;
+      if (prepares === 1) yield* f.fence(f.mutate);
+    });
+    yield* withRecallIdentityAdmission(f.config, prepare, check => f.fence(check));
+    expect(prepares).toBe(2);
+  }).pipe(provide, TestClock.withLive),
+);
+
 effectIt.effect('uses a no-wait SQLite read for the final check', () =>
   Effect.gen(function* () {
     const f = yield* fixture;

@@ -16,7 +16,7 @@ import {
   type DevSkillsResult,
 } from '../dev_skills/contract.js';
 import type {CliRuntimeRunner} from './cli.js';
-import {boolean, optionalChoice, optionalString, requiredChoice, requiredString} from './cli/flags.js';
+import {boolean, optionalChoice, optionalPath, optionalString, requiredChoice, requiredString} from './cli/flags.js';
 import {
   prepareCandidateDevSkillsUpdate,
   readCandidateDevSkillsUpdate,
@@ -27,7 +27,7 @@ export const devSkillsCommandMetadata = {productionLog: {mode: 'never'}} as cons
 
 const selectionFlags = () => ({
   scope: optionalChoice('scope', ['user', 'project', 'local'], 'Native skill scope supported by the selected host'),
-  cwd: optionalString('cwd', 'Project checkout for project or local scope'),
+  cwd: optionalPath('cwd', 'Project checkout for project or local scope'),
   profile: optionalChoice(
     'profile',
     ['desktop', 'codex-cloud-personal', 'cursor-cloud-personal'],
@@ -51,7 +51,7 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
         ),
       ),
   ).pipe(Command.withDescription('Prepare a verified candidate’s workflow update for the updater'));
-  const updateState = (command: 'refresh-update' | 'update-status') =>
+  const updateState = (command: 'refresh-update' | 'update-status', description: string) =>
     Command.make(
       command,
       {protocolVersion: updateProtocol(), intent: requiredString('intent', 'Prepared update intent')},
@@ -62,7 +62,7 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
             : readCandidateDevSkillsUpdate(config, intent)
           ).pipe(Effect.flatMap(result => Console.log(JSON.stringify(result)))),
         ),
-    );
+    ).pipe(Command.withDescription(description));
   const refresh = Command.make(
     'refresh-enrolled',
     {intent: requiredString('intent', 'Prepared update intent'), json: boolean('json', 'Print the refresh result')},
@@ -83,11 +83,11 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
     'list',
     {json: boolean('json', 'Print bundle and supported agent targets as JSON')},
     ({json}) => withRuntime(config => listDevSkills(config).pipe(Effect.flatMap(result => printCatalog(result, json)))),
-  );
+  ).pipe(Command.withDescription('List the bundled workflows and the agent targets that can install them'));
   const status = Command.make(
     'status',
     {
-      agent: optionalString('agent', 'Agent host alias or catalog surface; omit to inspect enrolled targets'),
+      agent: optionalString('agent', 'Agent target from dev-skills list; omit to inspect enrolled targets'),
       ...selectionFlags(),
       json: boolean('json', 'Print installation and workflow readiness as JSON'),
     },
@@ -104,12 +104,17 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
           Effect.flatMap(result => printStatus(result, json)),
         );
       }),
-  );
+  ).pipe(Command.withDescription('Show installation state and workflow readiness for enrolled or selected targets'));
+  const actionDescriptions = {
+    install: 'Install the bundled workflows for an agent target',
+    update: 'Update an agent target to the bundled workflows',
+    remove: 'Remove the Threadnote-owned workflows from an agent target',
+  } as const;
   const actions = EffectArray.map(['install', 'update', 'remove'] as const, action =>
     Command.make(
       action,
       {
-        agent: requiredString('agent', 'Agent host alias or catalog surface, for example codex'),
+        agent: requiredString('agent', 'Agent target from dev-skills list, for example claude-code or codex-cli'),
         ...selectionFlags(),
         dryRun: boolean('dry-run', 'Preview exact changes without writing files'),
         json: boolean('json', 'Print the lifecycle result as JSON'),
@@ -126,7 +131,7 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
             Effect.flatMap(result => printPlan(result, json)),
           );
         }),
-    ),
+    ).pipe(Command.withDescription(actionDescriptions[action])),
   );
   return Command.make('dev-skills').pipe(
     Command.withDescription('Install and manage Threadnote development workflows for your agent host'),
@@ -137,8 +142,8 @@ export function makeDevSkillsCommand(withRuntime: CliRuntimeRunner) {
       capabilities,
       refresh,
       prepareUpdate,
-      updateState('refresh-update'),
-      updateState('update-status'),
+      updateState('refresh-update', 'Apply a prepared workflow update for the Threadnote updater'),
+      updateState('update-status', 'Report a prepared workflow update’s state for the Threadnote updater'),
     ]),
   );
 }

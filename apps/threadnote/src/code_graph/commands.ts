@@ -3,6 +3,7 @@ import {Array as EffectArray} from 'effect';
 import {CODE_GRAPH_RELATIONS, parseCodeGraphRelationList} from '@threadnote/graph/fact/validation';
 import {Clock, Console, Effect, FileSystem, Option, Path, Schema} from 'effect';
 import {CodeGraphCommandError} from './commands/error.js';
+import {codeGraphRuntimeReplaced, withCodeGraphIndexInterruptionReport} from './index_interruption.js';
 import {startProgress, withProgressLine} from '../cli_ui.js';
 import {writeFinalCliOutput} from '../effect/cli/output.js';
 import {readExclusiveFileLockOwner} from '@threadnote/platform/file/lock';
@@ -70,6 +71,7 @@ import {
 } from '@threadnote/graph/workset_catalog/workset';
 import {makeCodeGraphWorksetJsonProgressReporter} from '@threadnote/graph/workset/progress';
 import {CODE_GRAPH_MANAGER_WORKSET_ORCHESTRATOR_ENV} from '@threadnote/graph/workset_catalog/isolated_prepare';
+import {CODE_GRAPH_BOUNDED_TOPOLOGY_BUDGET} from '@threadnote/graph/analysis/configuration';
 import {analyzeCodeGraphReadIsolated, CodeGraphAnalysisReadTimedOut} from '@threadnote/graph/isolated/analysis';
 import {
   renderCodeGraphAnalysis,
@@ -868,20 +870,23 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
     });
   }
   const vectorPolicy = options.noVectors === true ? 'off' : options.backgroundVectors === true ? 'background' : 'wait';
+  const withInterruptionReport = withCodeGraphIndexInterruptionReport(options, codeGraphRuntimeReplaced);
   if (options.json) {
     const reportProgress = yield* makeCodeGraphJsonProgressReporter({
       displayName: identity.displayName,
       repositoryId: identity.repositoryId,
     });
-    const summary = yield* indexer.index({
-      cwd,
-      vectorPolicy,
-      ...(options.expectedIdentity ? {expectedIdentity: options.expectedIdentity} : {}),
-      force: options.full,
-      onProgress: reportProgress,
-      ...(route.state === 'selected' ? {project: route.project} : {}),
-      threadnoteHome: config.agentContextHome,
-    });
+    const summary = yield* indexer
+      .index({
+        cwd,
+        vectorPolicy,
+        ...(options.expectedIdentity ? {expectedIdentity: options.expectedIdentity} : {}),
+        force: options.full,
+        onProgress: reportProgress,
+        ...(route.state === 'selected' ? {project: route.project} : {}),
+        threadnoteHome: config.agentContextHome,
+      })
+      .pipe(withInterruptionReport);
     yield* writeFinalCliOutput(JSON.stringify({type: 'code-graph-index', version: 1, ...summary}));
     return;
   }
@@ -911,7 +916,7 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
           ),
         ),
     ),
-  );
+  ).pipe(withInterruptionReport);
   yield* Console.log(
     `Code graph ready for ${summary.identity.displayName}: ${summary.snapshot.fileCount} file(s), ` +
       `${summary.snapshot.symbolCount} symbol(s), ${summary.snapshot.edgeCount} relationship(s); ` +
@@ -1077,6 +1082,7 @@ export const runCodeGraphAnalysis = Effect.fn('codeGraph.command.analysis')(func
     memberLimit: options.memberLimit,
     includeHeuristic: options.includeHeuristic,
     includeModelAssociations: options.includeModelAssociations,
+    budget: CODE_GRAPH_BOUNDED_TOPOLOGY_BUDGET,
     deadlineMilliseconds: deadline,
   }).pipe(Effect.catchIf(Schema.is(CodeGraphAnalysisReadTimedOut), () => Effect.void));
   if (resolution === undefined || resolution.state !== 'ready') {
@@ -1157,6 +1163,7 @@ export const runCodeGraphReport = Effect.fn('codeGraph.command.report')(function
     operation: 'full',
     includeHeuristic: options.includeHeuristic,
     includeModelAssociations: options.includeModelAssociations,
+    budget: CODE_GRAPH_BOUNDED_TOPOLOGY_BUDGET,
     deadlineMilliseconds: deadline,
   }).pipe(
     Effect.mapError(() =>
