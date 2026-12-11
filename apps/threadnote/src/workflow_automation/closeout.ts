@@ -36,7 +36,6 @@ import {
   releasePristineNativeCloseoutCapacity,
   nativeCloseoutPlannedOperationIds,
 } from './closeout_capacity.js';
-import {captureNativeCycleSource} from './cycle_git.js';
 import {
   nativeCycleCoverage,
   nativeCycleCoverageAccepts,
@@ -47,12 +46,17 @@ import {
   nativeWorkflowPolicyOf,
   type NativeWorkflowPolicy,
 } from '@threadnote/workflow-automations/gates';
-import {decodeJournal, nativeCloseoutRequestSchema, type Journal} from './closeout_request_schema.js';
+import {
+  decodeJournal,
+  nativeCloseoutPinnedHead,
+  nativeCloseoutRequestSchema,
+  type Journal,
+} from './closeout_request_schema.js';
 export {nativeCloseoutRequestSchema} from './closeout_request_schema.js';
 import {assertNativeJobLiveSource, CurrentNativeJobBoundary, CurrentNativeJobSourceView} from './native_jobs.js';
 import {encodeAuthoringDocument, nativeSpecArtifacts, type NativeAuthoringCall} from './authoring_artifacts.js';
 import {nativeWorkflowError} from './memory.js';
-import {loadNativeCloseoutInputs} from './closeout_inputs.js';
+import {captureNativeCloseoutSource, loadNativeCloseoutInputs} from './closeout_inputs.js';
 import {requireCanonicalNativeCloseoutMerges} from './cycle_delivery.js';
 import {
   assertNativeCloseoutJournalCapacity,
@@ -325,7 +329,21 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
                 source.head !== admittedJob.head ||
                 source.tree !== admittedJob.tree)
             )
-              return yield* fail('job-source-drift', 'The closeout preparation source changed after job admission.');
+              return yield* fail(
+                'job-source-drift',
+                `The closeout preparation source differs from the admitted job: ${EffectArray.join(
+                  EffectArray.filter(
+                    [
+                      bindingId !== admittedJob.bindingId ? 'binding' : '',
+                      source.repo !== admittedJob.repo ? `repository ${source.repo}, job ${admittedJob.repo}` : '',
+                      source.head !== admittedJob.head ? `head ${source.head}, job ${admittedJob.head}` : '',
+                      source.tree !== admittedJob.tree ? `tree ${source.tree}, job ${admittedJob.tree}` : '',
+                    ],
+                    Boolean,
+                  ),
+                  '; ',
+                )}. Submit a new workflow_task_finish request with the same proposal to admit a job for the current source.`,
+              );
           });
         const assertJobPrepareLive = admittedJob ? assertNativeJobLiveSource(admittedJob) : Effect.void;
         if (admittedJob && (request.command === 'prepare' || request.command === 'finish')) {
@@ -665,7 +683,9 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
               )
                 return yield* fail('closeout-recovery', 'An owned draft changed; preserve the original admission.');
             }
-            const currentSource = yield* Effect.result(captureNativeCycleSource(journal.source.repo, 'HEAD'));
+            const currentSource = yield* Effect.result(
+              captureNativeCloseoutSource(journal.source.repo, nativeCloseoutPinnedHead(journal.cycle)),
+            );
             const prior = journal.status === 'admitting' ? journal.history?.at(-1) : undefined;
             const preserveQualification =
               prior?.recovery &&
@@ -716,7 +736,9 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
         }
         if (request.command === 'inspect') {
           const current = yield* readNativeWorkflowState(config, request.runId);
-          const source = yield* Effect.result(captureNativeCycleSource(journal.source.repo, 'HEAD'));
+          const source = yield* Effect.result(
+            captureNativeCloseoutSource(journal.source.repo, nativeCloseoutPinnedHead(journal.cycle)),
+          );
           return {
             ...summary(journal, saved.revision),
             drift: {
@@ -780,7 +802,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
             return yield* fail('closeout-owned-drift', 'An admitted specification changed. Preserve its active copy.');
           retainedSpecUris.add(item.uri);
         }
-        const source = yield* captureNativeCycleSource(journal.source.repo, journal.source.head);
+        const source = yield* captureNativeCloseoutSource(journal.source.repo, nativeCloseoutPinnedHead(journal.cycle));
         if (source.head !== journal.source.head || source.tree !== journal.source.tree)
           return yield* fail(
             'closeout-source-drift',

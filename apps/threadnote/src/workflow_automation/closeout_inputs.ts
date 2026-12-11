@@ -1,4 +1,4 @@
-import {Array as EffectArray, Effect, Schema} from 'effect';
+import {Array as EffectArray, Effect, FileSystem, Schema} from 'effect';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {decodeNativeCycleState, nextNativeCycle} from '@threadnote/workflow-automations/cycle';
 import {nativeCyclePhaseOwnedPaths} from '@threadnote/workflow-automations/cycle-runtime';
@@ -8,6 +8,7 @@ import {
   nativeSpecIntentDigest,
   validateNativeAuthoring,
 } from '@threadnote/workflow-automations/authoring';
+import {runCommandEffect} from '@threadnote/platform/command';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {readCorpusArchivedWorkflowOriginal} from '../memory/context/corpus_change_journal.js';
 import {CurrentHistoricalCloseoutRead} from '../workflow_memory/artifacts.js';
@@ -16,6 +17,7 @@ import {runWorkflowMemory} from '../workflow_memory/index.js';
 import {stableJson} from '../workflow_memory/protocol.js';
 import {readNativeWorkflowState} from './store.js';
 import {captureNativeCycleSource} from './cycle_git.js';
+import {nativeCloseoutPinnedHead} from './closeout_request_schema.js';
 import {
   AuthoringReferenceSchema,
   AuthoringRootSchema,
@@ -40,6 +42,55 @@ export interface NativeCloseoutOwnedArtifact {
   readonly revision: string;
 }
 const fail = (message: string) => WorkflowAutomationError.make({code: 'invalid-closeout-input', message});
+
+const resolveCommitTree = (repo: string, commit: string) =>
+  runCommandEffect(
+    'git',
+    [
+      '--no-optional-locks',
+      '-C',
+      repo,
+      'rev-parse',
+      '--revs-only',
+      '--end-of-options',
+      `${commit}^{commit}`,
+      `${commit}^{tree}`,
+    ],
+    {timeoutMs: 30_000, maxOutputBytes: 4096, allowFailure: true},
+  ).pipe(
+    Effect.map(result => {
+      const [head, tree] = EffectString.split(/\r?\n/u)(EffectString.trim(result.stdout));
+      return result.exitCode === 0 && head === commit && tree ? tree : undefined;
+    }),
+  );
+
+/**
+ * The closeout source. After a merged PR it is the delivered commit and its tree, read from the object store; the
+ * live checkout HEAD and worktree are not part of it. Otherwise it is the live checkout, which must be clean.
+ */
+export const captureNativeCloseoutSource = Effect.fn('workflowAutomation.closeout.captureSource')(function* (
+  repo: string,
+  pinned: string | undefined,
+) {
+  if (pinned) {
+    const root = yield* (yield* FileSystem.FileSystem).realPath(repo);
+    const tree = yield* resolveCommitTree(root, pinned);
+    if (!tree)
+      return yield* WorkflowAutomationError.make({
+        code: 'closeout-source-drift',
+        message: `Delivered commit ${pinned} is not in ${root}. Run git -C ${root} fetch origin ${pinned}, then retry.`,
+      });
+    return {repo: root, head: pinned, tree, pinned: true, clean: true};
+  }
+  const captured = yield* captureNativeCycleSource(repo, 'HEAD');
+  return {
+    repo: captured.repo,
+    head: captured.head,
+    tree: captured.tree,
+    pinned: false,
+    clean: captured.tree === captured.baseTree,
+  };
+});
 const readSchema = Schema.Struct({
   status: Schema.Literal('ok'),
   canonicalUri: Schema.String,
@@ -271,8 +322,8 @@ export const loadNativeCloseoutInputs = Effect.fn('workflowAutomation.closeout.l
       seen.add(key);
     }
   }
-  const captured = yield* captureNativeCycleSource(binding.repo, 'HEAD');
-  if (captured.tree !== captured.baseTree) return yield* fail('Closeout requires a clean current source tree.');
+  const captured = yield* captureNativeCloseoutSource(binding.repo, nativeCloseoutPinnedHead(cycle));
+  if (!captured.clean) return yield* fail('Closeout requires a clean current source tree.');
   return {
     state,
     binding,

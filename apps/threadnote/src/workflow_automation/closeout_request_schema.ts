@@ -1,6 +1,7 @@
 import {Effect, Schema} from 'effect';
 import {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
 import {NativeCloseoutProposalSchema} from '@threadnote/workflow-automations/closeout';
+import type {NativeCycleState} from '@threadnote/workflow-automations/cycle';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {sha256HexSync} from '../workflow_memory/native_digest.js';
 import {stableJson} from '../workflow_memory/protocol.js';
@@ -78,3 +79,13 @@ export const readNativeCloseoutJobEpoch = Effect.fn('workflowAutomation.closeout
     ? hash({supersededRevision: saved.revision})
     : saved?.state.admissionEpoch;
 });
+
+/**
+ * The delivered head of a merged PR cycle. Closeout pins this commit, so the checkout can move on after the merge.
+ * It is the merged receipt's verified head, which the merged-source check accepts as closeout source.
+ */
+export const nativeCloseoutPinnedHead = (cycle: NativeCycleState): string | undefined => {
+  if (cycle.plan.delivery !== 'pr') return undefined;
+  const receipt = cycle.phases[cycle.plan.phases.at(-1)?.id ?? '']?.delivery;
+  return receipt?.pr?.state === 'merged' ? (receipt.mergedSource?.headSha ?? receipt.headSha) : undefined;
+};
