@@ -88,6 +88,7 @@
     "./indexer/materialization": "./src/indexer/materialization.ts",
     "./indexer/materialization_batch": "./src/indexer/materialization_batch.ts",
     "./indexer/materialized_shard_writes": "./src/indexer/materialized_shard_writes.ts",
+    "./indexer/parser_extraction": "./src/indexer/parser_extraction.ts",
     "./indexer/request/gate": "./src/indexer/request/gate.ts",
     "./indexer/request/identity": "./src/indexer/request/identity.ts",
     "./indexer/resolution_candidate_closure": "./src/indexer/resolution_candidate_closure.ts",
