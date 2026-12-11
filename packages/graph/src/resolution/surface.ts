@@ -192,12 +192,14 @@ function symbolResolutionSurface(symbol: CodeGraphResolutionSurfaceSymbol): stri
   });
 }
 
+// A `member:<side>` key of a direct class member is looked up only by a `this.name(...)` call in the same file, so it
+// is own-path local like the name and qualified forms.
 function assessOwnTypeScriptPathLookupKey(
   key: string,
   symbol: CodeGraphResolutionSurfaceSymbol,
 ): Pick<CodeGraphResolutionPublicationAssessment, 'gate' | 'lookupKeyForm'> {
   const match =
-    /^typescript:(?:([^:]+):)?path:([^:]+):(?:name|qualified|namespace-relative):[^:]+(?::(?:arity:\d+|implementation|merge-canonical))?$/.exec(
+    /^typescript:(?:([^:]+):)?path:([^:]+):(?:name|qualified|namespace-relative|member:(?:instance|static)):[^:]+(?::(?:arity:\d+|implementation|merge-canonical))?$/.exec(
       key,
     );
   if (!match) return {gate: 'unknown-lookup-form', lookupKeyForm: 'typescript-other'};
