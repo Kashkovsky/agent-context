@@ -393,22 +393,25 @@ export const analyzeCodeGraph = Effect.fn('codeGraph.analyze')(function* (
   // directories sort first. Its relationship scan then reads edges in edge-id
   // (content-hash) order, a uniform sample that favours no directory or name.
   // A snapshot without relationships ranks nothing and keeps the path prefix.
-  const rankable =
+  // Set when the elapsed-time budget, not a count budget, stops any stage.
+  let elapsedTimeCut = symbolAggregateScan.timedOut || edgeAggregateScan.timedOut;
+  const rankedSymbols =
     needsTopology &&
     budget.maxNodes > 0 &&
     budget.maxNodes < options.snapshot.symbolCount &&
     typeof loadDegreeRankedSymbols === 'function' &&
-    typeof loadEdgeSamplePage === 'function';
-  // Set when the elapsed-time budget, not a count budget, stops any stage.
-  const rankDeadlineReached = rankable && (yield* deadlineReached(topologyNodeDeadline));
-  let elapsedTimeCut = symbolAggregateScan.timedOut || edgeAggregateScan.timedOut || rankDeadlineReached;
-  const rankedSymbols =
-    rankable && !rankDeadlineReached
+    typeof loadEdgeSamplePage === 'function' &&
+    !(yield* deadlineReached(topologyNodeDeadline))
       ? yield* loadDegreeRankedSymbols(options.databasePath, options.snapshot.id, budget.maxNodes)
       : [];
   if (rankedSymbols.length > 0) nodePageReads += 1;
-  const degreeRankedEdgeLoader = rankedSymbols.length > 0 ? loadEdgeSamplePage : undefined;
-  const degreeRanked = degreeRankedEdgeLoader !== undefined;
+  const degreeRanked = rankedSymbols.length > 0 && typeof loadEdgeSamplePage === 'function';
+  // A ranked node set, or an edge budget below the snapshot's edge count, reads
+  // the uniform edge-id sample instead of the name-ordered edge pages.
+  const sampledEdgeLoader =
+    degreeRanked || Math.min(budget.maxEdges, budget.maxEdgeVisits) < options.snapshot.edgeCount
+      ? loadEdgeSamplePage
+      : undefined;
   // The rank counts every provenance. Its fan-in is exact for this analysis
   // only when complete aggregates show that the provenance filter removes no
   // relationship; then hub degrees and fan-in groups use it instead of the
@@ -484,9 +487,9 @@ export const analyzeCodeGraph = Effect.fn('codeGraph.analyze')(function* (
   // Both passes read the same deterministic edge order, so the metric pass
   // replays a prefix of the topology pass's sequence.
   const scanEdges = (visitLimit: number, visit: (edge: CodeGraphEdge) => void) =>
-    degreeRankedEdgeLoader === undefined
+    sampledEdgeLoader === undefined
       ? scanEdgePages(store, options, budget.pageSize, visitLimit, deadline, visit)
-      : scanEdgeSamplePages(degreeRankedEdgeLoader, options, budget.pageSize, visitLimit, deadline, visit);
+      : scanEdgeSamplePages(sampledEdgeLoader, options, budget.pageSize, visitLimit, deadline, visit);
   const topologyScan = !needsPrimaryEdgeScan
     ? emptyEdgeScan(false)
     : yield* scanEdges(firstEdgeBudget, edge => {
@@ -971,7 +974,7 @@ export const analyzeCodeGraph = Effect.fn('codeGraph.analyze')(function* (
       topologyEnabled
         ? edgesComplete
           ? `Topology is a bounded ${nodeSample} induced subgraph over ${observedTopologyNodeCount.toLocaleString()} of ${options.snapshot.symbolCount.toLocaleString()} symbols. Connectivity, degree, isolation, hub, component, community, and absence claims apply only to retained nodes.`
-          : `Topology is a bounded observation over a ${nodeSample} node set (${observedTopologyNodeCount.toLocaleString()} of ${options.snapshot.symbolCount.toLocaleString()} symbols) and the ${degreeRanked ? 'edge-id-ordered sample of relationship rows' : 'relationship rows'} that fit the edge/time budget. Connectivity, degree, isolation, hub, component, community, and absence claims are not whole-graph conclusions.`
+          : `Topology is a bounded observation over a ${nodeSample} node set (${observedTopologyNodeCount.toLocaleString()} of ${options.snapshot.symbolCount.toLocaleString()} symbols) and the ${sampledEdgeLoader === undefined ? 'relationship rows' : 'edge-id-ordered sample of relationship rows'} that fit the edge/time budget. Connectivity, degree, isolation, hub, component, community, and absence claims are not whole-graph conclusions.`
         : `Topology was not derived because none of ${options.snapshot.symbolCount.toLocaleString()} symbols fit the node/time budget.`,
     );
   }
@@ -991,7 +994,7 @@ export const analyzeCodeGraph = Effect.fn('codeGraph.analyze')(function* (
   }
   if (elapsedTimeCut || topologyScan.timedOut || metricScan.timedOut) {
     warnings.push(
-      'The elapsed-time budget ran out before the count budget; this result is partial, and a later run of the same request can return different hubs, groups, and communities.',
+      'The elapsed-time budget stopped the analysis before it finished; this result is partial, and a later run of the same request can return different hubs, groups, and communities.',
     );
   }
   if (!confidenceFindingsComplete) {
