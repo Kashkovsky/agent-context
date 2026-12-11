@@ -611,6 +611,21 @@ function boundedSignature(value: string): string {
 const ANNOTATION_NODE_TYPE = /annotation|decorator|attribute/;
 
 /**
+ * Text of the declaration's own modifier list without annotations, decorators and attributes, for example
+ * `private static`. Visibility comes from these modifiers, not from the first text line of the declaration.
+ */
+export function declarationModifierText(node: Node): string {
+  const modifiers = EffectArray.findFirst(node.children, child => child?.type === 'modifiers');
+  if (Option.isNone(modifiers) || modifiers.value === null) return '';
+  return EffectArray.join(
+    EffectArray.flatMap(modifiers.value.children, child =>
+      child === null || ANNOTATION_NODE_TYPE.test(child.type) ? [] : [child.text],
+    ),
+    ' ',
+  );
+}
+
+/**
  * Declaration text from the header on: leading annotation, decorator and attribute nodes, and comments after them, are
  * skipped, also inside a leading modifier list. Declarations without such a prefix keep their full text.
  */
