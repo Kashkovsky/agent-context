@@ -9,7 +9,6 @@ import {
   nativeCycleCoverage,
   nativeCycleCoverageAccepts,
   nativeCycleLatestSnapshot,
-  nativeCycleReviewBasis,
   nativeCycleReviewContext,
 } from '@threadnote/workflow-automations/cycle-runtime';
 import {validateNativeCycleReview} from '@threadnote/workflow-automations/cycle-review';
@@ -504,13 +503,10 @@ const verifyNativeTaskMaintenance = Effect.fn('workflowAutomation.task.verifyMai
   if (coverage._tag !== 'reviewed' || coverage.match !== 'exact' || coverage.blocked || coverage.blockingWaiver)
     return yield* invalid('The exact maintenance snapshot needs independent review with no blocker or waiver.');
   yield* Effect.try({
-    try: () =>
-      validateNativeCycleReview(
-        snapshot,
-        coverage.review,
-        nativeCycleReviewBasis(runtime, snapshot),
-        snapshot.version === 4 ? nativeCycleReviewContext(runtime, snapshot).findingBasis : undefined,
-      ),
+    try: () => {
+      const basis = nativeCycleReviewContext(runtime, snapshot);
+      return validateNativeCycleReview(snapshot, coverage.review, basis.previous, basis.findingBasis);
+    },
     catch: () => invalid('The maintenance snapshot does not have a valid independent review.'),
   });
   const git = (repo: string, args: readonly string[], maxOutputBytes?: number) =>

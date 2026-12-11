@@ -1,7 +1,6 @@
 import {describe, expect, it} from 'vitest';
 import fc from 'fast-check';
 import {
-  checkNativeCycleReviewInput,
   validateNativeCycleReview,
   validateNativeCycleReviewHistory,
   nativeCycleReviewBasis,
@@ -917,12 +916,5 @@ describe('tree-bound snapshot lineage', () => {
       'Failure',
     );
     expect(decode(snapshot({findingBasis: {snapshotId: 'snapshot-1', tree: objectId('e')}}))._tag).toBe('Failure');
-  });
-
-  it('refuses a wrong recording mode as malformed input before history', () => {
-    const merged = tree({findingBasis: {snapshotId: 'snapshot-1', tree: objectId('e')}});
-    expect(caught(() => checkNativeCycleReviewInput(merged, review({mode: 'incremental'}, merged)))).toMatchObject({
-      message: expect.stringMatching(/record mode full\. Carry, resolve or reject/u),
-    });
   });
 });

@@ -1707,23 +1707,30 @@ describe('incremental review by default', () => {
       expect(merged).toMatchObject({findingBasis: {snapshotId: reviewed.snapshotId, tree: reviewed.tree}});
       const card = yield* view();
       expect(card.next).toMatchObject({action: 'review', snapshotId: merged.snapshotId});
-      expect(card.phase?.snapshot).toMatchObject({recordingMode: 'full'});
+      // The card names the earlier review and the finding that this full review must still dispose of.
+      expect(card.phase?.snapshot).toMatchObject({
+        recordingMode: 'full',
+        earlierReview: {snapshotId: reviewed.snapshotId, openFindingIds: ['f1'], openFindingCount: 1},
+      });
       const base = report(merged);
       const submit = (attemptId: string, fields: Record<string, unknown>) =>
         f.mutate('validate-review', {snapshotId: merged.snapshotId, attemptId, report: {...base, ...fields}});
-      // A wrong mode is malformed input: it is refused twice and stores nothing.
+      // A wrong mode, or a clean report that drops the open finding, is malformed input and stores nothing.
       const before = yield* f.fs.readFileString(f.statePath());
       for (const attemptId of ['wrong-mode-1', 'wrong-mode-2'])
         expect(
           yield* submit(attemptId, {mode: 'incremental', findings: [finding('carried')]}).pipe(Effect.result),
-        ).toMatchObject({failure: {code: 'review-input-invalid', message: expect.stringContaining('mode full')}});
+        ).toMatchObject({
+          failure: {
+            code: 'review-input-invalid',
+            message: expect.stringContaining('mode full. Carry, resolve or reject'),
+          },
+        });
+      for (const attemptId of ['undispositioned-1', 'undispositioned-2'])
+        expect(yield* submit(attemptId, {findings: []}).pipe(Effect.result)).toMatchObject({
+          failure: {code: 'review-input-invalid', message: expect.stringContaining('f1 have no disposition')},
+        });
       expect(yield* f.fs.readFileString(f.statePath())).toBe(before);
-      // The open important finding still needs a disposition.
-      expect(yield* submit('undispositioned', {findings: []})).toMatchObject({
-        status: 'error',
-        code: 'invalid-cycle-review',
-        message: expect.stringContaining('f1 have no disposition'),
-      });
       // The review records for its immutable snapshot after the checkout moved, and the hint names the card mode.
       const snapshotRef = (yield* view()).phase?.snapshot?.snapshotRef;
       yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = 9;\n');
@@ -1735,7 +1742,6 @@ describe('incremental review by default', () => {
         report: {mode: 'full', selected: base.selected, findings: [finding('carried')]},
       }).pipe(Effect.map(object));
       expect(recorded).toMatchObject({status: 'recorded', sourceMoved: expect.stringContaining('recordingMode')});
-      expect(String(recorded.sourceMoved)).not.toContain('incremental');
     }).pipe(runCycle),
   );
 

@@ -440,15 +440,36 @@ const requireReviewLanes = (review: NativeCycleReview) => {
 };
 
 /**
- * Check the report shape and required lanes without source or history. A failure here is malformed input, not a
- * review attempt. A reviewer violation passes, so that validation records it as an invalid attempt.
+ * Check the report shape, mode, required lanes and, when the earlier review is given, that each of its blocking
+ * findings has a disposition. A failure here is malformed input, not a review attempt. A reviewer violation passes,
+ * so that validation records it as an invalid attempt.
  */
-export function checkNativeCycleReviewInput(snapshot: NativeCycleSnapshot, input: unknown): NativeCycleReview {
+export function checkNativeCycleReviewInput(
+  snapshot: NativeCycleSnapshot,
+  input: unknown,
+  ledger?: NativeCycleReview,
+): NativeCycleReview {
   const review = decodeNativeCycleReview(input);
   requireRecordingMode(snapshot, review);
-  if (!reviewerViolation(snapshot, review)) requireReviewLanes(review);
+  if (!reviewerViolation(snapshot, review)) {
+    requireReviewLanes(review);
+    requireDispositions(ledger, review);
+  }
   return review;
 }
+
+/** The blocking findings of an earlier review, which the next review must carry, resolve or reject. */
+export const nativeCycleOpenFindingIds = (ledger?: NativeCycleReview): string[] =>
+  EffectArray.map(EffectArray.filter(ledger?.findings ?? [], nativeCycleBlockingFinding), finding => finding.id);
+
+const requireDispositions = (ledger: NativeCycleReview | undefined, review: NativeCycleReview) => {
+  const reported = new Set(EffectArray.map(review.findings, finding => finding.id));
+  const missing = EffectArray.filter(nativeCycleOpenFindingIds(ledger), id => !reported.has(id));
+  if (missing.length > 0)
+    fail(
+      `Prior blocking findings ${EffectArray.join(missing, ', ')} have no disposition. Report each one as carried, resolved or rejected with a reason.`,
+    );
+};
 
 /** The recording mode follows the snapshot alone, so a wrong mode is malformed input and never a review attempt. */
 const requireRecordingMode = (snapshot: NativeCycleSnapshot, review: NativeCycleReview) => {
@@ -693,17 +714,7 @@ function checkNativeCycleReviewHistory(
     fail(
       `Findings ${EffectArray.join(reintroduced, ', ')} already exist in the predecessor review. Report them as carried, resolved or rejected instead of new.`,
     );
-  const missing = EffectArray.filter(
-    [...prior.values()],
-    finding => nativeCycleBlockingFinding(finding) && !seen.has(finding.id),
-  );
-  if (missing.length > 0)
-    fail(
-      `Prior blocking findings ${EffectArray.join(
-        EffectArray.map(missing, finding => finding.id),
-        ', ',
-      )} have no disposition. Report each one as carried, resolved or rejected with a reason.`,
-    );
+  requireDispositions(ledger?.review, review);
   const active = EffectArrayPipe(review.findings, __effectArrayValues =>
     EffectArray.filter(
       __effectArrayValues,

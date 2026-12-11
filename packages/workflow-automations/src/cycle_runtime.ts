@@ -759,7 +759,6 @@ export function decodeNativeCycleRuntime(input: unknown): NativeCycleRuntime {
       const basis = snapshots.get(snapshot.findingBasis.snapshotId)?.snapshot;
       if (
         !basis ||
-        snapshot.reviewBasis ||
         !capturedSnapshots.has(basis.snapshotId) ||
         !reviews.has(basis.snapshotId) ||
         basis.tree !== snapshot.findingBasis.tree ||
@@ -787,7 +786,7 @@ export function decodeNativeCycleRuntime(input: unknown): NativeCycleRuntime {
     const basis = nativeCycleReviewContext(runtime, snapshot);
     if (
       snapshot.version === 4
-        ? (snapshot.reviewBasis && !basis.previous) || (snapshot.findingBasis && !basis.findingBasis)
+        ? snapshot.reviewBasis && !basis.previous
         : (snapshot.previous || snapshot.supersedes) && !basis.previous && !snapshot.unreviewedSupersession
     )
       fail('Review history lost its prior finding ledger.');
