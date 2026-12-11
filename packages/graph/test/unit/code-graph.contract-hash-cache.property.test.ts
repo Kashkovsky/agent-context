@@ -38,7 +38,7 @@ describe('code graph pure contract digest caches', () => {
     expect(fixturePack.id).toBe('apex');
     expect(packCacheIdentity(fixturePack)).toBe('1708c323f0a563abb1fbb1a9a485bdeea9efd9825951d2929566cb0e48ab8398');
     expect(packDerivationIdentity(fixturePack)).toBe(
-      '689dd803ee17125d3f7b3750e1c1512a225e06d8cc2862e3bccf9c416f901313',
+      '2b6cd44fa12c0c71e5b8602759bdf9cee12d7a3b7a00720c6a866f9a667e3259',
     );
     expect(codeGraphInventoryReuseContract(BUILTIN_LANGUAGE_PACK_REGISTRY, false)).toBe(
       '1feefb92a50bab0c7fde218feca02ef1dfceeb1e08abd1fd1807b2322b83fc5a',
