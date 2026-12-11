@@ -25,7 +25,7 @@ import {basename, dirname, join, sep} from '@threadnote/testing/node-path';
 import {afterEach} from 'vitest';
 import {describe, expect, it, it as effectIt} from '@effect/vitest';
 import * as BunServices from '@effect/platform-bun/BunServices';
-import {Effect, FileSystem, Layer, Option, Path, PlatformError} from 'effect';
+import {DateTime, Effect, FileSystem, Layer, Option, Path, PlatformError} from 'effect';
 import {TestClock} from 'effect/testing';
 import * as FC from 'fast-check';
 import {CommandExecutor, runCommandEffect} from '@threadnote/platform/command';
@@ -351,10 +351,36 @@ describe('code graph private local provenance', () => {
     ).toEqual([]);
   });
 
+  effectIt.effect('keeps the prior usedAt on a passive refresh and writes a fresh one for a real use', () =>
+    Effect.gen(function* () {
+      const fixture = yield* effectProvenanceFixture();
+      const start = Date.parse('2026-12-11T00:00:00.000Z');
+      const refreshWindow = 10 * 60 * 1000;
+      const usedAt = () => {
+        const record = readRecord(fixture.sidecar);
+        return record.schemaVersion === 2 ? record.usedAt : undefined;
+      };
+      const iso = (milliseconds: number) => DateTime.formatIso(DateTime.makeUnsafe(milliseconds));
+      yield* TestClock.setTime(start);
+
+      yield* recordVerifiedCodeGraphLocalAssociation(fixture.home, fixture.identity, {use: true});
+      expect(usedAt()).toBe(iso(start));
+
+      yield* TestClock.setTime(start + refreshWindow);
+      yield* recordVerifiedCodeGraphLocalAssociation(fixture.home, fixture.identity);
+      expect(readRecord(fixture.sidecar).observedAt).toBe(iso(start + refreshWindow));
+      expect(usedAt()).toBe(iso(start));
+
+      yield* TestClock.setTime(start + 2 * refreshWindow);
+      yield* recordVerifiedCodeGraphLocalAssociation(fixture.home, fixture.identity, {use: true});
+      expect(usedAt()).toBe(iso(start + 2 * refreshWindow));
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
   effectIt.effect('uses one complete Git resolution per concurrent cadence-hit status observation', () =>
     Effect.gen(function* () {
       const fixture = yield* effectProvenanceFixture();
-      yield* recordVerifiedCodeGraphLocalAssociation(fixture.home, fixture.identity);
+      yield* recordVerifiedCodeGraphLocalAssociation(fixture.home, fixture.identity, {use: true});
       const branch = Effect2.pipe(
         (yield* runCommandEffect('git', ['-C', fixture.root, 'symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout,
         EffectString.trim,

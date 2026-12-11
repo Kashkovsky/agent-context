@@ -899,6 +899,7 @@ export function makeCodeGraphStoreLifecycleMethods(runtime: CodeGraphStoreRuntim
                   options?.requireReconciliationSchema === true,
                   options?.cleanupEvidence,
                   options?.scopeId,
+                  options?.idleBeforeMilliseconds,
                 );
                 if (result.state === 'removed' || result.state === 'already-removed')
                   yield* cancelCodeGraphEmbeddingDemandSql(sql, {

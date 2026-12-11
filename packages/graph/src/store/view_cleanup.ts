@@ -101,6 +101,7 @@ const removeActiveView = Effect.fn('codeGraph.removeActiveView')(function* (
   requireReconciliationSchema = false,
   cleanupEvidence?: CodeGraphRemovedViewCleanupEvidence,
   scopeId: string = CODE_GRAPH_FULL_REPOSITORY_SCOPE_KEY,
+  idleBeforeMilliseconds?: number,
 ) {
   yield* validateViewRemovalTarget(worktreeId, expectedSnapshotId);
   if (cleanupEvidence !== undefined && !validRemovedViewCleanupEvidence(cleanupEvidence)) {
@@ -165,6 +166,18 @@ const removeActiveView = Effect.fn('codeGraph.removeActiveView')(function* (
           observedState: 'active',
           state: 'stale-target',
         } satisfies CodeGraphViewRemovalResult;
+      }
+      // The store guard checks activation time; the reconciler separately checks last real use.
+      if (activeSnapshotId !== undefined && idleBeforeMilliseconds !== undefined) {
+        if (Date.parse(String(activeActivatedAt)) > idleBeforeMilliseconds) {
+          return {expectedSnapshotId, state: 'in-use'} satisfies CodeGraphViewRemovalResult;
+        }
+        const now = yield* Clock.currentTimeMillis;
+        const leases = yield* sql<{readonly present: number}>`
+          SELECT 1 AS present FROM snapshot_leases
+          WHERE snapshot_id = ${expectedSnapshotId} AND expires_at > ${now} LIMIT 1
+        `;
+        if (leases.length > 0) return {expectedSnapshotId, state: 'in-use'} satisfies CodeGraphViewRemovalResult;
       }
       if (activeSnapshotId === undefined) {
         if (removedSnapshotId === expectedSnapshotId) {

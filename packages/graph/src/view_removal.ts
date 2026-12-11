@@ -55,7 +55,7 @@ export interface CodeGraphViewRemovalActionResult {
   readonly retiredSnapshots?: number;
   readonly scopeId?: string;
   readonly snapshotId: string;
-  readonly state: 'already-removed' | 'not-found' | 'ready' | 'removed' | 'stale-target';
+  readonly state: 'already-removed' | 'in-use' | 'not-found' | 'ready' | 'removed' | 'stale-target';
   readonly type: 'code-graph-view-removal';
   readonly version: 1;
   readonly warnings: readonly CodeGraphViewRemovalWarning[];

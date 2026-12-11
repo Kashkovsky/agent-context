@@ -60,6 +60,7 @@ const diagnoseDatabase = Effect.fn('codeGraph.diagnoseDatabase')(function* () {
     snapshotFileCitationBaseIndexes: snapshotFileCitation.baseIndexes,
     snapshotFileCitationSchema: snapshotFileCitation.state,
     readySnapshots: counts.get('ready') ?? 0,
+    retiredSnapshots: counts.get('retired') ?? 0,
     persistentExtensionSchemaRevision,
     schemaVersion: Number.isSafeInteger(schemaVersion) ? schemaVersion : undefined,
   } satisfies CodeGraphDatabaseHealth;

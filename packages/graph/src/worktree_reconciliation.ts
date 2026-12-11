@@ -1,6 +1,6 @@
 import {SecureRandom} from 'effect/crypto';
 import {Array as EffectArray, Option as EffectOption} from 'effect';
-import {Effect, FileSystem, Path, Schema} from 'effect';
+import {Clock, Effect, FileSystem, Path, Schema} from 'effect';
 import {CommandExecutor} from '@threadnote/platform/command';
 import {SystemInfo} from '@threadnote/platform/system';
 import {succeedUndefined} from '@threadnote/platform/optional';
@@ -34,6 +34,12 @@ import {reconcileCodeGraphScopeRetirements} from './scope/retirement.js';
 export {type CodeGraphWorktreeReconciliationCandidate} from './store.js';
 
 export const CODE_GRAPH_WORKTREE_RECONCILIATION_CANDIDATE_LIMIT = 32;
+
+/** A linked worktree view unused for this long is released even while its path and Git registration remain. */
+/** Idle candidates tried per tick, so one kept candidate cannot block the rest. */
+const CODE_GRAPH_WORKTREE_IDLE_ATTEMPT_LIMIT = 4;
+
+export const CODE_GRAPH_WORKTREE_IDLE_RELEASE_MILLISECONDS = 3 * 24 * 60 * 60 * 1000;
 
 class CodeGraphWorktreeAuthorityChanged extends Schema.TaggedError<
   CodeGraphWorktreeAuthorityChanged,
@@ -85,6 +91,7 @@ export type CodeGraphWorktreeReconciliationResult =
   | {
       readonly expectedSnapshotId: string;
       readonly nextCursor: string;
+      readonly reason?: 'idle';
       readonly retiredSnapshots: number;
       readonly state: 'removed';
       readonly worktreeId: string;
@@ -96,6 +103,7 @@ export type CodeGraphWorktreeReconciliationResult =
         | 'anchor-unavailable'
         | 'evidence-changed'
         | 'external-maintenance'
+        | 'idle-in-use'
         | 'no-anchor'
         | 'no-candidates'
         | 'no-missing-candidates'
@@ -136,6 +144,7 @@ export interface CodeGraphWorktreeReconciliationDependencies {
     input: CodeGraphWorktreeReconciliationTick,
     candidate: CodeGraphWorktreeReconciliationCandidate,
     cleanupEvidence: CodeGraphRemovedViewCleanupEvidence,
+    options?: {readonly idleBeforeMilliseconds?: number},
   ) => Effect.Effect<CodeGraphViewRemovalResult, unknown>;
   readonly resolveAnchor: (cwd: string) => Effect.Effect<RepositoryIdentity, unknown>;
   readonly withTargetLock: <A, E>(
@@ -160,6 +169,72 @@ interface MissingCandidate {
 export const makeCodeGraphWorktreeReconciler = Effect.fn('codeGraph.makeWorktreeReconciler')(
   (dependencies: CodeGraphWorktreeReconciliationDependencies) =>
     Effect.sync(() => {
+      const releaseIdleTarget = (
+        input: CodeGraphWorktreeReconciliationTick,
+        idle: MissingCandidate,
+        cutoff: number,
+        nextCursor: string,
+        expectedAnchor: RepositoryIdentity,
+        initialAnchor: RepositoryIdentity,
+      ) =>
+        dependencies
+          .withTargetLock(
+            input,
+            idle.candidate.worktreeId,
+            Effect.gen(function* () {
+              const maintenanceIntent = yield* dependencies
+                .maintenanceIntentActive(input.threadnoteHome)
+                .pipe(Effect.option);
+              if (maintenanceIntent._tag === 'None') {
+                return {nextCursor, reason: 'catalog-unavailable', state: 'deferred'} as const;
+              }
+              if (maintenanceIntent.value) {
+                return {nextCursor, reason: 'external-maintenance', state: 'preserved'} as const;
+              }
+              const finalEvidence = yield* dependencies
+                .readEvidenceCandidate(input.threadnoteHome, {
+                  checkoutId: input.checkoutId,
+                  repositoryId: idle.candidate.repositoryId,
+                  worktreeId: idle.candidate.worktreeId,
+                })
+                .pipe(Effect.option);
+              if (
+                finalEvidence._tag === 'None' ||
+                finalEvidence.value.state !== 'candidate' ||
+                !sameCodeGraphWorktreeReconciliationEvidenceCandidate(finalEvidence.value, idle.evidence)
+              ) {
+                return {nextCursor, reason: 'evidence-changed', state: 'preserved'} as const;
+              }
+              const finalAnchor = yield* dependencies.resolveAnchor(expectedAnchor.repoRoot).pipe(Effect.option);
+              if (
+                finalAnchor._tag === 'None' ||
+                !sameLiveAnchor(finalAnchor.value, initialAnchor, input.checkoutId) ||
+                finalAnchor.value.worktreeId === idle.candidate.worktreeId
+              ) {
+                return {nextCursor, reason: 'anchor-unavailable', state: 'preserved'} as const;
+              }
+              return yield* dependencies
+                .removeView(
+                  input,
+                  idle.candidate,
+                  {
+                    recordDigest: finalEvidence.value.recordDigest,
+                    recordIdentity: finalEvidence.value.recordIdentity,
+                    repositoryId: finalEvidence.value.repositoryId,
+                  },
+                  {idleBeforeMilliseconds: cutoff},
+                )
+                .pipe(
+                  Effect.match({
+                    onFailure: cause => removalFailure(nextCursor, cause),
+                    onSuccess: removed => removalResult(nextCursor, idle.candidate, removed, 'idle'),
+                  }),
+                );
+            }),
+            idle.candidate.scopeId,
+          )
+          .pipe(Effect.match({onFailure: cause => lockFailure(nextCursor, cause), onSuccess: result => result}));
+
       const tick = (input: CodeGraphWorktreeReconciliationTick) =>
         Effect.gen(function* () {
           let expectedAnchor = input.anchorIdentity;
@@ -263,6 +338,30 @@ export const makeCodeGraphWorktreeReconciler = Effect.fn('codeGraph.makeWorktree
             () => -1,
           );
           if (targetIndex < 0) {
+            const cutoff = (yield* Clock.currentTimeMillis) - CODE_GRAPH_WORKTREE_IDLE_RELEASE_MILLISECONDS;
+            const idleTargets = EffectArray.take(
+              EffectArray.filter(evidenceCandidates, entry => {
+                const usedAt = entry.evidence.usedAt;
+                if (usedAt === undefined) return false;
+                const used = Date.parse(usedAt);
+                return Number.isFinite(used) && used <= cutoff;
+              }),
+              CODE_GRAPH_WORKTREE_IDLE_ATTEMPT_LIMIT,
+            );
+            let lastIdle: CodeGraphWorktreeReconciliationResult | undefined;
+            for (const idle of idleTargets) {
+              const attempt = yield* releaseIdleTarget(
+                input,
+                idle,
+                cutoff,
+                nextCursor,
+                expectedAnchor,
+                initialAnchor.value,
+              );
+              if (attempt.state === 'removed' || attempt.state === 'deferred') return attempt;
+              lastIdle = attempt;
+            }
+            if (lastIdle !== undefined) return lastIdle;
             return {
               nextCursor,
               reason: completeInitialAuthority.pathStates.includes('missing')
@@ -388,36 +487,14 @@ export const makeCodeGraphWorktreeReconciler = Effect.fn('codeGraph.makeWorktree
                   })
                   .pipe(
                     Effect.match({
-                      onFailure: cause => {
-                        if (Schema.is(CodeGraphMaintenanceActiveError)(cause)) {
-                          return {nextCursor, reason: 'external-maintenance', state: 'preserved'} as const;
-                        }
-                        return {
-                          nextCursor,
-                          reason: Schema.is(CodeGraphStoreBusyError)(cause)
-                            ? ('writer-busy' as const)
-                            : ('catalog-unavailable' as const),
-                          state: 'deferred',
-                        } as const;
-                      },
+                      onFailure: cause => removalFailure(nextCursor, cause),
                       onSuccess: removed => removalResult(nextCursor, target.candidate, removed),
                     }),
                   );
               }),
               target.candidate.scopeId,
             )
-            .pipe(
-              Effect.match({
-                onFailure: cause => ({
-                  nextCursor,
-                  reason: Schema.is(CodeGraphStoreBusyError)(cause)
-                    ? ('target-busy' as const)
-                    : ('catalog-unavailable' as const),
-                  state: 'deferred' as const,
-                }),
-                onSuccess: result => result,
-              }),
-            );
+            .pipe(Effect.match({onFailure: cause => lockFailure(nextCursor, cause), onSuccess: result => result}));
           return locked;
         });
 
@@ -467,10 +544,13 @@ export const makeLiveCodeGraphWorktreeReconciler = Effect.fn('codeGraph.makeLive
       provideLive(observeCodeGraphWorktreeReconciliationAuthority(identity, targets)),
     readEvidenceCandidate: (threadnoteHome, target) =>
       provideLive(readCodeGraphWorktreeReconciliationEvidenceCandidate(threadnoteHome, target)),
-    removeView: (input, candidate, cleanupEvidence) =>
+    removeView: (input, candidate, cleanupEvidence, options) =>
       store.removeView(input.databasePath, candidate.worktreeId, candidate.snapshotId, {
         beforeDatabaseOpen: () => verifyDatabaseAuthority(input, 'reconciliation'),
         cleanupEvidence,
+        ...(options?.idleBeforeMilliseconds === undefined
+          ? {}
+          : {idleBeforeMilliseconds: options.idleBeforeMilliseconds}),
         scopeId: candidate.scopeId,
         requireReconciliationSchema: true,
         waitTimeoutMilliseconds: 0,
@@ -503,15 +583,41 @@ function authorityTarget(
   };
 }
 
+function lockFailure(nextCursor: string, cause: unknown) {
+  return {
+    nextCursor,
+    reason: Schema.is(CodeGraphStoreBusyError)(cause) ? ('target-busy' as const) : ('catalog-unavailable' as const),
+    state: 'deferred' as const,
+  };
+}
+
+function removalFailure(nextCursor: string, cause: unknown) {
+  if (Schema.is(CodeGraphMaintenanceActiveError)(cause)) {
+    return {nextCursor, reason: 'external-maintenance', state: 'preserved'} as const;
+  }
+  return {
+    nextCursor,
+    reason: Schema.is(CodeGraphStoreBusyError)(cause) ? ('writer-busy' as const) : ('catalog-unavailable' as const),
+    state: 'deferred',
+  } as const;
+}
+
 function removalResult(
   nextCursor: string,
   candidate: CodeGraphWorktreeReconciliationCandidate,
   result: CodeGraphViewRemovalResult,
+  release?: 'idle',
 ): CodeGraphWorktreeReconciliationResult {
+  if (result.state === 'in-use') {
+    return release === 'idle'
+      ? {nextCursor, reason: 'idle-in-use', state: 'preserved'}
+      : {nextCursor, reason: 'stale-target', state: 'preserved'};
+  }
   if (result.state === 'removed') {
     return {
       expectedSnapshotId: candidate.snapshotId,
       nextCursor,
+      ...(release === undefined ? {} : {reason: release}),
       retiredSnapshots: result.retiredSnapshots,
       state: 'removed',
       worktreeId: candidate.worktreeId,
