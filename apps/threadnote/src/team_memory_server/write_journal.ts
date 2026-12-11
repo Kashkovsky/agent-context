@@ -5,6 +5,7 @@ import {
   FileSystem,
   Option,
   Path,
+  Queue,
   Schema,
   Semaphore,
   String as EffectString,
@@ -60,8 +61,19 @@ const ResolvedRecord = Schema.Struct({
   sequences: Schema.Array(Schema.Int),
   at: Schema.Finite,
 });
-const JournalLine = Schema.Union([WriteRecord, PushedRecord, ConflictRecord, ResolvedRecord]);
+/**
+ * Volume recovery: the change feed of the lost volume reached this sequence, so the next write takes a higher one and
+ * the feed sequence never moves back.
+ */
+const FloorRecord = Schema.Struct({
+  type: Schema.Literal('floor'),
+  sequence: Schema.Int,
+  at: Schema.Finite,
+});
+const JournalLine = Schema.Union([WriteRecord, PushedRecord, ConflictRecord, ResolvedRecord, FloorRecord]);
+
 const decodeLine = Schema.decodeUnknownOption(Schema.fromJsonString(JournalLine));
+export type TeamMemoryJournalLine = typeof JournalLine.Type;
 
 export type TeamMemoryWriteRecord = typeof WriteRecord.Type;
 
@@ -92,15 +104,16 @@ export function teamMemoryOperationSequence(operationId: string): number | undef
 }
 
 /**
- * The append-only write journal of the team memory writer, one JSON record per line. Each write record takes the
- * next sequence, across every share and handoff, so the sequence grows by one for each write and survives a
- * restart. `pushed` and `conflict` records carry no sequence; they mark the state of earlier writes. Each append is
- * fsynced before it returns, so a receipt never names a sequence that a crash can lose. A torn last line from a
- * crash is skipped on load, and the next append starts on a new line.
+ * The append-only write journal of the team memory writer, one JSON record per line. Each write batch takes the
+ * next sequence, across every share and handoff, so the sequence grows by one for each batch and survives a
+ * restart; the change feed uploads one record per batch with that sequence (see `change_feed.ts`). `pushed` and
+ * `conflict` records carry no sequence; they mark the state of earlier writes. Each append is fsynced before it
+ * returns, so a receipt never names a sequence that a crash can lose. A torn last line from a crash is skipped on
+ * load, and the next append starts on a new line.
  *
  * Memory stays bounded: it keeps the latest record of each URI, the unpushed committed writes, and the conflict
  * writes. An older record that is pushed or replaced leaves memory, and its status is `settled`.
- * TODO(P5 snapshot): compact the journal file on disk; it still grows by one line per write.
+ * TODO(journal compaction): compact the journal file on disk; it still grows by one line per write.
  */
 export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(function* (agentContextHome: string) {
   const fs = yield* FileSystem.FileSystem;
@@ -135,7 +148,8 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
       retained.delete(record.sequence);
   };
   const apply = (line: typeof JournalLine.Type) => {
-    if (line.type === 'write' && line.kind === 'remote') {
+    if (line.type === 'floor') sequence = Math.max(sequence, line.sequence);
+    else if (line.type === 'write' && line.kind === 'remote') {
       latestRemoteByUri.set(line.uri, line);
       if (line.share !== undefined) lastByShare.set(line.share, line.sequence);
       sequence = Math.max(sequence, line.sequence);
@@ -182,6 +196,8 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
     if (Option.isSome(decoded)) apply(decoded.value);
   }
   const lock = yield* Semaphore.make(1);
+  /** Signals each append, for the change feed uploader. */
+  const appended = yield* Queue.sliding<void>(1);
   const services = yield* Effect.context<FileSystem.FileSystem>();
 
   /** True when the journal file has bytes and its last byte is not a newline, for example after a torn append. */
@@ -217,38 +233,62 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
         yield* handle.sync;
         if (created) yield* syncDirectoryBestEffort(fs, directory);
         for (const line of lines) apply(line);
+        yield* Queue.offer(appended, undefined);
       }),
     );
   const writeLine = (line: typeof JournalLine.Type) => writeLines([line]);
 
   /**
-   * Appends write records with one fsync; each takes the next sequence in order. The sequence is taken before the
-   * write: after a failed write or fsync the line may still reach the disk, so the sequence is never given to another
-   * record.
+   * Appends the write records of one batch with one fsync. The batch takes the next sequence, and every record of it
+   * carries that sequence, so the sequence grows by one for each batch and the change feed has one record for it. The
+   * sequence is taken before the write: after a failed write or fsync the line may still reach the disk, so the
+   * sequence is never given to another batch.
    */
-  const appendRecords = (entries: EffectArray.NonEmptyReadonlyArray<TeamMemoryWriteAppend>) =>
+  const appendBatch = (entries: EffectArray.NonEmptyReadonlyArray<TeamMemoryWriteAppend>) =>
     Semaphore.withPermits(
       lock,
       1,
     )(
       Effect.gen(function* () {
         const at = yield* Clock.currentTimeMillis;
-        const records = EffectArray.map(entries, (entry): TeamMemoryWriteRecord => {
-          sequence += 1;
-          return {type: 'write', sequence, at, ...entry};
-        });
+        sequence += 1;
+        const batch = sequence;
+        const records = EffectArray.map(entries, (entry): TeamMemoryWriteRecord => ({
+          type: 'write',
+          sequence: batch,
+          at,
+          ...entry,
+        }));
         yield* writeLines(records);
         return records;
       }),
     ).pipe(Effect.provideContext(services));
 
-  const append = (entry: TeamMemoryWriteAppend) => Effect.map(appendRecords([entry]), EffectArray.headNonEmpty);
+  const append = (entry: TeamMemoryWriteAppend) => Effect.map(appendBatch([entry]), EffectArray.headNonEmpty);
 
-  /** Appends several write records with one fsync, for the remote changes of one store follow. */
-  const appendMany = (entries: readonly TeamMemoryWriteAppend[]) =>
+  /**
+   * Appends the `remote` records of one store follow as one batch with one sequence and one fsync. Only `remote`
+   * records share a sequence: a server write is one batch of its own, so its sequence names its operation.
+   */
+  const appendMany = (entries: readonly (TeamMemoryWriteAppend & {readonly kind: 'remote'})[]) =>
     EffectArray.isReadonlyArrayNonEmpty(entries)
-      ? appendRecords(entries)
+      ? appendBatch(entries)
       : Effect.succeed<readonly TeamMemoryWriteRecord[]>([]);
+
+  /**
+   * Volume recovery: the next batch takes a sequence above `floor`, the last sequence of the restored change feed.
+   * A journal that has a higher sequence already keeps it.
+   */
+  const raiseFloor = (floor: number) =>
+    Semaphore.withPermits(
+      lock,
+      1,
+    )(
+      Effect.gen(function* () {
+        if (sequence >= floor) return;
+        yield* writeLine({type: 'floor', sequence: floor, at: yield* Clock.currentTimeMillis});
+      }),
+    ).pipe(Effect.provideContext(services));
 
   const markPushed = (share: string, through: number) =>
     Semaphore.withPermits(
@@ -285,6 +325,38 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
           }),
         ).pipe(Effect.provideContext(services));
 
+  /**
+   * The complete journal lines after byte `offset`, read under the append lock, so no append is in flight and each
+   * complete line belongs to a whole batch. A torn line from a failed append does not decode and is skipped. Returns
+   * the lines and the byte offset after the last complete line.
+   */
+  const readFrom = (offset: number) =>
+    Semaphore.withPermits(
+      lock,
+      1,
+    )(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const info = yield* fs.stat(file).pipe(Effect.option);
+          const size = Option.isNone(info) ? 0 : Number(info.value.size);
+          if (size <= offset) return {lines: [] as readonly TeamMemoryJournalLine[], offset: Math.min(offset, size)};
+          const handle = yield* fs.open(file, {flag: 'r'});
+          yield* handle.seek(BigInt(offset), 'start');
+          const bytes = Option.getOrElse(yield* handle.readAlloc(size - offset), () => new Uint8Array());
+          const end = bytes.lastIndexOf(0x0a);
+          if (end < 0) return {lines: [] as readonly TeamMemoryJournalLine[], offset};
+          const lines = EffectArray.flatMap(
+            EffectString.split('\n')(new TextDecoder().decode(bytes.subarray(0, end + 1))),
+            raw => {
+              const decoded = decodeLine(raw);
+              return Option.isSome(decoded) ? [decoded.value] : [];
+            },
+          );
+          return {lines, offset: offset + end + 1};
+        }),
+      ),
+    ).pipe(Effect.provideContext(services));
+
   const isPushed = (record: TeamMemoryWriteRecord) =>
     record.committed &&
     record.share !== undefined &&
@@ -295,6 +367,10 @@ export const makeTeamMemoryWriteJournal = Effect.fn('teamMemory.writeJournal')(f
   return {
     append,
     appendMany,
+    /** Signals each append; the change feed uploader waits on it. */
+    appended,
+    raiseFloor,
+    readFrom,
     markConflict,
     markPushed,
     markResolved,

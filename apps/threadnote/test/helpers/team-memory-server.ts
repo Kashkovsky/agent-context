@@ -1,7 +1,10 @@
 import {Array as EffectArray, Effect, FileSystem, Path, type Scope, String as EffectString} from 'effect';
+import {TestClock} from 'effect/testing';
 import * as HttpEffect from 'effect/http/HttpEffect';
 import type * as HttpServerRequest from 'effect/http/HttpServerRequest';
 import type {EffectMcpServerAdapter} from '@threadnote/threadnote/effect/ai/mcp';
+import type {SharedMemoryServerMode} from '@threadnote/threadnote/effect/share/lock';
+import {writeSharedWorktreeFile} from '@threadnote/threadnote/share/git';
 import {
   DEFAULT_TEAM_MEMORY_LIMITS,
   makeTeamMemoryConfigSource,
@@ -9,7 +12,9 @@ import {
 } from '@threadnote/threadnote/team_memory_server/config';
 import {makeTeamMemoryHttpApp, type TeamMemoryHttpAppOptions} from '@threadnote/threadnote/team_memory_server/http';
 import type {CommandResult} from '@threadnote/platform/command';
-import type {ShareGitRunner} from '@threadnote/threadnote/team_memory_server/write_pipeline';
+import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
+import {makeTeamMemoryWriter, type ShareGitRunner} from '@threadnote/threadnote/team_memory_server/write_pipeline';
+import {runCommand} from '@threadnote/threadnote/utils';
 
 export const TEAM_MEMORY_FIXTURE_TOKEN = 'fixture-gateway-token';
 export const TEAM_MEMORY_IDENTITY_TOOL = 'identity_fixture';
@@ -229,3 +234,93 @@ export function makeScriptedShareGit(
     runner,
   };
 }
+
+/**
+ * A writer over a data home with one empty share worktree `docs`; Git is scripted. `prepare` runs on the data home
+ * before the writer starts.
+ */
+export const startScriptedWriter = Effect.fnUntraced(function* (
+  git: ReturnType<typeof makeScriptedShareGit>,
+  prepare: (home: string) => Effect.Effect<void, unknown, FileSystem.FileSystem | Path.Path> = () => Effect.void,
+  user = 'refresh-user',
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const home = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-refresh-'});
+  const worktree = path.join(home, 'shared', 'docs');
+  yield* fs.makeDirectory(path.join(worktree, 'durable', 'projects'), {recursive: true});
+  yield* prepare(home);
+  return yield* makeTeamMemoryWriter({
+    batchWindowMilliseconds: 0,
+    git: git.runner,
+    metrics: makeTeamMemoryMetrics(),
+    runtime: {account: 'local', agentContextHome: home, agentId: 'threadnote', user},
+    shares: [{id: 'docs', worktree}],
+  });
+});
+
+/** Lets the forked fibers run, without moving the test clock. */
+export const settleFibers = Effect.gen(function* () {
+  for (let attempt = 0; attempt < 20; attempt += 1) yield* TestClock.withLive(Effect.sleep('2 millis'));
+});
+
+/** Waits until a condition holds, without moving the test clock; the pipeline fibers do real file I/O. */
+export const untilTrue = <E = never, R = never>(what: string, check: () => boolean | Effect.Effect<boolean, E, R>) =>
+  Effect.gen(function* () {
+    for (let attempt = 0; attempt < 1000; attempt += 1) {
+      const checked = check();
+      if (typeof checked === 'boolean' ? checked : yield* checked) return;
+      yield* TestClock.withLive(Effect.sleep('5 millis'));
+    }
+    return yield* Effect.die(new Error(`Timed out waiting for ${what}`));
+  });
+
+/** Runs Git in a directory and returns its trimmed standard output. */
+export const gitIn = (cwd: string, ...args: readonly string[]) =>
+  Effect.map(runCommand('git', ['-C', cwd, ...args]), result => EffectString.trim(result.stdout));
+
+/** Sets a commit identity in a clone. */
+export const gitIdentity = (cwd: string) =>
+  Effect.andThen(
+    gitIn(cwd, 'config', 'user.email', 'writer@example.test'),
+    gitIn(cwd, 'config', 'user.name', 'Writer'),
+  );
+
+/** A local bare remote on branch `main` with one memory file `durable/projects/mobile-app/release-train.md`. */
+export const makeBareShareRemote = Effect.fnUntraced(function* (root: string, name: string, memory: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const bare = path.join(root, 'remote', `${name}.git`);
+  yield* fs.makeDirectory(bare, {recursive: true});
+  yield* gitIn(bare, 'init', '--bare', '-b', 'main');
+  const seed = path.join(root, `seed-${name}`);
+  yield* runCommand('git', ['clone', bare, seed]);
+  yield* gitIdentity(seed);
+  yield* fs.makeDirectory(path.join(seed, 'durable', 'projects', 'mobile-app'), {recursive: true});
+  yield* fs.writeFileString(path.join(seed, 'durable', 'projects', 'mobile-app', 'release-train.md'), memory);
+  yield* gitIn(seed, 'add', '.');
+  yield* gitIn(seed, 'commit', '-m', 'seed');
+  yield* gitIn(seed, 'push', 'origin', 'HEAD:main');
+  return bare;
+});
+
+/** The durable write that `writeCursorCloudSharedMemory` runs, reduced to its server-mode steps. */
+export const fakeSharedWrite = (worktree: string, topic: string, root: string) => (mode: SharedMemoryServerMode) =>
+  Effect.gen(function* () {
+    const relativePath = `durable/projects/demo/${topic}.md`;
+    return yield* mode.lock(
+      Effect.gen(function* () {
+        yield* writeSharedWorktreeFile(worktree, relativePath, `MEMORY\ntopic: ${topic}\n`);
+        const lines = yield* mode.commit(worktree, relativePath, `cloud: store ${relativePath}`);
+        return {
+          content: [{type: 'text' as const, text: EffectArray.join(lines, '\n')}],
+          structuredContent: {memoryUri: `${root}/${relativePath}`, persistence: 'shared-git-committed'},
+        };
+      }),
+    );
+    // Like the real write, a failure becomes an error result.
+  }).pipe(
+    Effect.catch(error =>
+      Effect.succeed({content: [{type: 'text' as const, text: String(error)}], isError: true as const}),
+    ),
+  );

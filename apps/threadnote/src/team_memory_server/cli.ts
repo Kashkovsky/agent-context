@@ -59,7 +59,8 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     BunHttpServer,
     {acquireSharedRepositoryHomeLease},
     {makeTeamMemoryMetrics},
-    {makeTeamMemoryWriter},
+    {startTeamMemoryWriterRole},
+    {makeLocalDirectoryObjectStore, makeS3ObjectStore},
     admin,
   ] = yield* Effect.promise(() =>
     Promise.all([
@@ -70,7 +71,8 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
       import('@effect/platform-bun/BunHttpServer'),
       import('../effect/share/lock.js'),
       import('./metrics.js'),
-      import('./write_pipeline.js'),
+      import('./recovery.js'),
+      import('./object_store.js'),
       import('./admin.js'),
     ]),
   );
@@ -80,12 +82,31 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   const platform = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   // Limits are read once here; a later change logs a warning and applies after a restart.
   const initial = yield* configSource.current;
+  // Phase 1 runs the writer in every pod, and the writer never runs without volume recovery.
+  if (initial.objectStore === undefined)
+    return yield* TeamMemoryServeError.make({
+      message:
+        'The writer role needs objectStore in the team memory config: the change feed and the snapshots that restore a lost volume go there.',
+    });
   if ((yield* configSource.bearerTokenDigest) === undefined)
     yield* Console.error(
       'Team memory bearer token file is missing, empty or unreadable; every MCP and metrics request gets 401 until a valid token appears.',
     );
   const metrics = makeTeamMemoryMetrics();
-  const writer = yield* makeTeamMemoryWriter({metrics, runtime, shares: []});
+  const objectStoreConfig = initial.objectStore;
+  if ('directory' in objectStoreConfig)
+    yield* Console.error(
+      `Team memory object store is the local directory ${objectStoreConfig.directory}; it is for local runs and tests and does not survive the loss of this machine.`,
+    );
+  const role = yield* startTeamMemoryWriterRole({
+    metrics,
+    objectStore:
+      'directory' in objectStoreConfig
+        ? yield* makeLocalDirectoryObjectStore(objectStoreConfig.directory)
+        : makeS3ObjectStore(objectStoreConfig),
+    runtime,
+  });
+  const writer = role.writer;
   const readiness = Effect.flatMap(configSource.current, config =>
     teamMemoryShareReadiness(runtime, config, writer.hasShare),
   ).pipe(Effect.provideContext(platform));
@@ -129,7 +150,7 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
   // configured share is served, cloned from its remote when it is not registered yet, in its own fiber. The pass runs
   // again on a schedule, so a share added to the config file needs no restart; `/readyz` reports a share that is not
   // served yet.
-  const onboard = yield* makeTeamMemoryOnboarding(runtime, writer);
+  const onboard = yield* makeTeamMemoryOnboarding(runtime, role.onboarding);
   yield* Effect.forkScoped(
     Effect.repeat(
       Effect.flatMap(configSource.current, onboard).pipe(

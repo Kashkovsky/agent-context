@@ -20,7 +20,6 @@ import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import type {SharedMemoryServerMode} from '@threadnote/threadnote/effect/share/lock';
 import {registerMemoryWriteStatusTool} from '@threadnote/threadnote/mcp/server/store';
 import {ShareOperationError} from '@threadnote/threadnote/share/core';
-import {writeSharedWorktreeFile} from '@threadnote/threadnote/share/git';
 import {makeTeamMemoryMetrics, type TeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
 import {DEFAULT_REFRESH_DEBOUNCE_MILLISECONDS} from '@threadnote/threadnote/team_memory_server/refresh_queue';
 import {makeTeamMemoryWriteJournal} from '@threadnote/threadnote/team_memory_server/write_journal';
@@ -32,7 +31,7 @@ import {
 } from '@threadnote/threadnote/team_memory_server/write_pipeline';
 import {TestSystemInfoLayer} from '../helpers/system-layer.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
-import {gitResult, makeScriptedShareGit} from '../helpers/team-memory-server.js';
+import {fakeSharedWrite, gitResult, makeScriptedShareGit} from '../helpers/team-memory-server.js';
 
 const USER = 'pipeline-user';
 const SHARES = ['docs', 'mobile'] as const;
@@ -75,27 +74,6 @@ const startWriter = Effect.fnUntraced(function* (
   });
   return {home, metrics, worktrees, writer};
 });
-
-/** The durable write that `writeCursorCloudSharedMemory` runs, reduced to its server-mode steps. */
-const fakeSharedWrite = (worktree: string, topic: string, root: string) => (mode: SharedMemoryServerMode) =>
-  Effect.gen(function* () {
-    const relativePath = `durable/projects/demo/${topic}.md`;
-    return yield* mode.lock(
-      Effect.gen(function* () {
-        yield* writeSharedWorktreeFile(worktree, relativePath, `MEMORY\ntopic: ${topic}\n`);
-        const lines = yield* mode.commit(worktree, relativePath, `cloud: store ${relativePath}`);
-        return {
-          content: [{type: 'text' as const, text: EffectArray.join(lines, '\n')}],
-          structuredContent: {memoryUri: `${root}/${relativePath}`, persistence: 'shared-git-committed'},
-        };
-      }),
-    );
-    // Like the real write, a failure becomes an error result.
-  }).pipe(
-    Effect.catch(error =>
-      Effect.succeed({content: [{type: 'text' as const, text: String(error)}], isError: true as const}),
-    ),
-  );
 
 const rootOf = (share: string) => `threadnote://user/${USER}/memories/shared/${share}`;
 
@@ -204,6 +182,21 @@ describe('team memory write pipeline', () => {
         sequence: 1,
         share: 'docs',
         shareHealth: 'healthy',
+      });
+    }).pipe(provideTestLayer(ApplicationLayer)),
+  );
+
+  effectIt.effect('a write to a configured share that is still starting gets the retryable share-starting', () =>
+    Effect.gen(function* () {
+      const {writer, worktrees} = yield* startWriter(makeScriptedShareGit(() => ok).runner);
+      const result = yield* writer.writeDurable(
+        'ops',
+        undefined,
+        fakeSharedWrite(worktrees.docs, 'cache', rootOf('ops')),
+      );
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: {failureCode: 'share-starting', retrySafe: true, share: 'ops', state: 'failed'},
       });
     }).pipe(provideTestLayer(ApplicationLayer)),
   );

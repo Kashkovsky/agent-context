@@ -64,6 +64,7 @@ const makeTwoShareHome = Effect.fnUntraced(function* () {
     path.join(root, 'config.json'),
     JSON.stringify({
       bearerTokenFile: 'token',
+      objectStore: {directory: 'object-store'},
       shares: EffectArray.map(SHARES, id => ({id, remote: `git@example.test:team/${id}.git`})),
       version: 1,
     }),

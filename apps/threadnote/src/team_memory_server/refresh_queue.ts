@@ -1,4 +1,4 @@
-import {Cause, Clock, Effect, Queue, type Scope} from 'effect';
+import {Cause, Clock, Effect, Fiber, Queue, type Scope} from 'effect';
 
 /**
  * A notification waits this long for others of its share before the refresh starts, so a burst of publish
@@ -16,9 +16,10 @@ export const MIN_SIGNAL_REFRESH_INTERVAL_MILLISECONDS = 30_000;
 /** The reconcile check: without any signal, each share compares its remote head this often. */
 export const DEFAULT_RECONCILE_INTERVAL_MILLISECONDS = 10 * 60 * 1000;
 
-interface ShareSignals {
+interface ShareEntry {
   readonly signal: Queue.Queue<void>;
   readonly urgent: Queue.Queue<void>;
+  readonly fiber: Fiber.Fiber<void>;
 }
 
 /**
@@ -38,7 +39,7 @@ export const makeShareRefreshQueue = Effect.fnUntraced(function* (
   debounceMilliseconds: number = DEFAULT_REFRESH_DEBOUNCE_MILLISECONDS,
 ) {
   const scope: Scope.Scope = yield* Effect.scope;
-  const shares = new Map<string, ShareSignals>();
+  const shares = new Map<string, ShareEntry>();
 
   const logged = (share: string, what: string) =>
     Effect.catchCause((cause: Cause.Cause<unknown>) =>
@@ -47,13 +48,10 @@ export const makeShareRefreshQueue = Effect.fnUntraced(function* (
         : Effect.as(Effect.logError(`Team memory share ${share}: the ${what} failed.`, cause), false),
     );
 
-  /** True while the queue still serves the share with this signal queue; a removed share ends its fiber. */
-  const serves = (share: string, signal: Queue.Queue<void>) => shares.get(share)?.signal === signal;
-
   const runShare = (share: string, signal: Queue.Queue<void>, urgent: Queue.Queue<void>) =>
     Effect.gen(function* () {
       let lastStart: number | undefined;
-      while (serves(share, signal)) {
+      for (;;) {
         const signalled = yield* Queue.take(signal).pipe(
           Effect.as(true),
           Effect.timeoutOrElse({
@@ -61,7 +59,6 @@ export const makeShareRefreshQueue = Effect.fnUntraced(function* (
             orElse: () => Effect.succeed(false),
           }),
         );
-        if (!serves(share, signal)) return;
         if (!signalled && !(yield* remoteChanged(share).pipe(logged(share, 'reconcile check')))) continue;
         const wait =
           lastStart === undefined
@@ -70,12 +67,12 @@ export const makeShareRefreshQueue = Effect.fnUntraced(function* (
         // An urgent request ends the wait at once.
         if (wait > 0) yield* Queue.take(urgent).pipe(Effect.timeoutOrElse({duration: wait, orElse: () => Effect.void}));
         if (debounceMilliseconds > 0) yield* Effect.sleep(debounceMilliseconds);
-        if (!serves(share, signal)) return;
         // The signals of the window are covered by this refresh; later ones wait as the one pending refresh.
         yield* Queue.clear(signal);
         yield* Queue.clear(urgent);
         lastStart = yield* Clock.currentTimeMillis;
-        yield* refresh(share).pipe(logged(share, 'refresh'));
+        // A removal never cuts a refresh short, so no rebase stops halfway.
+        yield* Effect.uninterruptible(refresh(share).pipe(logged(share, 'refresh')));
       }
     });
 
@@ -85,20 +82,24 @@ export const makeShareRefreshQueue = Effect.fnUntraced(function* (
       if (shares.has(share)) return;
       const signal = yield* Queue.sliding<void>(1);
       const urgent = yield* Queue.sliding<void>(1);
-      shares.set(share, {signal, urgent});
-      yield* Effect.forkIn(runShare(share, signal, urgent), scope);
+      const fiber = yield* Effect.forkIn(runShare(share, signal, urgent), scope);
+      shares.set(share, {fiber, signal, urgent});
     });
 
   /**
-   * Stops the refreshes of a share that left the config: signals are refused at once, and its fiber ends before its
-   * next refresh. A refresh in flight finishes, so no rebase is cut short.
+   * Stops the refreshes of a share that left the config: signals are refused at once, and its fiber is interrupted
+   * without a wait. A refresh in flight finishes first.
    */
   const remove = (share: string) =>
     Effect.suspend(() => {
       const entry = shares.get(share);
       shares.delete(share);
-      return entry === undefined ? Effect.void : Effect.asVoid(Queue.offer(entry.signal, undefined));
+      return entry === undefined ? Effect.void : Effect.asVoid(Effect.forkIn(Fiber.interrupt(entry.fiber), scope));
     });
+
+  /** Keeps only the shares in `ids`: every other share is removed. */
+  const retain = (ids: ReadonlySet<string>) =>
+    Effect.forEach([...shares.keys()], share => (ids.has(share) ? Effect.void : remove(share)), {discard: true});
 
   /**
    * Signals that a share changed. An urgent request skips the minimum signal interval. Returns false when the queue
@@ -115,7 +116,7 @@ export const makeShareRefreshQueue = Effect.fnUntraced(function* (
       });
     });
 
-  return {add, remove, request, shares: () => [...shares.keys()]};
+  return {add, remove, request, retain};
 });
 
 export type ShareRefreshQueue = Effect.Success<ReturnType<typeof makeShareRefreshQueue>>;

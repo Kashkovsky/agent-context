@@ -16,6 +16,7 @@ import {sha256HexSync} from '@threadnote/platform/sha256';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {cursorCloudMemoryRoot, type CursorCloudMemoryScope, type CursorCloudShareScope} from '../cursor/cloud.js';
 import {readTeamsFile, shareTeamAccess} from '../share/index.js';
+import type {TeamMemoryS3Config} from './object_store.js';
 
 /** Share IDs use the team-name rules of the share registry in the data home. */
 const ShareId = Schema.String.check(Schema.isPattern(/^(?!\.+$)[a-z0-9][a-z0-9._-]*$/u));
@@ -39,6 +40,21 @@ const TeamMemoryLimitsConfig = Schema.Struct({
   maxRequestBodyBytes: Schema.optionalKey(PositiveInt),
 });
 
+/**
+ * Where the change feed and the snapshots go: an S3 bucket, whose credentials come from the environment, never from
+ * this file, or, for local runs and tests only, a directory. The writer role refuses to start without it, so a pilot
+ * never runs without volume recovery.
+ */
+const TeamMemoryObjectStoreConfig = Schema.Union([
+  Schema.Struct({
+    bucket: Schema.String.check(Schema.isMinLength(1)),
+    prefix: Schema.optionalKey(Schema.String),
+    region: Schema.optionalKey(Schema.String),
+    endpoint: Schema.optionalKey(Schema.String),
+  }),
+  Schema.Struct({directory: Schema.String.check(Schema.isMinLength(1))}),
+]);
+
 const TeamMemoryServerConfigFile = Schema.Struct({
   version: Schema.Literal(1),
   bearerTokenFile: Schema.String.check(Schema.isMinLength(1)),
@@ -46,6 +62,7 @@ const TeamMemoryServerConfigFile = Schema.Struct({
   githubWebhookSecretFile: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1))),
   shares: Schema.Array(TeamMemoryShareConfig).check(Schema.isMinLength(1)),
   limits: Schema.optionalKey(TeamMemoryLimitsConfig),
+  objectStore: Schema.optionalKey(TeamMemoryObjectStoreConfig),
 });
 
 const decodeConfigFile = Schema.decodeUnknownEffect(Schema.fromJsonString(TeamMemoryServerConfigFile));
@@ -79,6 +96,8 @@ export interface TeamMemoryServerConfig {
   readonly bearerTokenFile: string;
   readonly githubWebhookSecretFile?: string;
   readonly limits: TeamMemoryLimits;
+  /** The S3 bucket, or a local directory (an absolute path) for local runs and tests. */
+  readonly objectStore?: TeamMemoryS3Config | {readonly directory: string};
   readonly shares: readonly TeamMemoryShare[];
 }
 
@@ -173,6 +192,14 @@ export const parseTeamMemoryServerConfig = (text: string, configDirectory: strin
           ? {}
           : {githubWebhookSecretFile: path.resolve(configDirectory, file.githubWebhookSecretFile)}),
         limits: {...DEFAULT_TEAM_MEMORY_LIMITS, ...file.limits},
+        ...(file.objectStore === undefined
+          ? {}
+          : {
+              objectStore:
+                'directory' in file.objectStore
+                  ? {directory: path.resolve(configDirectory, file.objectStore.directory)}
+                  : file.objectStore,
+            }),
         shares: EffectArray.map(file.shares, share => ({
           id: share.id,
           ...(share.remote === undefined ? {} : {remote: share.remote}),

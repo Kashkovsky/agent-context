@@ -1,0 +1,224 @@
+import {it as effectIt} from '@effect/vitest';
+import {Duration, Effect, Fiber, FileSystem, Path, Predicate, String as EffectString} from 'effect';
+import {describe, expect} from 'vitest';
+import {loadRecallIndexData} from '@threadnote/recall/index';
+import {EffectMcpServerRegistry} from '@threadnote/threadnote/effect/ai/mcp';
+import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
+import {registerTeamMemoryTools} from '@threadnote/threadnote/mcp/server/index';
+import {runShareInit} from '@threadnote/threadnote/share/admin';
+import {
+  DEFAULT_TEAM_MEMORY_LIMITS,
+  makeTeamMemoryConfigSource,
+  makeTeamMemoryOnboarding,
+  teamMemoryScope,
+} from '@threadnote/threadnote/team_memory_server/config';
+import {makeTeamMemoryMetrics} from '@threadnote/threadnote/team_memory_server/metrics';
+import {
+  makeTeamMemoryRecallGate,
+  teamMemoryToolHandlerWrapper,
+} from '@threadnote/threadnote/team_memory_server/recall_gate';
+import {markShareOnboarding, TEAM_MEMORY_STORE_SYNC_PATH} from '@threadnote/threadnote/team_memory_server/reconcile';
+import {makeTeamMemoryWriter} from '@threadnote/threadnote/team_memory_server/write_pipeline';
+import {runCommand} from '@threadnote/threadnote/utils';
+import {provideTestLayer} from '../helpers/effect-layer.js';
+import {
+  gitIdentity as identity,
+  gitIn as git,
+  makeBareShareRemote as makeBareRemote,
+  writeTeamMemoryFixtureConfig,
+} from '../helpers/team-memory-server.js';
+
+const USER = 'refresh-user';
+
+const structured = (result: {readonly structuredContent?: unknown}): Readonly<Record<string, unknown>> =>
+  Predicate.isObject(result.structuredContent) ? result.structuredContent : {};
+
+describe('team memory config onboarding', () => {
+  effectIt.live(
+    'a new share entry in the config file is cloned and serves writes and recall without a restart',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-onboarding-'});
+        const docs = yield* makeBareRemote(
+          root,
+          'docs',
+          'MEMORY\nkind: durable\nstatus: active\nproject: mobile-app\ntopic: docs-index\nmemory_id: tn_docs_index\n\nThe docs index lives in the wiki.\n',
+        );
+        const mobile = yield* makeBareRemote(
+          root,
+          'mobile',
+          'MEMORY\nkind: durable\nstatus: active\nproject: mobile-app\ntopic: release-train\nmemory_id: tn_mobile_release_train\n\nThe mobile release train leaves every Thursday at noon.\n',
+        );
+        const home = path.join(root, 'home');
+        yield* fs.makeDirectory(home, {recursive: true});
+        const runtime = {
+          account: 'local',
+          agentContextHome: home,
+          agentId: 'threadnote',
+          manifestPath: path.join(home, 'seed-manifest.yaml'),
+          user: USER,
+        };
+        yield* loadRecallIndexData(runtime, {includeInactive: false, validateNow: true});
+        const configPath = path.join(root, 'config.json');
+        yield* fs.writeFileString(path.join(root, 'token'), 'fixture-token\n');
+        yield* writeTeamMemoryFixtureConfig(configPath, [{id: 'docs', remote: docs}]);
+        const configSource = yield* makeTeamMemoryConfigSource(configPath);
+
+        // The serve command: a writer, one onboarding pass, and tools registered once that resolve their shares
+        // from the config on each call, so the catalog never changes.
+        const metrics = makeTeamMemoryMetrics();
+        const writer = yield* makeTeamMemoryWriter({batchWindowMilliseconds: 0, metrics, runtime, shares: []});
+        const pass = yield* makeTeamMemoryOnboarding(runtime, writer);
+        const onboard = Effect.flatMap(Effect.flatMap(configSource.current, pass), Fiber.joinAll);
+        const marker = (share: string) => path.join(home, ...TEAM_MEMORY_STORE_SYNC_PATH, `${share}.json`);
+        yield* onboard;
+        expect(writer.hasShare('docs')).toBe(true);
+        // A finished ingest clears the onboarding marker, so the store does not follow all of HEAD again.
+        expect(yield* fs.exists(marker('docs'))).toBe(false);
+        const registry = new EffectMcpServerRegistry(
+          teamMemoryToolHandlerWrapper({
+            deadlineSeconds: 50,
+            metrics,
+            recallGate: yield* makeTeamMemoryRecallGate({concurrency: 4, queue: 4}),
+            stuckShares: writer.stuckShareNotices,
+          }),
+        );
+        registerTeamMemoryTools(registry, runtime, {
+          label: 'Team memory',
+          resolve: () => Effect.map(configSource.current, config => teamMemoryScope(config, USER)),
+          writer,
+        });
+
+        // The operator adds one share entry to the config file.
+        yield* writeTeamMemoryFixtureConfig(configPath, [
+          {id: 'docs', remote: docs},
+          {id: 'mobile', remote: mobile},
+        ]);
+        yield* Effect.sleep(Duration.millis(1100));
+        yield* onboard;
+        expect(writer.hasShare('mobile')).toBe(true);
+
+        const recalled = yield* registry.invokeTool('recall_context', {
+          project: 'mobile-app',
+          query: 'mobile release train Thursday',
+        });
+        expect(JSON.stringify(recalled)).toContain(
+          'memories/shared/mobile/durable/projects/mobile-app/release-train.md',
+        );
+
+        const written = yield* registry.invokeTool('remember_context', {
+          kind: 'durable',
+          project: 'mobile-app',
+          share: 'mobile',
+          text: 'The mobile release train freezes on Wednesday evening.',
+          topic: 'release-freeze',
+        });
+        expect(structured(written)).toMatchObject({share: 'mobile', persistence: 'shared-git-committed'});
+        // The onboarding setup commit may push first, so wait for the memory file itself.
+        for (let attempt = 0; attempt < 300; attempt += 1) {
+          const shown = yield* runCommand(
+            'git',
+            ['-C', mobile, 'cat-file', '-e', 'main:durable/projects/mobile-app/release-freeze.md'],
+            {allowFailure: true},
+          );
+          if (shown.exitCode === 0) break;
+          yield* Effect.sleep(Duration.millis(100));
+        }
+        expect(yield* git(mobile, 'show', 'main:durable/projects/mobile-app/release-freeze.md')).toContain(
+          'The mobile release train freezes on Wednesday evening.',
+        );
+
+        // A laptop pushes an edit; its publish notification refreshes the share, and the store and the journal
+        // follow only that memory.
+        const laptop = path.join(root, 'laptop');
+        yield* runCommand('git', ['clone', mobile, laptop]);
+        yield* identity(laptop);
+        const file = path.join(laptop, 'durable', 'projects', 'mobile-app', 'release-train.md');
+        yield* fs.writeFileString(
+          file,
+          EffectString.replace('every Thursday at noon', 'every Friday at nine')(yield* fs.readFileString(file)),
+        );
+        yield* git(laptop, 'commit', '-am', 'laptop update');
+        yield* git(laptop, 'push', 'origin', 'HEAD:main');
+        const sequenceBefore = writer.journal.lastSequence();
+        expect(yield* writer.requestRefresh('mobile')).toBe(true);
+        const uri = `threadnote://user/${USER}/memories/shared/mobile/durable/projects/mobile-app/release-train.md`;
+        for (let attempt = 0; attempt < 200; attempt += 1) {
+          if (writer.journal.lastWriteForUri(uri)?.kind === 'remote') break;
+          yield* Effect.sleep(Duration.millis(100));
+        }
+        expect(writer.journal.lastWriteForUri(uri)).toMatchObject({
+          kind: 'remote',
+          path: 'durable/projects/mobile-app/release-train.md',
+          share: 'mobile',
+        });
+        expect(writer.journal.lastSequence()).toBe(sequenceBefore + 1);
+        expect(JSON.stringify(yield* registry.invokeTool('read_context', {uri}))).toContain('every Friday at nine');
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    180_000,
+  );
+
+  effectIt.live(
+    'an onboarding interrupted after the share was registered makes the store follow all of HEAD on the next pass',
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({prefix: 'team-memory-onboarding-crash-'});
+        const mobile = yield* makeBareRemote(
+          root,
+          'mobile',
+          'MEMORY\nkind: durable\nstatus: active\nproject: mobile-app\ntopic: release-train\nmemory_id: tn_mobile_release_train\n\nThe mobile release train leaves every Thursday at noon.\n',
+        );
+        const home = path.join(root, 'home');
+        yield* fs.makeDirectory(home, {recursive: true});
+        const runtime = {
+          account: 'local',
+          agentContextHome: home,
+          agentId: 'threadnote',
+          manifestPath: path.join(home, 'seed-manifest.yaml'),
+          user: USER,
+        };
+        // The last run wrote the marker and registered the share, and the ingest never finished.
+        yield* markShareOnboarding(home, 'mobile');
+        yield* runShareInit(runtime, mobile, {push: false, setDefault: false, team: 'mobile'});
+        const stored = path.join(
+          home,
+          'data',
+          'local',
+          'user',
+          USER,
+          'memories',
+          'shared',
+          'mobile',
+          'durable',
+          'projects',
+          'mobile-app',
+          'release-train.md',
+        );
+        expect(yield* fs.exists(stored)).toBe(true);
+        yield* fs.remove(stored);
+
+        const writer = yield* makeTeamMemoryWriter({
+          batchWindowMilliseconds: 0,
+          metrics: makeTeamMemoryMetrics(),
+          runtime,
+          shares: [],
+        });
+        const pass = yield* makeTeamMemoryOnboarding(runtime, writer);
+        yield* Fiber.joinAll(
+          yield* pass({
+            bearerTokenFile: 'token',
+            limits: DEFAULT_TEAM_MEMORY_LIMITS,
+            shares: [{id: 'mobile', remote: mobile}],
+          }),
+        );
+        expect(writer.hasShare('mobile')).toBe(true);
+        expect(yield* fs.readFileString(stored)).toContain('every Thursday at noon');
+        expect(yield* fs.exists(path.join(home, ...TEAM_MEMORY_STORE_SYNC_PATH, 'mobile.json'))).toBe(false);
+      }).pipe(provideTestLayer(ApplicationLayer)),
+    120_000,
+  );
+});

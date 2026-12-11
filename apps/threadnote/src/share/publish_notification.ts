@@ -25,9 +25,6 @@ export const isAllowedSharePublishNotificationEndpoint = (endpoint: string) => {
   return url.protocol === 'http:' && (LOOPBACK_HOSTS.has(host) || /^127(?:\.\d{1,3}){3}$/u.test(host));
 };
 
-/** An endpoint that is not allowed is reported once per process. */
-let warnedInvalidEndpoint = false;
-
 /** The configured notification endpoint, or `undefined` when none is set. */
 export const sharePublishNotificationEndpoint = Effect.gen(function* () {
   const value = (yield* SystemInfo).environment()[SHARE_PUBLISH_NOTIFY_URL_ENV];
@@ -62,8 +59,6 @@ export const notifySharePublished = (share: string) =>
     const endpoint = yield* sharePublishNotificationEndpoint;
     if (endpoint === undefined) return;
     if (!isAllowedSharePublishNotificationEndpoint(endpoint)) {
-      if (warnedInvalidEndpoint) return;
-      warnedInvalidEndpoint = true;
       yield* Console.error(
         `Warning: ${SHARE_PUBLISH_NOTIFY_URL_ENV} must be an https: URL, or http: to a loopback host; no notification was sent.`,
       );

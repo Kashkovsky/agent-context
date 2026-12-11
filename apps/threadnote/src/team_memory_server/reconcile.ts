@@ -747,6 +747,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
    */
   const prepareLane = (lane: Lane, start: boolean) =>
     Effect.gen(function* () {
+      let corruptList = false;
       const reread = yield* lane.lock(
         Effect.gen(function* () {
           const readBranch = Effect.map(git.run(lane.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']), head =>
@@ -756,6 +757,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
             lane.storeSync = yield* readMarker(lane);
             const unresolved = yield* readUnresolvedRemote(lane);
             lane.unresolvedRemote = unresolved.files;
+            corruptList = unresolved.corrupt;
             // A lost list forces a full follow, also over a marker with a start, which would follow only its range.
             if (unresolved.corrupt && (lane.storeSync === undefined || lane.storeSync.from !== undefined))
               yield* setMarker(lane, {
@@ -791,6 +793,19 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
       );
       if (lane.permanentFailure !== undefined) return;
       yield* storeFollowsGit(lane);
+      // The full follow found the refused files again; the list is written anew, so the next start does not repeat
+      // the full follow. An empty list removes the file.
+      if (corruptList && lane.storeSync === undefined)
+        yield* writeUnresolvedRemote(lane).pipe(
+          Effect.catchCauseIf(
+            cause => !Cause.hasInterrupts(cause),
+            cause =>
+              Effect.logError(
+                `Team memory share ${lane.share}: the unresolved remote file list was not rewritten.`,
+                cause,
+              ),
+          ),
+        );
       // The files that the store refused for good are tried again, for example after a fix in Git.
       if (lane.unresolvedRemote.size > 0 && lane.storeSync === undefined)
         yield* refreshStore(lane, [...lane.unresolvedRemote.keys()]);
@@ -840,6 +855,7 @@ export const makeLaneReconciler = Effect.fnUntraced(function* (dependencies: Lan
     readStored,
     refreshStore,
     showAt,
+    showMany,
     storeFollowsGit,
   };
 });

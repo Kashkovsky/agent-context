@@ -87,6 +87,14 @@ const shareRebaseConflicts = Metric.counter('threadnote_share_rebase_conflicts_t
   description: 'Rebases that kept the remote version of a memory file and recorded a share conflict.',
   incremental: true,
 });
+const changeFeedUploads = Metric.counter('threadnote_change_feed_uploads_total', {
+  description: 'Change feed upload passes by result.',
+  incremental: true,
+});
+const snapshotPublishes = Metric.counter('threadnote_snapshots_total', {
+  description: 'Snapshot publishes by result.',
+  incremental: true,
+});
 const shareStuck = Metric.gauge('threadnote_share_stuck', {description: '1 when the share is stuck, else 0.'});
 const shareDegraded = Metric.gauge('threadnote_share_degraded', {description: '1 when the share is degraded, else 0.'});
 const shareUnpushed = Metric.gauge('threadnote_share_unpushed_commits', {
@@ -118,6 +126,8 @@ export interface TeamMemoryMetrics {
   readonly sharePush: (share: string, result: TeamMemoryPushResult) => Effect.Effect<void>;
   readonly shareTokenFailure: (share: string) => Effect.Effect<void>;
   readonly shareRebaseConflict: (share: string) => Effect.Effect<void>;
+  readonly changeFeedUpload: (result: 'error' | 'ok') => Effect.Effect<void>;
+  readonly snapshotPublish: (result: 'error' | 'ok') => Effect.Effect<void>;
   /** Updates the gauges from live state and returns the Prometheus exposition text. */
   readonly scrape: (gauges: TeamMemoryGaugeSnapshot) => Effect.Effect<string, never, SystemInfo>;
 }
@@ -147,6 +157,8 @@ export function makeTeamMemoryMetrics(): TeamMemoryMetrics {
       inRegistry(Metric.update(Metric.withAttributes(sharePushes, {push_result: result, share}), 1)),
     shareTokenFailure: share => inRegistry(Metric.update(Metric.withAttributes(shareTokenFailures, {share}), 1)),
     shareRebaseConflict: share => inRegistry(Metric.update(Metric.withAttributes(shareRebaseConflicts, {share}), 1)),
+    changeFeedUpload: result => inRegistry(Metric.update(Metric.withAttributes(changeFeedUploads, {result}), 1)),
+    snapshotPublish: result => inRegistry(Metric.update(Metric.withAttributes(snapshotPublishes, {result}), 1)),
     scrape: gauges =>
       Effect.gen(function* () {
         const usage = (yield* SystemInfo).memoryUsage();
