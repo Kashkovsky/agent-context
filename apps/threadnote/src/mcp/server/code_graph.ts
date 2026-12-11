@@ -8,6 +8,8 @@ import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {Clock, Effect, Option, Path, Schema} from 'effect';
 import {EffectMcpServerAdapter, McpInput} from '../../effect/ai/mcp.js';
 import {
+  codeGraphIndexCommand,
+  codeGraphScopedProject,
   CodeGraphQueryService,
   renderCodeGraphResult,
   type CodeGraphQueryTelemetryObserver,
@@ -30,7 +32,7 @@ import {CODE_GRAPH_RELATIONS} from '@threadnote/graph/fact/validation';
 import {neighborSeedNodeId} from '@threadnote/graph/query/selector';
 import type {CodeGraphDiagramResources} from '../code_graph_diagram_resource.js';
 import {codeGraphDiagramMcpResponse, MCP_DIAGRAM_DEFAULT_TOKENS} from '../code_graph_diagram_projection.js';
-import type {CodeGraphProgress, CodeGraphQueryResult} from '@threadnote/graph/types';
+import type {CodeGraphProgress, CodeGraphQueryResult, CodeGraphStaleReason} from '@threadnote/graph/types';
 import type {CodeGraphWorksetQueryResult} from '@threadnote/graph/workset/query';
 import {
   continueCodeGraphWorksetQueryV2,
@@ -1589,13 +1591,17 @@ export function codeGraphResultWithRefreshContinuity(
   refresh?: CodeGraphRefreshContinuity,
 ): CodeGraphQueryResult {
   if (result.freshness !== 'stale') return result;
-  const warning = codeGraphRefreshContinuityWarning(refreshStatus, refresh);
+  const warning = codeGraphRefreshContinuityWarning(refreshStatus, refresh, {
+    reason: result.staleReason,
+    project: codeGraphScopedProject(result),
+  });
   return result.warnings.includes(warning) ? result : {...result, warnings: [...result.warnings, warning]};
 }
 
 export function codeGraphRefreshContinuityWarning(
   refreshStatus: CodeGraphRefreshStatus | undefined,
   refresh?: CodeGraphRefreshContinuity,
+  stale?: {readonly reason?: CodeGraphStaleReason; readonly project?: string},
 ): string {
   const warning =
     refreshStatus?.state === 'deferred'
@@ -1609,7 +1615,8 @@ export function codeGraphRefreshContinuityWarning(
             ? 'Serving the existing stale ready snapshot while refresh continues in the background.'
             : refreshStatus?.state === 'indexing'
               ? 'Serving the existing stale ready snapshot while code graph refresh continues in the background.'
-              : 'Serving the existing stale ready snapshot while background refresh discovery is pending; continue bounded discovery and use `path` or `impact` when current graph evidence is required.';
+              : // The command comes before the long tail, so the 320-character bound cuts the tail first.
+                `Serving the existing stale ready snapshot${stale?.reason === undefined ? '' : ` (${stale.reason})`}; run \`${codeGraphIndexCommand(stale?.project)}\` to refresh it. Background refresh discovery is pending: continue bounded discovery and use \`path\` or \`impact\` when current graph evidence is required.`;
   return compactMcpText(warning, 320);
 }
 
