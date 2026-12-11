@@ -1,6 +1,7 @@
 import {describe, expect, it} from 'vitest';
 import fc from 'fast-check';
 import {
+  checkNativeCycleReviewInput,
   validateNativeCycleReview,
   validateNativeCycleReviewHistory,
   nativeCycleReviewBasis,
@@ -550,7 +551,7 @@ describe('native cycle review validation', () => {
     );
     expect(caught(() => validateNativeCycleReview(full, fullReport))).toMatchObject({
       code: 'invalid-cycle-review',
-      message: expect.stringMatching(/no predecessor review.*finding-a, finding-b/u),
+      message: expect.stringMatching(/No earlier review was recorded.*finding-a, finding-b.*as new/u),
     });
     expect(
       caught(() => validateNativeCycleReview(snapshot(), review({findings: [finding({state: 'new'})]}), previous)),
@@ -895,5 +896,33 @@ describe('tree-bound snapshot lineage', () => {
     expect(
       caught(() => validateNativeCycleReviewHistory(incremental, review({}, incremental), otherIntent)),
     ).toMatchObject({code: 'invalid-cycle-review'});
+  });
+
+  it('carries the earlier ledger into a full review after a base merge changed a reviewed file', () => {
+    const basis = {...previous, snapshot: {...priorSnapshot, intentHash: hash('a')}};
+    const merged = tree({findingBasis: {snapshotId: 'snapshot-1', tree: objectId('e')}});
+    expect(decode(merged)._tag).toBe('Success');
+    expect(nativeCycleReviewRecordingMode(merged)).toBe('full');
+    const full = review({mode: 'full'}, merged);
+    expect(validateNativeCycleReview(merged, full, undefined, basis).summary.blockingIssueCount).toBe(1);
+    expect(caught(() => validateNativeCycleReview(merged, {...full, findings: []}, undefined, basis))).toMatchObject({
+      message: expect.stringMatching(/finding-1 have no disposition/u),
+    });
+    expect(caught(() => validateNativeCycleReview(merged, full))).toMatchObject({code: 'invalid-cycle-review'});
+    const otherIntent = {...basis, snapshot: {...basis.snapshot, intentHash: hash('f')}};
+    expect(caught(() => validateNativeCycleReview(merged, full, undefined, otherIntent))).toMatchObject({
+      code: 'invalid-cycle-review',
+    });
+    expect(decode(tree({...merged, reviewBasis: {snapshotId: 'snapshot-1', tree: objectId('e')}}))._tag).toBe(
+      'Failure',
+    );
+    expect(decode(snapshot({findingBasis: {snapshotId: 'snapshot-1', tree: objectId('e')}}))._tag).toBe('Failure');
+  });
+
+  it('refuses a wrong recording mode as malformed input before history', () => {
+    const merged = tree({findingBasis: {snapshotId: 'snapshot-1', tree: objectId('e')}});
+    expect(caught(() => checkNativeCycleReviewInput(merged, review({mode: 'incremental'}, merged)))).toMatchObject({
+      message: expect.stringMatching(/record mode full\. Carry, resolve or reject/u),
+    });
   });
 });

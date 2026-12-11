@@ -371,16 +371,16 @@ describe('native task actions', () => {
           ],
           findings: [{...blocker, state: 'carried'}],
         });
-        const incremental = object(
+        // A wrong recording mode is malformed input, so it stores no attempt.
+        expect(
           yield* runNativeTaskAction(f.config, {
             command: 'record-review',
             runId: 'native-run',
             callerCwd: f.repo,
             snapshotRef: String(applied.snapshotRef),
             report: publicReport('incremental'),
-          }),
-        );
-        expect(incremental.status).toBe('invalid');
+          }).pipe(Effect.result),
+        ).toMatchObject({failure: {code: 'review-input-invalid'}});
         const full = object(
           yield* runNativeTaskAction(f.config, {
             command: 'record-review',
