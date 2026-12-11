@@ -48,15 +48,15 @@ import {
 } from '@threadnote/workflow-automations/gates';
 import {
   decodeJournal,
-  nativeCloseoutPinnedHead,
   nativeCloseoutRequestSchema,
+  observeNativeCloseoutSource,
   type Journal,
 } from './closeout_request_schema.js';
 export {nativeCloseoutRequestSchema} from './closeout_request_schema.js';
 import {assertNativeJobLiveSource, CurrentNativeJobBoundary, CurrentNativeJobSourceView} from './native_jobs.js';
 import {encodeAuthoringDocument, nativeSpecArtifacts, type NativeAuthoringCall} from './authoring_artifacts.js';
 import {nativeWorkflowError} from './memory.js';
-import {captureNativeCloseoutSource, loadNativeCloseoutInputs} from './closeout_inputs.js';
+import {loadNativeCloseoutInputs} from './closeout_inputs.js';
 import {requireCanonicalNativeCloseoutMerges} from './cycle_delivery.js';
 import {
   assertNativeCloseoutJournalCapacity,
@@ -683,9 +683,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
               )
                 return yield* fail('closeout-recovery', 'An owned draft changed; preserve the original admission.');
             }
-            const currentSource = yield* Effect.result(
-              captureNativeCloseoutSource(journal.source.repo, nativeCloseoutPinnedHead(journal.cycle)),
-            );
+            const currentSource = yield* Effect.result(observeNativeCloseoutSource(journal.cycle, journal.source));
             const prior = journal.status === 'admitting' ? journal.history?.at(-1) : undefined;
             const preserveQualification =
               prior?.recovery &&
@@ -736,9 +734,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
         }
         if (request.command === 'inspect') {
           const current = yield* readNativeWorkflowState(config, request.runId);
-          const source = yield* Effect.result(
-            captureNativeCloseoutSource(journal.source.repo, nativeCloseoutPinnedHead(journal.cycle)),
-          );
+          const source = yield* Effect.result(observeNativeCloseoutSource(journal.cycle, journal.source));
           return {
             ...summary(journal, saved.revision),
             drift: {
@@ -802,7 +798,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
             return yield* fail('closeout-owned-drift', 'An admitted specification changed. Preserve its active copy.');
           retainedSpecUris.add(item.uri);
         }
-        const source = yield* captureNativeCloseoutSource(journal.source.repo, nativeCloseoutPinnedHead(journal.cycle));
+        const source = yield* observeNativeCloseoutSource(journal.cycle, journal.source);
         if (source.head !== journal.source.head || source.tree !== journal.source.tree)
           return yield* fail(
             'closeout-source-drift',

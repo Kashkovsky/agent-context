@@ -8,7 +8,7 @@ import {describe, expect} from 'vitest';
 import {CommandExecutor, CommandTimedOut, runCommandEffect} from '@threadnote/platform/command';
 import {captureNativeCycleSource} from '../../src/workflow_automation/cycle_git.js';
 import {verifyNativeCloseoutSource} from '../../src/workflow_automation/closeout.js';
-import {captureNativeCloseoutSource} from '../../src/workflow_automation/closeout_inputs.js';
+import {captureNativeCloseoutSource} from '../../src/workflow_automation/closeout_request_schema.js';
 import {assertNativeJobLiveSource} from '../../src/workflow_automation/native_jobs.js';
 import {nativeFixture, provideNative} from './native-automation-fixture.js';
 const run = <A, E, R>(program: Effect.Effect<A, E, R>) => program.pipe(TestClock.withLive, provideNative);
@@ -357,6 +357,9 @@ describe('native Git observations', () => {
       yield* f.fs.writeFileString(f.path.join(repo, 'next.ts'), 'next\n');
       yield* git(repo, 'add', '.');
       yield* commit(repo);
+      // A clean checkout that descends from the delivered head stays the closeout source.
+      const descendant = EffectString.trim(yield* git(repo, 'rev-parse', 'HEAD'));
+      expect(yield* captureNativeCloseoutSource(repo, delivered)).toMatchObject({head: descendant, pinned: true});
       yield* f.fs.writeFileString(f.path.join(repo, 'next.ts'), 'next, uncommitted\n');
 
       expect(yield* captureNativeCloseoutSource(repo, delivered)).toEqual({
@@ -387,13 +390,10 @@ describe('native Git observations', () => {
       yield* assertNativeJobLiveSource({...view, pinned: true});
       const live = yield* Effect.result(assertNativeJobLiveSource(view));
       refused(live, 'job-source-drift');
-      if (Result.isFailure(live)) {
-        expect(live.failure.message).toContain('HEAD is');
-        expect(live.failure.message).toContain('uncommitted changes');
-      }
+      if (Result.isFailure(live)) expect(live.failure.message).toContain('uncommitted changes');
       const gone = yield* Effect.result(assertNativeJobLiveSource({...view, head: missing, pinned: true}));
       refused(gone, 'job-source-drift');
-      if (Result.isFailure(gone)) expect(gone.failure.message).toContain(`fetch origin ${missing}`);
+      if (Result.isFailure(gone)) expect(gone.failure.message).toContain(`Fetch commit ${missing}`);
     }).pipe(run),
   );
 });

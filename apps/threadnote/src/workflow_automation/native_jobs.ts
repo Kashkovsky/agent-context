@@ -42,6 +42,7 @@ import {readNativeCycleTreeEntry, nativeCycleRelativePath} from './cycle_git.js'
 import {readNativeWorkflowState} from './store.js';
 import {nativeAuthoringRequestSchema} from './authoring_request_schema.js';
 import {
+  captureNativeCloseoutSource,
   nativeCloseoutPinnedHead,
   nativeCloseoutRequestSchema,
   readNativeCloseoutJobBasis,
@@ -1009,7 +1010,18 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
   const fs = yield* FileSystem.FileSystem;
   const root = yield* fs.realPath(repo);
   const pinned = work.action === 'closeout' && state.cycle ? nativeCloseoutPinnedHead(state.cycle.state) : undefined;
-  const firstHead = yield* gitText(root, ['rev-parse', '--verify', '--end-of-options', `${pinned ?? 'HEAD'}^{commit}`]);
+  // A merged-PR closeout anchors on a commit: finish keeps the prepared source, prepare selects it like closeout does.
+  const anchored = !pinned
+    ? undefined
+    : work.action === 'closeout' && work.command === 'finish'
+      ? (yield* readNativeCloseoutJobBasis(config, work.runId, work.generation)).source.head
+      : (yield* captureNativeCloseoutSource(root, pinned)).head;
+  const firstHead = yield* gitText(root, [
+    'rev-parse',
+    '--verify',
+    '--end-of-options',
+    `${anchored ?? 'HEAD'}^{commit}`,
+  ]);
   const tree = yield* gitText(root, ['rev-parse', '--verify', '--end-of-options', `${firstHead}^{tree}`]);
   const objectFormat = yield* gitText(root, ['rev-parse', '--show-object-format']);
   const gitDir = yield* gitText(root, ['rev-parse', '--absolute-git-dir']);
@@ -1194,25 +1206,21 @@ export const assertNativeJobLiveSource = Effect.fn('nativeJobs.assertLiveSource'
   const dirty = view.pinned ? '' : yield* gitText(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none']);
   const drifted = EffectArray.filter(
     [
-      root !== view.repo ? `repository is ${root}, job has ${view.repo}` : '',
-      gitDir !== view.gitDir ? `git dir is ${gitDir}, job has ${view.gitDir}` : '',
-      head !== view.head
-        ? view.pinned
-          ? `delivered commit ${view.head} does not resolve`
-          : `HEAD is ${head}, job has ${view.head}`
-        : '',
-      head && tree !== view.tree ? `tree is ${tree}, job has ${view.tree}` : '',
-      dirty.length ? 'the worktree has uncommitted changes' : '',
+      root !== view.repo ? 'repository' : '',
+      gitDir !== view.gitDir ? 'git dir' : '',
+      head !== view.head ? (view.pinned ? 'source commit missing' : 'HEAD') : '',
+      head && tree !== view.tree ? 'tree' : '',
+      dirty.length ? 'uncommitted changes' : '',
     ],
     Boolean,
   );
   if (drifted.length)
     return yield* fail(
       'job-source-drift',
-      `The job source changed after admission: ${EffectArray.join(drifted, '; ')}. ${
+      `Job source drifted: ${EffectArray.join(drifted, ', ')}. ${
         view.pinned
-          ? `Run git -C ${root} fetch origin ${view.head}, then retry the same request.`
-          : `Check out ${view.head} in ${root} with no uncommitted changes, then retry the same request.`
+          ? `Fetch commit ${view.head}, then retry.`
+          : `Check out ${view.head} with no uncommitted changes, then retry.`
       }`,
     );
 });
@@ -1327,11 +1335,11 @@ export const runNativeJobWorker = Effect.fn('nativeJobs.worker')(function* <R>(
       }
       const input = loaded.success;
       const admitted = yield* Schema.decodeUnknownEffect(NativeJobSourceViewSchema)(input.witness);
-      // A closeout job admitted before source pinning still pins its witness when it is the merged delivered commit.
+      // A merged-PR closeout job admitted before source anchoring still anchors on its admitted commit.
       const run =
         admitted.pinned || !closeoutWork(input.work) ? undefined : yield* readNativeWorkflowState(config, runId);
       const view =
-        run?.state.cycle && nativeCloseoutPinnedHead(run.state.cycle.state) === admitted.head
+        run?.state.cycle && nativeCloseoutPinnedHead(run.state.cycle.state)
           ? {...admitted, pinned: true as const}
           : admitted;
       const firstStart = !current.state.started;
