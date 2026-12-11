@@ -39,8 +39,6 @@ export function renderContextBriefText(brief: ContextBriefV1): string {
       EffectArray.map(followUps, ({arguments: action, tool: _tool, ...followUp}) => ({
         ...followUp,
         ...('callerCwd' in action ? {callerCwd: action.callerCwd} : {}),
-        // The parser cannot rebuild a task-term graph-status query, so keep it.
-        ...('query' in action ? {query: action.query} : {}),
       })),
     ),
   );
