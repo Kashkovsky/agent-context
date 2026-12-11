@@ -5,7 +5,7 @@ import {
   encodedJsonBytes,
   measureAgentToolResponse,
 } from '@threadnote/protocol/agent-response';
-import {codeGraphStaleNextStep, renderCodeGraphResult} from '@threadnote/graph/query';
+import {renderCodeGraphResult} from '@threadnote/graph/query';
 import type {CodeGraphProjectCoverage, CodeGraphQueryResult} from '@threadnote/graph/types';
 import type {CodeGraphRefreshContinuity} from '@threadnote/graph/watcher';
 import {
@@ -759,7 +759,6 @@ export function renderCodeGraphAgentResponse(value: unknown): string {
     );
   }
   for (const warning of warnings) lines.push(`Warning: ${oneLine(warning)}`);
-  if (result.freshness === 'stale') lines.push(`Next: ${codeGraphStaleNextStep(graphAgentString(result.staleReason))}`);
   if (output?.truncated === true) lines.push('Recovery: refine the query or follow a stable cgs_ handle.');
   return `${EffectArray.join(lines, '\n')}\n`;
 }

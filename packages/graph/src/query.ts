@@ -1608,7 +1608,7 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
       });
     }
     const snapshot = {...storedSnapshot, worktreeId: identity.worktreeId};
-    const runtimeCurrent = yield* codeGraphSnapshotRuntimeCurrent(
+    const runtimeStaleReason = yield* codeGraphSnapshotRuntimeStaleReason(
       input.store,
       input.layout.databasePath,
       snapshot,
@@ -1792,16 +1792,17 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
           )
         : input.projectScope;
     const finalScopeReceipt = codeGraphQueryScopeReceipt(finalScope) ?? input.projectScopeReceipt;
-    const scopeCurrent =
-      finalScopeReceipt !== undefined &&
-      (yield* codeGraphQueryScopeCurrent(
-        finalScopeReceipt,
-        input.store,
-        input.layout,
-        snapshot,
-        finalIdentity,
-        input.languagePacks,
-      ));
+    const scopeStaleReason =
+      finalScopeReceipt === undefined
+        ? ('scope-changed' as const)
+        : yield* codeGraphQueryScopeStaleReason(
+            finalScopeReceipt,
+            input.store,
+            input.layout,
+            snapshot,
+            finalIdentity,
+            input.languagePacks,
+          );
     if (
       input.strictFreshness &&
       !(yield* codeGraphQueryScopeSnapshotCompatible(
@@ -1819,7 +1820,7 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
     }
     const admissionCurrent =
       input.projectScopeReceipt !== undefined
-        ? scopeCurrent
+        ? scopeStaleReason === undefined
         : !input.strictFreshness ||
           (yield* codeGraphSnapshotAdmissionCurrentForIdentity(
             input.layout,
@@ -1827,20 +1828,18 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
             finalIdentity,
             input.languagePacks,
           ));
+    // Same order as graph status: the commit first, then the runtime or scope reason, then the worktree overlay.
     const staleReason: CodeGraphStaleReason | undefined =
       input.projectScopeReceipt !== undefined
-        ? scopeCurrent
-          ? undefined
-          : 'scope-changed'
-        : !runtimeCurrent
-          ? 'extractor-changed'
-          : !admissionCurrent
-            ? 'admission-unverified'
-            : snapshot.commit !== finalIdentity.headCommit
-              ? 'commit-changed'
+        ? scopeStaleReason
+        : snapshot.commit !== finalIdentity.headCommit
+          ? 'commit-changed'
+          : (runtimeStaleReason ??
+            (!admissionCurrent
+              ? 'admission-unverified'
               : finalOverlay !== undefined && !snapshotMatches(snapshot, finalIdentity.headCommit, finalOverlay)
                 ? 'worktree-changed'
-                : undefined;
+                : undefined));
     const freshness =
       staleReason !== undefined
         ? 'stale'
