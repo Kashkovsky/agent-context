@@ -373,8 +373,8 @@ function roleResult(
 /**
  * The best task node starts the first route. The best evidenced production candidate that task discovery matched in
  * each further file starts another route, best first, up to `NAVIGATION_TASK_SEED_FILES` files. Tests join a route
- * through their links, never start one. When those files leave no route for a task-localized (body-found) seed, the
- * best such seed takes the last route instead.
+ * through their links, never start one. When no route is in the file of the best task-localized (body-found) seed,
+ * that seed takes the last route instead, in place of the lowest route when every route file is used.
  */
 function taskSeeds(
   best: NavigationNode | undefined,

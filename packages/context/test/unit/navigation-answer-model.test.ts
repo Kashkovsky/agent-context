@@ -436,6 +436,23 @@ describe('navigation answer model', () => {
       'match-3',
       'match-6',
     ]);
+    // A body-localized seed that already starts a route changes nothing.
+    const routed = assembleNavigationAnswer({
+      ...fixture(),
+      target: {kind: 'task'},
+      sources: files,
+      candidates: matched,
+      links: [],
+      taskSeedIds: EffectArray.map(matched, item => item.id),
+      taskLocalizedIds: ['match-2'],
+    });
+    expect(EffectArray.map(routed.nodes, item => item.id)).toEqual([
+      'match-0',
+      'match-1',
+      'match-2',
+      'match-3',
+      'match-4',
+    ]);
   });
   it('keeps evidenced task routes ahead of higher relevance name-only candidates (NAV01-C04)', () => {
     const input = fixture();
