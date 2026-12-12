@@ -73,7 +73,7 @@ import {registerRecallFeedbackTool} from './recall_feedback.js';
 import {registerListTool} from './list.js';
 import {registerFinalizeCodeRefsTool, registerMemoryWriteStatusTool, registerStoreTool} from './store.js';
 import {registerSourceEvidenceTools} from './source_evidence.js';
-import {registerObsidianEvidenceTools} from './obsidian_evidence.js';
+import {registerObsidianEvidenceTools, registerReadSourceEvidenceTool} from './obsidian_evidence.js';
 import {
   registerCompactTool,
   runNativeAddResourceTool,
@@ -371,6 +371,7 @@ function registerTools(
   diagramResources?: CodeGraphDiagramResources,
 ): void {
   const capabilities = mcpToolCapabilities(toolset);
+  const extended = capabilities.extendedTools;
   if (capabilities.memoryRead) {
     registerActivationProofTool(server, config);
     registerSearchTool(
@@ -394,8 +395,8 @@ function registerTools(
 
   if (capabilities.graphLocal) {
     registerCodeGraphTool(server, config, {allowWorkset: capabilities.graphWorkset, diagramResources});
-    registerSemanticTool(server);
-    registerSemanticQueryTool(server, config, capabilities.memoryRead);
+    if (extended) registerSemanticTool(server);
+    registerSemanticQueryTool(server, config, capabilities.memoryRead, !extended);
   }
   if (capabilities.contextBrief) registerContextBriefTool(server, config);
 
@@ -412,7 +413,7 @@ function registerTools(
     registerReadTool(server, config, 'read', 'Compatibility alias for read_context.');
   }
 
-  if (capabilities.memoryRead) {
+  if (capabilities.memoryRead && extended) {
     registerListTool(
       server,
       config,
@@ -427,10 +428,12 @@ function registerTools(
 
   if (capabilities.memoryWrite) {
     registerStoreTool(server, config, 'remember_context', 'Store memory.', memoryScope);
-    registerFinalizeCodeRefsTool(server, config);
+    if (extended) registerFinalizeCodeRefsTool(server, config);
   }
+  // Obsidian tools are an explicit full-toolset opt-in.
+  if (toolset === 'full') registerObsidianEvidenceTools(server, config);
   if (toolset === 'core' || toolset === 'full') {
-    registerObsidianEvidenceTools(server, config);
+    registerReadSourceEvidenceTool(server, config);
     registerSourceEvidenceTools(server, config);
   }
   if (toolset === 'full') {
@@ -441,7 +444,7 @@ function registerTools(
 
   if (toolset === CURSOR_CLOUD_LOCAL_MCP_TOOLSET) registerCursorCloudLocalTools(server, config);
 
-  if (capabilities.memoryPublish)
+  if (toolset === 'full')
     server.registerTool(
       'obsidian_publish',
       {
@@ -515,17 +518,19 @@ function registerTools(
     registerCompactTool(server, config);
   }
 
-  server.registerTool(
-    'threadnote_guide',
-    {
-      annotations: {readOnlyHint: true, destructiveHint: false},
-      description: 'Return a state-aware Threadnote capability tour. Present it conversationally, one step at a time.',
-      inputSchema: {},
-    },
-    Effect.fn('mcp_server.callback')(function* () {
-      return yield* runThreadnoteGuideTool(config, toolset);
-    }),
-  );
+  if (extended)
+    server.registerTool(
+      'threadnote_guide',
+      {
+        annotations: {readOnlyHint: true, destructiveHint: false},
+        description:
+          'Return a state-aware Threadnote capability tour. Present it conversationally, one step at a time.',
+        inputSchema: {},
+      },
+      Effect.fn('mcp_server.callback')(function* () {
+        return yield* runThreadnoteGuideTool(config, toolset);
+      }),
+    );
 
   if (capabilities.memoryPublish) {
     registerKnowledgeDeltaGitProposalTool(server, config);

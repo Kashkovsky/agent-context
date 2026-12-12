@@ -51,6 +51,6 @@ After `threadnote semantic setup`, prefer compiler evidence for TypeScript/JavaS
 implementations, and hierarchies. Call `semantic_readiness` `start` for the file, follow `status` until ready, then
 `semantic_query`; `context` with `task` + `position` returns a bounded brief. `position` is zero-based: subtract 1 from
 each cited one-based location. `semantic_view` covers unsaved text. If no profile or not ready, use the graph and say so.
-`semantic_change_*` previews; apply only after user approval.
+`semantic_change_*` previews; apply only after user approval. `semantic_view` and `semantic_change_*` need the `core` MCP toolset.
 
 <!-- END THREADNOTE USER INSTRUCTIONS -->

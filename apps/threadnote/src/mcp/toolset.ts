@@ -1,10 +1,21 @@
-export const DEFAULT_MCP_TOOLSET = 'core';
+import {Array as EffectArray} from 'effect';
+
+/** The default agent install exposes only the coding toolset; `core` and `full` are explicit opt-ins. */
+export const DEFAULT_MCP_TOOLSET = 'coding';
 export const MCP_TOOLSET_ENV = 'THREADNOTE_MCP_TOOLSET';
 
 export type McpToolset =
-  'core' | 'cursor-cloud' | 'cursor-cloud-git-beta' | 'cursor-cloud-local' | 'cursor-cloud-personal' | 'full';
+  | 'coding'
+  | 'core'
+  | 'cursor-cloud'
+  | 'cursor-cloud-git-beta'
+  | 'cursor-cloud-local'
+  | 'cursor-cloud-personal'
+  | 'full';
 
 export interface McpToolCapabilities {
+  /** list_context, finalize_code_refs, activation proof, threadnote_guide, and semantic view/change tools. */
+  readonly extendedTools: boolean;
   readonly contextBrief: boolean;
   readonly graphLocal: boolean;
   readonly graphWorkset: boolean;
@@ -17,7 +28,20 @@ export interface McpToolCapabilities {
 }
 
 const TOOLSET_CAPABILITIES = {
+  coding: {
+    extendedTools: false,
+    contextBrief: true,
+    graphLocal: true,
+    graphWorkset: true,
+    lifecycle: false,
+    maintenance: false,
+    memoryPublish: false,
+    memoryRead: true,
+    memoryReview: false,
+    memoryWrite: true,
+  },
   core: {
+    extendedTools: true,
     contextBrief: true,
     graphLocal: true,
     graphWorkset: true,
@@ -29,6 +53,7 @@ const TOOLSET_CAPABILITIES = {
     memoryWrite: true,
   },
   'cursor-cloud': {
+    extendedTools: true,
     contextBrief: false,
     graphLocal: false,
     graphWorkset: false,
@@ -40,6 +65,7 @@ const TOOLSET_CAPABILITIES = {
     memoryWrite: true,
   },
   'cursor-cloud-git-beta': {
+    extendedTools: true,
     contextBrief: false,
     graphLocal: false,
     graphWorkset: false,
@@ -51,6 +77,7 @@ const TOOLSET_CAPABILITIES = {
     memoryWrite: true,
   },
   'cursor-cloud-local': {
+    extendedTools: true,
     contextBrief: false,
     graphLocal: true,
     graphWorkset: false,
@@ -62,6 +89,7 @@ const TOOLSET_CAPABILITIES = {
     memoryWrite: false,
   },
   'cursor-cloud-personal': {
+    extendedTools: true,
     contextBrief: false,
     graphLocal: false,
     graphWorkset: false,
@@ -73,6 +101,7 @@ const TOOLSET_CAPABILITIES = {
     memoryWrite: true,
   },
   full: {
+    extendedTools: true,
     contextBrief: true,
     graphLocal: true,
     graphWorkset: true,
@@ -87,6 +116,7 @@ const TOOLSET_CAPABILITIES = {
 
 export function parseMcpToolset(value: string): McpToolset {
   if (
+    value === 'coding' ||
     value === 'core' ||
     value === 'cursor-cloud' ||
     value === 'cursor-cloud-git-beta' ||
@@ -97,12 +127,33 @@ export function parseMcpToolset(value: string): McpToolset {
     return value;
   }
   throw new Error(
-    `Invalid MCP toolset: ${value}. Expected core, cursor-cloud-personal, cursor-cloud-local, cursor-cloud, cursor-cloud-git-beta, or full.`,
+    `Invalid MCP toolset: ${value}. Expected coding, core, cursor-cloud-personal, cursor-cloud-local, cursor-cloud, cursor-cloud-git-beta, or full.`,
   );
 }
 
 export function mcpToolCapabilities(toolset: McpToolset): McpToolCapabilities {
   return TOOLSET_CAPABILITIES[toolset];
+}
+
+/** The toolsets an agent installer accepts; the cursor-cloud toolsets belong to their own bootstrap commands. */
+export const AGENT_INSTALL_MCP_TOOLSETS = ['coding', 'core', 'full'] as const satisfies readonly McpToolset[];
+
+export function isAgentInstallMcpToolset(toolset: McpToolset): boolean {
+  return EffectArray.some(AGENT_INSTALL_MCP_TOOLSETS, candidate => candidate === toolset);
+}
+
+/**
+ * The toolset an agent install writes: the explicit choice, else the receipt's recorded install toolset, else the
+ * default. A workflow-skill request lifts coding to core, because the workflow skills call `workflow_task_*` tools.
+ */
+export function resolveAgentInstallToolset(
+  explicit: McpToolset | undefined,
+  recorded: McpToolset | undefined,
+  devSkills: boolean | undefined,
+): McpToolset {
+  if (explicit !== undefined) return explicit;
+  const kept = recorded !== undefined && isAgentInstallMcpToolset(recorded) ? recorded : DEFAULT_MCP_TOOLSET;
+  return devSkills === true && kept === 'coding' ? 'core' : kept;
 }
 
 export function isCursorCloudPersonalToolset(toolset: McpToolset): boolean {

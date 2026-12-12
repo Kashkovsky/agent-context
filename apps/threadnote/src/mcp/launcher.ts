@@ -50,7 +50,7 @@ export const mcpServerHelp =
       'Environment:',
       '  THREADNOTE_HOME          Threadnote data home',
       '  THREADNOTE_MANIFEST      Seed manifest path',
-      '  THREADNOTE_MCP_TOOLSET   Toolset selection; use full for the complete tool catalog',
+      '  THREADNOTE_MCP_TOOLSET   Toolset: coding (default), core (adds workflow and health tools) or full',
       '',
       'The running server reserves stdout for MCP JSON-RPC; diagnostics go to stderr.',
     ],

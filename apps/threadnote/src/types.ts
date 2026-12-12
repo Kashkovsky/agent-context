@@ -139,6 +139,7 @@ export interface SeedOptions {
 }
 
 export interface McpInstallOptions {
+  readonly devSkills?: boolean;
   readonly noDevSkills?: boolean;
   readonly apply?: boolean;
   readonly composerClientId?: string;

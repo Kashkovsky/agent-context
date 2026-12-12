@@ -192,7 +192,10 @@ export function registerObsidianEvidenceTools(server: EffectMcpServerAdapter, co
       );
     },
   );
+}
 
+/** Reads retained source evidence for any integration, so it stays available without the Obsidian tools. */
+export function registerReadSourceEvidenceTool(server: EffectMcpServerAdapter, config: RuntimeConfig): void {
   server.registerTool(
     'read_source_evidence',
     {

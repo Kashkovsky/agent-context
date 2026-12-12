@@ -135,6 +135,7 @@ export const runCodexCloudBootstrap = Effect.fn('codexCloud.bootstrap')(function
     readonly team?: string;
     readonly dryRun: boolean;
     readonly cwd?: string;
+    readonly devSkills?: boolean;
     readonly noDevSkills?: boolean;
   },
 ) {
@@ -155,7 +156,7 @@ export const runCodexCloudBootstrap = Effect.fn('codexCloud.bootstrap')(function
     yield* composeWorkflowSetup(
       config,
       {agent: 'codex-cloud', profile: 'codex-cloud-personal'},
-      {apply: false, noDevSkills: options.noDevSkills, key: 'bootstrap:codex-personal'},
+      {apply: false, devSkills: options.devSkills, noDevSkills: options.noDevSkills, key: 'bootstrap:codex-personal'},
       () => Effect.void,
     );
     yield* Console.log('Dry run complete; no profile, artifacts, graph, Git share, or remote was changed.');
@@ -164,7 +165,7 @@ export const runCodexCloudBootstrap = Effect.fn('codexCloud.bootstrap')(function
   yield* composeWorkflowSetup(
     config,
     {agent: 'codex-cloud', profile: 'codex-cloud-personal'},
-    {apply: true, noDevSkills: options.noDevSkills, key: 'bootstrap:codex-personal'},
+    {apply: true, devSkills: options.devSkills, noDevSkills: options.noDevSkills, key: 'bootstrap:codex-personal'},
     () =>
       withSharedRepositoryLock(
         config,

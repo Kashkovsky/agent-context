@@ -4,6 +4,7 @@ import * as EffectString from 'effect/String';
 import {expandPath} from '@threadnote/platform/paths';
 import {SystemInfo} from '@threadnote/platform/system';
 import {applicationError, type ApplicationError} from '@threadnote/platform/errors';
+import {AGENT_INSTALL_MCP_TOOLSETS} from '../../mcp/toolset.js';
 import {decodeCliStringFlagValue, registerCliBooleanFlag, registerCliValueFlag} from './invocation.js';
 
 export const describeFlag = <A>(flag: Flag.Flag<A>, description: string): Flag.Flag<A> =>
@@ -130,3 +131,15 @@ export const argument = (name: string, description: string): Argument.Argument<s
 
 export const optionalArgument = (name: string, description: string, fallback: string): Argument.Argument<string> =>
   argument(name, description).pipe(Argument.withDefault(fallback));
+
+/** Opt-in for the development workflow skills during agent installation. */
+export const devSkillsFlag = () =>
+  boolean('dev-skills', 'Install the development workflow skills (dev-spec, dev-plan, dev-cycle, watch-pr)');
+
+/** MCP toolset choice for agent installation. */
+export const agentToolsetFlag = () =>
+  optionalChoice(
+    'toolset',
+    AGENT_INSTALL_MCP_TOOLSETS,
+    'MCP toolset: coding (default), core (adds workflow, health and sharing tools), or full (adds Obsidian and maintenance tools)',
+  );

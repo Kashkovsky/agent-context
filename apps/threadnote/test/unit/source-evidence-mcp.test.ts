@@ -9,7 +9,7 @@ import {readSourceEvidence} from '@threadnote/store/source-evidence';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {EffectMcpServerAdapter} from '@threadnote/threadnote/effect/ai/mcp';
 import {registerSourceEvidenceTools} from '../../src/mcp/server/source_evidence.js';
-import {registerObsidianEvidenceTools} from '../../src/mcp/server/obsidian_evidence.js';
+import {registerObsidianEvidenceTools, registerReadSourceEvidenceTool} from '../../src/mcp/server/obsidian_evidence.js';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 import {sourceEvidenceFixture} from '../helpers/source-evidence.js';
@@ -26,6 +26,7 @@ function tools(config: RuntimeConfig) {
   const server = new EffectMcpServerAdapter('source-evidence-test', '1', '');
   registerSourceEvidenceTools(server, config);
   registerObsidianEvidenceTools(server, config);
+  registerReadSourceEvidenceTool(server, config);
   return (name: string, input: Record<string, unknown>) => server.invokeTool(name, input);
 }
 const reviewedInput = (inspection: Record<string, unknown>) => ({

@@ -1,4 +1,5 @@
 import {Array as EffectArray} from 'effect';
+import {resolveAgentInstallToolset} from '../mcp/toolset.js';
 import {Console, Effect, Path, Schema} from 'effect';
 import {THREADNOTE_MCP_CLIENT_ENV} from '../constants.js';
 import {sha256Hex} from '@threadnote/platform/digest';
@@ -81,7 +82,7 @@ export function installJsonAgentSurface(
     const id = adapter.catalog.id;
     const previous = registry.surfaces?.[id];
     const setupCompletion = setupCompletionForSuccessfulInstall(registry, {surface: id});
-    const plan = yield* planAgentSurface(config, adapter, options, previous);
+    let plan = yield* planAgentSurface(config, adapter, options, previous);
     if (previous !== undefined && !receiptMatchesPlan(previous, plan)) {
       return yield* AgentSurfaceError.make({
         message:
@@ -104,6 +105,12 @@ export function installJsonAgentSurface(
           receipt.mcp.name === plan.name &&
           sameAgentContainer(receipt.strategy.container, plan.container))(__effectArrayValue),
     );
+    // A new surface that shares an MCP entry adopts its peer's recorded toolset unless one was chosen explicitly.
+    const peerToolset = peers[0]?.mcp.toolset;
+    if (options.toolset === undefined && previous === undefined && peerToolset !== undefined) {
+      const toolset = resolveAgentInstallToolset(undefined, peerToolset, options.devSkills);
+      if (toolset !== plan.toolset) plan = yield* planAgentSurface(config, adapter, {...options, toolset}, previous);
+    }
     if (
       EffectArray.some(
         peers,
@@ -365,6 +372,7 @@ export function defineJsonAgentAdapter(
     installJsonAgentSurface(config, adapter, {
       apply: options.apply,
       cwd: options.cwd,
+      devSkills: options.devSkills,
       toolset: options.toolset,
       scope: options.scope,
     });
