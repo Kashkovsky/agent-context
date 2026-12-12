@@ -67,17 +67,33 @@ conditions are true:
 
 The pool, the commit of the selection script and the query date are committed to `tasks/pool.json` before sampling.
 
+The rules are mechanical. `study.json` gives the patterns of test files, runnable tests and excluded files for each
+repository.
+
+- Rule 1: the pull request has a GitHub closing issue reference. When there are more, the issue with the lowest number
+  is used. The issue text must have at least 40 characters after the clean-up of section 4.5.
+- Rules 2 and 3 need a real test run. `build-pool` only checks that the pull request changes a runnable test file.
+  `prepare` runs the tests in the sampled order (section 4.4). A task that fails rule 2 or 3 is not a pool task, and
+  the next task in the order takes its place. The qualification record of each task is committed.
+- Rule 4 counts the added and deleted lines of all non-test files.
+- Rule 6 rejects an issue that contains a diff, or that names a changed file with a line number (`path:12` or
+  `path#L12`).
+
 ### 4.3 Categories
 
 The category of a task comes from its reference patch, not from a judgment:
 
 - **cross-file:** the non-test change touches 3 or more files, or it touches 2 or more top-level source directories.
+  A top-level source directory is a source root from `study.json` and the next path segment (for example
+  `src/vs/workbench` or `pkg/kubelet`), or the first path segment when no root matches.
 - **local:** all other tasks.
 
 ### 4.4 Sampling
 
 The study samples 12 cross-file tasks and 6 local tasks from the pool: 9 from each repository, split by the same
-ratio. The sampler is deterministic. Its seed is the SHA-256 of the frozen protocol commit ID. A different seed or a
+ratio (6 cross-file and 3 local tasks for each repository). The sampler is deterministic. Its seed is the SHA-256 of
+the frozen protocol commit ID, as lowercase hexadecimal text. In each repository and category, the tasks are sorted by
+the SHA-256 of the seed, a line feed and the task ID. A different seed or a
 replacement task is a deviation. The only allowed replacement is a task whose verifier fails on the merge commit in the
 reference environment. That task is replaced by the next task from the same sampled order, and the replacement is
 recorded.
@@ -88,32 +104,48 @@ The agent gets the issue title and body, as plain text, with links and images re
 no test names and no patch hints from the pull request. The checkout is the parent commit with the fail-to-pass tests
 removed. The verifier adds those tests again after the run.
 
+- The prompt is `agent.promptTemplate` in `study.json` with the issue title and body.
+- The checkout is a repository with one commit: the tree of the parent commit. It has no git history, so the agent
+  cannot read the merge commit. A test file that the reference pull request changes keeps its parent content; the
+  verifier replaces it with the merge-commit content.
+- The repository setup commands (for example the package install) run in the checkout before the run.
+
 ## 5. Runs
 
 - 18 tasks × 2 arms × 3 repetitions = 108 runs.
 - The run order is a random permutation from the same seed. Arms of the same task run next to each other in random
-  order, so changes in provider latency affect both arms equally.
+  order, so changes in provider latency affect both arms equally. A block is one task and one repetition. Blocks are
+  sorted by the SHA-256 of the seed and the block. The first hexadecimal digit of a second hash sets the arm order.
+- All runs use the same checkout path and the same home path, so the prompts of the two arms are equal.
+- Both arms run with `--dangerously-skip-permissions` and without the `WebFetch` and `WebSearch` tools, so the agent
+  cannot read the pull request on the web. The shell can still reach the network; this is a known limit.
 - Each run uses a fresh agent configuration directory, a fresh Threadnote home (Threadnote arm) and a fresh checkout.
   No state crosses between runs.
 - Budgets for each run: 150 agent steps, 5,000,000 provider tokens and 45 minutes wall time. A run that reaches a
   budget ends as a failure and its usage counts.
+- The step budget is `--max-turns`. The harness stops the agent when the counted tokens pass the token budget or when
+  the wall time passes the time budget.
 - An infrastructure failure (provider error before the first agent turn, or a crash of the harness) is run again one
-  time. Every run again is logged. A second infrastructure failure is a failed run.
+  time. Every run again is logged. A second infrastructure failure is a failed run. The harness records a provider
+  error before the first agent turn when the stream has no assistant message and the agent exits with an error.
 
 ## 6. Measurements
 
 ### 6.1 Primary metric
 
 **Provider tokens per verified completion** for each arm: the sum of all tokens of all runs in the arm (input, cache
-read, cache write and output), divided by the number of verified completions. Failed runs count in the numerator.
+read, cache write and output), divided by the number of verified completions. Failed runs count in the numerator. The tokens of a run come from the per-model usage in the final `result` event of
+the stream, which includes background models. When a run has no `result` event (a budget stop), the tokens are the sum
+of the usage of each distinct assistant message.
 
 ### 6.2 Secondary metrics
 
-- Wall time per verified completion (from the first request to the end of the run).
+- Wall time per verified completion (from the start to the end of the agent process).
 - Cache-adjusted cost per verified completion, with the provider's public price table on the freeze date.
 - Verified completion rate.
 - Agent turns and tool calls for each run.
-- Turns until the agent first reads a file from the reference patch.
+- Turns until the agent first reads a file from the reference patch: the turn of the first tool call whose input
+  names a non-test file of the reference patch.
 - Threadnote tool calls by tool (Threadnote arm only).
 
 ### 6.3 Costs reported apart
@@ -121,9 +153,12 @@ read, cache write and output), divided by the number of verified completions. Fa
 These costs are reported apart and are not in the primary metric:
 
 - **Fixed cost for each turn:** the tokens of the system prompt and tool definitions in each arm, measured with a
-  one-turn run that asks for the reply `OK`.
+  one-turn run that asks for the reply `OK`. The value is the input, cache-write and cache-read tokens of that run,
+  median of 3 measurements.
 - **Index cost:** the wall time, CPU time and disk use to build the code graph and the semantic index for each
-  repository, measured one time for each base commit.
+  repository, measured one time for each base commit. The wall time includes the wait until the graph and its vectors
+  are ready. Semantic setup only turns on the compiler-backed analysis (TypeScript only in this release); the compiler
+  starts at the first semantic query, so that start is in the run.
 
 ### 6.4 Verification
 
@@ -136,13 +171,23 @@ A run is a verified completion only when the verifier passes:
 
 The verifier runs without the agent and without network access. A model does not judge the result.
 
+- A test unit is a test file (`microsoft/vscode`, node unit tests) or a Go package (`kubernetes/kubernetes`).
+- The fail-to-pass units are the runnable test units that the reference pull request changes.
+- The pass-to-pass units are existing test units next to the changed source files that pass on the parent commit and
+  on the merge commit: the Go packages of the changed Go files, or the test files in `test/` folders up to two levels
+  above a changed file. At most 10 units.
+- The build and test steps run in a sandbox that blocks all network access except loopback (`sandbox-exec` on macOS,
+  a network namespace on Linux).
+
 ## 7. Environment
 
 - Agent: Claude Code CLI in headless mode (`claude -p --output-format stream-json`). The stream gives the provider
   usage for each turn. The exact CLI version and its SHA-256 are pinned in `study.json`.
 - Model: one model ID and one set of parameters, pinned in `study.json`.
 - Threadnote: one release, pinned by version and binary SHA-256 in `study.json`. It must include the fix for the
-  MCP query-time regression found during 6.0.0 beta 2 work, or the speed result will measure a known defect.
+  MCP query-time regression found during 6.0.0 beta 2 work, or the speed result will measure a known defect. The
+  Threadnote home of the arm is made with `threadnote models install` and `models select` (the bundled embedding
+  model), `threadnote mcp-install claude --apply`, `threadnote graph index` and `threadnote semantic setup --yes`.
 - Reference machine: recorded in `study.json` (CPU, memory, OS, disk). Evaluators on other machines report their
   machine. They compare ratios between arms, not absolute times.
 

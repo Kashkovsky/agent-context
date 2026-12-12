@@ -1,0 +1,222 @@
+// The isolated agent environment and one headless Claude Code invocation with the study budgets.
+import {spawn} from 'node:child_process';
+import {createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {cloneTree, fail, fill, run, sha256Hex, type Arm, type RepositoryConfig, type Study} from './common.ts';
+import {StreamParser, type StreamSummary} from './stream.ts';
+
+/**
+ * A slot is the fixed place where runs happen: `<workspace>/slot/repo` and `<workspace>/slot/home`. Both arms and
+ * every run use the same paths, so prompts that contain the working directory are equal, and a Threadnote home
+ * prepared at the slot stays valid when it is copied back.
+ */
+export interface Slot {
+  readonly root: string;
+  readonly repo: string;
+  readonly home: string;
+  readonly mcpConfig: string;
+}
+
+export function slotPaths(workspace: string, name = 'slot'): Slot {
+  const root = join(workspace, name);
+  return {root, repo: join(root, 'repo'), home: join(root, 'home'), mcpConfig: join(root, 'mcp.json')};
+}
+
+export function clearSlot(slot: Slot): void {
+  rmSync(slot.root, {recursive: true, force: true});
+  mkdirSync(slot.root, {recursive: true});
+}
+
+/** The whole environment of the agent and of the Threadnote commands that prepare its home. */
+export function agentEnvironment(
+  study: Study,
+  repo: RepositoryConfig,
+  slot: Slot,
+  workspace: string,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const name of study.agent.passEnvironment) {
+    const value = process.env[name];
+    if (value !== undefined) env[name] = value;
+  }
+  Object.assign(env, study.agent.environment, study.model.parameters.environment);
+  for (const [name, value] of Object.entries(repo.agentEnvironment)) env[name] = fill(value, {workspace});
+  env.HOME = slot.home;
+  env.THREADNOTE_HOME = join(slot.home, '.threadnote');
+  return env;
+}
+
+/** Writes the per-run MCP configuration: empty for `bare`, the Threadnote entry that mcp-install wrote for `threadnote`. */
+export function writeMcpConfig(arm: Arm, slot: Slot): void {
+  let servers: Record<string, unknown> = {};
+  if (arm === 'threadnote') {
+    const userConfig = join(slot.home, '.claude.json');
+    if (!existsSync(userConfig)) fail(`no ${userConfig}; the Threadnote home was not prepared with mcp-install`);
+    const entry = (JSON.parse(readFileSync(userConfig, 'utf8')) as {mcpServers?: Record<string, unknown>}).mcpServers
+      ?.threadnote;
+    if (entry === undefined) fail('mcp-install wrote no threadnote MCP server');
+    servers = {threadnote: entry};
+  }
+  writeFileSync(slot.mcpConfig, `${JSON.stringify({mcpServers: servers}, null, 2)}\n`);
+}
+
+/** Fills the slot from the prepared templates: a fresh checkout, and a fresh home (empty, or the Threadnote template). */
+export async function fillSlot(slot: Slot, arm: Arm, templates: {base: string; threadnoteHome: string}): Promise<void> {
+  clearSlot(slot);
+  await cloneTree(templates.base, slot.repo);
+  if (arm === 'threadnote') {
+    if (!existsSync(templates.threadnoteHome)) fail(`no Threadnote home template at ${templates.threadnoteHome}`);
+    await cloneTree(templates.threadnoteHome, slot.home);
+  } else {
+    mkdirSync(slot.home, {recursive: true});
+  }
+  writeMcpConfig(arm, slot);
+}
+
+export function agentArguments(study: Study, slot: Slot, prompt: string, maxTurns: number, model: string): string[] {
+  return [
+    '-p',
+    prompt,
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--model',
+    model,
+    '--max-turns',
+    String(maxTurns),
+    '--dangerously-skip-permissions',
+    '--strict-mcp-config',
+    '--mcp-config',
+    slot.mcpConfig,
+    '--disallowedTools',
+    ...study.agent.disallowedTools,
+    ...study.model.parameters.arguments,
+  ];
+}
+
+export type Termination =
+  'completed' | 'agent-error' | 'step-budget' | 'token-budget' | 'wall-budget' | 'infrastructure';
+
+export interface Invocation {
+  readonly startedAt: string;
+  readonly endedAt: string;
+  readonly wallMs: number;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly termination: Termination;
+  readonly infrastructureFailure: boolean;
+  readonly summary: StreamSummary;
+}
+
+/**
+ * Runs the agent once. Writes the stream to `stream.jsonl` and stderr to `agent-stderr.txt` in `outDir`. The token
+ * budget is checked on every stream line; the wall budget by a timer. Both end the whole process group.
+ */
+export async function invokeAgent(options: {
+  readonly claude: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly env: Record<string, string>;
+  readonly outDir: string;
+  readonly tokenBudget: number;
+  readonly wallBudgetMs: number;
+}): Promise<Invocation> {
+  mkdirSync(options.outDir, {recursive: true});
+  const streamFile = createWriteStream(join(options.outDir, 'stream.jsonl'));
+  const stderrFile = createWriteStream(join(options.outDir, 'agent-stderr.txt'));
+  const parser = new StreamParser();
+  const startedAt = new Date();
+  const started = performance.now();
+  let stopReason: Termination | null = null;
+
+  const child = spawn(options.claude, [...options.args], {
+    cwd: options.cwd,
+    env: options.env,
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const stopGroup = (reason: Termination) => {
+    if (stopReason !== null) return;
+    stopReason = reason;
+    try {
+      process.kill(-child.pid!, 'SIGTERM');
+      setTimeout(() => {
+        try {
+          process.kill(-child.pid!, 'SIGKILL');
+        } catch {
+          // The group already ended.
+        }
+      }, 10_000).unref();
+    } catch {
+      // The group already ended.
+    }
+  };
+  const timer = setTimeout(() => stopGroup('wall-budget'), options.wallBudgetMs);
+  let pending = '';
+  child.stdout!.on('data', (chunk: Buffer) => {
+    streamFile.write(chunk);
+    pending += chunk.toString('utf8');
+    const lines = pending.split('\n');
+    pending = lines.pop() ?? '';
+    for (const line of lines) {
+      if (parser.push(line) > options.tokenBudget) stopGroup('token-budget');
+    }
+  });
+  child.stderr!.on('data', (chunk: Buffer) => stderrFile.write(chunk));
+  const closed = new Promise<void>(resolve => child.on('close', () => resolve()));
+  const {code, signal} = await new Promise<{code: number | null; signal: NodeJS.Signals | null}>(resolve =>
+    child.on('exit', (exitCode, exitSignal) => resolve({code: exitCode, signal: exitSignal})),
+  );
+  clearTimeout(timer);
+  // Ends helpers left in the group (for example an MCP server or a background shell) that keep the pipes open.
+  try {
+    process.kill(-child.pid!, 'SIGKILL');
+  } catch {
+    // The group already ended.
+  }
+  await Promise.race([closed, Bun.sleep(10_000)]);
+  if (pending !== '') parser.push(pending);
+  await Promise.all([new Promise(resolve => streamFile.end(resolve)), new Promise(resolve => stderrFile.end(resolve))]);
+  const wallMs = Math.round(performance.now() - started);
+  const summary = parser.summary();
+  const infrastructureFailure =
+    stopReason === null && summary.assistantMessages === 0 && (code !== 0 || summary.result?.isError === true);
+  let termination: Termination;
+  if (stopReason !== null) termination = stopReason;
+  else if (infrastructureFailure) termination = 'infrastructure';
+  else if (summary.result?.subtype === 'error_max_turns') termination = 'step-budget';
+  else if (summary.result === null || summary.result.isError || code !== 0) termination = 'agent-error';
+  else termination = 'completed';
+  return {
+    startedAt: startedAt.toISOString(),
+    endedAt: new Date().toISOString(),
+    wallMs,
+    exitCode: code,
+    signal,
+    termination,
+    infrastructureFailure,
+    summary,
+  };
+}
+
+/** Version and SHA-256 of the agent executable (after symbolic links), for the run record. */
+export async function agentIdentity(claude: string): Promise<{version: string | null; sha256: string | null}> {
+  const version = await run([claude, '--version']);
+  const resolved = await run([
+    'sh',
+    '-c',
+    'p="$(command -v "$0")" && (readlink -f "$p" 2>/dev/null || echo "$p")',
+    claude,
+  ]);
+  const path = resolved.stdout.trim();
+  const sha256 =
+    resolved.exitCode === 0 && path !== '' && existsSync(path)
+      ? sha256Hex(new Uint8Array(await Bun.file(path).arrayBuffer()))
+      : null;
+  return {version: version.exitCode === 0 ? version.stdout.trim() : null, sha256};
+}
+
+/** The task prompt of protocol section 4.5. */
+export function taskPrompt(study: Study, title: string, body: string): string {
+  return fill(study.agent.promptTemplate, {title, body});
+}
