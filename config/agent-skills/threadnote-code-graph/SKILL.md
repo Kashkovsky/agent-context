@@ -25,7 +25,7 @@ qualified Workset endpoints; `impact` finds reverse dependencies; `topology` sum
 supports `stats`, `communities`, `community`, `groups`, `hubs`, `surprises`, `confidence`, and `full`. Verify exact source.
 
 Freshness defaults to `current`. `ready` can use stale evidence or refresh. `allow-stale` never indexes.
-A missing graph needs `threadnote graph index` or `analyze_code_graph` with `freshness: "ready"`. Structural queries work when `graph index` returns; embedding continues in the background.
+A missing graph needs `threadnote graph index` or `analyze_code_graph` with `freshness: "ready"`. Structural queries need only `graph index`.
 Use current evidence for exact path, impact, or citation claims. Follow recovery guidance.
 
 For local `inspect_code_graph`, omit `responseFormat` for schema-aware text-only `agent` output; budgets apply after
@@ -51,6 +51,6 @@ After `threadnote semantic setup`, prefer compiler evidence for TypeScript/JavaS
 implementations, and hierarchies. Call `semantic_readiness` `start` for the file, follow `status` until ready, then
 `semantic_query`; `context` with `task` + `position` returns a bounded brief. `position` is zero-based: subtract 1 from
 each cited one-based location. `semantic_view` covers unsaved text. If no profile or not ready, use the graph and say so.
-`semantic_change_*` previews; apply only after user approval. `semantic_view` and `semantic_change_*` need the `core` MCP toolset.
+`semantic_change_*` previews; apply only after user approval.
 
 <!-- END THREADNOTE USER INSTRUCTIONS -->
