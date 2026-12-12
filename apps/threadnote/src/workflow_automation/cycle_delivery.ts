@@ -514,8 +514,8 @@ export const nativeCommitDescends = Effect.fn('workflowAutomation.cycle.commitDe
   return exitCode === 0;
 });
 
-/** Read one object of the merged PR; a missing commit is unavailable, with its fetch hint. */
-const readNativeMergedObject = Effect.fn('workflowAutomation.cycle.readMergedObject')(function* (
+/** Read the tree or first parent of a commit; a missing commit is unavailable, with its fetch hint. */
+const readNativeCommitObject = Effect.fn('workflowAutomation.cycle.readCommitObject')(function* (
   checkout: string,
   commit: string,
   suffix: '^{tree}' | '^1',
@@ -566,7 +566,7 @@ export interface NativeRebasedPhaseEvidence {
   readonly laterPhases: readonly NativeLaterPhaseWitness[];
 }
 
-/** Later phases of the same PR whose delivered tree has an accepted reviewed snapshot from their pinned baseline. */
+/** Later phases of the same PR with an accepted review of their own snapshot of the delivered tree. */
 export const nativeLaterPhaseWitnesses = (
   runtime: NativeCycleRuntime,
   phaseId: string,
@@ -577,14 +577,17 @@ export const nativeLaterPhaseWitnesses = (
   return EffectArray.flatMap(runtime.state.plan.phases.slice(index.value + 1), phase => {
     const delivery = runtime.state.phases[phase.id]?.delivery;
     const baseline = runtime.baselines[phase.id];
-    const reviewed = EffectArray.some(
-      runtime.snapshots,
-      ({snapshot}) =>
-        snapshot.phaseId === phase.id &&
-        snapshot.tree === delivery?.validatedTree &&
-        snapshot.baseTree === baseline?.tree &&
-        nativeCycleCoverageAccepts(nativeCycleCoverage(runtime, snapshot)),
-    );
+    // A waiver, or a review of another snapshot, is no content evidence.
+    const reviewed = EffectArray.some(runtime.snapshots, ({snapshot}) => {
+      if (
+        snapshot.phaseId !== phase.id ||
+        snapshot.tree !== delivery?.validatedTree ||
+        snapshot.baseTree !== baseline?.tree
+      )
+        return false;
+      const coverage = nativeCycleCoverage(runtime, snapshot);
+      return coverage._tag === 'reviewed' && coverage.match === 'exact' && nativeCycleCoverageAccepts(coverage);
+    });
     return delivery?.pr?.url === prUrl && baseline && reviewed
       ? [{head: delivery.headSha, baselineHead: baseline.head, baselineTree: baseline.tree}]
       : [];
@@ -593,8 +596,8 @@ export const nativeLaterPhaseWitnesses = (
 
 /**
  * A merged PR can end above a phase's own delivered head when later phases or reviewed maintenance pushed to the
- * same PR. The receipt keeps the delivered head and its terminal watch keeps the merged head, which must descend
- * from it in this checkout.
+ * same PR. The merged head must descend from the delivered head in this checkout, or, after a rebase of the PR branch,
+ * reach it through a later phase as `nativePhaseHeadReaches` says.
  */
 export const verifyNativeMergedPhaseHead = Effect.fn('workflowAutomation.cycle.verifyMergedPhaseHead')(function* (
   checkout: string,
@@ -610,17 +613,15 @@ export const verifyNativeMergedPhaseHead = Effect.fn('workflowAutomation.cycle.v
 });
 
 /**
- * Whether `head` descends to `target`. A rebase of the PR branch rewrites earlier phase heads, so an earlier head also
- * reaches the target through a later phase of the same PR when all of these hold:
- * - the later phase head descends to the target;
- * - Git reads the later phase's pinned baseline commit with the recorded baseline tree;
- * - the earlier head is that baseline commit or one of its ancestors;
- * - every path the earlier phase changed, from where its head meets the base side of squash merge M (merge-base of
- *   the head and M^1) to the head, is also changed by the merged PR diff M^1..M. The range is cumulative, so it also
- *   holds the paths of phases before it, and integration merges from main drop out.
+ * Whether `head` descends to `target`. A rebase of the PR branch rewrites earlier phase heads. Such a head also
+ * reaches the target when a later phase head of the same PR descends to the target, Git reads that phase's pinned
+ * baseline commit with its recorded tree, and the head is that baseline or one of its ancestors. Every path changed
+ * from merge-base(head, M^1) to the head must also be in M^1..M, the diff that merge M applied. The range is
+ * cumulative from where the branch meets the base, so integration merges from main drop out. A rebase-merge M
+ * applies only its last commit, so this check fails closed for it.
  *
- * The content authority is the later phase's full review after its rebase recovery. Git proves ancestry, the baseline
- * tree and path coverage, not containment at line level. A dropped phase still passes when later phases changed the
+ * The content authority is the later phase's full review after rebase recovery. Git proves ancestry, the baseline
+ * tree and path coverage, not containment at line level: a dropped phase still passes when later phases changed the
  * same paths.
  */
 export const nativePhaseHeadReaches = Effect.fn('workflowAutomation.cycle.phaseHeadReaches')(function* (
@@ -631,25 +632,28 @@ export const nativePhaseHeadReaches = Effect.fn('workflowAutomation.cycle.phaseH
 ) {
   if (yield* nativeCommitDescends(checkout, head, target)) return true;
   if (!rebased?.mergeCommit) return false;
+  let carried = false;
   for (const later of rebased.laterPhases) {
-    if (!(yield* nativeCommitDescends(checkout, later.head, target))) continue;
-    if ((yield* readNativeMergedObject(checkout, later.baselineHead, '^{tree}')) !== later.baselineTree) continue;
-    if (!(yield* nativeCommitDescends(checkout, head, later.baselineHead))) continue;
-    const parent = yield* readNativeMergedObject(checkout, rebased.mergeCommit, '^1');
-    const meet = yield* readNativeCycleGitProof(checkout, ['merge-base', head, parent]);
-    const base = EffectString.trim(meet.stdout);
-    if (meet.exitCode !== 0 || !gitObjectId.test(base))
-      return yield* fail('merged-head-unavailable', `Git could not find where phase head ${head} meets ${parent}.`);
-    const merged = new Set(yield* readNativeChangedPaths(checkout, parent, rebased.mergeCommit));
-    const missing = EffectArray.filter(yield* readNativeChangedPaths(checkout, base, head), path => !merged.has(path));
-    if (missing.length > 0)
-      return yield* fail(
-        'merged-head-mismatch',
-        `Phase ${rebased.phaseId} head ${head} reaches the merged PR head only through a later phase, but the merged PR diff lacks ${missing.length} of its paths: ${EffectArray.join(missing.slice(0, 5), ', ')}.`,
-      );
-    return true;
+    carried =
+      (yield* nativeCommitDescends(checkout, later.head, target)) &&
+      (yield* readNativeCommitObject(checkout, later.baselineHead, '^{tree}')) === later.baselineTree &&
+      (yield* nativeCommitDescends(checkout, head, later.baselineHead));
+    if (carried) break;
   }
-  return false;
+  if (!carried) return false;
+  const parent = yield* readNativeCommitObject(checkout, rebased.mergeCommit, '^1');
+  const meet = yield* readNativeCycleGitProof(checkout, ['merge-base', head, parent]);
+  const base = EffectString.trim(meet.stdout);
+  if (meet.exitCode !== 0 || !gitObjectId.test(base))
+    return yield* fail('merged-head-unavailable', `Git could not find where phase head ${head} meets ${parent}.`);
+  const merged = new Set(yield* readNativeChangedPaths(checkout, parent, rebased.mergeCommit));
+  const missing = EffectArray.filter(yield* readNativeChangedPaths(checkout, base, head), path => !merged.has(path));
+  if (missing.length > 0)
+    return yield* fail(
+      'merged-head-mismatch',
+      `Phase ${rebased.phaseId} head ${head} reaches the merged PR head only through a later phase, but the diff that merge ${rebased.mergeCommit} applied (from its first parent) lacks ${missing.length} of the phase paths: ${EffectArray.join(missing.slice(0, 5), ', ')}.`,
+    );
+  return true;
 });
 
 /** Caller fields and opaque refs are evidence to compare, never proof that this observation occurred. */
@@ -926,7 +930,7 @@ export const verifyNativeCyclePrDelivery = (
       if (identity.headSha !== options.expectedMerge.headSha) {
         if (options.expectedMerge.headSha !== receipt?.headSha)
           yield* verifyNativeMergedPhaseHead(checkout, options.expectedMerge.headSha, identity.headSha);
-        expectedTree = yield* readNativeMergedObject(checkout, identity.headSha, '^{tree}');
+        expectedTree = yield* readNativeCommitObject(checkout, identity.headSha, '^{tree}');
       }
       const commit = mergedObject(observed.mergeCommit);
       if (!commit) return yield* fail('pr-source-mismatch', 'GitHub did not return the exact merge commit.');

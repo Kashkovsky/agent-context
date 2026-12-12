@@ -24,6 +24,7 @@ import {inCheckout} from '../../src/workflow_automation/task_action_helpers.js';
 import {inspectOldBindingOwners} from '../../src/workflow_automation/task_binding_transition.js';
 import {nativeWatchRecoveryNext, resolveNativeTaskPrWatch} from '../../src/workflow_automation/task_pr_watch.js';
 import {nativeLaterPhaseWitnesses, verifyNativeMergedPhaseHead} from '../../src/workflow_automation/cycle_delivery.js';
+import {nativeCycleCoverage} from '@threadnote/workflow-automations/cycle-runtime';
 import {makeNativeTaskPrWatchCommand} from '../../src/effect/workflow_cli.js';
 import {runNativeTaskAction as runNativeTaskActionCore} from '../../src/workflow_automation/task_actions.js';
 import {readNativeWatch, writeNativeWatch} from '../../src/workflow_automation/watch_store.js';
@@ -156,7 +157,10 @@ const rebasedTwoPhaseRun = Effect.gen(function* () {
         }),
       ),
     );
-  return {f, gitValue, p1Baseline, p1Head, p2Head, base, runtime, finish};
+  /** A commit of `tree` (a commit or tree name) on `parent`. */
+  const commitTree = (tree: string, parent: string, message: string) =>
+    gitValue(['commit-tree', tree, '-p', parent, '-m', message]);
+  return {f, gitValue, commitTree, p1Baseline, p1Head, p2Head, base, runtime, finish};
 });
 
 /** Starts a real standalone watch for the PR; only GitHub, the host probe and the collector spawn are simulated. */
@@ -3275,23 +3279,9 @@ describe('native task actions', () => {
         const {f, p1Head, p2Head, base} = setup;
         // Phase one merged main, so its range from its own baseline holds main's paths outside the PR diff.
         expect(yield* setup.gitValue(['diff', '--name-only', setup.p1Baseline, p1Head])).toContain('upstream.ts');
-        const mergeCommit = yield* setup.gitValue([
-          'commit-tree',
-          `${p2Head}^{tree}`,
-          '-p',
-          base,
-          '-m',
-          'Squash merge',
-        ]);
+        const mergeCommit = yield* setup.commitTree(`${p2Head}^{tree}`, base, 'Squash merge');
         // A merged head that does not contain the later phase head still proves nothing about phase one.
-        const unrelated = yield* setup.gitValue([
-          'commit-tree',
-          `${p2Head}^{tree}`,
-          '-p',
-          base,
-          '-m',
-          'Unrelated head',
-        ]);
+        const unrelated = yield* setup.commitTree(`${p2Head}^{tree}`, base, 'Unrelated head');
         const before = yield* f.fs.readFileString(f.statePath());
         expect(yield* setup.finish(unrelated, mergeCommit).pipe(Effect.result)).toMatchObject({
           failure: {code: 'merged-head-mismatch'},
@@ -3314,17 +3304,27 @@ describe('native task actions', () => {
         const prUrl = 'https://github.com/example/repo/pull/75';
         const [witness] = nativeLaterPhaseWitnesses(runtime, 'one', prUrl);
         expect(witness).toEqual({head: p2Head, baselineHead: p1Head, baselineTree: runtime.baselines.two?.tree});
-        // A later phase of another PR, or without an accepted review, is no witness.
+        // A later phase of another PR, without a review, or with only a review.required waiver is no witness.
         expect(nativeLaterPhaseWitnesses(runtime, 'one', 'https://github.com/example/repo/pull/76')).toEqual([]);
-        expect(nativeLaterPhaseWitnesses({...runtime, reviews: []}, 'one', prUrl)).toEqual([]);
-        const mergeCommit = yield* setup.gitValue([
-          'commit-tree',
-          `${p2Head}^{tree}`,
-          '-p',
-          base,
-          '-m',
-          'Squash merge',
-        ]);
+        const unreviewed = {...runtime, reviews: []};
+        expect(nativeLaterPhaseWitnesses(unreviewed, 'one', prUrl)).toEqual([]);
+        const p2Snapshot = EffectOption.getOrThrow(
+          EffectArray.findLast(runtime.snapshots, entry => entry.snapshot.phaseId === 'two'),
+        ).snapshot;
+        const waiver = {
+          id: `waiver-${EffectString.repeat(48)('a')}`,
+          gate: 'review.required' as const,
+          phaseId: 'two',
+          snapshotId: p2Snapshot.snapshotId,
+          tree: p2Snapshot.tree,
+          intentHash: p2Snapshot.intentHash ?? p2Snapshot.phaseHash,
+          reason: 'Waive the review of phase two.',
+          userAuthority: 'Fixture waiver.',
+        };
+        const waived = {...unreviewed, waivers: [waiver]};
+        expect(nativeCycleCoverage(waived, p2Snapshot)).toMatchObject({_tag: 'waived'});
+        expect(nativeLaterPhaseWitnesses(waived, 'one', prUrl)).toEqual([]);
+        const mergeCommit = yield* setup.commitTree(`${p2Head}^{tree}`, base, 'Squash merge');
         const verify = (laterPhases: readonly (typeof witness)[], merge = mergeCommit) =>
           verifyNativeMergedPhaseHead(f.repo, p1Head, p2Head, {phaseId: 'one', mergeCommit: merge, laterPhases}).pipe(
             Effect.result,
@@ -3346,14 +3346,7 @@ describe('native task actions', () => {
         const droppedTree = yield* setup.gitValue(['write-tree']);
         yield* f.git(['read-tree', 'HEAD']);
         yield* f.fs.remove(f.path.join(f.repo, 'dropped.ts'));
-        const dropped = yield* setup.gitValue([
-          'commit-tree',
-          droppedTree,
-          '-p',
-          base,
-          '-m',
-          'Squash that lost phase one',
-        ]);
+        const dropped = yield* setup.commitTree(droppedTree, base, 'Squash that lost phase one');
         expect(yield* setup.gitValue(['diff', '--name-only', base, dropped])).toBe('dropped.ts');
         const before = yield* f.fs.readFileString(f.statePath());
         const refused = yield* setup.finish(p2Head, dropped).pipe(Effect.result);

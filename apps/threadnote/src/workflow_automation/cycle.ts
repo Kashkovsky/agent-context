@@ -94,10 +94,10 @@ import {
   decodeNativeHistoricalMergeReceipt,
   nativeCommitDescends,
   nativeMaintenanceProofError,
-  requireNativeCloseoutSource,
-  verifyNativeCloseoutMerge,
   nativeLaterPhaseWitnesses,
   nativePhaseHeadReaches,
+  requireNativeCloseoutSource,
+  verifyNativeCloseoutMerge,
   verifyNativeCyclePrDeliveryIdentity,
   verifyNativeHistoricalDeliveryBase,
 } from './cycle_delivery.js';
@@ -1868,7 +1868,7 @@ const runNativeCycleRequest = <R>(
             )
               return yield* fail(
                 'source-drift',
-                `Branch ${selected.branch} is at ${branchHead}, outside the reviewed range from ${currentHead} to the merged PR head ${historicalMergedHead}. Point the branch at a commit in that range, then retry.`,
+                `Branch ${selected.branch} is at ${branchHead}, outside the reviewed range from ${currentHead}, or from a later phase head of this PR that carries it, to the merged PR head ${historicalMergedHead}. Point the branch at a commit in that range, then retry.`,
               );
           } else if (!firstMerge && (delivery.delivery === 'pr' || delivery.pr?.baseRefBinding)) {
             const source = nativeCycleLatestSnapshot(runtime, selected.id, proof.phaseHash);
