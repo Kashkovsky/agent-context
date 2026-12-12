@@ -65,15 +65,18 @@ async function gh(args: string[]): Promise<string> {
 /** Like gh, but null on a client error (for example HTTP 422 when GitHub cannot make a large diff). */
 async function ghOrNull(args: string[]): Promise<string | null> {
   for (let attempt = 1; ; attempt += 1) {
+    // Pacing keeps the query under the secondary rate limit of GitHub.
+    await Bun.sleep(300);
     const result = await run(['gh', ...args]);
     if (result.exitCode === 0) return result.stdout;
-    if (/HTTP (400|401|403|404|410|422)\b/.test(result.stderr)) {
+    const rateLimited = /rate limit/i.test(result.stderr);
+    if (!rateLimited && /HTTP (400|401|403|404|410|422)\b/.test(result.stderr)) {
       console.error(`gh ${args.join(' ')}: ${result.stderr.trim()}`);
       return null;
     }
     // Server errors, rate limits and cut responses are tried again.
-    if (attempt === 5) fail(`gh ${args.join(' ')}: ${result.stderr.trim()}`);
-    await Bun.sleep(15_000 * attempt);
+    if (attempt === 8) fail(`gh ${args.join(' ')}: ${result.stderr.trim()}`);
+    await Bun.sleep((rateLimited ? 60_000 : 15_000) * attempt);
   }
 }
 
