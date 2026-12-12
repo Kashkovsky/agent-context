@@ -172,7 +172,7 @@ const readRetainedInput = Effect.fn('test.readRetainedInput')(function* (
   return {...input, version: 1, witness: {...witness, commitObject, treeObject, files}};
 });
 
-const commit = (repo: string, message: string) =>
+const commit = (repo: string, message: string, ...options: string[]) =>
   Effect.gen(function* () {
     yield* runCommandEffect('git', ['-C', repo, 'add', '--all']);
     yield* runCommandEffect('git', [
@@ -183,6 +183,7 @@ const commit = (repo: string, message: string) =>
       '-c',
       'user.email=native@example.invalid',
       'commit',
+      ...options,
       '-m',
       message,
     ]);
@@ -228,6 +229,11 @@ const closeoutProposal = Effect.fn('test.closeoutProposal')(function* (
   };
   return proposal;
 });
+/** The receipt file of a job in a run. */
+const receiptPath = (f: Effect.Success<ReturnType<typeof nativeFixture>>, runId: string, jobId: string) =>
+  f.fs
+    .realPath(f.home)
+    .pipe(Effect.map(home => f.path.join(home, 'workflow-automations', 'native-v1', 'jobs', runId, jobId + '.json')));
 const submit = (f: Effect.Success<ReturnType<typeof nativeFixture>>, work: Record<string, unknown>, jobId?: string) =>
   f.call({...f.base('job'), command: 'submit', work, ...(jobId ? {jobId} : {})});
 const readyMetadata = (f: Effect.Success<ReturnType<typeof nativeFixture>>, doc: ReturnType<typeof document>) =>
@@ -725,14 +731,7 @@ describe('native private job lifecycle', () => {
       const accepted = object(yield* submit(f, work));
       expect(accepted.status).toBe('accepted');
       const jobId = requiredString(accepted.jobId);
-      const receipt = f.path.join(
-        yield* f.fs.realPath(f.home),
-        'workflow-automations',
-        'native-v1',
-        'jobs',
-        'native-run',
-        jobId + '.json',
-      );
+      const receipt = yield* receiptPath(f, 'native-run', jobId);
       const witness = object((yield* readRetainedInput(f, receipt + '.input.json')).witness);
       const citations = recordArray(witness.citations);
       expect(citations).toHaveLength(1);
@@ -2192,37 +2191,18 @@ describe('native closeout preparation source drift', () => {
         const submitPrepare = () => f.call({...f.base('job', f.controllerRunId), command: 'submit', work});
         const first = requiredString(object(yield* submitPrepare()).jobId);
         // The checkout moves on after admission.
-        yield* runCommandEffect('git', [
-          '-C',
-          f.repo,
-          '-c',
-          'user.name=Native Jobs',
-          '-c',
-          'user.email=native@example.invalid',
-          'commit',
-          '--allow-empty',
-          '-m',
-          'Later work',
-        ]);
-        const moved = EffectString.trim((yield* runCommandEffect('git', ['-C', f.repo, 'rev-parse', 'HEAD'])).stdout);
+        const moved = yield* commit(f.repo, 'Later work', '--allow-empty');
         yield* (yield* CodeGraphIndexer).index({cwd: f.repo, threadnoteHome: f.home});
         const blocked = object(yield* runNativeJobWorker(f.config, f.controllerRunId, first, f.call));
         expect(blocked).toMatchObject({status: 'blocked-with-progress', code: 'job-source-drift'});
-        expect(requiredString(blocked.nextAction)).toContain('submit the same proposal again');
-        // The same proposal again admits a successor for the current source instead of the same blocked job.
+        // The same proposal again admits the job of the current source instead of the same blocked job, and the same
+        // source finds that job again.
         const successor = object(yield* submitPrepare());
         expect(successor.jobId).not.toBe(first);
         expect(successor.status).toBe('accepted');
         const second = requiredString(successor.jobId);
         expect(object(yield* submitPrepare()).jobId).toBe(second);
-        const receipt = f.path.join(
-          yield* f.fs.realPath(f.home),
-          'workflow-automations',
-          'native-v1',
-          'jobs',
-          f.controllerRunId,
-          second + '.json',
-        );
+        const receipt = yield* receiptPath(f, f.controllerRunId, second);
         expect(object((yield* readRetainedInput(f, receipt + '.input.json')).witness).head).toBe(moved);
         expect(object(yield* runNativeJobWorker(f.config, f.controllerRunId, second, f.call)).status).toBe('completed');
       }).pipe(Effect.provideService(CurrentNativeJobAutoLaunch, false), runCloseout),

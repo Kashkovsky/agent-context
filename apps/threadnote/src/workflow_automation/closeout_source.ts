@@ -67,11 +67,23 @@ export const captureNativeCloseoutCommit = Effect.fn('workflowAutomation.closeou
   return {repo: root, head: commit, tree};
 });
 
+/** The clean live HEAD as a closeout source when the merged-source check accepts it, otherwise undefined. */
+export const acceptedNativeCloseoutLiveSource = <R>(
+  repo: string,
+  accepts: (source: CloseoutSource) => Effect.Effect<boolean, never, R>,
+) =>
+  Effect.gen(function* () {
+    const live = yield* Effect.result(captureNativeCycleSource(repo, 'HEAD'));
+    return live._tag === 'Success' && live.success.tree === live.success.baseTree && (yield* accepts(live.success))
+      ? {repo: live.success.repo, head: live.success.head, tree: live.success.tree, clean: true}
+      : undefined;
+  });
+
 /**
  * Selects the closeout source. After a merged PR the source is anchored to a commit: the commit an admitted closeout
- * job already anchored on; else the delivered commit when the merged-source check accepts it; else the clean live HEAD
- * when the check accepts it; otherwise the delivered commit. The delivered commit comes before the live HEAD, so a
- * checkout that moves on does not move the closeout source. Other deliveries use the live checkout as it is.
+ * job already anchored on; else the delivered commit when the merged-source check accepts it; else the accepted clean
+ * live HEAD; otherwise the delivered commit. The delivered commit comes before the live HEAD, so a checkout that moves
+ * on does not move the closeout source. Other deliveries use the live checkout as it is.
  */
 export const captureNativeCloseoutSource = <R>(
   repo: string,
@@ -87,10 +99,10 @@ export const captureNativeCloseoutSource = <R>(
     if (admitted) return {...(yield* captureNativeCloseoutCommit(repo, admitted)), clean: true};
     const commit = yield* Effect.result(captureNativeCloseoutCommit(repo, delivered));
     if (commit._tag === 'Success' && (yield* accepts(commit.success))) return {...commit.success, clean: true};
-    const live = yield* Effect.result(captureNativeCycleSource(repo, 'HEAD'));
-    if (live._tag === 'Success' && live.success.tree === live.success.baseTree && (yield* accepts(live.success)))
-      return {repo: live.success.repo, head: live.success.head, tree: live.success.tree, clean: true};
-    return {...(yield* captureNativeCloseoutCommit(repo, delivered)), clean: true};
+    const live = yield* acceptedNativeCloseoutLiveSource(repo, accepts);
+    if (live) return live;
+    if (commit._tag === 'Failure') return yield* commit.failure;
+    return {...commit.success, clean: true};
   });
 
 /** Observes an admitted closeout source again: its anchored commit after a merged PR, otherwise the live checkout. */

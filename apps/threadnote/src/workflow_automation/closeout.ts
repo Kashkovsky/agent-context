@@ -58,7 +58,7 @@ import {
   observeNativeCloseoutSource,
 } from './closeout_source.js';
 import {assertNativeJobLiveSource, CurrentNativeJobBoundary, CurrentNativeJobSourceView} from './native_jobs.js';
-import {nativeJobSourceDriftAction} from './native_job_drift.js';
+import {nativeJobSourceDriftAction} from './native_job_evidence.js';
 import {encodeAuthoringDocument, nativeSpecArtifacts, type NativeAuthoringCall} from './authoring_artifacts.js';
 import {nativeWorkflowError} from './memory.js';
 import {loadNativeCloseoutInputs} from './closeout_inputs.js';
@@ -459,6 +459,22 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
                 return yield* fail(
                   'closeout-intent-conflict',
                   'Resume this admitted closeout; its evidence cannot be replaced.',
+                );
+              // A job for another source never completes a preparation made for this one.
+              if (
+                admittedJob &&
+                (saved.state.bindingId !== admittedJob.bindingId ||
+                  saved.state.source.repo !== admittedJob.repo ||
+                  saved.state.source.head !== admittedJob.head ||
+                  saved.state.source.tree !== admittedJob.tree)
+              )
+                return yield* fail(
+                  'job-source-drift',
+                  `This closeout is already prepared for source ${saved.state.source.head}, not for the job source ${admittedJob.head}. ${nativeJobSourceDriftAction(
+                    {...saved.state.source, anchored: admittedJob.anchored},
+                    false,
+                    'submit the same proposal again without its reference',
+                  )}`,
                 );
               return summary(saved.state, saved.revision);
             }
