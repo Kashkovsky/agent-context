@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "taskId": "vscode#350666",
+  "verified": false,
+  "reason": "fail-to-pass tests fail",
+  "steps": [
+    {
+      "name": "verify build",
+      "command": "pnpm run transpile-client",
+      "exitCode": 0,
+      "durationMs": 6229,
+      "timedOut": false
+    },
+    {
+      "name": "fail-to-pass test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/workbench/contrib/themes/test/node/defaultThemeColors.test.ts",
+      "exitCode": 1,
+      "durationMs": 588,
+      "timedOut": false
+    }
+  ],
+  "failToPass": [
+    "src/vs/workbench/contrib/themes/test/node/defaultThemeColors.test.ts"
+  ],
+  "passToPass": [],
+  "isolation": "sandbox-exec",
+  "machine": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "release": "27.3.0",
+    "cpus": 10,
+    "cpuModel": "Apple M1 Max",
+    "memoryBytes": 68719476736
+  },
+  "verifiedAt": "2026-12-12T17:21:17.951Z",
+  "toolCommit": "23e4cc020f632067024fc7baa9d8c3e57a90cf0f"
+}

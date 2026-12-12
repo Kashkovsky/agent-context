@@ -1,0 +1,28 @@
+diff --git a/src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts b/src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts
+index 38e81de3..568b5990 100644
+--- a/src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts
++++ b/src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts
+@@ -287,7 +287,8 @@ function resolveUserPaths(sandbox: ISandboxConfigValue | undefined, os: Operatin
+ 	if (managedPolicy?.readwritePaths === undefined) {
+ 		for (const path of extensionReadwritePaths) {
+ 			const p = normalizeSandboxFileSystemPath(path, os);
+-			if (![...denied, ...readonly].some(root => isEqualOrInside(p, root, os) || isEqualOrInside(root, p, os))) {
++			// A denied or read-only path nested inside the grant keeps its stricter access, so only an enclosing restriction withholds the grant.
++			if (![...denied, ...readonly].some(root => isEqualOrInside(p, root, os))) {
+ 				readwrite.add(p);
+ 			}
+ 		}
+diff --git a/src/vs/platform/agentHost/test/node/sandboxConfigForSdk.test.ts b/src/vs/platform/agentHost/test/node/sandboxConfigForSdk.test.ts
+index ec32d5d0..0ad5579c 100644
+--- a/src/vs/platform/agentHost/test/node/sandboxConfigForSdk.test.ts
++++ b/src/vs/platform/agentHost/test/node/sandboxConfigForSdk.test.ts
+@@ -190,7 +190,8 @@ suite('buildSandboxConfigForSdk', () => {
+ 			writable(enabled, home), writable(enabled), writable(undefined, home), writable(enabled, home, []),
+ 			writable(sandbox('linux', AgentSandboxEnabledValue.On, { readonlyPaths: ['/custom'] }), home),
+ 			writable(sandbox('linux', AgentSandboxEnabledValue.On, { deniedPaths: [`${data}/private`] }), home),
+-		], [[data], undefined, undefined, undefined, undefined, undefined]);
++			writable(sandbox('linux', AgentSandboxEnabledValue.On, { deniedPaths: [data] }), home),
++		], [[data], undefined, undefined, undefined, undefined, [data], undefined]);
+ 	});
+ 
+ 	ensureNoDisposablesAreLeakedInTestSuite();

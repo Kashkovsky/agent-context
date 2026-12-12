@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "taskId": "vscode#351264",
+  "status": "rejected",
+  "rule": "pilot-H3",
+  "reason": "the runnable fail-to-pass test checks worktree ownership and concurrency, not the host label in the issue",
+  "checkedBy": "manual reading of the issue and the reference test diff"
+}

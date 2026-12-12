@@ -1,0 +1,90 @@
+{
+  "schema": 1,
+  "taskId": "vscode#350545",
+  "repository": "vscode",
+  "category": "cross-file",
+  "arm": "threadnote",
+  "repetition": 1,
+  "attempt": 1,
+  "model": "claude-sonnet-5-5",
+  "agent": {
+    "version": "2.1.327 (Claude Code)",
+    "sha256": "76d48205c926c8a6978cfc2171b631bcd01e20bbadd085638bb2ec57bea91c5b"
+  },
+  "credential": "oauth-token-file",
+  "snapshotCommit": "6ad8fc5d3e5c7cbeb1b95164f9a0e67cf1648633",
+  "budgets": {
+    "steps": 150,
+    "tokens": 5000000,
+    "wallTimeMinutes": 45,
+    "verifierMinutes": 10
+  },
+  "startedAt": "2026-12-12T15:19:39.363Z",
+  "endedAt": "2026-12-12T15:20:04.413Z",
+  "wallMs": 25050,
+  "exitCode": 0,
+  "signal": null,
+  "termination": "completed",
+  "infrastructureFailure": false,
+  "strayProcessesEnded": 0,
+  "diffBytes": 4339,
+  "diffSha256": "2d1716f792fcfe55b6d4963b88ce1fd21c79b7a4ec42f36557d0fa6474dfb47b",
+  "stream": {
+    "sessionId": "98c9d610-b101-4dc8-adb8-8d928decf218",
+    "model": "claude-sonnet-5-5",
+    "cliVersion": "2.1.327",
+    "mcpServers": [
+      {
+        "name": "threadnote",
+        "status": "connected",
+        "source": "dynamic"
+      }
+    ],
+    "turns": 6,
+    "assistantMessages": 6,
+    "toolCalls": 5,
+    "toolCallsByName": {
+      "Bash": 5
+    },
+    "assistantUsage": {
+      "input": 12,
+      "cacheWrite": 17538,
+      "cacheRead": 146407,
+      "output": 90
+    },
+    "result": {
+      "subtype": "success",
+      "isError": false,
+      "numTurns": 6,
+      "durationMs": 23848,
+      "durationApiMs": 15017,
+      "totalCostUsd": 0.1043867,
+      "modelUsage": {
+        "claude-sonnet-5-5": {
+          "input": 12,
+          "cacheWrite": 17538,
+          "cacheRead": 146407,
+          "output": 1957
+        }
+      }
+    },
+    "usage": {
+      "input": 12,
+      "cacheWrite": 17538,
+      "cacheRead": 146407,
+      "output": 1957
+    },
+    "usageByModel": {
+      "claude-sonnet-5-5": {
+        "input": 12,
+        "cacheWrite": 17538,
+        "cacheRead": 146407,
+        "output": 1957
+      }
+    },
+    "usageSource": "result",
+    "invalidLines": 0
+  },
+  "toolCommit": "d516a30c68fd6d046cb572e04e04f5e04f32e314",
+  "toolTreeDirty": true
+}

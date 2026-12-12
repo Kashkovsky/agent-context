@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "taskId": "vscode#349302",
+  "status": "rejected",
+  "rule": "pilot-H3",
+  "reason": "fail-to-pass tests check internal session plumbing that the issue does not describe",
+  "checkedBy": "manual reading of the issue and the reference test diff"
+}

@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "taskId": "vscode#349930",
+  "repository": "vscode",
+  "category": "cross-file",
+  "arm": "bare",
+  "repetition": 1,
+  "attempt": 1,
+  "model": "claude-sonnet-5-5",
+  "agent": {
+    "version": "2.1.327 (Claude Code)",
+    "sha256": "76d48205c926c8a6978cfc2171b631bcd01e20bbadd085638bb2ec57bea91c5b"
+  },
+  "credential": "oauth-token-file",
+  "snapshotCommit": "d9210bc85b463e39fc9f2c9de64f3b3665e3c2af",
+  "budgets": {
+    "steps": 150,
+    "tokens": 5000000,
+    "wallTimeMinutes": 45,
+    "verifierMinutes": 10
+  },
+  "startedAt": "2026-12-12T18:20:02.921Z",
+  "endedAt": "2026-12-12T18:21:44.251Z",
+  "wallMs": 101330,
+  "exitCode": 0,
+  "signal": null,
+  "termination": "completed",
+  "infrastructureFailure": false,
+  "strayProcessesEnded": 0,
+  "diffBytes": 0,
+  "diffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stream": {
+    "sessionId": "50b374a2-1a06-42d7-aa68-ad483d25e6ff",
+    "model": "claude-sonnet-5-5",
+    "cliVersion": "2.1.327",
+    "mcpServers": [],
+    "turns": 25,
+    "assistantMessages": 25,
+    "toolCalls": 24,
+    "toolCallsByName": {
+      "Bash": 24
+    },
+    "assistantUsage": {
+      "input": 50,
+      "cacheWrite": 43952,
+      "cacheRead": 991813,
+      "output": 232
+    },
+    "result": {
+      "subtype": "success",
+      "isError": false,
+      "numTurns": 25,
+      "durationMs": 100620,
+      "durationApiMs": 84583,
+      "totalCostUsd": 0.3677693000000001,
+      "modelUsage": {
+        "claude-sonnet-5-5": {
+          "input": 50,
+          "cacheWrite": 43952,
+          "cacheRead": 991813,
+          "output": 9268
+        }
+      }
+    },
+    "usage": {
+      "input": 50,
+      "cacheWrite": 43952,
+      "cacheRead": 991813,
+      "output": 9268
+    },
+    "usageByModel": {
+      "claude-sonnet-5-5": {
+        "input": 50,
+        "cacheWrite": 43952,
+        "cacheRead": 991813,
+        "output": 9268
+      }
+    },
+    "usageSource": "result",
+    "invalidLines": 0
+  },
+  "toolCommit": "0e4bb1ad2bd205226fc2381cfd6403d08e97c4f7",
+  "toolTreeDirty": false
+}

@@ -1,0 +1,95 @@
+{
+  "studyId": "agent-efficiency-v1-pilot",
+  "status": "pilot",
+  "protocol": "PROTOCOL.md",
+  "freezeTag": "agent-efficiency-v1-protocol",
+  "arms": ["bare", "threadnote"],
+  "repositories": [
+    {
+      "id": "vscode",
+      "github": "microsoft/vscode",
+      "cloneUrl": "https://github.com/microsoft/vscode.git",
+      "defaultBranch": "main",
+      "testFiles": ["**/test/**", "**/*.test.ts", "**/*.test.js", "**/*.spec.ts"],
+      "runnableTests": ["src/vs/**/test/common/**/*.test.ts", "src/vs/**/test/node/**/*.test.ts"],
+      "excludedFiles": [
+        "**/*.md",
+        "**/package.json",
+        "**/package-lock.json",
+        "**/pnpm-lock.yaml",
+        "**/cgmanifest.json",
+        "**/tsconfig*.json",
+        "build/**",
+        ".github/**",
+        ".vscode/**",
+        ".devcontainer/**",
+        ".eslint-plugin-local/**",
+        "**/*.snap"
+      ],
+      "sourceRoots": ["src/vs/", "extensions/"],
+      "verifier": {
+        "setup": ["pnpm install --frozen-lockfile"],
+        "build": ["pnpm run transpile-client"],
+        "test": "pnpm run test-node {units}",
+        "unitArgument": "--run {unit}",
+        "environment": {
+          "CI": "1"
+        }
+      },
+      "agentEnvironment": {}
+    }
+  ],
+  "pool": {
+    "minNonTestChangedLines": 5,
+    "maxNonTestChangedLines": 400,
+    "minIssueTextCharacters": 40
+  },
+  "sampling": {
+    "crossFileTasks": 1,
+    "localTasks": 0,
+    "tasksPerRepository": 1,
+    "seed": "fixed pilot seed, see tasks/order.json"
+  },
+  "repetitions": 1,
+  "budgets": {
+    "steps": 150,
+    "tokens": 5000000,
+    "wallTimeMinutes": 45,
+    "verifierMinutes": 10
+  },
+  "agent": {
+    "name": "claude-code",
+    "version": null,
+    "sha256": null,
+    "mode": "claude -p --output-format stream-json",
+    "disallowedTools": ["WebFetch", "WebSearch"],
+    "environment": {
+      "DISABLE_AUTOUPDATER": "1",
+      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+    },
+    "passEnvironment": ["PATH", "LANG", "LC_ALL", "TMPDIR", "ANTHROPIC_API_KEY"],
+    "promptTemplate": "Resolve the issue below in the repository in the current directory. Change the code so that the issue is fixed, and check your change as you would before you open a pull request. Do not commit.\n\nTo run unit tests, first build with `pnpm run transpile-client`, then run one test file with `pnpm run test-node --run <path of a .test.ts file under src/>`. Only tests under `test/common/` and `test/node/` folders run this way.\nBefore you finish, run the unit tests that cover your change this way and make them pass.\n\n# {title}\n\n{body}\n",
+    "fixedCostPrompt": "Reply with the single word OK."
+  },
+  "model": {
+    "id": "claude-sonnet-5-5",
+    "parameters": {
+      "arguments": [],
+      "environment": {}
+    }
+  },
+  "threadnote": {
+    "version": null,
+    "sha256": null,
+    "requires": "fix for the MCP query-time regression",
+    "embeddingModel": "bge-small-en-v1.5-q8",
+    "readyTimeoutMinutes": 120
+  },
+  "referenceMachine": null,
+  "pricingTable": null,
+  "pilot": {
+    "note": "Exploratory quick try: one cross-file task, one run per arm. Not the frozen study; its results do not count toward the study.",
+    "spendCapTokens": 25000000,
+    "promptChange": "Iteration 2 names the unit-test command in the prompt, the same text in both arms (coordinator decision H2). It names the command pattern, not a test file, so that it does not point to the reference tests. Iteration 1b added 'and check your change as you would before you open a pull request'."
+  }
+}

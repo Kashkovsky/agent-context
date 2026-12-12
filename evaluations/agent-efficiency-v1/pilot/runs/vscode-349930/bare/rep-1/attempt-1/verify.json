@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "taskId": "vscode#349930",
+  "verified": false,
+  "reason": "empty diff",
+  "steps": [],
+  "failToPass": [
+    "src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts"
+  ],
+  "passToPass": [
+    "src/vs/platform/agentHost/test/common/agentCanvasIconMeta.test.ts",
+    "src/vs/platform/agentHost/test/common/agentChatUsageMeta.test.ts",
+    "src/vs/platform/agentHost/test/common/agentClientUri.test.ts",
+    "src/vs/platform/agentHost/test/common/agentEntitlementHintMeta.test.ts",
+    "src/vs/platform/agentHost/test/common/agentHostAuthenticationEncryption.test.ts",
+    "src/vs/platform/agentHost/test/common/agentHostAutomationsMeta.test.ts",
+    "src/vs/platform/agentHost/test/common/agentHostByokLm.test.ts",
+    "src/vs/platform/agentHost/test/common/agentHostChannel.test.ts",
+    "src/vs/platform/agentHost/test/common/agentHostChannelDelivery.test.ts",
+    "src/vs/platform/agentHost/test/common/agentHostChatMinting.test.ts"
+  ],
+  "isolation": "sandbox-exec",
+  "machine": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "release": "27.3.0",
+    "cpus": 10,
+    "cpuModel": "Apple M1 Max",
+    "memoryBytes": 68719476736
+  },
+  "verifiedAt": "2026-12-12T18:21:54.365Z",
+  "toolCommit": "0e4bb1ad2bd205226fc2381cfd6403d08e97c4f7"
+}

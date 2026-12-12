@@ -1,0 +1,42 @@
+[
+  {
+    "turn": 1,
+    "name": "Bash",
+    "input": {
+      "command": "grep -rn \"statusBarItem.remoteBackground\\|STATUS_BAR_REMOTE_ITEM\\|REMOTE_HOST_BACKGROUND\" src extensions --include=*.ts --include=*.json -l | head -20; ls extensions/theme-defaults/themes | grep -i 2026"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 2,
+    "name": "Bash",
+    "input": {
+      "command": "grep -rn \"remoteBackground\\|statusBarItem\\.\\|statusBar\\.\" extensions/theme-defaults/themes/2026-*.json; grep -rn \"remoteBackground\\|REMOTE_BACKGROUND\" src --include=*.ts | head"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 3,
+    "name": "Bash",
+    "input": {
+      "command": "grep -rn \"statusBarItem.remote\\|remoteHostBackground\" src extensions/theme-defaults | head"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 4,
+    "name": "Bash",
+    "input": {
+      "command": "cd extensions/theme-defaults/themes; grep -n \"activityBarBadge\\|\\\"badge\\.\\|remote\" 2026-*.json; sed -n 590,600p <slot>/repo/src/vs/workbench/common/theme.ts"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 5,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/extensions/theme-defaults/themes\npython3 - <<'E'\nimport re\nfor f,bg,hv in [('2026-dark.json','#3994BC','#3994BC'),('2026-light.json','#0069CC','#0069CC')]:\n    s=open(f).read()\n    m=re.search(r'(\\t\\t\"statusBarItem.prominentForeground\": \"#FFFFFF\",\\n)',s)\n    add=f'\\t\\t\"statusBarItem.remoteBackground\": \"{bg}\",\\n\\t\\t\"statusBarItem.remoteForeground\": \"#FFFFFF\",\\n\\t\\t\"statusBarItem.remoteHoverBackground\": \"{hv}\",\\n'\n    s=s.replace(m.group(1),m.group(1)+add,1)\n    open(f,'w').write(s)\nE\ngit diff; for f in 2026-*.json; do node -e \"JSON.parse(require('fs').readFileSync('$f','utf8').replace(/\\/\\/.*$/gm,''))\" && echo ok; done"
+    },
+    "subagent": false
+  }
+]

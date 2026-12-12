@@ -1,0 +1,400 @@
+### git apply
+
+### verify build: pnpm run transpile-client
+[clean] out
+[transpile] src → out
+[transpile] Found 11930 files
+[resources] Copying all non-TS files to out...
+[resources] Copied 2423 files
+[transpile] Done in 5884ms
+
+✓ Total: 5904ms
+$ node build/next/index.ts transpile
+
+### exit 0
+
+### fail-to-pass test: node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts
+
+
+  Copilot MCP server diagnostics
+    ✔ formats lifecycle, frames, stderr, HTTP, subagent and truncation records
+    ✔ combines subscriber thresholds and disables capture after the last reader is disposed
+    ✔ replays retained pages independently, filters server/severity, and reports cursor loss
+
+  CopilotSessionLauncher customization policy session
+    ✔ creates a hidden no-turn session with every discovered MCP server disabled
+    ✔ installs the current provider-backed token and reports degraded account metadata
+    ✔ cleans up a hidden session when GitHub authentication cannot be applied
+    ✔ creates a signed-out hidden session without installing credentials
+
+  CopilotSessionLauncher agent catalog readiness
+    ✔ create waits for discovery before exposing the session
+    ✔ create disconnects and rejects failed discovery
+    ✔ resume waits for discovery before exposing the session
+    ✔ resume disconnects and rejects failed discovery
+
+  CopilotSessionLauncher Microsoft account
+    ✔ signs a session in after opening it fully configured: create
+    ✔ signs a session in after opening it fully configured: resume
+    ✔ signs a session in after opening it fully configured: virtual-create
+    ✔ signs a session in after opening it fully configured: virtual-resume
+    ✔ create opens no session when conversation policy cannot be resolved
+    ✔ resume opens no session when conversation policy cannot be resolved
+    ✔ the launch plan, not the selected account, decides how a session signs in
+    ✔ a session that cannot be signed in is disconnected, and deleted only when it is new: create
+    ✔ a session that cannot be signed in is disconnected, and deleted only when it is new: resume
+    ✔ an account change while a signed-in session is finalized disconnects it
+    ✔ a resume that fails for lack of history creates and signs in a replacement session
+    ✔ a resume that fails for another reason neither creates nor signs in a session
+
+  CopilotSessionLauncher sandbox policy
+    ✔ a sandbox update failing after shutdown does not broadcast a policy conflict
+    ✔ background sandbox conflicts are broadcast without disconnecting or claiming the rejected state
+    ✔ create broadcasts a sandbox conflict even before any enablement has been confirmed
+    ✔ resume preserves confirmed bypass with unchanged managed policy without changing sibling chats
+    ✔ resume preserves confirmed off when bypass is first allowed during open
+    ✔ resume enforces on when bypass is revoked during open
+    ✔ resume honors a newer on selection over previously confirmed off metadata
+    ✔ resume disconnects when the runtime rejects restoring confirmed bypass
+    ✔ resume does not overwrite a newer selection while applying the resolved sandbox
+    ✔ resume still honors a new pending bypass request
+    ✔ sandbox config changes during launch apply to the launched session before attachment
+    ✔ sandbox selection before launch is applied with the session command
+    ✔ sandbox config changes before attachment are deferred and launch applies the latest config
+    ✔ create grants Canvas data writes only when extensions are enabled
+    ✔ create passes the launch sandbox config when the SDK session opens and repeats it for older runtimes
+    ✔ create reopens without the open-time sandbox config when managed policy rejects it
+    ✔ create applies application and attachment read roots at launch and does not resend them at the first turn
+    ✔ create opens the SDK session in the permission mode resolved after the approval policy is known
+    ✔ create waits for slow managed settings before applying policy and starting the SDK session
+    ✔ create sends sandbox environment credentials to the SDK and clears them on reset
+    ✔ create updates environment credential policy on a running session without managed policy resolution
+    ✔ create rejects malformed credentials without changing a running default sandbox
+    ✔ create applies and removes the legacy mode-group fallback
+    ✔ create exposes native events before the SDK session is returned without changing policy handling
+    ✔ create applies managed denial of current working directory access
+    ✔ create sends managed host lists when local lists are omitted or empty
+    ✔ create sends the managed allowlist and combined blocklists in the SDK update
+    ✔ create ignores a disjoint local allowlist without adding a wildcard block
+    ✔ create ignores local allowed hosts when the managed allowlist is empty
+    ✔ create applies managed git authentication denial and preserves local restrictions
+    ✔ create applies managed gh authentication denial and preserves local restrictions
+    ✔ create tolerates a structured sandbox conflict without publishing the rejected state
+    ✔ create tolerates a message sandbox conflict without publishing the rejected state
+    ✔ create tolerates a wrapped message sandbox conflict without publishing the rejected state
+    ✔ create still rejects unrelated sandbox update errors
+    ✔ create sends resolved outbound denial and preserves local bypass restrictions
+    ✔ create applies local network denial without widening local restrictions
+    ✔ create applies the sandboxMcpServers floor before completing launch
+    ✔ create applies the sandboxLspServers floor before completing launch
+    ✔ create applies the allowDevToolAccess floor before completing launch
+    ✔ create applies SDK sandbox on when the custom terminal tool is enabled
+    ✔ create applies SDK sandbox off when the custom terminal tool is enabled
+    ✔ create applies a persistent off selection after the authoritative startup snapshot
+    ✔ create discards off before applying an org-managed floor with bypass false
+    ✔ create discards off before applying an org-managed floor with bypass true
+    ✔ resume grants Canvas data writes only when extensions are enabled
+    ✔ resume passes the launch sandbox config when the SDK session opens and repeats it for older runtimes
+    ✔ resume reopens without the open-time sandbox config when managed policy rejects it
+    ✔ resume applies application and attachment read roots at launch and does not resend them at the first turn
+    ✔ resume opens the SDK session in the permission mode resolved after the approval policy is known
+    ✔ resume waits for slow managed settings before applying policy and starting the SDK session
+    ✔ resume sends sandbox environment credentials to the SDK and clears them on reset
+    ✔ resume updates environment credential policy on a running session without managed policy resolution
+    ✔ resume rejects malformed credentials without changing a running default sandbox
+    ✔ resume applies and removes the legacy mode-group fallback
+    ✔ resume exposes native events before the SDK session is returned without changing policy handling
+    ✔ resume applies managed denial of current working directory access
+    ✔ resume sends managed host lists when local lists are omitted or empty
+    ✔ resume sends the managed allowlist and combined blocklists in the SDK update
+    ✔ resume ignores a disjoint local allowlist without adding a wildcard block
+    ✔ resume ignores local allowed hosts when the managed allowlist is empty
+    ✔ resume applies managed git authentication denial and preserves local restrictions
+    ✔ resume applies managed gh authentication denial and preserves local restrictions
+    ✔ resume rejects a structured sandbox conflict without publishing the rejected state
+    ✔ resume rejects a message sandbox conflict without publishing the rejected state
+    ✔ resume rejects a wrapped message sandbox conflict without publishing the rejected state
+    ✔ resume still rejects unrelated sandbox update errors
+    ✔ resume sends resolved outbound denial and preserves local bypass restrictions
+    ✔ resume applies local network denial without widening local restrictions
+    ✔ resume applies the sandboxMcpServers floor before completing launch
+    ✔ resume applies the sandboxLspServers floor before completing launch
+    ✔ resume applies the allowDevToolAccess floor before completing launch
+    ✔ resume applies SDK sandbox on when the custom terminal tool is enabled
+    ✔ resume applies SDK sandbox off when the custom terminal tool is enabled
+    ✔ resume applies a persistent off selection after the authoritative startup snapshot
+    ✔ resume discards off before applying an org-managed floor with bypass false
+    ✔ resume discards off before applying an org-managed floor with bypass true
+    ✔ create continues with available selection when the runtime snapshot is missing
+    ✔ create continues with available root when the runtime snapshot is missing
+    ✔ create continues with available policy when the runtime snapshot is missing
+    ✔ resume continues with available selection when the runtime snapshot is missing
+    ✔ resume continues with available root when the runtime snapshot is missing
+    ✔ resume continues with available policy when the runtime snapshot is missing
+    ✔ runtime rejection discards an off attempt even when options RPC reports success
+
+  synthesizeByokSessionConfig
+    ✔ returns empty and never starts the proxy when no bridge is active
+    ✔ returns empty and never starts the proxy when the bridge reports no models
+    ✔ returns empty and never starts the proxy for a window that never pushes a snapshot
+    ✔ synthesizes deduped providers and per-model config from the active bridge
+    ✔ preserves provider groups when models share a vendor and id
+    ✔ keeps canonical GPT-6 and newer model ids separate from grouped routing ids
+    ✔ synthesized provider config routes through a live proxy to the bridge
+    ✔ reads the latest pushed snapshot from the registry cache
+
+  mergeByokSessionConfig
+    ✔ adds and updates BYOK entries without withdrawing registered ones
+
+  composeByokSessionConfig
+    ✔ keeps external BYOK additive while on-device rows are replaced by the current contribution
+    ✔ resolves the direct family from the provider-qualified selection id
+
+  CopilotSessionLauncher BYOK proxy lifecycle
+    ✔ memoizes the handle, and disposeByokProxyHandle releases it so the next launch mints a fresh nonce
+    ✔ does not synthesize BYOK session config while root configuration disables it
+
+  CopilotSessionLauncher runtime-default tool search
+    ✔ preserves the client tool-search choice without pinning a model on create
+    ✔ preserves the client tool-search choice without pinning a model on resume
+
+  CopilotSessionLauncher MCP skills
+    ✔ sets MCP_SKILLS to true when unset on create
+    ✔ sets MCP_SKILLS to false when explicitly configured on create
+    ✔ sets MCP_SKILLS to true when explicitly configured on create
+    ✔ sets MCP_SKILLS to true when unset on resume
+    ✔ sets MCP_SKILLS to false when explicitly configured on resume
+    ✔ sets MCP_SKILLS to true when explicitly configured on resume
+
+  CopilotSessionLauncher Connectors
+    ✔ uses session-owned Connector accounts without delaying launch: create
+    ✔ uses session-owned Connector accounts without delaying launch: resume
+    ✔ uses session-owned Connector accounts without delaying launch: reconcileError
+    ✔ uses session-owned Connector accounts without delaying launch: malformedStatus
+    ✔ uses session-owned Connector accounts without delaying launch: unsupported
+    ✔ uses session-owned Connector accounts without delaying launch: noAccount
+    ✔ uses session-owned Connector accounts without delaying launch: disabled
+
+  getCopilotAgentSelectionName
+    ✔ restores only unambiguous flat selections from the same materialized cache namespace
+    ✔ maps forwarded URI selections to unique SDK names while preserving native SDK IDs
+    ✔ carries an agent file's Assisted permissions instructions to the selected agent
+    ✔ keeps plugin and standalone SDK identities stable across cache revisions
+
+  CopilotSessionLauncher shared session config
+    ✔ create keeps local filesystem and search tools unchanged
+    ✔ create uses editor-backed files and search without disk tools
+    ✔ resume keeps local filesystem and search tools unchanged
+    ✔ resume uses editor-backed files and search without disk tools
+    ✔ create selects native plugin agents without registering their definitions
+    ✔ resume selects native plugin agents without registering their definitions
+    ✔ recover selects native plugin agents without registering their definitions
+    ✔ recover-empty selects native plugin agents without registering their definitions
+    ✔ create-selection-error selects native plugin agents without registering their definitions
+    ✔ resume-selection-error selects native plugin agents without registering their definitions
+    ✔ keeps configured tools and defaults with legacy credentials
+    ✔ keeps configured tools and defaults with client-owned credentials
+    ✔ filters missing plugin directories on create and resume but propagates inspection failures
+    ✔ client-owned credentials preserve workspace discovery, tools, BYOK and host policy on create and resume
+    ✔ derives explicit MCP registration from client metadata rather than cwd equality
+    ✔ passes Agent Host defaults, managed permissions, and permission callback context to create and resume
+    ✔ passes enableSessionTelemetry: false on create, resume, and policy sessions when telemetry is below usage
+
+  CopilotSessionLauncher local index
+    ✔ honors local indexing on create and resume (default) but excludes ephemeral sessions
+    ✔ honors local indexing on create and resume (false) but excludes ephemeral sessions
+    ✔ honors local indexing on create and resume (true) but excludes ephemeral sessions
+
+  CopilotSessionLauncher ExP assignment context
+    ✔ forwards the VS Code assignment context on create and resume (undefined)
+    ✔ forwards the VS Code assignment context on create and resume ("")
+    ✔ forwards the VS Code assignment context on create and resume ("vscode-flight-a:1;vscode-flight-b:2;")
+
+  CopilotSessionLauncher canvas config
+    ✔ fails closed when a canvas-enabled client residency has no extension SDK path
+    1) prepares fresh canvas storage before SDK create only when granted
+    2) prepares fresh canvas storage before SDK resume only when granted
+    ✔ does not request canvas extensions or rendering for ephemeral sessions
+    ✔ does not request canvas extensions or rendering by default
+
+  CopilotSessionLauncher resume fallback
+    ✔ falls back to createSession after a Start Over truncate leaves the session empty
+    ✔ does not clear a requested native selection after a resume agent-not-found error
+    ✔ reports SDK resume failure and fallback creation milestones
+    ✔ falls back to createSession when the SDK reports the session was not found
+    ✔ opens the session created after a failed resume in the same permission mode
+    ✔ does not replace a session with an empty one after a transient network failure
+    ✔ logs resume failure without replacing the session for an unrecognized -32603
+    ✔ does not replace a corrupted session file with an empty session
+
+  CopilotSessionLauncher execution subagent
+    ✔ create: SDK initialization uses the exact tool configuration compared during reconciliation
+    ✔ create: runtime execution availability=false controls client tool suppression with VS Code default=false
+    ✔ create: runtime execution availability=true controls client tool suppression with VS Code default=false
+    ✔ create: runtime execution availability=false controls client tool suppression with VS Code default=true
+    ✔ create: runtime execution availability=true controls client tool suppression with VS Code default=true
+    ✔ create: keeps the extension execution tool when the runtime catalog fails with Method not found: tools.getBuiltinDescriptors
+    ✔ create: keeps the extension execution tool when the runtime catalog fails with Runtime tool catalog RPC failed
+    ✔ resume: SDK initialization uses the exact tool configuration compared during reconciliation
+    ✔ resume: runtime execution availability=false controls client tool suppression with VS Code default=false
+    ✔ resume: runtime execution availability=true controls client tool suppression with VS Code default=false
+    ✔ resume: runtime execution availability=false controls client tool suppression with VS Code default=true
+    ✔ resume: runtime execution availability=true controls client tool suppression with VS Code default=true
+    ✔ resume: keeps the extension execution tool when the runtime catalog fails with Method not found: tools.getBuiltinDescriptors
+    ✔ resume: keeps the extension execution tool when the runtime catalog fails with Runtime tool catalog RPC failed
+    ✔ does not resolve the runtime tool catalog when the extension execution tool is absent
+    ✔ live replacement keeps the extension execution tool suppressed when initially present=false
+    ✔ live replacement keeps the extension execution tool suppressed when initially present=true
+    ✔ disconnects and surfaces a failure to remove the competing extension execution tool
+
+  CopilotSessionLauncher verbosity
+    ✔ forwards the requested verbosity
+
+  CopilotSessionLauncher GPT-5.6 customizations
+    ✔ does not apply GPT-5.6 verbosity to a session using another model
+    ✔ fails the launch closed and disconnects when a launch-time session update fails
+    ✔ applies GPT-5.6 verbosity without overriding reasoning summary on create
+    ✔ applies GPT-5.6 verbosity without overriding reasoning summary on resume
+
+  getCopilotReasoningEffort
+    ✔ a valid override wins over the picker value; an invalid or absent override falls back
+    ✔ accepts Copilot-host reasoningEffort while preserving legacy client selections
+    ✔ recognizes every canonical reasoning-effort tier so none is dropped from the picker
+
+  resolveCopilotReasoningEffort
+    ✔ a specific entry beats the wildcard beats the picker; invalid values fall through
+    ✔ an on-device row's Off (none) is sent as minimal, which the runtime forwards; other models and levels are unchanged
+    ✔ resolveConfiguredReasoningEffortOverride reports only the configured override, never the picker value
+
+  getCopilotAutoTier
+    ✔ reads a valid profile from the Auto model only
+    ✔ accepts Copilot-host autoTier while preserving legacy client selections
+    ✔ accepts exactly the provider-advertised tiers, and leaves any tier to the runtime until they are known
+    ✔ under Fusion, runs Efficiency as Balance only while the provider accepts Balance
+    ✔ under Fusion, an Efficiency override the provider cannot run as Balance still takes precedence over the picker
+    ✔ pins inline chat on Fusion to the fast tier, whatever effort level the picker holds
+    ✔ resolves the override before picker preferences
+    ✔ resolves an Efficiency preference or override to Balance only when the provider's tiers present Auto as Fusion
+
+  filterClientToolNames
+    ✔ applies allow/deny patterns with excludedTools winning; other sources never match
+    ✔ keeps Agent Host and SDK tool-search names consistent
+
+  normalizeToolFilterPatterns
+    ✔ expands a bare wildcard and coerces a lone string; unusable values read as unset
+
+  CopilotSessionLauncher resume config
+    ✔ excludes native dynamic workflow tools even when explicitly allowlisted
+    ✔ live client tools retain host tools and launch-time description overrides
+    ✔ only launch-owned tool projections require restarting after client tool changes
+    ✔ tells the main agent the guidance of the chat's model router route, but not an ephemeral session
+    ✔ sends the hooks of custom agents only when every session folder is trusted
+    ✔ chat.useHooks off leaves out repository, custom agent and VS Code-run plugin hooks, but keeps VS Code's own callbacks
+    ✔ custom-agent tool reference remapping remains launch-only
+    ✔ filtered client tools do not change launch-only prompt, search, or semantic-search projections
+    ✔ adds the on-device rows to create and resume configs outside the BYOK gate
+    ✔ launches with the Computer Use activation tools the runtime offers, except for ephemeral chats
+    ✔ always enables experimental mode and HydraFusion v2 with the sticky root, since Auto's tiers come from the service
+    ✔ enables repository-size-gated tgrep by default and ignores the removed opt-out
+    ✔ excludes the runtime search subagent unless the setting enables it
+    ✔ controls the built-in Explore agent independently of the search subagent
+    ✔ preserves explicit tool exclusions when the search subagent is enabled
+    ✔ always enables Copilot Memory and explicitly disables the local store unless opted in
+    ✔ places memories in user messages only for the user-prompt memory mode, and reports eligibility for memory-enabled launches whose mode follows the experiment
+    ✔ configures the stability-ordered system prompt feature flag
+    ✔ sends the security-review secret detection flag when opted in
+    ✔ exposes only the client semantic-search override
+    ✔ withholds the semantic-search override while managed permission rules are active
+    ✔ withholds the virtual search overrides while managed permission rules are active
+    ✔ forwards a configured override on resume and leaves the effort untouched otherwise
+    ✔ a configured Off override on resume is encoded for an on-device row like every other path; nothing is sent without an override
+    ✔ never sends the model or context tier on resume, aliased or not
+    ✔ a session with no stored model still gets the wildcard entry effort and tool filters
+    ✔ forwards a configured modelCapabilities override and ignores a non-object one
+    ✔ turning Search Tools off loads every tool up front
+    ✔ maps tool-search reference names to the SDK runtime name
+    ✔ tool search gates on the forwarded toolSearch tool, model support, and the family alias
+    ✔ progress-update eligibility follows the family-aliased prompt model and a system prompt override
+    ✔ an app named toolSearch does not activate the trusted tool-search override
+    ✔ uses one launch-time tool-search decision for the config and client tools
+    ✔ forwards the co-author trailer setting and otherwise leaves the SDK default
+    ✔ registers the shell authentication handler only when its setting is on
+
+  CopilotSessionLauncher auto tier
+    ✔ leaves a saved preference or override to the runtime until the provider's tiers are known
+    ✔ resolves the override and picker preference when creating a session
+    ✔ preserves runtime routing state on resume unless overridden, and handles empty-session fallback
+    ✔ passes the advertised managed intelligence at creation without post-create policy mutation
+    ✔ passes the advertised explicit balance at creation without post-create policy mutation
+    ✔ passes the advertised explicit efficiency at creation without post-create policy mutation
+    ✔ pins inline chat on Fusion to the fast tier when creating and resuming
+
+  CopilotSessionLauncher working directory trust
+    ✔ grants session trust on create only for a trusted working directory
+    ✔ never grants trust on resume, but grants it when an empty session falls back to create
+    ✔ loads repository hooks only for a trusted working directory
+    ✔ gives the runtime the real path of a folder opened through a symbolic link
+    ✔ grants no trust to workspace-less, folderless, or non-file working directories, even with trust disabled
+    ✔ a created worktree inherits the trust of its repository
+    ✔ matches trusted folders ignoring path case except on Linux
+
+  Errors
+    ✔ should not have unexpected errors in tests
+
+
+  263 passing (400ms)
+  2 failing
+
+  1) CopilotSessionLauncher canvas config
+       prepares fresh canvas storage before SDK create only when granted:
+
+      AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+false !== true
+
+      + expected - actual
+
+      -false
+      +true
+      
+      at file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/test/node/copilotSessionLauncher.test.js:3324:20
+      at Object.createSession (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/test/node/copilotSessionLauncher.test.js:86:24)
+      at file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/node/copilot/copilotSessionLauncher.js:782:148
+      at CopilotSessionLauncher._openWithSandboxConfig (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/node/copilot/copilotSessionLauncher.js:763:20)
+      at file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/node/copilot/copilotSessionLauncher.js:782:73
+      at Object.withTraceContext (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/test/node/copilotSessionLauncherTestHelpers.js:101:43)
+      at CopilotSessionLauncher._withTraceContext (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/node/copilot/copilotSessionLauncher.js:758:30)
+      at CopilotSessionLauncher._createSession (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/node/copilot/copilotSessionLauncher.js:782:28)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Context.<anonymous> (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/test/node/copilotSessionLauncher.test.js:3342:21)
+
+  2) CopilotSessionLauncher canvas config
+       prepares fresh canvas storage before SDK resume only when granted:
+
+      AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+false !== true
+
+      + expected - actual
+
+      -false
+      +true
+      
+      at file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/test/node/copilotSessionLauncher.test.js:3324:20
+      at Object.resumeSession (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/test/node/copilotSessionLauncher.test.js:91:24)
+      at file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/node/copilot/copilotSessionLauncher.js:739:140
+      at CopilotSessionLauncher._openWithSandboxConfig (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/node/copilot/copilotSessionLauncher.js:763:20)
+      at file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/node/copilot/copilotSessionLauncher.js:739:65
+      at Object.withTraceContext (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/test/node/copilotSessionLauncherTestHelpers.js:101:43)
+      at CopilotSessionLauncher._withTraceContext (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/node/copilot/copilotSessionLauncher.js:758:30)
+      at file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/node/copilot/copilotSessionLauncher.js:739:20
+      at Object.withSdkResume (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/test/node/copilotSessionLauncherTestHelpers.js:61:50)
+      at CopilotSessionLauncher._resumeSession (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/node/copilot/copilotSessionLauncher.js:737:52)
+      at CopilotSessionLauncher.launch (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/node/copilot/copilotSessionLauncher.js:695:30)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Context.<anonymous> (file://<workspace>/verify/vscode-349930/out/vs/platform/agentHost/test/node/copilotSessionLauncher.test.js:3342:21)
+
+
+
+
+### exit 1

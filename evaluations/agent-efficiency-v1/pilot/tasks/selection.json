@@ -1,0 +1,89 @@
+{
+  "schema": 1,
+  "seed": "20992fa9e7547aaab21132da2fa57d9821ad0a88290d3fbf006190ac72fe512c",
+  "toolCommit": "341f113b4e266c86524e7034527f58bd5645756e",
+  "toolTreeDirty": true,
+  "tasks": [
+    {
+      "taskId": "vscode#348805",
+      "repository": "vscode",
+      "category": "cross-file",
+      "rank": 31,
+      "caveat": "the issue also accepts a fallback: say that the target is evicted"
+    }
+  ],
+  "skipped": [
+    {
+      "taskId": "vscode#350545",
+      "rule": "pilot-H3",
+      "reason": "the fail-to-pass test expects no default color; the issue asks for a fallback to textLink.foreground",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349891",
+      "rule": "pilot-H3",
+      "reason": "fail-to-pass tests call a new commit(uri, message, {all, signCommit}) method that the issue does not name",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349275",
+      "rule": "pilot-H3",
+      "reason": "fail-to-pass tests check new parser fields and PreferredAuthentications behavior that the issue does not ask for",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349302",
+      "rule": "pilot-H3",
+      "reason": "fail-to-pass tests check internal session plumbing that the issue does not describe",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#351264",
+      "rule": "pilot-H3",
+      "reason": "the runnable fail-to-pass test checks worktree ownership and concurrency, not the host label in the issue",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#350666",
+      "rule": "pilot-H6",
+      "reason": "the issue allows several blue accents and does not describe the hover defect; the fail-to-pass test accepts only the badge accent with a darker hover",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#350385",
+      "rule": "pilot-H6",
+      "reason": "the issue allows several designs for separating debug console colors from editor customizations; the tests check one new resolution API",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#350776",
+      "rule": "pilot-H6",
+      "reason": "the issue allows several fixes (do not start the agent host, or do not pre-warm); the tests check one warming design",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349909",
+      "rule": "pilot-H6",
+      "reason": "the issue describes a frozen window; the fail-to-pass test checks a piece tree text buffer change that the issue does not describe",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349354",
+      "rule": "pilot-H6",
+      "reason": "the tests that check the behavior are browser and electron-browser tests, which the named test command cannot run",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349732",
+      "rule": "pilot-H6",
+      "reason": "the issue allows several ways to warn about an unknown routed model; the tests check one catalog and picker design",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349930",
+      "rule": "pilot-H8",
+      "reason": "invalid: vscode#348961, merged before its parent commit, fixed most of the same issue; the remaining defect is not in the issue text",
+      "replacement": false
+    }
+  ]
+}

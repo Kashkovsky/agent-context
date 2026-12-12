@@ -1,0 +1,342 @@
+[
+  {
+    "dir": "runs/vscode-350666/bare/rep-1/attempt-1",
+    "arm": "bare",
+    "termination": "completed",
+    "verified": false,
+    "verifyReason": "fail-to-pass tests fail",
+    "wallMs": 22727,
+    "tokens": {
+      "input": 12,
+      "cacheWrite": 15795,
+      "cacheRead": 137062,
+      "output": 1416
+    },
+    "totalTokens": 154285,
+    "turns": 6,
+    "toolCalls": 5,
+    "firstReference": null,
+    "contextByTurn": [
+      {
+        "turn": 1,
+        "ms": 6637,
+        "context": 23105,
+        "output": 16
+      },
+      {
+        "turn": 2,
+        "ms": 8043,
+        "context": 23296,
+        "output": 16
+      },
+      {
+        "turn": 3,
+        "ms": 9244,
+        "context": 24955,
+        "output": 55
+      },
+      {
+        "turn": 4,
+        "ms": 10864,
+        "context": 25915,
+        "output": 6
+      },
+      {
+        "turn": 5,
+        "ms": 12845,
+        "context": 26915,
+        "output": 3
+      },
+      {
+        "turn": 6,
+        "ms": 22685,
+        "context": 28683,
+        "output": 333
+      }
+    ],
+    "byName": {
+      "Bash": {
+        "calls": 5,
+        "resultTokens": 2272,
+        "carriedTokens": 5948,
+        "latencyMs": 4932,
+        "errors": 1
+      }
+    },
+    "calls": [
+      {
+        "id": "toolu_01Cu8cGY8pU6KqJkdvsXxXoK",
+        "turn": 1,
+        "name": "Bash",
+        "input": "{\"command\":\"grep -rn \\\"statusBarItem.remoteBackground\\\\|STATUS_BAR_REMOTE_ITEM\\\\|REMOTE_HOST_BACKGROUND\\\" src extensions --include=*.ts --include=*.json -l | head -20; ls extensions/theme-defaults/themes | grep -i 2026\"}",
+        "startMs": 6637,
+        "endMs": 6702,
+        "latencyMs": 65,
+        "resultChars": 73,
+        "resultTokensEstimate": 19,
+        "isError": false,
+        "refused": false,
+        "used": null,
+        "repeated": false,
+        "wholeFileRead": false,
+        "fallbackAfterThreadnote": false,
+        "carriedTokensEstimate": 95,
+        "subagent": false
+      },
+      {
+        "id": "toolu_0176YKHoXxqgCeqjWEWsyiVN",
+        "turn": 2,
+        "name": "Bash",
+        "input": "{\"command\":\"grep -rn \\\"remoteBackground\\\\|statusBarItem\\\\.\\\\|statusBar\\\\.\\\" extensions/theme-defaults/themes/2026-*.json; grep -rn \\\"remoteBackground\\\\|REMOTE_BACKGROUND\\\" src --include=*.ts | head\"}",
+        "startMs": 8043,
+        "endMs": 8074,
+        "latencyMs": 31,
+        "resultChars": 3158,
+        "resultTokensEstimate": 790,
+        "isError": false,
+        "refused": false,
+        "used": null,
+        "repeated": false,
+        "wholeFileRead": false,
+        "fallbackAfterThreadnote": false,
+        "carriedTokensEstimate": 3160,
+        "subagent": false
+      },
+      {
+        "id": "toolu_01XDDYmMGfdSVM4ifKuUCNKV",
+        "turn": 3,
+        "name": "Bash",
+        "input": "{\"command\":\"grep -rn \\\"statusBarItem.remote\\\\|remoteHostBackground\\\" src extensions/theme-defaults | head\"}",
+        "startMs": 9548,
+        "endMs": 9792,
+        "latencyMs": 244,
+        "resultChars": 1769,
+        "resultTokensEstimate": 443,
+        "isError": false,
+        "refused": false,
+        "used": null,
+        "repeated": false,
+        "wholeFileRead": false,
+        "fallbackAfterThreadnote": false,
+        "carriedTokensEstimate": 1329,
+        "subagent": false
+      },
+      {
+        "id": "toolu_011eHGZaMEwoxhgjcsTEMFgQ",
+        "turn": 4,
+        "name": "Bash",
+        "input": "{\"command\":\"cd extensions/theme-defaults/themes; grep -n \\\"activityBarBadge\\\\|\\\\\\\"badge\\\\.\\\\|remote\\\" 2026-*.json; sed -n 590,600p <slot>/repo/src/vs/workbench/common/theme.ts\"}",
+        "startMs": 11586,
+        "endMs": 11618,
+        "latencyMs": 32,
+        "resultChars": 1374,
+        "resultTokensEstimate": 344,
+        "isError": false,
+        "refused": false,
+        "used": null,
+        "repeated": false,
+        "wholeFileRead": false,
+        "fallbackAfterThreadnote": false,
+        "carriedTokensEstimate": 688,
+        "subagent": false
+      },
+      {
+        "id": "toolu_01Yb8JCQcYrLUXHj7ebdXQto",
+        "turn": 5,
+        "name": "Bash",
+        "input": "{\"command\":\"cd <slot>/repo/extensions/theme-defaults/themes\\npython3 - <<'E'\\nimport re\\nfor f,bg,hv in [('2026-dark.json','#3994BC','#3994BC'),('2026-light.json','#0069CC','#0069CC')]:\\n    s=open(f).read()\\n    m=re.search(r'(\\\\t\\\\t\\\"statusBarItem.prominentForeground\\\": \\\"#FFFFFF\\\",\\\\n)',s)\\n    add=f'\\\\t\\\\t\\\"statusBarItem.remoteBackground\\\": \\\"{bg}\\\",\\\\n\\\\t\\\\t\\\"statusBarItem.remoteForeground\\\": \\\"#FFFFFF\\\",\\\\n\\\\t\\\\t\\\"statusBarItem.remoteHoverBackground\\\": \\\"{hv}\\\",\\\\n'\\n    s=s.replace(m.group(1),m.group(1)+add,1)\\n    open(f,'w').write(s)\\nE\\ngit diff; for f in 2026-*.json; do node -e \\\"JSON.parse(require('fs').readFileSync('$f','utf8').replace(/\\\\/\\\\/.*$/gm,''))\\\" && echo ok; done\"}",
+        "startMs": 14930,
+        "endMs": 19490,
+        "latencyMs": 4560,
+        "resultChars": 2704,
+        "resultTokensEstimate": 676,
+        "isError": true,
+        "refused": false,
+        "used": null,
+        "repeated": false,
+        "wholeFileRead": false,
+        "fallbackAfterThreadnote": false,
+        "carriedTokensEstimate": 676,
+        "subagent": false
+      }
+    ],
+    "summary": {
+      "errors": 1,
+      "repeated": 0,
+      "wholeFileReads": 0,
+      "fallbacksAfterThreadnote": 0,
+      "threadnoteCalls": 0,
+      "threadnoteUnused": 0
+    }
+  },
+  {
+    "dir": "runs/vscode-350666/threadnote/rep-1/attempt-1",
+    "arm": "threadnote",
+    "termination": "completed",
+    "verified": false,
+    "verifyReason": "fail-to-pass tests fail",
+    "wallMs": 24450,
+    "tokens": {
+      "input": 12,
+      "cacheWrite": 16686,
+      "cacheRead": 142877,
+      "output": 1517
+    },
+    "totalTokens": 161092,
+    "turns": 6,
+    "toolCalls": 5,
+    "firstReference": null,
+    "contextByTurn": [
+      {
+        "turn": 1,
+        "ms": 7563,
+        "context": 23975,
+        "output": 16
+      },
+      {
+        "turn": 2,
+        "ms": 9211,
+        "context": 24166,
+        "output": 16
+      },
+      {
+        "turn": 3,
+        "ms": 10264,
+        "context": 25752,
+        "output": 40
+      },
+      {
+        "turn": 4,
+        "ms": 12667,
+        "context": 27536,
+        "output": 4
+      },
+      {
+        "turn": 5,
+        "ms": 14530,
+        "context": 28572,
+        "output": 3
+      },
+      {
+        "turn": 6,
+        "ms": 24367,
+        "context": 29574,
+        "output": 335
+      }
+    ],
+    "byName": {
+      "Bash": {
+        "calls": 5,
+        "resultTokens": 2176,
+        "carriedTokens": 6302,
+        "latencyMs": 4864,
+        "errors": 1
+      }
+    },
+    "calls": [
+      {
+        "id": "toolu_01N5GaHhT6vswRqNLWh31n2M",
+        "turn": 1,
+        "name": "Bash",
+        "input": "{\"command\":\"grep -rn \\\"statusBarItem.remoteBackground\\\\|STATUS_BAR_REMOTE_ITEM_BACKGROUND\\\\|remoteHoverBackground\\\" src extensions --include=*.ts --include=*.json -l | head -20; ls extensions/theme-defaults/themes | grep -i 2026\"}",
+        "startMs": 7563,
+        "endMs": 7635,
+        "latencyMs": 72,
+        "resultChars": 73,
+        "resultTokensEstimate": 19,
+        "isError": false,
+        "refused": false,
+        "used": null,
+        "repeated": false,
+        "wholeFileRead": false,
+        "fallbackAfterThreadnote": false,
+        "carriedTokensEstimate": 95,
+        "subagent": false
+      },
+      {
+        "id": "toolu_014W7q3qPuDhgqGq1NhidJkh",
+        "turn": 2,
+        "name": "Bash",
+        "input": "{\"command\":\"cd extensions/theme-defaults/themes; grep -n \\\"statusBarItem\\\\|statusBar\\\\.\\\\|button.background\\\\|focusBorder\\\\|\\\\\\\"activityBarBadge.background\\\\|textLink.foreground\\\" 2026-dark.json 2026-light.json\"}",
+        "startMs": 9211,
+        "endMs": 9245,
+        "latencyMs": 34,
+        "resultChars": 2622,
+        "resultTokensEstimate": 656,
+        "isError": false,
+        "refused": false,
+        "used": null,
+        "repeated": false,
+        "wholeFileRead": false,
+        "fallbackAfterThreadnote": false,
+        "carriedTokensEstimate": 2624,
+        "subagent": false
+      },
+      {
+        "id": "toolu_01Q8Q2qBmucafjU66Pxaz2HB",
+        "turn": 3,
+        "name": "Bash",
+        "input": "{\"command\":\"cd <slot>/repo; grep -rn \\\"statusBarItem.remote\\\" src extensions/theme-defaults | head -20\"}",
+        "startMs": 10800,
+        "endMs": 11086,
+        "latencyMs": 286,
+        "resultChars": 3217,
+        "resultTokensEstimate": 805,
+        "isError": false,
+        "refused": false,
+        "used": null,
+        "repeated": false,
+        "wholeFileRead": false,
+        "fallbackAfterThreadnote": false,
+        "carriedTokensEstimate": 2415,
+        "subagent": false
+      },
+      {
+        "id": "toolu_01EmHk32SFoYDxyVTkFb4qmc",
+        "turn": 4,
+        "name": "Bash",
+        "input": "{\"command\":\"sed -n 590,610p src/vs/workbench/common/theme.ts\"}",
+        "startMs": 12905,
+        "endMs": 12931,
+        "latencyMs": 26,
+        "resultChars": 1885,
+        "resultTokensEstimate": 472,
+        "isError": false,
+        "refused": false,
+        "used": null,
+        "repeated": false,
+        "wholeFileRead": false,
+        "fallbackAfterThreadnote": false,
+        "carriedTokensEstimate": 944,
+        "subagent": false
+      },
+      {
+        "id": "toolu_01RdJ9fLnndxgdt9sBsfZiaB",
+        "turn": 5,
+        "name": "Bash",
+        "input": "{\"command\":\"cd extensions/theme-defaults/themes\\nsed -i '' 's|^\\\\(\\\\t\\\\t\\\"statusBarItem.prominentHoverBackground\\\": \\\"#3994BC\\\",\\\\)$|\\\\1\\\\n\\\\t\\\\t\\\"statusBarItem.remoteBackground\\\": \\\"#297AA0\\\",\\\\n\\\\t\\\\t\\\"statusBarItem.remoteForeground\\\": \\\"#FFFFFF\\\",\\\\n\\\\t\\\\t\\\"statusBarItem.remoteHoverBackground\\\": \\\"#3994BC\\\",\\\\n\\\\t\\\\t\\\"statusBarItem.remoteHoverForeground\\\": \\\"#FFFFFF\\\",|' 2026-dark.json\\nsed -i '' 's|^\\\\(\\\\t\\\\t\\\"statusBarItem.prominentHoverBackground\\\": \\\"#0069CC\\\",\\\\)$|\\\\1\\\\n\\\\t\\\\t\\\"statusBarItem.remoteBackground\\\": \\\"#0069CC\\\",\\\\n\\\\t\\\\t\\\"statusBarItem.remoteForeground\\\": \\\"#FFFFFF\\\",\\\\n\\\\t\\\\t\\\"statusBarItem.remoteHoverBackground\\\": \\\"#0060BD\\\",\\\\n\\\\t\\\\t\\\"statusBarItem.remoteHoverForeground\\\": \\\"#FFFFFF\\\",|' 2026-light.json\\ngit diff --stat; grep -c remote 2026-*.json; node -e \\\"for(const f of ['2026-dark','2026-light'])JSON.parse(require('fs').readFileSync(f+'.json','utf8').replace(/^\\\\s*\\\\/\\\\/.*$/mg,''))\\\" && echo ok\"}",
+        "startMs": 16942,
+        "endMs": 21388,
+        "latencyMs": 4446,
+        "resultChars": 895,
+        "resultTokensEstimate": 224,
+        "isError": true,
+        "refused": false,
+        "used": null,
+        "repeated": false,
+        "wholeFileRead": false,
+        "fallbackAfterThreadnote": false,
+        "carriedTokensEstimate": 224,
+        "subagent": false
+      }
+    ],
+    "summary": {
+      "errors": 1,
+      "repeated": 0,
+      "wholeFileReads": 0,
+      "fallbacksAfterThreadnote": 0,
+      "threadnoteCalls": 0,
+      "threadnoteUnused": 0
+    }
+  }
+]

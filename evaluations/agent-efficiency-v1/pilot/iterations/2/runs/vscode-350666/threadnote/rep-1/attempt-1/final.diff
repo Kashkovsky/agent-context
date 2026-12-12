@@ -1,0 +1,30 @@
+diff --git a/extensions/theme-defaults/themes/2026-dark.json b/extensions/theme-defaults/themes/2026-dark.json
+index 699daf39..ce84f2f1 100644
+--- a/extensions/theme-defaults/themes/2026-dark.json
++++ b/extensions/theme-defaults/themes/2026-dark.json
+@@ -195,6 +195,10 @@
+ 		"statusBarItem.prominentBackground": "#3994BC",
+ 		"statusBarItem.prominentForeground": "#FFFFFF",
+ 		"statusBarItem.prominentHoverBackground": "#3994BC",
++		"statusBarItem.remoteBackground": "#297AA0",
++		"statusBarItem.remoteForeground": "#FFFFFF",
++		"statusBarItem.remoteHoverBackground": "#3994BC",
++		"statusBarItem.remoteHoverForeground": "#FFFFFF",
+ 		"tab.activeBackground": "#121314",
+ 		"tab.activeForeground": "#bfbfbf",
+ 		"tab.inactiveBackground": "#191A1B",
+diff --git a/extensions/theme-defaults/themes/2026-light.json b/extensions/theme-defaults/themes/2026-light.json
+index d54c5760..19a65e2d 100644
+--- a/extensions/theme-defaults/themes/2026-light.json
++++ b/extensions/theme-defaults/themes/2026-light.json
+@@ -196,6 +196,10 @@
+ 		"statusBarItem.prominentBackground": "#0069CCDD",
+ 		"statusBarItem.prominentForeground": "#FFFFFF",
+ 		"statusBarItem.prominentHoverBackground": "#0069CC",
++		"statusBarItem.remoteBackground": "#0069CC",
++		"statusBarItem.remoteForeground": "#FFFFFF",
++		"statusBarItem.remoteHoverBackground": "#0060BD",
++		"statusBarItem.remoteHoverForeground": "#FFFFFF",
+ 		"toolbar.hoverBackground": "#0000001F",
+ 		"toolbar.activeBackground": "#D6D6D8",
+ 		"tab.activeBackground": "#FFFFFF",

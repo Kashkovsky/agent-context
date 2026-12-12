@@ -1,0 +1,42 @@
+[
+  {
+    "turn": 1,
+    "name": "Bash",
+    "input": {
+      "command": "grep -rn \"editorHoverWidget\\|editorHoverForeground\\|EDITOR_HOVER\" src --include=*.ts --include=*.css -il | head -50; grep -n \"textLinkForeground\\|textLinkActiveForeground\" -r src --include=*.ts --include=*.css -l | head -30"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 2,
+    "name": "Bash",
+    "input": {
+      "command": "grep -rn \"editorHoverForeground\\|editorHoverWidget.foreground\" src | head -20; grep -rn \"textLinkForeground\\|textLinkActiveForeground\" src/vs/editor src/vs/base src/vs/platform/theme | head -30"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 3,
+    "name": "Bash",
+    "input": {
+      "command": "cd src/vs; sed -n 185,200p platform/theme/common/colors/editorColors.ts; grep -n \"textLink\" platform/theme/common/colors/baseColors.ts; grep -rn \"textLink\\|editorLink\\|vscode-textLink\" editor/contrib/hover editor/browser/services/hoverService platform/hover base/browser/ui/hover base/browser/ui/hover 2>/dev/null| head -20"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 4,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs; sed -n 25,40p editor/contrib/hover/browser/hover.css; sed -n 100,110p editor/contrib/hover/browser/hover.css; sed -n 105,132p platform/hover/browser/hover.css; sed -n 148,160p base/browser/ui/hover/hoverWidget.css; sed -n 180,190p base/browser/ui/hover/hoverWidget.css; sed -n 50,64p platform/theme/common/colors/baseColors.ts; grep -n \"^import\" platform/theme/common/colors/editorColors.ts"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 5,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs\npython3 - <<'E'\nimport re\np='platform/theme/common/colors/editorColors.ts'\ns=open(p).read()\ns=s.replace(\"import { foreground, contrastBorder, activeContrastBorder }\",\"import { foreground, contrastBorder, activeContrastBorder, textLinkForeground, textLinkActiveForeground }\")\na=\"export const editorHoverBorder = registerColor('editorHoverWidget.border',\"\ns=s.replace(a,\"\"\"export const editorHoverLinkForeground = registerColor('editorHoverWidget.linkForeground',\n\ttextLinkForeground,\n\tnls.localize('hoverLinkForeground', 'Foreground color of links in the editor hover.'));\n\nexport const editorHoverLinkActiveForeground = registerColor('editorHoverWidget.linkActiveForeground',\n\ttextLinkActiveForeground,\n\tnls.localize('hoverLinkActiveForeground', 'Foreground color of links in the editor hover when clicked on and on mouse hover.'));\n\n\"\"\"+a,1)\nopen(p,'w').write(s)\nfor p in ['editor/contrib/hover/browser/hover.css','platform/hover/browser/hover.css','base/browser/ui/hover/hoverWidget.css']:\n    s=open(p).read()\n    s=s.replace('--vscode-textLink-foreground','--vscode-editorHoverWidget-linkForeground').replace('--vscode-textLink-activeForeground','--vscode-editorHoverWidget-linkActiveForeground')\n    open(p,'w').write(s)\nE\ngit diff --stat; sed -n 1,20p platform/theme/common/colors/editorColors.ts | grep -n baseColors"
+    },
+    "subagent": false
+  }
+]

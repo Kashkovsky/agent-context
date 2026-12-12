@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "taskId": "vscode#350666",
+  "status": "qualified",
+  "baseCommit": "0ffbee98404a8e274aa4771ddecd070a3da47089",
+  "snapshotCommit": "9ac96761d220eab90ac6118b77e351b2138fd4cb",
+  "referenceTestFiles": [
+    "src/vs/workbench/contrib/themes/test/node/defaultThemeColors.test.ts"
+  ],
+  "failToPass": [
+    "src/vs/workbench/contrib/themes/test/node/defaultThemeColors.test.ts"
+  ],
+  "passToPass": [],
+  "verifierMs": 11216,
+  "isolation": "sandbox-exec",
+  "steps": [
+    {
+      "name": "merge fail-to-pass build",
+      "command": "pnpm run transpile-client",
+      "exitCode": 0,
+      "durationMs": 10675,
+      "timedOut": false
+    },
+    {
+      "name": "merge fail-to-pass test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/workbench/contrib/themes/test/node/defaultThemeColors.test.ts",
+      "exitCode": 0,
+      "durationMs": 541,
+      "timedOut": false
+    },
+    {
+      "name": "parent build",
+      "command": "pnpm run transpile-client",
+      "exitCode": 0,
+      "durationMs": 10430,
+      "timedOut": false
+    },
+    {
+      "name": "parent fail-to-pass build",
+      "command": "pnpm run transpile-client",
+      "exitCode": 0,
+      "durationMs": 10836,
+      "timedOut": false
+    },
+    {
+      "name": "parent fail-to-pass test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/workbench/contrib/themes/test/node/defaultThemeColors.test.ts",
+      "exitCode": 1,
+      "durationMs": 708,
+      "timedOut": false
+    }
+  ],
+  "machine": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "release": "27.3.0",
+    "cpus": 10,
+    "cpuModel": "Apple M1 Max",
+    "memoryBytes": 68719476736
+  },
+  "toolCommit": "84be6a59f911a713bc73b411dc4a4d2d495cd24c"
+}

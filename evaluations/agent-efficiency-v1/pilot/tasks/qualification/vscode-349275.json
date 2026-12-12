@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "taskId": "vscode#349275",
+  "status": "rejected",
+  "rule": "pilot-H3",
+  "reason": "fail-to-pass tests check new parser fields and PreferredAuthentications behavior that the issue does not ask for",
+  "checkedBy": "manual reading of the issue and the reference test diff"
+}

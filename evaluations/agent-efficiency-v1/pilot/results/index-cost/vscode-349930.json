@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "taskId": "vscode#349930",
+  "repository": "vscode",
+  "baseCommit": "bcf3e7fa3105511fbd9d5bee456b5784f11f45fa",
+  "threadnoteVersion": "threadnote v6.0.0-beta.2.local.g7757867aaf3cbdb5fc6de76c2f678f099a251827",
+  "seededFrom": "vscode#349930 (its d594a494c home)",
+  "indexWallMs": 132871,
+  "structureReadyMs": 9448,
+  "indexCpuMs": 36996.347,
+  "cpuNote": "CPU time of the graph index command, which waits for the embedding vectors (--wait-vectors). structureReadyMs is the time from the command start until the structure is ready for queries.",
+  "diskBytes": 23596556288,
+  "steps": [
+    {
+      "name": "version",
+      "exitCode": 0,
+      "wallMs": 1949,
+      "cpuMs": 232.158
+    },
+    {
+      "name": "install",
+      "exitCode": 0,
+      "wallMs": 1889,
+      "cpuMs": 1716.803
+    },
+    {
+      "name": "model-install",
+      "exitCode": 0,
+      "wallMs": 178,
+      "cpuMs": 298.147
+    },
+    {
+      "name": "model-select",
+      "exitCode": 0,
+      "wallMs": 179,
+      "cpuMs": 300.738
+    },
+    {
+      "name": "mcp-install",
+      "exitCode": 0,
+      "wallMs": 1401,
+      "cpuMs": 1140.664
+    },
+    {
+      "name": "graph-index",
+      "exitCode": 0,
+      "wallMs": 128423,
+      "cpuMs": 36996.347
+    },
+    {
+      "name": "semantic-setup",
+      "exitCode": 0,
+      "wallMs": 331,
+      "cpuMs": 534.66
+    }
+  ],
+  "machine": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "release": "27.3.0",
+    "cpus": 10,
+    "cpuModel": "Apple M1 Max",
+    "memoryBytes": 68719476736
+  },
+  "toolCommit": "0e4bb1ad2bd205226fc2381cfd6403d08e97c4f7"
+}

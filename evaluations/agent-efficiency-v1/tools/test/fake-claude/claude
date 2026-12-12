@@ -1,0 +1,87 @@
+#!/usr/bin/env bun
+// A stand-in for the Claude Code CLI, for the smoke test. It calls no model.
+//   claude --version              prints a fake version
+//   claude mcp add|remove ...     edits $HOME/.claude.json like the real CLI (used by threadnote mcp-install)
+//   claude -p PROMPT ...          prints FAKE_CLAUDE_STREAM (default: the recorded fixture) as stream-json
+// FAKE_CLAUDE_MODE: fix (apply FAKE_CLAUDE_PATCH in the working directory), noop, crash (no output, exit 1), or
+// hang (print the stream without its result, then wait, for the budget stops).
+// FAKE_CLAUDE_LOG: a file that gets one JSON line per call with the arguments and the MCP configuration.
+import {appendFileSync, existsSync, readFileSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+
+const args = process.argv.slice(2);
+const home = process.env.HOME ?? '.';
+const configPath = join(home, '.claude.json');
+const log = (entry: Record<string, unknown>) => {
+  if (process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, `${JSON.stringify(entry)}\n`);
+};
+
+if (args[0] === '--version') {
+  console.log('0.0.0 (fake Claude Code)');
+  process.exit(0);
+}
+
+if (args[0] === 'mcp') {
+  const config = existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8')) : {};
+  config.mcpServers ??= {};
+  if (args[1] === 'remove') {
+    const name = args.filter(a => !a.startsWith('--') && a !== 'user')[2];
+    delete config.mcpServers[name];
+  } else if (args[1] === 'add') {
+    const separator = args.indexOf('--');
+    const head = args.slice(2, separator);
+    const env: Record<string, string> = {};
+    const positional: string[] = [];
+    for (let i = 0; i < head.length; i += 1) {
+      if (head[i] === '--env' || head[i] === '-e') {
+        const [key, ...value] = head[++i].split('=');
+        env[key] = value.join('=');
+      } else if (head[i] === '--scope' || head[i] === '-s' || head[i] === '--transport') i += 1;
+      else positional.push(head[i]);
+    }
+    const [command, ...commandArgs] = args.slice(separator + 1);
+    config.mcpServers[positional[0]] = {type: 'stdio', command, args: commandArgs, env};
+  }
+  writeFileSync(configPath, JSON.stringify(config, null, 2));
+  log({kind: 'mcp', args});
+  process.exit(0);
+}
+
+const mode = process.env.FAKE_CLAUDE_MODE ?? 'fix';
+const mcpConfigPath = args[args.indexOf('--mcp-config') + 1];
+log({
+  kind: 'prompt',
+  mode,
+  args,
+  cwd: process.cwd(),
+  mcpConfig: existsSync(mcpConfigPath) ? JSON.parse(readFileSync(mcpConfigPath, 'utf8')) : null,
+  userInstructions: existsSync(join(home, '.claude', 'CLAUDE.md')),
+});
+if (mode === 'crash') {
+  console.error('API Error: Connection error.');
+  process.exit(1);
+}
+if (mode === 'fix' && process.env.FAKE_CLAUDE_PATCH) {
+  const applied = Bun.spawnSync(['git', 'apply', process.env.FAKE_CLAUDE_PATCH], {cwd: process.cwd()});
+  if (applied.exitCode !== 0) {
+    console.error(applied.stderr.toString());
+    process.exit(2);
+  }
+}
+const stream = process.env.FAKE_CLAUDE_STREAM ?? join(import.meta.dir, '..', 'fixtures', 'stream-sample.jsonl');
+// The init event reports the servers of --mcp-config, as Claude Code does: "failed" when the command does not exist.
+const servers = Object.entries(
+  (existsSync(mcpConfigPath) ? JSON.parse(readFileSync(mcpConfigPath, 'utf8')) : {mcpServers: {}}).mcpServers as Record<
+    string,
+    {command: string}
+  >,
+).map(([name, server]) => ({name, status: existsSync(server.command) ? 'connected' : 'failed'}));
+const text = readFileSync(stream, 'utf8')
+  .split('\n')
+  .map(line => (line.includes('"subtype":"init"') ? JSON.stringify({...JSON.parse(line), mcp_servers: servers}) : line))
+  .join('\n');
+if (mode === 'hang') {
+  process.stdout.write(text.split('\n').filter(line => !line.includes('"type":"result"')).join('\n') + '\n');
+  await Bun.sleep(600_000);
+}
+process.stdout.write(text);

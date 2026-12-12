@@ -1,0 +1,128 @@
+{
+ "schema": 1,
+ "taskId": "vscode#350545",
+ "status": "rejected",
+ "baseCommit": "810d74bc3f30764cad86132ffcdf22e509b9913f",
+ "snapshotCommit": "6ad8fc5d3e5c7cbeb1b95164f9a0e67cf1648633",
+ "referenceTestFiles": [
+  "src/vs/editor/contrib/hover/test/browser/hoverLinkColors.test.ts",
+  "src/vs/workbench/contrib/chat/test/browser/aiCustomization/chatCustomizationsHover.test.ts",
+  "src/vs/workbench/services/themes/test/common/colorThemeData.test.ts",
+  "test/componentFixtures/playwright/tests/hoverLinkColors.spec.ts"
+ ],
+ "failToPass": [
+  "src/vs/workbench/services/themes/test/common/colorThemeData.test.ts"
+ ],
+ "passToPass": [
+  "src/vs/platform/theme/test/common/chartsColors.test.ts",
+  "src/vs/platform/theme/test/common/colorUtils.test.ts",
+  "src/vs/platform/theme/test/common/confettiColors.test.ts",
+  "src/vs/platform/theme/test/common/sizeRegistry.test.ts"
+ ],
+ "verifierMs": 7689,
+ "isolation": "sandbox-exec",
+ "steps": [
+  {
+   "name": "merge fail-to-pass build",
+   "command": "pnpm run transpile-client",
+   "exitCode": 0,
+   "durationMs": 6467,
+   "timedOut": false
+  },
+  {
+   "name": "merge fail-to-pass test",
+   "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/workbench/services/themes/test/common/colorThemeData.test.ts",
+   "exitCode": 0,
+   "durationMs": 501,
+   "timedOut": false
+  },
+  {
+   "name": "merge pass-to-pass src/vs/platform/theme/test/common/chartsColors.test.ts test",
+   "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/theme/test/common/chartsColors.test.ts",
+   "exitCode": 0,
+   "durationMs": 182,
+   "timedOut": false
+  },
+  {
+   "name": "merge pass-to-pass src/vs/platform/theme/test/common/colorUtils.test.ts test",
+   "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/theme/test/common/colorUtils.test.ts",
+   "exitCode": 0,
+   "durationMs": 175,
+   "timedOut": false
+  },
+  {
+   "name": "merge pass-to-pass src/vs/platform/theme/test/common/confettiColors.test.ts test",
+   "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/theme/test/common/confettiColors.test.ts",
+   "exitCode": 0,
+   "durationMs": 185,
+   "timedOut": false
+  },
+  {
+   "name": "merge pass-to-pass src/vs/platform/theme/test/common/sizeRegistry.test.ts test",
+   "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/theme/test/common/sizeRegistry.test.ts",
+   "exitCode": 0,
+   "durationMs": 179,
+   "timedOut": false
+  },
+  {
+   "name": "parent build",
+   "command": "pnpm run transpile-client",
+   "exitCode": 0,
+   "durationMs": 5940,
+   "timedOut": false
+  },
+  {
+   "name": "parent pass-to-pass src/vs/platform/theme/test/common/chartsColors.test.ts test",
+   "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/theme/test/common/chartsColors.test.ts",
+   "exitCode": 0,
+   "durationMs": 341,
+   "timedOut": false
+  },
+  {
+   "name": "parent pass-to-pass src/vs/platform/theme/test/common/colorUtils.test.ts test",
+   "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/theme/test/common/colorUtils.test.ts",
+   "exitCode": 0,
+   "durationMs": 174,
+   "timedOut": false
+  },
+  {
+   "name": "parent pass-to-pass src/vs/platform/theme/test/common/confettiColors.test.ts test",
+   "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/theme/test/common/confettiColors.test.ts",
+   "exitCode": 0,
+   "durationMs": 178,
+   "timedOut": false
+  },
+  {
+   "name": "parent pass-to-pass src/vs/platform/theme/test/common/sizeRegistry.test.ts test",
+   "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/theme/test/common/sizeRegistry.test.ts",
+   "exitCode": 0,
+   "durationMs": 174,
+   "timedOut": false
+  },
+  {
+   "name": "parent fail-to-pass build",
+   "command": "pnpm run transpile-client",
+   "exitCode": 0,
+   "durationMs": 6044,
+   "timedOut": false
+  },
+  {
+   "name": "parent fail-to-pass test",
+   "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/workbench/services/themes/test/common/colorThemeData.test.ts",
+   "exitCode": 1,
+   "durationMs": 198,
+   "timedOut": false
+  }
+ ],
+ "machine": {
+  "platform": "darwin",
+  "arch": "arm64",
+  "release": "27.3.0",
+  "cpus": 10,
+  "cpuModel": "Apple M1 Max",
+  "memoryBytes": 68719476736
+ },
+ "toolCommit": "4fd06d604953c31e1d43e77f5b686b61b2de4c1f",
+ "rule": "pilot-H3",
+ "reason": "the fail-to-pass test expects no default color; the issue asks for a fallback to textLink.foreground"
+}

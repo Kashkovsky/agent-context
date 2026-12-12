@@ -1,0 +1,46 @@
+diff --git a/src/vs/editor/contrib/hover/browser/hover.css b/src/vs/editor/contrib/hover/browser/hover.css
+index b49bdd73..ef84cb61 100644
+--- a/src/vs/editor/contrib/hover/browser/hover.css
++++ b/src/vs/editor/contrib/hover/browser/hover.css
+@@ -29,11 +29,11 @@
+ }
+ 
+ .monaco-editor .monaco-hover a {
+-	color: var(--vscode-textLink-foreground);
++	color: var(--vscode-editorHoverWidget-linkForeground);
+ }
+ 
+ .monaco-editor .monaco-hover a:hover {
+-	color: var(--vscode-textLink-activeForeground);
++	color: var(--vscode-editorHoverWidget-linkActiveForeground);
+ }
+ 
+ .monaco-editor .monaco-hover .hover-row {
+diff --git a/src/vs/platform/theme/common/colors/editorColors.ts b/src/vs/platform/theme/common/colors/editorColors.ts
+index 38d05e23..16810412 100644
+--- a/src/vs/platform/theme/common/colors/editorColors.ts
++++ b/src/vs/platform/theme/common/colors/editorColors.ts
+@@ -10,7 +10,7 @@ import { Color, RGBA } from '../../../../base/common/color.js';
+ import { registerColor, transparent, lessProminent, darken, lighten } from '../colorUtils.js';
+ 
+ // Import the colors we need
+-import { foreground, contrastBorder, activeContrastBorder } from './baseColors.js';
++import { foreground, contrastBorder, activeContrastBorder, textLinkForeground, textLinkActiveForeground } from './baseColors.js';
+ import { scrollbarShadow, badgeBackground } from './miscColors.js';
+ 
+ 
+@@ -192,6 +192,14 @@ export const editorHoverForeground = registerColor('editorHoverWidget.foreground
+ 	editorWidgetForeground,
+ 	nls.localize('hoverForeground', 'Foreground color of the editor hover.'));
+ 
++export const editorHoverLinkForeground = registerColor('editorHoverWidget.linkForeground',
++	textLinkForeground,
++	nls.localize('hoverLinkForeground', 'Foreground color of links in the editor hover.'));
++
++export const editorHoverLinkActiveForeground = registerColor('editorHoverWidget.linkActiveForeground',
++	textLinkActiveForeground,
++	nls.localize('hoverLinkActiveForeground', 'Foreground color of links in the editor hover when clicked on and on mouse hover.'));
++
+ export const editorHoverBorder = registerColor('editorHoverWidget.border',
+ 	editorWidgetBorder,
+ 	nls.localize('hoverBorder', 'Border color of the editor hover.'));

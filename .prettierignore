@@ -13,3 +13,12 @@ manager/app.js
 
 # Frozen historical prompt bodies must retain their exact normalized bytes.
 apps/threadnote/test/evaluation/corpora/*/tasks/*/as-issued-context.md
+
+# Agent Efficiency study records keep the exact bytes that the tools wrote.
+evaluations/agent-efficiency-v1/pilot/runs/
+evaluations/agent-efficiency-v1/pilot/results/
+evaluations/agent-efficiency-v1/pilot/iterations/
+evaluations/agent-efficiency-v1/pilot/tasks/
+evaluations/agent-efficiency-v1/runs/
+evaluations/agent-efficiency-v1/results/
+evaluations/agent-efficiency-v1/tasks/

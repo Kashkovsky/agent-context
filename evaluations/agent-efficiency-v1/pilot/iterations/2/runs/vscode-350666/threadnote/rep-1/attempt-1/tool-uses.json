@@ -1,0 +1,42 @@
+[
+  {
+    "turn": 1,
+    "name": "Bash",
+    "input": {
+      "command": "grep -rn \"statusBarItem.remoteBackground\\|STATUS_BAR_REMOTE_ITEM_BACKGROUND\\|remoteHoverBackground\" src extensions --include=*.ts --include=*.json -l | head -20; ls extensions/theme-defaults/themes | grep -i 2026"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 2,
+    "name": "Bash",
+    "input": {
+      "command": "cd extensions/theme-defaults/themes; grep -n \"statusBarItem\\|statusBar\\.\\|button.background\\|focusBorder\\|\\\"activityBarBadge.background\\|textLink.foreground\" 2026-dark.json 2026-light.json"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 3,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo; grep -rn \"statusBarItem.remote\" src extensions/theme-defaults | head -20"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 4,
+    "name": "Bash",
+    "input": {
+      "command": "sed -n 590,610p src/vs/workbench/common/theme.ts"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 5,
+    "name": "Bash",
+    "input": {
+      "command": "cd extensions/theme-defaults/themes\nsed -i '' 's|^\\(\\t\\t\"statusBarItem.prominentHoverBackground\": \"#3994BC\",\\)$|\\1\\n\\t\\t\"statusBarItem.remoteBackground\": \"#297AA0\",\\n\\t\\t\"statusBarItem.remoteForeground\": \"#FFFFFF\",\\n\\t\\t\"statusBarItem.remoteHoverBackground\": \"#3994BC\",\\n\\t\\t\"statusBarItem.remoteHoverForeground\": \"#FFFFFF\",|' 2026-dark.json\nsed -i '' 's|^\\(\\t\\t\"statusBarItem.prominentHoverBackground\": \"#0069CC\",\\)$|\\1\\n\\t\\t\"statusBarItem.remoteBackground\": \"#0069CC\",\\n\\t\\t\"statusBarItem.remoteForeground\": \"#FFFFFF\",\\n\\t\\t\"statusBarItem.remoteHoverBackground\": \"#0060BD\",\\n\\t\\t\"statusBarItem.remoteHoverForeground\": \"#FFFFFF\",|' 2026-light.json\ngit diff --stat; grep -c remote 2026-*.json; node -e \"for(const f of ['2026-dark','2026-light'])JSON.parse(require('fs').readFileSync(f+'.json','utf8').replace(/^\\s*\\/\\/.*$/mg,''))\" && echo ok"
+    },
+    "subagent": false
+  }
+]

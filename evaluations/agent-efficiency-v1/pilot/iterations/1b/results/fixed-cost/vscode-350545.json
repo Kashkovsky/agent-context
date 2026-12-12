@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "taskId": "vscode#350545",
+  "model": "claude-sonnet-5-5",
+  "agent": {
+    "version": "2.1.327 (Claude Code)",
+    "sha256": "76d48205c926c8a6978cfc2171b631bcd01e20bbadd085638bb2ec57bea91c5b"
+  },
+  "credential": "oauth-token-file",
+  "prompt": "Reply with the single word OK.",
+  "arms": {
+    "bare": {
+      "medianPromptTokens": 22699,
+      "measurements": [
+        {
+          "index": 1,
+          "termination": "completed",
+          "promptTokens": 22699,
+          "totalTokens": 22703,
+          "usage": {
+            "input": 2,
+            "cacheWrite": 11304,
+            "cacheRead": 11393,
+            "output": 4
+          },
+          "usageByModel": {
+            "claude-sonnet-5-5": {
+              "input": 2,
+              "cacheWrite": 11304,
+              "cacheRead": 11393,
+              "output": 4
+            }
+          },
+          "usageSource": "result",
+          "toolCallsInReply": 0,
+          "mcpServers": [],
+          "wallMs": 5684
+        }
+      ]
+    },
+    "threadnote": {
+      "medianPromptTokens": 24660,
+      "measurements": [
+        {
+          "index": 1,
+          "termination": "completed",
+          "promptTokens": 24660,
+          "totalTokens": 24664,
+          "usage": {
+            "input": 2,
+            "cacheWrite": 11772,
+            "cacheRead": 12886,
+            "output": 4
+          },
+          "usageByModel": {
+            "claude-sonnet-5-5": {
+              "input": 2,
+              "cacheWrite": 11772,
+              "cacheRead": 12886,
+              "output": 4
+            }
+          },
+          "usageSource": "result",
+          "toolCallsInReply": 0,
+          "mcpServers": [
+            {
+              "name": "threadnote",
+              "status": "connected",
+              "source": "dynamic"
+            }
+          ],
+          "wallMs": 6044
+        }
+      ]
+    }
+  },
+  "measuredAt": "2026-12-12T15:18:41.318Z",
+  "toolCommit": "d516a30c68fd6d046cb572e04e04f5e04f32e314"
+}
