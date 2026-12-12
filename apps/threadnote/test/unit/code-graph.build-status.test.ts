@@ -1359,6 +1359,14 @@ describe('code graph cross-process build status', () => {
 
         const human = (yield* captureConsole(runCodeGraphStatus(config, {cwd: repository}))).output;
         expect(human).toContain('Compiler semantics (threadnote semantic setup and queries): missing. ');
+
+        // A data home that other accounts can write is refused, as on a volume that ignores ownership.
+        yield* fs.chmod(config.agentContextHome, 0o777);
+        const refused = object(
+          JSON.parse((yield* captureConsole(runCodeGraphStatus(config, {cwd: repository, json: true}))).output),
+        );
+        expect(refused.compilerSemantics).toMatchObject({ready: false, state: 'untrusted'});
+        expect(string(object(refused.compilerSemantics).nextAction)).toContain('ignores ownership');
       }),
     ).pipe(provideTestLayer(ApplicationLayer)),
   );

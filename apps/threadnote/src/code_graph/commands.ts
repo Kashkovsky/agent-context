@@ -950,11 +950,14 @@ const compilerSemanticsStatus = (config: RuntimeConfig, cwd: string) =>
       nextAction: result.nextAction,
     })),
     Effect.timeout('5 seconds'),
-    Effect.orElseSucceed((): CodeGraphStatusCompilerSemantics => ({
-      ready: false,
-      state: 'not-assessed',
-      nextAction: 'Run `threadnote semantic status` from the root of this worktree',
-    })),
+    // Graph status never fails because of this optional check, so the fallback also covers defects.
+    Effect.catchCause(() =>
+      Effect.succeed<CodeGraphStatusCompilerSemantics>({
+        ready: false,
+        state: 'not-assessed',
+        nextAction: 'Run `threadnote semantic status` in this directory',
+      }),
+    ),
   );
 
 export function formatCompilerSemantics(status: CodeGraphStatusCompilerSemantics): string {

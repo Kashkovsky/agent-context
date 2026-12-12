@@ -90,7 +90,10 @@ export type CodeGraphStatusJsonDetailsV5 = Pick<
 };
 
 export interface CodeGraphStatusCompilerSemantics {
-  /** True only when `threadnote semantic status` reports a configured profile. */
+  /**
+   * True only when `threadnote semantic status` reports a configured profile. Status does not verify the provider
+   * artifacts; `threadnote semantic doctor` does.
+   */
   readonly ready: boolean;
   readonly state: string;
   readonly nextAction: string;
