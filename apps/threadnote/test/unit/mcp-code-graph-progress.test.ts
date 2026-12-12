@@ -513,7 +513,7 @@ describe('MCP code graph indexing progress', () => {
     }).pipe(provideTestLayer(SystemInfo.layer.pipe(Layer.provideMerge(BunServices.layer)))),
   );
 
-  effectIt.effect('reports an active writer when a Mermaid query has no ready graph', () =>
+  effectIt.effect('reports an active build in every output format when a query has no ready graph', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -528,6 +528,7 @@ describe('MCP code graph indexing progress', () => {
         user: 'test',
       });
       let observed = 0;
+      let building = true;
       const fixture = Layer.merge(
         Layer.mock(CodeGraphWatcher, {
           status: (key, target) =>
@@ -535,10 +536,12 @@ describe('MCP code graph indexing progress', () => {
               observed += 1;
               expect(key).toBe('worktree');
               expect(target?.cwd).toBe(cwd);
-              return Option.some({
-                ...indexingStatus(60_000),
-                progress: {phase: 'waiting', reason: 'database-writer'},
-              });
+              return building
+                ? Option.some({
+                    ...indexingStatus(60_000),
+                    progress: {phase: 'waiting', reason: 'database-writer'},
+                  })
+                : Option.none();
             }),
         }),
         Layer.mock(CommandExecutor, {
@@ -565,12 +568,19 @@ describe('MCP code graph indexing progress', () => {
       expect(textContent(diagram.content[0])).toContain('A database writer is active');
       const legacy = yield* server.invokeTool('inspect_code_graph', args).pipe(Effect.provideContext(ports));
       expect(legacy.structuredContent).toBeUndefined();
-      expect(textContent(legacy.content[0])).toContain('threadnote graph index');
+      expect(textContent(legacy.content[0])).toContain('A database writer is active');
+      expect(textContent(legacy.content[0])).not.toContain('Run `threadnote graph index`');
       const dual = yield* server
         .invokeTool('inspect_code_graph', {...args, responseFormat: 'dual'})
         .pipe(Effect.provideContext(ports));
-      expect(dual.structuredContent).toMatchObject({state: 'unavailable', reason: 'no-ready-snapshot'});
-      expect(observed).toBe(1);
+      expect(dual.structuredContent).toMatchObject({state: 'indexing', type: 'code-graph-index-state'});
+      expect(observed).toBe(3);
+      building = false;
+      const idle = yield* server
+        .invokeTool('inspect_code_graph', {...args, responseFormat: 'dual'})
+        .pipe(Effect.provideContext(ports));
+      expect(idle.structuredContent).toMatchObject({state: 'unavailable', reason: 'no-ready-snapshot'});
+      expect(textContent(idle.content[0])).toContain('threadnote graph index');
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 

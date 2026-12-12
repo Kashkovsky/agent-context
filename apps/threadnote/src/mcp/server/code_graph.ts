@@ -787,11 +787,11 @@ export function registerCodeGraphTool(
             watcher,
           });
           if (allowStaleReadySnapshot) {
-            if (mermaid) {
-              const status = yield* queryTelemetry.status(codeGraphQueryTimeoutStatusFor(timeoutContext));
-              if (status?.state === 'indexing' || status?.state === 'deferred') {
-                return codeGraphRefreshResult(operation, status);
-              }
+            // A build that another process started (for example `threadnote graph index`) is the answer here:
+            // telling the agent to start a second index would only queue duplicate work.
+            const status = yield* queryTelemetry.status(codeGraphQueryTimeoutStatusFor(timeoutContext));
+            if (status?.state === 'indexing' || status?.state === 'deferred') {
+              return codeGraphRefreshResult(operation, status);
             }
             return codeGraphNoReadySnapshotResult(operation);
           }

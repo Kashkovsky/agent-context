@@ -43,6 +43,7 @@ import {
   readCodeGraphBuildStatuses,
   type ObservedCodeGraphBuildStatus,
 } from './build_status.js';
+import {persistedRefreshProgress} from './build_status/refresh_progress.js';
 import {
   isCodeGraphIsolatedBuilderHost,
   isolatedBuilderFailureFromStatus,
@@ -1661,6 +1662,7 @@ export function persistedRefreshStatus(status: ObservedCodeGraphBuildStatus): Co
   const updatedAtMilliseconds = Date.parse(status.timestamps.updatedAt);
   const now = Date.parse(status.timestamps.heartbeatAt) + status.observation.heartbeatAgeMilliseconds;
   return {
+    ...persistedRefreshProgress(status),
     state: 'indexing',
     timing: {
       buildId: status.buildId,
