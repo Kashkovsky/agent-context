@@ -1,0 +1,24 @@
+{
+  "studyId": "agent-efficiency-v1",
+  "status": "draft",
+  "protocol": "PROTOCOL.md",
+  "freezeTag": "agent-efficiency-v1-protocol",
+  "arms": ["bare", "threadnote"],
+  "repositories": [
+    {"id": "vscode", "cloneUrl": "https://github.com/microsoft/vscode.git"},
+    {"id": "kubernetes", "cloneUrl": "https://github.com/kubernetes/kubernetes.git"}
+  ],
+  "sampling": {
+    "crossFileTasks": 12,
+    "localTasks": 6,
+    "tasksPerRepository": 9,
+    "seed": "sha256 of the frozen protocol commit ID"
+  },
+  "repetitions": 3,
+  "budgets": {"steps": 150, "tokens": 5000000, "wallTimeMinutes": 45, "verifierMinutes": 10},
+  "agent": {"name": "claude-code", "version": null, "sha256": null, "mode": "claude -p --output-format stream-json"},
+  "model": {"id": null, "parameters": null},
+  "threadnote": {"version": null, "sha256": null, "requires": "fix for the MCP query-time regression"},
+  "referenceMachine": null,
+  "pricingTable": null
+}
