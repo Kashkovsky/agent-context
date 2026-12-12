@@ -533,7 +533,8 @@ describe('registered analyze_code_graph snapshot resolution', () => {
       expect(harness.observation.isolatedInspectCalls).toBe(requests.length);
       expect(harness.observation.ensureOptions).toEqual([]);
       expect(harness.observation.refreshOptions).toEqual([]);
-      expect(harness.observation.watcherStatusCalls).toBe(0);
+      // Each cold read checks for a running build; a deferred earlier build keeps the no-snapshot guidance.
+      expect(harness.observation.watcherStatusCalls).toBe(requests.length);
       expect(harness.observation.lifecycleEvents).toEqual(
         EffectArray.flatMap(requests, () => ['isolated-read-start', 'isolated-read-complete']),
       );

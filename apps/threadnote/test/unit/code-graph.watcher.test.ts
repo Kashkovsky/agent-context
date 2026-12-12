@@ -1366,6 +1366,45 @@ describe('CodeGraphWatcher', () => {
     ),
   );
 
+  it('keeps the phase and file counts of a build that another process owns', () => {
+    const timestamp = '2026-09-28T00:00:00.000Z';
+    const running = (
+      phase: ObservedCodeGraphBuildStatus['phase'],
+      counters: ObservedCodeGraphBuildStatus['counters'],
+    ) =>
+      persistedRefreshStatus({
+        buildId: Effect2.pipe('a', EffectString.repeat(32)),
+        counters,
+        identity: {
+          checkoutId: Effect2.pipe('b', EffectString.repeat(64)),
+          commit: Effect2.pipe('c', EffectString.repeat(40)),
+          repositoryId: Effect2.pipe('d', EffectString.repeat(64)),
+          worktreeId: Effect2.pipe('e', EffectString.repeat(64)),
+        },
+        owner: {processId: 42, runtime: 'bun', runtimeVersion: '1.4.2'},
+        phase,
+        schemaVersion: 1,
+        state: 'running',
+        timestamps: {
+          heartbeatAt: timestamp,
+          lastProgressAt: timestamp,
+          phaseStartedAt: timestamp,
+          startedAt: timestamp,
+          updatedAt: timestamp,
+        },
+        observation: {heartbeatAgeMilliseconds: 0, liveness: 'active'},
+      });
+
+    expect(running('materializing', {completed: 15_148, reused: 0, total: 19_418, unit: 'files'})).toMatchObject({
+      progress: {completed: 15_148, phase: 'materializing', reused: 0, total: 19_418, unit: 'files'},
+      state: 'indexing',
+    });
+    expect(running('scanning', {accepted: 8_136, completed: 7_624, excluded: 2_976, total: 19_418})).toMatchObject({
+      progress: {accepted: 8_136, completed: 7_624, excluded: 2_976, phase: 'scanning', skipped: 0, total: 19_418},
+    });
+    expect(running('registering', {})).toMatchObject({progress: {phase: 'registering'}, state: 'indexing'});
+  });
+
   it('restores persisted capacity evidence in a new watcher host', () => {
     const evidence = {
       activeReservations: [{bytes: 256, role: 'durable' as const}],
