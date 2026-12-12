@@ -32,8 +32,10 @@ effectIt.effect(
       const f = yield* fixture();
       const original = getAgentAdapter('codex')!;
       let coreCalls = 0;
+      // The stubbed install writes no MCP entry, so no launcher check applies.
       const adapter = {
         ...original,
+        legacyClient: undefined,
         actions: {
           ...original.actions,
           install: () =>
