@@ -164,3 +164,38 @@ Agree on H2 and H3 first. Then:
 - H3: `vscode#350545` is replaced by `vscode#350666` (see `../DEVIATIONS.md`).
 - H2: the prompt names the unit-test command pattern, with the same text in both arms (`PROTOCOL.md` 4.5 pilot change).
 - P1: on hold until the user decides. P4 and P5: routed by the coordinator.
+
+### Build d594a494c (P1, P3, P4, P5): checks before iteration 2
+
+- Pinned: `v6.0.0-beta.1.local.gd594a494c9e5489822edf9da0a339a05fd876851`, executable SHA-256
+  `7739e0e404299a830befb0e68bc9367b586bbf5d2cc0f7bad43e8645f142b647`.
+- P1 done: the threadnote arm has 10 Threadnote tools (`coding` toolset), 34 tools in total against 21, and no
+  workflow skills. Fixed cost of one turn: bare 22,697, threadnote 23,567 prompt tokens (+870, +3.8 %; it was +1,961,
+  +8.6 %). Records: `results/fixed-cost/vscode-350666.json`.
+- P3 works: `mcp-install` refused a missing launcher with a clear message.
+- The index of the new build accepts the g0a491f10 index of vscode#350545 as ready (not stale, embeddings ready).
+- Harness: the MCP broker needs an active release in the installation root. The run home now gets the release with
+  `threadnote install --no-start --no-model-setup`, and prepare starts the MCP server and lists its tools before it
+  accepts the home. A first fixed-cost try ran with a failed server and is archived in
+  `iterations/2-prep-mcp-failed/`.
+
+### P7. An index seeded from a nearby commit is not much faster, and it doubles the disk use
+
+- Evidence: vscode#350666 indexed from the vscode#350545 home (`results/index-cost/vscode-350666.json`). 18,921 of
+  19,406 files were reused, and scanning took 23 s (full build: 127 s). But materializing took 497 s (full: 253 s)
+  and resolving 371 s (full: 303 s). Structure was ready after 15.4 min, and the whole index after 17.6 min (full:
+  31.3 min). The embedding reuse saved most of the time (2.0 min against 19.2 min). The home grew to 15.8 GB (full:
+  8.1 GB).
+- Caveat: the full build used g0a491f10 and the seeded one d594a494c, so part of the difference can come from the
+  build.
+- Suspected cause: materializing and resolving do not reuse the earlier snapshot, and the earlier snapshot stays in
+  the database after the new one is active.
+- Proposed change: make materializing and resolving incremental for reused files, and remove or compact superseded
+  snapshots after activation.
+
+### P8. The `coding` toolset includes `complete_activation_retrieval_proof`
+
+- Evidence: `tools/list` of the `coding` toolset: `complete_activation_retrieval_proof`, `recall_context`,
+  `inspect_code_graph`, `analyze_code_graph`, `semantic_readiness`, `semantic_query`, `context_brief`, `read_context`,
+  `memory_write_status`, `remember_context`.
+- Proposed change: check whether a coding agent needs this tool. If not, remove it from `coding`.

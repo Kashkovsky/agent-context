@@ -2,9 +2,9 @@
 // Prepares one task: the agent checkout (protocol section 4.5), the qualification run of pool rules 4.2.2 and 4.2.3,
 // and for the Threadnote arm a home with a ready code graph and semantic setup, with its index cost (section 6.3).
 import {createHash} from 'node:crypto';
-import {existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join} from 'node:path';
-import {agentEnvironment, clearSlot, resolveThreadnoteEntry, slotPaths, writeLaunchers} from './lib/agent.ts';
+import {agentEnvironment, clearSlot, probeMcpServer, resolveThreadnoteEntry, slotPaths} from './lib/agent.ts';
 import {
   cli,
   workspaceDir,
@@ -50,6 +50,8 @@ const USAGE = `Usage: bun tools/prepare.ts --task ID [options]
   --skip-setup         Do not run the repository setup commands in the checkout
   --skip-qualify       Do not run the qualification tests
   --skip-threadnote    Do not prepare the Threadnote home
+  --seed-home TASK     Start the Threadnote home from the prepared home of TASK; the index reuses its unchanged files.
+                       The index cost is then not a full build and is recorded as seeded.
   --isolation MODE     Network isolation of build and test steps: auto, sandbox-exec, unshare, none (default auto)
   --threadnote PATH    Threadnote executable (default: threadnote on PATH)
   --keep               Keep the qualification checkouts
@@ -62,6 +64,7 @@ const {values, studyDir} = cli(
     'skip-setup': {type: 'boolean'},
     'skip-qualify': {type: 'boolean'},
     'skip-threadnote': {type: 'boolean'},
+    'seed-home': {type: 'string'},
     isolation: {type: 'string'},
     threadnote: {type: 'string', default: 'threadnote'},
     keep: {type: 'boolean'},
@@ -217,6 +220,17 @@ if (!values['skip-threadnote'] && qualified) {
   const slot = slotPaths(workspace);
   clearSlot(slot);
   await cloneTree(paths.base, slot.repo);
+  const seedTask = values['seed-home'];
+  if (seedTask !== undefined) {
+    const seedHome = taskPaths(workspace, taskSlug(seedTask)).threadnoteHome;
+    if (!existsSync(seedHome)) fail(`no prepared Threadnote home for ${seedTask}`);
+    // Only the Threadnote data that the index needs; mcp-install writes the agent configuration and skills again.
+    for (const part of ['indexes', 'models', 'semantic']) {
+      const source = join(seedHome, '.threadnote', part);
+      if (existsSync(source)) await cloneTree(source, join(slot.home, '.threadnote', part));
+    }
+    chmodSync(join(slot.home, '.threadnote'), 0o700);
+  }
   mkdirSync(slot.home, {recursive: true});
   // Pin the build. The home gets its own copy of the versioned installation, as a user install has: the installation
   // root keeps per-home state (dev-skills enrollment), and a shared root would collect stale entries for slot homes.
@@ -225,8 +239,8 @@ if (!values['skip-threadnote'] && qualified) {
   const installedVersion = join(slot.home, '.local', 'share', 'threadnote', 'versions', basename(versionDir));
   await cloneTree(versionDir, installedVersion);
   const entry = join(installedVersion, basename(hostEntry));
-  // The steps call the pinned executable directly. The launchers go into the home after mcp-install: it refuses a home
-  // with Threadnote content that it did not install.
+  // The steps call the pinned executable directly. `install` activates the release in the home's own installation
+  // root and writes its launchers, as a user install does; the MCP broker needs that active release.
   const pinned = entry;
   const entrySha256 = createHash('sha256').update(readFileSync(entry)).digest('hex');
   const env = agentEnvironment(study, repo, slot, workspace);
@@ -241,17 +255,35 @@ if (!values['skip-threadnote'] && qualified) {
     return result;
   };
   const version = (await step('version', ['--version'])).stdout.trim();
+  await step('install', ['install', '--no-start', '--no-model-setup']);
   const model = study.threadnote.embeddingModel;
   await step('model-install', ['models', 'install', model]);
   await step('model-select', ['models', 'select', model, 'embedding']);
   await step('mcp-install', ['mcp-install', 'claude', '--apply']);
-  writeLaunchers(slot.home, entry);
+  const mcpTools = await probeMcpServer(slot.home, {...env, THREADNOTE_CALLER_CWD: slot.repo});
+  console.error(`threadnote MCP server: ${mcpTools.length} tools`);
   // The MCP command that the agent will start must exist in the home (it is not checked by mcp-install).
   const claudeConfig = readJson<{mcpServers?: {threadnote?: {command?: string}}}>(join(slot.home, '.claude.json'));
   const mcpCommand = claudeConfig.mcpServers?.threadnote?.command;
   if (mcpCommand === undefined || !existsSync(mcpCommand))
     fail(`mcp-install wrote a missing MCP command: ${mcpCommand}`);
-  const index = await step('graph-index', ['graph', 'index', '--json', '--cwd', slot.repo]);
+  // `--wait-vectors` keeps the full cost (structure plus embedding) in the step, comparable with earlier records.
+  const indexStarted = Date.now();
+  const index = await step('graph-index', ['graph', 'index', '--json', '--wait-vectors', '--cwd', slot.repo]);
+  // Time until queries work: the progress event of the structural-ready activation subphase.
+  const structureReadyMs = (() => {
+    for (const line of index.stderr.split('\n')) {
+      try {
+        const event = JSON.parse(line) as {type?: string; subphase?: string; at?: string};
+        if (event.type === 'code-graph-progress' && event.subphase === 'structural-ready' && event.at) {
+          return Date.parse(event.at) - indexStarted;
+        }
+      } catch {
+        // Not a progress event.
+      }
+    }
+    return null;
+  })();
   await step('semantic-setup', ['semantic', 'setup', '--yes']);
   const readyStarted = performance.now();
   const deadline = Date.now() + study.threadnote.readyTimeoutMinutes * 60_000;
@@ -274,6 +306,7 @@ if (!values['skip-threadnote'] && qualified) {
   threadnoteRecord = {
     version,
     executableSha256: entrySha256,
+    mcpTools,
     embeddingModel: model,
     semanticSetup: 'configured',
     graphIndexSummary: (() => {
@@ -301,9 +334,13 @@ if (!values['skip-threadnote'] && qualified) {
     repository: repo.id,
     baseCommit: task.parentCommit,
     threadnoteVersion: version,
+    seededFrom: seedTask ?? null,
     indexWallMs: indexStep.wallMs + readyWaitMs,
+    structureReadyMs,
     indexCpuMs: indexStep.cpuMs,
-    cpuNote: 'CPU time of the graph index command; work that continues after it exits is in indexWallMs only',
+    cpuNote:
+      'CPU time of the graph index command, which waits for the embedding vectors (--wait-vectors). structureReadyMs ' +
+      'is the time from the command start until the structure is ready for queries.',
     diskBytes,
     steps,
     machine: machine(),

@@ -11,42 +11,42 @@
     "src/vs/workbench/contrib/themes/test/node/defaultThemeColors.test.ts"
   ],
   "passToPass": [],
-  "verifierMs": 14089,
+  "verifierMs": 11216,
   "isolation": "sandbox-exec",
   "steps": [
     {
       "name": "merge fail-to-pass build",
       "command": "pnpm run transpile-client",
       "exitCode": 0,
-      "durationMs": 13161,
+      "durationMs": 10675,
       "timedOut": false
     },
     {
       "name": "merge fail-to-pass test",
       "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/workbench/contrib/themes/test/node/defaultThemeColors.test.ts",
       "exitCode": 0,
-      "durationMs": 928,
+      "durationMs": 541,
       "timedOut": false
     },
     {
       "name": "parent build",
       "command": "pnpm run transpile-client",
       "exitCode": 0,
-      "durationMs": 12402,
+      "durationMs": 10430,
       "timedOut": false
     },
     {
       "name": "parent fail-to-pass build",
       "command": "pnpm run transpile-client",
       "exitCode": 0,
-      "durationMs": 12071,
+      "durationMs": 10836,
       "timedOut": false
     },
     {
       "name": "parent fail-to-pass test",
       "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/workbench/contrib/themes/test/node/defaultThemeColors.test.ts",
       "exitCode": 1,
-      "durationMs": 519,
+      "durationMs": 708,
       "timedOut": false
     }
   ],
@@ -58,5 +58,5 @@
     "cpuModel": "Apple M1 Max",
     "memoryBytes": 68719476736
   },
-  "toolCommit": "341f113b4e266c86524e7034527f58bd5645756e"
+  "toolCommit": "84be6a59f911a713bc73b411dc4a4d2d495cd24c"
 }

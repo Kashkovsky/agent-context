@@ -89,22 +89,6 @@ export function writeBareStubs(home: string): void {
   }
 }
 
-/** Writes `threadnote` and `threadnote-mcp-server` launchers for a pinned entry, in the product's launcher form. */
-export function writeLaunchers(home: string, entry: string): void {
-  const dir = launcherDir(home);
-  mkdirSync(dir, {recursive: true});
-  for (const [name, subcommand] of [
-    ['threadnote', ''],
-    ['threadnote-mcp-server', ' mcp-broker'],
-  ]) {
-    const path = join(dir, name);
-    writeFileSync(
-      path,
-      `#!/usr/bin/env sh\nset -eu\nTHREADNOTE_CALLER_CWD="$PWD"\nexport THREADNOTE_CALLER_CWD\nexec "${entry}"${subcommand} "$@"\n`,
-    );
-    chmodSync(path, 0o755);
-  }
-}
 
 const CREDENTIAL_NAMES = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'];
 
@@ -369,4 +353,70 @@ export function captureSlotRecords(slot: Slot, outDir: string): void {
 /** The task prompt of protocol section 4.5. */
 export function taskPrompt(study: Study, title: string, body: string): string {
   return fill(study.agent.promptTemplate, {title, body});
+}
+
+/**
+ * Starts the Threadnote MCP server that the home's Claude configuration names, initializes it and lists its tools. A
+ * failure here would make the arm run without Threadnote, so the caller fails instead.
+ */
+export async function probeMcpServer(home: string, env: Record<string, string>): Promise<string[]> {
+  const config = JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8')) as {
+    mcpServers?: {threadnote?: {command: string; args?: string[]; env?: Record<string, string>}};
+  };
+  const server = config.mcpServers?.threadnote ?? fail('no threadnote MCP server in the home configuration');
+  const child = spawn(server.command, server.args ?? [], {env: {...env, ...server.env}, stdio: ['pipe', 'pipe', 'pipe']});
+  let stderr = '';
+  child.stderr!.on('data', (chunk: Buffer) => (stderr += chunk.toString('utf8')));
+  const replies: Record<number, {result?: {tools?: {name: string}[]}; error?: {message: string}}> = {};
+  let buffer = '';
+  const waitFor = (id: number) =>
+    new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no MCP reply ${id} in 60 s; stderr: ${stderr.slice(-500)}`)), 60_000);
+      const check = () => {
+        if (replies[id] !== undefined) {
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+      child.stdout!.on('data', check);
+      child.on('exit', () => {
+        clearTimeout(timer);
+        reject(new Error(`the MCP server ended; stderr: ${stderr.slice(-500)}`));
+      });
+      check();
+    });
+  child.stdout!.on('data', (chunk: Buffer) => {
+    buffer += chunk.toString('utf8');
+    let index: number;
+    while ((index = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      try {
+        const message = JSON.parse(line) as {id?: number};
+        if (typeof message.id === 'number') replies[message.id] = message as never;
+      } catch {
+        // Not a JSON-RPC line.
+      }
+    }
+  });
+  const send = (message: object) => child.stdin!.write(`${JSON.stringify(message)}\n`);
+  try {
+    send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {protocolVersion: '2025-06-18', capabilities: {}, clientInfo: {name: 'agent-efficiency-probe', version: '1'}},
+    });
+    await waitFor(1);
+    if (replies[1]?.error) fail(`the MCP server refused initialize: ${replies[1].error.message}`);
+    send({jsonrpc: '2.0', method: 'notifications/initialized'});
+    send({jsonrpc: '2.0', id: 2, method: 'tools/list'});
+    await waitFor(2);
+    if (replies[2]?.error) fail(`the MCP server refused tools/list: ${replies[2].error.message}`);
+    return (replies[2]?.result?.tools ?? []).map(tool => tool.name);
+  } catch (error) {
+    fail(String(error instanceof Error ? error.message : error));
+  } finally {
+    child.kill('SIGKILL');
+  }
 }

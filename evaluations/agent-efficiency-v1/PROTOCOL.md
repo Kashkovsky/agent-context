@@ -189,8 +189,11 @@ The verifier runs without the agent and without network access. A model does not
 - Model: one model ID and one set of parameters, pinned in `study.json`.
 - Threadnote: one release, pinned by version and binary SHA-256 in `study.json`. It must include the fix for the
   MCP query-time regression found during 6.0.0 beta 2 work, or the speed result will measure a known defect. The
-  Threadnote home of the arm is made with `threadnote models install` and `models select` (the bundled embedding
-  model), `threadnote mcp-install claude --apply`, `threadnote graph index` and `threadnote semantic setup --yes`.
+  Threadnote home of the arm is made with `threadnote install --no-start --no-model-setup` (run from a copy of the
+  pinned version folder in the home's own installation root), `threadnote models install` and `models select` (the bundled embedding
+  model), `threadnote mcp-install claude --apply`, `threadnote graph index --wait-vectors` and `threadnote semantic setup --yes`.
+  The index cost (section 6.3) is the full build, structure plus embedding. The time until the structure is ready for
+  queries is recorded as a second number.
 - Reference machine: recorded in `study.json` (CPU, memory, OS, disk). Evaluators on other machines report their
   machine. They compare ratios between arms, not absolute times.
 
