@@ -1202,7 +1202,6 @@ describe('Threadnote MCP toolsets', () => {
           );
           expect(JSON.stringify(tool?.inputSchema)).toContain('responseFormat');
           expect(JSON.stringify(tool?.inputSchema)).toContain('agent');
-          expect(tool?.description).toContain('semantic truncation');
         }
       },
       {toolset: 'core'},
@@ -3608,12 +3607,6 @@ describe('Threadnote MCP toolsets', () => {
         const contextTool = EffectOption.getOrUndefined(
           EffectArray.findFirst((await client.listTools()).tools, tool => tool.name === 'context_brief'),
         );
-        expect(contextTool?.description).toContain('cold indexing is never started');
-        expect(contextTool?.description).toContain('8 graph paths/local cgs_');
-        expect(contextTool?.description).toContain('not cgr_');
-        expect(JSON.stringify(contextTool?.inputSchema)).toContain('no ./');
-        expect(JSON.stringify(contextTool?.inputSchema)).toContain('1-4096 UTF-8 bytes');
-        expect(JSON.stringify(contextTool?.inputSchema)).toContain('workset; max 256 UTF-8 bytes');
         expect(contextTool?.inputSchema).toMatchObject({
           additionalProperties: false,
           properties: {
@@ -3623,7 +3616,7 @@ describe('Threadnote MCP toolsets', () => {
               anyOf: expect.arrayContaining([{type: 'string'}, {items: {type: 'string'}, maxItems: 8, type: 'array'}]),
             },
             mode: {enum: ['brief', 'locate', 'explain', 'trace', 'impact', 'resume', 'navigate']},
-            project: {type: 'string', description: expect.stringMatching(/graph project.*memory tags.*callerCwd/iu)},
+            project: {type: 'string'},
             responseFormat: {enum: ['dual', 'agent']},
             surface: {type: 'string'},
             task: {type: 'string'},

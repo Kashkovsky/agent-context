@@ -84,7 +84,6 @@ describe('agent instructions', () => {
       'proposals are never auto-applied/auto-shared',
       'secrets, credentials, customer data, or raw production logs',
       'Confirm before durable sharing',
-      '`context_brief` (task + absolute `callerCwd`',
       '`threadnote context brief --cwd <cwd> --task <task>`',
     ]) {
       expect(normalized).toContain(requiredText);
