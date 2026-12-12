@@ -5,23 +5,23 @@ an effect estimate: with one run per arm, the token difference is noise.
 
 ## Set-up
 
-| Item | Value |
-| --- | --- |
-| Task | `vscode#350545` (issue 339481, "Add a dedicated link color token for hover/widget/tooltip content"), cross-file, 37 non-test lines, 5 top-level directories |
-| Model | `claude-sonnet-5-5`, Claude Code 2.1.327, headless `-p`, `bypassPermissions` |
+| Item       | Value                                                                                                                                                                                         |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Task       | `vscode#350545` (issue 339481, "Add a dedicated link color token for hover/widget/tooltip content"), cross-file, 37 non-test lines, 5 top-level directories                                   |
+| Model      | `claude-sonnet-5-5`, Claude Code 2.1.327, headless `-p`, `bypassPermissions`                                                                                                                  |
 | Threadnote | `v6.0.0-beta.1.local.g0a491f1006340352bfd7b4e5dbd13d4f5cf03f8d`, executable SHA-256 `6696391da252b1ec0bb93574b58c6e3bb8867a9c04b95eb1e7b475dda3dd130e`, pinned with launchers in the run home |
-| Budgets | 150 turns, 5M tokens, 45 min per run; pilot spend cap 25M tokens |
-| Prompt | The study prompt plus "and check your change as you would before you open a pull request" (pilot only, see H2) |
-| Records | `runs/`, `results/` (iteration 1b); `iterations/1a-invalid/` (iteration 1a, not valid, see H1) |
+| Budgets    | 150 turns, 5M tokens, 45 min per run; pilot spend cap 25M tokens                                                                                                                              |
+| Prompt     | The study prompt plus "and check your change as you would before you open a pull request" (pilot only, see H2)                                                                                |
+| Records    | `runs/`, `results/` (iteration 1b); `iterations/1a-invalid/` (iteration 1a, not valid, see H1)                                                                                                |
 
 Spend: 1a 330,524 tokens, 1b 401,883 tokens. Total 732,407 of the 25M cap.
 
 ## Results (iteration 1b)
 
-| Arm | Verified | Turns | Tool calls | Tokens | Wall s | Threadnote calls |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| bare | no (fail-to-pass fails) | 7 | 6 Bash | 188.6k | 29 | n/a |
-| threadnote | no (fail-to-pass fails) | 6 | 5 Bash | 165.9k | 25 | 0 |
+| Arm        | Verified                | Turns | Tool calls | Tokens | Wall s | Threadnote calls |
+| ---------- | ----------------------- | ----: | ---------: | -----: | -----: | ---------------: |
+| bare       | no (fail-to-pass fails) |     7 |     6 Bash | 188.6k |     29 |              n/a |
+| threadnote | no (fail-to-pass fails) |     6 |     5 Bash | 165.9k |     25 |                0 |
 
 Fixed cost of one turn (prompt tokens): bare 22,699; threadnote 24,660 (+1,961, +8.6 %).
 
