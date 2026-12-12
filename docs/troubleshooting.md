@@ -327,6 +327,12 @@ ready snapshots, and only one when their estimated size is more than 4 GiB. A ne
 one. SQLite reuses the freed pages for later graph data, so the database file does not shrink after a snapshot is
 retired; run `threadnote graph compact` to return them to the file system.
 
+Compaction needs free space for two copies of the pages in use, plus a margin of 10% (at least 512 MiB): one copy for
+the temporary rebuilt database and one for the rebuilt pages that pass through the WAL. The free pages do not count.
+When the database volume is short of space, `threadnote graph compact --temp-dir <directory>` puts the temporary
+database on another volume, and each volume then needs only one copy plus its margin. With `--json`, a refusal prints a
+`refused` object with the required and available bytes and the next step, and the command exits non-zero.
+
 ## Code graph indexing or a language pack fails
 
 The native graph supports compiler-backed TypeScript/JavaScript and structural Java, Kotlin, Swift, Bash, C, C++, C#,

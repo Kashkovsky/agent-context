@@ -983,6 +983,10 @@ const graphCompact = Command.make(
     dryRun: boolean('dry-run', 'Inspect and verify compaction without changing the active database'),
     force: boolean('force', 'Compact even when reclaimable space is below the reviewed threshold'),
     json: graphBounds.json,
+    tempDir: optionalPath(
+      'temp-dir',
+      'Directory for the temporary rebuilt database, for example on another volume with free space',
+    ),
   },
   options => withRuntimeEffect(config => runCodeGraphCompact(config, options)),
 ).pipe(Command.withDescription('Safely reclaim free pages in the active code graph database'));
