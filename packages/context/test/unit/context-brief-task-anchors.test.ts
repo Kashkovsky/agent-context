@@ -551,6 +551,15 @@ describe('task-aligned ordinary Context Brief anchors', () => {
     }),
   );
 
+  it('marks a task search weak from its best seed score, never from neighbor scores or impact reads', () => {
+    const nodes = [{...sourceNode('cgs_a', 'a', 'src/a.ts', 'function'), score: 0.5}];
+    const gaps = (operation: CodeGraphQueryResult['operation'], seedScore: number) =>
+      fromRepositoryQuery({...queryResult({edges: [], nodes, operation}), seedScore}).gaps;
+    expect(gaps('query', 0.1)).toContain('graph-weak-match');
+    expect(gaps('query', 0.3)).not.toContain('graph-weak-match');
+    expect(gaps('impact', 0.1)).not.toContain('graph-weak-match');
+  });
+
   it('breaks positive candidate ties deterministically and selects only one memory', () => {
     const graph = fromRepositoryQuery(queryResult({edges: [], nodes: [], operation: 'query'}));
     const a = {

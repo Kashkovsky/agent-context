@@ -31,6 +31,7 @@ import {
   type StoredCodeGraph,
 } from './models.js';
 import {configureConnection, tableExists} from './session.js';
+import {selectLiteralBodyScores} from './literal_body.js';
 import {
   type CodeGraphFileFacts,
   type CodeGraphInventoryFile,
@@ -1711,6 +1712,20 @@ const selectSearchSymbolsWithSql = Effect.fn('codeGraph.selectSearchSymbolsWithS
     )
       break;
     candidateLimit = Math.min(2_000, candidateLimit * 4);
+  }
+  const literalScores = yield* selectLiteralBodyScores(sql, snapshotId, baseSnapshotId, terms);
+  if (literalScores.size > 0) {
+    const known = new Map(EffectArray.map(termRows, row => [row.id, row]));
+    const added = yield* selectSymbolsByIdsWithSql(
+      sql,
+      snapshotId,
+      baseSnapshotId,
+      EffectArray.filter([...literalScores.keys()], id => !known.has(id)),
+    );
+    termRows = [
+      ...EffectArray.map(termRows, row => ({...row, score: row.score + (literalScores.get(row.id) ?? 0)})),
+      ...EffectArray.map(added, row => ({...row, score: literalScores.get(row.id) ?? 0})),
+    ];
   }
   const termScores = new Map(EffectArray.map(termRows, row => [row.id, row.score]));
   const exactEvidence = new Map<string, Pick<SearchSymbolRow, 'exact_rank' | 'score'>>();

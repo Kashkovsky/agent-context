@@ -13,6 +13,7 @@ import type {
 import {
   CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP,
   CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS,
+  CONTEXT_BRIEF_GRAPH_WEAK_MATCH_GAP,
   CONTEXT_BRIEF_AGENT_VIEW_VERSION,
   CONTEXT_BRIEF_PROCEDURE_AGENT_VIEW_VERSION,
   CONTEXT_BRIEF_PROCEDURE_VERSION,
@@ -399,6 +400,16 @@ function projectAgentAnswer(
     return contextBriefAnswerWithSourceReadSignal(
       brief,
       `${utf8Prefix(`${label}: ${contract.relation}`, 72)} at ${utf8Prefix(contract.evidence.path, CONTEXT_BRIEF_PATH_BYTES)}:${contract.evidence.line}.`,
+    );
+  }
+  if (brief.coverage.gaps.includes(CONTEXT_BRIEF_GRAPH_WEAK_MATCH_GAP)) {
+    const leads = EffectArray.join(
+      EffectArray.map(cards.slice(0, 2), card => `${card.path}:${card.line}`),
+      '; ',
+    );
+    return contextBriefAnswerWithSourceReadSignal(
+      brief,
+      `No strong match${leads === '' ? '' : `; weak path leads: ${leads}`}. Search the source for exact task terms.`,
     );
   }
   if (cards.length > 0) {

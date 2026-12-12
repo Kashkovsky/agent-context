@@ -1,6 +1,7 @@
 import {Array as EffectArray, Effect, FileSystem, Schema} from 'effect';
 import * as EffectString from 'effect/String';
 import {repositoryIdentityWords, taskSearchQuery} from '@threadnote/graph/query/task_discovery';
+import {codeGraphSymbolPathClass} from '@threadnote/graph/store/query/core';
 import {
   CommandExecutor,
   CommandFailed,
@@ -53,6 +54,8 @@ export const CONTEXT_BRIEF_LEXICAL_CONFIG_PATHSPECS: readonly string[] = [
   '*.gradle.kts',
   ':(exclude)*lock.json',
 ];
+
+const PATH_CLASS_ORDER = {documentation: 2, implementation: 0, test: 1} as const;
 
 const CONFIG_FILE = /\.(?:xml|json|jsonc|properties|ya?ml|toml|gradle|gradle\.kts)$/iu;
 
@@ -149,7 +152,9 @@ export function contextBriefLexicalTaskWords(
   const words: string[] = [];
   for (const raw of EffectString.split(/\s+/u)(taskSearchQuery(EffectString.slice(0, 4_096)(task), identityWords))) {
     const token = EffectString.replace(/^[`'"([{<]+|[`'")\]}>.,;:!?]+$/gu, '')(raw);
-    if (/^\p{L}+(?:'s|’s)?$/u.test(token) && !/\p{Ll}\p{Lu}/u.test(token)) {
+    // A quoted or backticked word names a literal or identifier as written, so it is a pattern of its own.
+    const quoted = /^[`'"]/u.test(raw) && /[`'"][.,;:!?)]*$/u.test(raw);
+    if (/^\p{L}+(?:'s|’s)?$/u.test(token) && !/\p{Ll}\p{Lu}/u.test(token) && !(quoted && token.length >= 4)) {
       const word = singular(EffectString.toLowerCase(EffectString.replace(/(?:'s|’s)$/u, '')(token)));
       if (word.length >= 3 && !words.includes(word)) words.push(word);
       continue;
@@ -160,7 +165,7 @@ export function contextBriefLexicalTaskWords(
       !EffectString.includes('/')(token) &&
       /^[\p{L}\p{N}_$.-]+$/u.test(token) &&
       /\p{L}/u.test(token) &&
-      (/[._]/u.test(token) || /\p{Ll}\p{Lu}/u.test(token))
+      (quoted || /[._]/u.test(token) || /\p{L}-\p{L}/u.test(token) || /\p{Ll}\p{Lu}/u.test(token))
     ) {
       const identifier = EffectString.toLowerCase(token);
       if (!explicit.includes(identifier)) explicit.push(identifier);
@@ -266,9 +271,12 @@ export function rankContextBriefLexicalHits(
       }
     }
     const terms = [...file.terms.entries()].sort(([left], [right]) => rarity(right) - rarity(left));
+    const lowerPath = EffectString.toLowerCase(path);
     return {
       config: CONFIG_FILE.test(path),
       coverage: coverage(file.terms.keys()),
+      pathClass: PATH_CLASS_ORDER[codeGraphSymbolPathClass(path)],
+      pathWords: EffectArray.filter(words, word => EffectString.includes(word)(lowerPath)).length,
       joined: Math.max(...EffectArray.map([...file.terms.keys()], key => wordsOf(key).length)),
       line: bestLine,
       path,
@@ -281,6 +289,9 @@ export function rankContextBriefLexicalHits(
       right.joined - left.joined ||
       right.terms.length - left.terms.length ||
       right.score - left.score ||
+      // On a tie, code beats its tests and documentation, and a path that names task words beats one that does not.
+      left.pathClass - right.pathClass ||
+      right.pathWords - left.pathWords ||
       Number(right.config) - Number(left.config) ||
       (left.path < right.path ? -1 : left.path > right.path ? 1 : 0),
   );

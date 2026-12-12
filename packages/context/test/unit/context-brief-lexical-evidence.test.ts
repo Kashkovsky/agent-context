@@ -54,6 +54,12 @@ describe('Context Brief lexical patterns', () => {
       contextBriefLexicalPatterns('Rename `workbench.editor.limit` and perEditorGroup handling').slice(0, 2),
     ).toEqual(['workbench.editor.limit', 'pereditorgroup']);
   });
+
+  it('takes a hyphenated or quoted token as written, before joined words', () => {
+    expect(
+      contextBriefLexicalPatterns('Sandbox blocks writes under extension-data and the "strict" flag').slice(0, 2),
+    ).toEqual(['extension-data', 'strict']);
+  });
 });
 
 describe('Context Brief lexical identity words', () => {
@@ -113,6 +119,25 @@ describe('Context Brief lexical hits', () => {
     // The named line covers the most task words, and terms keep their written case, rarest first.
     expect(hits[0]).toMatchObject({line: 94, rank: 0});
     expect(hits[1]).toMatchObject({line: 36, terms: ['editor.limit', 'EditorGroup']});
+  });
+
+  it('puts code before its tests and documentation when the text matches tie', () => {
+    const matches = parseContextBriefLexicalGrepOutput(
+      EffectArray.join(
+        [
+          'docs/sandbox.md\x001\x00extension-data',
+          'src/test/sandbox.test.ts\x001\x00extension-data',
+          'src/sandbox.ts\x001\x00extension-data',
+          '',
+        ],
+        '\n',
+      ),
+    );
+    expect(EffectArray.map(rankContextBriefLexicalHits(matches, ['extension']), hit => hit.path)).toEqual([
+      'src/sandbox.ts',
+      'src/test/sandbox.test.ts',
+      'docs/sandbox.md',
+    ]);
   });
 });
 

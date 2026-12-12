@@ -26,7 +26,12 @@ import type {
   ContextBriefPlanV1,
   ContextBriefSnapshotV1,
 } from '../types.js';
-import {CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP, CONTEXT_BRIEF_GRAPH_READY_SNAPSHOT_MISSING_GAP} from '../types.js';
+import {
+  CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP,
+  CONTEXT_BRIEF_GRAPH_READY_SNAPSHOT_MISSING_GAP,
+  CONTEXT_BRIEF_GRAPH_WEAK_MATCH_GAP,
+  CONTEXT_BRIEF_WEAK_MATCH_SCORE,
+} from '../types.js';
 import {
   contextBriefAnchoredRepositoryGraphResultMatches,
   contextBriefAnchoredRepositoryGraphRequests,
@@ -704,7 +709,15 @@ export function fromRepositoryQuery(result: CodeGraphQueryResult): ContextBriefG
       requestedRepositories: 1,
       states: {[result.freshness]: 1},
     },
-    gaps: result.projectCoverage?.completeness === 'partial' ? ['graph-project-scope-partial'] : [],
+    gaps: [
+      ...(result.projectCoverage?.completeness === 'partial' ? ['graph-project-scope-partial'] : []),
+      ...(result.operation === 'query' &&
+      result.nodes.length > 0 &&
+      result.seedScore !== undefined &&
+      result.seedScore < CONTEXT_BRIEF_WEAK_MATCH_SCORE
+        ? [CONTEXT_BRIEF_GRAPH_WEAK_MATCH_GAP]
+        : []),
+    ],
     resolvedSnapshots: [snapshot],
     trust: TRUST,
     warnings: EffectArray.map(result.warnings, warning => compactText(warning, 240)).slice(0, 16),

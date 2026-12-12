@@ -1206,6 +1206,82 @@ effectIt.layer(citationPlatformLayer)(it => {
         30000,
       );
   });
+
+  describe('literal body search', () => {
+    it.effect(
+      'scores a body that holds a distinctive hyphenated literal above name matches, and ignores a common literal',
+      () =>
+        TestClock.withLive(
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const root = yield* fs.makeTempDirectoryScoped({prefix: 'literal-body-search-'});
+            return yield* Effect.scoped(
+              Effect.gen(function* () {
+                const fixtureServices = yield* Layer.build(dependencies);
+                return yield* Effect.gen(function* () {
+                  const cwd = path.join(root, 'repo');
+                  const home = path.join(root, 'home');
+                  yield* fs.makeDirectory(cwd);
+                  yield* fs.makeDirectory(home);
+                  const git = (args: readonly string[]) => runCommandEffect('git', ['-C', cwd, ...args]);
+                  yield* git(['init', '--quiet']);
+                  yield* fs.writeFileString(
+                    path.join(cwd, 'sandbox.py'),
+                    'def data_directory(home):\n    return home + "/extension-data"\n',
+                  );
+                  // Names that share the task words, with no literal.
+                  yield* fs.writeFileString(
+                    path.join(cwd, 'storage.py'),
+                    'def extension_storage_write_access():\n    return True\n',
+                  );
+                  // A literal in more bodies than the owner limit is not distinctive.
+                  yield* fs.writeFileString(
+                    path.join(cwd, 'common.py'),
+                    EffectArray.join(
+                      Array.from({length: 9}, (_, i) => `def common_${i}():\n    return "shared-value"\n`),
+                      '\n',
+                    ),
+                  );
+                  yield* git(['add', '.']);
+                  yield* git([
+                    '-c',
+                    'user.name=Fixture',
+                    '-c',
+                    'user.email=fixture@example.invalid',
+                    '-c',
+                    'core.hooksPath=/dev/null',
+                    '-c',
+                    'commit.gpgsign=false',
+                    'commit',
+                    '-qm',
+                    'literal fixture',
+                  ]);
+                  const store = yield* CodeGraphStore;
+                  const indexer = Context.get(yield* Layer.build(CodeGraphIndexer.layer), CodeGraphIndexer);
+                  const summary = yield* indexer.index({
+                    cwd,
+                    threadnoteHome: home,
+                    sourceOnly: true,
+                    vectorPolicy: 'off',
+                  });
+                  const layout = codeGraphLayout(path, home, summary.identity.checkoutId, summary.identity.worktreeId);
+                  const search = (query: string) =>
+                    store.searchSymbols(layout.databasePath, summary.snapshot.id, query, 3);
+                  const literal = yield* search('extension storage write access under extension-data');
+                  expect(literal[0]).toMatchObject({name: 'data_directory', path: 'sandbox.py'});
+                  expect(literal[0].score).toBeGreaterThan(literal[1]?.score ?? 0);
+                  const common = yield* search('fix shared-value');
+                  // No name or path shares a query word, so only the literal could bring a common_ symbol in.
+                  expect(EffectArray.some(common, node => EffectString.startsWith('common_')(node.name))).toBe(false);
+                }).pipe(Effect.provideContext(fixtureServices));
+              }),
+            );
+          }),
+        ),
+      30000,
+    );
+  });
 });
 
 plainIt('refuses oversized persisted scalars in native SQL before returning bounded JS rows', () => {

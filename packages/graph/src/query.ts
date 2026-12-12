@@ -1331,28 +1331,20 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
           },
         }
       : {}),
+    ...(impact ? {} : {seedScore: EffectArray.reduce(seeds, 0, (best, seed) => Math.max(best, seed.score))}),
     warnings,
   };
 });
 
 function queryTermsForRanking(query: string): readonly string[] {
-  return [
-    ...new Set(
-      Effect2.pipe(query, __effectPipeInput => {
-        const __effectPipeStage0 = Effect2.pipe(
-          __effectPipeInput,
-          EffectString.replace(/([a-z0-9])([A-Z])/gu, '$1 $2'),
-        );
-        const __effectPipeStage1 = Effect2.pipe(__effectPipeStage0, EffectString.toLocaleLowerCase('en-US'));
-        const __effectPipeStage2 = Effect2.pipe(
-          __effectPipeStage1,
-          EffectString.match(/[\p{L}\p{N}_$.-]{2,}/gu),
-          Effect2.Option.getOrElse(() => null),
-        );
-        return __effectPipeStage2;
-      }) ?? [],
-    ),
-  ].slice(0, 32);
+  const words = Effect2.pipe(
+    query,
+    EffectString.replace(/([a-z0-9])([A-Z])/gu, '$1 $2'),
+    EffectString.toLocaleLowerCase('en-US'),
+    EffectString.match(/[\p{L}\p{N}_$.-]{2,}/gu),
+    Effect2.Option.getOrElse((): readonly string[] => []),
+  );
+  return [...new Set(words)].slice(0, 32);
 }
 
 function rankedSemanticScore(
@@ -1873,6 +1865,7 @@ const inspectReadyGraph = Effect.fn('codeGraph.inspectReadyGraph')(function* (in
       },
       ...(safeSelection.scope ? {scope: safeSelection.scope} : {}),
       ...(safeSelection.searchCoverage ? {searchCoverage: safeSelection.searchCoverage} : {}),
+      ...(safeSelection.seedScore === undefined ? {} : {seedScore: safeSelection.seedScore}),
       ...(source === undefined ? {} : {source}),
       trust: {
         classification: 'untrusted-repository-data',

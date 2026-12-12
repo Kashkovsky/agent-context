@@ -34,7 +34,13 @@ import {
   CONTEXT_BRIEF_GRAPH_BASE_SYMBOLS,
   unavailableContextBriefGraphEvidence,
 } from './graph/evidence.js';
-import {contextBriefLexicalAnchorPaths, fuseContextBriefLexicalGraphCards} from './lexical_fusion.js';
+import {
+  contextBriefLexicalAnchorPaths,
+  contextBriefLiteralOwnerCard,
+  fuseContextBriefLexicalGraphCards,
+  withContextBriefLiteralCallers,
+  withContextBriefWeakMatch,
+} from './lexical_fusion.js';
 import type {
   ContextBriefGraphEvidenceV1,
   ContextBriefLexicalEvidenceV1,
@@ -437,7 +443,19 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
       anchored !== undefined && sameGraphValidationFence(taskGraph, anchored) ? anchored : undefined,
       lexical.hits,
     );
+    // A card that encloses a text match owns the literal; its direct callers are the likely change sites.
+    const owner = contextBriefLiteralOwnerCard(graph, lexical.hits);
+    if (owner !== undefined && (yield* followUpGraphRead)) {
+      const fused = graph;
+      const impact = yield* readGraph({...plan.graph, codeRefs: [owner.ref], detail: 'compact', mode: 'impact'});
+      graph = withContextBriefLiteralCallers(
+        fused,
+        owner,
+        sameGraphValidationFence(fused, impact) ? impact : undefined,
+      );
+    }
   }
+  graph = withContextBriefWeakMatch(graph, plan.mode === 'brief' || plan.mode === 'locate' ? lexical : undefined);
   if (lexical !== undefined) graph = withLexicalEvidence(graph, lexical);
   const logical = assembleContextBriefLogicalResult({
     graph,

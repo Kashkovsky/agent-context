@@ -756,6 +756,11 @@ export interface CodeGraphQueryResult {
   readonly staleReason?: CodeGraphStaleReason;
   readonly nodes: readonly CodeGraphQueryNode[];
   readonly operation: 'explain' | 'impact' | 'neighbors' | 'node' | 'path' | 'query';
+  /**
+   * Search traversals only: the best score of a search match (seed), 0 when nothing matched. Node scores of
+   * traversal neighbors only measure distance from a seed, so they cannot tell a strong search from a weak one.
+   */
+  readonly seedScore?: number;
   readonly searchCoverage?: {
     readonly status: 'found' | 'exhaustive' | 'bounded' | 'timed-out' | 'unresolved';
     readonly limitsReached: readonly ('depth' | 'node-limit' | 'edge-limit' | 'time-budget' | 'output-bytes')[];
