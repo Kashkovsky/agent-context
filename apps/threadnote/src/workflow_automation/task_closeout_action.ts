@@ -30,7 +30,12 @@ import {
   verifyNativeMergedPhaseHead,
 } from './cycle_delivery.js';
 import {runWorkflowAutomation} from './index.js';
-import {isNativeJobWitnessRefusal, nativeJobId, readNativeCloseoutJobProposal} from './native_jobs.js';
+import {
+  currentNativeJobId,
+  isNativeJobWitnessRefusal,
+  nativeJobId,
+  readNativeCloseoutJobProposal,
+} from './native_jobs.js';
 import {nativeCloseoutDeliveredHead} from './closeout_source.js';
 import {
   readNativeTaskPhaseWatchIds,
@@ -69,7 +74,7 @@ const taskJobSummary = (value: unknown): Record<string, unknown> => {
             'The closeout journal advanced after this job started. Retry with resume:true and the same reference; while the same closeout is still in progress, the runtime continues it in a new job on its current revision.',
         }
       : value.code === 'job-source-drift' && typeof value.nextAction === 'string'
-        ? {nextAction: `${value.nextAction} Retry with resume:true and the same reference.`}
+        ? {nextAction: `${value.nextAction} To resume this job, retry with resume:true and the same reference.`}
         : value.code === 'invalid-closeout' && value.status === 'failed'
           ? {
               nextAction:
@@ -532,7 +537,7 @@ export const runNativeTaskFinish = (
         const digest = proposalDigest;
         const prepareRef = yield* Effect.gen(function* () {
           const epoch = yield* readNativeCloseoutJobEpoch(config, request.runId, stored.state.generation, 'prepare');
-          const jobId = nativeJobId(stored.state.bindingId, prepareWork, epoch);
+          const jobId = yield* currentNativeJobId(config, request.runId, stored.state.bindingId, prepareWork, epoch);
           yield* inCheckout(jobRequest('result', jobId), checkout);
           return encodeNativeTaskActionRef({
             version: 1,

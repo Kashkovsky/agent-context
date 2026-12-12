@@ -3589,11 +3589,12 @@ describe('native task actions', () => {
         });
         expect(busy.retryAfterMilliseconds).toBeLessThanOrEqual(60_000);
         expect(busy.message).toContain(`The checkout ${root} has that source at HEAD ${advancedHead}`);
-        // A build that does not run (here a recent start that is not live) is not a busy wait.
+        // A checkout build that does not run (here a recent start that is not live) is not a busy wait; the refusal
+        // names the delivered commit.
         const stalled = yield* refused(finish({}, {}, true));
         expect(stalled).toMatchObject({code: 'job-capability'});
         expect(stalled.retryable).toBeUndefined();
-        expect(stalled.message).toContain('no background index will make it ready');
+        expect(stalled.message).toContain(advancedHead);
         expect(spawned).toHaveLength(1);
         // A HEAD without the delivery is not indexed: the refusal names a separate detached worktree instead.
         yield* f.git(['checkout', '--detach', base]);
@@ -4134,6 +4135,8 @@ describe('native task actions', () => {
           (yield* readNativeWorkflowState(f.config, 'native-run'))!,
         );
         expect(JSON.stringify(owners.unresolved)).not.toContain('watch-source-head-mismatch');
+        // No snapshot has the cited file of the delivered phase head, which HEAD changed. The accepted HEAD has a ready
+        // snapshot of its own cited source, so closeout uses HEAD at once without any detached index of the delivery.
         const closeout = object(
           yield* runNativeTaskAction(f.config, {
             command: 'finish',
@@ -4143,6 +4146,24 @@ describe('native task actions', () => {
           }).pipe(Effect.provideService(CurrentNativeJobAutoLaunch, false)),
         );
         expect(closeout).toMatchObject({status: 'pending', stage: 'prepare'});
+        const closeoutJobId = decodeNativeTaskActionRef(String(closeout.prepareRef))?.jobId;
+        const closeoutInput = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({witness: Schema.Struct({head: Schema.String, anchored: Schema.Literal(true)})}),
+        )(
+          JSON.parse(
+            yield* f.fs.readFileString(
+              f.path.join(
+                f.config.agentContextHome,
+                'workflow-automations',
+                'native-v1',
+                'jobs',
+                'native-run',
+                `${closeoutJobId}.json.input.json`,
+              ),
+            ),
+          ),
+        );
+        expect(closeoutInput.witness.head).toBe(mergedHead);
         const relayed = object(
           yield* runNativeTaskAction(f.config, {
             ...watchRequest,

@@ -172,7 +172,7 @@ const readRetainedInput = Effect.fn('test.readRetainedInput')(function* (
   return {...input, version: 1, witness: {...witness, commitObject, treeObject, files}};
 });
 
-const commit = (repo: string, message: string) =>
+const commit = (repo: string, message: string, ...options: string[]) =>
   Effect.gen(function* () {
     yield* runCommandEffect('git', ['-C', repo, 'add', '--all']);
     yield* runCommandEffect('git', [
@@ -183,11 +183,57 @@ const commit = (repo: string, message: string) =>
       '-c',
       'user.email=native@example.invalid',
       'commit',
+      ...options,
       '-m',
       message,
     ]);
     return Effect2.pipe((yield* runCommandEffect('git', ['-C', repo, 'rev-parse', 'HEAD'])).stdout, EffectString.trim);
   });
+/** A complete closeout proposal for the private closeout fixture, citing its committed source. */
+const closeoutProposal = Effect.fn('test.closeoutProposal')(function* (
+  f: Effect.Success<ReturnType<typeof nativeCloseoutFixture>>,
+) {
+  const validation = object(yield* f.closeout('validation-input'));
+  const phases = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({id: Schema.String, acceptanceCriteria: Schema.Array(Schema.String)}).pipe(withRest)),
+  )(validation.phases);
+  const decisions = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({id: Schema.String, selected: Schema.String}).pipe(withRest)),
+  )(validation.decisions);
+  const proposal = {
+    architecture: {
+      summary: 'The completed reader returns all saved data.',
+      components: ['Reader', 'Store'],
+      contracts: ['Preserve complete results.'],
+      diagram: 'flowchart TD\n Reader --> Store',
+      invariants: ['Complete reads retain all fields.'],
+      unknowns: ['No full load measurement.'],
+      deviations: [],
+      codeRefs: ['source.ts'],
+    },
+    architectureVerification: 'Inspected committed source and complete result.',
+    combinedChecks: [{command: 'private combined check', result: 'passed', evidence: 'Observed complete read.'}],
+    phaseEvidence: EffectArray.map(phases, phase => ({
+      id: phase.id,
+      acceptance: EffectArray.map(phase.acceptanceCriteria, criterion => ({
+        criterion,
+        evidence: 'Observed ' + criterion,
+      })),
+    })),
+    scenarios: [],
+    decisions: EffectArray.map(decisions, item => ({
+      id: item.id,
+      implemented: item.selected,
+      rationale: 'Applied the approved choice with complete evidence: ' + item.id,
+    })),
+  };
+  return proposal;
+});
+/** The receipt file of a job in a run. */
+const receiptPath = (f: Effect.Success<ReturnType<typeof nativeFixture>>, runId: string, jobId: string) =>
+  f.fs
+    .realPath(f.home)
+    .pipe(Effect.map(home => f.path.join(home, 'workflow-automations', 'native-v1', 'jobs', runId, jobId + '.json')));
 const submit = (f: Effect.Success<ReturnType<typeof nativeFixture>>, work: Record<string, unknown>, jobId?: string) =>
   f.call({...f.base('job'), command: 'submit', work, ...(jobId ? {jobId} : {})});
 const readyMetadata = (f: Effect.Success<ReturnType<typeof nativeFixture>>, doc: ReturnType<typeof document>) =>
@@ -663,6 +709,37 @@ describe('native private job lifecycle', () => {
       expect(yield* f.call({...f.base('job'), command: 'result', jobId}).pipe(Effect.result)).toMatchObject({
         failure: {code: 'task-state-lost'},
       });
+    }).pipe(run),
+  );
+
+  effectIt.effect('admits a cited file above the evidence capsule limit from its retained witness blob', () =>
+    Effect.gen(function* () {
+      const f = yield* nativeFixture();
+      // An indexed source file larger than the 256 KiB evidence capsule limit gets no capsule.
+      const large = `export const large = ${JSON.stringify(EffectString.repeat(300 * 1024)('x'))};\n`;
+      yield* f.fs.writeFileString(f.path.join(f.repo, 'large.ts'), large);
+      const head = yield* commit(f.repo, 'large source');
+      yield* (yield* CodeGraphIndexer).index({cwd: f.repo, threadnoteHome: f.home});
+      yield* f.init();
+      const work = {
+        ...f.base('authoring'),
+        command: 'save',
+        document: document({head, files: [{path: 'large.ts', sha256: sha256HexSync(large)}]}, ['large.ts']),
+        ready: false,
+        expectedRevision: null,
+      };
+      const accepted = object(yield* submit(f, work));
+      expect(accepted.status).toBe('accepted');
+      const jobId = requiredString(accepted.jobId);
+      const receipt = yield* receiptPath(f, 'native-run', jobId);
+      const witness = object((yield* readRetainedInput(f, receipt + '.input.json')).witness);
+      const citations = recordArray(witness.citations);
+      expect(citations).toHaveLength(1);
+      expect(citations[0]).toMatchObject({path: 'large.ts', sourceCommit: head, evidenceRetention: 'unavailable'});
+      const retainedFile = object(arrayValue(witness.files)[0]);
+      expect(Buffer.from(requiredString(object(retainedFile.object).bytes), 'base64').toString('utf8')).toBe(large);
+      const completed = object(yield* runNativeJobWorker(f.config, 'native-run', jobId, f.call));
+      expect(completed.status, JSON.stringify(completed)).toBe('completed');
     }).pipe(run),
   );
 
@@ -2012,42 +2089,7 @@ describe('native private job lifecycle', () => {
     () =>
       Effect.gen(function* () {
         const f = yield* nativeCloseoutFixture(false);
-        const validation = object(yield* f.closeout('validation-input'));
-        const phases = yield* Schema.decodeUnknownEffect(
-          Schema.Array(
-            Schema.Struct({id: Schema.String, acceptanceCriteria: Schema.Array(Schema.String)}).pipe(withRest),
-          ),
-        )(validation.phases);
-        const decisions = yield* Schema.decodeUnknownEffect(
-          Schema.Array(Schema.Struct({id: Schema.String, selected: Schema.String}).pipe(withRest)),
-        )(validation.decisions);
-        const proposal = {
-          architecture: {
-            summary: 'The completed reader returns all saved data.',
-            components: ['Reader', 'Store'],
-            contracts: ['Preserve complete results.'],
-            diagram: 'flowchart TD\n Reader --> Store',
-            invariants: ['Complete reads retain all fields.'],
-            unknowns: ['No full load measurement.'],
-            deviations: [],
-            codeRefs: ['source.ts'],
-          },
-          architectureVerification: 'Inspected committed source and complete result.',
-          combinedChecks: [{command: 'private combined check', result: 'passed', evidence: 'Observed complete read.'}],
-          phaseEvidence: EffectArray.map(phases, phase => ({
-            id: phase.id,
-            acceptance: EffectArray.map(phase.acceptanceCriteria, criterion => ({
-              criterion,
-              evidence: 'Observed ' + criterion,
-            })),
-          })),
-          scenarios: [],
-          decisions: EffectArray.map(decisions, item => ({
-            id: item.id,
-            implemented: item.selected,
-            rationale: 'Applied the approved choice with complete evidence: ' + item.id,
-          })),
-        };
+        const proposal = yield* closeoutProposal(f);
         const work = {...f.base('closeout', f.controllerRunId), command: 'prepare', proposal};
         const jobId = requiredString(
           object(yield* f.call({...f.base('job', f.controllerRunId), command: 'submit', work})).jobId,
@@ -2131,6 +2173,39 @@ describe('native private job lifecycle', () => {
         expect(new Set(reserved.closeoutSave?.operationIds).size).toBe(reserved.closeoutSave?.operationIds.length);
       }).pipe(Effect.provideService(CurrentNativeJobAutoLaunch, false), runCloseout),
     // This private fixture executes a failed reservation, full prepare replay, and a separate finish.
+    process.platform === 'win32' ? {timeout: 120_000} : {timeout: 60_000},
+  );
+});
+
+describe('native closeout preparation source drift', () => {
+  effectIt.effect(
+    'admits a new preparation job for the current source when the same proposal is submitted after drift',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* nativeCloseoutFixture(false);
+        const work = {
+          ...f.base('closeout', f.controllerRunId),
+          command: 'prepare',
+          proposal: yield* closeoutProposal(f),
+        };
+        const submitPrepare = () => f.call({...f.base('job', f.controllerRunId), command: 'submit', work});
+        const first = requiredString(object(yield* submitPrepare()).jobId);
+        // The checkout moves on after admission.
+        const moved = yield* commit(f.repo, 'Later work', '--allow-empty');
+        yield* (yield* CodeGraphIndexer).index({cwd: f.repo, threadnoteHome: f.home});
+        const blocked = object(yield* runNativeJobWorker(f.config, f.controllerRunId, first, f.call));
+        expect(blocked).toMatchObject({status: 'blocked-with-progress', code: 'job-source-drift'});
+        // The same proposal again admits the job of the current source instead of the same blocked job, and the same
+        // source finds that job again.
+        const successor = object(yield* submitPrepare());
+        expect(successor.jobId).not.toBe(first);
+        expect(successor.status).toBe('accepted');
+        const second = requiredString(successor.jobId);
+        expect(object(yield* submitPrepare()).jobId).toBe(second);
+        const receipt = yield* receiptPath(f, f.controllerRunId, second);
+        expect(object((yield* readRetainedInput(f, receipt + '.input.json')).witness).head).toBe(moved);
+        expect(object(yield* runNativeJobWorker(f.config, f.controllerRunId, second, f.call)).status).toBe('completed');
+      }).pipe(Effect.provideService(CurrentNativeJobAutoLaunch, false), runCloseout),
     process.platform === 'win32' ? {timeout: 120_000} : {timeout: 60_000},
   );
 });
