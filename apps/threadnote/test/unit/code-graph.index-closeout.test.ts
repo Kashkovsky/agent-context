@@ -17,6 +17,7 @@ const REPOSITORY_ID = Effect2.pipe('b', EffectString.repeat(64));
 const WORKTREE_ID = Effect2.pipe('c', EffectString.repeat(64));
 // More rows than the former closeout limit of 256 pages of 5,000 rows.
 const ROWS = 1_400_000;
+const ACTIVE_ROWS = 100_000;
 
 describe('index closeout storage', () => {
   effectIt.effect(
@@ -45,17 +46,17 @@ describe('index closeout storage', () => {
           expect(closeout.maintenancePages).toBeGreaterThan(256);
           expect(closeout.rowsDeleted).toBeGreaterThanOrEqual(ROWS);
           const drained = yield* Effect.sync(() => inspect(databasePath));
-          expect(drained).toMatchObject({activeRows: ROWS, retiredRows: 0, snapshots: ['cgsn_active']});
-          expect(drained.freelistPages / drained.pageCount).toBeGreaterThan(0.4);
+          expect(drained).toMatchObject({activeRows: ACTIVE_ROWS, retiredRows: 0, snapshots: ['cgsn_active']});
+          expect(drained.freelistPages / drained.pageCount).toBeGreaterThan(0.8);
           const storage = yield* inspectCodeGraphStorage(home, CHECKOUT_ID);
           if (storage.state !== 'available' || storage.pageStorage.state !== 'available')
             return yield* Effect.die('missing storage');
-          expect(storage.pageStorage.reclaimableRatio).toBeGreaterThan(0.4);
+          expect(storage.pageStorage.reclaimableRatio).toBeGreaterThan(0.8);
 
-          // Compaction then brings two builds of equal size down to about one.
+          // Compaction then brings the file down to about the active build.
           yield* compactCodeGraphStorage(home, CHECKOUT_ID, {dryRun: false, force: true});
           expect(yield* Effect.sync(() => inspect(databasePath))).toMatchObject({freelistPages: 0, retiredRows: 0});
-          expect(Number((yield* fs.stat(databasePath)).size)).toBeLessThan(Number(before) * 0.6);
+          expect(Number((yield* fs.stat(databasePath)).size)).toBeLessThan(Number(before) * 0.15);
         }),
       ).pipe(Effect.scoped, provideTestLayer(ApplicationLayer)),
   );
@@ -83,7 +84,7 @@ function seedTwoBuilds(databasePath: string) {
     rows.run(ROWS, 'cgsn_retired');
     database.query("UPDATE snapshots SET state = 'retired' WHERE id = 'cgsn_retired'").run();
     insert.run('cgsn_active', REPOSITORY_ID, WORKTREE_ID, 'commit-2', 'ready');
-    rows.run(ROWS, 'cgsn_active');
+    rows.run(ACTIVE_ROWS, 'cgsn_active');
     database
       .query(
         "INSERT INTO snapshot_extractor_generations (snapshot_id, generation) SELECT 'cgsn_active', CAST(value AS INTEGER) FROM schema_metadata WHERE key = 'minimum_extractor_generation'",

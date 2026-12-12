@@ -2,6 +2,7 @@ import {Cause, Clock, Effect, Option, Path} from 'effect';
 import {codeGraphLayout} from '../layout.js';
 import {compactCodeGraphStorage, type CodeGraphCompactionSummary} from '../storage.js';
 import {CodeGraphStore} from '../store.js';
+import {CODE_GRAPH_CLEANUP_YIELD_MILLISECONDS} from '../store/session.js';
 
 /**
  * Time budget for the routine drain that one index closeout runs before compaction. A retired snapshot of a large
@@ -10,6 +11,9 @@ import {CodeGraphStore} from '../store.js';
  * drains a typical retired snapshot; detached maintenance continues any rest.
  */
 export const CODE_GRAPH_INDEX_CLOSEOUT_MAINTENANCE_BUDGET_MILLISECONDS = 120_000;
+/** Work time between pauses; a pause lets a foreground writer that polls the writer gate take it. */
+const CLOSEOUT_WORK_SLICE_MILLISECONDS = 200;
+const millisecondsNow = Effect.map(Clock.currentTimeNanos, nanos => Number(nanos / 1_000_000n));
 
 export interface CodeGraphIndexStorageCloseout {
   readonly compaction: CodeGraphCompactionSummary['action'] | 'failed';
@@ -39,11 +43,19 @@ export const closeOutCodeGraphIndexStorage = Effect.fn('codeGraph.closeOutIndexS
   let maintenanceRemaining = false;
   let retiredSnapshots = 0;
   let rowsDeleted = 0;
-  const deadline = (yield* Clock.currentTimeMillis) + CODE_GRAPH_INDEX_CLOSEOUT_MAINTENANCE_BUDGET_MILLISECONDS;
+  const started = yield* millisecondsNow;
+  const deadline = started + CODE_GRAPH_INDEX_CLOSEOUT_MAINTENANCE_BUDGET_MILLISECONDS;
+  let sliceStarted = started;
   while (Option.isSome(store)) {
-    if ((yield* Clock.currentTimeMillis) >= deadline) {
+    const now = yield* millisecondsNow;
+    if (now >= deadline) {
       maintenanceRemaining = true;
       break;
+    }
+    // Pages release the writer gate between them; like other detached collectors, pause so foreground work wins.
+    if (now - sliceStarted >= CLOSEOUT_WORK_SLICE_MILLISECONDS) {
+      yield* Effect.sleep(CODE_GRAPH_CLEANUP_YIELD_MILLISECONDS);
+      sliceStarted = yield* millisecondsNow;
     }
     const page = yield* store.value
       .runRoutineMaintenance(layout.databasePath, {
