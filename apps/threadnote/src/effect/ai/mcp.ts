@@ -115,6 +115,9 @@ interface ToolAnnotations {
   readonly title?: string;
 }
 
+/** Tool `_meta` key that tells Claude Code to load the tool schema upfront instead of behind ToolSearch. */
+export const CLAUDE_CODE_ALWAYS_LOAD_META_KEY = 'anthropic/alwaysLoad';
+
 type ToolFields = {
   readonly [key: PropertyKey]: Schema.ConstraintCodec<unknown, unknown, never, never>;
 };
