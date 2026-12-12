@@ -6,7 +6,7 @@ import {fromPromise} from '@threadnote/platform/errors';
 import {hasCodeGraphEmbeddingDemand} from '../vector/demand.js';
 import {CodeGraphEmbeddingWorkerProcess} from '../runtime_ports.js';
 import {codeGraphRepositoriesRoot} from '../layout.js';
-import {Effect, FileSystem, Layer, Option, Path, Predicate, Schema} from 'effect';
+import {Clock, Effect, FileSystem, Layer, Option, Path, Predicate, Schema} from 'effect';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {syncDirectoryBestEffort, syncWritableFile} from '@threadnote/platform/file/durability';
 import {withExclusiveFileLock} from '@threadnote/platform/file/lock';
@@ -512,4 +512,76 @@ export const resumeExistingCodeGraphEmbeddingDemand = Effect.fn('codeGraph.resum
   ).pipe(Effect.orElseSucceed(() => false));
   const pending = yield* probe;
   return pending ? yield* worker.value.wake(threadnoteHome).pipe(Effect.orElseSucceed(() => false)) : false;
+});
+
+type CodeGraphIndexCompletionTarget = Pick<RepositoryIdentity, 'checkoutId'> & {
+  readonly databasePath: string;
+  readonly scopeId?: string;
+};
+
+/** Run the one bounded maintenance unit that every build owes at completion, whether it succeeded or not. */
+export const runCodeGraphIndexCompletionOpportunity = (
+  maintenance: CodeGraphMaintenanceCoordinatorShape,
+  anchorIdentity: RepositoryIdentity,
+  layout: CodeGraphIndexCompletionTarget,
+  threadnoteHome: string,
+) =>
+  runCodeGraphLifecycleOpportunity({
+    maintenance,
+    opportunity: 'index-completion',
+    targets: [
+      {
+        anchorIdentity,
+        ...(layout.scopeId === undefined ? {} : {anchorScopeId: layout.scopeId}),
+        checkoutId: layout.checkoutId,
+        databasePath: layout.databasePath,
+      },
+    ],
+    threadnoteHome,
+  });
+
+/** A successful build drains superseded snapshot rows for at most this long. */
+export const CODE_GRAPH_INDEX_COMPLETION_DRAIN_MILLISECONDS = 30_000;
+/** Pause between drain pages; longer than the 100 ms lock retry, so a waiting writer takes the lock first. */
+export const CODE_GRAPH_INDEX_COMPLETION_DRAIN_GAP_MILLISECONDS = 250;
+const CACHE_CLEANUP = new Set(['file-blob-cache', 'materialized-shard-cache']);
+
+/**
+ * After a successful build, keep running ordinary maintenance pages while they report remaining work, so superseded
+ * snapshots that a deferred build drain left behind do not build up. Each page takes the writer lock without waiting
+ * and pauses between pages. The drain ends when work runs out, a page defers or is skipped, makes no progress, cache
+ * cleanup starts, or the budget ends. The coordinator's automatic tail runs detached, so a short-lived CLI would exit before it drains.
+ */
+export const drainCodeGraphAfterBuild = Effect.fn('codeGraph.drainAfterBuild')(function* (
+  maintenance: CodeGraphMaintenanceCoordinatorShape,
+  layout: CodeGraphIndexCompletionTarget,
+  threadnoteHome: string,
+) {
+  const path = yield* Path.Path;
+  const tick = {
+    automaticTail: false,
+    checkoutId: layout.checkoutId,
+    databasePath: layout.databasePath,
+    joinActive: false,
+    threadnoteHome,
+    writerLockPath: codeGraphDatabaseWriteLockPath(path, threadnoteHome, layout.checkoutId),
+  } as const;
+  const drainUntil = (yield* Clock.currentTimeMillis) + CODE_GRAPH_INDEX_COMPLETION_DRAIN_MILLISECONDS;
+  let pages = 0;
+  while ((yield* Clock.currentTimeMillis) < drainUntil) {
+    if (pages > 0) yield* Effect.sleep(CODE_GRAPH_INDEX_COMPLETION_DRAIN_GAP_MILLISECONDS);
+    const page = yield* maintenance
+      .kickOrdinary(tick)
+      .pipe(Effect.timeoutOption(CODE_GRAPH_LIFECYCLE_OPPORTUNITY_UNIT_MILLISECONDS));
+    pages += 1;
+    if (
+      Option.isNone(page) ||
+      page.value.state !== 'completed' ||
+      !page.value.remaining ||
+      CACHE_CLEANUP.has(page.value.cleanup) ||
+      page.value.rowsDeleted + page.value.expiredLeases + page.value.retiredSnapshots === 0
+    )
+      break;
+  }
+  return pages;
 });

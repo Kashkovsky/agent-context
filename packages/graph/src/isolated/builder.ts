@@ -239,13 +239,20 @@ export function codeGraphProgressFromBuildStatus(
     | 'timings'
   >,
 ): CodeGraphProgress {
+  const progress = codeGraphPhaseProgressFromBuildStatus(status);
+  // The low-space warning stays on every phase so the parent's status and progress keep it.
+  return status.storage ? {...progress, storage: status.storage} : progress;
+}
+
+function codeGraphPhaseProgressFromBuildStatus(
+  status: Parameters<typeof codeGraphProgressFromBuildStatus>[0],
+): CodeGraphProgress {
   const counters = status.counters;
   switch (status.phase) {
     case 'registering':
       return {
         ...(status.registration ? {activity: status.registration.activity} : {}),
         phase: 'registering',
-        ...(status.storage ? {storage: status.storage} : {}),
       };
     case 'waiting':
       return {

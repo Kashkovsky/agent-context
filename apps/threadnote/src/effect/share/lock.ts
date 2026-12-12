@@ -1,7 +1,9 @@
-import {Clock, Effect, FileSystem, Option, Path} from 'effect';
+import {Clock, Context, Deferred, Effect, Fiber, FileSystem, Option, Path, Schema, Semaphore} from 'effect';
+import type {MemoryRecord} from '@threadnote/memory/document';
 import type {ShareRuntime} from '../../types.js';
-import {readExclusiveFileLockOwner, withExclusiveFileLock} from '@threadnote/platform/file/lock';
+import {FileLockLost, readExclusiveFileLockOwner, withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {SystemInfo} from '@threadnote/platform/system';
+import * as EffectString from 'effect/String';
 
 const SHARED_REPOSITORY_LOCK_STALE_MILLISECONDS = 10 * 60 * 1_000;
 const SHARED_REPOSITORY_LOCK_RETRY_MILLISECONDS = 25;
@@ -14,6 +16,19 @@ const SHARED_REPOSITORY_LOCK_OPTIONS = {
 
 interface SharedRepositoryLockOptions {
   readonly waitTimeoutMilliseconds?: number;
+}
+
+interface SharedRepositoryHomeLeaseOptions extends SharedRepositoryLockOptions {
+  /**
+   * The identity of this container, from `readContainerInstanceIdentity`. The team memory server is PID 1 of its
+   * container, so after a crash restart the lease of the killed instance names the PID of the new one. With this
+   * identity, the new instance takes over a lease that the same container left with its own PID at once; without it,
+   * the new instance waits for the stale age (10 minutes) and its start fails before that. A lease that names another
+   * container identity is never taken over early, also when its PID is 1 too. A lease without an identity has only
+   * its PID, which proves nothing across PID namespaces, so the server writer refuses to start on Linux without an
+   * identity (see `readContainerInstanceIdentity`).
+   */
+  readonly instanceIdentity?: string;
 }
 
 export type SharedRepositoryLockState = 'active' | 'available' | 'unhealthy';
@@ -81,3 +96,159 @@ export const observeSharedRepositoryHomeLock = Effect.fn('share.observeRepositor
 function sharedRepositoryLockPath(pathService: Path.Path, agentContextHome: string): string {
   return pathService.join(agentContextHome, 'threadnote', 'shared-repository.lock');
 }
+
+/** Runs an effect while it holds one share's write lock. */
+export type ShareWriteLock = <A, E, R>(criticalSection: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+
+/** A server write that its share refused before the critical section ran; nothing was written. */
+export class ShareWriteRefused extends Schema.TaggedError<ShareWriteRefused, {readonly brand: unique symbol}>()(
+  'ShareWriteRefused',
+  {message: Schema.String},
+) {}
+
+/** The share lock of a server write: like `ShareWriteLock`, but it can refuse the write. */
+export type ShareServerWriteLock = <A, E, R>(
+  criticalSection: Effect.Effect<A, E, R>,
+) => Effect.Effect<A, E | ShareWriteRefused, R>;
+
+/**
+ * The server mode of the shared durable write. The team memory writer owns the data home for its lifetime, so a
+ * write takes only its share lock, commits without a push, and leaves the push to the share pipeline.
+ */
+export interface SharedMemoryServerMode {
+  /** The share lock; it can refuse the write before its critical section runs, for example while the share refreshes. */
+  readonly lock: ShareServerWriteLock;
+  /**
+   * Runs in the share lock once the target memory URI is known, before anything is written; it can refuse a write
+   * to that memory, for example one whose Git version the server store cannot load.
+   */
+  readonly refuseTarget?: (memoryUri: string) => Effect.Effect<void, ShareWriteRefused>;
+  /** Commits the file without a push, makes it durable, and returns the receipt lines. */
+  readonly commit: (
+    worktree: string,
+    relativePath: string,
+    message: string,
+  ) => Effect.Effect<readonly string[], unknown>;
+  /**
+   * The hash that a write without `expectedContentHash` is checked against: the current hash, so a same-content
+   * retry is unchanged and makes no commit, and any other body still replaces the file.
+   */
+  readonly impliedExpectedHash: (
+    expected: string | undefined,
+    existing: MemoryRecord | undefined,
+  ) => string | undefined;
+}
+
+/** The share lock of a server write, or the data-home lock of every other shared write. */
+export function withShareWriteLock<A, E, R>(
+  config: ShareRuntime,
+  shareLock: ShareServerWriteLock | undefined,
+  criticalSection: Effect.Effect<A, E, R>,
+) {
+  return shareLock === undefined ? withSharedRepositoryLock(config, criticalSection) : shareLock(criticalSection);
+}
+
+/**
+ * In-process per-share locks of the team memory writer. They never take the data-home lock: the writer already
+ * holds it as a lifetime lease, and that lock is not reentrant. The critical section is uninterruptible, like the
+ * data-home section, so a deadline or a client abort never splits a commit; only the wait is interruptible.
+ */
+export function makeShareWriteLocks() {
+  const locks = new Map<string, Semaphore.Semaphore>();
+  const lockFor = (share: string) => {
+    const existing = locks.get(share);
+    if (existing) return existing;
+    const created = Semaphore.makeUnsafe(1);
+    locks.set(share, created);
+    return created;
+  };
+  return {
+    forShare:
+      (share: string): ShareWriteLock =>
+      criticalSection =>
+        Semaphore.withPermits(lockFor(share), 1)(Effect.uninterruptible(criticalSection)),
+  };
+}
+
+/**
+ * True while the team memory writer holds the data-home lock for its lifetime. Server reads then skip the shared
+ * sync before read: the writer is the only process that changes the shares, so there is nothing to sync and the
+ * held lock must not show as a deferred sync.
+ */
+export const TeamMemoryServerReads = Context.Reference<boolean>('threadnote/TeamMemoryServerReads', {
+  defaultValue: () => false,
+});
+
+/**
+ * Holds the data-home lock until the scope closes, as an interruptible lease: the lock heartbeat keeps it fresh,
+ * and closing the scope interrupts the holder and releases the lock. Laptop share commands then wait or time out
+ * on this data home. Code that runs under the lease must not take the data-home lock again.
+ */
+export const acquireSharedRepositoryHomeLease = Effect.fn('share.acquireRepositoryHomeLease')(function* (
+  agentContextHome: string,
+  options: SharedRepositoryHomeLeaseOptions = {},
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const pathService = yield* Path.Path;
+  const lockPath = sharedRepositoryLockPath(pathService, agentContextHome);
+  const acquired = yield* Deferred.make<void>();
+  const lost = yield* Deferred.make<never, FileLockLost>();
+  const lockOptions = {
+    ...SHARED_REPOSITORY_LOCK_OPTIONS,
+    ...(options.waitTimeoutMilliseconds === undefined
+      ? {}
+      : {waitTimeoutMilliseconds: options.waitTimeoutMilliseconds}),
+    // The canonical start identity is the same for every observer; it is the same as the other one on Linux, the only
+    // platform with a container identity.
+    ...(options.instanceIdentity === undefined
+      ? {}
+      : {instanceIdentity: options.instanceIdentity, useCanonicalProcessStartIdentity: true}),
+    onLost: () => Deferred.fail(lost, FileLockLost.make({reason: 'lost'})).pipe(Effect.asVoid),
+  };
+  const holder = yield* Effect.forkScoped(
+    withExclusiveFileLock(
+      fs,
+      lockPath,
+      lockOptions,
+      Effect.andThen(Deferred.succeed(acquired, undefined), Effect.never),
+    ),
+  );
+  // A failed acquisition ends the holder first; its failure is the lease failure.
+  yield* Effect.raceFirst(Deferred.await(acquired), Fiber.join(holder));
+  return {
+    /** Fails when the heartbeat finds that another process took the lease; the holder must then stop writing. */
+    lost: Deferred.await(lost),
+  };
+});
+
+/** The kernel files of the container identity: the boot ID of the kernel and the host name of the UTS namespace. */
+export const CONTAINER_BOOT_ID_SOURCE = '/proc/sys/kernel/random/boot_id';
+export const CONTAINER_HOST_NAME_SOURCE = '/proc/sys/kernel/hostname';
+
+/**
+ * The identity of this Linux container: the boot ID of the kernel and the host name of the UTS namespace. A crash
+ * restart of the same container (Docker restart policy, Kubernetes container restart in the same pod) keeps both;
+ * another container or pod has another host name, and another node has another boot ID. It is undefined on other
+ * platforms. On Linux, `missing` names each source that is empty or cannot be read, and then `identity` is undefined:
+ * the lease keeps the stale-age recovery, and the team memory writer does not start, because a lease without an
+ * identity falls back to PID checks, which another container in its own PID namespace can pass. Containers that share
+ * the host name on one node (host network, a fixed host name with more than one replica) must not mount the same data
+ * home at the same time.
+ */
+export const readContainerInstanceIdentity = Effect.fn('share.readContainerInstanceIdentity')(function* () {
+  const system = yield* SystemInfo;
+  if (system.platform !== 'linux') return undefined;
+  const fs = yield* FileSystem.FileSystem;
+  const read = (file: string) =>
+    fs.readFileString(file).pipe(
+      Effect.map(EffectString.trim),
+      Effect.orElseSucceed(() => ''),
+    );
+  const bootId = yield* read(CONTAINER_BOOT_ID_SOURCE);
+  const hostName = yield* read(CONTAINER_HOST_NAME_SOURCE);
+  const missing = [
+    ...(bootId === '' ? [CONTAINER_BOOT_ID_SOURCE] : []),
+    ...(hostName === '' ? [CONTAINER_HOST_NAME_SOURCE] : []),
+  ];
+  return {identity: missing.length === 0 ? `${bootId}/${hostName}` : undefined, missing};
+});

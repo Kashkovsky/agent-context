@@ -46,7 +46,9 @@ export type CodeGraphDirectPersistentCapacityOperation =
   | 'resolve temporary code graph references'
   | 'stage temporary code graph facts'
   | 'stage temporary code graph inventory'
-  | 'stage temporary code graph workspace';
+  | 'stage temporary code graph workspace'
+  /** The storage preflight's floor check before a build starts; never a reservation. */
+  | 'plan code graph build storage';
 
 export const CODE_GRAPH_DIRECT_PERSISTENT_CAPACITY_OPERATIONS = [
   'write code graph embedding demand',

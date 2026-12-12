@@ -8,6 +8,7 @@ export type {
   ResolvedWorkset,
   SeedManifest,
 } from '@threadnote/workspace/config';
+import type {Semaphore} from 'effect';
 import type {MemoryKind, MemoryStatus} from '@threadnote/memory/types';
 export type {MemoryKind, MemoryStatus} from '@threadnote/memory/types';
 import type {McpToolset} from './mcp/toolset.js';
@@ -346,9 +347,16 @@ export interface ShareTeamsFile {
 }
 
 export interface ShareInitOptions {
+  /** Server mode: Git config of the clone, such as transfer speed limits; each entry is `key=value`. */
+  readonly cloneConfig?: readonly string[];
   readonly dryRun?: boolean;
   readonly push?: boolean;
   readonly readOnly?: boolean;
+  /**
+   * Server mode: serializes the local registration of concurrent initializations after their clones (the share
+   * registry update and the ingest, which share files of the data home). It is never held for the clone.
+   */
+  readonly registryLock?: Semaphore.Semaphore;
   readonly setDefault?: boolean;
   readonly team?: string;
 }

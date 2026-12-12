@@ -24,6 +24,18 @@ export function graphSharingFailure(
   return cause === undefined ? GraphSharingError.make({kind, message}) : GraphSharingError.make({cause, kind, message});
 }
 
+export const GRAPH_PUBLISHER_READY_CHANGED_MESSAGE = 'The ready graph changed after source-verified assembly.';
+export const GRAPH_PUBLISHER_PREDECESSOR_CHANGED_MESSAGE =
+  'Publication source, profile, or predecessor changed during verification.';
+
+/** A publisher-cycle guard failure: another writer moved the ready graph, source, or frontier. */
+export class GraphPublisherConcurrentChangeError extends Schema.TaggedError<
+  GraphPublisherConcurrentChangeError,
+  {readonly brand: unique symbol}
+>()('GraphPublisherConcurrentChangeError', {message: Schema.String}) {}
+
+export const isGraphPublisherConcurrentChange = Schema.is(GraphPublisherConcurrentChangeError);
+
 export function graphSharingUnavailable(message: string): GraphSharingError {
   return GraphSharingError.make({kind: 'unavailable', message});
 }

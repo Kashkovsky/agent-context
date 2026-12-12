@@ -1,5 +1,5 @@
 import * as BunHttpServer from '@effect/platform-bun/BunHttpServer';
-import {Effect, FileSystem, Layer, Option, Path, Ref, Schema} from 'effect';
+import {Effect, FileSystem, Layer, Option, Path, PlatformError, Ref, Schema} from 'effect';
 import * as HttpServer from 'effect/http/HttpServer';
 import * as HttpServerRequest from 'effect/http/HttpServerRequest';
 import * as HttpServerResponse from 'effect/http/HttpServerResponse';
@@ -21,9 +21,15 @@ import {
   sha256HexFromDigest,
   type Sha256Digest,
 } from '../digest.js';
-import {graphSharingFailure, GraphSharingError} from '../errors.js';
+import {graphSharingFailure, GraphSharingError, isGraphPublisherConcurrentChange} from '../errors.js';
 import {withCoordinatorStateLock} from '../coordinator_lock.js';
-import {graphSharingCasBlobPath, graphSharingLayout, graphSharingTagPath} from '../layout.js';
+import {
+  graphSharingCasBlobPath,
+  graphSharingFrontierPointerPath,
+  graphSharingLayout,
+  graphSharingTagPath,
+} from '../layout.js';
+import {parseGraphShareFrontierPointer} from '../artifacts.js';
 import {
   GRAPH_SHARE_HTTP_CAS_MAX_BYTES,
   assertGraphShareDiscoveryTag,
@@ -39,7 +45,7 @@ import * as Effect2 from 'effect';
 
 export const GRAPH_SHARE_PUBLISHER_WATCH_INTERVAL = '5 seconds' as const;
 
-export {withCoordinatorStateLock} from '../coordinator_lock.js';
+export {withCoordinatorStateLock, withPublisherCycleLock} from '../coordinator_lock.js';
 
 const STRICT = {errors: 'all', onExcessProperty: 'error'} as const;
 const GraphShareHttpTagBody = Schema.Struct({
@@ -151,7 +157,8 @@ export const recordPublishedFrontier = Effect.fn('codeGraph.sharing.recordPublis
   stateRef?: Ref.Ref<GraphShareCoordinatorStateV1>,
 ) {
   const path = yield* Path.Path;
-  if (published.descriptorDigest === undefined) {
+  const descriptorDigest = published.descriptorDigest;
+  if (descriptorDigest === undefined) {
     return yield* graphSharingFailure('Published frontier is missing an OCI descriptor digest.');
   }
   const branchHash = frontierBranchHash(published.repositoryId, published.branch);
@@ -159,19 +166,44 @@ export const recordPublishedFrontier = Effect.fn('codeGraph.sharing.recordPublis
     envelopeDigest: published.envelopeDigest,
     manifestDigest: published.manifestDigest,
   };
-  yield* writePrivateJsonFile(graphSharingTagPath(path, options.casRoot, `tn-frontier-${branchHash}`), {
-    digest: published.descriptorDigest,
-    envelopeDigest: published.envelopeDigest,
-    schemaVersion: 1,
-  });
   yield* withCoordinatorStateLock(
     options,
     Effect.gen(function* () {
-      const current =
-        stateRef === undefined ? yield* loadGraphShareCoordinatorState(options) : yield* Ref.get(stateRef);
+      // Another publisher cycle can publish after this cycle released the publisher-cycle lock and
+      // before this record runs. Record only the frontier that the CAS pointer names now, so a late
+      // record never moves the tag or the coordinator back to an older frontier.
+      const stored = yield* loadGraphShareCoordinatorState(options);
+      const pointerPath = graphSharingFrontierPointerPath(
+        path,
+        graphSharingLayout(path, options.threadnoteHome, options.casRoot).frontiersRoot,
+        published.repositoryId,
+      );
+      // Read the pointer once. A missing pointer means no frontier yet; an unreadable or invalid
+      // pointer is a failure.
+      const current = yield* readJsonFile(pointerPath).pipe(
+        Effect.flatMap(value =>
+          Effect.try({
+            try: () => parseGraphShareFrontierPointer(value),
+            catch: () => graphSharingFailure('Frontier pointer is invalid.'),
+          }),
+        ),
+        Effect.catchIf(
+          error => error instanceof PlatformError.PlatformError && error.reason._tag === 'NotFound',
+          () => Effect.void,
+        ),
+      );
+      if (current !== undefined && current.manifestDigest !== published.manifestDigest) {
+        if (stateRef !== undefined) yield* Ref.set(stateRef, stored);
+        return;
+      }
+      yield* writePrivateJsonFile(graphSharingTagPath(path, options.casRoot, `tn-frontier-${branchHash}`), {
+        digest: descriptorDigest,
+        envelopeDigest: published.envelopeDigest,
+        schemaVersion: 1,
+      });
       const next = {
-        ...setGraphShareCoordinatorFrontier(current, branchHash, pointer),
-        machine: adoptPublishedFrontier(current.machine, {
+        ...setGraphShareCoordinatorFrontier(stored, branchHash, pointer),
+        machine: adoptPublishedFrontier(stored.machine, {
           generation: published.generation,
           manifestDigest: published.manifestDigest,
           sourceCommit: published.sourceCommit,
@@ -257,23 +289,48 @@ const handleGraphShareHttp = (
     ),
   );
 
+const PUBLISHER_CYCLE_ATTEMPTS = 2;
+
+/**
+ * A colliding writer of the ready graph or frontier fails a publisher cycle's guard. A new cycle reads
+ * the new ready pointer, so log the collision at warn and retry, up to PUBLISHER_CYCLE_ATTEMPTS in all.
+ * Other failures pass through.
+ */
+export const retryPublisherCycleOnCollision = <A, E, R>(cycle: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const attempts = yield* Ref.make(0);
+    return yield* Ref.updateAndGet(attempts, count => count + 1).pipe(
+      Effect.flatMap(attempt =>
+        cycle.pipe(
+          Effect.tapError(error =>
+            isGraphPublisherConcurrentChange(error)
+              ? Effect.logWarning(
+                  `Publisher cycle attempt ${attempt} of ${PUBLISHER_CYCLE_ATTEMPTS} collided with another graph writer: ${error.message}`,
+                )
+              : Effect.void,
+          ),
+        ),
+      ),
+      Effect.retry({times: PUBLISHER_CYCLE_ATTEMPTS - 1, while: isGraphPublisherConcurrentChange}),
+    );
+  });
+
 const watchPublishedFrontier = <E, R>(
   options: GraphShareControlServerOptions<E, R>,
   stateRef: Ref.Ref<GraphShareCoordinatorStateV1>,
   republish: Effect.Effect<GraphSharePublishedFrontier, E, R>,
-) =>
-  Effect.forever(
-    Effect.sleep(GRAPH_SHARE_PUBLISHER_WATCH_INTERVAL).pipe(
-      Effect.andThen(
-        republish.pipe(
-          Effect.flatMap(published =>
-            published.published === false ? Effect.void : recordPublishedFrontier(options, published, stateRef),
-          ),
-          Effect.ignore,
-        ),
-      ),
+) => {
+  const cycle = republish.pipe(
+    Effect.flatMap(published =>
+      published.published === false ? Effect.void : recordPublishedFrontier(options, published, stateRef),
     ),
   );
+  return Effect.forever(
+    Effect.sleep(GRAPH_SHARE_PUBLISHER_WATCH_INTERVAL).pipe(
+      Effect.andThen(retryPublisherCycleOnCollision(cycle).pipe(Effect.ignore)),
+    ),
+  );
+};
 
 function requestUrlPath(url: string): string {
   try {

@@ -7,6 +7,13 @@ Cursor's documented project rule directory is a user-level rule location.
 The Marketplace logo is bundled at `assets/logo.svg`. It keeps the canonical Threadnote mark unchanged and places it
 on the branded dark rounded square so the mint geometry remains legible on both light and dark Marketplace surfaces.
 
+## Team memory skill
+
+The plugin also ships the `threadnote-team-memory` skill. It applies only to agents that use the remote team memory
+server through the `threadnote` MCP Gateway entry, such as Cursor Cloud agents. It tells the agent to pass `project`,
+to pass `share` for a new project, to pass the receipt sequence as `minSequence`, to use the branch or the run ID as
+the handoff topic and `handoffScope`, and to pass `expectedContentHash` when it updates a durable memory.
+
 ## Prerequisites
 
 - Cursor 2.5 or newer

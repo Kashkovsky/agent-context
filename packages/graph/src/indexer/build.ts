@@ -188,6 +188,8 @@ export const buildOwnedCleanSnapshot = Effect.fn('codeGraph.buildOwnedCleanSnaps
   readonly persistentMaterializationTransactionBatchLimit?: 1 | 4;
   readonly preparationGate?: CodeGraphIndexResourceGate;
   readonly preparedSpoolBudgetGate?: CodeGraphPreparedSpoolBudgetGate;
+  /** Runs the storage preflight and drains retired snapshots in its mode before the build writes. */
+  readonly reclaimBeforeWrite: Effect.Effect<void, unknown, FileSystem.FileSystem | Path.Path | SystemInfo>;
   readonly reclaimSnapshots: (cleanupMode: 'deferred' | 'required') => Effect.Effect<void, unknown>;
   readonly requestedOverlay?: {readonly dirty: boolean; readonly fingerprint?: string};
   readonly startedAt: number;
@@ -247,9 +249,10 @@ export const buildOwnedCleanSnapshot = Effect.fn('codeGraph.buildOwnedCleanSnaps
           });
         }
       }
-      // New clean aliases also copy monikers, file-shard links, and workspace rows.
-      // Drain retired payload before either alias publication or materialization.
-      yield* input.reclaimSnapshots('required');
+      // Alias publication and materialization both write; drain retired payload first only when
+      // space is short. Reusing a retired snapshot ID is safe either way: the build claim prunes
+      // that ID's rows, and alias and incremental activation delete any prior row for their ID.
+      yield* input.reclaimBeforeWrite;
       if (!input.force) {
         const workspace =
           input.inventory.workspace ?? (yield* input.languagePacks.discoverWorkspace(input.inventory.files));

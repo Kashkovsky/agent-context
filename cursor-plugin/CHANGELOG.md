@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.0
+
+- Add the `threadnote-team-memory` skill for agents that use the remote team memory server through the `threadnote`
+  MCP Gateway entry.
+
 ## 1.1.0
 
 - Replace the dense always-applied rule with the compact Threadnote skill bootstrap.

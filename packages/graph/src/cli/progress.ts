@@ -16,12 +16,15 @@ interface CodeGraphRepairProgressLine {
 }
 
 export function formatCodeGraphIndexProgressLine(progress: CodeGraphProgress, remainingMilliseconds?: number): string {
+  const line = formatCodeGraphPhaseProgressLine(progress, remainingMilliseconds);
+  return progress.storage === undefined ? line : `${line} · ${codeGraphStorageWarningText(progress.storage)}`;
+}
+
+function formatCodeGraphPhaseProgressLine(progress: CodeGraphProgress, remainingMilliseconds?: number): string {
   const eta = formatEtaSuffix(remainingMilliseconds);
   switch (progress.phase) {
     case 'registering':
-      return progress.storage === undefined
-        ? `Registering${eta}`
-        : `Registering · ${codeGraphStorageWarningText(progress.storage)}${eta}`;
+      return `Registering${eta}`;
     case 'waiting':
       return `${waitingProgressLabel(progress.reason)}${waitingQueueLabel(progress)}${eta}`;
     case 'scanning': {

@@ -277,6 +277,7 @@ const checkSelfContained = Effect.gen(function* () {
       path.join(root, 'dist', 'cursor-plugin', '.cursor-plugin', 'plugin.json'),
       path.join(root, 'dist', 'cursor-plugin', 'assets', 'logo.svg'),
       path.join(root, 'dist', 'cursor-plugin', 'rules', 'threadnote.mdc'),
+      path.join(root, 'dist', 'cursor-plugin', 'skills', 'threadnote-team-memory', 'SKILL.md'),
       path.join(root, 'dist', 'cursor-plugin', 'LICENSE'),
       path.join(root, 'dist', 'manager', 'app.css'),
       path.join(root, 'dist', 'manager', 'app.js'),

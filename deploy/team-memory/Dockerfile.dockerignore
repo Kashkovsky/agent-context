@@ -1,0 +1,5 @@
+**
+!deploy
+!deploy/team-memory
+!deploy/team-memory/git-credential-token-file
+!deploy/team-memory/gitconfig

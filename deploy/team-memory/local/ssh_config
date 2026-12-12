@@ -1,0 +1,9 @@
+# SSH client settings of the replica writer (/etc/ssh/ssh_config.d/replica.conf). The share remotes are on the local
+# git server over SSH, because the image gives the Git token only to https://github.com. The server sets BatchMode,
+# the connect timeout and keepalives itself in each share clone (core.sshCommand).
+Host gitserver
+  User git
+  IdentityFile /var/run/secrets/threadnote/ssh/id_ed25519
+  IdentitiesOnly yes
+  UserKnownHostsFile /var/run/secrets/threadnote/ssh/known_hosts
+  StrictHostKeyChecking yes

@@ -56,6 +56,12 @@ const MCP_PROTOCOLS = [
   McpProtocol.v2025_03_26,
   McpProtocol.v2024_11_05,
 ] as const;
+/** Streamable HTTP offers the stateless revision first, then the 2025 session revisions. */
+const MCP_HTTP_PROTOCOLS = [McpProtocol.v2026_07_28, ...MCP_PROTOCOLS] as const;
+export const MCP_HTTP_PROTOCOL_VERSIONS: readonly string[] = EffectArray.map(
+  MCP_HTTP_PROTOCOLS,
+  protocol => protocol.protocolVersion,
+);
 const MCP_PROGRESS_GENERATION_METADATA_KEY = 'threadnote.io/private/progress-generation';
 const MCP_INVALID_BATCH_METHOD = 'invalid/json-rpc-batch';
 const MCP_HTTP_CANCELLATION_UNSUPPORTED_MESSAGE =
@@ -184,6 +190,8 @@ export type McpHttpRequestContextResolver = (
 
 export interface McpHttpTransportOptions {
   readonly allowedOrigins?: ReadonlyArray<string>;
+  /** Let a DELETE carrying `Mcp-Session-Id` end a 2025 session. */
+  readonly allowSessionTermination?: boolean;
   readonly path: HttpRouter.PathInput;
   readonly resolveRequestContext: McpHttpRequestContextResolver;
 }
@@ -200,6 +208,34 @@ interface RegisteredTool {
 }
 
 type ToolHandlerResult = ToolResult | Effect.Effect<ToolResult, unknown, ApplicationServices> | PromiseLike<ToolResult>;
+
+export type McpToolResult = ToolResult;
+
+/** Wraps every registered tool handler, for example to bound its time or admission. */
+export type McpToolHandlerWrapper = <R>(
+  name: string,
+  handle: Effect.Effect<ToolResult, unknown, R>,
+) => Effect.Effect<ToolResult, unknown, R>;
+
+function wrappedToolHandler(
+  wrapper: McpToolHandlerWrapper | undefined,
+  name: string,
+  evaluate: () => ToolHandlerResult,
+): ToolHandlerResult {
+  if (wrapper === undefined) return evaluate();
+  return wrapper(
+    name,
+    Effect.try({try: evaluate, catch: cause => applicationError('evaluate MCP tool handler', cause)}).pipe(
+      Effect.flatMap(handled =>
+        Effect.isEffect(handled)
+          ? handled
+          : isPromiseLike(handled)
+            ? fromPromise('handle Effect AI MCP request', () => Promise.resolve(handled))
+            : Effect.succeed(handled),
+      ),
+    ),
+  );
+}
 
 /** @internal Adapt the SDK result class without dropping private telemetry metadata. */
 export function mcpCallToolResultWithTelemetryMetadata(result: ToolResult): McpSchema.CallToolResult {
@@ -291,6 +327,8 @@ export class EffectMcpServerRegistry {
   readonly #resourceTemplates: RegisteredResourceTemplate[] = [];
   readonly #tools: RegisteredTool[] = [];
 
+  constructor(protected readonly toolHandlerWrapper?: McpToolHandlerWrapper) {}
+
   registerTool<const Fields extends ToolFields>(
     name: string,
     definition: ToolDefinition<Fields>,
@@ -302,7 +340,8 @@ export class EffectMcpServerRegistry {
     );
     this.#tools.push({
       definition,
-      handle: (args, context) => handle(decodeInput(args), context),
+      handle: (args, context) =>
+        wrappedToolHandler(this.toolHandlerWrapper, name, () => handle(decodeInput(args), context)),
       name,
     });
   }
@@ -312,17 +351,13 @@ export class EffectMcpServerRegistry {
   }
 
   /** Invoke the same validated application handler without starting an MCP transport. */
-  invokeTool(name: string, args: Record<string, unknown>) {
+  invokeTool(name: string, args: Record<string, unknown>, requestContext: McpRequestContext = {transport: 'stdio'}) {
     const registration = Option.getOrUndefined(EffectArray.findFirst(this.#tools, tool => tool.name === name));
     return Effect.gen(function* () {
       if (!registration) return yield* ToolInvocationError.make({message: `Unknown memory operation: ${name}`});
       const services = yield* Effect.context<ApplicationServices>();
       return yield* toolHandlerEffect(
-        () =>
-          registration.handle(args, {
-            progress: DISABLED_MCP_TOOL_PROGRESS,
-            requestContext: {transport: 'stdio'},
-          }),
+        () => registration.handle(args, {progress: DISABLED_MCP_TOOL_PROGRESS, requestContext}),
         services,
       ).pipe(Effect.map(mcpCallToolResultWithTelemetryMetadata));
     });
@@ -499,8 +534,9 @@ export class EffectMcpServerAdapter extends EffectMcpServerRegistry {
     readonly version: string,
     readonly instructions: string,
     readonly productionLogHome?: string,
+    toolHandlerWrapper?: McpToolHandlerWrapper,
   ) {
-    super();
+    super(toolHandlerWrapper);
   }
 
   runStdio(): Effect.Effect<never, never, ApplicationServices> {
@@ -531,9 +567,10 @@ export class EffectMcpServerAdapter extends EffectMcpServerRegistry {
     return McpServer.layerHttp({
       registrations: this.registrationLayer({productionLogHome: this.productionLogHome}),
       allowedOrigins: options.allowedOrigins,
+      allowSessionTermination: options.allowSessionTermination,
       name: this.name,
       path: options.path,
-      protocols: MCP_PROTOCOLS,
+      protocols: MCP_HTTP_PROTOCOLS,
       version: this.version,
     }).pipe(Layer.orDie, Layer.provide(requestContextMiddleware.layer));
   }

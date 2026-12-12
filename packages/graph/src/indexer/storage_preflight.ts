@@ -23,18 +23,21 @@ export const codeGraphStorageVolumeLabel = (filesystem: CodeGraphStorageWarning[
 /**
  * Decide before any reclaim or extraction work whether the build can start and how it reclaims superseded snapshots.
  * Below the floor it refuses with the number and the volume. Below the size of the graph database plus the floor it
- * warns through the first progress line and drains superseded snapshots first, so the build reuses their pages. The whole-build materialization
- * estimate stays advisory; it is not known yet here. With more space, the drain is deferred so the build starts at once.
+ * warns on the build's current progress phase and drains superseded snapshots first, so the build reuses their pages.
+ * The whole-build materialization estimate stays advisory; it is not known yet here. With more space, the drain is
+ * deferred so the build starts at once, and post-build maintenance drains the superseded rows in bounded pages.
  */
 export const planCodeGraphBuildStorage = Effect.fn('codeGraph.planBuildStorage')(function* (
   databasePath: string,
+  /** The build's fresh-capacity probe, so an injected probe decides the floor like every measured write. */
+  observe: (directory: string) => Effect.Effect<number | undefined, unknown>,
   onProgress?: (progress: CodeGraphProgress) => Effect.Effect<void, unknown>,
+  current: CodeGraphProgress = {phase: 'registering'},
 ) {
   const system = yield* SystemInfo;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const available = (directory: string) =>
-    system.availableDiskBytes(directory).pipe(Effect.orElseSucceed(() => undefined));
+  const available = (directory: string) => observe(directory).pipe(Effect.orElseSucceed(() => undefined));
   const fileBytes = (file: string) =>
     fs.stat(file).pipe(
       Effect.map(info => Number(info.size)),
@@ -61,6 +64,6 @@ export const planCodeGraphBuildStorage = Effect.fn('codeGraph.planBuildStorage')
     filesystem: 'durable',
     requiredBytes,
   };
-  if (onProgress) yield* onProgress({phase: 'registering', storage: warning});
+  if (onProgress) yield* onProgress({...current, storage: warning});
   return {reclaimMode: 'required', warning} satisfies CodeGraphBuildStoragePlan;
 });

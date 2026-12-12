@@ -29,8 +29,10 @@ import {graphSharingFailure} from '@threadnote/graph/sharing/errors';
 import {
   parseGraphShareListenAddress,
   recordPublishedFrontier,
+  retryPublisherCycleOnCollision,
   runGraphShareControlServer,
   withCoordinatorStateLock,
+  withPublisherCycleLock,
 } from '@threadnote/graph/sharing/control/server';
 import {
   graphShareEnrollmentPath,
@@ -226,9 +228,15 @@ export const runGraphPublisherBootstrap = Effect.fn('codeGraph.sharing.publisher
   config: RuntimeConfig,
   options: GraphPublisherBootstrapOptions,
 ) {
-  const candidate = yield* bootstrapGraphPublisherCandidate(config, options);
-  const publication = yield* completeGraphPublisherRegistryPublication(config, options);
-  return {...candidate, publication};
+  // Bootstrap exports the ready graph like a cycle does, so it takes the same lock.
+  return yield* withPublisherCycleLock(
+    {threadnoteHome: config.agentContextHome},
+    Effect.gen(function* () {
+      const candidate = yield* bootstrapGraphPublisherCandidate(config, options);
+      const publication = yield* completeGraphPublisherRegistryPublication(config, options);
+      return {...candidate, publication};
+    }),
+  );
 });
 
 const bootstrapGraphPublisherCandidate = Effect.fn('codeGraph.sharing.bootstrapPublisherCandidate')(function* (
@@ -390,7 +398,7 @@ export const runGraphPublisherListen = Effect.fn('codeGraph.sharing.publisherLis
   if (authorization !== undefined) {
     yield* validateGraphControlPolicy({...authorization, casRoot, threadnoteHome: config.agentContextHome});
   }
-  const published = yield* runGraphPublisherServe(config, options);
+  const published = yield* retryPublisherCycleOnCollision(runGraphPublisherServe(config, options));
   const branch = profile.source.branches[0] ?? 'refs/heads/main';
   const descriptorDigest =
     published.descriptorDigest ??

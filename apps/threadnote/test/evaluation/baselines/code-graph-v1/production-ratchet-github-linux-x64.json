@@ -443,8 +443,8 @@
     "cold-lexical-term-rows": {
       "samplesMinimum": 1,
       "unit": "count",
-      "maximum": 1643555,
-      "minimum": 1643555
+      "maximum": 1640784,
+      "minimum": 1640784
     },
     "cold-materialization": {
       "samplesMinimum": 1,
@@ -718,8 +718,8 @@
     "cold-materialized-lexical-term-rows": {
       "samplesMinimum": 1,
       "unit": "count",
-      "maximum": 1643555,
-      "minimum": 1643555
+      "maximum": 1640784,
+      "minimum": 1640784
     },
     "cold-materialized-lookup-key-rows-n1": {
       "samplesMinimum": 1,

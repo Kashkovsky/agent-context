@@ -1,5 +1,6 @@
 import {Array as EffectArray} from 'effect';
-import {Console, Effect, FileSystem, Option, Path} from 'effect';
+import {Console, Context, Effect, FileSystem, Option, Path, Schema} from 'effect';
+import {syncDirectoryBestEffort, syncWritableFile} from '@threadnote/platform/file/durability';
 
 import {CommandExecutor} from '@threadnote/platform/command';
 
@@ -128,18 +129,29 @@ const hasWorktreeOrTrackedPath = Effect.fn('share.hasWorktreeOrTrackedPath')(fun
   return result.exitCode === 0 && Effect2.pipe(result.stdout, EffectString.trim).length > 0;
 });
 
+/**
+ * Git config of server-mode share commands: Git fsyncs its objects, references and index before a command returns,
+ * so a write receipt never depends on the image Git configuration.
+ */
+export const SHARE_GIT_FSYNC_CONFIG = ['-c', 'core.fsync=all', '-c', 'core.fsyncMethod=fsync'] as const;
+
 export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(function* (
   worktree: string,
   relativePath: string | readonly string[],
   commitMessage: string,
   options: {
     readonly dryRun?: boolean;
+    /** Server mode: the environment of every Git call, for example with the C locale. */
+    readonly env?: NodeJS.ProcessEnv;
+    /** Server mode: fsync the Git objects and references of the stage and the commit. */
+    readonly fsync?: boolean;
     readonly ignoreMissingRemovePaths?: boolean;
     readonly push?: boolean;
     readonly verb?: 'add' | 'rm';
   } = {},
 ) {
   const dryRun = options.dryRun === true;
+  const gitConfig: readonly string[] = options.fsync === true ? SHARE_GIT_FSYNC_CONFIG : [];
   const push = options.push !== false;
   const verb = options.verb ?? 'add';
   const git = yield* requiredExecutable('git');
@@ -148,6 +160,7 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
   const stageArgs =
     verb === 'rm'
       ? [
+          ...gitConfig,
           '-C',
           worktree,
           'rm',
@@ -155,8 +168,9 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
           '--',
           ...paths,
         ]
-      : ['-C', worktree, 'add', '--', ...paths];
-  const stageResult = yield* runGitCommand(dryRun, git, stageArgs, `git ${verb} failed`);
+      : [...gitConfig, '-C', worktree, 'add', '--', ...paths];
+  const commandOptions = options.env === undefined ? {} : {env: options.env};
+  const stageResult = yield* runGitCommand(dryRun, git, stageArgs, `git ${verb} failed`, commandOptions);
   if (stageResult) {
     messages.push(`git ${verb}: ${Effect2.pipe(stageResult.stdout, EffectString.trim) || 'ok'}`);
   }
@@ -170,7 +184,7 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
     const staged = yield* runCommand(
       git,
       ['-C', worktree, 'diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD', '--', ...paths],
-      {allowFailure: true},
+      {allowFailure: true, ...commandOptions},
     );
     if (staged.exitCode !== 0) {
       return yield* ShareOperationError.make({
@@ -183,8 +197,8 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
     } else {
       const commitResult = yield* runCommand(
         git,
-        ['-C', worktree, 'commit', '-m', commitMessage, '--only', '--', ...commitPaths],
-        {allowFailure: true},
+        [...gitConfig, '-C', worktree, 'commit', '-m', commitMessage, '--only', '--', ...commitPaths],
+        {allowFailure: true, ...commandOptions},
       );
       if (commitResult.exitCode !== 0) {
         const detail =
@@ -211,6 +225,7 @@ export const publishShareGitChange = Effect.fn('share.publishShareGitChange')(fu
     git,
     ['-C', worktree, 'push', DEFAULT_GIT_REMOTE_NAME],
     'git push failed',
+    commandOptions,
   );
   if (pushResult) {
     messages.push(
@@ -457,6 +472,27 @@ export const publishShareGitChangeVerified = Effect.fn('share.publishShareGitCha
   return {...receipt, remoteCommit: published.remoteCommit, verified: true} satisfies ShareGitPublicationReceipt;
 });
 
+/** True for the failure of a shared write that refused to replace a worktree file that differs from the store. */
+export const isSharedWorktreeDiverged = (error: unknown) =>
+  Schema.is(ShareOperationError)(error) && error.reason === 'worktree-diverged';
+
+/**
+ * True in the team memory writer: a shared worktree file is fsynced before its rename, and its directory after, so
+ * the file that Git commits after a crash is never empty or torn. Laptop writes keep the default.
+ */
+export const ShareWorktreeFileFsync = Context.Reference<boolean>('threadnote/ShareWorktreeFileFsync', {
+  defaultValue: () => false,
+});
+
+/**
+ * True in the team memory writer: the write readiness check refuses a missing worktree file that HEAD tracks, as a
+ * worktree that diverged from Git. Laptop writes keep the default and recreate the file.
+ */
+export const ShareWorktreeRefuseMissingTracked = Context.Reference<boolean>(
+  'threadnote/ShareWorktreeRefuseMissingTracked',
+  {defaultValue: () => false},
+);
+
 export const writeSharedWorktreeFile = Effect.fn('share.writeSharedWorktreeFile')(function* (
   worktree: string,
   relativePath: string,
@@ -502,10 +538,13 @@ export const writeSharedWorktreeFile = Effect.fn('share.writeSharedWorktreeFile'
     });
   }
   const temporaryPath = `${targetPath}.${system.processId}.tmp`;
+  const fsync = yield* ShareWorktreeFileFsync;
   yield* fs.writeFileString(temporaryPath, content, {mode: 0o600});
-  yield* fs
-    .rename(temporaryPath, targetPath)
-    .pipe(Effect.ensuring(fs.remove(temporaryPath, {force: true}).pipe(Effect.ignore)));
+  yield* (fsync ? syncWritableFile(fs, temporaryPath) : Effect.void).pipe(
+    Effect.andThen(fs.rename(temporaryPath, targetPath)),
+    Effect.ensuring(fs.remove(temporaryPath, {force: true}).pipe(Effect.ignore)),
+  );
+  if (fsync) yield* syncDirectoryBestEffort(fs, path.dirname(targetPath));
   return targetPath;
 });
 
@@ -567,9 +606,20 @@ export function assertSharedWorktreeFileReady(
     }
     const targetPath = yield* pathJoin(worktree, ...Effect2.pipe(safeRelativePath, EffectString.split('/')));
     if (!(yield* fs.exists(targetPath))) {
+      if (yield* ShareWorktreeRefuseMissingTracked) {
+        const head = yield* runCommand(git, ['-C', worktree, 'cat-file', '-e', `HEAD:${safeRelativePath}`], {
+          allowFailure: true,
+        });
+        if (head.exitCode === 0)
+          return yield* ShareOperationError.make({
+            message: `Refusing to recreate shared worktree file ${safeRelativePath}: Git tracks it, but the worktree file is missing.`,
+            reason: 'worktree-diverged',
+          });
+      }
       if (options.allowCleanTrackedReplacement !== true || (!tracked && !dirty)) return;
       return yield* ShareOperationError.make({
         message: `Refusing to overwrite changed shared worktree file: ${safeRelativePath}. Sync or resolve the worktree conflict first.`,
+        reason: 'worktree-diverged',
       });
     }
     if (Option.isSome(yield* fs.readLink(targetPath).pipe(Effect.option))) {
@@ -601,6 +651,7 @@ export function assertSharedWorktreeFileReady(
       }
       return yield* ShareOperationError.make({
         message: `Refusing to overwrite changed shared worktree file: ${safeRelativePath}. Sync or resolve the worktree conflict first.`,
+        reason: 'worktree-diverged',
       });
     }
     if (expectedContent !== undefined && contentEquivalent(currentContent, expectedContent)) return;
@@ -609,6 +660,7 @@ export function assertSharedWorktreeFileReady(
     }
     return yield* ShareOperationError.make({
       message: `Refusing to overwrite changed shared worktree file: ${safeRelativePath}. Sync or resolve the worktree conflict first.`,
+      reason: 'worktree-diverged',
     });
   });
 }
@@ -618,12 +670,13 @@ const runGitCommand = Effect.fn('share.runGitCommand')(function* (
   git: string,
   args: readonly string[],
   failureLabel: string,
+  options: {readonly env?: NodeJS.ProcessEnv} = {},
 ) {
   if (dryRun) {
     yield* Console.log(`Would run: ${formatShellCommand(git, args)}`);
     return undefined;
   }
-  const result = yield* runCommand(git, args, {allowFailure: true});
+  const result = yield* runCommand(git, args, {allowFailure: true, ...options});
   if (result.exitCode !== 0) {
     return yield* ShareOperationError.make({
       message: `${failureLabel}: ${Effect2.pipe(result.stderr, EffectString.trim) || Effect2.pipe(result.stdout, EffectString.trim) || 'unknown error'}`,

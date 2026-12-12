@@ -799,7 +799,7 @@ export const assembleNativeInference = Effect.fn('assembleNativeInference')(func
   });
 });
 
-const GNU_PINS = {
+export const GNU_PINS = {
   x64: {
     image: 'quay.io/pypa/manylinux2014_x86_64@sha256:62eeff30ef134a85ec0f97109e008a319b0315ca5e8a6d754ee771556c02622a',
     rust: 'x86_64-unknown-linux-gnu',

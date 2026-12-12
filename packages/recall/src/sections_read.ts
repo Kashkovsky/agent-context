@@ -61,6 +61,7 @@ const signals = Schema.Struct({
 });
 const hitSchema = Schema.Struct({
   blendScore: optional(finite),
+  callerContentHash: optional(Schema.String),
   category: Schema.Literals(['memories', 'resources', 'skills']),
   contextType: Schema.String,
   equivalentUris: optional(strings),

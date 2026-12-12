@@ -108,3 +108,19 @@ export function mcpToolCapabilities(toolset: McpToolset): McpToolCapabilities {
 export function isCursorCloudPersonalToolset(toolset: McpToolset): boolean {
   return toolset === 'cursor-cloud-personal' || toolset === 'cursor-cloud' || toolset === 'cursor-cloud-git-beta';
 }
+
+/** The team memory HTTP server exposes these memory tools and no other. */
+export const TEAM_MEMORY_TOOL_NAMES = [
+  'recall_context',
+  'read_context',
+  'list_context',
+  'remember_context',
+  'memory_write_status',
+] as const;
+
+/**
+ * The minimum agent contract line of the team memory tool descriptions (R-AGENT-GUIDANCE). Each rule has a stable
+ * marker in brackets, so a client or a test can find it. `shareInput` names the share input.
+ */
+export const teamMemoryContractText = (shareInput: string) =>
+  `Contract: [recall-at-start] call recall_context at the start of a task; [handoff-at-end] write a handoff with remember_context at the end; [pass-project] pass project on each call; [share-for-new-project] pass ${shareInput} for a new project.`;

@@ -3,7 +3,7 @@ import {launchOwnedHandoffSave, inspectHandoffSaveOperation} from '../../memory/
 import type {McpToolCallContext} from '../../effect/ai/mcp.js';
 import {Array as EffectArray} from 'effect';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
-import {Cause, DateTime, Effect, Schema} from 'effect';
+import {Cause, DateTime, Effect, Predicate, Schema} from 'effect';
 import {EffectMcpServerRegistry, EffectMcpServerAdapter, McpInput} from '../../effect/ai/mcp.js';
 import {enrichMemoryMetadataWithConfiguredLocalAi} from '../../effect/ai/enrichment.js';
 import {isInSharedNamespace, sharedTeamNameForUri} from '../../share/index.js';
@@ -52,10 +52,50 @@ import {
   withStaleVersionNotice,
 } from './common.js';
 import {readMemoryRecordsByUri, writeCursorCloudSharedMemory, writeDurableMemory} from './memory.js';
-import {resolveMemoryScope, type MemoryScopeSource} from './cursor_cloud_memory.js';
+import {
+  memoryScopeForwardsWrites,
+  memoryScopeServerReads,
+  memoryScopeWriter,
+  resolveMemoryScope,
+  type MemoryScopeSource,
+} from './cursor_cloud_memory.js';
+import {teamMemoryWriterUnavailableResult} from '../../team_memory_server/forward.js';
+import type {TeamMemoryWriter} from '../../team_memory_server/write_pipeline.js';
+import {teamMemorySourceAgentClient} from '../../team_memory_server/config.js';
+import {readScopedServerHandoff} from '../../team_memory_server/handoffs.js';
+import type {SharedMemoryServerMode} from '../../effect/share/lock.js';
 import * as EffectString from 'effect/String';
 import * as Effect2 from 'effect';
 import {Option as EffectOption} from 'effect';
+
+export function registerMemoryWriteStatusTool(
+  server: EffectMcpServerRegistry,
+  config: RuntimeConfig,
+  writer?: TeamMemoryWriter,
+  /** A reader: the reader routes the call to the writer, so the tool here only refuses it. */
+  forwardsWrites = false,
+): void {
+  server.registerTool(
+    'memory_write_status',
+    {
+      nativeFree: true,
+      annotations: {readOnlyHint: false},
+      description: `${writer || forwardsWrites ? 'Write status: pending, pushed, conflict, stuck, settled (finished, record compacted) or stored (server handoff); or owned handoff status. ' : 'Owned handoff status. '}Resubmit only when state=failed and retrySafe=true; never for pending/unknown.`,
+      inputSchema: {
+        operationId: Schema.String,
+        cancel: McpInput.boolean('Cancel before authorization'),
+      },
+    },
+    ({operationId, cancel}) =>
+      forwardsWrites
+        ? Effect.succeed(teamMemoryWriterUnavailableResult())
+        : writer
+          ? Effect.filterOrElse(writer.writeStatus(operationId), Predicate.isNotUndefined, () =>
+              inspectHandoffSaveOperation(config, operationId, cancel),
+            )
+          : inspectHandoffSaveOperation(config, operationId, cancel),
+  );
+}
 
 export function registerStoreTool(
   server: EffectMcpServerRegistry,
@@ -64,22 +104,12 @@ export function registerStoreTool(
   description: string,
   scopeSource?: MemoryScopeSource,
 ): void {
-  if (name === 'remember_context' && scopeSource === undefined)
-    server.registerTool(
-      'memory_write_status',
-      {
-        nativeFree: true,
-        annotations: {readOnlyHint: false},
-        description:
-          'Owned handoff status. Resubmit only when state=failed and retrySafe=true; never for pending/unknown.',
-        inputSchema: {
-          operationId: Schema.String,
-          cancel: McpInput.boolean('Cancel before authorization'),
-        },
-      },
-      ({operationId, cancel}) => inspectHandoffSaveOperation(config, operationId, cancel),
-    );
+  if (name === 'remember_context' && scopeSource === undefined) registerMemoryWriteStatusTool(server, config);
   const profileLabel = scopeSource?.label ?? 'Personal Cursor Cloud';
+  const writer = memoryScopeWriter(scopeSource);
+  // A reader has the writer tool schema; its writes go to the writer and never reach this handler.
+  const serverWrites = memoryScopeServerReads(scopeSource) !== undefined;
+  const forwardsWrites = memoryScopeForwardsWrites(scopeSource);
   const handoffDescription =
     name === 'remember_context'
       ? ' Handoff: task; decisions/invariants; verification; blockers/risks; next_step. CodeRefs enable compact resume. Skip Knowledge Delta review.'
@@ -91,20 +121,25 @@ export function registerStoreTool(
       description: `${description}${handoffDescription} Never store secrets, credentials, customer data, or raw logs.`,
       inputSchema: {
         callerCwd: McpInput.string('Absolute cwd'),
-        codeRefs: McpInput.stringOrStrings(
-          `Graph-indexed repository-relative path/cgs_/cgr_; max ${MAX_MEMORY_CODE_CITATIONS}`,
-          {maximumItems: MAX_MEMORY_CODE_CITATIONS},
-        ),
+        codeRefs: McpInput.stringOrStrings(`Graph-indexed repo path/cgs_/cgr_; max ${MAX_MEMORY_CODE_CITATIONS}`, {
+          maximumItems: MAX_MEMORY_CODE_CITATIONS,
+        }),
         citationPolicy: McpInput.literals(
           ['require-current', 'defer'],
           'defer: nonempty codeRefs; status=active (default)',
         ),
         clearKeywords: McpInput.boolean('handoff/smoke allowed'),
+        expectedContentHash: McpInput.string('hash from read/recall, or absent'),
         kind: McpInput.literals(['durable', 'handoff', 'incident', 'preference', 'smoke']),
-        keywords: McpInput.stringOrStrings('Explicit search keywords; no smoke', {
+        keywords: McpInput.stringOrStrings('Keywords; no smoke', {
           maximumItems: 32,
         }),
-        project: McpInput.string('Namespace; handoff default: repo name from callerCwd'),
+        // The server does not read the caller's checkout, so it infers no project from callerCwd.
+        project: McpInput.string(
+          serverWrites
+            ? 'Namespace; a handoff without it has no project'
+            : 'Namespace; handoff default: repo name from callerCwd',
+        ),
         references: McpInput.stringOrStrings('Memory URI(s)'),
         relations: Schema.optionalKey(
           Schema.Array(
@@ -112,18 +147,17 @@ export function registerStoreTool(
               type: Schema.Literals(MEMORY_RELATION_TYPES),
               uri: Schema.String,
             }),
-          )
-            .check(Schema.isMaxLength(MAX_MEMORY_RELATIONS))
-            .annotate({
-              description: `Typed links; max ${MAX_MEMORY_RELATIONS}`,
-            }),
+          ).check(Schema.isMaxLength(MAX_MEMORY_RELATIONS)),
         ),
-        replaceUri: McpInput.string('Replaced memory URI'),
+        replaceUri: McpInput.string('Replaced URI'),
         regenerateKeywords: McpInput.boolean('no handoff/smoke'),
         text: McpInput.string(),
         sourceAgentClient: McpInput.string(),
         status: McpInput.literals(['active', 'archived', 'expired', 'superseded']),
-        ...(scopeSource ? {team: McpInput.string(`Target ${profileLabel} share for durable memory`)} : {}),
+        ...(serverWrites ? {share: McpInput.string('Target share for durable memory')} : {}),
+        ...(scopeSource && !serverWrites
+          ? {team: McpInput.string(`Target ${profileLabel} share for durable memory`)}
+          : {}),
         topic: McpInput.string(),
       },
     },
@@ -133,6 +167,7 @@ export function registerStoreTool(
         citationPolicy,
         clearKeywords,
         codeRefs,
+        expectedContentHash,
         keywords,
         kind,
         project,
@@ -140,6 +175,7 @@ export function registerStoreTool(
         regenerateKeywords,
         relations,
         replaceUri,
+        share,
         sourceAgentClient,
         status,
         team,
@@ -148,6 +184,7 @@ export function registerStoreTool(
       },
       context: McpToolCallContext,
     ) {
+      if (forwardsWrites) return teamMemoryWriterUnavailableResult();
       // Accept the same compact memories/ pointers that recall returns and read_context resolves.
       const checkedReplaceUri = optionalReplaceUri(replaceUri, name, config.user);
       if (!checkedReplaceUri.ok) {
@@ -174,6 +211,7 @@ export function registerStoreTool(
       if (
         scopeSource === undefined &&
         context.requestContext.liveTransport &&
+        expectedContentHash === undefined &&
         compiledHandoffSaveIdentity() &&
         eligibleOwnedHandoff(ownedArgs, config.user)
       )
@@ -190,7 +228,18 @@ export function registerStoreTool(
       const memoryKind = kind ?? 'durable';
       let selectedShare: CursorCloudShareScope | undefined;
       const requestedTeam = typeof team === 'string' ? team : undefined;
-      if (memoryScope) {
+      if (memoryScope && writer && memoryKind === 'durable') {
+        const routed = yield* writer.route({
+          allowedShares: cursorCloudScopeTeams(memoryScope),
+          project: normalizeOptionalMetadata(project),
+          replaceShare: checkedReplaceUri.value
+            ? (cursorCloudShareForUri(memoryScope, checkedReplaceUri.value)?.team ?? null)
+            : undefined,
+          requestedShare: typeof share === 'string' ? share : undefined,
+        });
+        if (routed._tag === 'rejected') return routed.result;
+        selectedShare = cursorCloudShareForTeam(memoryScope, routed.share);
+      } else if (memoryScope) {
         const selection = yield* Effect.try({
           try: () => ({
             teamShare: Effect2.pipe(requestedTeam, effectOptionalString =>
@@ -260,12 +309,22 @@ export function registerStoreTool(
           return argumentError(`${name} local handoff replaceUri must stay within ${handoffRoot}.`);
         }
       }
+      // callerCwd is a path on the client. The team memory server never probes it on its own file system: it infers
+      // no project and no workspace scope from it, and it cannot capture code references.
+      const localCallerCwd = serverWrites ? undefined : callerCwd;
+      if (serverWrites && stringList(codeRefs).length > 0)
+        return argumentError(
+          `${name} codeRefs are not supported by the team memory server: it cannot read the caller's checkout.`,
+        );
       const metadata: MemoryMetadata = {
         kind: memoryKind,
-        project: yield* resolveMemoryProject({callerCwd, kind: memoryKind, project}),
+        project: yield* resolveMemoryProject({callerCwd: localCallerCwd, kind: memoryKind, project}),
         references: checkedReferences.value,
         schemaVersion: MEMORY_SCHEMA_VERSION,
-        sourceAgentClient: sourceAgentClient ?? 'mcp',
+        // Phase 1 server writes mark the client name as unverified (R-PHASE1-IDENTITY).
+        sourceAgentClient: writer
+          ? teamMemorySourceAgentClient(context.requestContext.identity, sourceAgentClient)
+          : (sourceAgentClient ?? 'mcp'),
         status: status ?? 'active',
         timestamp: DateTime.formatIso(yield* DateTime.now),
         topic: normalizeOptionalMetadata(topic),
@@ -285,7 +344,17 @@ export function registerStoreTool(
           memoryScope === undefined && checkedReplaceUri.value
             ? yield* resolveLocalMemoryReplacementTarget(config, checkedReplaceUri.value, {prepare: true})
             : undefined;
-        const replaceUri = replacement?.canonicalUri ?? checkedReplaceUri.value;
+        // On the server, a handoff written with status archived replaces the active handoff of its project and topic.
+        const archivedServerHandoff =
+          writer &&
+          memoryKind === 'handoff' &&
+          metadata.status === 'archived' &&
+          checkedReplaceUri.value === undefined &&
+          metadata.project !== undefined &&
+          metadata.topic !== undefined
+            ? yield* readScopedServerHandoff(config, metadata.project, metadata.topic)
+            : undefined;
+        const replaceUri = replacement?.canonicalUri ?? checkedReplaceUri.value ?? archivedServerHandoff;
         const sharedTarget =
           (memoryScope !== undefined && memoryKind === 'durable') ||
           (replaceUri !== undefined && isInSharedNamespace(config, replaceUri));
@@ -321,8 +390,8 @@ export function registerStoreTool(
           return argumentError(`${name} deferred code anchors are private-local and cannot write shared memory.`);
         }
         const codeCitations = captured.ok ? captured.citations : ([] as const);
-        const workspaceComponent = callerCwd
-          ? yield* resolveWorkspaceComponentContext({cwd: callerCwd, includeProcessCwd: false})
+        const workspaceComponent = localCallerCwd
+          ? yield* resolveWorkspaceComponentContext({cwd: localCallerCwd, includeProcessCwd: false})
           : undefined;
         const replaced = replacement?.record;
         const [remoteReplaced] =
@@ -344,6 +413,7 @@ export function registerStoreTool(
           sourceUri: replaceUri,
         });
         const requestedKeywords = stringList(keywords);
+        const keywordArguments = requestedKeywords.length > 0 || clearKeywords === true || regenerateKeywords === true;
         const keywordPlanOutcome = tryResolveMemoryKeywordPlan({
           keywords: requestedKeywords.length > 0 ? requestedKeywords : undefined,
           clearKeywords,
@@ -377,12 +447,25 @@ export function registerStoreTool(
               `Refusing shared memory write: ${memoryCodeCitationSharingBlockerMessage(citationBlocker)}.`,
             );
           }
-          const result = yield* writeCursorCloudSharedMemory(config, selectedShare!, {
-            bodyText: checkedText.value,
-            expectedSourceContent: authoredRelations.targets,
-            metadata: scopedMetadata,
-            replaceUri,
-          });
+          const writeShared = (server?: SharedMemoryServerMode) =>
+            writeCursorCloudSharedMemory(
+              config,
+              selectedShare!,
+              {
+                bodyText: checkedText.value,
+                // The server writer updates the index after the journal append; see `TeamMemoryWriter.readConsistency`.
+                deferRecallIndexRefresh: writer !== undefined,
+                expectedContentHash,
+                expectedSourceContent: authoredRelations.targets,
+                keywordArguments,
+                metadata: scopedMetadata,
+                replaceUri,
+              },
+              server,
+            );
+          const result = writer
+            ? yield* writer.writeDurable(selectedShare!.team, expectedContentHash, writeShared, replaceUri)
+            : yield* writeShared();
           return withClearedKeywordReceipt(
             withClearedMemoryRelationReceipt(
               withClearedCodeCitationReceipt(
@@ -415,12 +498,21 @@ export function registerStoreTool(
               );
         const result = yield* writeDurableMemory(config, {
           bodyText: checkedText.value,
+          deferRecallIndexRefresh: writer !== undefined,
           deferredCodeAnchor,
+          expectedContentHash,
+          keywordArguments,
           expectedReplaceContent: replacement?.record?.content,
           expectedReplaceMemoryId: replacement?.memoryId,
           expectedSourceContent: authoredRelations.targets,
           metadata: enrichedMetadata,
           replaceUri,
+          serverHandoff: writer !== undefined && memoryKind === 'handoff',
+          // A server handoff gets a journal sequence in the URI locks and stays on the writer volume; it is never
+          // committed to Git.
+          ...(writer && memoryKind === 'handoff'
+            ? {inUriLocks: (stored: CallToolResult) => writer.journalHandoff(stored, replaceUri)}
+            : {}),
         });
         const projectedResult =
           memoryScope && memoryKind === 'handoff'
@@ -428,12 +520,19 @@ export function registerStoreTool(
                 ...result,
                 _meta: {
                   ...result._meta,
-                  'threadnote.io/persistence': {
-                    durability: 'cloud-workspace-local',
-                    note: 'This handoff may not survive a new Cursor Cloud session.',
-                    type: 'threadnote-cloud-persistence',
-                    version: 1,
-                  },
+                  'threadnote.io/persistence': writer
+                    ? {
+                        durability: 'team-memory-server-volume',
+                        note: 'This handoff is stored on the team memory server only.',
+                        type: 'threadnote-cloud-persistence',
+                        version: 1,
+                      }
+                    : {
+                        durability: 'cloud-workspace-local',
+                        note: 'This handoff may not survive a new Cursor Cloud session.',
+                        type: 'threadnote-cloud-persistence',
+                        version: 1,
+                      },
                 },
               }
             : result;

@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "threadnote",
+      "credentials": [{"accessKey": "replica-access-key", "secretKey": "replica-secret-key"}],
+      "actions": [
+        "Read:threadnote-team-memory",
+        "Write:threadnote-team-memory",
+        "List:threadnote-team-memory",
+        "Tagging:threadnote-team-memory"
+      ]
+    }
+  ]
+}

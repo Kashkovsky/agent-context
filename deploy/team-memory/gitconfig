@@ -1,0 +1,14 @@
+# Global Git configuration of the team memory server image (/etc/gitconfig).
+#
+# Server commits use the GitHub App bot as author and committer. The image build replaces <APP_SLUG> and <APP_ID>
+# from the THREADNOTE_GIT_APP_SLUG and THREADNOTE_GIT_APP_ID build arguments and fails when one is not set
+# (GET https://api.github.com/users/<slug>%5Bbot%5D returns the bot user ID). Laptop publishes do not use this file,
+# so they keep the real author of the person. The server writes the per-clone transport settings itself.
+[user]
+	name = <APP_SLUG>[bot]
+	email = <APP_ID>+<APP_SLUG>[bot]@users.noreply.github.com
+[credential "https://github.com"]
+	# Clear inherited helpers, then read the mounted installation token on each Git call. Git asks this helper only
+	# for https://github.com, and the helper itself answers no other protocol or host.
+	helper =
+	helper = /usr/local/bin/git-credential-token-file

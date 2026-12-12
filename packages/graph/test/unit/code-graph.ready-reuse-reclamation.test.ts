@@ -104,33 +104,35 @@ describe('ready snapshot reuse reclamation', () => {
       ),
     );
 
-    it.effect('drains debt before looking up a graph-proportional clean alias or incremental candidate', () =>
-      withFixture(15_001, fixture =>
-        Effect.gen(function* () {
-          const input = fixture.input('materialize');
-          const failure = yield* buildOwnedCleanSnapshot({
-            ...input,
-            existing: {...fixture.ready, dirty: true, overlayFingerprint: 'dirty-root'},
-            inventory: {
-              ...input.inventory,
-              workspace: {diagnostics: [], fingerprint: 'workspace', projects: [], workspaces: []},
-            },
-            store: {
-              ...input.store,
-              activateCleanSnapshotAlias: () => Effect.die('alias publication must follow the candidate guard'),
-              reusableOverlayBase: () =>
-                fixture.remainingRows.pipe(
-                  Effect.mapError(() => CodeGraphStoreError.of('Unable to observe fixture cleanup rows.')),
-                  Effect.tap(rows => Effect.sync(() => expect(rows).toBe(0))),
-                  Effect.andThen(Effect.fail(STOPPED)),
-                ),
-            },
-          }).pipe(Effect.flip);
-          expect(failure).toBe(STOPPED);
-          expect(fixture.cleanupModes).toEqual(['required']);
-          expect(fixture.writes).toEqual([]);
-        }),
-      ),
+    it.effect(
+      'drains debt before looking up a graph-proportional clean alias or incremental candidate when space is short',
+      () =>
+        withFixture(15_001, fixture =>
+          Effect.gen(function* () {
+            const input = fixture.input('materialize');
+            const failure = yield* buildOwnedCleanSnapshot({
+              ...input,
+              existing: {...fixture.ready, dirty: true, overlayFingerprint: 'dirty-root'},
+              inventory: {
+                ...input.inventory,
+                workspace: {diagnostics: [], fingerprint: 'workspace', projects: [], workspaces: []},
+              },
+              store: {
+                ...input.store,
+                activateCleanSnapshotAlias: () => Effect.die('alias publication must follow the candidate guard'),
+                reusableOverlayBase: () =>
+                  fixture.remainingRows.pipe(
+                    Effect.mapError(() => CodeGraphStoreError.of('Unable to observe fixture cleanup rows.')),
+                    Effect.tap(rows => Effect.sync(() => expect(rows).toBe(0))),
+                    Effect.andThen(Effect.fail(STOPPED)),
+                  ),
+              },
+            }).pipe(Effect.flip);
+            expect(failure).toBe(STOPPED);
+            expect(fixture.cleanupModes).toEqual(['required']);
+            expect(fixture.writes).toEqual([]);
+          }),
+        ),
     );
 
     it.effect("drains only the building worktree's debt and leaves another worktree's retired snapshot in place", () =>
@@ -152,7 +154,7 @@ describe('ready snapshot reuse reclamation', () => {
 
     fcEffectProp(
       it,
-      'repeated ready reuse decreases finite debt and the next materialization drains the remainder',
+      'repeated ready reuse decreases finite debt and a short-space materialization drains the remainder',
       {rows: fc.integer({min: 5_001, max: 25_001}), reuses: fc.integer({min: 1, max: 3}), force: fc.boolean()},
       ({rows, reuses, force}) =>
         withFixture(rows, fixture =>
@@ -281,6 +283,23 @@ function withFixture<A, E, R>(rows: number, use: (fixture: Fixture) => Effect.Ef
         temporaryDirectory: '/tmp',
         walAutoCheckpointPages: 1,
       };
+      const reclaimSnapshots = (mode: 'deferred' | 'required') =>
+        Effect.sync(() => {
+          cleanupModes.push(mode);
+        }).pipe(
+          Effect.andThen(
+            retireIncompleteWorktreeSnapshots(
+              identity.repositoryId,
+              identity.worktreeId,
+              new Set(),
+              undefined,
+              undefined,
+              mode,
+            ),
+          ),
+          Effect.asVoid,
+          Effect.provideService(SqlClient.SqlClient, sql),
+        );
       const fixture = {
         ready,
         remainingRows,
@@ -300,23 +319,9 @@ function withFixture<A, E, R>(rows: number, use: (fixture: Fixture) => Effect.Ef
           languagePacks,
           layout: codeGraphLayout(path, home, identity.checkoutId, identity.worktreeId),
           logicalSnapshotId: ready.id,
-          reclaimSnapshots: (mode: 'deferred' | 'required') =>
-            Effect.sync(() => {
-              cleanupModes.push(mode);
-            }).pipe(
-              Effect.andThen(
-                retireIncompleteWorktreeSnapshots(
-                  identity.repositoryId,
-                  identity.worktreeId,
-                  new Set(),
-                  undefined,
-                  undefined,
-                  mode,
-                ),
-              ),
-              Effect.asVoid,
-              Effect.provideService(SqlClient.SqlClient, sql),
-            ),
+          // The fixture models a storage preflight that finds space short, so the drain runs before writes.
+          reclaimBeforeWrite: reclaimSnapshots('required'),
+          reclaimSnapshots,
           startedAt: 0,
           store: {
             currentLexicalReadySnapshotById: () => Effect.succeed(route === 'exact-ready' ? ready : undefined),

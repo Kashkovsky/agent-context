@@ -7,6 +7,7 @@ import fc from 'fast-check';
 import {describe, expect, it} from 'vitest';
 import {
   EffectMcpServerAdapter,
+  MCP_HTTP_PROTOCOL_VERSIONS,
   type McpRequestContext,
   MCP_RESOURCE_ERROR_DATA,
 } from '@threadnote/threadnote/effect/ai/mcp';
@@ -40,6 +41,7 @@ interface McpHttpFixture {
 function makeFixture(
   allowedOrigins?: ReadonlyArray<string>,
   capacity?: {home: string; nativeFree: boolean; observed: boolean[]},
+  allowSessionTermination?: boolean,
 ): McpHttpFixture {
   const server = new EffectMcpServerAdapter(
     'threadnote-memory-fixture',
@@ -80,6 +82,7 @@ function makeFixture(
   const httpLayer = server
     .httpLayer({
       allowedOrigins,
+      allowSessionTermination,
       path: '/mcp',
       resolveRequestContext: request => {
         if (request.headers.authorization !== 'Bearer fixture-token') {
@@ -292,6 +295,64 @@ describe('Effect MCP Streamable HTTP transport', () => {
       );
       expect(methodResponse.status).toBe(405);
       expect(methodResponse.headers.get('allow')).toBe('POST');
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it('offers the stateless revision first and serves it without a session', async () => {
+    expect(MCP_HTTP_PROTOCOL_VERSIONS).toEqual(['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
+    const fixture = makeFixture();
+    try {
+      const response = await fixture.handler(
+        new Request('https://memory.example.test/mcp', {
+          body: JSON.stringify({
+            id: 1,
+            jsonrpc: '2.0',
+            method: 'tools/list',
+            params: {
+              _meta: {
+                'io.modelcontextprotocol/clientCapabilities': {},
+                'io.modelcontextprotocol/clientInfo': {name: 'stateless-fixture', version: '1.0.0'},
+                'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              },
+            },
+          }),
+          headers: {
+            accept: 'application/json, text/event-stream',
+            authorization: 'Bearer fixture-token',
+            'content-type': 'application/json',
+            'mcp-method': 'tools/list',
+            'mcp-protocol-version': '2026-07-28',
+          },
+          method: 'POST',
+        }),
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get('mcp-session-id')).toBeNull();
+      expect(await response.json()).toMatchObject({id: 1, result: {tools: [{name: HTTP_CONTEXT_TOOL}]}});
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it('ends a 2025 session through DELETE only when session termination is enabled', async () => {
+    const fixture = makeFixture(undefined, undefined, true);
+    try {
+      const sessionId = await initialize(fixture);
+      const deleted = await fixture.handler(
+        new Request('https://memory.example.test/mcp', {
+          headers: {
+            authorization: 'Bearer fixture-token',
+            'mcp-protocol-version': MCP_PROTOCOL_VERSION,
+            'mcp-session-id': sessionId,
+          },
+          method: 'DELETE',
+        }),
+      );
+      expect(deleted.status).toBe(204);
+      const after = await rpcRequest(fixture, {id: 2, method: 'tools/list', params: {}}, {sessionId});
+      expect(after.status).toBe(404);
     } finally {
       await fixture.dispose();
     }

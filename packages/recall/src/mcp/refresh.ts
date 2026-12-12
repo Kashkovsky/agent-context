@@ -35,7 +35,8 @@ export type McpRecallBackgroundRefreshSchedule = 'coalesced' | 'scheduled';
 
 export type DerivedIndexRefreshOutcome =
   | {readonly state: 'current'}
-  | {readonly repair: string; readonly state: 'deferred'}
+  /** `lexicalPending` marks a deferral before the lexical index followed the change; otherwise only vectors wait. */
+  | {readonly lexicalPending?: true; readonly repair: string; readonly state: 'deferred'}
   | {readonly state: 'unavailable'}
   | {readonly state: 'blocked'; readonly repair: string};
 
@@ -214,6 +215,7 @@ export const refreshRecallDerivedIndexesAfterCanonicalMutation = Effect.fn(
           // The demand lock can wait up to 1 s behind other writers and the worker.
           Effect.timeout('3 seconds'),
           Effect.as({
+            lexicalPending: true as const,
             state: 'deferred' as const,
             repair: 'Recall indexes are catching up with concurrent memory changes; queued a background refresh.',
           }),
@@ -221,6 +223,7 @@ export const refreshRecallDerivedIndexesAfterCanonicalMutation = Effect.fn(
             cause => !Cause.hasInterrupts(cause),
             () =>
               Effect.succeed({
+                lexicalPending: true as const,
                 state: 'deferred' as const,
                 repair:
                   'Recall indexes are catching up with concurrent memory changes; the background refresh or the next memory write adds this memory.',

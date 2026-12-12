@@ -48,7 +48,13 @@ import {
 } from '../control/server.js';
 import type {GraphShareCoordinatorStateV1} from '../control/protocol.js';
 import {parseSha256Digest, sha256Digest, type Sha256Digest} from '../digest.js';
-import {graphSharingFailure} from '../errors.js';
+import {withPublisherCycleLock} from '../coordinator_lock.js';
+import {
+  GRAPH_PUBLISHER_PREDECESSOR_CHANGED_MESSAGE,
+  GRAPH_PUBLISHER_READY_CHANGED_MESSAGE,
+  GraphPublisherConcurrentChangeError,
+  graphSharingFailure,
+} from '../errors.js';
 import {
   adoptPublishedFrontier,
   assembleGraphShareBatch,
@@ -133,16 +139,22 @@ export const advanceGraphPublisherFrontier = Effect.fn('codeGraph.sharing.advanc
   config: RuntimeConfig,
   options: GraphPublisherCycleOptions,
 ) {
-  const candidate = yield* advanceGraphPublisherCandidate(config, options);
-  const publication = yield* completeGraphPublisherRegistryPublication(config, options);
-  return {
-    ...candidate,
-    publication,
-    published:
-      publication.status === 'local'
-        ? candidate.published
-        : publication.status === 'acknowledged' && (publication.changed || candidate.published),
-  };
+  // A listener republish and a manual advance in one home would otherwise race for the ready pointer.
+  return yield* withPublisherCycleLock(
+    {threadnoteHome: config.agentContextHome},
+    Effect.gen(function* () {
+      const candidate = yield* advanceGraphPublisherCandidate(config, options);
+      const publication = yield* completeGraphPublisherRegistryPublication(config, options);
+      return {
+        ...candidate,
+        publication,
+        published:
+          publication.status === 'local'
+            ? candidate.published
+            : publication.status === 'acknowledged' && (publication.changed || candidate.published),
+      };
+    }),
+  );
 });
 
 const advanceGraphPublisherCandidate = Effect.fn('codeGraph.sharing.advancePublisherCandidate')(function* (
@@ -488,7 +500,7 @@ const advanceGraphPublisherCandidate = Effect.fn('codeGraph.sharing.advancePubli
       );
     }
     if (ready.id !== indexed.snapshot.id) {
-      return yield* graphSharingFailure('The ready graph changed after source-verified assembly.');
+      return yield* GraphPublisherConcurrentChangeError.make({message: GRAPH_PUBLISHER_READY_CHANGED_MESSAGE});
     }
     const sourceUse = yield* verification.complete();
     if (selectedSigned.length > 0) {
@@ -709,7 +721,9 @@ const exportSignedGeneration = Effect.fn('codeGraph.sharing.exportSignedGenerati
           latestEnrollment.profile !== expected.enrollmentProfile ||
           enrolledProfileBodyDigest(latestEnrollment) !== current.profileDigest
         ) {
-          return yield* graphSharingFailure('Publication source, profile, or predecessor changed during verification.');
+          return yield* GraphPublisherConcurrentChangeError.make({
+            message: GRAPH_PUBLISHER_PREDECESSOR_CHANGED_MESSAGE,
+          });
         }
         if (expected.signedAdmissions !== undefined) {
           const admissions = yield* readGraphWorkerAdmissionStore(

@@ -81,7 +81,6 @@ import {
   withCandidateReviewLock,
 } from '@threadnote/memory/candidate';
 import {replacementSafetyWarning} from '@threadnote/memory/knowledge_delta';
-import {recordRecallFeedback} from '@threadnote/recall/feedback';
 import {AgentResponseBudgetTooSmallError} from '@threadnote/protocol/agent-response';
 import {
   cursorCloudMemoryScopeReceipt,
@@ -96,6 +95,7 @@ import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {
   canonicalReadMetadata,
   canonicalReadMissing,
+  memoryReadContentHashes,
   memoryReadResourcesFromNativeResult,
 } from './recall/read_projection.js';
 export {memoryReadResourcesFromNativeResult} from './recall/read_projection.js';
@@ -156,7 +156,6 @@ import {
   normalizeOptionalMetadata,
   optionalReplaceUri,
   optionalResourceUri,
-  requiredResourceUri,
   requiredResourceUriList,
   requiredText,
   uriSegment,
@@ -172,7 +171,19 @@ import {
   textFromCallToolResult,
   writeDurableMemory,
 } from './memory.js';
-import {resolveMemoryScope, syncCursorCloudMemoryShares, type MemoryScopeSource} from './cursor_cloud_memory.js';
+import {
+  memoryScopeServerReads,
+  resolveMemoryScope,
+  syncCursorCloudMemoryShares,
+  type MemoryScopeSource,
+} from './cursor_cloud_memory.js';
+import {
+  RECALL_MIN_SEQUENCE_DESCRIPTION,
+  recallAtSequence,
+  storeReadMinSequenceInput,
+} from '../../team_memory_server/read_consistency.js';
+import {readScopedServerHandoff, withScopedHandoff} from '../../team_memory_server/handoffs.js';
+import {teamMemoryHandoffsRoot} from '../../team_memory_server/snapshots.js';
 import {resolveRecallWorkspaceContext} from './recall_workspace_context.js';
 import {resourceIdIsWithin} from '@threadnote/store/resource-id';
 import * as EffectString from 'effect/String';
@@ -891,22 +902,21 @@ export function registerSearchTool(
   scopeSource?: MemoryScopeSource,
 ): void {
   const profileLabel = scopeSource?.label ?? 'Personal Cursor Cloud';
+  const serverReads = memoryScopeServerReads(scopeSource);
   server.registerTool(
     name,
     {
       annotations: {readOnlyHint: true, destructiveHint: false},
-      description: `${description} Defaults to compact TN-RECALL/1 text; dual adds structured content.`,
+      description: `${description} Defaults to compact TN-RECALL/1 text.`,
       inputSchema: {
         budgetTokens: McpInput.integer('Response tokens: 700-1500; default 1500', {
           minimum: RECALL_MCP_RESPONSE_MINIMUM_ESTIMATED_TOKENS,
           maximum: RECALL_MCP_RESPONSE_MAXIMUM_ESTIMATED_TOKENS,
         }),
-        query: McpInput.string('Task query; optional when memoryRefs supplies explicit navigation seeds'),
+        query: McpInput.string('Query; optional when memoryRefs seeds navigation'),
         uri: McpInput.string('Scope subtree'),
         callerCwd: McpInput.string('Absolute workspace cwd'),
-        inferScope: McpInput.boolean(
-          'Default true; false disables implicit project, repository, URI and workset selection',
-        ),
+        inferScope: McpInput.boolean('Default true; false disables implicit project/repo/URI/workset selection'),
         project: McpInput.string('Exact project + projectless; default all configured projects in caller checkout'),
         nodeLimit: McpInput.integer('Max results', {minimum: 1, maximum: 100}),
         includeArchived: McpInput.boolean('Include archived'),
@@ -923,6 +933,12 @@ export function registerSearchTool(
           maximum: 1,
         }),
         ...(scopeSource ? {team: McpInput.string(`Configured ${profileLabel} share`)} : {}),
+        ...(serverReads
+          ? {
+              minSequence: McpInput.integer(RECALL_MIN_SEQUENCE_DESCRIPTION, {minimum: 0}),
+              handoffScope: McpInput.string('Branch name or run ID; returns the active handoff of project with it'),
+            }
+          : {}),
         workset: McpInput.string('Named workset'),
       },
     },
@@ -931,9 +947,11 @@ export function registerSearchTool(
         budgetTokens,
         callerCwd,
         explain,
+        handoffScope,
         includeArchived,
         inferScope,
         memoryRefs,
+        minSequence,
         nodeLimit,
         project,
         query,
@@ -1032,7 +1050,7 @@ export function registerSearchTool(
       if (scopedUri && memoryScope && !cursorCloudUriWithinScope(memoryScope, scopedUri)) {
         return argumentError(`${name} uri must stay within a configured ${profileLabel} share.`);
       }
-      return yield* runRecallTool(
+      const recall = runRecallTool(
         config,
         {
           budgetTokens,
@@ -1068,6 +1086,22 @@ export function registerSearchTool(
             Schema.is(AgentResponseBudgetTooSmallError)(error) ? argumentError(error.message) : mcpErrorResult(error),
           ),
         ),
+      );
+      if (!serverReads) return yield* recall;
+      // Phase 1 server recall: honor `minSequence` without rejecting, and return a handoff only for its exact
+      // project and handoffScope. Ranked results never include handoffs: they stay within the share roots.
+      const recallProject = normalizeOptionalMetadata(project);
+      const scopedHandoff =
+        recallProject !== undefined && typeof handoffScope === 'string'
+          ? yield* readScopedServerHandoff(config, recallProject, handoffScope)
+          : undefined;
+      return withScopedHandoff(
+        yield* recallAtSequence(
+          serverReads.readConsistency,
+          typeof minSequence === 'number' ? minSequence : undefined,
+          recall,
+        ),
+        scopedHandoff,
       );
     }),
   );
@@ -1551,9 +1585,7 @@ const referencedContextSection = Effect.fn('mcpServer.referencedContext')(functi
         __effectArrayIndex2 in __effectArrayValues && withinAllowedScope(__effectArrayValue),
     ),
   );
-  if (referenced.length === 0) {
-    return undefined;
-  }
+  if (referenced.length === 0) return undefined;
   const candidates = referenced.slice(0, MAX_REFERENCED_CONTEXT);
   const existingRecords = yield* readMemoryRecordsByUri(config, candidates);
   return formatReferencedContextPointers(existingReferencedUris(candidates, existingRecords), MAX_REFERENCED_CONTEXT);
@@ -1566,6 +1598,12 @@ export function registerReadTool(
   scopeSource?: MemoryScopeSource,
 ): void {
   const profileLabel = scopeSource?.label ?? 'Personal Cursor Cloud';
+  const serverReads = memoryScopeServerReads(scopeSource);
+  // A server handoff is readable by URI for any caller; the server keeps handoffs out of recall ranking.
+  const extraReadRoots = serverReads ? [teamMemoryHandoffsRoot(config.user)] : [];
+  const withinReadScope = (memoryScope: CursorCloudMemoryScope, uri: string) =>
+    cursorCloudUriWithinScope(memoryScope, uri) ||
+    EffectArray.some(extraReadRoots, root => resourceIdIsWithin(uri, root));
   server.registerTool(
     name,
     {
@@ -1580,6 +1618,7 @@ export function registerReadTool(
         sourceHash: McpInput.string('SHA-256 from the first page; required when offsetBytes > 0'),
         uri: McpInput.string('Memory pointer'),
         uris: McpInput.stringOrStrings('Memory pointers'),
+        ...storeReadMinSequenceInput(serverReads !== undefined),
       },
     },
     ({mode, offsetBytes, responseFormat, section, sourceHash, uri, uris}) => {
@@ -1601,8 +1640,7 @@ export function registerReadTool(
               EffectArray.findFirst(
                 requestedUris,
                 requestedUri =>
-                  memoryIdFromIdentityAlias(requestedUri) === undefined &&
-                  !cursorCloudUriWithinScope(memoryScope, requestedUri),
+                  memoryIdFromIdentityAlias(requestedUri) === undefined && !withinReadScope(memoryScope, requestedUri),
               ),
             )
           : undefined;
@@ -1637,7 +1675,7 @@ export function registerReadTool(
           Effect.gen(function* () {
             const result = yield* runNativeReadTool(config, requestedUris, {
               allowedUriScopes: memoryScope
-                ? cursorCloudScopeRoots(memoryScope)
+                ? [...cursorCloudScopeRoots(memoryScope), ...extraReadRoots]
                 : [`threadnote://user/${uriSegment(config.user)}/memories`],
               resolveIdentityAliases: true,
             });
@@ -1678,7 +1716,7 @@ export function registerReadTool(
                     Option.getOrUndefined(
                       EffectArray.findFirst(
                         __effectCanonicalRead.resources,
-                        resource => !cursorCloudUriWithinScope(memoryScope, resource.canonicalUri),
+                        resource => !withinReadScope(memoryScope, resource.canonicalUri),
                       ),
                     ),
                   ),
@@ -1705,6 +1743,7 @@ export function registerReadTool(
               return argumentError(errorMessage(failure));
             }
             const read = projected.success;
+            const hashes = memoryReadContentHashes(resources, responseFormat === 'dual');
             return {
               _meta: {
                 ...(memoryScope ? {'threadnote.io/memory-scope': cursorCloudMemoryScopeReceipt(memoryScope)} : {}),
@@ -1728,8 +1767,9 @@ export function registerReadTool(
                 ...(read.receipt === undefined ? [] : [{type: 'text' as const, text: read.receipt}]),
                 ...EffectArray.map(memoryReadMcpNotices(read, responseFormat), text => ({type: 'text' as const, text})),
                 ...EffectArray.map(missingRecoveries, text => ({type: 'text' as const, text})),
+                ...hashes.notices,
               ],
-              ...(responseFormat === 'dual' ? {structuredContent: read.structuredContent} : {}),
+              ...(responseFormat === 'dual' ? {structuredContent: {...read.structuredContent, ...hashes.fields}} : {}),
             };
           }),
           {boundProgram: true},
@@ -1863,63 +1903,4 @@ function reconcileCandidateReplacementCleanup(
       }),
     );
   });
-}
-
-export function registerRecallFeedbackTool(server: EffectMcpServerAdapter, config: RuntimeConfig): void {
-  server.registerTool(
-    'recall_feedback',
-    {
-      annotations: {readOnlyHint: false, destructiveHint: false},
-      description:
-        'Record bounded local recall feedback. Applied means material use in a plan or change, beyond useful. Stores only a query fingerprint, never the query. Topical relevance and time decay still apply.',
-      inputSchema: {
-        action: McpInput.requiredLiterals(['dismiss', 'pin', 'useful', 'wrong', 'applied']),
-        project: McpInput.string('Optional project scope; pin is never global'),
-        query: McpInput.requiredString('The recall query; only its SHA-256 fingerprint is stored'),
-        uri: McpInput.requiredString('The threadnote:// or compact memories/ result URI receiving feedback'),
-      },
-    },
-    ({action, project, query, uri}) => {
-      const checkedQuery = requiredText(query, 'recall_feedback', 'query', {query: 'threadnote recall quality'});
-      if (!checkedQuery.ok) {
-        return checkedQuery.error;
-      }
-      const checkedUri = requiredResourceUri(
-        uri,
-        'recall_feedback',
-        'threadnote://user/example/memories/durable/projects/threadnote/recall.md',
-        {personalMemoryUser: config.user},
-      );
-      if (!checkedUri.ok) {
-        return checkedUri.error;
-      }
-      if (!action) {
-        return argumentError('recall_feedback requires action: useful, wrong, pin, dismiss, or applied.');
-      }
-      const normalizedProject = normalizeOptionalMetadata(project);
-      if (action === 'pin' && normalizedProject === undefined) {
-        return argumentError('recall_feedback requires project when action is pin; pins are never global.');
-      }
-      return Effect.gen(function* () {
-        const timestamp = DateTime.formatIso(yield* DateTime.now);
-        const result = yield* recordRecallFeedback(config.agentContextHome, {
-          action,
-          project: normalizedProject,
-          query: checkedQuery.value,
-          timestamp,
-          uri: checkedUri.value,
-        });
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: result.recorded
-                ? `Recorded ${action} feedback for ${checkedUri.value}.`
-                : `Equivalent recent ${action} feedback already exists for ${checkedUri.value}; no duplicate was added.`,
-            },
-          ],
-        };
-      }).pipe(Effect.catch(error => Effect.succeed(mcpErrorResult(error))));
-    },
-  );
 }
