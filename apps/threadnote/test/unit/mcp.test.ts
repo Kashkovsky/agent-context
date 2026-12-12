@@ -35,6 +35,7 @@ import {
   mcpConfigurationChecks,
   resolveMcpClients,
   runMcpInstall,
+  runVerifiedMcpInstall,
   verifyMcpLauncherForInstall,
 } from '@threadnote/threadnote/mcp/index';
 import {mcpToolCapabilities, parseMcpToolset} from '@threadnote/threadnote/mcp/toolset';
@@ -309,10 +310,19 @@ describe('mcp-install launcher verification', () => {
           expect(missing.message).toContain('THREADNOTE_BIN_DIR');
           expect(missing.message).toContain('threadnote mcp-install claude --apply');
           yield* verify(false);
+          const command = yield* Effect.flip(
+            runVerifiedMcpInstall(runtime(path.join(home, '.threadnote')), 'claude', {apply: true}).pipe(
+              Effect.provideService(SystemInfo, testSystem),
+            ),
+          );
+          expect(command).toMatchObject({message: expect.stringContaining(`${launcher} does not exist`)});
+          expect(yield* fs.exists(path.join(home, '.claude.json'))).toBe(false);
 
           yield* fs.makeDirectory(path.dirname(launcher), {recursive: true});
           yield* fs.writeFileString(launcher, '#!/bin/sh\nexit 1\n', {mode: 0o755});
-          expect((yield* Effect.flip(verify(true))).message).toContain(`${launcher} did not run`);
+          expect((yield* Effect.flip(verify(true))).message).toContain(`${launcher} did not run (exit 1)`);
+          yield* fs.writeFileString(launcher, "#!/bin/sh\necho 'not the broker'\n", {mode: 0o755});
+          expect((yield* Effect.flip(verify(true))).message).toContain(`${launcher} did not run (exit 0)`);
 
           yield* fs.writeFileString(launcher, "#!/bin/sh\nprintf 'Threadnote MCP stdio server\\n'\n", {mode: 0o755});
           yield* verify(true);

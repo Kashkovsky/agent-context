@@ -17,7 +17,6 @@ import {
   withAgentIntegrationLock,
 } from '../agent_integration/registry.js';
 import {mcpAdapterCommand} from './adapter-command.js';
-import {commandLauncherPath} from '../command-shim.js';
 export {mcpAdapterCommand} from './adapter-command.js';
 import {THREADNOTE_MCP_CLIENT_ENV, THREADNOTE_MCP_NAME, THREADNOTE_MCP_SURFACE_ENV} from '../constants.js';
 import {runCommandEffect} from '@threadnote/platform/command';
@@ -164,27 +163,32 @@ export const verifyMcpLauncherForInstall = Effect.fn('mcp.verifyLauncherForInsta
   options: McpInstallOptions,
 ) {
   if (options.apply !== true) return;
-  const attach = yield* Effect.try(() => resolveComposerAttach(options)).pipe(Effect.orElseSucceed(() => 'invalid'));
+  // Invalid attach options also skip the check: runMcpInstall reports the specific attach error.
+  const attach = yield* Effect.try(() => resolveComposerAttach(options)).pipe(Effect.orElseSucceed(() => true));
   if (attach) return;
-  const launcher = yield* commandLauncherPath('mcp');
-  const [executable = launcher, ...args] = yield* mcpAdapterCommand();
-  const result = yield* runCommandEffect(executable, [...args, '--help'], {
+  const command = yield* mcpAdapterCommand();
+  const launcher = command.at(-1)!;
+  const outcome = yield* runCommandEffect(command[0], [...command.slice(1), '--help'], {
     allowFailure: true,
     maxOutputBytes: 64 * 1024,
-    timeoutMs: 15_000,
-  }).pipe(Effect.option);
-  if (
-    EffectOption.isSome(result) &&
-    result.value.exitCode === 0 &&
-    Effect2.pipe(result.value.stdout, EffectString.includes('Threadnote MCP stdio server'))
-  )
-    return;
+    timeoutMs: 60_000,
+  }).pipe(
+    Effect.map(result =>
+      result.exitCode === 0 && Effect2.pipe(result.stdout, EffectString.includes('Threadnote MCP stdio server'))
+        ? undefined
+        : `exit ${result.exitCode}${Effect2.pipe(result.stderr, EffectString.trim) ? `: ${Effect2.pipe(result.stderr, EffectString.trim, EffectString.split('\n'))[0]}` : ''}`,
+    ),
+    Effect.catch(error => Effect.succeed(error._tag === 'CommandTimedOut' ? 'timed out after 60 s' : error._tag)),
+    // The spawn can also die (for example ENOEXEC for a file that is not a valid executable).
+    Effect.catchDefect(() => Effect.succeed('could not start')),
+  );
+  if (outcome === undefined) return;
   const fs = yield* FileSystem.FileSystem;
   const exists = yield* fs.exists(launcher).pipe(Effect.orElseSucceed(() => false));
   return yield* McpOperationError.make({
     message:
-      `The MCP launcher ${launcher} ${exists ? 'did not run' : 'does not exist'}, so the ${agent} MCP server could not start. ` +
-      'No agent config was changed. Set THREADNOTE_BIN_DIR to the directory that holds an installed threadnote-mcp-server, ' +
+      `The MCP launcher ${launcher} ${exists ? `did not run (${outcome})` : 'does not exist'}, so the ${agent} MCP server could not start. ` +
+      'No agent config was changed. Set THREADNOTE_BIN_DIR to the directory that holds the installed threadnote-mcp-server launcher, ' +
       `or run \`threadnote repair\` to create the launchers for the active release. Then run \`threadnote mcp-install ${agent} --apply\` again.`,
   });
 });
