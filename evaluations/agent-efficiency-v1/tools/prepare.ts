@@ -4,7 +4,14 @@
 import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
-import {agentEnvironment, clearSlot, launcherDir, resolveThreadnoteEntry, slotPaths, writeLaunchers} from './lib/agent.ts';
+import {
+  agentEnvironment,
+  clearSlot,
+  launcherDir,
+  resolveThreadnoteEntry,
+  slotPaths,
+  writeLaunchers,
+} from './lib/agent.ts';
 import {
   cli,
   workspaceDir,
@@ -117,7 +124,8 @@ async function setup(
     console.error(`${label}: ${command}`);
     const result = await shell(command, {cwd: dir});
     records.push({command, exitCode: result.exitCode, durationMs: result.durationMs});
-    if (result.exitCode !== 0) fail(`${label} setup failed: ${command}\n${result.stdout.slice(-3000)}\n${result.stderr.slice(-3000)}`);
+    if (result.exitCode !== 0)
+      fail(`${label} setup failed: ${command}\n${result.stdout.slice(-3000)}\n${result.stderr.slice(-3000)}`);
   }
   return records;
 }
@@ -241,7 +249,8 @@ if (!values['skip-threadnote'] && qualified) {
   // The MCP command that the agent will start must exist in the home (it is not checked by mcp-install).
   const claudeConfig = readJson<{mcpServers?: {threadnote?: {command?: string}}}>(join(slot.home, '.claude.json'));
   const mcpCommand = claudeConfig.mcpServers?.threadnote?.command;
-  if (mcpCommand === undefined || !existsSync(mcpCommand)) fail(`mcp-install wrote a missing MCP command: ${mcpCommand}`);
+  if (mcpCommand === undefined || !existsSync(mcpCommand))
+    fail(`mcp-install wrote a missing MCP command: ${mcpCommand}`);
   const index = await step('graph-index', ['graph', 'index', '--json', '--cwd', slot.repo]);
   await step('semantic-setup', ['semantic', 'setup', '--yes']);
   const readyStarted = performance.now();

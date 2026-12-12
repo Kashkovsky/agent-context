@@ -11,15 +11,15 @@ The protocol is a **draft**. No task is sampled and no run has started. The fiel
 
 ## Files
 
-| File              | Contents                                                                         |
-| ----------------- | -------------------------------------------------------------------------------- |
-| `PROTOCOL.md`     | The pre-registered design. It is frozen by a tag before any run.                 |
-| `study.json`      | The pinned parameters: arms, repositories, test patterns, budgets, agent, model. |
-| `DEVIATIONS.md`   | Every change made after the freeze, with its reason.                             |
-| `tools/`          | The study tools. One entry point for each step, run by Bun.                      |
-| `tasks/`          | Pool, sampled order, qualification records, selection and run schedule.          |
-| `runs/`           | One directory for each run attempt: input, stream, diff, run and verify records. |
-| `results/`        | Index cost, fixed cost and the report.                                           |
+| File            | Contents                                                                         |
+| --------------- | -------------------------------------------------------------------------------- |
+| `PROTOCOL.md`   | The pre-registered design. It is frozen by a tag before any run.                 |
+| `study.json`    | The pinned parameters: arms, repositories, test patterns, budgets, agent, model. |
+| `DEVIATIONS.md` | Every change made after the freeze, with its reason.                             |
+| `tools/`        | The study tools. One entry point for each step, run by Bun.                      |
+| `tasks/`        | Pool, sampled order, qualification records, selection and run schedule.          |
+| `runs/`         | One directory for each run attempt: input, stream, diff, run and verify records. |
+| `results/`      | Index cost, fixed cost and the report.                                           |
 
 ## Requirements
 

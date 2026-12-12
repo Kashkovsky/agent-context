@@ -125,7 +125,15 @@ export function cli<T extends Record<string, OptionSpec>>(options: T, usage: str
  * (for example /var on macOS), so every derived path must be real.
  */
 /** Files that tools walk up to find. A workspace below one of them leaks host configuration into the task. */
-const HOST_MARKERS = ['.git', 'package.json', 'node_modules', 'AGENTS.md', 'CLAUDE.md', 'pnpm-workspace.yaml', 'tsconfig.json'];
+const HOST_MARKERS = [
+  '.git',
+  'package.json',
+  'node_modules',
+  'AGENTS.md',
+  'CLAUDE.md',
+  'pnpm-workspace.yaml',
+  'tsconfig.json',
+];
 
 /**
  * The work directory: `--workspace`, else `$AGENT_EFFICIENCY_WORKSPACE/<study>`, else
@@ -139,7 +147,8 @@ export function workspaceDir(requested: string | undefined, studyDir: string): s
   const real = realpathSync(path);
   for (let dir = dirname(real); ; dir = dirname(dir)) {
     const marker = HOST_MARKERS.find(name => existsSync(join(dir, name)));
-    if (marker !== undefined) fail(`workspace ${real} is below ${join(dir, marker)}; choose a directory outside any repository`);
+    if (marker !== undefined)
+      fail(`workspace ${real} is below ${join(dir, marker)}; choose a directory outside any repository`);
     if (dirname(dir) === dir) break;
   }
   return real;

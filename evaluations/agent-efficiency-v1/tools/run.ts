@@ -137,11 +137,12 @@ for (let attempt = earlier.length + 1; attempt <= 2; attempt += 1) {
   // none. Otherwise the run did not test its arm and counts as an infrastructure failure (protocol section 5).
   const servers = invocation.summary.mcpServers;
   const armMismatch =
-    arm === 'threadnote'
-      ? !servers.some(s => s.name === 'threadnote' && s.status === 'connected')
-      : servers.length > 0;
+    arm === 'threadnote' ? !servers.some(s => s.name === 'threadnote' && s.status === 'connected') : servers.length > 0;
   if (armMismatch && invocation.termination !== 'infrastructure') {
-    writeFileSync(join(outDir, 'harness-error.txt'), `MCP servers at start do not match the arm: ${JSON.stringify(servers)}\n`);
+    writeFileSync(
+      join(outDir, 'harness-error.txt'),
+      `MCP servers at start do not match the arm: ${JSON.stringify(servers)}\n`,
+    );
     invocation = {...invocation, termination: 'infrastructure', infrastructureFailure: true};
   }
   const strayProcesses = await killProcessesMentioning(slot.root);
