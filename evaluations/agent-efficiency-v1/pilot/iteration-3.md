@@ -4,24 +4,24 @@ Quick try 3 on task `vscode#349930`, with 1 run per arm. This is not an effect e
 
 ## Set-up
 
-| Item       | Value                                                                                                              |
-| ---------- | ------------------------------------------------------------------------------------------------------------------ |
-| Task       | `vscode#349930`: "Sandbox blocks canvas extension from writing its private state". Cross-file, 21 non-test lines   |
-| Model      | `claude-sonnet-5-5`, headless `-p`, `bypassPermissions`                                                            |
+| Item       | Value                                                                                                                 |
+| ---------- | --------------------------------------------------------------------------------------------------------------------- |
+| Task       | `vscode#349930`: "Sandbox blocks canvas extension from writing its private state". Cross-file, 21 non-test lines      |
+| Model      | `claude-sonnet-5-5`, headless `-p`, `bypassPermissions`                                                               |
 | Threadnote | `v6.0.0-beta.2.local.g7757867aaf3cbdb5fc6de76c2f678f099a251827`, SHA-256 `26a783de…3029`. Includes P2, P6, P7, P8, P9 |
-| Index      | The d594a494c index of the same task was accepted. The update took 41 s, and the structure was ready at 9 s        |
-| Prompt     | Requires the test run (decision H5), the same text in both arms                                                    |
-| Records    | `runs/vscode-349930/`, `results/`; iteration 2 records moved to `iterations/2/`                                    |
+| Index      | The d594a494c index of the same task was accepted. The update took 41 s, and the structure was ready at 9 s           |
+| Prompt     | Requires the test run (decision H5), the same text in both arms                                                       |
+| Records    | `runs/vscode-349930/`, `results/`; iteration 2 records moved to `iterations/2/`                                       |
 
 Spend: 2,214,063 tokens for the two runs and 46,182 for the fixed-cost turns. The pilot total is about 3.5M of the
 25M cap.
 
 ## Results
 
-| Arm        | Verified                | Turns | Tool calls                    | Tokens  | Wall s | Tests run                      |
-| ---------- | ----------------------- | ----: | ----------------------------- | ------: | -----: | ------------------------------ |
-| bare       | no (empty diff)         |    25 | 24 Bash                       | 1045.1k |    101 | `sandboxConfigForSdk.test.ts`: pass |
-| threadnote | no (fail-to-pass fails) |    25 | 1 `context_brief`, 24 Bash    | 1076.5k |    109 | `sandboxConfigForSdk.test.ts`: pass |
+| Arm        | Verified                | Turns | Tool calls                 |  Tokens | Wall s | Tests run                           |
+| ---------- | ----------------------- | ----: | -------------------------- | ------: | -----: | ----------------------------------- |
+| bare       | no (empty diff)         |    25 | 24 Bash                    | 1045.1k |    101 | `sandboxConfigForSdk.test.ts`: pass |
+| threadnote | no (fail-to-pass fails) |    25 | 1 `context_brief`, 24 Bash | 1076.5k |    109 | `sandboxConfigForSdk.test.ts`: pass |
 
 - H5 worked: both arms built and ran a test file. Neither ran the launcher test (the fail-to-pass file).
 - Both arms found that the `extension-data` write grant already exists (`sandboxConfigForSdk.ts`,
