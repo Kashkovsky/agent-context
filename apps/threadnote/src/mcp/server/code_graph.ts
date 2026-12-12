@@ -154,14 +154,14 @@ export function registerContextBriefTool(server: EffectMcpServerAdapter, config:
         codeRefs: McpInput.stringOrStrings('Repo-relative paths or cgs_ ids', {
           maximumItems: CONTEXT_BRIEF_MAXIMUM_CODE_REFS,
         }),
-        detail: McpInput.literals(['compact', 'source']),
+        detail: McpInput.literals(['compact', 'source'], 'source adds excerpts'),
         mode: McpInput.literals(['brief', 'locate', 'explain', 'trace', 'impact', 'resume', 'navigate']),
         continuation: McpInput.string('From a prior navigate answer'),
         project: McpInput.string('Graph project, not a memory tag'),
-        responseFormat: McpInput.literals(['dual', 'agent']),
+        responseFormat: McpInput.literals(['dual', 'agent'], 'dual adds structured content'),
         surface: McpInput.string(),
         task: McpInput.string(),
-        workset: McpInput.string(),
+        workset: McpInput.string('Prepared workset; replaces callerCwd'),
       },
     },
     ({
