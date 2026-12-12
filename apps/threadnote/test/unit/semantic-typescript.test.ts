@@ -836,7 +836,7 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
         const fs = yield* FileSystem.FileSystem;
         const repo = yield* gitRepo('semantic-packed-');
         yield* repo.git('add', '-A');
-        yield* repo.git('commit', '-qm', 'first');
+        yield* repo.git('-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-qm', 'first');
         const oid = EffectString.trim((yield* repo.git('rev-parse', 'HEAD')).stdout);
         const head = EffectString.trim((yield* repo.git('symbolic-ref', 'HEAD')).stdout);
         const tags = EffectArray.join(
@@ -902,6 +902,23 @@ describe.skipIf(process.platform === 'win32')('semantic coordinator with pinned 
         TestClock.withLive,
       ),
     30000,
+  );
+  effectIt.effect('reads a reftable layout whose refs/heads is a file without refusing the repository', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'semantic-reftable-layout-'}));
+      yield* fs.writeFileString(path.join(root, 'tsconfig.json'), '{"compilerOptions":{}}');
+      // Reftable keeps HEAD as a fixed stub and refs/heads as a plain file, so the loose ref path cannot exist.
+      yield* fs.makeDirectory(path.join(root, '.git', 'refs'), {recursive: true});
+      yield* fs.writeFileString(path.join(root, '.git', 'HEAD'), 'ref: refs/heads/.invalid\n');
+      yield* fs.writeFileString(path.join(root, '.git', 'refs', 'heads'), 'this repository uses the reftable format\n');
+      expect(yield* semanticTreeDigest(root, true)).toMatch(/^[a-f0-9]{64}$/u);
+    }).pipe(
+      // oxlint-disable-next-line effecttsgo/strict-effect-provide -- Narrow filesystem test entrypoint.
+      Effect.provide(coordinatorIo),
+      TestClock.withLive,
+    ),
   );
   effectIt.effect('reads project configuration and Git metadata without an unbounded text read', () =>
     Effect.gen(function* () {

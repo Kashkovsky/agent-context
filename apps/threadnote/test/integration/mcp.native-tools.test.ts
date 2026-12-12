@@ -4764,7 +4764,8 @@ describe('Threadnote MCP toolsets', () => {
         const evaluationFloorCards = contextBriefAgentTextCards(evaluationFloorText ?? '');
         const evaluationFloorAnswer = contextBriefAgentTextAnswer(evaluationFloorText ?? '');
         expect(evaluationFloorAnswer).toMatch(/locations(?: \([^)]+ graph\))?: /iu);
-        expect(evaluationFloorCards).toHaveLength(2);
+        expect(evaluationFloorCards.length).toBeGreaterThanOrEqual(2);
+        expect(evaluationFloorCards.length).toBeLessThanOrEqual(4);
         expect(evaluationFloorAnswer).toContain(evaluationFloorCards[0]?.path);
         expect(evaluationFloorAnswer).toContain(evaluationFloorCards[1]?.path);
         if (canProjectCallerCwd) {

@@ -236,11 +236,11 @@ effectIt.layer(citationPlatformLayer)(it => {
   it.effect('rebinds a Gemma lane when its graph recipe changes while retaining BGE recipe identity', () =>
     Effect.gen(function* () {
       const {sql, enqueue} = yield* fixture;
-      const gemmaV1 = {...model, id: 'embeddinggemma-2-q8'};
+      const gemmaV1 = {...model, id: 'embeddinggemma-2-q8', templateVersion: 2};
       const gemmaV2 = {...gemmaV1, templateVersion: graphEmbeddingTemplateVersion({id: gemmaV1.id})};
-      const bgeV1 = {...model, id: 'bge-small-en-v1.5-q8'};
-      expect(gemmaV1.templateVersion).toBe(1);
-      expect(gemmaV2.templateVersion).toBe(2);
+      const bgeV1 = {...model, id: 'bge-small-en-v1.5-q8', templateVersion: 2};
+      expect(gemmaV1.templateVersion).toBe(2);
+      expect(gemmaV2.templateVersion).toBe(3);
       expect(codeGraphEmbeddingDemandSameModel(gemmaV1, gemmaV2)).toBe(false);
       expect(
         codeGraphEmbeddingDemandSameModel(bgeV1, {

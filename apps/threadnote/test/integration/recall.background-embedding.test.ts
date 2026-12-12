@@ -1,5 +1,15 @@
 import {it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Effect, Exit, FileSystem, Path, Predicate, Schema, String as EffectString} from 'effect';
+import {
+  Array as EffectArray,
+  Effect,
+  Exit,
+  FileSystem,
+  Option,
+  Path,
+  Predicate,
+  Schema,
+  String as EffectString,
+} from 'effect';
 import {TestClock} from 'effect/testing';
 import {expect} from 'vitest';
 import {makeBackgroundInferenceAdmission} from '@threadnote/inference/background/admission';
@@ -166,8 +176,31 @@ effectIt.effect(
       }
       const observed = yield* records(home);
       const calls = EffectArray.filter(observed, row => row.event === 'inference');
-      expect(calls).toHaveLength(3);
-      expect(EffectArray.every(calls, row => row.inputs === 1 && row.pool === 1)).toBe(true);
+      // Attribute each call to its worker through the model child that the worker spawned.
+      const graphPid = Option.map(
+        EffectArray.findFirst(observed, row => row.event === 'worker-ready'),
+        row => row.pid,
+      );
+      const graphModels = new Set(
+        EffectArray.map(
+          EffectArray.filter(observed, row => row.event === 'model-spawn' && Option.contains(graphPid, row.pid)),
+          row => row.childPid,
+        ),
+      );
+      // The graph worker embeds its page of two symbols in one call; recall embeds its one changed document.
+      expect(
+        EffectArray.map(
+          EffectArray.filter(calls, row => graphModels.has(row.pid)),
+          row => row.inputs,
+        ),
+      ).toEqual([2]);
+      expect(
+        EffectArray.map(
+          EffectArray.filter(calls, row => !graphModels.has(row.pid)),
+          row => row.inputs,
+        ),
+      ).toEqual([1]);
+      expect(EffectArray.every(calls, row => row.pool === 1)).toBe(true);
       let active = 0;
       for (const row of observed) {
         if (row.event === 'inference') {

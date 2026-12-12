@@ -443,8 +443,14 @@ const readGitMetadata = Effect.fn('semantic.gitMetadataEntries')(function* (cano
         return yield* invalid('.git/HEAD');
       const file = path.join(common, ref);
       const packed = path.join(common, 'packed-refs');
-      if (yield* fs.exists(file))
-        entries.push([label('git:ref'), yield* gitMetadataText(file, `${prefix}.git/${ref}`)]);
+      // Reftable keeps refs/heads as a plain file, so a loose ref below it is absent, not unreadable.
+      const loose = yield* fs.exists(file).pipe(
+        Effect.catchIf(
+          error => errorCause(error) === 'ENOTDIR',
+          () => Effect.succeed(false),
+        ),
+      );
+      if (loose) entries.push([label('git:ref'), yield* gitMetadataText(file, `${prefix}.git/${ref}`)]);
       else if (yield* fs.exists(packed)) {
         const value = yield* packedRef(packed, ref).pipe(
           Effect.mapError(diagnosed('git-metadata', `${prefix}.git/packed-refs`, 'git-metadata-invalid')),

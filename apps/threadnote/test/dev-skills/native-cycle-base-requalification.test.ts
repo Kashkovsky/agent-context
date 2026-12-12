@@ -372,25 +372,29 @@ describe('native cycle approved base requalification', () => {
           expect(yield* f.fs.readFileString(f.statePath())).toBe(saved);
           yield* f.git(['update-ref', 'refs/heads/main', f.fields.baseRequalification.ontoHead]);
         }
-        expect(
-          yield* f.mutate('validate-review', {
-            snapshotId: snapshot.snapshotId,
-            attemptId: 'wrong-mode',
-            report: report(snapshot, 'incremental', 'carried'),
-          }),
-        ).toMatchObject({status: 'error'});
+        // A wrong recording mode is malformed input, so it is refused without an attempt.
+        refused(
+          yield* f
+            .mutate('validate-review', {
+              snapshotId: snapshot.snapshotId,
+              attemptId: 'wrong-mode',
+              report: report(snapshot, 'incremental', 'carried'),
+            })
+            .pipe(Effect.result),
+          'review-input-invalid',
+        );
         expect(
           yield* f.mutate('validate-review', {
             snapshotId: snapshot.snapshotId,
             attemptId: 'dropped-finding',
             report: {...report(snapshot, 'full'), findings: []},
           }),
-        ).toMatchObject({status: 'error'});
+        ).toMatchObject({status: 'error', code: 'invalid-cycle-review'});
         expect(
           yield* f.mutate('validate-review', {
             snapshotId: snapshot.snapshotId,
             attemptId: 'full-review',
-            userAuthority: 'The fixture authorizes a corrected report after the two retained malformed attempts.',
+            userAuthority: 'The fixture authorizes a corrected report after the retained invalid attempt.',
             report: report(snapshot, 'full', 'carried'),
           }),
         ).toMatchObject({status: 'ok'});
@@ -421,7 +425,7 @@ describe('native cycle approved base requalification', () => {
           }),
         ).toMatchObject({status: 'ok'});
         const final = decodeNativeCycleRuntime(JSON.parse(yield* f.fs.readFileString(f.statePath())).cycle);
-        expect(final.attempts).toHaveLength(5);
+        expect(final.attempts).toHaveLength(4);
         expect(final.reviews.at(-1)?.report.findings[0]).toMatchObject({id: finding.id, state: 'carried'});
         fc.assert(
           fc.property(fc.string({minLength: 1, maxLength: 24}), suffix => {

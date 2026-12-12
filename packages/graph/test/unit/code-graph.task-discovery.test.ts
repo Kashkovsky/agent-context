@@ -35,6 +35,7 @@ import {
 } from '@threadnote/graph/query/task_discovery';
 import {BODY_DISCOVERY_PREFIX} from '@threadnote/graph/languages/body_discovery';
 import {
+  TASK_COOCCURRENCE_ANCHOR_OWNERS,
   taskCooccurrenceV2Statement,
   taskPostingStatement,
   taskPostingV2Statement,
@@ -42,7 +43,6 @@ import {
   taskEligibleStatement,
   taskNodeStatement,
   taskHeaderStatement,
-  TASK_COOCCURRENCE_ANCHOR_OWNERS,
 } from '@threadnote/graph/store/query/core';
 import {decodeStoredCodeGraphFact} from '@threadnote/graph/fact/storage';
 import {sha256HexSync} from '@threadnote/platform/sha256';
@@ -962,13 +962,12 @@ effectIt.layer(citationPlatformLayer)(it => {
                         });
                         expect(budget.remainingReads).toBeGreaterThanOrEqual(0);
                         expect(budget.remainingBytes).toBeGreaterThanOrEqual(0);
-                        // The co-occurrence read examines up to the anchor-owner bound, not only the returned postings.
-                        expect(acquired.evidence.counters.metadataPostings).toBeLessThanOrEqual(
-                          TASK_COOCCURRENCE_ANCHOR_OWNERS,
-                        );
-                        expect(acquired.evidence.counters.bodyPostings).toBeLessThanOrEqual(
-                          TASK_COOCCURRENCE_ANCHOR_OWNERS,
-                        );
+                        // A self-contained snapshot examines up to the co-occurrence anchor-owner bound, not only the returned
+                        // postings; an overlay keeps the 128-row merged cursor.
+                        const postingBound =
+                          current.snapshot.baseSnapshotId === undefined ? TASK_COOCCURRENCE_ANCHOR_OWNERS : 128;
+                        expect(acquired.evidence.counters.metadataPostings).toBeLessThanOrEqual(postingBound);
+                        expect(acquired.evidence.counters.bodyPostings).toBeLessThanOrEqual(postingBound);
                         return acquired;
                       });
                     const ordinary = yield* store.searchSymbols(

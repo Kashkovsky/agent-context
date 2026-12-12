@@ -1408,9 +1408,10 @@ const runNativeCycleRequest = <R>(
           const {snapshot} = yield* from(getSnapshot);
           if (snapshot.phaseHash !== state.phases[snapshot.phaseId].phaseHash)
             return yield* fail('review-stale', 'The material phase contract changed since this snapshot.');
-          // A review is about the immutable snapshot, whose tree is pinned, so recording it must not depend on where
-          // HEAD or the checked-out branch is now. Validation and delivery still compare the live source.
-          yield* verifyNativeCycleSnapshotEvidence(repo, snapshot);
+          // A review is about the immutable snapshot, whose tree is pinned, so recording it does not depend on the
+          // checked-out branch, only on the snapshot commit staying in the history of HEAD. Validation and delivery
+          // still compare the live source.
+          yield* verifyNativeCycleSnapshotEvidence(repo, snapshot, {reviewable: true});
           const attemptId = yield* from(() => required(request.attemptId, 'an immutable review attemptId'));
           const raw = stableJson(request.report ?? null);
           if (new TextEncoder().encode(raw).byteLength > 65_536)

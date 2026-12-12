@@ -17,7 +17,7 @@ describe('code graph embedding profiles', () => {
     expect(gemma.dimensions).toBe(768);
     expect(graphEmbeddingQueryPrefix(gemma)).toBe('task: search result | query: ');
     expect(graphEmbeddingMinimumScore(gemma)).toBe(0.7313320191591935);
-    expect(graphEmbeddingTemplateVersion(gemma)).toBe(2);
+    expect(graphEmbeddingTemplateVersion(gemma)).toBe(3);
     expect(
       graphEmbeddingDocumentInput(
         gemma.id,
@@ -35,7 +35,7 @@ describe('code graph embedding profiles', () => {
       'kind symbol',
     );
     expect(graphEmbeddingMinimumScore(bge)).toBe(0.64);
-    expect(graphEmbeddingTemplateVersion(bge)).toBe(1);
+    expect(graphEmbeddingTemplateVersion(bge)).toBe(2);
   });
 
   it('adds one dynamic Gemma title prefix for every qualified name and projected text', () => {

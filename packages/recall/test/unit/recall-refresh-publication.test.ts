@@ -28,11 +28,15 @@ import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-pol
 import {ResourceStore} from '@threadnote/store/resource-store';
 import {resourceAccountMutationGenerationPath, resourceAccountMutationLockPath} from '@threadnote/store/resource/lock';
 import {recallResourceInvalidationLayer} from '@threadnote/recall/resource-invalidation';
+import {refreshRecallDerivedIndexesAfterCanonicalMutation} from '@threadnote/recall/mcp/refresh';
+import {LocalModelCatalog} from '@threadnote/inference/models/catalog';
+import {LocalModelStore, type LocalModelStoreShape} from '@threadnote/inference/models/store';
 import {
   loadRecallIndexData,
   readRecallIndexData,
   recallIndexDatabaseFilename,
   recallIndexStatus,
+  RECALL_NOT_INITIALIZED_REASON,
   expireRecallIndexValidation,
   withRecallIdentityAdmission,
   type RecallIndexProgress,
@@ -976,3 +980,42 @@ for (const race of [
       }
     }).pipe(provide, TestClock.withLive),
   );
+
+effectIt.effect(
+  'refreshes after a canonical write while another process has not yet initialized the recall database',
+  () =>
+    Effect.gen(function* () {
+      const f = yield* fixture(1);
+      // A first lexical build creates the schema before it writes initialized=true; a second process sees that state.
+      const {databasePath} = yield* recallIndexStatus(f.config);
+      yield* useDatabase(databasePath, db => db.query("DELETE FROM metadata WHERE key = 'initialized'").run());
+      expect((yield* recallIndexStatus(f.config)).reason).toBe(RECALL_NOT_INITIALIZED_REASON);
+      yield* f.write(1, 'alpha written before initialization');
+      const outcome = yield* refreshRecallDerivedIndexesAfterCanonicalMutation(f.config, [
+        'threadnote://user/me/memories/durable/1.md',
+      ]).pipe(
+        Effect.provideService(
+          LocalModelCatalog,
+          LocalModelCatalog.of({
+            get: () => Effect.die('Unexpected model lookup'),
+            list: () => Effect.succeed([]),
+            selected: () => Effect.die('Unexpected model selection'),
+          }),
+        ),
+        Effect.provideService(
+          LocalModelStore,
+          LocalModelStore.of({
+            install: () => Effect.die('Unexpected model installation'),
+            path: home => `${home}/models/none.gguf`,
+            remove: () => Effect.succeed(false),
+            status: () => Effect.die('Unexpected model status'),
+            verify: () => Effect.die('Unexpected model verification'),
+          } satisfies LocalModelStoreShape),
+        ),
+      );
+      expect(outcome.state).not.toBe('blocked');
+      expect((yield* recallIndexStatus(f.config)).ready).toBe(true);
+      const data = yield* readRecallIndexData(f.config, {includeInactive: false, memoryIds: ['tn_1']});
+      expect(data.candidates[0]?.text).toContain('alpha written before initialization');
+    }).pipe(provide, TestClock.withLive),
+);

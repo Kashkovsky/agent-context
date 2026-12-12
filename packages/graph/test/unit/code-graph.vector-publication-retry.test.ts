@@ -104,7 +104,6 @@ const fixture = Effect.gen(function* () {
   const home = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-publication-retry-'});
   yield* selectLocalModel(home, catalog, 'embedding', manifest.id);
   const layout = codeGraphLayout(path, home, target.repositoryId, target.worktreeId);
-  // With no reusable source, one step infers both symbols in one batch.
   const batches: number[] = [];
   const installation = {
     bytes: manifest.size,
@@ -155,6 +154,7 @@ const fixture = Effect.gen(function* () {
           threadnoteHome: home,
           ownerToken,
           maximumSteps: 1,
+          maximumInferenceSymbolsPerStep: 1,
           publication,
           ...(retainPublicationClaimOnFailure === undefined ? {} : {retainPublicationClaimOnFailure}),
         });
@@ -208,7 +208,7 @@ effectIt.layer(Layer.mergeAll(citationPlatformLayer, LocalModelCatalog.layer(BUI
           expect(state.progress).toMatchObject([{owner_token: 'same-owner'}]);
           expect(state.progress[0].expires_at).toBeGreaterThan(yield* Clock.currentTimeMillis);
           expect(state.pointers).toEqual([]);
-          expect(f.batches).toEqual([2]);
+          expect(f.batches).toEqual([1, 1]);
         }
         const before = yield* inspect(f.filename);
         expect(yield* f.run('same-owner', attach)).toMatchObject({ready: true, embedded: 0, reused: 2});
@@ -219,7 +219,7 @@ effectIt.layer(Layer.mergeAll(citationPlatformLayer, LocalModelCatalog.layer(BUI
         expect(after.pointers).toEqual([
           {worktree_id: f.layout.worktreeId, generation: before.generations[0].generation},
         ]);
-        expect(f.batches).toEqual([2]);
+        expect(f.batches).toEqual([1, 1]);
         expect(
           isCodeGraphEmbeddingWorkerContention(
             CodeGraphDiskCapacityPressureError.make({message: 'No space', operation: 'publish'}),
@@ -255,7 +255,7 @@ effectIt.layer(Layer.mergeAll(citationPlatformLayer, LocalModelCatalog.layer(BUI
         expect(before.progress[0].expires_at).toBeGreaterThan(yield* Clock.currentTimeMillis);
         expect(yield* f.run('validation-owner', attach)).toMatchObject({ready: true});
         expect((yield* inspect(f.filename)).progress).toEqual([]);
-        expect(f.batches).toEqual([2]);
+        expect(f.batches).toEqual([1, 1]);
       }).pipe(TestClock.withLive),
     );
   }
@@ -290,7 +290,7 @@ effectIt.layer(Layer.mergeAll(citationPlatformLayer, LocalModelCatalog.layer(BUI
         const before = yield* inspect(f.filename);
         expect(before.progress).toMatchObject([{owner_token: 'first-owner', expires_at: 0}]);
         expect(before.pointers).toEqual([]);
-        expect(f.batches).toEqual([2]);
+        expect(f.batches).toEqual([1, 1]);
         expect(yield* Clock.currentTimeMillis).toBeLessThan(originalExpiry);
         expect(yield* f.run('fresh-owner', attach)).toMatchObject({ready: true, embedded: 0, reused: 2});
         const after = yield* inspect(f.filename);
@@ -300,7 +300,7 @@ effectIt.layer(Layer.mergeAll(citationPlatformLayer, LocalModelCatalog.layer(BUI
         expect(after.pointers).toEqual([
           {worktree_id: f.layout.worktreeId, generation: before.generations[0].generation},
         ]);
-        expect(f.batches).toEqual([2]);
+        expect(f.batches).toEqual([1, 1]);
       }).pipe(TestClock.withLive),
     );
   }
@@ -337,7 +337,7 @@ effectIt.layer(Layer.mergeAll(citationPlatformLayer, LocalModelCatalog.layer(BUI
       expect(attached.pointers).toEqual([
         {worktree_id: f.layout.worktreeId, generation: pinned.generations[0].generation},
       ]);
-      expect(f.batches).toEqual([2]);
+      expect(f.batches).toEqual([1, 1]);
     }).pipe(TestClock.withLive),
   );
 });

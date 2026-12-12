@@ -517,10 +517,10 @@ describe('native task actions', () => {
   );
 
   effectIt.effect(
-    'records a review of its immutable snapshot after HEAD moved or detached, but not its validation',
+    'records a review of its immutable snapshot after HEAD moved or detached, but not its validation or a rewrite',
     () =>
       Effect.gen(function* () {
-        for (const mode of ['moved', 'detached'] as const) {
+        for (const mode of ['moved', 'detached', 'rewritten'] as const) {
           const f = yield* fixture(['one'], 'local');
           yield* f.mutate('begin-phase', {phaseId: 'one'});
           const work = object(
@@ -541,6 +541,9 @@ describe('native task actions', () => {
             yield* f.fs.writeFileString(f.path.join(f.repo, 'source.ts'), 'export const fixture = "fix";\n');
             yield* f.git(['add', 'source.ts']);
             yield* f.git(['commit', '-m', 'Fix after snapshot']);
+          } else if (mode === 'rewritten') {
+            // A rebase-like rewrite takes the snapshot commit out of the branch history.
+            yield* f.git(['commit', '--amend', '-m', 'Rewritten implementation']);
           } else yield* f.git(['checkout', '--detach']);
           const recordReview = () =>
             runNativeTaskAction(f.config, {
@@ -558,6 +561,10 @@ describe('native task actions', () => {
                 findings: [],
               },
             });
+          if (mode === 'rewritten') {
+            expect(yield* recordReview().pipe(Effect.result)).toMatchObject({failure: {code: 'source-drift'}});
+            continue;
+          }
           const review = object(yield* recordReview());
           expect(review.status).toBe('recorded');
           if (mode === 'moved') {
