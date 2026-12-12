@@ -25,7 +25,7 @@ qualified Workset endpoints; `impact` finds reverse dependencies; `topology` sum
 supports `stats`, `communities`, `community`, `groups`, `hubs`, `surprises`, `confidence`, and `full`.
 
 Freshness defaults to `current`. `ready` can use stale evidence or refresh. `allow-stale` never indexes.
-A missing graph needs `threadnote graph index` or `analyze_code_graph` with `freshness: "ready"`. Structural queries work when `graph index` returns; embedding runs in the background.
+A missing graph needs `threadnote graph index` or `analyze_code_graph` with `freshness: "ready"`. Structural queries work when `graph index` returns; embedding runs later.
 Use current evidence for exact path, impact, or citation claims.
 
 For local `inspect_code_graph`, omit `responseFormat` for schema-aware text-only `agent` output; budgets apply after

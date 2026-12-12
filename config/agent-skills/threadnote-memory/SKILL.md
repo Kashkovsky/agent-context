@@ -39,13 +39,13 @@ resume cannot activate. Cite verification. Current writes use `citationPolicy: "
 `finalize_code_refs` or `threadnote finalize-code-refs`. Replace unresolved locators; never share pending anchors.
 Publish approved durable memory with `share_publish`; use `share_propose` only for applied reviewed deltas.
 
-Maintenance (`core` toolset): `threadnote context check --project <name>` checks citations. Health:
+Maintenance: `threadnote context check --project <name>` checks citations. Health:
 `context_health`, `context_health_aggregate`, `context_health_repair_preview`, `context_health_repair_apply`,
-`context_metadata_preview`, `context_metadata_apply`, `context_health_schedule`. Record `recall_feedback`; inspect
+`context_metadata_preview`, `context_metadata_apply`, `context_health_schedule`. Record `recall_feedback`; see
 `threadnote value report`. `procedure_publish_preview` precedes approved `procedure_publish_apply`; verify with
 `threadnote procedure verify <manifest>`. Use `threadnote guidance import`, `threadnote guidance project`, and
 `threadnote_guide`; procedures never auto-execute and tool-returned actions guide
-uncommon recovery.
+uncommon recovery. Its MCP tools need `--toolset core`.
 
 Write memories in the Threadnote STE profile: short active one-topic sentences, condition first; code, paths and names
 verbatim in backticks.
