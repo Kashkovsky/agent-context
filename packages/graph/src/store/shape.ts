@@ -824,11 +824,16 @@ export interface CodeGraphStoreShape {
     limit: number,
     selection?: 'exact-preview',
   ) => Effect.Effect<readonly CodeGraphQueryNode[], CodeGraphStoreFailure>;
+  /**
+   * One page of at most `limit` symbols per query. With `documentationReserve`, a full page is followed by up to that
+   * many documentation symbols that the same search ranked below the page; the first `limit` rows stay the page.
+   */
   readonly searchSymbolsMany: (
     databasePath: string,
     snapshotId: string,
     queries: readonly string[],
     limit: number,
+    documentationReserve?: number,
   ) => Effect.Effect<readonly (readonly CodeGraphQueryNode[])[], CodeGraphStoreFailure>;
   readonly searchSymbolsByPaths: (
     databasePath: string,

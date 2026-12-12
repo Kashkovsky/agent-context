@@ -67,6 +67,7 @@ import {
   effectiveEdgesCte,
   effectiveSnapshotParameters,
   effectiveSymbolsCte,
+  codeGraphSymbolPathClass,
   legacyLexicalTermBranch,
   normalizeExactSearchPath,
   reusableFileBlobTargets,
@@ -1642,6 +1643,7 @@ const selectSearchSymbolsWithSql = Effect.fn('codeGraph.selectSearchSymbolsWithS
   baseSnapshotId: string | undefined,
   query: string,
   limit: number,
+  documentationReserve = 0,
 ) {
   const terms = normalizedTerms(query).slice(0, 24);
   const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
@@ -1736,28 +1738,37 @@ const selectSearchSymbolsWithSql = Effect.fn('codeGraph.selectSearchSymbolsWithS
   const exactIds = new Set(exactEvidence.keys());
   // Admit exact identities before the bounded page is truncated, then retain
   // the established path and side-effect-owner ordering within that page.
-  const reservedExact = EffectArray.filter(
-    ranked,
-    (row, __effectArrayIndex) => __effectArrayIndex in ranked && exactIds.has(row.id),
-  ).slice(0, safeLimit);
-  const selected = [
-    ...reservedExact,
-    ...EffectArray.filter(ranked, row => !exactIds.has(row.id)).slice(0, safeLimit - reservedExact.length),
-  ].sort(compareRows);
-  return EffectArray.map(selected, rankedNode);
+  const exactRanked = EffectArray.filter(ranked, row => exactIds.has(row.id));
+  const otherRanked = EffectArray.filter(ranked, row => !exactIds.has(row.id));
+  const page = (size: number) => {
+    const reservedExact = exactRanked.slice(0, size);
+    return [...reservedExact, ...otherRanked.slice(0, size - reservedExact.length)].sort(compareRows);
+  };
+  const selected = page(safeLimit);
+  const reserve = Math.max(0, Math.floor(documentationReserve));
+  if (reserve === 0 || selected.length < safeLimit) return EffectArray.map(selected, rankedNode);
+  // Documentation rows of a page widened by the reserve follow the page, so a caller can reserve a seed for prose
+  // without a second search. The page itself does not change.
+  const selectedIds = new Set(EffectArray.map(selected, row => row.id));
+  const documentation = EffectArray.filter(
+    page(Math.min(500, safeLimit + reserve)),
+    row => !selectedIds.has(row.id) && codeGraphSymbolPathClass(row.path) === 'documentation',
+  );
+  return EffectArray.map([...selected, ...documentation], rankedNode);
 });
 
 const selectSearchSymbolsMany = Effect.fn('codeGraph.selectSearchSymbolsMany')(function* (
   snapshotId: string,
   queries: readonly string[],
   limit: number,
+  documentationReserve?: number,
 ) {
   const sql = yield* SqlClient.SqlClient;
   yield* configureConnection(sql);
   const baseSnapshotId = yield* selectBaseSnapshotId(sql, snapshotId);
   return yield* Effect.forEach(
     queries,
-    query => selectSearchSymbolsWithSql(sql, snapshotId, baseSnapshotId, query, limit),
+    query => selectSearchSymbolsWithSql(sql, snapshotId, baseSnapshotId, query, limit, documentationReserve),
     {concurrency: 1},
   );
 });

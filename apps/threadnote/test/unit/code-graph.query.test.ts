@@ -1007,18 +1007,39 @@ describe('code graph query budgets', () => {
         name: `lexical${index}`,
         qualifiedName: `lexical${index}`,
       }));
+      // The search ranked this documentation symbol below its full page and returns it after the page.
+      const documentation = {
+        ...seed,
+        contentHash: 'documentation-hash',
+        documentation: 'How a high-cardinality exact identifier is resolved.',
+        id: 'documentation',
+        kind: 'heading',
+        language: 'markdown',
+        name: 'Identifier resolution',
+        path: 'docs/identifiers.md',
+        qualifiedName: 'Identifier resolution',
+        score: 0.001,
+      };
       const calls: string[] = [];
+      const reserves: (number | undefined)[] = [];
       const store = traversalStore({
         edgesForNodes: () =>
           Effect.sync(() => {
             calls.push('adjacency');
             return [];
           }),
-        searchSymbolsMany: () =>
+        searchSymbolsMany: (
+          _databasePath: string,
+          _snapshotId: string,
+          _queries: readonly string[],
+          _limit: number,
+          documentationReserve?: number,
+        ) =>
           Effect.gen(function* () {
             calls.push('search');
+            reserves.push(documentationReserve);
             yield* TestClock.adjust(2_001);
-            return [lexicalMatches];
+            return [[...lexicalMatches, documentation]];
           }),
         symbolsByIds: () =>
           Effect.sync(() => {
@@ -1045,8 +1066,11 @@ describe('code graph query budgets', () => {
 
       expect(result.nodes).toHaveLength(12);
       expect(result.warnings).not.toContain('Graph traversal reached its elapsed-time budget; results are partial.');
-      // No documentation symbol is a seed, so the wider documentation page is a second lexical lookup outside the budget.
-      expect(calls).toEqual(['search', 'search', 'adjacency', 'hydration']);
+      // One search gives both the page and the documentation reserve, which takes the last seed.
+      expect(calls).toEqual(['search', 'adjacency', 'hydration']);
+      expect(reserves).toEqual([12]);
+      expect(EffectArray.map(result.nodes, node => node.id)).toContain('documentation');
+      expect(EffectArray.filter(result.nodes, node => EffectString.startsWith('lexical-')(node.id))).toHaveLength(11);
     }),
   );
 

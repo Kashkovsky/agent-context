@@ -81,6 +81,31 @@ effectIt.effect('ranks qualified identities first and fixture copies below produ
   ).pipe(provideTestLayer(ApplicationLayer)),
 );
 
+effectIt.effect('returns documentation cut from a full page after the unchanged page only when reserved', () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const store = yield* CodeGraphStore;
+      const root = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-graph-documentation-reserve-'});
+      const databasePath = path.join(root, 'graph-v3.sqlite');
+      yield* store.initialize(databasePath);
+      yield* Effect.sync(() => insertDocumentationReserveFixture(databasePath));
+      const ids = (pages: readonly (readonly {readonly id: string}[])[]) =>
+        EffectArray.map(pages, page => EffectArray.map(page, node => node.id));
+
+      const page = ids(yield* store.searchSymbolsMany(databasePath, snapshotId, ['lock recovery'], 3));
+      const reserved = ids(yield* store.searchSymbolsMany(databasePath, snapshotId, ['lock recovery'], 3, 2));
+      const unfilled = ids(yield* store.searchSymbolsMany(databasePath, snapshotId, ['lock recovery'], 20, 2));
+
+      expect(page).toEqual([['code-0', 'code-1', 'code-2']]);
+      expect(reserved).toEqual([['code-0', 'code-1', 'code-2', 'documentation-0', 'documentation-1']]);
+      // A page with room holds every candidate, so nothing follows it.
+      expect(unfilled[0]).toHaveLength(6);
+    }),
+  ).pipe(provideTestLayer(ApplicationLayer)),
+);
+
 fcEffectProp(
   effectIt,
   'keeps exact identity in bounded result pages above the lexical candidate floor',
@@ -259,6 +284,46 @@ function insertQualifiedIdentityFixture(databasePath: string): void {
         'test.PsiElement',
         'java/java-tests/testSrc/test/PsiElement.java',
       );
+    })();
+  } finally {
+    database.close(false);
+  }
+}
+
+/** Code symbols outrank the documentation headings; a page of three plus a reserve of two holds two of them. */
+function insertDocumentationReserveFixture(databasePath: string): void {
+  const database = new Database(databasePath, {strict: true});
+  try {
+    database.transaction(() => {
+      const {insertSymbol, insertTerm} = insertRankingSnapshot(database, 6);
+      for (let index = 0; index < 3; index += 1) {
+        const id = `code-${index}`;
+        insertSymbol.run(
+          snapshotId,
+          id,
+          `hash-${id}`,
+          'function',
+          `lockRecovery${index}`,
+          id,
+          `src/lock-${index}.ts`,
+          spanJson,
+        );
+        for (const term of ['lock', 'recovery']) insertTerm.run(snapshotId, term, id, 10 - index);
+      }
+      for (let index = 0; index < 3; index += 1) {
+        const id = `documentation-${index}`;
+        insertSymbol.run(
+          snapshotId,
+          id,
+          `hash-${id}`,
+          'heading',
+          `Lock recovery ${index}`,
+          id,
+          `docs/lock-${index}.md`,
+          spanJson,
+        );
+        for (const term of ['lock', 'recovery']) insertTerm.run(snapshotId, term, id, 3 - index);
+      }
     })();
   } finally {
     database.close(false);
