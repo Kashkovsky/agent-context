@@ -90,7 +90,12 @@ import {
 } from '@threadnote/graph/cli/freshness';
 import {exportCodeGraph, type CodeGraphExportFormat, type CodeGraphExportLimit} from '@threadnote/graph/export';
 import {readCodeGraphBuildStatuses, selectCodeGraphBuildStatuses} from '@threadnote/graph/build_status';
-import {compactCodeGraphStorage, inspectCodeGraphStorage, type CodeGraphStorage} from '@threadnote/graph/storage';
+import {
+  CodeGraphCompactionSpaceError,
+  compactCodeGraphStorage,
+  inspectCodeGraphStorage,
+  type CodeGraphStorage,
+} from '@threadnote/graph/storage';
 import {closeOutCodeGraphIndexStorage} from '@threadnote/graph/maintenance/index_closeout';
 import {
   resolveCodeGraphStatusOptions,
@@ -1753,27 +1758,58 @@ export const runCodeGraphRemoveView = Effect.fn('codeGraph.command.removeView')(
   if (targetFailure) return yield* Effect.fail(targetFailure);
 });
 
+/** JSON refusal for `graph compact --json`; the command then exits non-zero. */
+function codeGraphCompactionRefusal(checkoutId: string, error: CodeGraphCompactionSpaceError) {
+  return {
+    action: 'refused',
+    availableBytes: error.availableBytes,
+    checkoutId,
+    databaseVolumeBytes: error.databaseVolumeBytes,
+    message: error.message,
+    next:
+      error.volume === 'shared' && error.availableBytes >= error.databaseVolumeBytes
+        ? 'rerun-with-temp-dir-on-another-volume'
+        : 'free-disk-space',
+    reason: 'insufficient-disk-space',
+    requiredBytes: error.requiredBytes,
+    temporaryVolumeBytes: error.temporaryVolumeBytes,
+    type: 'code-graph-compaction',
+    version: 1,
+    volume: error.volume,
+  };
+}
+
 export const runCodeGraphCompact = Effect.fn('codeGraph.command.compact')(function* (
   config: RuntimeConfig,
   options: CwdOption &
-    ExpectedRepositoryIdentityOption & {readonly dryRun?: boolean; readonly force?: boolean; readonly json?: boolean},
+    ExpectedRepositoryIdentityOption & {
+      readonly dryRun?: boolean;
+      readonly force?: boolean;
+      readonly json?: boolean;
+      readonly tempDir?: string;
+    },
 ) {
   const cwd = yield* commandCwd(options.cwd);
+  const path = yield* Path.Path;
+  const temporaryDirectory = options.tempDir === undefined ? undefined : path.resolve(cwd, options.tempDir);
   const identity = yield* resolveRepositoryIdentity(cwd);
   if (options.expectedIdentity && !repositoryIdentityMatchesExpectation(identity, options.expectedIdentity)) {
     return yield* CodeGraphCommandError.make({
       message: 'Repository identity does not match the requested graph target.',
     });
   }
+  const compactOptions = {dryRun: options.dryRun === true, force: options.force, temporaryDirectory};
   const summary = options.json
-    ? yield* compactCodeGraphStorage(config.agentContextHome, identity.checkoutId, {
-        dryRun: options.dryRun === true,
-        force: options.force,
-      })
+    ? yield* compactCodeGraphStorage(config.agentContextHome, identity.checkoutId, compactOptions).pipe(
+        Effect.catchIf(Schema.is(CodeGraphCompactionSpaceError), error =>
+          writeFinalCliOutput(JSON.stringify(codeGraphCompactionRefusal(identity.checkoutId, error))).pipe(
+            Effect.andThen(Effect.fail(CodeGraphCommandError.make({message: error.message}))),
+          ),
+        ),
+      )
     : yield* withProgressLine(formatCodeGraphCompactProgressLine('inspecting'), update =>
         compactCodeGraphStorage(config.agentContextHome, identity.checkoutId, {
-          dryRun: options.dryRun === true,
-          force: options.force,
+          ...compactOptions,
           onProgress: phase => update(formatCodeGraphCompactProgressLine(phase)),
         }),
       );

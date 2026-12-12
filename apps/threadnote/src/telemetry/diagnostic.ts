@@ -42,6 +42,7 @@ const SAFE_TELEMETRY_ERROR_TYPES = new Set([
   'CodeGraphLocalProvenanceError',
   'CodeGraphMaintenanceActiveError',
   'CodeGraphMaintenanceError',
+  'CodeGraphCompactionSpaceError',
   'CodeGraphMaintenanceGateError',
   'CodeGraphPromotionCapacityPlanChanged',
   'CodeGraphQueryExpansionError',
