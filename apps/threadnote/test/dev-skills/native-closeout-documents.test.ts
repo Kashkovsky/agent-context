@@ -116,19 +116,40 @@ describe('native closeout final document planning', () => {
     }),
   );
 
-  it.effect('pages verified behavior that exceeds one authoring document and links every page', () =>
+  it.effect('pages verified behavior and the handoff of a large plan and links every page', () =>
     Effect.gen(function* () {
-      // 49 scenarios with long evidence exceed the 60000-byte single-document limit several times.
+      // 49 scenarios and 8 phases with 31 criteria exceed the 60000-byte single-document limit.
+      const long = Effect2.pipe('界', EffectString.repeat(300));
       const scenarios = Array.from({length: 49}, (_, index) => ({
         scenario: {id: 'scenario-' + index, requirementIds: ['req-' + (index % 31)], given: 'Saved data.'},
-        evidence: 'Observed scenario ' + index + ' ' + Effect2.pipe('界', EffectString.repeat(300)),
+        evidence: 'Observed scenario ' + index + ' ' + long,
       }));
       const requirements = Array.from({length: 31}, (_, index) => ({id: 'req-' + index, behavior: 'Keep data.'}));
+      const phaseEvidence = Array.from({length: 8}, (_, phase) => ({
+        id: 'phase-' + phase,
+        acceptance: Array.from({length: 4}, (_, index) => ({
+          criterion: 'criterion-' + phase + '-' + index,
+          evidence: long,
+        })),
+      }));
       const base = admission(0);
       const input: NativeCloseoutAdmission = {
         ...base,
+        phaseEvidence,
         documents: {
           ...base.documents,
+          handoff: createNativeDocument({
+            kind: 'handoff',
+            title: 'Feature — Closeout handoff',
+            sections: {
+              task: 'Complete.',
+              verification:
+                'Architecture verification\nChecked.\n\nPhase acceptance evidence\n' +
+                JSON.stringify(phaseEvidence, null, 2) +
+                '\n\nAudited waivers\n[]',
+              'next-step': 'Maintain.',
+            },
+          }),
           behavior: createNativeDocument({
             kind: 'spec',
             title: 'Verified behavior',
@@ -142,8 +163,6 @@ describe('native closeout final document planning', () => {
         },
       };
       const plan = yield* planNativeCloseoutDocuments(input, [], preflight);
-      const pages = EffectArray.filter(plan, item => Effect2.pipe(item.key, EffectString.startsWith('behavior-')));
-      expect(pages.length).toBeGreaterThan(0);
       for (const item of plan) expect(new TextEncoder().encode(item.body).byteLength).toBeLessThanOrEqual(60_000);
       const behavior = EffectArray.filter(plan, item => item.key === 'behavior');
       expect(behavior[0].relations).toEqual([{type: 'references', uri: uri('behavior-1')}]);
@@ -151,18 +170,28 @@ describe('native closeout final document planning', () => {
         {type: 'references', uri: uri('behavior-1')},
         {type: 'references', uri: uri('architecture')},
       ]);
-      // Following Next links from the first page reaches every page and every scenario and requirement.
+      // Following Next links from each first page reaches every page and every entry.
       const byUri = new Map(EffectArray.map(plan, item => [item.uri, item]));
-      let text = '';
-      for (let current = byUri.get(uri('behavior')); current;) {
-        text += current.body;
-        const next = /Next: (\S+)/u.exec(current.body)?.[1];
-        current = next === undefined ? undefined : byUri.get(next);
-      }
-      expect(text).toContain('Readers lose data.');
-      for (const item of scenarios) expect(text).toContain('"id": "' + item.scenario.id + '"');
-      for (const item of requirements) expect(text).toContain('"id": "' + item.id + '"');
-      expect(text).toContain(uri('behavior-' + pages.length));
+      const follow = (key: string) => {
+        const pages = EffectArray.filter(plan, item => Effect2.pipe(item.key, EffectString.startsWith(key + '-')));
+        expect(pages.length).toBeGreaterThan(0);
+        let text = '';
+        for (let current = byUri.get(uri(key)); current;) {
+          text += current.body;
+          const next = /Next: (\S+)/u.exec(current.body)?.[1];
+          current = next === undefined ? undefined : byUri.get(next);
+        }
+        expect(text).toContain(uri(key + '-' + pages.length));
+        return text;
+      };
+      const behaviorText = follow('behavior');
+      expect(behaviorText).toContain('Readers lose data.');
+      for (const item of scenarios) expect(behaviorText).toContain('"id": "' + item.scenario.id + '"');
+      for (const item of requirements) expect(behaviorText).toContain('"id": "' + item.id + '"');
+      const handoffText = follow('handoff');
+      expect(handoffText).toContain('Audited waivers');
+      for (const phase of phaseEvidence)
+        for (const item of phase.acceptance) expect(handoffText).toContain('"criterion": "' + item.criterion + '"');
     }),
   );
 
