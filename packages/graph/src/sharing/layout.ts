@@ -19,6 +19,7 @@ export interface GraphSharingLayout {
   readonly keysRoot: string;
   readonly profilesRoot: string;
   readonly provenanceRoot: string;
+  readonly publisherCycleLockPath: string;
   readonly publisherKeyPath: string;
   readonly quarantineRoot: string;
   readonly root: string;
@@ -41,6 +42,7 @@ export function graphSharingLayout(path: Path.Path, threadnoteHome: string, casR
     keysRoot: path.join(root, 'keys'),
     profilesRoot: path.join(root, 'profiles'),
     provenanceRoot: path.join(root, 'provenance'),
+    publisherCycleLockPath: path.join(root, 'publisher-cycle.lock'),
     publisherKeyPath: path.join(root, 'keys', GRAPH_SHARING_PUBLISHER_KEY_FILE),
     quarantineRoot: path.join(root, 'quarantine'),
     root,

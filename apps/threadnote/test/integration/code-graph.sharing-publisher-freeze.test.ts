@@ -1,5 +1,5 @@
 import {describe, expect, it as effectIt} from '@effect/vitest';
-import {Deferred, Effect, Fiber, FileSystem, Path, Ref} from 'effect';
+import {Array as EffectArray, Deferred, Effect, Fiber, FileSystem, Path, Ref} from 'effect';
 import {TestClock} from 'effect/testing';
 import {makeIdempotentFixtureTempDirectoryScoped} from '@threadnote/testing/fixture-temp-directory';
 import {provideTestLayer} from '../helpers/effect-layer.js';
@@ -135,6 +135,74 @@ describe('graph share publisher freeze cycle', () => {
             threadnoteHome: publisherHome,
           });
           expect(coordinator.machine.generation).toBe(2);
+        }).pipe(provideTestLayer(ApplicationLayer)),
+      ),
+    180_000,
+  );
+
+  effectIt.effect(
+    'serializes concurrent publisher cycles in one home',
+    () =>
+      TestClock.withLive(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* makeIdempotentFixtureTempDirectoryScoped(fs, 'threadnote-graph-share-concurrent-');
+          const repository = path.join(root, 'repository');
+          const cas = path.join(root, 'cas');
+          const publisherHome = path.join(root, 'publisher-home');
+          const commit = (message: string) =>
+            git(repository, [
+              '-c',
+              'user.name=Threadnote Test',
+              '-c',
+              'user.email=test@threadnote.local',
+              'commit',
+              '-qm',
+              message,
+            ]);
+          yield* fs.makeDirectory(path.join(repository, 'src'), {recursive: true});
+          yield* fs.writeFileString(
+            path.join(repository, 'package.json'),
+            '{"name":"graph-share-concurrent","private":true,"type":"module"}\n',
+          );
+          yield* fs.writeFileString(path.join(repository, 'src', 'index.py'), 'shared = 1\n');
+          yield* git(repository, ['init', '-q', '--initial-branch=main']);
+          yield* git(repository, ['remote', 'add', 'origin', 'https://github.com/acme/graph-share-concurrent.git']);
+          yield* git(repository, ['add', '.']);
+          yield* commit('base');
+          const indexer = yield* CodeGraphIndexer;
+          yield* indexer.index({cwd: repository, ensureVectors: false, threadnoteHome: publisherHome});
+          yield* runGraphShareInit(config(publisherHome), {
+            cas,
+            cwd: repository,
+            organization: 'acme',
+            writeConfig: true,
+          });
+          yield* git(repository, ['add', '.threadnote/graph-share.json']);
+          yield* commit('enroll');
+          yield* indexer.index({cwd: repository, ensureVectors: false, force: true, threadnoteHome: publisherHome});
+          yield* runGraphPublisherBootstrap(config(publisherHome), {cas, cwd: repository});
+          yield* fs.writeFileString(path.join(repository, 'src', 'next.py'), 'next = 2\n');
+          yield* git(repository, ['add', 'src/next.py']);
+          yield* commit('advance');
+          // Without serialization the cycle that promotes first fails because the other moved the ready pointer.
+          const results = yield* Effect.all(
+            [
+              advanceGraphPublisherFrontier(config(publisherHome), {cas, cwd: repository, forceFreeze: true}),
+              advanceGraphPublisherFrontier(config(publisherHome), {cas, cwd: repository, forceFreeze: true}),
+            ],
+            {concurrency: 'unbounded'},
+          );
+          expect(EffectArray.some(results, result => result.published)).toBe(true);
+          const coordinator = yield* loadGraphShareCoordinatorState({
+            organization: 'acme',
+            repositoryId: (yield* resolveRepositoryIdentity(repository)).repositoryId,
+            threadnoteHome: publisherHome,
+          });
+          expect(coordinator.machine.generation).toBe(
+            Math.max(...EffectArray.map(results, result => result.generation)),
+          );
         }).pipe(provideTestLayer(ApplicationLayer)),
       ),
     180_000,

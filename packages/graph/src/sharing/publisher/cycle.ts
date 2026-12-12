@@ -48,6 +48,7 @@ import {
 } from '../control/server.js';
 import type {GraphShareCoordinatorStateV1} from '../control/protocol.js';
 import {parseSha256Digest, sha256Digest, type Sha256Digest} from '../digest.js';
+import {withPublisherCycleLock} from '../coordinator_lock.js';
 import {graphSharingFailure} from '../errors.js';
 import {
   adoptPublishedFrontier,
@@ -133,16 +134,22 @@ export const advanceGraphPublisherFrontier = Effect.fn('codeGraph.sharing.advanc
   config: RuntimeConfig,
   options: GraphPublisherCycleOptions,
 ) {
-  const candidate = yield* advanceGraphPublisherCandidate(config, options);
-  const publication = yield* completeGraphPublisherRegistryPublication(config, options);
-  return {
-    ...candidate,
-    publication,
-    published:
-      publication.status === 'local'
-        ? candidate.published
-        : publication.status === 'acknowledged' && (publication.changed || candidate.published),
-  };
+  // A listener republish and a manual advance in one home would otherwise race for the ready pointer.
+  return yield* withPublisherCycleLock(
+    {threadnoteHome: config.agentContextHome},
+    Effect.gen(function* () {
+      const candidate = yield* advanceGraphPublisherCandidate(config, options);
+      const publication = yield* completeGraphPublisherRegistryPublication(config, options);
+      return {
+        ...candidate,
+        publication,
+        published:
+          publication.status === 'local'
+            ? candidate.published
+            : publication.status === 'acknowledged' && (publication.changed || candidate.published),
+      };
+    }),
+  );
 });
 
 const advanceGraphPublisherCandidate = Effect.fn('codeGraph.sharing.advancePublisherCandidate')(function* (
