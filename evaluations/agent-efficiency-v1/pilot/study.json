@@ -3,26 +3,15 @@
   "status": "pilot",
   "protocol": "PROTOCOL.md",
   "freezeTag": "agent-efficiency-v1-protocol",
-  "arms": [
-    "bare",
-    "threadnote"
-  ],
+  "arms": ["bare", "threadnote"],
   "repositories": [
     {
       "id": "vscode",
       "github": "microsoft/vscode",
       "cloneUrl": "https://github.com/microsoft/vscode.git",
       "defaultBranch": "main",
-      "testFiles": [
-        "**/test/**",
-        "**/*.test.ts",
-        "**/*.test.js",
-        "**/*.spec.ts"
-      ],
-      "runnableTests": [
-        "src/vs/**/test/common/**/*.test.ts",
-        "src/vs/**/test/node/**/*.test.ts"
-      ],
+      "testFiles": ["**/test/**", "**/*.test.ts", "**/*.test.js", "**/*.spec.ts"],
+      "runnableTests": ["src/vs/**/test/common/**/*.test.ts", "src/vs/**/test/node/**/*.test.ts"],
       "excludedFiles": [
         "**/*.md",
         "**/package.json",
@@ -37,17 +26,10 @@
         ".eslint-plugin-local/**",
         "**/*.snap"
       ],
-      "sourceRoots": [
-        "src/vs/",
-        "extensions/"
-      ],
+      "sourceRoots": ["src/vs/", "extensions/"],
       "verifier": {
-        "setup": [
-          "pnpm install --frozen-lockfile"
-        ],
-        "build": [
-          "pnpm run transpile-client"
-        ],
+        "setup": ["pnpm install --frozen-lockfile"],
+        "build": ["pnpm run transpile-client"],
         "test": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit {units}",
         "unitArgument": "--run {unit}",
         "environment": {
@@ -80,21 +62,12 @@
     "version": null,
     "sha256": null,
     "mode": "claude -p --output-format stream-json",
-    "disallowedTools": [
-      "WebFetch",
-      "WebSearch"
-    ],
+    "disallowedTools": ["WebFetch", "WebSearch"],
     "environment": {
       "DISABLE_AUTOUPDATER": "1",
       "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
     },
-    "passEnvironment": [
-      "PATH",
-      "LANG",
-      "LC_ALL",
-      "TMPDIR",
-      "ANTHROPIC_API_KEY"
-    ],
+    "passEnvironment": ["PATH", "LANG", "LC_ALL", "TMPDIR", "ANTHROPIC_API_KEY"],
     "promptTemplate": "Resolve the issue below in the repository in the current directory. Change the code so that the issue is fixed, and check your change as you would before you open a pull request. Do not commit.\n\nTo run unit tests, first build with `pnpm run transpile-client`, then run one test file with `node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run <path of a .test.ts file under src/>`. Only tests under `test/common/` and `test/node/` folders run this way.\nBefore you finish, run the unit tests that cover your change this way and make them pass.\n\n# {title}\n\n{body}\n",
     "fixedCostPrompt": "Reply with the single word OK."
   },
