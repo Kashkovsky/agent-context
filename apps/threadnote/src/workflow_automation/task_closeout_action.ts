@@ -27,6 +27,7 @@ import {
   CurrentNativeCloseoutMerge,
   fetchMissingNativeReceiptCommits,
   hasCanonicalNativeMergeProof,
+  nativeLaterPhaseWitnesses,
   verifyNativeMergedPhaseHead,
 } from './cycle_delivery.js';
 import {runWorkflowAutomation} from './index.js';
@@ -438,7 +439,13 @@ export const runNativeTaskFinish = (
             // Existing guarded terminal receipts already passed delivery verification.
             if (!receipt.mergedSource && receipt.watch?.state === 'terminal') {
               yield* fetchMissingNativeReceiptCommits(checkout, receipt, [receipt.headSha, receipt.watch.headSha]);
-              yield* verifyNativeMergedPhaseHead(checkout, receipt.headSha, receipt.watch.headSha);
+              const runtime = stored.state.cycle;
+              yield* verifyNativeMergedPhaseHead(
+                checkout,
+                receipt.headSha,
+                receipt.watch.headSha,
+                runtime ? nativeLaterPhaseWitnesses(runtime, planPhase.id, receipt.pr.url) : [],
+              );
             }
             continue;
           }

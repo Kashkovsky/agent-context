@@ -9,6 +9,11 @@ import {
   type NativeCycleDelivery,
   type NativeCycleState,
 } from '@threadnote/workflow-automations/cycle';
+import {
+  nativeCycleCoverage,
+  nativeCycleCoverageAccepts,
+  type NativeCycleRuntime,
+} from '@threadnote/workflow-automations/cycle-runtime';
 import {nativeWatchPullRequest, observeNativeWatchPullIdentity} from './watch_provider.js';
 import {hasMergedWatchProofMarker} from './task_watched_merge_proof.js';
 import {stableJson} from '../workflow_memory/protocol.js';
@@ -509,21 +514,90 @@ export const nativeCommitDescends = Effect.fn('workflowAutomation.cycle.commitDe
   return exitCode === 0;
 });
 
+/** A later phase of the same PR: its delivered head and the pinned baseline its accepted snapshot reviewed from. */
+export interface NativeLaterPhaseWitness {
+  readonly head: string;
+  readonly baselineHead: string;
+  readonly baselineTree: string;
+}
+
+/**
+ * Later phases of the same PR whose accepted reviewed snapshot has the delivered tree. A rebase can rewrite an
+ * earlier phase head; such a witness still proves that the later reviewed change started from the old phase source.
+ */
+export const nativeLaterPhaseWitnesses = (
+  runtime: NativeCycleRuntime,
+  phaseId: string,
+  prUrl: string,
+): readonly NativeLaterPhaseWitness[] => {
+  const index = EffectArray.findFirstIndex(runtime.state.plan.phases, phase => phase.id === phaseId);
+  if (Option.isNone(index)) return [];
+  return EffectArray.flatMap(runtime.state.plan.phases.slice(index.value + 1), phase => {
+    const delivery = runtime.state.phases[phase.id]?.delivery;
+    const baseline = runtime.baselines[phase.id];
+    const reviewed = EffectArray.some(
+      runtime.snapshots,
+      ({snapshot}) =>
+        snapshot.phaseId === phase.id &&
+        snapshot.tree === delivery?.validatedTree &&
+        snapshot.baseTree === baseline?.tree &&
+        nativeCycleCoverageAccepts(nativeCycleCoverage(runtime, snapshot)),
+    );
+    return delivery?.pr?.url === prUrl && baseline && reviewed
+      ? [{head: delivery.headSha, baselineHead: baseline.head, baselineTree: baseline.tree}]
+      : [];
+  });
+};
+
 /**
  * A merged PR can end above a phase's own delivered head when later phases or reviewed maintenance pushed to the
  * same PR. The receipt keeps the delivered head and its terminal watch keeps the merged head, which must descend
  * from it in this checkout.
+ *
+ * A rebase of the PR branch rewrites earlier phase heads. Such a head still passes when a later phase head of the same
+ * PR descends to the merged head, and that phase's reviewed baseline commit, whose tree Git confirms, contains the
+ * earlier head. A run record alone never passes a head.
  */
 export const verifyNativeMergedPhaseHead = Effect.fn('workflowAutomation.cycle.verifyMergedPhaseHead')(function* (
   checkout: string,
   deliveredHead: string,
   mergedHead: string,
+  laterPhases: readonly NativeLaterPhaseWitness[] = [],
 ) {
-  if (!(yield* nativeCommitDescends(checkout, deliveredHead, mergedHead)))
+  if (!(yield* nativePhaseHeadReaches(checkout, deliveredHead, mergedHead, laterPhases)))
     return yield* fail(
       'merged-head-mismatch',
       `The phase head ${deliveredHead} is not an ancestor of the merged PR head ${mergedHead}.`,
     );
+});
+
+/** Whether `head` descends to `target` directly, or through a later phase witness as `verifyNativeMergedPhaseHead` says. */
+export const nativePhaseHeadReaches = Effect.fn('workflowAutomation.cycle.phaseHeadReaches')(function* (
+  checkout: string,
+  head: string,
+  target: string,
+  laterPhases: readonly NativeLaterPhaseWitness[] = [],
+) {
+  if (yield* nativeCommitDescends(checkout, head, target)) return true;
+  for (const later of laterPhases) {
+    const contained = yield* Effect.gen(function* () {
+      const tree = yield* readNativeCycleGitProof(checkout, [
+        'rev-parse',
+        '--verify',
+        '--end-of-options',
+        `${later.baselineHead}^{commit}^{tree}`,
+      ]);
+      return (
+        tree.exitCode === 0 &&
+        !EffectString.trim(tree.stderr) &&
+        EffectString.trim(tree.stdout) === later.baselineTree &&
+        (yield* nativeCommitDescends(checkout, later.head, target)) &&
+        (yield* nativeCommitDescends(checkout, head, later.baselineHead))
+      );
+    }).pipe(Effect.orElseSucceed(() => false));
+    if (contained) return true;
+  }
+  return false;
 });
 
 /** Caller fields and opaque refs are evidence to compare, never proof that this observation occurred. */
@@ -535,6 +609,7 @@ const observeDeliveryIdentity = (
     readonly requireEvidence?: boolean;
     readonly allowRetarget?: boolean;
     readonly expectedMergedHead?: string;
+    readonly laterPhases?: readonly NativeLaterPhaseWitness[];
   },
 ) =>
   Effect.gen(function* () {
@@ -586,7 +661,7 @@ const observeDeliveryIdentity = (
         'The remote PR repository, branches, state and exact head must match the validated phase.',
       );
     if (identity.headSha !== receipt.headSha)
-      yield* verifyNativeMergedPhaseHead(checkout, receipt.headSha, identity.headSha);
+      yield* verifyNativeMergedPhaseHead(checkout, receipt.headSha, identity.headSha, options.laterPhases);
     const retainedIdentity = receipt.providerIdentity;
     if (
       retainedIdentity &&
@@ -771,6 +846,7 @@ export const verifyNativeCyclePrDelivery = (
     readonly expectedMerge?: {readonly headSha: string; readonly tree: string};
     /** Canonical state, supplied only while closing a previously published PR. */
     readonly historicalState?: NativeCycleState;
+    readonly laterPhases?: readonly NativeLaterPhaseWitness[];
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -893,7 +969,12 @@ export const verifyNativeCyclePrDeliveryIdentity = (
   options: Omit<NonNullable<Parameters<typeof verifyNativeCyclePrDelivery>[2]>, 'expectedMerge'> = {},
 ) => verifyNativeCyclePrDelivery(checkout, receipt, options).pipe(Effect.map(observed => observed.identity));
 
-export const verifyNativeCloseoutMerge = (checkout: string, state: NativeCycleState, receipt: NativeCycleDelivery) =>
+export const verifyNativeCloseoutMerge = (
+  checkout: string,
+  state: NativeCycleState,
+  receipt: NativeCycleDelivery,
+  laterPhases?: readonly NativeLaterPhaseWitness[],
+) =>
   Effect.gen(function* () {
     const pr = receipt.pr;
     if (!pr) return yield* fail('invalid-pr-receipt', 'PR delivery evidence is missing.');
@@ -913,6 +994,7 @@ export const verifyNativeCloseoutMerge = (checkout: string, state: NativeCycleSt
         allowMerged: true,
         historicalState: state,
         expectedMerge: {headSha: final.headSha, tree: final.validatedTree},
+        ...(laterPhases ? {laterPhases} : {}),
       },
     );
     const mergeCommit = mergedObject(observed.mergeCommit);

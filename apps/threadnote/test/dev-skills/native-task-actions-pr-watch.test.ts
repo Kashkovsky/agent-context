@@ -3171,6 +3171,105 @@ describe('native task actions', () => {
   );
 
   effectIt.effect(
+    'closes out an open multi-phase PR whose earlier phase head a rebase rewrote before the merge',
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture(['one', 'two'], 'pr', false, false, false, {
+          one: {branch: 'feature/one', baseBranch: 'main'},
+          two: {branch: 'feature/one', baseBranch: 'main'},
+        });
+        const gitValue = (args: string[]) => f.git(args).pipe(Effect.map(result => EffectString.trim(result.stdout)));
+        yield* publishOpenHistoricalPhase(f, 'one', 'main', 75);
+        const p1Head = yield* gitValue(['rev-parse', 'HEAD']);
+        // Phase two pins the old phase one head as its baseline. Before its review, an authorized rebase onto an
+        // advanced main rewrites the phase one commit under it.
+        yield* f.mutate('begin-phase', {phaseId: 'two'});
+        yield* publishOpenHistoricalPhase(f, 'two', 'main', 75, false, undefined, 'feature/one', snapshotRef =>
+          Effect.gen(function* () {
+            yield* f.git(['checkout', 'main']);
+            yield* f.git(['commit', '--allow-empty', '-m', 'Advance main']);
+            yield* f.git(['checkout', 'feature/one']);
+            yield* f.git(['rebase', 'main']);
+            const recovered = object(
+              yield* runNativeTaskAction(f.config, {
+                command: 'recover-unreviewed-rebase-snapshot',
+                runId: 'native-run',
+                callerCwd: f.repo,
+                snapshotRef,
+                reason: 'Recover the authorized rebase onto main.',
+                userAuthority: 'Rebase the PR branch onto the latest main.',
+              }),
+            );
+            return String(recovered.snapshotRef);
+          }),
+        );
+        const p2Head = yield* gitValue(['rev-parse', 'HEAD']);
+        const base = yield* gitValue(['rev-parse', 'main']);
+        const runtime = (yield* readNativeWorkflowState(f.config, 'native-run'))?.state.cycle;
+        expect(runtime?.baselines.two?.head).toBe(p1Head);
+        expect(runtime?.state.phases.one?.delivery).toMatchObject({headSha: p1Head, pr: {state: 'open'}});
+        expect(runtime?.state.phases.two?.delivery).toMatchObject({headSha: p2Head, pr: {state: 'open'}});
+        expect(
+          (yield* runCommandEffect('git', ['-C', f.repo, 'merge-base', '--is-ancestor', p1Head, p2Head], {
+            allowFailure: true,
+          })).exitCode,
+        ).toBe(1);
+        const mergeCommit = yield* gitValue(['commit-tree', `${p2Head}^{tree}`, '-p', base, '-m', 'Squash merge']);
+        const executor = yield* CommandExecutor;
+        const finish = (headSha: string) =>
+          runNativeTaskAction(f.config, {
+            command: 'finish',
+            runId: 'native-run',
+            callerCwd: f.repo,
+            proposal: {
+              ...proposal,
+              phaseEvidence: [
+                ...proposal.phaseEvidence,
+                {id: 'two', acceptance: [{criterion: 'two works', evidence: 'Observed the committed P2 source.'}]},
+              ],
+            },
+          }).pipe(
+            Effect.provideService(CurrentNativeJobAutoLaunch, false),
+            Effect.provideService(
+              CommandExecutor,
+              CommandExecutor.of({
+                ...executor,
+                execute: (executable, args, options) =>
+                  executable === 'gh' && args.includes('--jq')
+                    ? Effect.succeed({
+                        exitCode: 0,
+                        stderr: '',
+                        stdout: JSON.stringify({
+                          number: 75,
+                          url: 'https://github.com/example/repo/pull/75',
+                          baseRepository: 'example/repo',
+                          headRepository: 'example/repo',
+                          baseBranch: 'main',
+                          headBranch: 'feature/one',
+                          headSha,
+                          state: 'closed',
+                          merged: true,
+                          mergeCommit,
+                        }),
+                      })
+                    : executor.execute(executable, args, options),
+              }),
+            ),
+          );
+        // A merged head that does not contain the later phase head still proves nothing about phase one.
+        const unrelated = yield* gitValue(['commit-tree', `${p2Head}^{tree}`, '-p', base, '-m', 'Unrelated head']);
+        const before = yield* f.fs.readFileString(f.statePath());
+        expect(yield* finish(unrelated).pipe(Effect.result)).toMatchObject({failure: {code: 'merged-head-mismatch'}});
+        expect(yield* f.fs.readFileString(f.statePath())).toBe(before);
+        expect(object(yield* finish(p2Head))).toMatchObject({status: 'pending', stage: 'prepare'});
+        const phases = (yield* readNativeWorkflowState(f.config, 'native-run'))?.state.cycle?.state.phases;
+        expect(phases?.one?.delivery).toMatchObject({headSha: p1Head, mergedSource: {headSha: p2Head, mergeCommit}});
+        expect(phases?.two?.delivery).toMatchObject({headSha: p2Head, mergedSource: {headSha: p2Head, mergeCommit}});
+      }).pipe(run),
+    windowsRealGitFixtureTimeout,
+  );
+
+  effectIt.effect(
     'delivers and watches a PR whose remote head branch differs from the local phase branch',
     () =>
       Effect.gen(function* () {
