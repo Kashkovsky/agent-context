@@ -89,7 +89,6 @@ export function writeBareStubs(home: string): void {
   }
 }
 
-
 const CREDENTIAL_NAMES = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'];
 
 /**
@@ -364,14 +363,20 @@ export async function probeMcpServer(home: string, env: Record<string, string>):
     mcpServers?: {threadnote?: {command: string; args?: string[]; env?: Record<string, string>}};
   };
   const server = config.mcpServers?.threadnote ?? fail('no threadnote MCP server in the home configuration');
-  const child = spawn(server.command, server.args ?? [], {env: {...env, ...server.env}, stdio: ['pipe', 'pipe', 'pipe']});
+  const child = spawn(server.command, server.args ?? [], {
+    env: {...env, ...server.env},
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
   let stderr = '';
   child.stderr!.on('data', (chunk: Buffer) => (stderr += chunk.toString('utf8')));
   const replies: Record<number, {result?: {tools?: {name: string}[]}; error?: {message: string}}> = {};
   let buffer = '';
   const waitFor = (id: number) =>
     new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`no MCP reply ${id} in 60 s; stderr: ${stderr.slice(-500)}`)), 60_000);
+      const timer = setTimeout(
+        () => reject(new Error(`no MCP reply ${id} in 60 s; stderr: ${stderr.slice(-500)}`)),
+        60_000,
+      );
       const check = () => {
         if (replies[id] !== undefined) {
           clearTimeout(timer);
@@ -405,7 +410,11 @@ export async function probeMcpServer(home: string, env: Record<string, string>):
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
-      params: {protocolVersion: '2025-06-18', capabilities: {}, clientInfo: {name: 'agent-efficiency-probe', version: '1'}},
+      params: {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: {name: 'agent-efficiency-probe', version: '1'},
+      },
     });
     await waitFor(1);
     if (replies[1]?.error) fail(`the MCP server refused initialize: ${replies[1].error.message}`);
