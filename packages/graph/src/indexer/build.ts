@@ -251,7 +251,7 @@ export const buildOwnedCleanSnapshot = Effect.fn('codeGraph.buildOwnedCleanSnaps
       }
       // Alias publication and materialization both write; drain retired payload first only when
       // space is short. Reusing a retired snapshot ID is safe either way: the build claim prunes
-      // that ID's rows, and alias activation purges and deletes any prior row for its ID.
+      // that ID's rows, and alias and incremental activation delete any prior row for their ID.
       yield* input.reclaimBeforeWrite;
       if (!input.force) {
         const workspace =
