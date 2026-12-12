@@ -1,4 +1,5 @@
 import {Array as EffectArray} from 'effect';
+import * as EffectRecord from 'effect/Record';
 import {it as effectIt} from '@effect/vitest';
 import {Effect, Schema} from 'effect';
 import {TestClock} from 'effect/testing';
@@ -268,5 +269,40 @@ effectIt.effect('reports late enrollment after an empty preview and includes it 
     expect((yield* next.run(statusDevSkills(f.config, {agent: 'codex'}))).targets[0].installed?.digest).toBe(
       next.bundle.manifest.digest,
     );
+  }).pipe(provideTestLayer(devSkillsTestLayer), TestClock.withLive),
+);
+
+effectIt.effect('a refresh with every target current removes a deleted-home registry entry and keeps the others', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    const release = yield* devSkillsReleaseFixture(f, '5.3.0-beta.4');
+    yield* release.activate;
+    yield* release.run(applyDevSkills(f.config, 'install', {agent: 'codex'}));
+    // The deleted home's parent directory is gone too, like a removed temporary directory.
+    const scratch = f.path.join(f.path.dirname(f.home), 'scratch');
+    yield* release.run(
+      applyDevSkills({...f.config, agentContextHome: f.path.join(scratch, 'home')}, 'install', {agent: 'codex'}),
+    );
+    yield* f.fs.remove(scratch, {recursive: true});
+    const registry = f.path.join(f.runtime, 'dev-skills-enrollment.json');
+    const enrollments = (content: string): Record<string, {home: string}> => JSON.parse(content).enrollments;
+    const before = enrollments(yield* f.fs.readFileString(registry));
+    expect(EffectRecord.keys(before)).toHaveLength(2);
+    const boundary = yield* commands(f);
+    const prepared = yield* f
+      .run(
+        withStandaloneInstallationLock(
+          prepareReleaseDevSkills(f.config, release.releaseRoot, release.releaseVersion, release.bundleRoot),
+        ),
+      )
+      .pipe(Effect.provideService(CommandExecutor, boundary.executor));
+    yield* f
+      .run(refreshReleaseDevSkills(f.config, prepared))
+      .pipe(Effect.provideService(CommandExecutor, boundary.executor));
+    const after = enrollments(yield* f.fs.readFileString(registry));
+    const kept = EffectArray.filter(EffectRecord.toEntries(before), ([, entry]) => entry.home === f.home);
+    const serialized = (entries: ReadonlyArray<readonly [string, unknown]>) =>
+      EffectArray.map(entries, ([id, entry]) => [id, JSON.stringify(entry)]);
+    expect(serialized(EffectRecord.toEntries(after))).toEqual(serialized(kept));
   }).pipe(provideTestLayer(devSkillsTestLayer), TestClock.withLive),
 );

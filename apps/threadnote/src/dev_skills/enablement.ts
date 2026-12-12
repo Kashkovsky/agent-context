@@ -5,6 +5,7 @@ import type {DevSkillsConsumer} from './contract.js';
 import {compareWrite, decode, fail, isRecord, json, readOptional, requireValue, stableJson} from './files.js';
 import {
   consumerId,
+  enablementJournalPath,
   journalPath,
   physicalDirectory,
   enrollmentContext,
@@ -26,8 +27,7 @@ interface EnablementJournal {
   readonly runtimeBefore: string | null;
   readonly runtimeAfter: string;
 }
-export const enablementJournalPath = (path: Path.Path, home: string) =>
-  path.join(home, 'dev-skills', 'enablement-journal.json');
+export {enablementJournalPath};
 function parse(value: unknown, home: string, root: string): EnablementJournal {
   requireValue(
     isRecord(value) &&

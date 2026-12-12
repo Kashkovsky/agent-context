@@ -3,7 +3,14 @@ import {Array as Arr, Effect, Option, Record as Rec} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {applyDevSkills, previewDevSkills} from '../../src/dev_skills/index.js';
-import {homeIndexPath, parseRuntimeIndex, runtimeIndexPath} from '../../src/dev_skills/registry.js';
+import {
+  consumerId,
+  enablementJournalPath,
+  homeIndexPath,
+  parseRuntimeIndex,
+  pruneDeletedHomeEnrollments,
+  runtimeIndexPath,
+} from '../../src/dev_skills/registry.js';
 import {devSkillsTestLayer, fixture} from './service-fixture.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 
@@ -57,6 +64,102 @@ describe('dev skills in a re-created home', () => {
         yield* f.run(applyDevSkills(f.config, 'install', selector));
         const homes = Arr.map(Rec.values(yield* enrollments(f)), entry => entry.home);
         expect(homes).toEqual([f.home]);
+      }),
+    ),
+  );
+
+  // Each case registers a second, absent home next to the installed one, then runs a prune-only write.
+  const pruneWithAbsentHome = Effect.fn(function* (
+    f: Effect.Success<ReturnType<typeof fixture>>,
+    home: (scratch: string) => string,
+    prepare: (scratch: string) => Effect.Effect<void, unknown> = () => Effect.void,
+  ) {
+    yield* f.run(applyDevSkills(f.config, 'install', selector));
+    const scratch = f.path.join(f.path.dirname(f.home), 'scratch');
+    yield* f.fs.makeDirectory(scratch, {recursive: true});
+    yield* f.fs.writeFileString(f.path.join(scratch, 'keep'), '');
+    yield* prepare(scratch);
+    const file = runtimeIndexPath(f.path, f.runtime);
+    const index = JSON.parse(yield* f.fs.readFileString(file));
+    const [entry] = Rec.values(parseRuntimeIndex(index).enrollments);
+    const absent = {...entry, home: home(scratch)};
+    const id = consumerId(absent);
+    index.enrollments[id] = absent;
+    yield* f.fs.writeFileString(file, JSON.stringify(index));
+    const removed = yield* f.run(pruneDeletedHomeEnrollments(f.runtime));
+    return {id, removed, kept: Rec.keys(yield* enrollments(f)).includes(id)};
+  });
+
+  effectIt.effect('prunes an absent home below an ordinary directory', () =>
+    provide(
+      Effect.gen(function* () {
+        const f = yield* fixture();
+        const result = yield* pruneWithAbsentHome(f, scratch => f.path.join(scratch, 'gone', 'home'));
+        expect(result).toMatchObject({removed: 1, kept: false});
+      }),
+    ),
+  );
+
+  effectIt.effect('keeps an absent home on an unmounted volume, a mount point or behind a dangling link', () =>
+    provide(
+      Effect.gen(function* () {
+        const f = yield* fixture();
+        const container = process.platform === 'darwin' ? '/Volumes' : '/mnt';
+        const cases = [
+          {home: () => `${container}/threadnote-absent-volume-fixture/home`},
+          {
+            home: (scratch: string) => f.path.join(scratch, 'mount', 'home'),
+            prepare: (scratch: string) => f.fs.makeDirectory(f.path.join(scratch, 'mount')),
+          },
+          {
+            home: (scratch: string) => f.path.join(scratch, 'link', 'home'),
+            prepare: (scratch: string) =>
+              f.fs.symlink(f.path.join(scratch, 'unmounted-target'), f.path.join(scratch, 'link')),
+          },
+        ];
+        for (const item of cases) {
+          yield* f.fs.remove(f.path.join(f.path.dirname(f.home), 'scratch'), {recursive: true, force: true});
+          const result = yield* pruneWithAbsentHome(f, item.home, item.prepare);
+          expect(result).toMatchObject({removed: 0, kept: true});
+        }
+      }),
+    ),
+  );
+
+  effectIt.effect('keeps every entry while an enrolled target has a pending journal', () =>
+    provide(
+      Effect.gen(function* () {
+        const f = yield* fixture();
+        const result = yield* pruneWithAbsentHome(
+          f,
+          scratch => f.path.join(scratch, 'gone', 'home'),
+          () => f.fs.writeFileString(enablementJournalPath(f.path, f.home), '{}'),
+        );
+        expect(result).toMatchObject({removed: 0, kept: true});
+      }),
+    ),
+  );
+
+  effectIt.effect('skips the prune when a kept entry has an unreadable journal path', () =>
+    provide(
+      Effect.gen(function* () {
+        const f = yield* fixture();
+        const result = yield* pruneWithAbsentHome(
+          f,
+          scratch => f.path.join(scratch, 'gone', 'home'),
+          scratch =>
+            Effect.gen(function* () {
+              // A second absent home behind a dangling link: kept, and its journal path is unsafe to read.
+              yield* f.fs.symlink(f.path.join(scratch, 'unmounted-target'), f.path.join(scratch, 'link'));
+              const file = runtimeIndexPath(f.path, f.runtime);
+              const index = JSON.parse(yield* f.fs.readFileString(file));
+              const [entry] = Rec.values(parseRuntimeIndex(index).enrollments);
+              const linked = {...entry, home: f.path.join(scratch, 'link', 'home')};
+              index.enrollments[consumerId(linked)] = linked;
+              yield* f.fs.writeFileString(file, JSON.stringify(index));
+            }),
+        );
+        expect(result).toMatchObject({removed: 0, kept: true});
       }),
     ),
   );
