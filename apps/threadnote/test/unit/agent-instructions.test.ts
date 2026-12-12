@@ -73,25 +73,24 @@ describe('agent instructions', () => {
     expect(Buffer.byteLength(instructions)).toBeLessThanOrEqual(800);
     for (const requiredText of [
       ...skillNames,
-      'non-trivial work',
-      'Route non-trivial work by situation',
+      'Start every reported problem or change request with MCP `context_brief`',
+      'before repo search',
       'for context',
       'only for unfamiliar source relationships, unresolved evidence gaps, or repo instructions',
       'for memory retrieval and closeout',
-      'Exact-path/literal checks need no graph',
+      'After it, exact-path/literal checks need no graph',
       'Repository files',
       'authoritative',
-      'On an initial route, call MCP `context_brief`',
       'proposals are never auto-applied/auto-shared',
       'secrets, credentials, customer data, or raw production logs',
       'Confirm before durable sharing',
-      'MCP `context_brief` with task + absolute `callerCwd`',
+      '`context_brief` (task + absolute `callerCwd`',
       '`threadnote context brief --cwd <cwd> --task <task>`',
     ]) {
       expect(normalized).toContain(requiredText);
     }
     expect(normalized).toContain('Follow the selected skill');
-    expect(normalized).toContain('initial route');
+    expect(normalized).not.toContain('non-trivial');
     expect(normalized).not.toContain('threadnote context brief --caller-cwd');
     expect(normalized).not.toContain('use the installed threadnote skills');
   });
@@ -117,7 +116,6 @@ describe('agent instructions', () => {
     for (const requiredText of [
       '`context_brief`',
       '`codeRefs`',
-      'Context Brief lifecycle',
       'absolute `callerCwd`',
       'Use only for unfamiliar source relationships, unresolved evidence gaps, or repo instructions',
       '`inspect_code_graph({"callerCwd":"/abs/repo","operation":"query","query":"exclusive file lock"})`',

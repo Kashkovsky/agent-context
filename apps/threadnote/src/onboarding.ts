@@ -125,7 +125,7 @@ export function buildOnboardingGuide(state: OnboardingState): string {
       '',
       '## Capabilities to offer',
       '',
-      'Start with a Context Brief for non-trivial local repo work: run it with the task and absolute callerCwd;',
+      'Start every reported problem or change request with a Context Brief, before repo search: run it with the task and absolute callerCwd;',
       'it combines bounded graph evidence with freshness, decisions, and handoffs. Recall is the memory-focused alternative.',
       '  Run context_brief({"task":"<task>","callerCwd":"<abs cwd>","mode":"locate"}); otherwise use',
       '  recall_context({"query":"<repo> latest handoff","callerCwd":"<abs cwd>"}), then read the most relevant',

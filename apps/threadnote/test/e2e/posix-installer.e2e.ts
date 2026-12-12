@@ -750,7 +750,7 @@ esac
         status: 'current',
       });
       await expect(readFile(join(userHome, '.cursor', 'rules', 'threadnote.mdc'), 'utf8')).resolves.toContain(
-        'Route non-trivial work by situation',
+        'Start every reported problem or change request',
       );
       await expect(
         readFile(join(userHome, '.cursor', 'skills', 'threadnote-memory', 'SKILL.md'), 'utf8'),

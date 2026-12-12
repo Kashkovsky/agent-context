@@ -125,6 +125,8 @@ interface ToolDefinition<Fields extends ToolFields> {
   readonly annotations?: ToolAnnotations;
   readonly description?: string;
   readonly inputSchema: Fields;
+  /** Protocol `_meta` advertised on this tool's `tools/list` entry. */
+  readonly meta?: Readonly<Record<string, unknown>>;
   /**
    * Refuse unknown keys at every depth, and advertise `additionalProperties: false` for nested objects. Use it when the
    * handler decodes strictly, so the adapter does not drop a key that the handler would refuse.
@@ -421,6 +423,7 @@ export class EffectMcpServerRegistry {
               yield* server.addTool({
                 annotations: Context.empty(),
                 tool: McpSchema.Tool.make({
+                  _meta: registration.definition.meta,
                   annotations: registration.definition.annotations,
                   description: registration.definition.description,
                   inputSchema,

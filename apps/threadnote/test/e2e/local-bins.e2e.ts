@@ -1295,7 +1295,7 @@ describe('built self-contained distribution', () => {
     );
     expect(EffectRecord.keys(registry.hosts ?? {})).toEqual(['cursor']);
     await expect(readFile(join(userHome, '.cursor', 'rules', 'threadnote.mdc'), 'utf8')).resolves.toContain(
-      'Route non-trivial work by situation',
+      'Start every reported problem or change request',
     );
     await expect(
       readFile(join(userHome, '.cursor', 'skills', 'threadnote-context', 'SKILL.md'), 'utf8'),

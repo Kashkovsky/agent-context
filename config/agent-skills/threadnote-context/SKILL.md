@@ -1,16 +1,16 @@
 ---
 name: threadnote-context
-description: Load relevant Threadnote decisions, handoffs, and graph-backed context before non-trivial work.
+description: Load Threadnote decisions, handoffs, and graph context first for a reported problem or change request.
 ---
 
 <!-- BEGIN THREADNOTE USER INSTRUCTIONS -->
 
 # Threadnote context
 
-Own the initial route for non-trivial repository work. Call MCP `context_brief` with task, absolute `callerCwd`, and mode
+Own the first step of every reported problem or change request. Call MCP `context_brief` with task, absolute `callerCwd`, and mode
 (`brief`, `locate`, `trace`, `impact`, `explain`, or `resume`); fallback:
 `threadnote context brief --cwd <cwd> --task <task>`. Add known canonical `codeRefs` (repository-relative POSIX paths or
-exact `cgs_` IDs). This is the Context Brief lifecycle.
+exact `cgs_` IDs).
 
 Same active session/native context can continue without repeating brief/recall unless the work state is stale/missing, after
 compaction/handoff/new agent, or the user explicitly asks. After handoff/new session use `mode=resume`; carry task, decisions,

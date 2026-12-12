@@ -144,6 +144,8 @@ export function registerContextBriefTool(server: EffectMcpServerAdapter, config:
       },
       description:
         'Graph+memory brief with semantic truncation. Accepts 8 graph paths/local cgs_; not cgr_; cold indexing is never started.',
+      // Claude Code defers MCP tool schemas behind ToolSearch; this keeps the first context step loaded.
+      meta: {'anthropic/alwaysLoad': true},
       inputSchema: {
         budgetTokens: McpInput.integer('800-1500; default 1250', {
           minimum: CONTEXT_BRIEF_MINIMUM_ESTIMATED_TOKENS,

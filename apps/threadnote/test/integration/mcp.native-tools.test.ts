@@ -1211,7 +1211,15 @@ describe('Threadnote MCP toolsets', () => {
   it('advertises only the coding tools by default', async () => {
     await withMcpClient(
       async client => {
-        const names = EffectArray.map((await client.listTools()).tools, tool => tool.name);
+        const {tools} = await client.listTools();
+        const names = EffectArray.map(tools, tool => tool.name);
+        // Claude Code loads only this tool's schema upfront; the rest stay behind ToolSearch.
+        expect(
+          EffectArray.map(
+            EffectArray.filter(tools, tool => tool._meta?.['anthropic/alwaysLoad'] === true),
+            tool => tool.name,
+          ),
+        ).toEqual(['context_brief']);
         expect([...names].sort()).toEqual([
           'analyze_code_graph',
           'context_brief',

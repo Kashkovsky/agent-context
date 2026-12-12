@@ -1714,7 +1714,7 @@ describe('MCP agent executable resolution', () => {
         status: 'current',
       });
       const instructionPath = join(userHome, '.claude/CLAUDE.md');
-      expect(await readFile(instructionPath, 'utf8'), agent).toContain('Route non-trivial work by situation');
+      expect(await readFile(instructionPath, 'utf8'), agent).toContain('Start every reported problem or change request');
       await rm(callsPath, {force: true});
     }
   });
