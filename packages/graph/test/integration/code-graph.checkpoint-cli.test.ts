@@ -66,7 +66,7 @@ describe('code graph checkpoint CLI', () => {
       await commit(repository, 'checkpoint source');
 
       const exportHome = join(root, 'export-home');
-      await runCli(['graph', 'index', '--home', exportHome, '--cwd', repository, '--json']);
+      await runCli(['graph', 'index', '--wait-vectors', '--home', exportHome, '--cwd', repository, '--json']);
       const exported = decodeCheckpointExport(
         JSON.parse(
           (

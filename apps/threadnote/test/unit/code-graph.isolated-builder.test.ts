@@ -391,6 +391,7 @@ describe('isolated code-graph builder spawn plan', () => {
       'graph',
       'index',
       '--full',
+      '--wait-vectors',
       '--cwd',
       '/repo/worktree',
     ]);

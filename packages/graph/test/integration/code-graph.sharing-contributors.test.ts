@@ -56,7 +56,7 @@ describe('code graph sharing multi-contributor HTTP', () => {
 
       const port = await reservedPort();
       const coordinator = `http://127.0.0.1:${port}`;
-      await runCli(['graph', 'index', '--home', publisherHome, '--cwd', repository, '--json']);
+      await runCli(['graph', 'index', '--wait-vectors', '--home', publisherHome, '--cwd', repository, '--json']);
       const initialized = parseJson(
         initializedSchema,
         (
@@ -80,7 +80,17 @@ describe('code graph sharing multi-contributor HTTP', () => {
       expect(initialized.written).toBe(true);
       await git(repository, ['add', '.threadnote/graph-share.json']);
       await commit(repository, 'enroll graph sharing');
-      await runCli(['graph', 'index', '--full', '--home', publisherHome, '--cwd', repository, '--json']);
+      await runCli([
+        'graph',
+        'index',
+        '--wait-vectors',
+        '--full',
+        '--home',
+        publisherHome,
+        '--cwd',
+        repository,
+        '--json',
+      ]);
       await runCli(['graph', 'publisher', 'bootstrap', '--home', publisherHome, '--cwd', repository, '--json']);
 
       listener = spawn(
@@ -122,7 +132,8 @@ describe('code graph sharing multi-contributor HTTP', () => {
       ]);
       const contributed = parseJson(
         snapshotIdSchema,
-        (await runCli(['graph', 'index', '--home', contributorAHome, '--cwd', repository, '--json'])).stdout,
+        (await runCli(['graph', 'index', '--wait-vectors', '--home', contributorAHome, '--cwd', repository, '--json']))
+          .stdout,
       );
       expect(contributed.snapshot.id).toMatch(/^cgsn_/);
       const contributeStatus = parseJson(
@@ -148,7 +159,7 @@ describe('code graph sharing multi-contributor HTTP', () => {
         coordinator,
         '--json',
       ]);
-      await runCli(['graph', 'index', '--home', contributorBHome, '--cwd', repository, '--json']);
+      await runCli(['graph', 'index', '--wait-vectors', '--home', contributorBHome, '--cwd', repository, '--json']);
 
       await runCli([
         'graph',
@@ -163,7 +174,7 @@ describe('code graph sharing multi-contributor HTTP', () => {
         '--read-only',
         '--json',
       ]);
-      await runCli(['graph', 'index', '--home', consumerHome, '--cwd', repository, '--json']);
+      await runCli(['graph', 'index', '--wait-vectors', '--home', consumerHome, '--cwd', repository, '--json']);
       const queried = parseJson(
         sharedQuerySchema,
         (await runCli(['graph', 'query', '--home', consumerHome, '--cwd', repository, '--query', 'shared', '--json']))
@@ -204,7 +215,7 @@ describe('code graph sharing multi-contributor HTTP', () => {
       await commit(unenrolled, 'local');
       const localIndex = parseJson(
         snapshotIdSchema,
-        (await runCli(['graph', 'index', '--home', localHome, '--cwd', unenrolled, '--json'])).stdout,
+        (await runCli(['graph', 'index', '--wait-vectors', '--home', localHome, '--cwd', unenrolled, '--json'])).stdout,
       );
       expect(localIndex.snapshot.id).toMatch(/^cgsn_/);
     } finally {

@@ -1,4 +1,4 @@
-import {Clock, Console, Effect, Ref, Semaphore} from 'effect';
+import {Clock, Console, DateTime, Effect, Ref, Semaphore} from 'effect';
 import type {CodeGraphProgress} from './types.js';
 
 export const CODE_GRAPH_JSON_PROGRESS_INTERVAL_MILLISECONDS = 2_000;
@@ -75,6 +75,8 @@ export const makeCodeGraphJsonProgressReporter = Effect.fn('codeGraph.command.ma
           JSON.stringify({
             type: 'code-graph-progress',
             version: 2,
+            // Wall time of the event, so a caller can measure, for example, when the structure became ready.
+            at: DateTime.formatIso(DateTime.makeUnsafe(now)),
             ...(repository === undefined ? {} : {repository}),
             ...progress,
           }),

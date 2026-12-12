@@ -349,7 +349,16 @@ const removeLinkedWorktree = Effect.fn('worktreeReadiness.removeLinkedWorktree')
 
 const runIndex = Effect.fn('worktreeReadiness.runIndex')(function* (runtime: RuntimeCheckout, cwd: string) {
   const started = yield* Clock.currentTimeNanos;
-  const output = yield* runThreadnote(runtime, ['--log-level', 'none', 'graph', 'index', '--cwd', cwd, '--json']);
+  const output = yield* runThreadnote(runtime, [
+    '--log-level',
+    'none',
+    'graph',
+    'index',
+    '--wait-vectors',
+    '--cwd',
+    cwd,
+    '--json',
+  ]);
   const durationMilliseconds = Number((yield* Clock.currentTimeNanos) - started) / 1_000_000;
   const summary = finalJsonRecord(output, 'code-graph-index');
   const snapshot = record(summary.snapshot, 'snapshot');
