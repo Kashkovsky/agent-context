@@ -243,6 +243,8 @@ export const homeIndexPath = (path: Path.Path, home: string) => path.join(home, 
 export const runtimeIndexPath = (path: Path.Path, root: string) => path.join(root, 'dev-skills-enrollment.json');
 export const physicalDirectory = (path: Path.Path, root: string) => path.join(root, '.threadnote-dev-skills');
 export const receiptPath = (path: Path.Path, root: string) => path.join(physicalDirectory(path, root), 'receipt.json');
+export const enablementJournalPath = (path: Path.Path, home: string) =>
+  path.join(home, 'dev-skills', 'enablement-journal.json');
 export const journalPath = (path: Path.Path, root: string) => path.join(physicalDirectory(path, root), 'journal.json');
 /** Only genuine absence permits legacy uninstall; even dangling or empty state requires normal ownership checks. */
 export const hasDevSkillsHomeState = Effect.fn('devSkills.hasHomeState')(function* (config: RuntimeConfig) {
@@ -264,26 +266,44 @@ export const readHomeIndex = Effect.fn('devSkills.homeIndex')(function* (config:
   if (index && index.home !== home) return yield* fail('invalid-state', 'Pinned home identity differs.');
   return {content, index};
 });
-/** Directories whose children are mount points; a missing child there may be an unmounted volume. */
-const MOUNT_CONTAINERS = new Set(['/Volumes', '/mnt', '/media']);
+/** Directories whose children can be mount points; a missing child there may be an unmounted volume. */
+const MOUNT_CONTAINERS = new Set(['/Volumes', '/Network', '/mnt', '/media', '/net', '/run', '/run/media']);
 /**
- * A home directory counts as deleted when it is absent and its nearest existing ancestor is an ordinary directory, for
- * example a removed temporary directory. Any doubt keeps the entry: a symbolic link, an I/O error, or a nearest
- * ancestor that is the filesystem root or a mount container, because the home may sit on an unmounted volume.
+ * A home directory counts as deleted when it is absent and its nearest existing ancestor is an ordinary, non-empty
+ * directory, for example a removed temporary directory. Any doubt keeps the entry: an I/O error, a symbolic link on
+ * the missing part of the path, or a nearest ancestor that is the filesystem root, a mount container, a per-user
+ * media directory, or an empty directory such as the mount point of an unmounted volume.
  */
 const homeDeleted = Effect.fn('devSkills.homeDeleted')(function* (directory: string) {
+  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   return yield* Effect.gen(function* () {
-    if ((yield* isSymbolicLink(directory)) || (yield* statOptional(directory))) return false;
-    let ancestor = path.dirname(directory);
+    let ancestor = directory;
     while (!(yield* statOptional(ancestor))) {
-      if (path.dirname(ancestor) === ancestor) return false;
+      // A dangling link can point to an unmounted volume.
+      if ((yield* isSymbolicLink(ancestor)) || path.dirname(ancestor) === ancestor) return false;
       ancestor = path.dirname(ancestor);
     }
-    // /run/media holds one directory per user, and the mounts sit below it.
-    const container = MOUNT_CONTAINERS.has(ancestor) || path.dirname(ancestor) === '/run/media';
-    return path.dirname(ancestor) !== ancestor && !container;
+    if (ancestor === directory || path.dirname(ancestor) === ancestor) return false;
+    const parent = path.dirname(ancestor);
+    if (MOUNT_CONTAINERS.has(ancestor) || parent === '/media' || parent === '/run/media') return false;
+    return (yield* fs.readDirectory(ancestor)).length > 0;
   }).pipe(Effect.orElseSucceed(() => false));
+});
+/** Transaction and restore journals record exact registry bytes; a registry rewrite would block their recovery. */
+const pendingJournal = Effect.fn('devSkills.pendingJournal')(function* (
+  enrollments: Readonly<Record<string, Enrollment>>,
+) {
+  const path = yield* Path.Path;
+  for (const entry of EffectRecord.values(enrollments)) {
+    const files = [
+      journalPath(path, entry.target.skillRoot),
+      path.join(physicalDirectory(path, entry.target.skillRoot), 'restore-journal.json'),
+      enablementJournalPath(path, entry.home),
+    ];
+    for (const file of files) if ((yield* readOptional(file)) !== null) return true;
+  }
+  return false;
 });
 /**
  * A registry entry is stale when its home directory was deleted, for example a temporary home, or when it belongs
@@ -304,7 +324,8 @@ const liveEnrollments = Effect.fn('devSkills.liveEnrollments')(function* (
 });
 /**
  * A prune-only registry write: drop the entries of deleted homes when no other change writes the registry. The
- * caller holds the runtime enrollment coordinator; the compare-and-write keeps a concurrent change intact.
+ * caller holds the runtime enrollment coordinator; the compare-and-write keeps a concurrent change intact. A pending
+ * journal of any enrolled target or home skips the write, so its recovery still finds the bytes it recorded.
  */
 export const pruneDeletedHomeEnrollments = Effect.fn('devSkills.pruneDeletedHomeEnrollments')(function* (root: string) {
   const path = yield* Path.Path;
@@ -314,7 +335,8 @@ export const pruneDeletedHomeEnrollments = Effect.fn('devSkills.pruneDeletedHome
   const runtime = yield* decode(content, parseRuntimeIndex);
   const live = yield* liveEnrollments(runtime.enrollments, undefined, null);
   const removed = EffectRecord.keys(runtime.enrollments).length - EffectRecord.keys(live).length;
-  if (removed > 0) yield* compareWrite(file, content, json({...runtime, enrollments: live}));
+  if (removed === 0 || (yield* pendingJournal(runtime.enrollments))) return 0;
+  yield* compareWrite(file, content, json({...runtime, enrollments: live}));
   return removed;
 });
 /** A registry write may drop foreign entries of deleted homes, but it never adds or rewrites one. */
