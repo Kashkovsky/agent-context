@@ -94,6 +94,8 @@ import {
   decodeNativeHistoricalMergeReceipt,
   nativeCommitDescends,
   nativeMaintenanceProofError,
+  nativeLaterPhaseWitnesses,
+  nativePhaseHeadReaches,
   requireNativeCloseoutSource,
   verifyNativeCloseoutMerge,
   verifyNativeCyclePrDeliveryIdentity,
@@ -1677,8 +1679,15 @@ const runNativeCycleRequest = <R>(
           const priorDelivery = proof.delivery;
           if (closeoutMerge && (!priorDelivery?.pr || stableJson(priorDelivery) !== stableJson(request.delivery)))
             return yield* fail('delivery-conflict', 'Closeout requires the exact canonical PR delivery receipt.');
+          // Later phases of the same PR can carry an earlier phase head that a rebase rewrote.
+          const laterPhases =
+            closeoutMerge && priorDelivery?.pr
+              ? nativeLaterPhaseWitnesses(runtime, selected.id, priorDelivery.pr.url)
+              : [];
           const verifiedMerge =
-            closeoutMerge && priorDelivery ? yield* verifyNativeCloseoutMerge(repo, state, priorDelivery) : undefined;
+            closeoutMerge && priorDelivery
+              ? yield* verifyNativeCloseoutMerge(repo, state, priorDelivery, laterPhases)
+              : undefined;
           // The task route alone records the first receipt of a merged PR, from exact provider proof of its frozen head.
           const firstMerge =
             request.command === 'record-delivery' && !priorDelivery && (yield* CurrentNativeFirstMergedDelivery)
@@ -1850,12 +1859,16 @@ const runNativeCycleRequest = <R>(
               EffectString.trim,
             );
             if (
-              !(yield* nativeCommitDescends(repo, currentHead, branchHead)) ||
+              !(yield* nativePhaseHeadReaches(repo, currentHead, branchHead, {
+                phaseId: selected.id,
+                mergeCommit: verifiedMerge?.source.mergeCommit,
+                laterPhases,
+              })) ||
               !(yield* nativeCommitDescends(repo, branchHead, historicalMergedHead))
             )
               return yield* fail(
                 'source-drift',
-                `Branch ${selected.branch} is at ${branchHead}, outside the reviewed range from ${currentHead} to the merged PR head ${historicalMergedHead}. Point the branch at a commit in that range, then retry.`,
+                `Branch ${selected.branch} is at ${branchHead}, outside the reviewed range from ${currentHead}, or from a later phase head of this PR that carries it, to the merged PR head ${historicalMergedHead}. Point the branch at a commit in that range, then retry.`,
               );
           } else if (!firstMerge && (delivery.delivery === 'pr' || delivery.pr?.baseRefBinding)) {
             const source = nativeCycleLatestSnapshot(runtime, selected.id, proof.phaseHash);

@@ -577,7 +577,7 @@ export const writeSimulatedTaskWatch = (
     return {event, attemptId, receiptId};
   });
 
-export const publishOpenHistoricalPhase = (
+export const publishOpenHistoricalPhase = <E = never, R = never>(
   f: Effect.Success<ReturnType<typeof fixture>>,
   phaseId: string,
   baseBranch: string,
@@ -585,6 +585,8 @@ export const publishOpenHistoricalPhase = (
   beginPhase = true,
   followup?: {readonly watchId: string; readonly source: string; readonly ambiguousRecovery?: boolean},
   branch = `feature/${phaseId}`,
+  /** Changes the committed source before review and returns the snapshot reference to review instead. */
+  beforeReview?: (snapshotRef: string) => Effect.Effect<string, E, R>,
 ) =>
   Effect.gen(function* () {
     if (beginPhase) yield* f.mutate('begin-phase', {phaseId});
@@ -611,7 +613,7 @@ export const publishOpenHistoricalPhase = (
         ...(followup ? {reason: 'The approved followup changes its reviewed source.'} : {}),
       }),
     );
-    const snapshotRef = String(snapshot.snapshotRef);
+    const snapshotRef = beforeReview ? yield* beforeReview(String(snapshot.snapshotRef)) : String(snapshot.snapshotRef);
     yield* runNativeTaskAction(f.config, {
       command: 'record-review',
       runId: 'native-run',
