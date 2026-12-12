@@ -4,13 +4,7 @@
 import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join} from 'node:path';
-import {
-  agentEnvironment,
-  clearSlot,
-  resolveThreadnoteEntry,
-  slotPaths,
-  writeLaunchers,
-} from './lib/agent.ts';
+import {agentEnvironment, clearSlot, resolveThreadnoteEntry, slotPaths, writeLaunchers} from './lib/agent.ts';
 import {
   cli,
   workspaceDir,
