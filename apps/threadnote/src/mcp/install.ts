@@ -178,7 +178,7 @@ export const verifyMcpLauncherForInstall = Effect.fn('mcp.verifyLauncherForInsta
         ? undefined
         : `exit ${result.exitCode}${Effect2.pipe(result.stderr, EffectString.trim) ? `: ${Effect2.pipe(result.stderr, EffectString.trim, EffectString.split('\n'))[0]}` : ''}`,
     ),
-    Effect.catch(error => Effect.succeed(error._tag === 'CommandTimedOut' ? 'timed out after 60 s' : error._tag)),
+    Effect.catch(error => Effect.succeed(error._tag === 'CommandTimedOut' ? 'timed out after 60 s' : 'could not start')),
     // The spawn can also die (for example ENOEXEC for a file that is not a valid executable).
     Effect.catchDefect(() => Effect.succeed('could not start')),
   );
@@ -189,7 +189,7 @@ export const verifyMcpLauncherForInstall = Effect.fn('mcp.verifyLauncherForInsta
     message:
       `The MCP launcher ${launcher} ${exists ? `did not run (${outcome})` : 'does not exist'}, so the ${agent} MCP server could not start. ` +
       'No agent config was changed. Set THREADNOTE_BIN_DIR to the directory that holds the installed threadnote-mcp-server launcher, ' +
-      `or run \`threadnote repair\` to create the launchers for the active release. Then run \`threadnote mcp-install ${agent} --apply\` again.`,
+      'or run `threadnote repair` to create the launchers for the active release. Then retry the install.',
   });
 });
 

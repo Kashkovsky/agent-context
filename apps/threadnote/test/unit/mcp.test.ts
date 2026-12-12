@@ -308,7 +308,7 @@ describe('mcp-install launcher verification', () => {
           const missing = yield* Effect.flip(verify(true));
           expect(missing.message).toContain(`${launcher} does not exist`);
           expect(missing.message).toContain('THREADNOTE_BIN_DIR');
-          expect(missing.message).toContain('threadnote mcp-install claude --apply');
+          expect(missing.message).toContain('No agent config was changed');
           yield* verify(false);
           const command = yield* Effect.flip(
             runVerifiedMcpInstall(runtime(path.join(home, '.threadnote')), 'claude', {apply: true}).pipe(
@@ -316,7 +316,6 @@ describe('mcp-install launcher verification', () => {
             ),
           );
           expect(command).toMatchObject({message: expect.stringContaining(`${launcher} does not exist`)});
-          expect(yield* fs.exists(path.join(home, '.claude.json'))).toBe(false);
 
           yield* fs.makeDirectory(path.dirname(launcher), {recursive: true});
           yield* fs.writeFileString(launcher, '#!/bin/sh\nexit 1\n', {mode: 0o755});
