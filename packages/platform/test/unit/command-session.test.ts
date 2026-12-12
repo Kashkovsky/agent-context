@@ -119,6 +119,8 @@ effectIt.layer(layer)('command session', it => {
       const session = yield* open();
       const {pid} = JSON.parse(yield* session.request(text('last'), bounds));
       while (session.usable()) yield* Effect.sleep(10);
+      // The session retires when the child's output ends, which can come a moment before the child exits.
+      for (let waited = 0; system.isProcessRunning(pid) && waited < 5_000; waited += 10) yield* Effect.sleep(10);
       expect(system.isProcessRunning(pid)).toBe(false);
       yield* session.close;
       const chatty = yield* open({UNREQUESTED: '1'});

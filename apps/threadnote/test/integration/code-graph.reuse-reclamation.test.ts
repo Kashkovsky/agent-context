@@ -50,7 +50,7 @@ describe('application indexer reclamation policy', () => {
   }
 
   native(effectIt.effect)(
-    'drains before clean alias, clean incremental, forced full, and dirty direct publication',
+    'drains before clean alias, clean incremental, and forced full publication, and defers it for dirty direct publication',
     () =>
       withFixture(fixture =>
         Effect.gen(function* () {
@@ -81,7 +81,8 @@ describe('application indexer reclamation policy', () => {
           const dirty = yield* fixture.indexer.index({...fixture.options, incrementalOverlay: false});
           expect(dirty.materialization?.mode).toBe('full');
           expect(EffectArray.map(fixture.events, event => event.type)).toEqual(['cleanup', 'claim']);
-          expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'required', retained: [dirty.snapshot.id]}});
+          // The fixture probe reports unlimited space, so a dirty direct build defers the drain to post-build maintenance.
+          expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'deferred', retained: [dirty.snapshot.id]}});
 
           fixture.events.length = 0;
           yield* fixture.git(['commit', '-am', 'commit exact dirty graph', '-q']);

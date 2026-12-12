@@ -1088,7 +1088,17 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                           threadnoteHome: options.threadnoteHome,
                         });
                       }
-                      const plan = yield* planBuildStorage(layout.databasePath, options.onProgress, lastActiveProgress);
+                      const plan = yield* planBuildStorage(
+                        layout.databasePath,
+                        directory =>
+                          capacityProtection.availableDiskBytes(directory, {
+                            finalFactBytes: 0,
+                            operation: 'plan code graph build storage',
+                            rowCount: 0,
+                          }),
+                        options.onProgress,
+                        lastActiveProgress,
+                      );
                       yield* reclaimSnapshots(plan.reclaimMode);
                       const scopeResolutionChanged =
                         scope !== undefined &&

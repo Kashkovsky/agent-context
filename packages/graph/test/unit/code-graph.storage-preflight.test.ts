@@ -59,7 +59,7 @@ const plan = (durable: number, temporary: number, onProgress?: (progress: CodeGr
     const database = path.join(directory, 'graph-v3.sqlite');
     yield* fs.writeFileString(database, '');
     yield* fs.truncate(database, 2 * GIB);
-    return yield* planCodeGraphBuildStorage(database, onProgress, scanning).pipe(
+    return yield* planCodeGraphBuildStorage(database, testSystem.availableDiskBytes, onProgress, scanning).pipe(
       Effect.provideService(SystemInfo, testSystem),
     );
   });
