@@ -1,15 +1,20 @@
-import {Cause, Effect, Option, Path} from 'effect';
+import {Cause, Clock, Effect, Option, Path} from 'effect';
 import {codeGraphLayout} from '../layout.js';
 import {compactCodeGraphStorage, type CodeGraphCompactionSummary} from '../storage.js';
 import {CodeGraphStore} from '../store.js';
 
-/** Upper bound on routine maintenance pages that one index closeout runs before compaction. */
-export const CODE_GRAPH_INDEX_CLOSEOUT_MAINTENANCE_PAGE_LIMIT = 256;
+/**
+ * Time budget for the routine drain that one index closeout runs before compaction. A retired snapshot of a large
+ * repository holds millions of rows (pages delete about 5,000 rows each), so a page count limit left most of it in
+ * place and its pages never became free. Deletion runs at hundreds of thousands of rows per second, so this budget
+ * drains a typical retired snapshot; detached maintenance continues any rest.
+ */
+export const CODE_GRAPH_INDEX_CLOSEOUT_MAINTENANCE_BUDGET_MILLISECONDS = 120_000;
 
 export interface CodeGraphIndexStorageCloseout {
   readonly compaction: CodeGraphCompactionSummary['action'] | 'failed';
   readonly maintenancePages: number;
-  /** True when the page limit stopped the drain; detached maintenance continues the rest. */
+  /** True when the time budget stopped the drain; detached maintenance continues the rest. */
   readonly maintenanceRemaining: boolean;
   readonly reclaimedBytes: number;
   readonly retiredSnapshots: number;
@@ -34,7 +39,12 @@ export const closeOutCodeGraphIndexStorage = Effect.fn('codeGraph.closeOutIndexS
   let maintenanceRemaining = false;
   let retiredSnapshots = 0;
   let rowsDeleted = 0;
-  while (Option.isSome(store) && maintenancePages < CODE_GRAPH_INDEX_CLOSEOUT_MAINTENANCE_PAGE_LIMIT) {
+  const deadline = (yield* Clock.currentTimeMillis) + CODE_GRAPH_INDEX_CLOSEOUT_MAINTENANCE_BUDGET_MILLISECONDS;
+  while (Option.isSome(store)) {
+    if ((yield* Clock.currentTimeMillis) >= deadline) {
+      maintenanceRemaining = true;
+      break;
+    }
     const page = yield* store.value
       .runRoutineMaintenance(layout.databasePath, {
         checkoutId: input.checkoutId,
