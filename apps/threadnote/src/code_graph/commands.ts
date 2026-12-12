@@ -2,6 +2,7 @@ import {SecureRandom} from 'effect/crypto';
 import {Array as EffectArray} from 'effect';
 import {CODE_GRAPH_RELATIONS, parseCodeGraphRelationList} from '@threadnote/graph/fact/validation';
 import {Clock, Console, Effect, FileSystem, Option, Path, Schema} from 'effect';
+import {runSemanticDoctor} from '../semantic/doctor.js';
 import {CodeGraphCommandError} from './commands/error.js';
 import {codeGraphRuntimeReplaced, withCodeGraphIndexInterruptionReport} from './index_interruption.js';
 import {startProgress, withProgressLine} from '../cli_ui.js';
@@ -93,6 +94,7 @@ import {compactCodeGraphStorage, inspectCodeGraphStorage, type CodeGraphStorage}
 import {
   resolveCodeGraphStatusOptions,
   serializeCodeGraphStatusV5,
+  type CodeGraphStatusCompilerSemantics,
   type CodeGraphStatusObservedLock,
 } from '@threadnote/graph/status/projection';
 import {
@@ -415,6 +417,7 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
     ) ??
     Option.getOrUndefined(EffectArray.findFirst(buildStatuses, status => status.observation.liveness === 'active'));
   const queuedWorktreeIds = [...new Set(EffectArray.map(selection.waiters, status => status.identity.worktreeId))];
+  const compilerSemantics = yield* compilerSemanticsStatus(config, cwd);
   if (options.json) {
     yield* writeFinalCliOutput(
       serializeCodeGraphStatusV5(
@@ -434,6 +437,7 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
           stale: ready.stale,
           ...(ready.staleReason === undefined ? {} : {staleReason: ready.staleReason}),
           ...(ready.semantic === undefined ? {} : {semantic: ready.semantic}),
+          compilerSemantics,
           storage,
         },
       ),
@@ -441,6 +445,7 @@ export const runCodeGraphStatus = Effect.fn('codeGraph.command.status')(function
     return;
   }
   if (ready.semantic !== undefined) yield* Console.log(formatSemanticVectors(ready.semantic));
+  yield* Console.log(formatCompilerSemantics(compilerSemantics));
   if (current !== undefined) {
     yield* Console.log(`Repository: ${identity.displayName}`);
     yield* Console.log(`Database: ${layout.databasePath}`);
@@ -931,6 +936,30 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
   );
   if (summary.semantic !== undefined) yield* Console.log(`Semantic vectors: ${summary.semantic.state}`);
 });
+
+/**
+ * Compiler semantic analysis has its own setup and refusals (for example a data home on a volume that ignores
+ * ownership), independent of the embedding vectors. Status reports it separately, with the same check as
+ * `threadnote semantic status`, so an agent can tell which capability works.
+ */
+const compilerSemanticsStatus = (config: RuntimeConfig, cwd: string) =>
+  Effect.scoped(runSemanticDoctor(config, {version: 1, callerCwd: cwd}, 'status')).pipe(
+    Effect.map((result): CodeGraphStatusCompilerSemantics => ({
+      ready: result.state === 'configured',
+      state: result.state,
+      nextAction: result.nextAction,
+    })),
+    Effect.timeout('5 seconds'),
+    Effect.orElseSucceed((): CodeGraphStatusCompilerSemantics => ({
+      ready: false,
+      state: 'not-assessed',
+      nextAction: 'Run `threadnote semantic status` from the root of this worktree',
+    })),
+  );
+
+export function formatCompilerSemantics(status: CodeGraphStatusCompilerSemantics): string {
+  return `Compiler semantics (threadnote semantic setup and queries): ${status.state}${status.ready ? '' : `. ${status.nextAction}`}`;
+}
 
 /** One bounded line: progress and the last claim renewal make a stalled embedding build visible. */
 export function formatSemanticVectors(semantic: NonNullable<CodeGraphStatus['semantic']>): string {
