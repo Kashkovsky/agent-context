@@ -89,6 +89,7 @@ import {
   attemptCommittedDirtyRootAlias,
   prepareReadyAnalysisSummary,
   reuseReadySnapshot,
+  reclaimDetachedSnapshotsBeforeColdBuild,
   retiredSnapshotCleanupReporter,
   withCodeGraphProcessLock,
   writerSessionOptions,
@@ -266,6 +267,7 @@ export const buildOwnedCleanSnapshot = Effect.fn('codeGraph.buildOwnedCleanSnaps
         input.force && input.sourceVerification === undefined
           ? yield* input.store.resumableForcedBuild(input.layout.databasePath, input.logicalSnapshotId)
           : undefined;
+      if (resumed === undefined) yield* reclaimDetachedSnapshotsBeforeColdBuild(input);
       const building: CodeGraphSnapshot = resumed ?? {
         commit: input.identity.headCommit,
         dirty: false,

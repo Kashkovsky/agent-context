@@ -11,7 +11,8 @@ import type {CodeGraphBuildResourceCoordinator} from '../build/resources.js';
 import type {CodeGraphIndexOptions} from './types.js';
 import type {CodeGraphRetiredSnapshotCleanupProgress} from '../store/models.js';
 import {Array as EffectArray} from 'effect';
-import {Clock, Effect, FileSystem, Option} from 'effect';
+import {Cause, Clock, Effect, FileSystem, Option} from 'effect';
+import {codeGraphColdIndexDeferralWorthwhile} from '../store/cold_index_deferral.js';
 import {deferCodeGraphVectorCompletion} from '../vector/publication.js';
 import type {CodeGraphEmbeddingIndexShape} from '../embedding.js';
 import {currentSnapshotReusableBaseReceipt, reusableBaseFileSetFingerprint} from './incremental.js';
@@ -299,6 +300,28 @@ export const attemptCommittedDirtyRootAlias = Effect.fn('codeGraph.attemptCommit
     token => input.store.releaseSnapshotLease(input.layout.databasePath, token).pipe(Effect.ignore),
   );
 });
+
+/**
+ * Before a full materialization, drop detached superseded snapshots so the build gets the cold-index path. The store
+ * declines while any snapshot can serve a query. A failure only skips this optimization.
+ */
+export function reclaimDetachedSnapshotsBeforeColdBuild(input: {
+  readonly inventory: Pick<CodeGraphInventory, 'files'>;
+  readonly layout: Pick<CodeGraphLayout, 'databasePath'>;
+  readonly onProgress?: CodeGraphIndexOptions['onProgress'];
+  readonly store: Pick<CodeGraphStoreShape, 'reclaimDetachedSnapshotsForColdBuild'>;
+}) {
+  if (!codeGraphColdIndexDeferralWorthwhile(input.inventory.files)) return Effect.void;
+  return input.store
+    .reclaimDetachedSnapshotsForColdBuild(input.layout.databasePath, retiredSnapshotCleanupReporter(input.onProgress))
+    .pipe(
+      Effect.asVoid,
+      Effect.catchCauseIf(
+        cause => !Cause.hasInterruptsOnly(cause),
+        () => Effect.void,
+      ),
+    );
+}
 
 export function retiredSnapshotCleanupReporter(onProgress: CodeGraphIndexOptions['onProgress']) {
   return (progress: CodeGraphRetiredSnapshotCleanupProgress) =>

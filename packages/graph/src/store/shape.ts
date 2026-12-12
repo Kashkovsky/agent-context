@@ -612,6 +612,11 @@ export interface CodeGraphStoreShape {
     databasePath: string,
     snapshotId: string,
   ) => Effect.Effect<CodeGraphSnapshot | undefined, CodeGraphStoreFailure>;
+  /** Before a cold build: retire and drain only detached ready snapshots, all or none. */
+  readonly reclaimDetachedSnapshotsForColdBuild: (
+    databasePath: string,
+    onProgress?: CodeGraphRetiredSnapshotCleanupProgressCallback,
+  ) => Effect.Effect<{readonly retired: number; readonly rowsDeleted: number}, CodeGraphStoreFailure>;
   readonly retireIncompleteWorktreeSnapshots: (
     databasePath: string,
     repositoryId: string,

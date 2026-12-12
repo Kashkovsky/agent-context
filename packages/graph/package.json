@@ -177,6 +177,7 @@
     "./maintenance": "./src/maintenance.ts",
     "./maintenance/coordinator": "./src/maintenance/coordinator.ts",
     "./maintenance/gate": "./src/maintenance/gate.ts",
+    "./maintenance/index_closeout": "./src/maintenance/index_closeout.ts",
     "./manager/catalog_revision": "./src/manager/catalog_revision.ts",
     "./manager/status": "./src/manager/status.ts",
     "./materialization/rows": "./src/materialization/rows.ts",
