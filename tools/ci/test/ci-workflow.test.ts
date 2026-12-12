@@ -35,6 +35,7 @@ interface Job {
   readonly if?: string;
   readonly needs?: string | readonly string[];
   readonly outputs?: Readonly<Record<string, string>>;
+  readonly permissions?: Readonly<Record<string, string>>;
   readonly 'runs-on'?: string;
   readonly services?: Readonly<Record<string, unknown>>;
   readonly steps?: readonly Step[];
@@ -238,7 +239,11 @@ it('uses one authoritative Bazel plan and parallel execution matrix', async () =
   expect(step(jobs['bazel-plan'], 'Select affected Bazel targets')).toMatchObject({
     id: 'selection',
     run: 'bun tools/ci/bazel-select.mjs --base "$BASE_SHA"',
+    env: {BASE_SHA: '${{ steps.base.outputs.sha }}'},
   });
+  // A cancelled or failed main run must not drop its affected targets from later main selections.
+  expect(step(jobs['bazel-plan'], 'Choose the selection base')?.run).toContain('status=success');
+  expect(jobs['bazel-plan']?.permissions).toEqual({actions: 'read', contents: 'read'});
   expect(step(jobs['bazel-plan'], 'Plan parallel Bazel shards')).toMatchObject({
     id: 'shards',
     run: 'bun tools/ci/bazel-plan-shards.mjs',

@@ -35,6 +35,9 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.native_workflow_stress != true
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
     outputs:
       bazel_validation: ${{ steps.selection.outputs.bazel_validation }}
       compile_targets: ${{ steps.selection.outputs.compile_targets }}
@@ -71,11 +74,28 @@ jobs:
           const targets=rows.map(row=>"bun-"+(row.target==="linux-x64"?"linux-x64-baseline":row.target==="linux-x64-musl"?"linux-x64-baseline-musl":row.target==="windows-x64"?"windows-x64-baseline":row.target));
           if(targets.length!==BUN_STANDALONE_TARGETS.length||new Set(targets).size!==targets.length||BUN_STANDALONE_TARGETS.some(target=>!targets.includes(target)))throw new Error("Native execution matrix must cover the exact release target definitions");'
 
+      # A main push compares with the last main commit whose CI succeeded, not only the previous push. A cancelled,
+      # failed or unfinished run would otherwise drop its affected targets from every later selection.
+      - id: base
+        name: Choose the selection base
+        env:
+          # A manual qualification run on 6.0.0 selects the full inventory.
+          EVENT_BASE: ${{ github.event.pull_request.base.sha || github.event.before || (github.ref_name == '6.0.0' && '0000000000000000000000000000000000000000' || 'origin/main') }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base="$EVENT_BASE"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // empty' || true)
+            if [ -n "$green" ] && git merge-base --is-ancestor "$green" "$GITHUB_SHA" 2>/dev/null; then base="$green"; fi
+          fi
+          echo "Selection base: $base"
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+
       - id: selection
         name: Select affected Bazel targets
         env:
-          # A manual qualification run on 6.0.0 selects the full inventory.
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || (github.ref_name == '6.0.0' && '0000000000000000000000000000000000000000' || 'origin/main') }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
         run: bun tools/ci/bazel-select.mjs --base "$BASE_SHA"
 
       - id: shards
