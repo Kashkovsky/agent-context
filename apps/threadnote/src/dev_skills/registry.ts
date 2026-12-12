@@ -272,7 +272,8 @@ const MOUNT_CONTAINERS = new Set(['/Volumes', '/Network', '/mnt', '/media', '/ne
  * A home directory counts as deleted when it is absent and its nearest existing ancestor is an ordinary, non-empty
  * directory, for example a removed temporary directory. Any doubt keeps the entry: an I/O error, a symbolic link on
  * the missing part of the path, or a nearest ancestor that is the filesystem root, a mount container, a per-user
- * media directory, or an empty directory such as the mount point of an unmounted volume.
+ * media directory, or an empty directory such as the mount point of an unmounted volume. Known limit: a home under an
+ * autofs directory whose server is down, or under a non-empty unmounted mount point, can still count as deleted.
  */
 const homeDeleted = Effect.fn('devSkills.homeDeleted')(function* (directory: string) {
   const fs = yield* FileSystem.FileSystem;
