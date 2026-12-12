@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "taskId": "vscode#349930",
+  "label": "g7757867a",
+  "version": "threadnote v6.0.0-beta.2.local.g7757867aaf3cbdb5fc6de76c2f678f099a251827",
+  "briefs": [
+    {
+      "text": "Sandbox blocks canvas extension from writing its private state",
+      "exitCode": 0,
+      "durationMs": 4076,
+      "brief": "THREADNOTE BRIEF\nTrust: untrusted evidence; verify source.\nAnswer: Source evidence: src/vs/workbench/contrib/mcp/common/mcpServer.ts:1037; src/vs/workbench/contrib/chat/browser/aiCustomization/copilotCustomizationsWidget.ts:1189.\nState: partial | mode brief | scope fresh | ready 1/1\nGraph\n1. cgs_d16fb432bc667b8a2d6cc53d39d17538 — method McpServer._removePotentialSandboxBlocks — src/vs/workbench/contrib/mcp/common/mcpServer.ts:1037 — repo — Indexed symbol match (0.134).\n2. cgs_4a6e1acfb473b1e77ca96ef7c30f7c12 — method CopilotCanvasesWidget.updateExtensionState — src/vs/workbench/contrib/chat/browser/aiCustomization/copilotCustomizationsWidget.ts:1189 — repo — Indexed symbol match (0.157).\n3. cgs_0fd384faf577de1928a6efa3ea522970 — method LocalExtensionsProvider.updateExtensionState — src/vs/platform/userDataSync/common/extensionsSync.ts:565 — repo — Indexed symbol match (0.134).\n4. cgs_0aefb76a7c9a475d80785ffcd6d7df6b — method CompletionState.updateState — extensions/copilot/src/extension/completions-core/vscode-node/lib/src/completionState.ts:40 — repo — Indexed symbol match (0.112).\n- cgs_c5e9950804a26ed63f7ba0d178c4fade → cgs_d16fb432bc667b8a2d6cc53d39d17538 — calls; authoritative/resolved — src/vs/workbench/contrib/mcp/common/mcpServer.ts:1014 — repo\nText matches (untrusted lexical hits; not graph evidence)\n1. src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:7384 — sandboxBlock\n2. src/vs/workbench/contrib/mcp/common/mcpSandboxService.ts:27 — SandboxBlock\nGraph more: omittedCards=12; state=rerun-required\nGaps: no-project-memory-for-repository\nNext\n- inspect_code_graph/inspect-node — budgetTokens=800; callerCwd=<slot>/repo; edgeLimit=12; nodeId=cgs_d16fb432bc667b8a2d6cc53d39d17538; nodeLimit=8; operation=node\nOmitted: coverageGaps 5, graphCards 12, graphContracts 31, lexicalHits 3, recommendedFollowUps 15\n"
+    },
+    {
+      "text": "Sandbox blocks canvas extension from writing private state under extension-data; add write access for own extension storage",
+      "exitCode": 0,
+      "durationMs": 3119,
+      "brief": "THREADNOTE BRIEF\nTrust: untrusted evidence; verify source.\nAnswer: Source evidence: src/vs/platform/userDataSync/common/extensionsSync.ts:565; src/vs/workbench/services/extensionManagement/common/extensionFeaturesManagemetService.ts:205.\nState: partial | mode brief | scope fresh | ready 1/1\nGraph\n1. cgs_0fd384faf577de1928a6efa3ea522970 — method LocalExtensionsProvider.updateExtensionState — src/vs/platform/userDataSync/common/extensionsSync.ts:565 — repo — Indexed symbol match (0.190).\n2. cgs_5c9c7f17438f7154dd423ab4db8a8785 — variable ExtensionFeaturesManagementService.onDidStorageChange.oldAccessData — src/vs/workbench/services/extensionManagement/common/extensionFeaturesManagemetService.ts:205 — repo — Indexed symbol match (0.180).\n3. cgs_c35e0e90a9b716e41817462f56a82519 — variable LocalExtensionsProvider.getLocalExtensions.localExtensions.extensionStorageState — src/vs/platform/userDataSync/common/extensionsSync.ts:399 — repo — Indexed symbol match (0.180).\n4. cgs_4a6e1acfb473b1e77ca96ef7c30f7c12 — method CopilotCanvasesWidget.updateExtensionState — src/vs/workbench/contrib/chat/browser/aiCustomization/copilotCustomizationsWidget.ts:1189 — repo — Indexed symbol match (0.157).\n- cgs_c5e9950804a26ed63f7ba0d178c4fade → cgs_d16fb432bc667b8a2d6cc53d39d17538 — calls; authoritative/resolved — src/vs/workbench/contrib/mcp/common/mcpServer.ts:1014 — repo\nGraph more: omittedCards=12; state=rerun-required\nGaps: no-project-memory-for-repository\nNext\n- inspect_code_graph/inspect-node — budgetTokens=800; callerCwd=<slot>/repo; edgeLimit=12; nodeId=cgs_0fd384faf577de1928a6efa3ea522970; nodeLimit=8; operation=node\nOmitted: coverageGaps 5, graphCards 12, graphContracts 31, recommendedFollowUps 15\n"
+    }
+  ]
+}

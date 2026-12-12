@@ -124,3 +124,21 @@ Ranked by token or time cost.
 - Fix: the verifier and the prompt use the repository's own script, `pnpm run test-node --run <file>`. It was checked
   at both commits (vscode#348805: 145 passing; vscode#349930: 61 passing) and offline under sandbox-exec. The
   vscode#349930 qualification ran with the direct command, which is the same as the script at that commit.
+
+## Offline brief probe, before P10 (build g7757867a, no agent tokens)
+
+`tools/probe-brief.ts` runs `threadnote context brief` in the run slot against the prepared home of a task, and
+writes `results/brief-probe/<task>-<build>.json`. The same probe runs again with the P10 build.
+
+| Task          | Task text                                       | Top cards (score)                                                                                      | Relevant? |
+| ------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------- |
+| vscode#349930 | issue title                                     | `McpServer._removePotentialSandboxBlocks` (0.13), `CopilotCanvasesWidget.updateExtensionState`, `LocalExtensionsProvider.updateExtensionState` | no        |
+| vscode#349930 | the agent's text in iteration 3                 | the same 4 cards as in the run (0.16–0.19)                                                             | no        |
+| vscode#348805 | issue title                                     | `applySendMessageTool` (`sessionServerTools.ts`, 0.235), then UI owner helpers                         | partly    |
+| vscode#348805 | text that names `startPrompt` and restoring     | `AgentService._startSessionPrompt` (`agentService.ts`, 0.23), `applySendMessageTool`                   | yes       |
+
+- The vscode#349930 probe gives the same cards as the run, so the probe is a valid offline check for P10.
+- The reference fix of vscode#348805 changes `agentService.ts`, `agentServiceFoundation.ts` and
+  `sessionServerTools.ts`. The brief names 2 of the 3 files when the text names the behavior.
+- P7, more evidence: the vscode#348805 home, seeded from vscode#349930 on g7757867a, is 28 GB (database 30.2 GB
+  apparent). The index took 21.8 min (structure ready at 16.7 min). The size still grows with each seeded build.

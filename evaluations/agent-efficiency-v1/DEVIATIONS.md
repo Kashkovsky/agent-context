@@ -48,3 +48,19 @@ The protocol is not frozen yet. The entries below are pilot changes.
   expected behavior: the extension can write its own private state, and only that. The node test checks that the
   launcher creates the granted `extension-data` directory before the session starts, so a first save works, and that
   it does not create it when the sandbox does not grant it.
+
+## 2026-12-12, section 4.4 (pilot): vscode#349930 is invalid; replaced by vscode#348805
+
+- Change: the pilot results on vscode#349930 (iteration 3) are recorded as invalid for effect claims, and the task is
+  not run again.
+- Reason (pilot H8): vscode#348961 has the same issue as vscode#349930 and was merged before the parent commit of
+  vscode#349930. It added the `extension-data` write grant, which is most of what the issue asks. What was left (the
+  launcher must create the folder, because the sandbox cannot create it in a protected parent) is not in the issue
+  text. Neither arm could find it from the issue.
+- The iteration 3 records stay as product evidence (`context_brief` as the first call, P10, P11, P7).
+- Candidates checked after vscode#349930 in sampled order: see `pilot/iteration-3.md`, section "After the decisions".
+- Selected: `vscode#348805` ("send_message to a session evicted as idle fails with 'Unknown chat owner' instead of
+  restoring it"). The fail-to-pass node tests check that `send_message` restores an evicted session before the turn.
+  Caveat: the issue also accepts a fallback, "say the target is evicted and must be reopened", if restoring is not
+  possible. An arm that takes the fallback fails the test. The analysis of the run records whether an arm takes the
+  fallback, and why.

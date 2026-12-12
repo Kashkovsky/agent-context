@@ -5,10 +5,11 @@
   "toolTreeDirty": true,
   "tasks": [
     {
-      "taskId": "vscode#349930",
+      "taskId": "vscode#348805",
       "repository": "vscode",
       "category": "cross-file",
-      "rank": 12
+      "rank": 31,
+      "caveat": "the issue also accepts a fallback: say that the target is evicted"
     }
   ],
   "skipped": [
@@ -76,6 +77,12 @@
       "taskId": "vscode#349732",
       "rule": "pilot-H6",
       "reason": "the issue allows several ways to warn about an unknown routed model; the tests check one catalog and picker design",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349930",
+      "rule": "pilot-H8",
+      "reason": "invalid: vscode#348961, merged before its parent commit, fixed most of the same issue; the remaining defect is not in the issue text",
       "replacement": false
     }
   ]
