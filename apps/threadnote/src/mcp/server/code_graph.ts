@@ -54,7 +54,6 @@ import {
   CONTEXT_BRIEF_MINIMUM_ESTIMATED_TOKENS,
 } from '../../context_brief/index.js';
 import {withIsolatedContextBriefGraphReads} from '@threadnote/context/graph/isolated_inspect';
-import {NAVIGATION_CONTINUATION_BYTES} from '@threadnote/context/navigation/continuation';
 import {
   CodeGraphWatcher,
   type CodeGraphProgressTiming,
@@ -142,32 +141,27 @@ export function registerContextBriefTool(server: EffectMcpServerAdapter, config:
         destructiveHint: false,
         idempotentHint: true,
       },
-      description:
-        'Graph+memory brief with semantic truncation. Accepts 8 graph paths/local cgs_; not cgr_; cold indexing is never started.',
-      // Keep the first context step loaded in Claude Code.
+      description: 'First step for a task: ranked code and memory context. Never starts indexing.',
+      // Keep the first context step loaded in Claude Code. Its schema is paid on every turn, so keep it short; the
+      // handler enforces the bounds that the descriptions leave out.
       meta: {[CLAUDE_CODE_ALWAYS_LOAD_META_KEY]: true},
       inputSchema: {
-        budgetTokens: McpInput.integer('800-1500; default 1250', {
+        budgetTokens: McpInput.integer(undefined, {
           minimum: CONTEXT_BRIEF_MINIMUM_ESTIMATED_TOKENS,
           maximum: CONTEXT_BRIEF_MAXIMUM_ESTIMATED_TOKENS,
         }),
-        callerCwd: McpInput.string('Absolute workspace when workset is omitted; max 4096 UTF-8 bytes'),
-        codeRefs: McpInput.stringOrStrings('Canonical graph path/cgs_<32 hex>; no ./, ../, absolute, cgr_; max 8', {
+        callerCwd: McpInput.string('Absolute workspace path'),
+        codeRefs: McpInput.stringOrStrings('Repo-relative paths or cgs_ ids', {
           maximumItems: CONTEXT_BRIEF_MAXIMUM_CODE_REFS,
         }),
-        detail: McpInput.literals(['compact', 'source'], 'Default compact; source adds exact-current excerpts.'),
-        mode: McpInput.literals(
-          ['brief', 'locate', 'explain', 'trace', 'impact', 'resume', 'navigate'],
-          'Default brief; navigate returns a versioned entrypoint/implementation/effects/tests answer',
-        ),
-        continuation: McpInput.string(
-          `Navigate only: opaque continuation from a prior navigate answer; max ${NAVIGATION_CONTINUATION_BYTES} bytes`,
-        ),
-        project: McpInput.string(MCP_CODE_GRAPH_PROJECT_SELECTOR_DESCRIPTION),
-        responseFormat: McpInput.literals(['dual', 'agent'], 'Default agent; dual adds structured content.'),
-        surface: McpInput.string('Agent catalog surface selector for compatible verified procedures'),
-        task: McpInput.string('Task/question; 1-4096 UTF-8 bytes; no controls'),
-        workset: McpInput.string('Prepared workset; max 256 UTF-8 bytes; else callerCwd'),
+        detail: McpInput.literals(['compact', 'source'], 'source adds excerpts'),
+        mode: McpInput.literals(['brief', 'locate', 'explain', 'trace', 'impact', 'resume', 'navigate']),
+        continuation: McpInput.string('From a prior navigate answer'),
+        project: McpInput.string('Graph project, not a memory tag'),
+        responseFormat: McpInput.literals(['dual', 'agent'], 'dual adds structured content'),
+        surface: McpInput.string(),
+        task: McpInput.string(),
+        workset: McpInput.string('Prepared workset; replaces callerCwd'),
       },
     },
     ({
