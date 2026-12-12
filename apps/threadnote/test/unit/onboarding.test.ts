@@ -3,7 +3,7 @@ import {buildOnboardingGuide} from '@threadnote/threadnote/onboarding';
 
 describe('buildOnboardingGuide', () => {
   it('lists core calls, including lifecycle MCP calls, and catalogs full-only capabilities', () => {
-    const guide = buildOnboardingGuide({seededProjects: [], teams: []});
+    const guide = buildOnboardingGuide({seededProjects: [], teams: [], toolset: 'core'});
     expect(guide).toContain('# Threadnote — what you can do here');
     for (const call of [
       'recall_context(',

@@ -156,7 +156,9 @@ threadnote agents install <surface> --apply
 
 # Compatibility shortcut for Codex, Claude, Cursor, Copilot, or OMP:
 threadnote mcp-install codex --apply
-threadnote mcp-install codex --toolset full --apply`,
+
+# The default coding toolset has 9 tools. Add workflow, health and sharing tools (Obsidian tools need --toolset full):
+threadnote mcp-install codex --toolset core --dev-skills --apply`,
     },
     {
       type: 'paragraph',

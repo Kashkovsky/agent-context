@@ -88,7 +88,11 @@ function defineLegacyAgentAdapter(id: string, legacyClient: AgentClient): AgentA
     actions: {
       install: (config, _adapter, options) =>
         options.apply
-          ? runMcpInstall(config, legacyClient, {apply: true, setupLockHeld: options.setupLockHeld})
+          ? runMcpInstall(config, legacyClient, {
+              apply: true,
+              setupLockHeld: options.setupLockHeld,
+              toolset: options.toolset,
+            })
           : install(config),
       remove: (_config, _adapter, _options) =>
         AgentAdapterActionError.make({

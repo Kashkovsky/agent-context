@@ -47,6 +47,9 @@ Maintenance: `threadnote context check --project <name>` checks citations. Healt
 `complete_activation_retrieval_proof`, and `threadnote_guide`; procedures never auto-execute and tool-returned actions guide
 uncommon recovery.
 
+The default `coding` MCP toolset has only `recall_context`, `read_context`, `remember_context` and `memory_write_status`
+for memory. The other MCP tools above need `--toolset core`; otherwise use the matching `threadnote` CLI command.
+
 Write memories in the Threadnote STE profile: short active one-topic sentences, condition first; code, paths and names
 verbatim in backticks.
 

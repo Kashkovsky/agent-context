@@ -94,10 +94,18 @@ export const maintainPersonalWorkflows = Effect.fn('setup.maintainPersonalWorkfl
 export function composeWorkflowSetup<A, E, R>(
   config: RuntimeConfig,
   selector: DevSkillsSelector,
-  options: {readonly apply: boolean; readonly noDevSkills?: boolean; readonly key: string},
+  options: {
+    readonly apply: boolean;
+    /** Enroll the development workflow skills; without it or noDevSkills only an existing enrollment is maintained. */
+    readonly devSkills?: boolean;
+    readonly noDevSkills?: boolean;
+    readonly key: string;
+  },
   core: (lease?: DevSkillsMutationLease) => Effect.Effect<A, E, R>,
 ) {
   return Effect.gen(function* () {
+    if (options.devSkills !== true && options.noDevSkills !== true)
+      return yield* composeUnrequestedWorkflowSetup(config, selector, options.apply, core);
     const capability = findAgentSurface(selector.agent)?.devSkills;
     if (
       capability?.status === 'managed' &&
@@ -145,6 +153,30 @@ export function composeWorkflowSetup<A, E, R>(
     );
   });
 }
+
+export const DEV_SKILLS_OPT_IN_HINT =
+  'pass --dev-skills, or run `threadnote dev-skills install --agent <target>`, to install dev-spec, dev-plan, dev-cycle and watch-pr';
+
+/** Without an explicit choice, setup creates no enrollment and only keeps an existing one current. */
+const composeUnrequestedWorkflowSetup = <A, E, R>(
+  config: RuntimeConfig,
+  selector: DevSkillsSelector,
+  apply: boolean,
+  core: (lease?: DevSkillsMutationLease) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    if (!apply) {
+      const result = yield* core();
+      yield* Console.log(`Development workflows: not requested; ${DEV_SKILLS_OPT_IN_HINT}.`);
+      return result;
+    }
+    const result = yield* core();
+    const maintained = yield* maintainPersonalWorkflows(config, selector).pipe(Effect.result);
+    if (maintained._tag === 'Success' && maintained.success.state !== 'setup-needed')
+      yield* Console.log(`Development workflows: ${maintained.success.state}.`);
+    else yield* Console.log(`Development workflows: not installed; ${DEV_SKILLS_OPT_IN_HINT}.`);
+    return result;
+  });
 
 /** An index binds every legacy/new checkpoint to this core setup identity, not arbitrary operation IDs. */
 interface WorkflowCheckpoint {

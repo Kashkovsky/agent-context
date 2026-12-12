@@ -3,6 +3,7 @@ import {
   setupWorkflowSelector,
   ensureSetupWorkflows,
   workflowSetupIdentity,
+  DEV_SKILLS_OPT_IN_HINT,
   recordSetupWorkflowCheckpoint,
   undoSetupWorkflows,
 } from './workflows.js';
@@ -42,6 +43,7 @@ const SETUP_VERIFICATION_TASK =
   'Orient this agent to the current repository architecture, durable decisions, active handoffs, and next safe step.';
 
 export interface RunSetupOptions {
+  readonly devSkills?: boolean;
   readonly noDevSkills?: boolean;
   readonly apply?: boolean;
   readonly cwd?: string;
@@ -180,13 +182,21 @@ export const runSetupWith = Effect.fn('setup.runWith')(function* <R>(
   const receiptId = yield* setupReceiptIdFor(projectRoot, scope, adapter.catalog.id);
   const receiptPath = setupReceiptPath(path, config.agentContextHome, adapter.catalog.id, receiptId);
   const previous = yield* readSetupReceipt(receiptPath);
+  const previousActive = previous !== undefined && !['rolled-back', 'rolling-back'].includes(previous.receipt.status);
+  // Development workflows are opt-in. A receipt that already owns workflow enrollment keeps planning it.
+  const workflowSetup =
+    dependencies.workflowSetup === true &&
+    (options.devSkills === true ||
+      options.noDevSkills === true ||
+      (previousActive &&
+        EffectArray.some(previous.receipt.operations, operation => operation.kind === 'dev-skills.ensure')));
   const legacy =
-    dependencies.workflowSetup &&
+    workflowSetup &&
     previous &&
     !['rolled-back', 'rolling-back'].includes(previous.receipt.status) &&
     !EffectArray.some(previous.receipt.operations, operation => operation.kind === 'dev-skills.ensure');
   const selector = setupWorkflowSelector(adapter.catalog.id, scope, projectRoot);
-  const identity = dependencies.workflowSetup
+  const identity = workflowSetup
     ? yield* workflowSetupIdentity(config, selector, receiptId, options.noDevSkills === true)
     : undefined;
   let plan = yield* createSetupPlan({
@@ -214,6 +224,8 @@ export const runSetupWith = Effect.fn('setup.runWith')(function* <R>(
       })),
     };
   yield* Console.log(renderSetupPlan(plan, adapter.catalog.displayName));
+  if (dependencies.workflowSetup === true && !workflowSetup)
+    yield* Console.log(`Development workflows: not requested; ${DEV_SKILLS_OPT_IN_HINT}.`);
   if (options.apply !== true) {
     yield* previewSetup(config, adapter, plan, dependencies);
     yield* Console.log('\nPreview complete. Re-run with --apply to execute this plan.');

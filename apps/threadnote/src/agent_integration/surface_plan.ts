@@ -9,7 +9,7 @@ import {
 import {sha256Hex} from '@threadnote/platform/digest';
 import {SystemInfo} from '@threadnote/platform/system';
 import {mcpAdapterCommand} from '../mcp/adapter-command.js';
-import {MCP_TOOLSET_ENV} from '../mcp/toolset.js';
+import {DEFAULT_MCP_TOOLSET, MCP_TOOLSET_ENV} from '../mcp/toolset.js';
 import type {McpToolset} from '../mcp/toolset.js';
 import type {JsonObject} from '@threadnote/platform/json';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
@@ -198,7 +198,7 @@ export const planAgentSurface = Effect.fn('agentSurfaces.plan')(function* (
     });
   }
   const command = yield* mcpAdapterCommand();
-  const toolset = options.toolset ?? previous?.mcp.toolset ?? 'core';
+  const toolset = options.toolset ?? previous?.mcp.toolset ?? DEFAULT_MCP_TOOLSET;
   const entry: JsonObject = {
     ...(strategy.entryType === undefined ? {} : {type: strategy.entryType}),
     ...(strategy.commandArray

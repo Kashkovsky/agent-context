@@ -314,7 +314,7 @@ function isSurfaceReceipt(id: string, value: unknown): value is AgentSurfaceRece
     typeof value.mcp.name === 'string' &&
     typeof value.mcp.hash === 'string' &&
     /^[0-9a-f]{64}$/.test(value.mcp.hash) &&
-    (value.mcp.toolset === 'core' || value.mcp.toolset === 'full') &&
+    (value.mcp.toolset === 'coding' || value.mcp.toolset === 'core' || value.mcp.toolset === 'full') &&
     typeof value.mcp.createdContainer === 'boolean' &&
     (value.mcp.createdContainerParents === undefined ||
       (checkedIsSafeInteger(value.mcp.createdContainerParents) && value.mcp.createdContainerParents >= 0)) &&

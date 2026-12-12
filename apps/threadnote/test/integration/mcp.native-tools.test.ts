@@ -217,14 +217,11 @@ const CORE_TOOL_NAMES = [
   'memory_write_status',
   'remember_context',
   'finalize_code_refs',
-  'inspect_obsidian_note',
-  'derive_from_obsidian',
   'read_source_evidence',
   'inspect_source_evidence',
   'derive_from_source',
   'review_session_context',
   'apply_memory_candidates',
-  'obsidian_publish',
   'workflow_task_author',
   'workflow_task_start',
   'workflow_task_compact_start',
@@ -254,6 +251,9 @@ const CORE_TOOL_NAMES = [
   'share_publish',
 ];
 const ADVANCED_TOOL_NAMES = [
+  'inspect_obsidian_note',
+  'derive_from_obsidian',
+  'obsidian_publish',
   'context_topic_enrollment',
   'context_topic_dependency_expansion',
   'context_maintenance_draft',
@@ -764,11 +764,15 @@ describe('Threadnote MCP toolsets', () => {
       });
     });
   });
-  it('advertises only the core tools by default', async () => {
+  it('advertises only the core tools when core is selected', async () => {
     await withMcpClient(
       async client => {
         const tools = await client.listTools();
         expect(EffectArray.map(tools.tools, tool => tool.name)).toEqual(CORE_TOOL_NAMES);
+        // Obsidian tools are an explicit full-toolset opt-in, never part of core.
+        expect(
+          EffectArray.filter(tools.tools, tool => Effect.pipe(tool.name, EffectString.includes('obsidian'))),
+        ).toEqual([]);
         for (const lifecycleTool of LIFECYCLE_TOOL_NAMES) {
           expect(EffectArray.map(tools.tools, tool => tool.name)).toContain(lifecycleTool);
         }
@@ -1199,6 +1203,26 @@ describe('Threadnote MCP toolsets', () => {
           expect(JSON.stringify(tool?.inputSchema)).toContain('agent');
           expect(tool?.description).toContain('semantic truncation');
         }
+      },
+      {toolset: 'core'},
+    );
+  });
+
+  it('advertises only the coding tools by default', async () => {
+    await withMcpClient(
+      async client => {
+        const names = EffectArray.map((await client.listTools()).tools, tool => tool.name);
+        expect([...names].sort()).toEqual([
+          'analyze_code_graph',
+          'context_brief',
+          'inspect_code_graph',
+          'memory_write_status',
+          'read_context',
+          'recall_context',
+          'remember_context',
+          'semantic_query',
+          'semantic_readiness',
+        ]);
       },
       {toolset: null},
     );

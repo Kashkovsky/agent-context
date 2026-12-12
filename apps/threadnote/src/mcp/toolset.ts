@@ -1,10 +1,21 @@
-export const DEFAULT_MCP_TOOLSET = 'core';
+import {Array as EffectArray} from 'effect';
+
+/** The default agent install exposes only the coding toolset; `core` and `full` are explicit opt-ins. */
+export const DEFAULT_MCP_TOOLSET = 'coding';
 export const MCP_TOOLSET_ENV = 'THREADNOTE_MCP_TOOLSET';
 
 export type McpToolset =
-  'core' | 'cursor-cloud' | 'cursor-cloud-git-beta' | 'cursor-cloud-local' | 'cursor-cloud-personal' | 'full';
+  | 'coding'
+  | 'core'
+  | 'cursor-cloud'
+  | 'cursor-cloud-git-beta'
+  | 'cursor-cloud-local'
+  | 'cursor-cloud-personal'
+  | 'full';
 
 export interface McpToolCapabilities {
+  /** Register only the coding tools: no memory browse/review/publish, guide, activation, or semantic extras. */
+  readonly codingOnly: boolean;
   readonly contextBrief: boolean;
   readonly graphLocal: boolean;
   readonly graphWorkset: boolean;
@@ -14,10 +25,26 @@ export interface McpToolCapabilities {
   readonly memoryRead: boolean;
   readonly memoryReview: boolean;
   readonly memoryWrite: boolean;
+  /** Obsidian evidence and projection tools; only the explicit full toolset has them. */
+  readonly obsidian: boolean;
 }
 
 const TOOLSET_CAPABILITIES = {
+  coding: {
+    codingOnly: true,
+    contextBrief: true,
+    graphLocal: true,
+    graphWorkset: true,
+    lifecycle: false,
+    maintenance: false,
+    memoryPublish: false,
+    memoryRead: true,
+    memoryReview: false,
+    memoryWrite: true,
+    obsidian: false,
+  },
   core: {
+    codingOnly: false,
     contextBrief: true,
     graphLocal: true,
     graphWorkset: true,
@@ -27,8 +54,10 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: true,
     memoryReview: true,
     memoryWrite: true,
+    obsidian: false,
   },
   'cursor-cloud': {
+    codingOnly: false,
     contextBrief: false,
     graphLocal: false,
     graphWorkset: false,
@@ -38,8 +67,10 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: true,
     memoryReview: false,
     memoryWrite: true,
+    obsidian: false,
   },
   'cursor-cloud-git-beta': {
+    codingOnly: false,
     contextBrief: false,
     graphLocal: false,
     graphWorkset: false,
@@ -49,8 +80,10 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: true,
     memoryReview: false,
     memoryWrite: true,
+    obsidian: false,
   },
   'cursor-cloud-local': {
+    codingOnly: false,
     contextBrief: false,
     graphLocal: true,
     graphWorkset: false,
@@ -60,8 +93,10 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: false,
     memoryReview: false,
     memoryWrite: false,
+    obsidian: false,
   },
   'cursor-cloud-personal': {
+    codingOnly: false,
     contextBrief: false,
     graphLocal: false,
     graphWorkset: false,
@@ -71,8 +106,10 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: true,
     memoryReview: false,
     memoryWrite: true,
+    obsidian: false,
   },
   full: {
+    codingOnly: false,
     contextBrief: true,
     graphLocal: true,
     graphWorkset: true,
@@ -82,11 +119,13 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: true,
     memoryReview: true,
     memoryWrite: true,
+    obsidian: true,
   },
 } as const satisfies Record<McpToolset, McpToolCapabilities>;
 
 export function parseMcpToolset(value: string): McpToolset {
   if (
+    value === 'coding' ||
     value === 'core' ||
     value === 'cursor-cloud' ||
     value === 'cursor-cloud-git-beta' ||
@@ -97,12 +136,19 @@ export function parseMcpToolset(value: string): McpToolset {
     return value;
   }
   throw new Error(
-    `Invalid MCP toolset: ${value}. Expected core, cursor-cloud-personal, cursor-cloud-local, cursor-cloud, cursor-cloud-git-beta, or full.`,
+    `Invalid MCP toolset: ${value}. Expected coding, core, cursor-cloud-personal, cursor-cloud-local, cursor-cloud, cursor-cloud-git-beta, or full.`,
   );
 }
 
 export function mcpToolCapabilities(toolset: McpToolset): McpToolCapabilities {
   return TOOLSET_CAPABILITIES[toolset];
+}
+
+/** The toolsets an agent installer accepts; the cursor-cloud toolsets belong to their own bootstrap commands. */
+export const AGENT_INSTALL_MCP_TOOLSETS = ['coding', 'core', 'full'] as const satisfies readonly McpToolset[];
+
+export function isAgentInstallMcpToolset(toolset: McpToolset): boolean {
+  return EffectArray.some(AGENT_INSTALL_MCP_TOOLSETS, candidate => candidate === toolset);
 }
 
 export function isCursorCloudPersonalToolset(toolset: McpToolset): boolean {

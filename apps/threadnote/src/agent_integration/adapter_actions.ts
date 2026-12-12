@@ -4,6 +4,7 @@ import {mcpConfigurationChecks} from '../mcp/install.js';
 import {withSetupMutationLock} from '../setup/lock.js';
 import type {AgentClient, DoctorCheck} from '../types.js';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
+import type {McpToolset} from '../mcp/toolset.js';
 import {AGENT_ADAPTERS, getAgentAdapter} from './adapters.js';
 import type {AgentAdapter, AgentAdapterAction, AgentAdapterStatusContext} from './adapters/contract.js';
 import {agentIntegrationDoctorChecks} from './index.js';
@@ -34,12 +35,14 @@ export function runAgentAdapterAction(
   scope?: 'user' | 'project' | 'local',
   cwd?: string,
   setupLockHeld = false,
+  toolset?: McpToolset,
 ) {
   const operation = adapter.actions[action](config, adapter, {
     apply,
     cwd,
     scope,
     setupLockHeld: apply,
+    ...(toolset === undefined ? {} : {toolset}),
   });
   return !apply || setupLockHeld ? operation : withSetupMutationLock(config.agentContextHome, operation);
 }

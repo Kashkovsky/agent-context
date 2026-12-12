@@ -205,6 +205,8 @@ import {
   withValueAlias,
   optionalPositional,
   resolvePositionalOrFlag,
+  agentToolsetFlag,
+  devSkillsFlag,
 } from './cli/flags.js';
 import {
   codeGraphCliBounds as graphBounds,
@@ -1203,12 +1205,13 @@ const mcpInstall = Command.make(
       Argument.withDescription('codex, claude, cursor, copilot, or omp'),
     ),
     apply: boolean('apply', 'Actually modify the selected agent config'),
+    devSkills: devSkillsFlag(),
     noDevSkills: boolean('no-dev-skills', 'Persist disabled development workflow enrollment'),
     ...makeComposerAttachFlags(),
     name: defaultString('name', 'MCP server name', THREADNOTE_MCP_NAME),
     project: optionalString('project', 'Write Cursor/Copilot/omp MCP into this repository config'),
     scope: defaultChoice('scope', ['user', 'local', 'project'], 'Claude MCP config scope', 'user'),
-    toolset: optionalChoice('toolset', ['core', 'full'], 'Stdio adapter toolset'),
+    toolset: agentToolsetFlag(),
   },
   ({agent, ...options}) => withRuntimeEffect(config => runVerifiedMcpInstall(config, agent, options)),
 ).pipe(Command.withDescription('Install the Threadnote MCP config, instructions, and skills for one supported agent'));
@@ -1584,6 +1587,7 @@ const cursorCloudBootstrap = Command.make(
     ...cursorCloudIdentityFlags,
     cwd: optionalPath('cwd', 'Checkout path prepared for local graph inspection'),
     dryRun: boolean('dry-run', 'Preview configuration without changing or synchronizing the share'),
+    devSkills: devSkillsFlag(),
     noDevSkills: boolean('no-dev-skills', 'Persist disabled development workflow enrollment'),
     endpoint: optionalString('endpoint', 'Managed remote Streamable HTTP MCP endpoint'),
     mode: cursorCloudMode,
@@ -1591,20 +1595,8 @@ const cursorCloudBootstrap = Command.make(
     shareId: optionalString('share-id', 'Opaque managed remote memory share identifier'),
     sync: negatedBoolean('sync', 'Configure the share without synchronizing it immediately'),
   },
-  ({agentId, cwd, dryRun, noDevSkills, endpoint, mode, remote, shareId, sync, team, user}) =>
-    withRuntimeEffect(config =>
-      runCursorCloudBootstrap(cursorCloudRuntime(config, agentId, user), {
-        cwd,
-        dryRun,
-        noDevSkills,
-        endpoint,
-        mode,
-        remote,
-        shareId,
-        sync,
-        team,
-      }),
-    ),
+  ({agentId, user, ...options}) =>
+    withRuntimeEffect(config => runCursorCloudBootstrap(cursorCloudRuntime(config, agentId, user), options)),
 ).pipe(Command.withDescription('Idempotently prepare one writable Personal Cursor Cloud memory share'));
 
 const cursorCloudStart = makeCursorCloudStartCommand(withRuntimeEffect);

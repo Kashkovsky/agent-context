@@ -11,6 +11,7 @@ import {
   repeatedString,
   requiredPath,
   requiredString,
+  devSkillsFlag,
 } from './cli/flags.js';
 import {
   codexCloudRuntimeConfig,
@@ -32,6 +33,7 @@ export function makeCodexCloudCommand(withRuntime: CliRuntimeRunner) {
       agentId: optionalString('agent-id', 'Stable agent identity; defaults to codex-cloud'),
       cwd: cwd(),
       dryRun: boolean('dry-run', 'Preview without changing local or remote state'),
+      devSkills: devSkillsFlag(),
       noDevSkills: boolean('no-dev-skills', 'Persist disabled development workflow enrollment'),
       remote: requiredString('remote', 'Credential-free private Git memory repository URL'),
       team: team(),

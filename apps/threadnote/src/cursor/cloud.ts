@@ -141,6 +141,7 @@ export interface CursorCloudMemoryScope {
 }
 
 export interface CursorCloudBootstrapOptions {
+  readonly devSkills?: boolean;
   readonly noDevSkills?: boolean;
   readonly cwd?: string;
   readonly dryRun?: boolean;
@@ -631,7 +632,12 @@ export const runCursorCloudBootstrap = Effect.fn('cursorCloud.bootstrap')(functi
   yield* composeWorkflowSetup(
     config,
     {agent: 'cursor-cloud-personal', profile: 'cursor-cloud-personal'},
-    {apply: options.dryRun !== true, noDevSkills: options.noDevSkills, key: 'bootstrap:cursor-personal'},
+    {
+      apply: options.dryRun !== true,
+      devSkills: options.devSkills,
+      noDevSkills: options.noDevSkills,
+      key: 'bootstrap:cursor-personal',
+    },
     () => (options.dryRun ? core : withSharedRepositoryLock(config, core)),
   );
 });

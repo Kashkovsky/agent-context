@@ -13,7 +13,7 @@ import {
   readObsidianEvidence,
   runObsidianSourceAdd,
 } from '@threadnote/integration-obsidian/source';
-import {registerObsidianEvidenceTools} from '../../src/mcp/server/obsidian_evidence.js';
+import {registerObsidianEvidenceTools, registerReadSourceEvidenceTool} from '../../src/mcp/server/obsidian_evidence.js';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 
@@ -41,6 +41,7 @@ describe('MCP Obsidian evidence acceptance', () => {
       const server = new EffectMcpServerAdapter('test', '1', 'Test adapter');
       const registration = vi.spyOn(server, 'registerTool');
       registerObsidianEvidenceTools(server, config);
+      registerReadSourceEvidenceTool(server, config);
       expect(EffectArray.map(registration.mock.calls, ([name]) => name)).toEqual([
         'inspect_obsidian_note',
         'derive_from_obsidian',

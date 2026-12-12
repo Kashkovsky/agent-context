@@ -17,7 +17,7 @@ Team feature-memory publication is author-owned (`dev-cycle`). Independent revie
 
 ## Install and manage
 
-Standard agent setup installs these workflows by default, including personal Codex and Cursor cloud bootstrap on supported platforms. Pass `--no-dev-skills` during setup to keep them disabled. Repeating setup or repairing an integration respects that choice; explicit `dev-skills install` enables them again.
+Agent setup installs these workflows only on request. Pass `--dev-skills` to `setup`, `agents install`, `mcp-install`, or a personal Codex or Cursor cloud bootstrap, or run `dev-skills install`. Without the flag, setup creates no enrollment and keeps an existing enabled enrollment current. Pass `--no-dev-skills` to persist a disabled enrollment. Repeating setup or repairing an integration respects that choice; explicit `dev-skills install` enables them again. The workflows call `workflow_task_*` MCP tools, so also select the `core` toolset (`--toolset core`).
 
 ```sh
 threadnote dev-skills list
@@ -59,7 +59,7 @@ threadnote dev-skills install --agent cursor --profile cursor-cloud-personal
 
 Use these commands inside the corresponding supported cloud environment. Configuration readiness uses the existing personal profile; file installation does not bootstrap it. Corporate and remote-hybrid profiles are outside this workflow's support.
 
-Personal bootstrap installs the workflows by default. A personal agent's start command maintains its existing enabled enrollment, including after an image update. Missing enrollment requires setup; start never silently re-enrolls a removed or disabled target. Run the update inside each cloud environment: updating a laptop does not update a different machine or provider image.
+Personal bootstrap installs the workflows with `--dev-skills`. A personal agent's start command maintains its existing enabled enrollment, including after an image update. Missing enrollment requires setup; start never silently re-enrolls a removed or disabled target. Run the update inside each cloud environment: updating a laptop does not update a different machine or provider image.
 
 Cloud spec and plan drafts stay private to the task. They may be lost when an ephemeral workspace disappears. Durable closeout publishes approved, sanitized knowledge to the configured personal Git share and verifies the final graph before retiring drafts. A denied approval, unavailable credentials or failed publication keeps the drafts and reports closeout pending.
 
