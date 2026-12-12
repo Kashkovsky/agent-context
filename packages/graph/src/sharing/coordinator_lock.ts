@@ -1,6 +1,11 @@
-import {Effect, FileSystem, Path} from 'effect';
+import {Deferred, Effect, FileSystem, Option, Path} from 'effect';
 import {withExclusiveFileLock} from '@threadnote/platform/file/lock';
 import {graphSharingLayout} from './layout.js';
+
+/** A cycle that waits this long for the publisher cycle lock reports that it is waiting. */
+export const GRAPH_PUBLISHER_CYCLE_WAIT_NOTICE_MILLISECONDS = 2_000;
+export const GRAPH_PUBLISHER_CYCLE_WAIT_MESSAGE =
+  'Waiting for another publisher cycle in this Threadnote home to finish.';
 
 const LOCK_OPTIONS = {
   heartbeatIntervalMilliseconds: 10_000,
@@ -36,11 +41,25 @@ export function withPublisherCycleLock<A, E, R>(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const layout = graphSharingLayout(path, options.threadnoteHome);
+    const settled = yield* Deferred.make<void>();
+    const settle = Deferred.succeed(settled, undefined).pipe(Effect.asVoid);
+    // On contention, report once if the lock is still held after a short delay.
+    const reportWait = Deferred.await(settled).pipe(
+      Effect.timeoutOption(GRAPH_PUBLISHER_CYCLE_WAIT_NOTICE_MILLISECONDS),
+      Effect.flatMap(done => (Option.isNone(done) ? Effect.logInfo(GRAPH_PUBLISHER_CYCLE_WAIT_MESSAGE) : Effect.void)),
+      Effect.forkDetach,
+      Effect.asVoid,
+    );
     return yield* withExclusiveFileLock(
       fs,
       layout.publisherCycleLockPath,
-      {...LOCK_OPTIONS, waitTimeoutMilliseconds: Number.POSITIVE_INFINITY},
+      {
+        ...LOCK_OPTIONS,
+        onAcquired: () => settle,
+        onContention: () => reportWait,
+        waitTimeoutMilliseconds: Number.POSITIVE_INFINITY,
+      },
       effect,
-    );
+    ).pipe(Effect.ensuring(settle));
   });
 }

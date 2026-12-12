@@ -1,5 +1,16 @@
 import {describe, expect, it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Deferred, Effect, Fiber, FileSystem, Path, Record as EffectRecord, Ref} from 'effect';
+import {
+  Array as EffectArray,
+  Deferred,
+  Effect,
+  Fiber,
+  FileSystem,
+  Logger,
+  Path,
+  Record as EffectRecord,
+  Ref,
+} from 'effect';
+import {GRAPH_PUBLISHER_CYCLE_WAIT_MESSAGE, withPublisherCycleLock} from '@threadnote/graph/sharing/coordinator_lock';
 import {TestClock} from 'effect/testing';
 import {makeIdempotentFixtureTempDirectoryScoped} from '@threadnote/testing/fixture-temp-directory';
 import {provideTestLayer} from '../helpers/effect-layer.js';
@@ -186,7 +197,31 @@ describe('graph share publisher freeze cycle', () => {
           yield* git(repository, ['add', '.threadnote/graph-share.json']);
           yield* commit('enroll');
           yield* indexer.index({cwd: repository, ensureVectors: false, force: true, threadnoteHome: publisherHome});
-          const bootstrapped = yield* runGraphPublisherBootstrap(config(publisherHome), {cas, cwd: repository});
+          // Bootstrap takes the publisher cycle lock and reports that it waits while another cycle holds it.
+          const logs: string[] = [];
+          const logger = Logger.make<unknown, void>(options => {
+            logs.push(String(options.message));
+          });
+          const held = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const holder = yield* withPublisherCycleLock(
+            {threadnoteHome: publisherHome},
+            Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+          ).pipe(Effect.forkChild);
+          yield* Deferred.await(held);
+          const bootstrapping = yield* runGraphPublisherBootstrap(config(publisherHome), {cas, cwd: repository}).pipe(
+            Effect.provideService(Logger.CurrentLoggers, new Set([logger])),
+            Effect.forkChild,
+          );
+          yield* Effect.sleep('100 millis').pipe(
+            Effect.repeat({until: () => EffectArray.contains(logs, GRAPH_PUBLISHER_CYCLE_WAIT_MESSAGE)}),
+            Effect.timeout('30 seconds'),
+          );
+          expect(yield* fs.exists(path.join(cas, 'frontiers'))).toBe(false);
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(holder);
+          const bootstrapped = yield* Fiber.join(bootstrapping);
+          expect(EffectArray.filter(logs, line => line === GRAPH_PUBLISHER_CYCLE_WAIT_MESSAGE)).toHaveLength(1);
           yield* fs.writeFileString(path.join(repository, 'src', 'next.py'), 'next = 2\n');
           yield* git(repository, ['add', 'src/next.py']);
           yield* commit('advance');
