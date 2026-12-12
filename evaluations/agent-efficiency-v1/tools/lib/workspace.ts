@@ -136,16 +136,14 @@ export function applyReferenceTests(referenceDir: string, files: readonly string
   }
 }
 
-/** Test units of a set of test files: the files themselves, or their Go package directories. */
+/** Test units: the runnable test files among a set of test files. */
 export function testUnits(repo: RepositoryConfig, testFiles: readonly string[]): string[] {
-  const runnable = testFiles.filter(f => matchesAny(repo.runnableTests, f));
-  const units = repo.unit === 'go-package' ? runnable.map(f => posix.dirname(f)) : runnable;
-  return [...new Set(units)].sort();
+  return [...new Set(testFiles.filter(f => matchesAny(repo.runnableTests, f)))].sort();
 }
 
 /**
- * Pass-to-pass candidates: existing test units next to the changed source files. Go: the packages of changed Go
- * files. Test files: `test/` folders in the directory of a changed file or up to two levels above it.
+ * Pass-to-pass candidates: existing runnable test files in `test/` folders in the directory of a changed source file
+ * or up to two levels above it.
  */
 export function passToPassCandidates(
   repo: RepositoryConfig,
@@ -157,11 +155,6 @@ export function passToPassCandidates(
   const runnable = parentTree.filter(f => matchesAny(repo.runnableTests, f));
   const candidates = new Set<string>();
   for (const file of sourceFiles) {
-    if (repo.unit === 'go-package') {
-      const dir = posix.dirname(file);
-      if (file.endsWith('.go') && runnable.some(t => posix.dirname(t) === dir)) candidates.add(dir);
-      continue;
-    }
     let dir = posix.dirname(file);
     for (let level = 0; level < 3 && dir !== '.'; level += 1, dir = posix.dirname(dir)) {
       for (const test of runnable) if (test.startsWith(`${dir}/test/`)) candidates.add(test);

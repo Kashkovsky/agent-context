@@ -25,15 +25,15 @@ describe('category rule (protocol 4.3)', () => {
 
   test('one or two files in one top-level directory are local', () => {
     expect(categorize(vscodeRoots, ['src/vs/editor/a.ts', 'src/vs/editor/x/b.ts']).category).toBe('local');
-    expect(categorize(['pkg/'], ['pkg/kubelet/a.go']).topLevelDirectories).toEqual(['pkg/kubelet']);
+    expect(categorize(vscodeRoots, ['extensions/git/src/a.ts']).topLevelDirectories).toEqual(['extensions/git']);
   });
 
   test('test files never count as source', () => {
-    const repo = {testFiles: ['**/*_test.go', '**/testdata/**'], excludedFiles: ['**/*.md', 'vendor/**']};
-    expect(classifyFile(repo, 'pkg/a/a_test.go')).toBe('test');
-    expect(classifyFile(repo, 'pkg/a/testdata/README.md')).toBe('test');
-    expect(classifyFile(repo, 'vendor/x/y.go')).toBe('excluded');
-    expect(classifyFile(repo, 'pkg/a/a.go')).toBe('source');
+    const repo = {testFiles: ['**/test/**', '**/*.test.ts'], excludedFiles: ['**/*.md', 'build/**']};
+    expect(classifyFile(repo, 'src/vs/base/test/common/a.test.ts')).toBe('test');
+    expect(classifyFile(repo, 'src/vs/base/test/common/fixtures/README.md')).toBe('test');
+    expect(classifyFile(repo, 'build/lib/x.ts')).toBe('excluded');
+    expect(classifyFile(repo, 'src/vs/base/common/a.ts')).toBe('source');
   });
 });
 
@@ -53,7 +53,8 @@ describe('sampling (protocol 4.4 and 5)', () => {
     expect(seedFromCommit('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
   });
 
-  test('each repository gets the totals split by the same ratio', () => {
+  test('the repository quota keeps the ratio of the totals', () => {
+    expect(quotas({crossFileTasks: 12, localTasks: 6, tasksPerRepository: 18})).toEqual({'cross-file': 12, local: 6});
     expect(quotas({crossFileTasks: 12, localTasks: 6, tasksPerRepository: 9})).toEqual({'cross-file': 6, local: 3});
   });
 
@@ -78,7 +79,8 @@ describe('issue text (protocol 4.2.6 and 4.5)', () => {
 
   test('rejects an issue that contains a patch or names exact lines', () => {
     expect(issueLeaksPatch('diff --git a/x b/x\n', [])).not.toBeNull();
-    expect(issueLeaksPatch('Look at pkg/a/a.go:42', ['pkg/a/a.go'])).not.toBeNull();
-    expect(issueLeaksPatch('The kubelet crashes in pkg/a/a.go', ['pkg/a/a.go'])).toBeNull();
+    expect(issueLeaksPatch('Look at src/vs/a.ts:42', ['src/vs/a.ts'])).not.toBeNull();
+    expect(issueLeaksPatch('See src/vs/a.ts#L42', ['src/vs/a.ts'])).not.toBeNull();
+    expect(issueLeaksPatch('The editor crashes in src/vs/a.ts', ['src/vs/a.ts'])).toBeNull();
   });
 });

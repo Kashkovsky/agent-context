@@ -48,9 +48,8 @@ the GraphMem Continuation v1 study, which gave its Threadnote arm a handoff.
 ### 4.1 Repositories
 
 - `microsoft/vscode` (TypeScript, large)
-- `kubernetes/kubernetes` (Go, large)
 
-Each repository is pinned to one clone URL. Each task pins its own base commit.
+The study uses one repository. The repository is pinned to one clone URL. Each task pins its own base commit.
 
 ### 4.2 Candidate pool
 
@@ -67,7 +66,7 @@ conditions are true:
 
 The pool, the commit of the selection script and the query date are committed to `tasks/pool.json` before sampling.
 
-The rules are mechanical. `study.json` gives the patterns of test files, runnable tests and excluded files for each
+The rules are mechanical. `study.json` gives the patterns of test files, runnable tests and excluded files for the
 repository.
 
 - Rule 1: the pull request has a GitHub closing issue reference. When there are more, the issue with the lowest number
@@ -85,14 +84,14 @@ The category of a task comes from its reference patch, not from a judgment:
 
 - **cross-file:** the non-test change touches 3 or more files, or it touches 2 or more top-level source directories.
   A top-level source directory is a source root from `study.json` and the next path segment (for example
-  `src/vs/workbench` or `pkg/kubelet`), or the first path segment when no root matches.
+  `src/vs/workbench` or `extensions/git`), or the first path segment when no root matches.
 - **local:** all other tasks.
 
 ### 4.4 Sampling
 
-The study samples 12 cross-file tasks and 6 local tasks from the pool: 9 from each repository, split by the same
-ratio (6 cross-file and 3 local tasks for each repository). The sampler is deterministic. Its seed is the SHA-256 of
-the frozen protocol commit ID, as lowercase hexadecimal text. In each repository and category, the tasks are sorted by
+The study samples 12 cross-file tasks and 6 local tasks from the pool, all from `microsoft/vscode`. The sampler is
+deterministic. Its seed is the SHA-256 of
+the frozen protocol commit ID, as lowercase hexadecimal text. In each category, the tasks are sorted by
 the SHA-256 of the seed, a line feed and the task ID. A different seed or a
 replacement task is a deviation. The only allowed replacement is a task whose verifier fails on the merge commit in the
 reference environment. That task is replaced by the next task from the same sampled order, and the replacement is
@@ -171,11 +170,11 @@ A run is a verified completion only when the verifier passes:
 
 The verifier runs without the agent and without network access. A model does not judge the result.
 
-- A test unit is a test file (`microsoft/vscode`, node unit tests) or a Go package (`kubernetes/kubernetes`).
+- A test unit is a node unit test file of `microsoft/vscode`.
 - The fail-to-pass units are the runnable test units that the reference pull request changes.
 - The pass-to-pass units are existing test units next to the changed source files that pass on the parent commit and
-  on the merge commit: the Go packages of the changed Go files, or the test files in `test/` folders up to two levels
-  above a changed file. At most 10 units.
+  on the merge commit: the test files in `test/` folders in the directory of a changed file or up to two levels above
+  it. At most 10 units.
 - The build and test steps run in a sandbox that blocks all network access except loopback (`sandbox-exec` on macOS,
   a network namespace on Linux).
 
@@ -197,7 +196,7 @@ The verifier runs without the agent and without network access. A model does not
 - Confidence intervals: 95% bootstrap with 10,000 resamples, clustered by task.
 - H1 and H2 pass when the upper bound of the interval for cross-file tasks is below 1.0.
 - H3 passes when the lower bound of the completion-rate difference is above −10 percentage points.
-- Results are reported for cross-file tasks, local tasks and all tasks, for each repository and for each task.
+- Results are reported for cross-file tasks, local tasks and all tasks, and for each task.
 - The report shows every run, including failures and runs again.
 
 ## 9. Threats to validity

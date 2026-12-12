@@ -43,7 +43,7 @@ import {
 } from './lib/workspace.ts';
 
 const USAGE = `Usage: bun tools/prepare.ts --task ID [options]
-  --task ID            Pool task, for example kubernetes#143727
+  --task ID            Pool task, for example vscode#330360
   --workspace DIR      Work directory for clones and checkouts (default: work/ in the study directory)
   --skip-setup         Do not run the repository setup commands in the checkout
   --skip-qualify       Do not run the qualification tests

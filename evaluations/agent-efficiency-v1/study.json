@@ -27,52 +27,16 @@
         "**/*.snap"
       ],
       "sourceRoots": ["src/vs/", "extensions/"],
-      "unit": "test-file",
       "verifier": {
         "setup": ["pnpm install --frozen-lockfile"],
         "build": ["pnpm run transpile-client"],
         "test": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit {units}",
         "unitArgument": "--run {unit}",
-        "environment": {"CI": "1"}
+        "environment": {
+          "CI": "1"
+        }
       },
       "agentEnvironment": {}
-    },
-    {
-      "id": "kubernetes",
-      "github": "kubernetes/kubernetes",
-      "cloneUrl": "https://github.com/kubernetes/kubernetes.git",
-      "defaultBranch": "master",
-      "testFiles": ["**/*_test.go", "**/testdata/**", "test/**"],
-      "runnableTests": ["**/*_test.go", "!test/e2e/**", "!test/e2e_node/**", "!test/integration/**"],
-      "excludedFiles": [
-        "**/*.md",
-        "docs/**",
-        "vendor/**",
-        "**/go.mod",
-        "**/go.sum",
-        "**/go.work",
-        "**/go.work.sum",
-        "**/zz_generated*",
-        "**/*.pb.go",
-        "**/generated/**",
-        "api/**",
-        "hack/**",
-        "build/**",
-        ".github/**",
-        "**/Makefile",
-        "**/OWNERS",
-        "CHANGELOG/**"
-      ],
-      "sourceRoots": ["staging/src/k8s.io/", "pkg/", "cmd/", "plugin/"],
-      "unit": "go-package",
-      "verifier": {
-        "setup": [],
-        "build": [],
-        "test": "go test -count=1 {units}",
-        "unitArgument": "./{unit}",
-        "environment": {"GOFLAGS": "-mod=vendor", "GOPROXY": "off", "GOTOOLCHAIN": "local"}
-      },
-      "agentEnvironment": {"GOFLAGS": "-mod=vendor", "GOTOOLCHAIN": "local"}
     }
   ],
   "pool": {
@@ -83,23 +47,37 @@
   "sampling": {
     "crossFileTasks": 12,
     "localTasks": 6,
-    "tasksPerRepository": 9,
+    "tasksPerRepository": 18,
     "seed": "sha256 of the frozen protocol commit ID"
   },
   "repetitions": 3,
-  "budgets": {"steps": 150, "tokens": 5000000, "wallTimeMinutes": 45, "verifierMinutes": 10},
+  "budgets": {
+    "steps": 150,
+    "tokens": 5000000,
+    "wallTimeMinutes": 45,
+    "verifierMinutes": 10
+  },
   "agent": {
     "name": "claude-code",
     "version": null,
     "sha256": null,
     "mode": "claude -p --output-format stream-json",
     "disallowedTools": ["WebFetch", "WebSearch"],
-    "environment": {"DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"},
+    "environment": {
+      "DISABLE_AUTOUPDATER": "1",
+      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+    },
     "passEnvironment": ["PATH", "LANG", "LC_ALL", "TMPDIR", "ANTHROPIC_API_KEY"],
     "promptTemplate": "Resolve the issue below in the repository in the current directory. Change the code so that the issue is fixed. Do not commit.\n\n# {title}\n\n{body}\n",
     "fixedCostPrompt": "Reply with the single word OK."
   },
-  "model": {"id": null, "parameters": {"arguments": [], "environment": {}}},
+  "model": {
+    "id": null,
+    "parameters": {
+      "arguments": [],
+      "environment": {}
+    }
+  },
   "threadnote": {
     "version": null,
     "sha256": null,

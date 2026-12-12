@@ -24,7 +24,6 @@ export interface RepositoryConfig {
   readonly runnableTests: readonly string[];
   readonly excludedFiles: readonly string[];
   readonly sourceRoots: readonly string[];
-  readonly unit: 'test-file' | 'go-package';
   readonly verifier: VerifierConfig;
   readonly agentEnvironment: Readonly<Record<string, string>>;
 }

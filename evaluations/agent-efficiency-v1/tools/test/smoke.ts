@@ -102,7 +102,6 @@ const study = {
       runnableTests: ['src/test/**/*.test.ts'],
       excludedFiles: ['**/*.md', '**/package.json'],
       sourceRoots: [],
-      unit: 'test-file',
       verifier: {setup: [], build: [], test: 'bun test {units}', unitArgument: './{unit}', environment: {}},
       agentEnvironment: {},
     },
