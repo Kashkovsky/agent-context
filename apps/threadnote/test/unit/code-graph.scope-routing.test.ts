@@ -13,7 +13,7 @@ import {
 import {runBinaryCommandEffect} from '@threadnote/platform/command';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import {SystemInfo} from '@threadnote/platform/system';
-import {runCodeGraphIndex} from '@threadnote/threadnote/code_graph/commands';
+import {codeGraphIndexVectors, runCodeGraphIndex} from '@threadnote/threadnote/code_graph/commands';
 import {CliOutput} from '@threadnote/threadnote/effect/cli/output';
 import {prepareManagerGraphIndexScope} from '@threadnote/threadnote/manager/graph/projects';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
@@ -133,6 +133,58 @@ describe('graph scope manifest revision fencing', () => {
       );
       expect(result._tag).toBe('Failure');
       expect(selectedProject).toBeUndefined();
+    }).pipe(TestClock.withLive, provideTestLayer(layer)),
+  );
+
+  effectIt.effect('returns graph index at structure readiness by default and waits for vectors only when asked', () =>
+    Effect.gen(function* () {
+      const {config, root} = yield* fixture;
+      const policyFor = (options: {
+        readonly noVectors?: boolean;
+        readonly waitVectors?: boolean;
+        readonly backgroundVectors?: boolean;
+      }) => {
+        let policy: unknown = 'unobserved';
+        return runCodeGraphIndex(config, {cwd: root, json: true, ...options}).pipe(
+          Effect.provideService(
+            CodeGraphIndexer,
+            CodeGraphIndexer.of({
+              index: request =>
+                Effect.sync(() => {
+                  policy = request.vectorPolicy;
+                }).pipe(Effect.andThen(Effect.fail('observed'))),
+              ensureCommit: () => Effect.die('unexpected ensure'),
+            }),
+          ),
+          Effect.provideService(
+            CliOutput,
+            CliOutput.of({
+              drain: Effect.void,
+              flush: Effect.void,
+              enqueueError: () => {},
+              enqueueOutput: () => {},
+              writeError: () => Effect.void,
+              writeFinal: () => Effect.void,
+            }),
+          ),
+          Effect.result,
+          Effect.map(() => policy),
+        );
+      };
+      expect(yield* policyFor({})).toBe('background');
+      expect(yield* policyFor({backgroundVectors: true})).toBe('background');
+      expect(yield* policyFor({waitVectors: true})).toBe('wait');
+      expect(yield* policyFor({noVectors: true})).toBe('off');
+      expect(codeGraphIndexVectors('background', {state: 'queued'})).toMatchObject({
+        policy: 'background',
+        state: 'queued',
+        nextAction: expect.stringContaining('--wait-vectors'),
+      });
+      expect(codeGraphIndexVectors('background', {state: 'ready'})).toEqual({
+        policy: 'background',
+        state: 'ready',
+      });
+      expect(codeGraphIndexVectors('off', undefined)).toEqual({policy: 'off', state: 'not-requested'});
     }).pipe(TestClock.withLive, provideTestLayer(layer)),
   );
 

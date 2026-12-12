@@ -194,7 +194,9 @@ exec '${actualGit}' "$@"
 
   it('returns actionable exit 1 for an affected citation with exact-current changed evidence', async () => {
     const {home, repository} = await fixture();
-    expect((await runCli(['graph', 'index', '--cwd', repository, '--json'], home, repository)).code).toBe(0);
+    expect(
+      (await runCli(['graph', 'index', '--wait-vectors', '--cwd', repository, '--json'], home, repository)).code,
+    ).toBe(0);
     const remember = await runCli(
       [
         'remember',
@@ -213,7 +215,9 @@ exec '${actualGit}' "$@"
     );
     expect(remember.code, remember.stderr).toBe(0);
     await writeFile(join(repository, 'source.ts'), 'export const after = false;\n');
-    expect((await runCli(['graph', 'index', '--cwd', repository, '--json'], home, repository)).code).toBe(0);
+    expect(
+      (await runCli(['graph', 'index', '--wait-vectors', '--cwd', repository, '--json'], home, repository)).code,
+    ).toBe(0);
     const result = await runCli(['context', 'check', '--project', 'cli-test', '--json'], home, repository);
     expect(result.code, result.stdout).toBe(1);
     expect(JSON.parse(result.stdout).findings).toEqual(
@@ -230,9 +234,13 @@ exec '${actualGit}' "$@"
       ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'second fixture'],
       {cwd: repository},
     );
-    expect((await runCli(['graph', 'index', '--cwd', repository, '--json'], home, repository)).code).toBe(0);
+    expect(
+      (await runCli(['graph', 'index', '--wait-vectors', '--cwd', repository, '--json'], home, repository)).code,
+    ).toBe(0);
     await writeFile(join(repository, 'source.ts'), 'export const dirty = true;\n');
-    expect((await runCli(['graph', 'index', '--cwd', repository, '--json'], home, repository)).code).toBe(0);
+    expect(
+      (await runCli(['graph', 'index', '--wait-vectors', '--cwd', repository, '--json'], home, repository)).code,
+    ).toBe(0);
 
     const result = await runCli(
       ['context', 'check', '--project', 'cli-test', '--base', 'HEAD~1', '--json'],
@@ -247,7 +255,9 @@ exec '${actualGit}' "$@"
 
   it('reports an exact-current indirectly impacted memory from the code graph', async () => {
     const {home, repository} = await fixture();
-    expect((await runCli(['graph', 'index', '--cwd', repository, '--json'], home, repository)).code).toBe(0);
+    expect(
+      (await runCli(['graph', 'index', '--wait-vectors', '--cwd', repository, '--json'], home, repository)).code,
+    ).toBe(0);
     const remember = await runCli(
       [
         'remember',
@@ -266,7 +276,9 @@ exec '${actualGit}' "$@"
     );
     expect(remember.code, remember.stderr).toBe(0);
     await writeFile(join(repository, 'source.ts'), 'export const before = false;\n');
-    expect((await runCli(['graph', 'index', '--cwd', repository, '--json'], home, repository)).code).toBe(0);
+    expect(
+      (await runCli(['graph', 'index', '--wait-vectors', '--cwd', repository, '--json'], home, repository)).code,
+    ).toBe(0);
 
     const result = await runCli(['context', 'check', '--project', 'cli-test', '--json'], home, repository);
 

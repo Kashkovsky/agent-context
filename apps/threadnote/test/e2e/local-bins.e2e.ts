@@ -496,7 +496,7 @@ describe('built self-contained distribution', () => {
       expect(firstQuery).toContain('Code graph: code-graph-repository');
       expect(firstQuery).toContain('withExclusiveFileLock');
 
-      const rebuilt = await runCli(['graph', 'index', '--cwd', graphRepository]);
+      const rebuilt = await runCli(['graph', 'index', '--wait-vectors', '--cwd', graphRepository]);
       expect(rebuilt).toContain('Indexing code graph: code-graph-repository');
       expect(rebuilt).toContain('Code graph ready for code-graph-repository:');
 

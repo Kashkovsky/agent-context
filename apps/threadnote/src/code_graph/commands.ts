@@ -861,6 +861,8 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
       readonly full?: boolean;
       readonly json?: boolean;
       readonly noVectors?: boolean;
+      readonly waitVectors?: boolean;
+      /** Accepted alias for the default background policy, so old scripts still work. */
       readonly backgroundVectors?: boolean;
       readonly project?: string;
     },
@@ -881,7 +883,8 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
       message: 'Repository identity does not match the requested graph target.',
     });
   }
-  const vectorPolicy = options.noVectors === true ? 'off' : options.backgroundVectors === true ? 'background' : 'wait';
+  // Structure is queryable when it is promoted; by default the embedding continues in a background worker.
+  const vectorPolicy = options.noVectors === true ? 'off' : options.waitVectors === true ? 'wait' : 'background';
   const withInterruptionReport = withCodeGraphIndexInterruptionReport(options, codeGraphRuntimeReplaced);
   if (options.json) {
     const reportProgress = yield* makeCodeGraphJsonProgressReporter({
@@ -899,7 +902,8 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
         threadnoteHome: config.agentContextHome,
       })
       .pipe(withInterruptionReport);
-    yield* writeFinalCliOutput(JSON.stringify({type: 'code-graph-index', version: 1, ...summary}));
+    const vectors = codeGraphIndexVectors(vectorPolicy, summary.semantic);
+    yield* writeFinalCliOutput(JSON.stringify({type: 'code-graph-index', version: 1, ...summary, vectors}));
     return;
   }
   yield* Console.log(`Indexing code graph: ${identity.displayName}`);
@@ -935,7 +939,31 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
       `${summary.reusedFiles} file(s) reused.`,
   );
   if (summary.semantic !== undefined) yield* Console.log(`Semantic vectors: ${summary.semantic.state}`);
+  const vectors = codeGraphIndexVectors(vectorPolicy, summary.semantic);
+  if (vectors.nextAction !== undefined) yield* Console.log(vectors.nextAction);
 });
+
+const pendingVectorStates: ReadonlySet<string> = new Set(['queued', 'embedding', 'deferred']);
+
+/**
+ * The vector state at return and how to wait for it. Structural graph queries work as soon as the command returns;
+ * embedding can continue in a background worker after it.
+ */
+export function codeGraphIndexVectors(
+  policy: 'wait' | 'background' | 'off',
+  semantic: {readonly state: string} | undefined,
+): {readonly policy: 'wait' | 'background' | 'off'; readonly state: string; readonly nextAction?: string} {
+  const state = semantic?.state ?? 'not-requested';
+  return policy === 'background' && pendingVectorStates.has(state)
+    ? {
+        policy,
+        state,
+        nextAction:
+          'Structure ready: graph queries work now. Embedding continues in the background; ' +
+          'check `threadnote graph status`, or rerun with --wait-vectors to wait for vectors.',
+      }
+    : {policy, state};
+}
 
 /**
  * Compiler semantic analysis has its own setup and refusals (for example a data home on a volume that ignores
