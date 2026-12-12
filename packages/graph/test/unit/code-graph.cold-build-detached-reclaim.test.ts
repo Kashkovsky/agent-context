@@ -15,7 +15,7 @@ const SUPERSEDED = 'cgsn_superseded';
 const OTHER = 'cgsn_other';
 const ROWS = 12_000;
 
-type Guard = 'none' | 'active' | 'lease' | 'child' | 'building';
+type Guard = 'none' | 'active' | 'lease' | 'child' | 'building' | 'failed';
 
 describe('cold-build reclamation of detached snapshots', () => {
   effectIt.layer(Layer.merge(BunServices.layer, cryptoLayer))(it => {
@@ -33,7 +33,7 @@ describe('cold-build reclamation of detached snapshots', () => {
 
     // A query can be served from an active, leased or base snapshot during the build; one in-progress
     // build makes the cold path ineligible anyway. In each case no snapshot changes state or loses rows.
-    for (const guard of ['active', 'lease', 'child', 'building'] as const) {
+    for (const guard of ['active', 'lease', 'child', 'building', 'failed'] as const) {
       it.effect(`leaves every snapshot in place when one is ${guard}`, () =>
         withSnapshots(
           guard,
@@ -72,7 +72,11 @@ function withSnapshots<A, E, R>(guard: Guard, use: Effect.Effect<A, E, R>) {
         INSERT INTO snapshot_file_deletions (snapshot_id, path) SELECT ?, printf('file-%08d', n) FROM rows`,
         [ROWS, SUPERSEDED],
       );
-      yield* insert(OTHER, guard === 'building' ? 'building' : 'ready', guard === 'child' ? SUPERSEDED : null);
+      yield* insert(
+        OTHER,
+        guard === 'building' || guard === 'failed' ? guard : 'ready',
+        guard === 'child' ? SUPERSEDED : null,
+      );
       if (guard === 'active') {
         yield* sql.unsafe(
           "INSERT INTO snapshot_extractor_generations (snapshot_id, generation) SELECT ?, CAST(value AS INTEGER) FROM schema_metadata WHERE key = 'minimum_extractor_generation'",

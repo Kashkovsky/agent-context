@@ -1,4 +1,4 @@
-import {Effect, Option, Path} from 'effect';
+import {Cause, Effect, Option, Path} from 'effect';
 import {codeGraphLayout} from '../layout.js';
 import {compactCodeGraphStorage, type CodeGraphCompactionSummary} from '../storage.js';
 import {CodeGraphStore} from '../store.js';
@@ -40,7 +40,7 @@ export const closeOutCodeGraphIndexStorage = Effect.fn('codeGraph.closeOutIndexS
         checkoutId: input.checkoutId,
         threadnoteHome: input.threadnoteHome,
       })
-      .pipe(Effect.orElseSucceed(() => undefined));
+      .pipe(recoverExceptInterruption(undefined));
     if (page === undefined || page.state !== 'completed') break;
     maintenancePages += 1;
     retiredSnapshots += page.retiredSnapshots;
@@ -51,7 +51,7 @@ export const closeOutCodeGraphIndexStorage = Effect.fn('codeGraph.closeOutIndexS
   }
   const compaction = yield* compactCodeGraphStorage(input.threadnoteHome, input.checkoutId, {dryRun: false}).pipe(
     Effect.map(summary => ({action: summary.action, reclaimedBytes: summary.reclaimedBytes})),
-    Effect.orElseSucceed(() => ({action: 'failed' as const, reclaimedBytes: 0})),
+    recoverExceptInterruption({action: 'failed' as const, reclaimedBytes: 0}),
   );
   return {
     compaction: compaction.action,
@@ -62,3 +62,14 @@ export const closeOutCodeGraphIndexStorage = Effect.fn('codeGraph.closeOutIndexS
     rowsDeleted,
   } satisfies CodeGraphIndexStorageCloseout;
 });
+
+/** Typed failures and defects become the fallback value; interruption still propagates. */
+function recoverExceptInterruption<B>(fallback: B) {
+  return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.catchCauseIf(
+        cause => !Cause.hasInterruptsOnly(cause),
+        () => Effect.succeed(fallback),
+      ),
+    );
+}
