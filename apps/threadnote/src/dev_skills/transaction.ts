@@ -36,6 +36,7 @@ import {
   parseTarget,
   receiptPath,
   runtimeIndexPath,
+  keepsForeignEnrollments,
 } from './registry.js';
 import type {FileChange, PlannedMutation} from './plan.js';
 import * as EffectRecord from 'effect/Record';
@@ -150,8 +151,12 @@ function assertTransition(journal: Journal, path: Path.Path) {
             : parseRuntimeIndex(JSON.parse(content)).enrollments;
       const oldEntries = entries(change.before);
       const newEntries = entries(change.after);
+      const foreign =
+        kind === 'runtime'
+          ? keepsForeignEnrollments(oldEntries, newEntries, id)
+          : stableJson(others(oldEntries)) === stableJson(others(newEntries));
       requireValue(
-        stableJson(others(oldEntries)) === stableJson(others(newEntries)) &&
+        foreign &&
           stableJson(newEntries[id]) ===
             stableJson({
               ...consumer,

@@ -14,6 +14,7 @@ import {
   parseTarget,
   readReceipt,
   runtimeIndexPath,
+  keepsForeignEnrollments,
 } from './registry.js';
 import * as EffectRecord from 'effect/Record';
 
@@ -73,7 +74,7 @@ function parse(value: unknown, home: string, root: string): EnablementJournal {
     stableJson(afterHome.targets[id]) === stableJson(desired) &&
       stableJson(afterRuntime.enrollments[id]) === stableJson(desired) &&
       stableJson(others(beforeHome?.targets ?? {})) === stableJson(others(afterHome.targets)) &&
-      stableJson(others(beforeRuntime?.enrollments ?? {})) === stableJson(others(afterRuntime.enrollments)),
+      keepsForeignEnrollments(beforeRuntime?.enrollments ?? {}, afterRuntime.enrollments, id),
     'Opt-out may only disable its exact consumer.',
   );
   return {

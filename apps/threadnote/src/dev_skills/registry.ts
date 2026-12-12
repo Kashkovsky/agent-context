@@ -4,7 +4,17 @@ import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {SystemInfo} from '@threadnote/platform/system';
 import {installationRoot} from '../process/standalone_lease.js';
 import type {DevSkillsConsumer, DevSkillsManifest, DevSkillsTarget} from './contract.js';
-import {decode, fail, hash, isRecord, readOptional, requireValue, statOptional} from './files.js';
+import {
+  decode,
+  fail,
+  hash,
+  isRecord,
+  isSymbolicLink,
+  readOptional,
+  requireValue,
+  stableJson,
+  statOptional,
+} from './files.js';
 import {parseHistoricalDevSkillsManifest} from './manifest.js';
 import * as EffectRecord from 'effect/Record';
 import * as EffectString from 'effect/String';
@@ -252,6 +262,41 @@ export const readHomeIndex = Effect.fn('devSkills.homeIndex')(function* (config:
   if (index && index.home !== home) return yield* fail('invalid-state', 'Pinned home identity differs.');
   return {content, index};
 });
+/**
+ * A registry entry is stale when its home directory was deleted, for example a temporary home, or when it belongs
+ * to the current home and that home has no home index. The next registry write drops stale entries, so a re-created
+ * home can install again. Another home that only lost its index stays pending for refresh. A home whose parent
+ * directory is also absent is kept, because an unmounted volume must not lose its enrollment.
+ */
+const liveEnrollments = Effect.fn('devSkills.liveEnrollments')(function* (
+  enrollments: Readonly<Record<string, Enrollment>>,
+  home: string,
+  homeContent: string | null,
+) {
+  const path = yield* Path.Path;
+  // Any doubt (a permission error, a dangling link to an unmounted volume) keeps the entry.
+  const deleted = (directory: string) =>
+    Effect.gen(function* () {
+      if (yield* isSymbolicLink(directory)) return false;
+      return !(yield* statOptional(directory)) && Boolean(yield* statOptional(path.dirname(directory)));
+    }).pipe(Effect.orElseSucceed(() => false));
+  const live: Record<string, Enrollment> = {};
+  for (const [id, entry] of EffectRecord.toEntries(enrollments)) {
+    const stale = entry.home === home ? homeContent === null : yield* deleted(entry.home);
+    if (!stale) live[id] = entry;
+  }
+  return live;
+});
+/** A registry write may drop foreign entries of deleted homes, but it never adds or rewrites one. */
+export const keepsForeignEnrollments = (
+  before: Readonly<Record<string, unknown>>,
+  after: Readonly<Record<string, unknown>>,
+  own: string,
+) =>
+  EffectArray.every(
+    EffectRecord.toEntries(after),
+    ([key, entry]) => key === own || stableJson(before[key]) === stableJson(entry),
+  );
 export const enrollmentContext = Effect.fn('devSkills.enrollmentContext')(function* (config: RuntimeConfig) {
   const path = yield* Path.Path;
   const system = yield* SystemInfo;
@@ -270,7 +315,7 @@ export const enrollmentContext = Effect.fn('devSkills.enrollmentContext')(functi
     homeContent: homeRead.content,
     runtimeContent,
     homeIndex: homeRead.index ?? {schemaVersion: 2 as const, home, installationRoot: root, targets: {}},
-    runtimeIndex: runtime,
+    runtimeIndex: {...runtime, enrollments: yield* liveEnrollments(runtime.enrollments, home, homeRead.content)},
   };
 });
 export const readReceipt = Effect.fn('devSkills.receipt')(function* (target: DevSkillsTarget) {

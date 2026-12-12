@@ -14,6 +14,7 @@ import type {
   DevSkillsInstallationState,
   DevSkillsPlan,
   DevSkillsSelector,
+  DevSkillsTarget,
 } from './contract.js';
 import {
   consumerId,
@@ -79,6 +80,17 @@ export interface PlannedMutation {
   readonly missingStoreAttempt: boolean;
   readonly missingStoreReinstall: boolean;
 }
+/** Repeat every selector field, so the status command selects this exact target. */
+const statusArguments = (target: DevSkillsTarget) =>
+  EffectArray.join(
+    [
+      `--agent ${target.surfaceId}`,
+      `--profile ${target.profile}`,
+      `--scope ${target.scope}`,
+      ...(target.cwd === undefined ? [] : [`--cwd ${JSON.stringify(target.cwd)}`]),
+    ],
+    ' ',
+  );
 export const planMutation = Effect.fn('devSkills.planMutation')(function* (
   config: RuntimeConfig,
   bundle: DevSkillsBundle,
@@ -172,13 +184,24 @@ export const planMutation = Effect.fn('devSkills.planMutation')(function* (
       message:
         'A new missing-store install requires matching sole enrollment, no pending transactions and completely absent managed content.',
     });
+  // A receipt consumer for this exact home and target outlives a deleted home; the re-created home adopts it.
+  const orphaned =
+    pending === null &&
+    context.homeIndex.targets[id] === undefined &&
+    context.runtimeIndex.enrollments[id] === undefined &&
+    receipt?.consumers[id] !== undefined;
   if (
-    (!missingStoreReinstall && enrolled !== Boolean(receipt?.consumers[id])) ||
+    (!missingStoreReinstall && !orphaned && enrolled !== Boolean(receipt?.consumers[id])) ||
     stableJson(context.homeIndex.targets[id]) !== stableJson(context.runtimeIndex.enrollments[id])
   )
     issues.push({
       code: 'incomplete',
-      message: 'Home enrollment and physical ownership disagree; preserve state and recover its original transaction.',
+      message:
+        `Home enrollment and physical ownership disagree for home ${context.home}. ` +
+        `Home index: ${homeIndexPath(path, context.home)}. Installation registry: ${runtimeIndexPath(path, context.root)}. ` +
+        `Receipt: ${receiptPath(path, target.skillRoot)}. Preserve these files. Run ` +
+        `\`threadnote dev-skills status ${statusArguments(target)} --json\` from that home to find the interrupted ` +
+        'transaction, and resume it from that home.',
     });
   if (pending !== null)
     issues.push({
