@@ -1,7 +1,8 @@
 import {Array as EffectArray} from 'effect';
-import {Effect} from 'effect';
+import {Effect, Option} from 'effect';
 import type {NativeCloseoutAdmission} from '@threadnote/workflow-automations/closeout';
 import type {WorkflowAutomationError} from '@threadnote/workflow-automations/contracts';
+import type {NativeDocumentEnvelope} from '@threadnote/workflow-automations/documents';
 import {createNativeDocument} from '@threadnote/workflow-automations/templates';
 import {encodeAuthoringDocument} from './authoring_artifacts.js';
 import {nativeWorkflowError} from './memory.js';
@@ -16,6 +17,138 @@ export interface NativeCloseoutPlannedDocument {
   readonly uri: string;
   readonly relations: readonly {readonly type: 'references'; readonly uri: string}[];
 }
+
+type NativeDocumentPages = readonly ((next?: string) => NativeDocumentEnvelope)[];
+// Packing measures each page with a long stand-in for the next page URI.
+const nextPageReserve = Effect2.pipe('x', EffectString.repeat(1024));
+const json = (value: unknown) => JSON.stringify(value, null, 2);
+const jsonArray = (text: string | undefined): readonly unknown[] | undefined => {
+  if (text === undefined) return undefined;
+  try {
+    const value: unknown = JSON.parse(text);
+    return EffectArray.isArray(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+};
+const fitsAuthoringDocument = (document: NativeDocumentEnvelope): boolean => {
+  try {
+    encodeAuthoringDocument(document);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const sectionsOf = (document: NativeDocumentEnvelope) =>
+  EffectRecord.fromEntries(EffectArray.map(document.sections, section => [section.id, section.body]));
+const pageTitle = (title: string, index: number) => {
+  if (index === 0) return title;
+  const suffix = ' — Page ' + (index + 1);
+  return (
+    Effect2.pipe(title, EffectString.slice(0, 256 - suffix.length), EffectString.replace(/[\uD800-\uDBFF]$/u, '')) +
+    suffix
+  );
+};
+const nextLine = (next: string | undefined) => (next === undefined ? '' : '\n\nNext: ' + next);
+const listed = (values: readonly unknown[]) => (values.length ? json(values) : 'Listed on another page.');
+
+/**
+ * Fill pages with entries in order. An entry joins the current page only while that page still fits one authoring
+ * document with room for its next-page link. An entry that alone overflows a later page stays there; encoding then
+ * rejects it before any write.
+ */
+const packPages = <A>(
+  entries: readonly A[],
+  render: (index: number, entries: readonly A[], next: string | undefined) => NativeDocumentEnvelope,
+): NativeDocumentPages => {
+  const pages: A[][] = [];
+  let current: A[] = [];
+  for (const entry of entries) {
+    const candidate = [...current, entry];
+    if (
+      (!current.length && pages.length > 0) ||
+      fitsAuthoringDocument(render(pages.length, candidate, nextPageReserve))
+    )
+      current = candidate;
+    else {
+      pages.push(current);
+      current = [entry];
+    }
+  }
+  pages.push(current);
+  return EffectArray.map(pages, (page, index) => (next?: string) => render(index, page, next));
+};
+
+/**
+ * Split the verified behavior document into pages that each fit one authoring document. A behavior document that
+ * fits stays one unchanged page. Otherwise the first page keeps the summary and problem, and the requirement and
+ * scenario evidence entries fill the pages in order. Each page links to the next page with a `Next:` line.
+ */
+export const pageNativeCloseoutBehavior = (behavior: NativeDocumentEnvelope): NativeDocumentPages => {
+  if (fitsAuthoringDocument(behavior)) return [() => behavior];
+  const sections = sectionsOf(behavior);
+  const requirements = jsonArray(sections.requirements);
+  const acceptance = jsonArray(sections.acceptance);
+  // An unexpected shape stays one page, so encoding reports the size failure as before.
+  if (!requirements || !acceptance) return [() => behavior];
+  type Entry = {readonly section: 'requirements' | 'acceptance'; readonly value: unknown};
+  const entries: Entry[] = [
+    ...EffectArray.map(requirements, value => ({section: 'requirements' as const, value})),
+    ...EffectArray.map(acceptance, value => ({section: 'acceptance' as const, value})),
+  ];
+  const values = (page: readonly Entry[], section: Entry['section']) =>
+    EffectArray.map(
+      EffectArray.filter(page, entry => entry.section === section),
+      entry => entry.value,
+    );
+  return packPages(entries, (index, page, next) =>
+    createNativeDocument({
+      kind: 'spec',
+      title: pageTitle(behavior.title, index),
+      sections: {
+        ...(index === 0 ? sections : {summary: 'Continued verified behavior evidence.'}),
+        requirements: listed(values(page, 'requirements')),
+        acceptance: listed(values(page, 'acceptance')) + nextLine(next),
+      },
+    }),
+  );
+};
+
+/**
+ * Split the closeout handoff the same way. A handoff that fits stays one unchanged page. Otherwise the first page keeps
+ * every section, and the phase acceptance evidence entries in its verification section fill the pages in order.
+ */
+export const pageNativeCloseoutHandoff = (
+  handoff: NativeDocumentEnvelope,
+  phaseEvidence: readonly unknown[],
+): NativeDocumentPages => {
+  if (fitsAuthoringDocument(handoff)) return [() => handoff];
+  const sections = sectionsOf(handoff);
+  const heading = 'Phase acceptance evidence\n';
+  const evidence = heading + json(phaseEvidence);
+  const verification = sections.verification;
+  const found =
+    verification === undefined ? undefined : Option.getOrUndefined(EffectString.indexOf(evidence)(verification));
+  // An unexpected shape stays one page, so encoding reports the size failure as before.
+  if (verification === undefined || found === undefined) return [() => handoff];
+  const at = found;
+  const before = Effect2.pipe(verification, EffectString.slice(0, at));
+  const after = Effect2.pipe(verification, EffectString.slice(at + evidence.length));
+  return packPages(phaseEvidence, (index, page, next) =>
+    createNativeDocument({
+      kind: 'handoff',
+      title: pageTitle(handoff.title, index),
+      sections:
+        index === 0
+          ? {...sections, verification: before + heading + listed(page) + after + nextLine(next)}
+          : {
+              task: 'Continued closeout handoff evidence.',
+              verification: heading + listed(page) + nextLine(next),
+              'next-step': 'Read the first page of this closeout handoff.',
+            },
+    }),
+  );
+};
 
 /** Predict every final body before the caller performs any knowledge mutation. */
 export const planNativeCloseoutDocuments = <E, R>(
@@ -74,10 +207,27 @@ export const planNativeCloseoutDocuments = <E, R>(
       nextIndex = yield* add('decisions-' + start, body, links);
       end = start;
     }
+    // Write paged documents from last to first, so each page can link to the next one.
+    const addPages = (key: string, pages: NativeDocumentPages) =>
+      Effect.gen(function* () {
+        let next: NativeCloseoutPlannedDocument | undefined;
+        for (let index = pages.length - 1; index > 0; index--) {
+          const target = next;
+          const body = yield* attempt(() => encodeAuthoringDocument(pages[index](target?.uri)));
+          next = yield* add(key + '-' + index, body, target ? [target] : []);
+        }
+        const second = next;
+        const body = yield* attempt(() => encodeAuthoringDocument(pages[0](second?.uri)));
+        return {head: yield* add(key, body, second ? [second] : []), body, second};
+      });
     const behaviorDocument = admission.documents.behavior;
-    const behaviorBody = behaviorDocument ? yield* attempt(() => encodeAuthoringDocument(behaviorDocument)) : undefined;
-    const behavior = behaviorBody === undefined ? undefined : yield* add('behavior', behaviorBody);
-    const handoff = yield* add('handoff', yield* attempt(() => encodeAuthoringDocument(admission.documents.handoff)));
+    const behavior = behaviorDocument
+      ? yield* addPages('behavior', yield* attempt(() => pageNativeCloseoutBehavior(behaviorDocument)))
+      : undefined;
+    const handoff = (yield* addPages(
+      'handoff',
+      yield* attempt(() => pageNativeCloseoutHandoff(admission.documents.handoff, admission.phaseEvidence)),
+    )).head;
     const pages: string[][] = [];
     let page: string[] = [];
     let bytes = 0;
@@ -119,7 +269,7 @@ export const planNativeCloseoutDocuments = <E, R>(
     const links = [
       ...(nextIndex ? [nextIndex] : []),
       ...(history ? [history] : []),
-      ...(behavior ? [behavior] : []),
+      ...(behavior ? [behavior.head] : []),
       handoff,
     ];
     const body = yield* attempt(() =>
@@ -140,6 +290,6 @@ export const planNativeCloseoutDocuments = <E, R>(
       ),
     );
     const architecture = yield* add('architecture', body, links);
-    if (behaviorBody !== undefined) yield* add('behavior', behaviorBody, [architecture]);
+    if (behavior) yield* add('behavior', behavior.body, [...(behavior.second ? [behavior.second] : []), architecture]);
     return Object.freeze(planned);
   });

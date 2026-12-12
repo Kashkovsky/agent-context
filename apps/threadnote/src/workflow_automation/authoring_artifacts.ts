@@ -108,7 +108,7 @@ const appendAuthoringPayload = (markdown: string, value: unknown): string => {
   if (utf8.encode(body).byteLength > 60_000)
     throw WorkflowAutomationError.make({
       code: 'authoring-size',
-      message: 'Split this authoring artifact before writing; a document exceeds60000UTF8bytes.',
+      message: 'Split this authoring artifact before writing; a document exceeds 60000 UTF-8 bytes.',
     });
   return body;
 };

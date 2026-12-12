@@ -3324,6 +3324,41 @@ describe('native task actions', () => {
         const waived = {...unreviewed, waivers: [waiver]};
         expect(nativeCycleCoverage(waived, p2Snapshot)).toMatchObject({_tag: 'waived'});
         expect(nativeLaterPhaseWitnesses(waived, 'one', prUrl)).toEqual([]);
+        // An exact review whose blocker a review.blocking waiver lets through is not a clean witness.
+        const blocked = {
+          ...runtime,
+          reviews: EffectArray.map(runtime.reviews, entry =>
+            entry.snapshotId === p2Snapshot.snapshotId
+              ? {
+                  ...entry,
+                  report: {
+                    ...entry.report,
+                    findings: [{...entry.report.findings[0], severity: 'important' as const, state: 'new' as const}],
+                  },
+                }
+              : entry,
+          ),
+          waivers: [{...waiver, gate: 'review.blocking' as const}],
+        };
+        expect(nativeCycleCoverage(blocked, p2Snapshot)).toMatchObject({match: 'exact', blocked: true});
+        expect(nativeLaterPhaseWitnesses(blocked, 'one', prUrl)).toEqual([]);
+        // A review matched by tree from a snapshot on another base is no witness either.
+        const current = {...p2Snapshot, version: 4 as const, intentHash: p2Snapshot.phaseHash};
+        const other = {...current, snapshotId: 'snapshot-other', baseTree: EffectString.repeat(40)('f')};
+        const treeOnly = {
+          ...runtime,
+          snapshots: [
+            ...EffectArray.map(runtime.snapshots, entry =>
+              entry.snapshot === p2Snapshot ? {...entry, snapshot: current} : entry,
+            ),
+            {...runtime.snapshots[0], snapshot: other},
+          ],
+          reviews: EffectArray.map(runtime.reviews, entry =>
+            entry.snapshotId === p2Snapshot.snapshotId ? {...entry, snapshotId: other.snapshotId} : entry,
+          ),
+        };
+        expect(nativeCycleCoverage(treeOnly, current)).toMatchObject({_tag: 'reviewed', match: 'tree'});
+        expect(nativeLaterPhaseWitnesses(treeOnly, 'one', prUrl)).toEqual([]);
         const mergeCommit = yield* setup.commitTree(`${p2Head}^{tree}`, base, 'Squash merge');
         const verify = (laterPhases: readonly (typeof witness)[], merge = mergeCommit) =>
           verifyNativeMergedPhaseHead(f.repo, p1Head, p2Head, {phaseId: 'one', mergeCommit: merge, laterPhases}).pipe(
