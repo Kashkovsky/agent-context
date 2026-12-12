@@ -301,7 +301,9 @@ const pendingJournal = Effect.fn('devSkills.pendingJournal')(function* (
       path.join(physicalDirectory(path, entry.target.skillRoot), 'restore-journal.json'),
       enablementJournalPath(path, entry.home),
     ];
-    for (const file of files) if ((yield* readOptional(file)) !== null) return true;
+    // An unreadable or unsafe journal path is a doubt too.
+    for (const file of files)
+      if ((yield* readOptional(file).pipe(Effect.orElseSucceed(() => 'unreadable'))) !== null) return true;
   }
   return false;
 });

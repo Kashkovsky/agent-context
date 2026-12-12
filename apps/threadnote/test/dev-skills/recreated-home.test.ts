@@ -140,6 +140,30 @@ describe('dev skills in a re-created home', () => {
     ),
   );
 
+  effectIt.effect('skips the prune when a kept entry has an unreadable journal path', () =>
+    provide(
+      Effect.gen(function* () {
+        const f = yield* fixture();
+        const result = yield* pruneWithAbsentHome(
+          f,
+          scratch => f.path.join(scratch, 'gone', 'home'),
+          scratch =>
+            Effect.gen(function* () {
+              // A second absent home behind a dangling link: kept, and its journal path is unsafe to read.
+              yield* f.fs.symlink(f.path.join(scratch, 'unmounted-target'), f.path.join(scratch, 'link'));
+              const file = runtimeIndexPath(f.path, f.runtime);
+              const index = JSON.parse(yield* f.fs.readFileString(file));
+              const [entry] = Rec.values(parseRuntimeIndex(index).enrollments);
+              const linked = {...entry, home: f.path.join(scratch, 'link', 'home')};
+              index.enrollments[consumerId(linked)] = linked;
+              yield* f.fs.writeFileString(file, JSON.stringify(index));
+            }),
+        );
+        expect(result).toMatchObject({removed: 0, kept: true});
+      }),
+    ),
+  );
+
   effectIt.effect('names the registry, the home and a recovery step for a real disagreement', () =>
     provide(
       Effect.gen(function* () {

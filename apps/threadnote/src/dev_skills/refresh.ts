@@ -354,9 +354,9 @@ export const runDevSkillsRefresh = Effect.fn('devSkills.runRefresh')(function* (
               },
             ]);
           }
-          // A pending member may still need its recorded registry bytes for recovery.
+          // A pending member may still need its recorded registry bytes for recovery. The prune is best effort.
           if (!EffectArray.some(EffectRecord.values(state.outcomes), outcome => outcome.state === 'pending'))
-            yield* pruneDeletedHomeEnrollments(context.root);
+            yield* pruneDeletedHomeEnrollments(context.root).pipe(Effect.ignore);
           return refreshResult(state);
         }),
       );
