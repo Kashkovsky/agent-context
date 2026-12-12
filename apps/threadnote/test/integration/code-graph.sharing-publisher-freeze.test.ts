@@ -1,5 +1,5 @@
 import {describe, expect, it as effectIt} from '@effect/vitest';
-import {Deferred, Effect, FileSystem, Path, Ref} from 'effect';
+import {Deferred, Effect, Fiber, FileSystem, Path, Ref} from 'effect';
 import {TestClock} from 'effect/testing';
 import {makeIdempotentFixtureTempDirectoryScoped} from '@threadnote/testing/fixture-temp-directory';
 import {provideTestLayer} from '../helpers/effect-layer.js';
@@ -76,7 +76,7 @@ describe('graph share publisher freeze cycle', () => {
             threadnoteHome: publisherHome,
           });
           yield* runGraphPublisherBootstrap(config(publisherHome), {cas, cwd: repository});
-          yield* Effect.forkScoped(
+          const listener = yield* Effect.forkScoped(
             runGraphPublisherListen(config(publisherHome), {
               cas,
               cwd: repository,
@@ -110,6 +110,10 @@ describe('graph share publisher freeze cycle', () => {
           });
           yield* indexer.index({cwd: repository, ensureVectors: false, threadnoteHome: contributorA});
           yield* indexer.index({cwd: repository, ensureVectors: false, threadnoteHome: contributorB});
+          // Receipts make the listener republish in the background. Two publisher cycles in one home
+          // race for the ready pointer and the cycle guard refuses the loser, so stop the listener
+          // before the explicit advance that this test observes, and read the stored state after it.
+          yield* Fiber.interrupt(listener);
           const phases = yield* Ref.make<string[]>([]);
           const advanced = yield* advanceGraphPublisherFrontier(config(publisherHome), {
             cas,
@@ -125,8 +129,12 @@ describe('graph share publisher freeze cycle', () => {
           expect(walked).toContain('assembling');
           expect(walked).toContain('verifying');
           expect(walked.at(-1) === 'published' || walked.at(-1) === 'collecting').toBe(true);
-          const status = yield* graphShareControlGetStatus(coordinatorUrl);
-          expect(status.generation).toBeGreaterThanOrEqual(1);
+          const coordinator = yield* loadGraphShareCoordinatorState({
+            organization: 'acme',
+            repositoryId: (yield* resolveRepositoryIdentity(repository)).repositoryId,
+            threadnoteHome: publisherHome,
+          });
+          expect(coordinator.machine.generation).toBe(2);
         }).pipe(provideTestLayer(ApplicationLayer)),
       ),
     180_000,

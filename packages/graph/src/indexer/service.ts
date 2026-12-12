@@ -1026,6 +1026,19 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                             {cleanupMode, scopeId: scope?.scopeKey},
                           )
                           .pipe(Effect.asVoid);
+                      const reclaimBeforeWrite = Effect.suspend(() =>
+                        planBuildStorage(
+                          layout.databasePath,
+                          directory =>
+                            capacityProtection.availableDiskBytes(directory, {
+                              finalFactBytes: 0,
+                              operation: 'plan code graph build storage',
+                              rowCount: 0,
+                            }),
+                          options.onProgress,
+                          lastActiveProgress,
+                        ),
+                      ).pipe(Effect.flatMap(plan => reclaimSnapshots(plan.reclaimMode)));
                       if (reusableReady) {
                         yield* reclaimSnapshots('deferred');
                         if (existing?.id !== reusableReady.id) {
@@ -1081,6 +1094,7 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                             options.persistentMaterializationTransactionBatchLimit,
                           preparationGate: buildResources.preparationGate,
                           preparedSpoolBudgetGate: buildResources.preparedSpoolBudgetGate,
+                          reclaimBeforeWrite,
                           reclaimSnapshots,
                           requestedOverlay,
                           startedAt,
@@ -1088,18 +1102,7 @@ export class CodeGraphIndexer extends Context.Service<CodeGraphIndexer, CodeGrap
                           threadnoteHome: options.threadnoteHome,
                         });
                       }
-                      const plan = yield* planBuildStorage(
-                        layout.databasePath,
-                        directory =>
-                          capacityProtection.availableDiskBytes(directory, {
-                            finalFactBytes: 0,
-                            operation: 'plan code graph build storage',
-                            rowCount: 0,
-                          }),
-                        options.onProgress,
-                        lastActiveProgress,
-                      );
-                      yield* reclaimSnapshots(plan.reclaimMode);
+                      yield* reclaimBeforeWrite;
                       const scopeResolutionChanged =
                         scope !== undefined &&
                         EffectArray.some(
