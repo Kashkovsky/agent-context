@@ -6,6 +6,7 @@ import {TestClock} from 'effect/testing';
 import fc from 'fast-check';
 import {CommandExecutor} from '@threadnote/platform/command';
 import {CodeGraphIndexer, type CodeGraphIndexOptions} from '@threadnote/graph/indexer';
+import {CODE_GRAPH_BUILD_STORAGE_FLOOR_BYTES} from '@threadnote/graph/indexer/storage_preflight';
 import {CodeGraphStore, type CodeGraphStoreShape} from '@threadnote/graph/store';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {fcEffectProp} from '@threadnote/testing/fast-check-property';
@@ -34,7 +35,7 @@ describe('application indexer reclamation policy', () => {
             : fixture.options;
           const baseline = yield* fixture.indexer.index(options);
           expect(fixture.events[0]).toMatchObject({
-            cleanup: {mode: 'required', scopeId: baseline.snapshot.scopeId},
+            cleanup: {mode: 'deferred', scopeId: baseline.snapshot.scopeId},
           });
           fixture.events.length = 0;
           const warm = yield* fixture.indexer.index(options);
@@ -50,7 +51,7 @@ describe('application indexer reclamation policy', () => {
   }
 
   native(effectIt.effect)(
-    'drains before clean alias, clean incremental, and forced full publication, and defers it for dirty direct publication',
+    'defers the drain for every publication with room and drains first only when space is short',
     () =>
       withFixture(fixture =>
         Effect.gen(function* () {
@@ -60,7 +61,7 @@ describe('application indexer reclamation policy', () => {
           const alias = yield* fixture.indexer.index(fixture.options);
           expect(alias.materialization?.mode).toBe('reused-snapshot');
           expect(EffectArray.map(fixture.events, event => event.type)).toEqual(['cleanup', 'alias']);
-          expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'required'}});
+          expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'deferred'}});
 
           fixture.events.length = 0;
           yield* fixture.changeSource('committedChange');
@@ -68,20 +69,19 @@ describe('application indexer reclamation policy', () => {
           const incremental = yield* fixture.indexer.index(fixture.options);
           expect(incremental.materialization?.mode).toBe('incremental-clean');
           expect(EffectArray.map(fixture.events, event => event.type)).toEqual(['cleanup', 'incremental']);
-          expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'required'}});
+          expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'deferred'}});
 
           fixture.events.length = 0;
           const forced = yield* fixture.indexer.index({...fixture.options, force: true});
           expect(forced.materialization?.mode).toBe('full');
           expect(EffectArray.map(fixture.events, event => event.type)).toEqual(['cleanup', 'claim']);
-          expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'required', retained: [forced.snapshot.id]}});
+          expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'deferred', retained: [forced.snapshot.id]}});
 
           fixture.events.length = 0;
           yield* fixture.changeSource('dirtyChange');
           const dirty = yield* fixture.indexer.index({...fixture.options, incrementalOverlay: false});
           expect(dirty.materialization?.mode).toBe('full');
           expect(EffectArray.map(fixture.events, event => event.type)).toEqual(['cleanup', 'claim']);
-          // The fixture probe reports unlimited space, so a dirty direct build defers the drain to post-build maintenance.
           expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'deferred', retained: [dirty.snapshot.id]}});
 
           fixture.events.length = 0;
@@ -90,7 +90,22 @@ describe('application indexer reclamation policy', () => {
           expect(committedDirty.materialization?.mode).toBe('reused-snapshot');
           expect(committedDirty.snapshot.baseSnapshotId).toBe(dirty.snapshot.id);
           expect(EffectArray.map(fixture.events, event => event.type)).toEqual(['cleanup', 'alias']);
-          expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'required'}});
+          expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'deferred'}});
+
+          // The preflight sees exactly the floor but no room for the database and WAL, so the drain runs first.
+          fixture.events.length = 0;
+          const shortSpace = yield* fixture.indexer.index({
+            ...fixture.options,
+            diskCapacityAvailableBytes: (_path, boundary) =>
+              Effect.succeed(
+                boundary.operation === 'plan code graph build storage'
+                  ? CODE_GRAPH_BUILD_STORAGE_FLOOR_BYTES
+                  : Number.MAX_SAFE_INTEGER,
+              ),
+            force: true,
+          });
+          expect(shortSpace.materialization?.mode).toBe('full');
+          expect(fixture.events[0]).toMatchObject({cleanup: {mode: 'required', retained: [shortSpace.snapshot.id]}});
         }),
       ),
   );

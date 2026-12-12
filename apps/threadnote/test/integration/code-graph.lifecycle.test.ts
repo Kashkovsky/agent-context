@@ -1974,6 +1974,8 @@ describe('native code graph lifecycle', () => {
       const probesPerObservation = statSync(root).dev === statSync(tmpdir()).dev ? 1 : 2;
       expect(EffectRecord.fromEntries(probes)).toEqual({
         'cache code graph file facts': probesPerObservation,
+        // The storage preflight reads the graph database and temporary-files volumes once each.
+        'plan code graph build storage': 2,
         'prepare temporary incremental code graph activation': probesPerObservation,
         'promote ready code graph snapshot': probesPerObservation,
         'publish temporary code graph snapshot': probesPerObservation,
