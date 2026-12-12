@@ -18,7 +18,7 @@ import {WorkflowAutomationError, type WorkflowArtifact} from '@threadnote/workfl
 import {nativeCycleHasControl} from '@threadnote/workflow-automations/cycle';
 import {prepareNativeCloseout, NativeCloseoutProposalSchema} from '@threadnote/workflow-automations/closeout';
 import {renderNativeDocument} from '@threadnote/workflow-automations/documents';
-import {planNativeCloseoutDocuments} from './closeout_documents.js';
+import {pageNativeCloseoutBehavior, planNativeCloseoutDocuments} from './closeout_documents.js';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {CurrentWorkflowPreserveArchiveSource} from '../workflow_memory/artifacts.js';
 import {runWorkflowMemory} from '../workflow_memory/index.js';
@@ -477,7 +477,9 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
                 admission.documents.architecture,
                 ...admission.documents.decisions,
                 admission.documents.handoff,
-                ...(admission.documents.behavior ? [admission.documents.behavior] : []),
+                ...(admission.documents.behavior
+                  ? EffectArray.map(pageNativeCloseoutBehavior(admission.documents.behavior), page => page())
+                  : []),
               ],
               encodeAuthoringDocument,
             ),

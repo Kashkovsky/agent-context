@@ -9,11 +9,7 @@ import {
   type NativeCycleDelivery,
   type NativeCycleState,
 } from '@threadnote/workflow-automations/cycle';
-import {
-  nativeCycleCoverage,
-  nativeCycleCoverageAccepts,
-  type NativeCycleRuntime,
-} from '@threadnote/workflow-automations/cycle-runtime';
+import {nativeCycleCoverage, type NativeCycleRuntime} from '@threadnote/workflow-automations/cycle-runtime';
 import {nativeWatchPullRequest, observeNativeWatchPullIdentity} from './watch_provider.js';
 import {hasMergedWatchProofMarker} from './task_watched_merge_proof.js';
 import {stableJson} from '../workflow_memory/protocol.js';
@@ -566,7 +562,7 @@ export interface NativeRebasedPhaseEvidence {
   readonly laterPhases: readonly NativeLaterPhaseWitness[];
 }
 
-/** Later phases of the same PR with an accepted review of their own snapshot of the delivered tree. */
+/** Later phases of the same PR with a clean review, no blocker, of their own snapshot of the delivered tree. */
 export const nativeLaterPhaseWitnesses = (
   runtime: NativeCycleRuntime,
   phaseId: string,
@@ -577,7 +573,7 @@ export const nativeLaterPhaseWitnesses = (
   return EffectArray.flatMap(runtime.state.plan.phases.slice(index.value + 1), phase => {
     const delivery = runtime.state.phases[phase.id]?.delivery;
     const baseline = runtime.baselines[phase.id];
-    // A waiver, or a review of another snapshot, is no content evidence.
+    // A waiver, a waived blocker, or a review of another snapshot is no content evidence.
     const reviewed = EffectArray.some(runtime.snapshots, ({snapshot}) => {
       if (
         snapshot.phaseId !== phase.id ||
@@ -586,7 +582,7 @@ export const nativeLaterPhaseWitnesses = (
       )
         return false;
       const coverage = nativeCycleCoverage(runtime, snapshot);
-      return coverage._tag === 'reviewed' && coverage.match === 'exact' && nativeCycleCoverageAccepts(coverage);
+      return coverage._tag === 'reviewed' && coverage.match === 'exact' && !coverage.blocked;
     });
     return delivery?.pr?.url === prUrl && baseline && reviewed
       ? [{head: delivery.headSha, baselineHead: baseline.head, baselineTree: baseline.tree}]
@@ -617,8 +613,8 @@ export const verifyNativeMergedPhaseHead = Effect.fn('workflowAutomation.cycle.v
  * reaches the target when a later phase head of the same PR descends to the target, Git reads that phase's pinned
  * baseline commit with its recorded tree, and the head is that baseline or one of its ancestors. Every path changed
  * from merge-base(head, M^1) to the head must also be in M^1..M, the diff that merge M applied. The range is
- * cumulative from where the branch meets the base, so integration merges from main drop out. A rebase-merge M
- * applies only its last commit, so this check fails closed for it.
+ * cumulative from where the branch meets the base, so integration merges from main drop out. This check does not
+ * support a rebase-merge: M^1..M is then only the diff of M itself, so the check usually refuses it.
  *
  * The content authority is the later phase's full review after rebase recovery. Git proves ancestry, the baseline
  * tree and path coverage, not containment at line level: a dropped phase still passes when later phases changed the
