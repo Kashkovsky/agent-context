@@ -4,6 +4,7 @@ import {
   ensureSetupWorkflows,
   workflowSetupIdentity,
   DEV_SKILLS_OPT_IN_HINT,
+  maintainUnrequestedWorkflows,
   recordSetupWorkflowCheckpoint,
   undoSetupWorkflows,
 } from './workflows.js';
@@ -183,18 +184,14 @@ export const runSetupWith = Effect.fn('setup.runWith')(function* <R>(
   const receiptPath = setupReceiptPath(path, config.agentContextHome, adapter.catalog.id, receiptId);
   const previous = yield* readSetupReceipt(receiptPath);
   const previousActive = previous !== undefined && !['rolled-back', 'rolling-back'].includes(previous.receipt.status);
+  const previousOwnsWorkflows =
+    previousActive &&
+    EffectArray.some(previous.receipt.operations, operation => operation.kind === 'dev-skills.ensure');
   // Development workflows are opt-in. A receipt that already owns workflow enrollment keeps planning it.
   const workflowSetup =
     dependencies.workflowSetup === true &&
-    (options.devSkills === true ||
-      options.noDevSkills === true ||
-      (previousActive &&
-        EffectArray.some(previous.receipt.operations, operation => operation.kind === 'dev-skills.ensure')));
-  const legacy =
-    workflowSetup &&
-    previous &&
-    !['rolled-back', 'rolling-back'].includes(previous.receipt.status) &&
-    !EffectArray.some(previous.receipt.operations, operation => operation.kind === 'dev-skills.ensure');
+    (options.devSkills === true || options.noDevSkills === true || previousOwnsWorkflows);
+  const legacy = workflowSetup && previousActive && !previousOwnsWorkflows;
   const selector = setupWorkflowSelector(adapter.catalog.id, scope, projectRoot);
   const identity = workflowSetup
     ? yield* workflowSetupIdentity(config, selector, receiptId, options.noDevSkills === true)
@@ -224,7 +221,7 @@ export const runSetupWith = Effect.fn('setup.runWith')(function* <R>(
       })),
     };
   yield* Console.log(renderSetupPlan(plan, adapter.catalog.displayName));
-  if (dependencies.workflowSetup === true && !workflowSetup)
+  if (dependencies.workflowSetup === true && !workflowSetup && options.apply !== true)
     yield* Console.log(`Development workflows: not requested; ${DEV_SKILLS_OPT_IN_HINT}.`);
   if (options.apply !== true) {
     yield* previewSetup(config, adapter, plan, dependencies);
@@ -253,6 +250,7 @@ export const runSetupWith = Effect.fn('setup.runWith')(function* <R>(
         );
         yield* ensureSetupWorkflows(config, selector, receiptId, options.noDevSkills === true, lease);
       }
+      if (!workflowSetup && lease) yield* maintainUnrequestedWorkflows(config, selector, lease);
       return receipt;
     });
   return yield* dependencies.workflowSetup

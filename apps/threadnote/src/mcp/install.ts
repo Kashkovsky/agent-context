@@ -23,7 +23,7 @@ import {runCommandEffect} from '@threadnote/platform/command';
 import {maybeRunEffect} from '../effect/command-presentation.js';
 import {SystemInfo} from '@threadnote/platform/system';
 import {relocateManagedOmpHook} from '../omp_hooks.js';
-import {DEFAULT_MCP_TOOLSET, MCP_TOOLSET_ENV, isAgentInstallMcpToolset, type McpToolset} from './toolset.js';
+import {MCP_TOOLSET_ENV, resolveAgentInstallToolset, type McpToolset} from './toolset.js';
 import {runCodexOrgMcpInstall} from './codex_org_attach.js';
 import {
   codexApplyArguments,
@@ -213,11 +213,11 @@ const runMcpInstallInTransaction = Effect.fn('mcp.runInstallInTransaction')(func
   const name = options.name ?? THREADNOTE_MCP_NAME;
   const apply = options.apply === true;
   // A reinstall keeps the toolset its receipt records; only a new install takes the slim default.
-  const recordedToolset = (yield* readAgentIntegrationRegistry(config))?.hosts[agent]?.mcp.toolset;
-  const toolset =
-    options.toolset ??
-    (recordedToolset !== undefined && isAgentInstallMcpToolset(recordedToolset) ? recordedToolset : undefined) ??
-    DEFAULT_MCP_TOOLSET;
+  const toolset = resolveAgentInstallToolset(
+    options.toolset,
+    (yield* readAgentIntegrationRegistry(config))?.hosts[agent]?.mcp.toolset,
+    options.devSkills,
+  );
   const attach = yield* Effect.try({
     try: () => resolveComposerAttach(options),
     catch: cause =>

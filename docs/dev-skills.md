@@ -17,7 +17,7 @@ Team feature-memory publication is author-owned (`dev-cycle`). Independent revie
 
 ## Install and manage
 
-Agent setup installs these workflows only on request. Pass `--dev-skills` to `setup`, `agents install`, `mcp-install`, or a personal Codex or Cursor cloud bootstrap, or run `dev-skills install`. Without the flag, setup creates no enrollment and keeps an existing enabled enrollment current. Pass `--no-dev-skills` to persist a disabled enrollment. Repeating setup or repairing an integration respects that choice; explicit `dev-skills install` enables them again. The workflows call `workflow_task_*` MCP tools, so also select the `core` toolset (`--toolset core`).
+Agent setup installs these workflows only on request. Pass `--dev-skills` to `setup`, `agents install`, `mcp-install`, or a personal Codex or Cursor cloud bootstrap, or run `dev-skills install`. Without the flag, setup creates no enrollment and keeps an existing enabled enrollment current. Pass `--no-dev-skills` to persist a disabled enrollment. Repeating setup or repairing an integration respects that choice; explicit `dev-skills install` enables them again. The workflows call `workflow_task_*` MCP tools, which the default `coding` toolset omits. With `agents install` or `mcp-install`, `--dev-skills` therefore also selects the `core` toolset unless you pass `--toolset`. `setup` keeps the surface's current toolset; without `core` the workflows use the `threadnote workflow-automation` CLI.
 
 ```sh
 threadnote dev-skills list

@@ -14,8 +14,8 @@ export type McpToolset =
   | 'full';
 
 export interface McpToolCapabilities {
-  /** Register only the coding tools: no memory browse/review/publish, guide, activation, or semantic extras. */
-  readonly codingOnly: boolean;
+  /** list_context, finalize_code_refs, activation proof, threadnote_guide, and semantic view/change tools. */
+  readonly extendedTools: boolean;
   readonly contextBrief: boolean;
   readonly graphLocal: boolean;
   readonly graphWorkset: boolean;
@@ -25,13 +25,11 @@ export interface McpToolCapabilities {
   readonly memoryRead: boolean;
   readonly memoryReview: boolean;
   readonly memoryWrite: boolean;
-  /** Obsidian evidence and projection tools; only the explicit full toolset has them. */
-  readonly obsidian: boolean;
 }
 
 const TOOLSET_CAPABILITIES = {
   coding: {
-    codingOnly: true,
+    extendedTools: false,
     contextBrief: true,
     graphLocal: true,
     graphWorkset: true,
@@ -41,10 +39,9 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: true,
     memoryReview: false,
     memoryWrite: true,
-    obsidian: false,
   },
   core: {
-    codingOnly: false,
+    extendedTools: true,
     contextBrief: true,
     graphLocal: true,
     graphWorkset: true,
@@ -54,10 +51,9 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: true,
     memoryReview: true,
     memoryWrite: true,
-    obsidian: false,
   },
   'cursor-cloud': {
-    codingOnly: false,
+    extendedTools: true,
     contextBrief: false,
     graphLocal: false,
     graphWorkset: false,
@@ -67,10 +63,9 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: true,
     memoryReview: false,
     memoryWrite: true,
-    obsidian: false,
   },
   'cursor-cloud-git-beta': {
-    codingOnly: false,
+    extendedTools: true,
     contextBrief: false,
     graphLocal: false,
     graphWorkset: false,
@@ -80,10 +75,9 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: true,
     memoryReview: false,
     memoryWrite: true,
-    obsidian: false,
   },
   'cursor-cloud-local': {
-    codingOnly: false,
+    extendedTools: true,
     contextBrief: false,
     graphLocal: true,
     graphWorkset: false,
@@ -93,10 +87,9 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: false,
     memoryReview: false,
     memoryWrite: false,
-    obsidian: false,
   },
   'cursor-cloud-personal': {
-    codingOnly: false,
+    extendedTools: true,
     contextBrief: false,
     graphLocal: false,
     graphWorkset: false,
@@ -106,10 +99,9 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: true,
     memoryReview: false,
     memoryWrite: true,
-    obsidian: false,
   },
   full: {
-    codingOnly: false,
+    extendedTools: true,
     contextBrief: true,
     graphLocal: true,
     graphWorkset: true,
@@ -119,7 +111,6 @@ const TOOLSET_CAPABILITIES = {
     memoryRead: true,
     memoryReview: true,
     memoryWrite: true,
-    obsidian: true,
   },
 } as const satisfies Record<McpToolset, McpToolCapabilities>;
 
@@ -149,6 +140,20 @@ export const AGENT_INSTALL_MCP_TOOLSETS = ['coding', 'core', 'full'] as const sa
 
 export function isAgentInstallMcpToolset(toolset: McpToolset): boolean {
   return EffectArray.some(AGENT_INSTALL_MCP_TOOLSETS, candidate => candidate === toolset);
+}
+
+/**
+ * The toolset an agent install writes: the explicit choice, else the receipt's recorded install toolset, else the
+ * default. A workflow-skill request lifts coding to core, because the workflow skills call `workflow_task_*` tools.
+ */
+export function resolveAgentInstallToolset(
+  explicit: McpToolset | undefined,
+  recorded: McpToolset | undefined,
+  devSkills: boolean | undefined,
+): McpToolset {
+  if (explicit !== undefined) return explicit;
+  const kept = recorded !== undefined && isAgentInstallMcpToolset(recorded) ? recorded : DEFAULT_MCP_TOOLSET;
+  return devSkills === true && kept === 'coding' ? 'core' : kept;
 }
 
 export function isCursorCloudPersonalToolset(toolset: McpToolset): boolean {

@@ -32,11 +32,14 @@ export const runAgentCliAction = Effect.fn('agents.cliAction')(function* (
   adapter: AgentAdapter,
   action: AgentAdapterAction,
   apply: boolean,
-  scope?: 'user' | 'project' | 'local',
-  noDevSkills = false,
-  toolset?: McpToolset,
-  devSkills = false,
+  options: {
+    readonly scope?: 'user' | 'project' | 'local';
+    readonly devSkills?: boolean;
+    readonly noDevSkills?: boolean;
+    readonly toolset?: McpToolset;
+  } = {},
 ) {
+  const {scope, devSkills, noDevSkills, toolset} = options;
   // An applied install writes the stdio launcher command; refuse it when that launcher cannot start.
   if (action === 'install' && apply && adapter.legacyClient !== undefined)
     yield* verifyMcpLauncherForInstall(adapter.legacyClient, {apply});
@@ -45,7 +48,11 @@ export const runAgentCliAction = Effect.fn('agents.cliAction')(function* (
         config,
         setupWorkflowSelector(adapter.catalog.id, scope),
         {apply, devSkills, noDevSkills, key: `agents:${adapter.catalog.id}`},
-        lease => runAgentAdapterAction(config, adapter, action, apply, scope, undefined, lease !== undefined, toolset),
+        lease =>
+          runAgentAdapterAction(config, adapter, action, apply, scope, undefined, lease !== undefined, {
+            toolset,
+            devSkills,
+          }),
       )
     : runAgentAdapterAction(config, adapter, action, apply, scope);
   if (action === 'install' && apply && isAgentSetupCompletion(result)) {
@@ -125,7 +132,7 @@ export function makeAgentsCommand(withRuntime: CliRuntimeRunner) {
                 message:
                   '--scope is supported only by managed surface installation; repair and removal use the receipt.',
               });
-            yield* runAgentCliAction(config, adapter, action, apply, scope, noDevSkills, toolset, devSkills);
+            yield* runAgentCliAction(config, adapter, action, apply, {scope, devSkills, noDevSkills, toolset});
           }),
         ),
     ),

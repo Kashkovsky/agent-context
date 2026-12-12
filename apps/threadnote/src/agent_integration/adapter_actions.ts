@@ -35,14 +35,14 @@ export function runAgentAdapterAction(
   scope?: 'user' | 'project' | 'local',
   cwd?: string,
   setupLockHeld = false,
-  toolset?: McpToolset,
+  install: {readonly toolset?: McpToolset; readonly devSkills?: boolean} = {},
 ) {
   const operation = adapter.actions[action](config, adapter, {
     apply,
     cwd,
     scope,
     setupLockHeld: apply,
-    ...(toolset === undefined ? {} : {toolset}),
+    ...install,
   });
   return !apply || setupLockHeld ? operation : withSetupMutationLock(config.agentContextHome, operation);
 }

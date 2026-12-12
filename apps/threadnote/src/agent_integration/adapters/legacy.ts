@@ -92,6 +92,7 @@ function defineLegacyAgentAdapter(id: string, legacyClient: AgentClient): AgentA
               apply: true,
               setupLockHeld: options.setupLockHeld,
               toolset: options.toolset,
+              devSkills: options.devSkills,
             })
           : install(config),
       remove: (_config, _adapter, _options) =>

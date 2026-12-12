@@ -72,6 +72,7 @@ export const ensureSetupWorkflows = Effect.fn('setup.ensureWorkflows')(function*
 export const maintainPersonalWorkflows = Effect.fn('setup.maintainPersonalWorkflows')(function* (
   config: RuntimeConfig,
   selector: DevSkillsSelector,
+  lease?: DevSkillsMutationLease,
 ) {
   const admission = yield* resolveDevSkillsTarget(config, selector).pipe(Effect.result);
   if (admission._tag === 'Failure') {
@@ -87,7 +88,34 @@ export const maintainPersonalWorkflows = Effect.fn('setup.maintainPersonalWorkfl
       ],
     } satisfies DevSkillsEnsureResult;
   }
-  return yield* ensureDevSkills(config, selector, {mode: 'maintenance'});
+  return yield* ensureDevSkills(config, selector, {mode: 'maintenance', ...(lease ? {lease} : {})});
+});
+
+/**
+ * Without an explicit workflow choice, setup creates no enrollment and keeps an existing one current under the held
+ * lease. A host without workflow support reports that and continues; any other failure fails the command.
+ */
+export const maintainUnrequestedWorkflows = Effect.fn('setup.maintainUnrequestedWorkflows')(function* (
+  config: RuntimeConfig,
+  selector: DevSkillsSelector,
+  lease: DevSkillsMutationLease,
+) {
+  const capability = findAgentSurface(selector.agent)?.devSkills;
+  if (capability?.status !== 'managed' || (selector.scope !== undefined && !capability.scopes.includes(selector.scope)))
+    return;
+  const result = yield* maintainPersonalWorkflows(config, selector, lease);
+  if (result.state === 'setup-needed') {
+    yield* Console.log(`Development workflows: not installed; ${DEV_SKILLS_OPT_IN_HINT}.`);
+    return;
+  }
+  if (result.state === 'pending')
+    return yield* SetupOperationError.make({
+      message: `Core setup remains available; development workflows are incomplete. ${EffectArray.join(
+        EffectArray.map(result.issues, issue => issue.message),
+        ' ',
+      )}`,
+    });
+  yield* Console.log(`Development workflows: ${result.state}.`);
 });
 
 /** Public composition only. Nested core/repair calls use their existing setup-lock-held path. */
@@ -157,26 +185,27 @@ export function composeWorkflowSetup<A, E, R>(
 export const DEV_SKILLS_OPT_IN_HINT =
   'pass --dev-skills, or run `threadnote dev-skills install --agent <target>`, to install dev-spec, dev-plan, dev-cycle and watch-pr';
 
-/** Without an explicit choice, setup creates no enrollment and only keeps an existing one current. */
 const composeUnrequestedWorkflowSetup = <A, E, R>(
   config: RuntimeConfig,
   selector: DevSkillsSelector,
   apply: boolean,
   core: (lease?: DevSkillsMutationLease) => Effect.Effect<A, E, R>,
 ) =>
-  Effect.gen(function* () {
-    if (!apply) {
-      const result = yield* core();
-      yield* Console.log(`Development workflows: not requested; ${DEV_SKILLS_OPT_IN_HINT}.`);
-      return result;
-    }
-    const result = yield* core();
-    const maintained = yield* maintainPersonalWorkflows(config, selector).pipe(Effect.result);
-    if (maintained._tag === 'Success' && maintained.success.state !== 'setup-needed')
-      yield* Console.log(`Development workflows: ${maintained.success.state}.`);
-    else yield* Console.log(`Development workflows: not installed; ${DEV_SKILLS_OPT_IN_HINT}.`);
-    return result;
-  });
+  apply
+    ? withDevSkillsMutationLease(config, lease =>
+        Effect.gen(function* () {
+          const result = yield* core(lease);
+          yield* maintainUnrequestedWorkflows(config, selector, lease);
+          return result;
+        }),
+      )
+    : Effect.gen(function* () {
+        const result = yield* core();
+        yield* Console.log(
+          `Development workflows: not requested; an existing enrollment is kept current; ${DEV_SKILLS_OPT_IN_HINT}.`,
+        );
+        return result;
+      });
 
 /** An index binds every legacy/new checkpoint to this core setup identity, not arbitrary operation IDs. */
 interface WorkflowCheckpoint {

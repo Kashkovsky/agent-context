@@ -157,7 +157,7 @@ threadnote dev-skills remove --agent codex`,
         },
         {
           type: 'paragraph',
-          text: 'Setup installs the skills only on request: pass `--dev-skills` with `--toolset core`, or run `threadnote dev-skills install`. Use `--no-dev-skills` to keep them disabled. Threadnote updates refresh enabled installations. If an update reports edited or inaccessible files, inspect the reported paths before you retry.',
+          text: 'Setup installs the skills only on request: pass `--dev-skills` to `agents install` or `mcp-install` (this also selects the `core` toolset), or run `threadnote dev-skills install`. Use `--no-dev-skills` to keep them disabled. Threadnote updates refresh enabled installations. If an update reports edited or inaccessible files, inspect the reported paths before you retry.',
         },
         {
           type: 'paragraph',

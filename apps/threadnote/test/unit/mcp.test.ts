@@ -38,7 +38,7 @@ import {
   runVerifiedMcpInstall,
   verifyMcpLauncherForInstall,
 } from '@threadnote/threadnote/mcp/index';
-import {mcpToolCapabilities, parseMcpToolset} from '@threadnote/threadnote/mcp/toolset';
+import {mcpToolCapabilities, parseMcpToolset, resolveAgentInstallToolset} from '@threadnote/threadnote/mcp/toolset';
 import {runOmpHooksInstall} from '@threadnote/threadnote/omp_hooks';
 import {
   writeAgentIntegrationRegistry,
@@ -221,6 +221,15 @@ describe('MCP toolsets', () => {
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 
+  it('resolves an install toolset from the explicit choice, the recorded receipt, and the workflow-skill request', () => {
+    expect(resolveAgentInstallToolset(undefined, undefined, false)).toBe('coding');
+    expect(resolveAgentInstallToolset(undefined, undefined, true)).toBe('core');
+    expect(resolveAgentInstallToolset(undefined, 'full', true)).toBe('full');
+    expect(resolveAgentInstallToolset(undefined, 'core', false)).toBe('core');
+    expect(resolveAgentInstallToolset(undefined, 'cursor-cloud-personal', false)).toBe('coding');
+    expect(resolveAgentInstallToolset('coding', 'core', true)).toBe('coding');
+  });
+
   it('rejects unsupported toolsets', () => {
     expect(() => parseMcpToolset('minimal')).toThrow(
       'Invalid MCP toolset: minimal. Expected coding, core, cursor-cloud-personal, cursor-cloud-local, cursor-cloud, cursor-cloud-git-beta, or full.',
@@ -230,7 +239,7 @@ describe('MCP toolsets', () => {
   it('gives Personal Cursor Cloud shared writes without graph, review, publishing, maintenance, or worksets', () => {
     for (const toolset of ['cursor-cloud-personal', 'cursor-cloud', 'cursor-cloud-git-beta'] as const) {
       expect(mcpToolCapabilities(parseMcpToolset(toolset)), toolset).toEqual({
-        codingOnly: false,
+        extendedTools: true,
         contextBrief: false,
         graphLocal: false,
         graphWorkset: false,
@@ -240,14 +249,13 @@ describe('MCP toolsets', () => {
         memoryRead: true,
         memoryReview: false,
         memoryWrite: true,
-        obsidian: false,
       });
     }
   });
 
   it('keeps the Cursor Cloud local toolset graph-only', () => {
     expect(mcpToolCapabilities(parseMcpToolset('cursor-cloud-local'))).toEqual({
-      codingOnly: false,
+      extendedTools: true,
       contextBrief: false,
       graphLocal: true,
       graphWorkset: false,
@@ -257,21 +265,17 @@ describe('MCP toolsets', () => {
       memoryRead: false,
       memoryReview: false,
       memoryWrite: false,
-      obsidian: false,
     });
   });
 
   it('gives local personal toolsets the lifecycle surface while retaining maintenance for full', () => {
-    expect(mcpToolCapabilities(parseMcpToolset('coding'))).toMatchObject({codingOnly: true, lifecycle: false});
     expect(mcpToolCapabilities(parseMcpToolset('core'))).toMatchObject({
       lifecycle: true,
       maintenance: false,
-      obsidian: false,
     });
     expect(mcpToolCapabilities(parseMcpToolset('full'))).toMatchObject({
       lifecycle: true,
       maintenance: true,
-      obsidian: true,
     });
   });
 

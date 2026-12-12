@@ -371,9 +371,9 @@ function registerTools(
   diagramResources?: CodeGraphDiagramResources,
 ): void {
   const capabilities = mcpToolCapabilities(toolset);
-  const coding = capabilities.codingOnly;
+  const extended = capabilities.extendedTools;
   if (capabilities.memoryRead) {
-    if (!coding) registerActivationProofTool(server, config);
+    registerActivationProofTool(server, config);
     registerSearchTool(
       server,
       config,
@@ -395,8 +395,8 @@ function registerTools(
 
   if (capabilities.graphLocal) {
     registerCodeGraphTool(server, config, {allowWorkset: capabilities.graphWorkset, diagramResources});
-    if (!coding) registerSemanticTool(server);
-    registerSemanticQueryTool(server, config, capabilities.memoryRead, coding);
+    if (extended) registerSemanticTool(server);
+    registerSemanticQueryTool(server, config, capabilities.memoryRead, !extended);
   }
   if (capabilities.contextBrief) registerContextBriefTool(server, config);
 
@@ -413,7 +413,7 @@ function registerTools(
     registerReadTool(server, config, 'read', 'Compatibility alias for read_context.');
   }
 
-  if (capabilities.memoryRead && !coding) {
+  if (capabilities.memoryRead && extended) {
     registerListTool(
       server,
       config,
@@ -428,9 +428,10 @@ function registerTools(
 
   if (capabilities.memoryWrite) {
     registerStoreTool(server, config, 'remember_context', 'Store memory.', memoryScope);
-    if (!coding) registerFinalizeCodeRefsTool(server, config);
+    if (extended) registerFinalizeCodeRefsTool(server, config);
   }
-  if (capabilities.obsidian) registerObsidianEvidenceTools(server, config);
+  // Obsidian tools are an explicit full-toolset opt-in.
+  if (toolset === 'full') registerObsidianEvidenceTools(server, config);
   if (toolset === 'core' || toolset === 'full') {
     registerReadSourceEvidenceTool(server, config);
     registerSourceEvidenceTools(server, config);
@@ -443,7 +444,7 @@ function registerTools(
 
   if (toolset === CURSOR_CLOUD_LOCAL_MCP_TOOLSET) registerCursorCloudLocalTools(server, config);
 
-  if (capabilities.memoryPublish && capabilities.obsidian)
+  if (toolset === 'full')
     server.registerTool(
       'obsidian_publish',
       {
@@ -517,7 +518,7 @@ function registerTools(
     registerCompactTool(server, config);
   }
 
-  if (!coding)
+  if (extended)
     server.registerTool(
       'threadnote_guide',
       {

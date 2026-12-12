@@ -44,7 +44,7 @@ effectIt.effect(
             }),
         },
       };
-      yield* f.run(runAgentCliAction(f.config, adapter, 'install', true, undefined, true));
+      yield* f.run(runAgentCliAction(f.config, adapter, 'install', true, {noDevSkills: true}));
       let status = yield* f.run(statusDevSkills(f.config, {agent: 'codex'}));
       expect(status.targets[0]).toMatchObject({
         enabled: false,
