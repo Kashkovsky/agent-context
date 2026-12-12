@@ -48,9 +48,11 @@ export function makeCodeGraphStoreStagingMethods(runtime: CodeGraphStoreRuntime)
         Effect.andThen(useReadOnlyDatabase(databasePath, selectSearchSymbols(snapshotId, query, limit, selection))),
         Effect.mapError(cause => storeError('search code graph symbols', cause)),
       ),
-    searchSymbolsMany: (databasePath, snapshotId, queries, limit) =>
+    searchSymbolsMany: (databasePath, snapshotId, queries, limit, documentationReserve) =>
       prepare(databasePath).pipe(
-        Effect.andThen(useReadOnlyDatabase(databasePath, selectSearchSymbolsMany(snapshotId, queries, limit))),
+        Effect.andThen(
+          useReadOnlyDatabase(databasePath, selectSearchSymbolsMany(snapshotId, queries, limit, documentationReserve)),
+        ),
         Effect.mapError(cause => storeError('search code graph symbols', cause)),
       ),
     searchSymbolsByPaths: (databasePath, snapshotId, sourcePaths, limitPerPath) =>
