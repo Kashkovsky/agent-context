@@ -12,6 +12,7 @@ import type {RuntimeConfig} from '@threadnote/workspace/config';
 import type {CliRuntimeRunner} from './cli.js';
 import {recordSetupCompletionValueEvent} from '../value_report/events.js';
 import {boolean, optionalChoice} from './cli/flags.js';
+import {verifyMcpLauncherForInstall} from '../mcp/install.js';
 
 export const agentsCommandMetadata = {
   productionLog: {
@@ -33,6 +34,9 @@ export const runAgentCliAction = Effect.fn('agents.cliAction')(function* (
   scope?: 'user' | 'project' | 'local',
   noDevSkills = false,
 ) {
+  // An applied install writes the stdio launcher command; refuse it when that launcher cannot start.
+  if (action === 'install' && apply && adapter.legacyClient !== undefined)
+    yield* verifyMcpLauncherForInstall(adapter.legacyClient, {apply});
   const result = yield* action === 'install'
     ? composeWorkflowSetup(
         config,

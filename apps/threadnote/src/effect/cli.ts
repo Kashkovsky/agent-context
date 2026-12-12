@@ -65,7 +65,7 @@ import {runRecallFeedback} from '../recall/feedback_commands.js';
 import {makeCloseoutCommand} from './closeout_cli.js';
 import {wakeContextMaintenance} from '../memory/context/maintenance.js';
 import {runProcedurePublish, runProcedureStatus, runProcedureVerify} from '../procedure/commands.js';
-import {runMcpInstall} from '../mcp/index.js';
+import {runVerifiedMcpInstall} from '../mcp/index.js';
 import {runObsidianInboxScan} from '@threadnote/integration-obsidian/inbox';
 import {runObsidianOpen} from '../integrations/obsidian/open.js';
 import {
@@ -1210,7 +1210,7 @@ const mcpInstall = Command.make(
     scope: defaultChoice('scope', ['user', 'local', 'project'], 'Claude MCP config scope', 'user'),
     toolset: optionalChoice('toolset', ['core', 'full'], 'Stdio adapter toolset'),
   },
-  ({agent, ...options}) => withRuntimeEffect(config => runMcpInstall(config, agent, options)),
+  ({agent, ...options}) => withRuntimeEffect(config => runVerifiedMcpInstall(config, agent, options)),
 ).pipe(Command.withDescription('Install the Threadnote MCP config, instructions, and skills for one supported agent'));
 
 const installHooks = hooksCli.makeInstallHooksCommand((agent, options) =>
