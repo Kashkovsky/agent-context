@@ -172,13 +172,25 @@ export const planMutation = Effect.fn('devSkills.planMutation')(function* (
       message:
         'A new missing-store install requires matching sole enrollment, no pending transactions and completely absent managed content.',
     });
+  // A receipt consumer for this exact home and target outlives a deleted home; the re-created home adopts it.
+  const orphaned =
+    context.homeContent === null &&
+    pending === null &&
+    context.runtimeIndex.enrollments[id] === undefined &&
+    receipt?.consumers[id] !== undefined;
   if (
-    (!missingStoreReinstall && enrolled !== Boolean(receipt?.consumers[id])) ||
+    (!missingStoreReinstall && !orphaned && enrolled !== Boolean(receipt?.consumers[id])) ||
     stableJson(context.homeIndex.targets[id]) !== stableJson(context.runtimeIndex.enrollments[id])
   )
     issues.push({
       code: 'incomplete',
-      message: 'Home enrollment and physical ownership disagree; preserve state and recover its original transaction.',
+      message:
+        `Home enrollment and physical ownership disagree for home ${context.home}. ` +
+        `Home index: ${homeIndexPath(path, context.home)}. Installation registry: ${runtimeIndexPath(path, context.root)}. ` +
+        `Receipt: ${receiptPath(path, target.skillRoot)}. Preserve this state. To recover, run ` +
+        `\`threadnote dev-skills status --agent ${target.surfaceId} --json\` from that home to find the interrupted ` +
+        'transaction. If the home is no longer in use, delete its directory and install again: the next install ' +
+        'drops registry entries of deleted homes.',
     });
   if (pending !== null)
     issues.push({

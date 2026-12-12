@@ -252,6 +252,28 @@ export const readHomeIndex = Effect.fn('devSkills.homeIndex')(function* (config:
   if (index && index.home !== home) return yield* fail('invalid-state', 'Pinned home identity differs.');
   return {content, index};
 });
+/**
+ * A registry entry is stale when its home directory was deleted, for example a temporary home, or when it belongs
+ * to the current home and that home has no home index. The next registry write drops stale entries, so a re-created
+ * home can install again. Another home that only lost its index stays pending for refresh. A home whose parent
+ * directory is also absent is kept, because an unmounted volume must not lose its enrollment.
+ */
+const liveEnrollments = Effect.fn('devSkills.liveEnrollments')(function* (
+  enrollments: Readonly<Record<string, Enrollment>>,
+  home: string,
+  homeContent: string | null,
+) {
+  const path = yield* Path.Path;
+  const live: Record<string, Enrollment> = {};
+  for (const [id, entry] of EffectRecord.toEntries(enrollments)) {
+    const stale =
+      entry.home === home
+        ? homeContent === null
+        : !(yield* statOptional(entry.home)) && Boolean(yield* statOptional(path.dirname(entry.home)));
+    if (!stale) live[id] = entry;
+  }
+  return live;
+});
 export const enrollmentContext = Effect.fn('devSkills.enrollmentContext')(function* (config: RuntimeConfig) {
   const path = yield* Path.Path;
   const system = yield* SystemInfo;
@@ -270,7 +292,7 @@ export const enrollmentContext = Effect.fn('devSkills.enrollmentContext')(functi
     homeContent: homeRead.content,
     runtimeContent,
     homeIndex: homeRead.index ?? {schemaVersion: 2 as const, home, installationRoot: root, targets: {}},
-    runtimeIndex: runtime,
+    runtimeIndex: {...runtime, enrollments: yield* liveEnrollments(runtime.enrollments, home, homeRead.content)},
   };
 });
 export const readReceipt = Effect.fn('devSkills.receipt')(function* (target: DevSkillsTarget) {

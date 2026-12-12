@@ -150,8 +150,17 @@ function assertTransition(journal: Journal, path: Path.Path) {
             : parseRuntimeIndex(JSON.parse(content)).enrollments;
       const oldEntries = entries(change.before);
       const newEntries = entries(change.after);
+      // The installation registry may drop entries of deleted homes; no transaction adds or rewrites one.
+      const kept = others(newEntries);
+      const foreign =
+        kind === 'runtime'
+          ? EffectArray.every(
+              EffectRecord.toEntries(kept),
+              ([key, entry]) => stableJson(oldEntries[key]) === stableJson(entry),
+            )
+          : stableJson(others(oldEntries)) === stableJson(kept);
       requireValue(
-        stableJson(others(oldEntries)) === stableJson(others(newEntries)) &&
+        foreign &&
           stableJson(newEntries[id]) ===
             stableJson({
               ...consumer,

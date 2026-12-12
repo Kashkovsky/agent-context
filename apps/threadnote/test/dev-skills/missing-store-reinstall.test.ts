@@ -375,6 +375,8 @@ describe('explicit manual missing-store reinstall', () => {
             enabled: false,
           };
           runtime.enrollments[consumerId(foreign)] = foreign;
+          // A live foreign home exists; a deleted one would be a stale registry entry.
+          yield* f.fs.makeDirectory(foreign.home);
         }
         yield* f.fs.writeFileString(homeFile, json(home));
         yield* f.fs.writeFileString(runtimeFile, json(runtime));

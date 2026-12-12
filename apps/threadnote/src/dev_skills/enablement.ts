@@ -73,7 +73,11 @@ function parse(value: unknown, home: string, root: string): EnablementJournal {
     stableJson(afterHome.targets[id]) === stableJson(desired) &&
       stableJson(afterRuntime.enrollments[id]) === stableJson(desired) &&
       stableJson(others(beforeHome?.targets ?? {})) === stableJson(others(afterHome.targets)) &&
-      stableJson(others(beforeRuntime?.enrollments ?? {})) === stableJson(others(afterRuntime.enrollments)),
+      // Like an install, opt-out may drop registry entries of deleted homes but never adds or rewrites one.
+      EffectArray.every(
+        EffectRecord.toEntries(others(afterRuntime.enrollments)),
+        ([key, entry]) => stableJson(beforeRuntime?.enrollments[key]) === stableJson(entry),
+      ),
     'Opt-out may only disable its exact consumer.',
   );
   return {
