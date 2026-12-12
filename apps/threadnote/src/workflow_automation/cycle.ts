@@ -1679,7 +1679,7 @@ const runNativeCycleRequest = <R>(
           const priorDelivery = proof.delivery;
           if (closeoutMerge && (!priorDelivery?.pr || stableJson(priorDelivery) !== stableJson(request.delivery)))
             return yield* fail('delivery-conflict', 'Closeout requires the exact canonical PR delivery receipt.');
-          // Later phases of the same PR can prove an earlier phase head that a rebase rewrote.
+          // Later phases of the same PR can carry an earlier phase head that a rebase rewrote.
           const laterPhases =
             closeoutMerge && priorDelivery?.pr
               ? nativeLaterPhaseWitnesses(runtime, selected.id, priorDelivery.pr.url)
@@ -1859,7 +1859,11 @@ const runNativeCycleRequest = <R>(
               EffectString.trim,
             );
             if (
-              !(yield* nativePhaseHeadReaches(repo, currentHead, branchHead, laterPhases)) ||
+              !(yield* nativePhaseHeadReaches(repo, currentHead, branchHead, {
+                phaseId: selected.id,
+                mergeCommit: verifiedMerge?.source.mergeCommit,
+                laterPhases,
+              })) ||
               !(yield* nativeCommitDescends(repo, branchHead, historicalMergedHead))
             )
               return yield* fail(
