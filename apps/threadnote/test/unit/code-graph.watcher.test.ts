@@ -1402,7 +1402,7 @@ describe('CodeGraphWatcher', () => {
     expect(running('scanning', {accepted: 8_136, completed: 7_624, excluded: 2_976, total: 19_418})).toMatchObject({
       progress: {accepted: 8_136, completed: 7_624, excluded: 2_976, phase: 'scanning', skipped: 0, total: 19_418},
     });
-    expect(running('registering', {})).not.toHaveProperty('progress');
+    expect(running('registering', {})).toMatchObject({progress: {phase: 'registering'}, state: 'indexing'});
   });
 
   it('restores persisted capacity evidence in a new watcher host', () => {

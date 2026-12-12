@@ -506,7 +506,7 @@ describe('registered analyze_code_graph snapshot resolution', () => {
 
   effectIt.effect('returns a cold ordinary inspection after one read without starting indexing', () => {
     const cold = codeGraphStatus({ready: false, stale: true});
-    const harness = analyzeHandlerHarness({attachResults: [], idleWatcher: true, refresh: true, statuses: [cold]});
+    const harness = analyzeHandlerHarness({attachResults: [], refresh: true, statuses: [cold]});
     const requests = [
       {operation: 'query' as const, query: 'value'},
       {nodeId: `cgs_${Effect2.pipe('a', EffectString.repeat(32))}`, operation: 'node' as const},
@@ -533,7 +533,7 @@ describe('registered analyze_code_graph snapshot resolution', () => {
       expect(harness.observation.isolatedInspectCalls).toBe(requests.length);
       expect(harness.observation.ensureOptions).toEqual([]);
       expect(harness.observation.refreshOptions).toEqual([]);
-      // Each cold read checks for a build that another process runs; none is active here.
+      // Each cold read checks for a running build; a deferred earlier build keeps the no-snapshot guidance.
       expect(harness.observation.watcherStatusCalls).toBe(requests.length);
       expect(harness.observation.lifecycleEvents).toEqual(
         EffectArray.flatMap(requests, () => ['isolated-read-start', 'isolated-read-complete']),
@@ -990,8 +990,6 @@ interface AnalyzeHandlerHarnessInput {
   readonly refresh: boolean;
   readonly refreshStatus?: CodeGraphRefreshStatus;
   readonly rejectTargetedWatcherStatus?: boolean;
-  /** No build is running or deferred for the checkout. */
-  readonly idleWatcher?: boolean;
   readonly statuses: readonly CodeGraphStatus[];
 }
 
@@ -1090,7 +1088,6 @@ function analyzeHandlerHarness(input: AnalyzeHandlerHarnessInput) {
         if (input.rejectTargetedWatcherStatus && target !== undefined) {
           throw new Error('Completed ready evidence must not wait for persisted watcher discovery.');
         }
-        if (input.idleWatcher) return Option.none();
         return Option.some(input.refreshStatus ?? deferredRefreshStatus());
       }),
     watch: () => Effect.die('Unexpected graph watch.'),
