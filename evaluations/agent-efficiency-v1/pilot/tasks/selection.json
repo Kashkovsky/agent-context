@@ -1,15 +1,46 @@
 {
   "schema": 1,
   "seed": "20992fa9e7547aaab21132da2fa57d9821ad0a88290d3fbf006190ac72fe512c",
-  "toolCommit": "4fd06d604953c31e1d43e77f5b686b61b2de4c1f",
-  "toolTreeDirty": false,
+  "toolCommit": "341f113b4e266c86524e7034527f58bd5645756e",
+  "toolTreeDirty": true,
   "tasks": [
     {
-      "taskId": "vscode#350545",
+      "taskId": "vscode#350666",
       "repository": "vscode",
       "category": "cross-file",
-      "rank": 1
+      "rank": 6
     }
   ],
-  "skipped": []
+  "skipped": [
+    {
+      "taskId": "vscode#350545",
+      "rule": "pilot-H3",
+      "reason": "the fail-to-pass test expects no default color; the issue asks for a fallback to textLink.foreground",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349891",
+      "rule": "pilot-H3",
+      "reason": "fail-to-pass tests call a new commit(uri, message, {all, signCommit}) method that the issue does not name",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349275",
+      "rule": "pilot-H3",
+      "reason": "fail-to-pass tests check new parser fields and PreferredAuthentications behavior that the issue does not ask for",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349302",
+      "rule": "pilot-H3",
+      "reason": "fail-to-pass tests check internal session plumbing that the issue does not describe",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#351264",
+      "rule": "pilot-H3",
+      "reason": "the runnable fail-to-pass test checks worktree ownership and concurrency, not the host label in the issue",
+      "replacement": false
+    }
+  ]
 }

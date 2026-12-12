@@ -108,6 +108,10 @@ removed. The verifier adds those tests again after the run.
   cannot read the merge commit. A test file that the reference pull request changes keeps its parent content; the
   verifier replaces it with the merge-commit content.
 - The repository setup commands (for example the package install) run in the checkout before the run.
+- Pilot change (iteration 2, not frozen): the prompt names the unit-test command, with the same text in both arms. It
+  names the command pattern (build, then run one test file), not a test file, so it does not point to the reference
+  tests. Reason: in pilot iteration 1 neither arm built or tested its change, so success depended on the first edit
+  only. The pilot prompt is in `pilot/study.json`.
 
 ## 5. Runs
 

@@ -12,7 +12,7 @@ an effect estimate: with one run per arm, the token difference is noise.
 | Threadnote | `v6.0.0-beta.1.local.g0a491f1006340352bfd7b4e5dbd13d4f5cf03f8d`, executable SHA-256 `6696391da252b1ec0bb93574b58c6e3bb8867a9c04b95eb1e7b475dda3dd130e`, pinned with launchers in the run home |
 | Budgets    | 150 turns, 5M tokens, 45 min per run; pilot spend cap 25M tokens                                                                                                                              |
 | Prompt     | The study prompt plus "and check your change as you would before you open a pull request" (pilot only, see H2)                                                                                |
-| Records    | `runs/`, `results/` (iteration 1b); `iterations/1a-invalid/` (iteration 1a, not valid, see H1)                                                                                                |
+| Records    | `iterations/1b/` (iteration 1b); `iterations/1a-invalid/` (iteration 1a, not valid, see H1)                                                                                                |
 
 Spend: 1a 330,524 tokens, 1b 401,883 tokens. Total 732,407 of the 25M cap.
 
@@ -39,8 +39,8 @@ Ranked by token or time cost to an agent or a user.
 
 ### P1. Threadnote adds a fixed cost to every turn and gave no value in this run
 
-- Evidence: fixed-cost turn +1,961 prompt tokens (`results/fixed-cost/vscode-350545.json`). Threadnote-arm init has
-  78 tools against 21 (54 `mcp__threadnote__*` tools) plus 8 Threadnote skills (`runs/.../threadnote/.../stream.jsonl`,
+- Evidence: fixed-cost turn +1,961 prompt tokens (`iterations/1b/results/fixed-cost/vscode-350545.json`). Threadnote-arm init has
+  78 tools against 21 (54 `mcp__threadnote__*` tools) plus 8 Threadnote skills (`iterations/1b/runs/.../threadnote/.../stream.jsonl`,
   init event). The agent made 0 Threadnote calls in 6 turns. Over 6 turns the overhead is about 11.8k
   prompt tokens, mostly cache reads.
 - Suspected cause: the `core` MCP toolset that `mcp-install claude` registers has 54 tools. Many are for workflows
@@ -141,3 +141,26 @@ Agree on H2 and H3 first. Then:
 1. Apply P1 (smaller default toolset) if accepted, and install that build.
 2. Rerun task `vscode#350545` with the new build and the agreed prompt.
 3. Add one new cross-file task that passes the H3 check.
+
+## Found while preparing iteration 2
+
+### P6. The installation-wide dev-skills registry blocks a reinstall into a home that was deleted
+
+- Evidence: `mcp-install claude --apply` into the run home (same path, new empty directory) failed with
+  "DevSkillsError: A new missing-store install requires matching sole enrollment, no pending transactions and
+  completely absent managed content. Home enrollment and physical ownership disagree". The same command into a new
+  path succeeded. `~/.local/share/threadnote/dev-skills-enrollment.json` has 31 enrollments, many of them for deleted
+  temporary homes, with `state: "enrolled"` for the deleted run home.
+- Suspected cause: the installation root keeps a registry of every home that `mcp-install` ran in. A deleted home
+  keeps an "enrolled" entry, and the next install at that path sees enrollment without content. The error does not
+  say which file holds the state or how to recover.
+- Proposed change: treat an enrollment whose home and managed content are both absent as stale, and remove it.
+  Name the registry file and a recovery command in the error. Prune entries for homes that no longer exist.
+- Harness workaround: the run home gets its own copy of the versioned installation (an APFS clone), so the registry
+  lives in the run home and the user's registry does not change.
+
+### Decisions for iteration 2
+
+- H3: `vscode#350545` is replaced by `vscode#350666` (see `../DEVIATIONS.md`).
+- H2: the prompt names the unit-test command pattern, with the same text in both arms (`PROTOCOL.md` 4.5 pilot change).
+- P1: on hold until the user decides. P4 and P5: routed by the coordinator.

@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "taskId": "vscode#349891",
+  "status": "rejected",
+  "rule": "pilot-H3",
+  "reason": "fail-to-pass tests call a new commit(uri, message, {all, signCommit}) method that the issue does not name",
+  "checkedBy": "manual reading of the issue and the reference test diff"
+}

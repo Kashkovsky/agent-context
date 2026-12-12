@@ -3,11 +3,10 @@
 // and for the Threadnote arm a home with a ready code graph and semantic setup, with its index cost (section 6.3).
 import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
-import {dirname, join} from 'node:path';
+import {basename, dirname, join} from 'node:path';
 import {
   agentEnvironment,
   clearSlot,
-  launcherDir,
   resolveThreadnoteEntry,
   slotPaths,
   writeLaunchers,
@@ -225,16 +224,22 @@ if (!values['skip-threadnote'] && qualified) {
   clearSlot(slot);
   await cloneTree(paths.base, slot.repo);
   mkdirSync(slot.home, {recursive: true});
-  // Pin the build: the home gets launchers for the resolved versioned executable, and every step uses them.
-  const entry = resolveThreadnoteEntry(threadnote);
-  writeLaunchers(slot.home, entry);
-  const pinned = join(launcherDir(slot.home), 'threadnote');
+  // Pin the build. The home gets its own copy of the versioned installation, as a user install has: the installation
+  // root keeps per-home state (dev-skills enrollment), and a shared root would collect stale entries for slot homes.
+  const hostEntry = resolveThreadnoteEntry(threadnote);
+  const versionDir = dirname(hostEntry);
+  const installedVersion = join(slot.home, '.local', 'share', 'threadnote', 'versions', basename(versionDir));
+  await cloneTree(versionDir, installedVersion);
+  const entry = join(installedVersion, basename(hostEntry));
+  // The steps call the pinned executable directly. The launchers go into the home after mcp-install: it refuses a home
+  // with Threadnote content that it did not install.
+  const pinned = entry;
   const entrySha256 = createHash('sha256').update(readFileSync(entry)).digest('hex');
   const env = agentEnvironment(study, repo, slot, workspace);
   const steps: {name: string; exitCode: number | null; wallMs: number; cpuMs: number | null}[] = [];
   const step = async (name: string, args: string[], cwd = slot.repo): Promise<CommandResult> => {
     console.error(`threadnote ${args.join(' ')}`);
-    const result = await run([pinned, ...args], {cwd, env});
+    const result = await run([pinned, ...args], {cwd, env: {...env, THREADNOTE_CALLER_CWD: cwd}});
     steps.push({name, exitCode: result.exitCode, wallMs: result.durationMs, cpuMs: result.cpuMs});
     if (result.exitCode !== 0) {
       fail(`threadnote ${args.join(' ')} failed: ${(result.stderr || result.stdout).slice(-4000)}`);
@@ -246,6 +251,7 @@ if (!values['skip-threadnote'] && qualified) {
   await step('model-install', ['models', 'install', model]);
   await step('model-select', ['models', 'select', model, 'embedding']);
   await step('mcp-install', ['mcp-install', 'claude', '--apply']);
+  writeLaunchers(slot.home, entry);
   // The MCP command that the agent will start must exist in the home (it is not checked by mcp-install).
   const claudeConfig = readJson<{mcpServers?: {threadnote?: {command?: string}}}>(join(slot.home, '.claude.json'));
   const mcpCommand = claudeConfig.mcpServers?.threadnote?.command;
@@ -257,7 +263,10 @@ if (!values['skip-threadnote'] && qualified) {
   const deadline = Date.now() + study.threadnote.readyTimeoutMinutes * 60_000;
   let status: {stale?: boolean; readySnapshot?: {state?: string}; semantic?: {state?: string}} = {};
   for (;;) {
-    const result = await run([pinned, 'graph', 'status', '--json', '--cwd', slot.repo], {cwd: slot.repo, env});
+    const result = await run([pinned, 'graph', 'status', '--json', '--cwd', slot.repo], {
+      cwd: slot.repo,
+      env: {...env, THREADNOTE_CALLER_CWD: slot.repo},
+    });
     status = JSON.parse(result.stdout || '{}') as typeof status;
     if (status.stale === false && status.readySnapshot?.state === 'ready' && status.semantic?.state === 'ready') break;
     if (Date.now() > deadline) fail(`the graph is not ready: ${result.stdout.slice(0, 2000)}`);

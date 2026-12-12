@@ -251,17 +251,27 @@ export async function invokeAgent(options: {
   });
   child.stderr!.on('data', (chunk: Buffer) => stderrFile.write(chunk));
   const closed = new Promise<void>(resolve => child.on('close', () => resolve()));
-  const {code, signal} = await new Promise<{code: number | null; signal: NodeJS.Signals | null}>(resolve =>
-    child.on('exit', (exitCode, exitSignal) => resolve({code: exitCode, signal: exitSignal})),
-  );
+  // A spawn failure (for example, no agent executable) emits 'error' and no 'exit'; it is an infrastructure failure.
+  let spawnError: Error | null = null;
+  const {code, signal} = await new Promise<{code: number | null; signal: NodeJS.Signals | null}>(resolve => {
+    child.on('exit', (exitCode, exitSignal) => resolve({code: exitCode, signal: exitSignal}));
+    child.on('error', error => {
+      spawnError = error;
+      resolve({code: null, signal: null});
+    });
+  });
   clearTimeout(timer);
+  if (spawnError !== null) {
+    stderrFile.write(`harness: cannot start the agent: ${String(spawnError)}\n`);
+    stopReason = 'infrastructure';
+  }
   // Ends helpers left in the group (for example an MCP server or a background shell) that keep the pipes open.
   try {
     process.kill(-child.pid!, 'SIGKILL');
   } catch {
     // The group already ended.
   }
-  await Promise.race([closed, Bun.sleep(10_000)]);
+  if (spawnError === null) await Promise.race([closed, Bun.sleep(10_000)]);
   if (pending !== '') {
     lineTimes.push(Math.round(performance.now() - started));
     parser.push(pending);
@@ -272,7 +282,8 @@ export async function invokeAgent(options: {
   const wallMs = Math.round(performance.now() - started);
   const summary = parser.summary();
   const infrastructureFailure =
-    stopReason === null && summary.assistantMessages === 0 && (code !== 0 || summary.result?.isError === true);
+    stopReason === 'infrastructure' ||
+    (stopReason === null && summary.assistantMessages === 0 && (code !== 0 || summary.result?.isError === true));
   let termination: Termination;
   if (stopReason !== null) termination = stopReason;
   else if (infrastructureFailure) termination = 'infrastructure';
