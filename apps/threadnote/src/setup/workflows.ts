@@ -95,17 +95,26 @@ export const maintainPersonalWorkflows = Effect.fn('setup.maintainPersonalWorkfl
  * Without an explicit workflow choice, setup creates no enrollment and keeps an existing one current under the held
  * lease. A host without workflow support reports that and continues; any other failure fails the command.
  */
+/** The host manages workflow skills in this scope. The scope check matters for `mcp-install --project` overrides. */
+const hostSupportsWorkflows = (selector: DevSkillsSelector) => {
+  const capability = findAgentSurface(selector.agent)?.devSkills;
+  return (
+    capability?.status === 'managed' && (selector.scope === undefined || capability.scopes.includes(selector.scope))
+  );
+};
+
 export const maintainUnrequestedWorkflows = Effect.fn('setup.maintainUnrequestedWorkflows')(function* (
   config: RuntimeConfig,
   selector: DevSkillsSelector,
   lease: DevSkillsMutationLease,
 ) {
-  const capability = findAgentSurface(selector.agent)?.devSkills;
-  if (capability?.status !== 'managed' || (selector.scope !== undefined && !capability.scopes.includes(selector.scope)))
+  if (!hostSupportsWorkflows(selector)) {
+    yield* Console.log('Development workflows: not supported for this host or scope.');
     return;
+  }
   const result = yield* maintainPersonalWorkflows(config, selector, lease);
   if (result.state === 'setup-needed') {
-    yield* Console.log(`Development workflows: not installed; ${DEV_SKILLS_OPT_IN_HINT}.`);
+    yield* Console.log(`Development workflows: not installed. ${DEV_SKILLS_OPT_IN_HINT}.`);
     return;
   }
   if (result.state === 'pending')
@@ -183,7 +192,7 @@ export function composeWorkflowSetup<A, E, R>(
 }
 
 export const DEV_SKILLS_OPT_IN_HINT =
-  'pass --dev-skills, or run `threadnote dev-skills install --agent <target>`, to install dev-spec, dev-plan, dev-cycle and watch-pr';
+  'To install dev-spec, dev-plan, dev-cycle and watch-pr, pass --dev-skills to `mcp-install` or `agents install` (it also selects the core toolset)';
 
 const composeUnrequestedWorkflowSetup = <A, E, R>(
   config: RuntimeConfig,
@@ -191,7 +200,7 @@ const composeUnrequestedWorkflowSetup = <A, E, R>(
   apply: boolean,
   core: (lease?: DevSkillsMutationLease) => Effect.Effect<A, E, R>,
 ) =>
-  apply
+  apply && hostSupportsWorkflows(selector)
     ? withDevSkillsMutationLease(config, lease =>
         Effect.gen(function* () {
           const result = yield* core(lease);
@@ -202,7 +211,9 @@ const composeUnrequestedWorkflowSetup = <A, E, R>(
     : Effect.gen(function* () {
         const result = yield* core();
         yield* Console.log(
-          `Development workflows: not requested; an existing enrollment is kept current; ${DEV_SKILLS_OPT_IN_HINT}.`,
+          hostSupportsWorkflows(selector)
+            ? `Development workflows: not requested; an existing enrollment is kept current. ${DEV_SKILLS_OPT_IN_HINT}.`
+            : 'Development workflows: not supported for this host or scope.',
         );
         return result;
       });
