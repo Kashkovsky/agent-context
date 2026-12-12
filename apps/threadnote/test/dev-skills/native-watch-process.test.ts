@@ -567,15 +567,19 @@ it(
   realCollectorTimeout,
 );
 
-it('keeps event delivery gated across real collector crash/restart and sends stop before exit', ({onTestFailed}) => {
-  const diagnostics: ScenarioDiagnostics = {stage: 'fixture-setup', startedAt: Date.now(), cliCount: 0};
-  onTestFailed(() => {
-    process.stderr.write(
-      'NATIVE_WATCH_SCENARIO_FAILURE ' + JSON.stringify(scenarioFailureSnapshot(diagnostics)) + '\n',
-    );
-  });
-  return realCollectorScenario(false, true, diagnostics);
-}, realCollectorTimeout);
+it(
+  'keeps event delivery gated across real collector crash/restart and sends stop before exit',
+  ({onTestFailed}) => {
+    const diagnostics: ScenarioDiagnostics = {stage: 'fixture-setup', startedAt: Date.now(), cliCount: 0};
+    onTestFailed(() => {
+      process.stderr.write(
+        'NATIVE_WATCH_SCENARIO_FAILURE ' + JSON.stringify(scenarioFailureSnapshot(diagnostics)) + '\n',
+      );
+    });
+    return realCollectorScenario(false, true, diagnostics);
+  },
+  realCollectorTimeout,
+);
 it(
   'sends terminal event notification before the real collector exits',
   () => realCollectorScenario(true, true),
