@@ -130,12 +130,12 @@ Ranked by token or time cost.
 `tools/probe-brief.ts` runs `threadnote context brief` in the run slot against the prepared home of a task, and
 writes `results/brief-probe/<task>-<build>.json`. The same probe runs again with the P10 build.
 
-| Task          | Task text                                       | Top cards (score)                                                                                      | Relevant? |
-| ------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------- |
-| vscode#349930 | issue title                                     | `McpServer._removePotentialSandboxBlocks` (0.13), `CopilotCanvasesWidget.updateExtensionState`, `LocalExtensionsProvider.updateExtensionState` | no        |
-| vscode#349930 | the agent's text in iteration 3                 | the same 4 cards as in the run (0.16–0.19)                                                             | no        |
-| vscode#348805 | issue title                                     | `applySendMessageTool` (`sessionServerTools.ts`, 0.235), then UI owner helpers                         | partly    |
-| vscode#348805 | text that names `startPrompt` and restoring     | `AgentService._startSessionPrompt` (`agentService.ts`, 0.23), `applySendMessageTool`                   | yes       |
+| Task          | Task text                                   | Top cards (score)                                                                                                                              | Relevant? |
+| ------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| vscode#349930 | issue title                                 | `McpServer._removePotentialSandboxBlocks` (0.13), `CopilotCanvasesWidget.updateExtensionState`, `LocalExtensionsProvider.updateExtensionState` | no        |
+| vscode#349930 | the agent's text in iteration 3             | the same 4 cards as in the run (0.16–0.19)                                                                                                     | no        |
+| vscode#348805 | issue title                                 | `applySendMessageTool` (`sessionServerTools.ts`, 0.235), then UI owner helpers                                                                 | partly    |
+| vscode#348805 | text that names `startPrompt` and restoring | `AgentService._startSessionPrompt` (`agentService.ts`, 0.23), `applySendMessageTool`                                                           | yes       |
 
 - The vscode#349930 probe gives the same cards as the run, so the probe is a valid offline check for P10.
 - The reference fix of vscode#348805 changes `agentService.ts`, `agentServiceFoundation.ts` and
