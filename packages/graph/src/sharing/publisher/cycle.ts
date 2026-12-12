@@ -49,7 +49,11 @@ import {
 import type {GraphShareCoordinatorStateV1} from '../control/protocol.js';
 import {parseSha256Digest, sha256Digest, type Sha256Digest} from '../digest.js';
 import {withPublisherCycleLock} from '../coordinator_lock.js';
-import {graphSharingFailure} from '../errors.js';
+import {
+  GRAPH_PUBLISHER_PREDECESSOR_CHANGED_MESSAGE,
+  GRAPH_PUBLISHER_READY_CHANGED_MESSAGE,
+  graphSharingFailure,
+} from '../errors.js';
 import {
   adoptPublishedFrontier,
   assembleGraphShareBatch,
@@ -495,7 +499,7 @@ const advanceGraphPublisherCandidate = Effect.fn('codeGraph.sharing.advancePubli
       );
     }
     if (ready.id !== indexed.snapshot.id) {
-      return yield* graphSharingFailure('The ready graph changed after source-verified assembly.');
+      return yield* graphSharingFailure(GRAPH_PUBLISHER_READY_CHANGED_MESSAGE);
     }
     const sourceUse = yield* verification.complete();
     if (selectedSigned.length > 0) {
@@ -716,7 +720,7 @@ const exportSignedGeneration = Effect.fn('codeGraph.sharing.exportSignedGenerati
           latestEnrollment.profile !== expected.enrollmentProfile ||
           enrolledProfileBodyDigest(latestEnrollment) !== current.profileDigest
         ) {
-          return yield* graphSharingFailure('Publication source, profile, or predecessor changed during verification.');
+          return yield* graphSharingFailure(GRAPH_PUBLISHER_PREDECESSOR_CHANGED_MESSAGE);
         }
         if (expected.signedAdmissions !== undefined) {
           const admissions = yield* readGraphWorkerAdmissionStore(

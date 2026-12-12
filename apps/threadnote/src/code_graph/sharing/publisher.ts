@@ -31,6 +31,7 @@ import {
   recordPublishedFrontier,
   runGraphShareControlServer,
   withCoordinatorStateLock,
+  withPublisherCycleLock,
 } from '@threadnote/graph/sharing/control/server';
 import {
   graphShareEnrollmentPath,
@@ -226,9 +227,15 @@ export const runGraphPublisherBootstrap = Effect.fn('codeGraph.sharing.publisher
   config: RuntimeConfig,
   options: GraphPublisherBootstrapOptions,
 ) {
-  const candidate = yield* bootstrapGraphPublisherCandidate(config, options);
-  const publication = yield* completeGraphPublisherRegistryPublication(config, options);
-  return {...candidate, publication};
+  // Bootstrap exports the ready graph like a cycle does, so it takes the same lock.
+  return yield* withPublisherCycleLock(
+    {threadnoteHome: config.agentContextHome},
+    Effect.gen(function* () {
+      const candidate = yield* bootstrapGraphPublisherCandidate(config, options);
+      const publication = yield* completeGraphPublisherRegistryPublication(config, options);
+      return {...candidate, publication};
+    }),
+  );
 });
 
 const bootstrapGraphPublisherCandidate = Effect.fn('codeGraph.sharing.bootstrapPublisherCandidate')(function* (
