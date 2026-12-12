@@ -100,3 +100,27 @@ Ranked by token or time cost.
 
 1. Product: P10 (brief ranking for precise task text) is now the main cost. P11 is cheap. P7 is still open.
 2. Rerun this task once with a build that has P10, before a new task.
+
+## After the decisions: a replacement candidate (no agent runs)
+
+- Screened with the H6 rule, in sampled order after vscode#349930: 350224, 348733, 349157, 349577, 349278, 351052,
+  348869, 349252, 350433, 348662, then 349781 to 348714. Rejected for several valid designs or outcomes (for example
+  350011: the issue accepts "continues or stops"), new names in the tests (349278 `selectDefaultPushRemote`, 348662
+  `cachedTokens`), browser-only tests, or a feature request in place of a defect.
+- vscode#348961 has the same issue as vscode#349930. It is the earlier PR that added the `extension-data` write grant,
+  and vscode#349930 is the follow-up that creates the folder. This explains H8: most of what the issue asks was fixed
+  before the parent commit of vscode#349930. vscode#348961 is not usable either: its test grants the shared root, and
+  the issue asks that an extension not reach other extensions' data.
+- Pre-qualified: **vscode#348805**, "send_message to a session evicted as idle fails with 'Unknown chat owner'
+  instead of restoring it". The issue's expected behavior is to restore the evicted session before the turn starts,
+  and the node tests check that. Fail-to-pass `agentService.test.ts` and `sessionServerTools.test.ts`, verifier 63 s.
+  Caveat: the issue also allows "say the target is evicted" if restoring is not possible.
+  It has no Threadnote home yet. It gets one seeded from vscode#349930 with the next build.
+
+### H11. The test command did not work at older commits (fixed)
+
+- Evidence: the first qualification of vscode#348805 failed in 0.4 s at the merge commit: "No test files found:
+  test/unit/node/index.ts". At that commit the runner is `test/unit/node/index.js`.
+- Fix: the verifier and the prompt use the repository's own script, `pnpm run test-node --run <file>`. It was checked
+  at both commits (vscode#348805: 145 passing; vscode#349930: 61 passing) and offline under sandbox-exec. The
+  vscode#349930 qualification ran with the direct command, which is the same as the script at that commit.
