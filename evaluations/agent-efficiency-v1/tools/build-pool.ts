@@ -58,12 +58,21 @@ const SEARCH = `query($q: String!, $after: String) {
 }`;
 
 async function gh(args: string[]): Promise<string> {
+  const out = await ghOrNull(args);
+  return out ?? fail(`gh ${args.join(' ')}: client error`);
+}
+
+/** Like gh, but null on a client error (for example HTTP 422 when GitHub cannot make a large diff). */
+async function ghOrNull(args: string[]): Promise<string | null> {
   for (let attempt = 1; ; attempt += 1) {
     const result = await run(['gh', ...args]);
     if (result.exitCode === 0) return result.stdout;
-    // Client errors are final; server errors, rate limits and cut responses are tried again.
-    const transient = !/HTTP (400|401|403|404|410|422)\b/.test(result.stderr);
-    if (!transient || attempt === 5) fail(`gh ${args.join(' ')}: ${result.stderr.trim()}`);
+    if (/HTTP (400|401|403|404|410|422)\b/.test(result.stderr)) {
+      console.error(`gh ${args.join(' ')}: ${result.stderr.trim()}`);
+      return null;
+    }
+    // Server errors, rate limits and cut responses are tried again.
+    if (attempt === 5) fail(`gh ${args.join(' ')}: ${result.stderr.trim()}`);
     await Bun.sleep(15_000 * attempt);
   }
 }
@@ -131,15 +140,18 @@ async function buildRepository(repo: RepositoryConfig) {
       reject('4.2.4', `${pr.changedFiles} changed files; GitHub lists at most ${MAX_FILES}`);
       continue;
     }
-    const prFiles = (
-      await gh([
-        'api',
-        '--paginate',
-        `repos/${repo.github}/pulls/${pr.number}/files?per_page=100`,
-        '--jq',
-        '.[] | {path: .filename, additions, deletions}',
-      ])
-    )
+    const fileLines = await ghOrNull([
+      'api',
+      '--paginate',
+      `repos/${repo.github}/pulls/${pr.number}/files?per_page=100`,
+      '--jq',
+      '.[] | {path: .filename, additions, deletions}',
+    ]);
+    if (fileLines === null) {
+      reject('4.2.4', 'GitHub cannot list the changed files');
+      continue;
+    }
+    const prFiles = fileLines
       .split('\n')
       .filter(Boolean)
       .map(line => JSON.parse(line) as {path: string; additions: number; deletions: number});
@@ -170,9 +182,20 @@ async function buildRepository(repo: RepositoryConfig) {
     }
     const link = [...pr.closingIssuesReferences.nodes].sort((a, b) => a.number - b.number)[0];
     const issueRepo = link.repository.nameWithOwner;
-    const issue = JSON.parse(
-      await gh(['issue', 'view', String(link.number), '--repo', issueRepo, '--json', 'number,url,title,body']),
-    ) as {number: number; url: string; title: string; body: string};
+    const issueJson = await ghOrNull([
+      'issue',
+      'view',
+      String(link.number),
+      '--repo',
+      issueRepo,
+      '--json',
+      'number,url,title,body',
+    ]);
+    if (issueJson === null) {
+      reject('4.2.1', 'the linked issue cannot be read');
+      continue;
+    }
+    const issue = JSON.parse(issueJson) as {number: number; url: string; title: string; body: string};
     const text = sanitizeIssueText(`${issue.title}\n\n${issue.body}`);
     if (sanitizeIssueText(issue.body).length < study.pool.minIssueTextCharacters) {
       reject('4.2.1', 'issue text is too short to describe the change');

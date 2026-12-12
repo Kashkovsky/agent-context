@@ -6,6 +6,7 @@ import {join, resolve} from 'node:path';
 import {
   agentArguments,
   agentEnvironment,
+  readCredentials,
   agentIdentity,
   fillSlot,
   slotPaths,
@@ -39,7 +40,9 @@ const USAGE = `Usage: bun tools/run.ts --task ID --arm bare|threadnote --repetit
   --workspace DIR    Work directory of prepare (default: work/ in the study directory)
   --runs DIR         Run records directory (default: runs/ in the study directory)
   --claude PATH      Claude Code executable (default: claude on PATH)
-  --model ID         Override the model of study.json (for smoke tests only)`;
+  --model ID         Override the model of study.json (for smoke tests only)
+  --token-budget N  A lower token budget than study.json (for a spend cap)
+  --credentials-file PATH  A file with ANTHROPIC_API_KEY=... or CLAUDE_CODE_OAUTH_TOKEN=... for the agent`;
 
 const {values, studyDir} = cli(
   {
@@ -50,6 +53,8 @@ const {values, studyDir} = cli(
     runs: {type: 'string'},
     claude: {type: 'string', default: 'claude'},
     model: {type: 'string'},
+    'credentials-file': {type: 'string'},
+    'token-budget': {type: 'string'},
   },
   USAGE,
 );
@@ -88,13 +93,15 @@ const prompt = taskPrompt(study, sanitizeIssueText(task.issue.title), sanitizeIs
 const agent = await agentIdentity(values.claude);
 const identity = await toolIdentity(studyDir);
 const slot = slotPaths(workspace);
+const credentials = readCredentials(values['credentials-file']);
+const tokenBudget = Math.min(study.budgets.tokens, Number(values['token-budget'] ?? study.budgets.tokens));
 
 for (let attempt = earlier.length + 1; attempt <= 2; attempt += 1) {
   const outDir = join(runDir, `attempt-${attempt}`);
   mkdirSync(outDir, {recursive: true});
   writeFileSync(join(outDir, 'input.md'), prompt);
   await fillSlot(slot, arm, {base: paths.base, threadnoteHome: paths.threadnoteHome});
-  const env = agentEnvironment(study, repo, slot, workspace);
+  const env = {...agentEnvironment(study, repo, slot, workspace), ...credentials};
   const args = agentArguments(study, slot, prompt, study.budgets.steps, model);
   console.error(`${task.id} ${arm} rep ${repetition} attempt ${attempt}: running`);
   let invocation: Invocation;
@@ -105,7 +112,7 @@ for (let attempt = earlier.length + 1; attempt <= 2; attempt += 1) {
       cwd: slot.repo,
       env,
       outDir,
-      tokenBudget: study.budgets.tokens,
+      tokenBudget,
       wallBudgetMs: study.budgets.wallTimeMinutes * 60_000,
     });
   } catch (error) {
@@ -143,7 +150,7 @@ for (let attempt = earlier.length + 1; attempt <= 2; attempt += 1) {
     model,
     agent,
     snapshotCommit: prepared.snapshotCommit,
-    budgets: study.budgets,
+    budgets: {...study.budgets, tokens: tokenBudget},
     startedAt: invocation.startedAt,
     endedAt: invocation.endedAt,
     wallMs: invocation.wallMs,

@@ -46,6 +46,23 @@ export function agentEnvironment(
   return env;
 }
 
+const CREDENTIAL_NAMES = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'];
+
+/**
+ * Reads provider credentials from a `NAME=value` file for the agent environment. Only the names above are read. The
+ * values go to the agent process only; no record contains them.
+ */
+export function readCredentials(path: string | undefined): Record<string, string> {
+  if (path === undefined) return {};
+  const credentials: Record<string, string> = {};
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    const match = line.trim().match(/^(?:export\s+)?([A-Z_]+)=(.*)$/);
+    if (match && CREDENTIAL_NAMES.includes(match[1])) credentials[match[1]] = match[2].replace(/^["']|["']$/g, '');
+  }
+  if (Object.keys(credentials).length === 0) fail(`no ${CREDENTIAL_NAMES.join(' or ')} line in the credentials file`);
+  return credentials;
+}
+
 /** Writes the per-run MCP configuration: empty for `bare`, the Threadnote entry that mcp-install wrote for `threadnote`. */
 export function writeMcpConfig(arm: Arm, slot: Slot): void {
   let servers: Record<string, unknown> = {};

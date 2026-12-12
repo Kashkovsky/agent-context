@@ -4,7 +4,15 @@
 // definitions and the instructions of the arm.
 import {existsSync} from 'node:fs';
 import {join, resolve} from 'node:path';
-import {agentArguments, agentEnvironment, agentIdentity, fillSlot, invokeAgent, slotPaths} from './lib/agent.ts';
+import {
+  agentArguments,
+  agentEnvironment,
+  agentIdentity,
+  readCredentials,
+  fillSlot,
+  invokeAgent,
+  slotPaths,
+} from './lib/agent.ts';
 import {
   cli,
   workspaceDir,
@@ -29,7 +37,8 @@ const USAGE = `Usage: bun tools/fixed-cost.ts --task ID [--arm bare|threadnote] 
   --workspace DIR    Work directory of prepare (default: work/ in the study directory)
   --out DIR          Output directory (default: results/fixed-cost in the study directory)
   --claude PATH      Claude Code executable (default: claude on PATH)
-  --model ID         Override the model of study.json (for smoke tests only)`;
+  --model ID         Override the model of study.json (for smoke tests only)
+  --credentials-file PATH  A file with ANTHROPIC_API_KEY=... or CLAUDE_CODE_OAUTH_TOKEN=... for the agent`;
 
 const {values, studyDir} = cli(
   {
@@ -40,6 +49,7 @@ const {values, studyDir} = cli(
     out: {type: 'string'},
     claude: {type: 'string', default: 'claude'},
     model: {type: 'string'},
+    'credentials-file': {type: 'string'},
   },
   USAGE,
 );
@@ -55,6 +65,7 @@ const paths = taskPaths(workspace, slug);
 if (!existsSync(paths.prepareRecord)) fail(`task ${task.id} is not prepared; run prepare first`);
 const outRoot = resolve(values.out ?? join(studyDir, 'results', 'fixed-cost'));
 const slot = slotPaths(workspace);
+const credentials = readCredentials(values['credentials-file']);
 const agent = await agentIdentity(values.claude);
 const identity = await toolIdentity(studyDir);
 
@@ -68,7 +79,7 @@ for (const arm of arms) {
       claude: values.claude,
       args: agentArguments(study, slot, study.agent.fixedCostPrompt, 1, model),
       cwd: slot.repo,
-      env: agentEnvironment(study, repo, slot, workspace),
+      env: {...agentEnvironment(study, repo, slot, workspace), ...credentials},
       outDir,
       tokenBudget: Number.POSITIVE_INFINITY,
       wallBudgetMs: 5 * 60_000,
