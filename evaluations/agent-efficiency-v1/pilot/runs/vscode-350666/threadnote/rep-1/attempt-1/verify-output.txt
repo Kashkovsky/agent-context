@@ -1,0 +1,83 @@
+### git apply
+
+### verify build: pnpm run transpile-client
+[clean] out
+[transpile] src → out
+[transpile] Found 12059 files
+[resources] Copying all non-TS files to out...
+[resources] Copied 2429 files
+[transpile] Done in 5781ms
+
+✓ Total: 5800ms
+$ node build/next/index.ts transpile
+
+### exit 0
+
+### fail-to-pass test: node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/workbench/contrib/themes/test/node/defaultThemeColors.test.ts
+
+
+  Default theme colors
+    ✔ Light Modern Quick Pick focus is distinct from idle and hovered rows with readable content
+    1) Dark 2026 remote indicator matches the theme accent with a darker hover and remains readable
+    ✔ Dark 2026 keywords and storage types are blue while illegal syntax stays red
+    ✔ Dark 2026 editor placeholders are readable and quieter than entered text
+    ✔ Dark 2026 defines a distinct confetti palette visible on workbench surfaces
+    ✔ Light 2026 remote indicator matches the theme accent with a darker hover and remains readable
+    ✔ Light 2026 keywords and storage types are blue while illegal syntax stays red
+    ✔ Light 2026 editor placeholders are readable and quieter than entered text
+    ✔ Light 2026 defines a distinct confetti palette visible on workbench surfaces
+    ✔ Light 2026 inline code and code links remain distinct and readable on Markdown surfaces
+    ✔ Light 2026 rulers have at least the contrast of Light Modern
+    ✔ Light 2026 connected tabs have a light strip, visible dividers, and readable labels
+    ✔ Light 2026 dividers follow a customized tab.border unless tab.divider is customized
+    ✔ minimap find markers stay visible and match the overview ruler in default themes
+    ✔ high-contrast minimap find markers use the editor match border
+    ✔ minimap find markers follow customized overview colours and preserve explicit minimap colours
+    ✔ Quiet Light banner text, links and icon remain readable
+    ✔ Dark 2026 error status hover stays red, distinguishable and readable
+
+  Errors
+    ✔ should not have unexpected errors in tests
+
+
+  18 passing (43ms)
+  1 failing
+
+  1) Default theme colors
+       Dark 2026 remote indicator matches the theme accent with a darker hover and remains readable:
+
+      AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
++ actual - expected
+
+  {
++   darkerHover: false,
++   hoverPreservesAccent: false,
++   matchesBadge: false,
+-   darkerHover: true,
+-   hoverPreservesAccent: true,
+-   matchesBadge: true,
+    readable: true,
++   readableHover: false
+-   readableHover: true
+  }
+
+      + expected - actual
+
+       {
+      -  "darkerHover": false
+      -  "hoverPreservesAccent": false
+      -  "matchesBadge": false
+      +  "darkerHover": true
+      +  "hoverPreservesAccent": true
+      +  "matchesBadge": true
+         "readable": true
+      -  "readableHover": false
+      +  "readableHover": true
+       }
+      
+      at Context.<anonymous> (file://<workspace>/verify/vscode-350666/out/vs/workbench/contrib/themes/test/node/defaultThemeColors.test.js:57:14)
+
+
+
+
+### exit 1
