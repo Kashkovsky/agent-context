@@ -679,6 +679,17 @@ describe('registered analyze_code_graph snapshot resolution', () => {
         type: 'code-graph-index-state',
       });
       expect(JSON.stringify(result.content)).toContain('impact needs a current graph');
+      // A symbol names the same impact target; it does not start a diff impact against a base commit.
+      const bySymbol = yield* harness.invokeInspect({
+        callerCwd: stale.identity.repoRoot,
+        operation: 'impact',
+        responseFormat: 'dual',
+        symbol: 'value',
+      });
+      expect(bySymbol.structuredContent, JSON.stringify(bySymbol)).toMatchObject({
+        operation: 'impact',
+        state: 'indexing',
+      });
     }).pipe(provideTestLayer(harness.layer));
   });
 

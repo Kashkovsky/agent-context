@@ -1025,6 +1025,16 @@ export const repositoryChangesSince = Effect.fn('codeGraph.repositoryChangesSinc
       maxOutputBytes: 1_024,
       timeoutMs: 30_000,
     },
+  ).pipe(
+    Effect.catchTag('CommandFailed', () =>
+      Effect.fail(
+        CodeGraphRepositoryError.make({
+          message:
+            `Impact base ${base} does not name a commit in this checkout (for example a shallow clone or the first commit). ` +
+            'Name a symbol or path to measure its impact, or give a base commit that exists.',
+        }),
+      ),
+    ),
   );
   const objectId = Effect2.pipe(verified.stdout, EffectString.trim);
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(objectId)) {
