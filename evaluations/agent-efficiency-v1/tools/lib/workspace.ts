@@ -59,12 +59,21 @@ export async function ensureMirror(
 
 /** Writes the tree of a commit into an empty directory, without git history. */
 export async function exportTree(mirror: string, commit: string, target: string): Promise<void> {
+  // The blob-less mirror fetches missing blobs lazily, and a whole-tree batch is too large for GitHub (HTTP 400).
+  // Trees come from a sibling store with full blobs, filled by one shallow fetch per commit.
+  const store = mirror.replace(/\.git$/, '-trees.git');
+  if (!existsSync(store)) await must(['git', 'init', '--quiet', '--bare', store]);
+  const present = await run(['git', '-C', store, 'cat-file', '-e', `${commit}^{commit}`]);
+  if (present.exitCode !== 0) {
+    const url = await must(['git', '-C', mirror, 'config', 'remote.origin.url']);
+    await must(['git', '-C', store, 'fetch', '--quiet', '--depth=1', url, commit], {timeoutMs: 60 * 60_000});
+  }
   mkdirSync(target, {recursive: true});
   const result = await run([
-    'sh',
+    'bash',
     '-c',
-    'git -C "$0" archive --format=tar "$1" | tar -x -C "$2"',
-    mirror,
+    'set -o pipefail; git -C "$0" archive --format=tar "$1" | tar -x -C "$2"',
+    store,
     commit,
     target,
   ]);

@@ -84,3 +84,11 @@ console.log(`\nprovider tokens spent: ${await spent()} of cap ${cap}`);
 if (stopped.length > 0) console.log(`not run because of the spend cap:\n  ${stopped.join('\n  ')}`);
 for (const path of filesNamed(join(pilotDir, 'runs'), 'run.json')) tool('verify', ['--run', resolve(path, '..')]);
 tool('report', ['--resamples', '10000']);
+const attempts = filesNamed(join(pilotDir, 'runs'), 'run.json').map(path => resolve(path, '..'));
+tool('analyze', [
+  ...attempts.flatMap(dir => ['--run', dir]),
+  '--task',
+  values.task,
+  '--out',
+  join(pilotDir, 'results', 'analysis.md'),
+]);

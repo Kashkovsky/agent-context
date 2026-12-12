@@ -6,6 +6,7 @@ import {join, resolve} from 'node:path';
 import {
   agentArguments,
   agentEnvironment,
+  credentialKind,
   readCredentials,
   captureSlotRecords,
   redactDirectory,
@@ -39,7 +40,7 @@ import {sanitizeIssueText} from './lib/tasks.ts';
 import {taskPaths} from './lib/workspace.ts';
 
 const USAGE = `Usage: bun tools/run.ts --task ID --arm bare|threadnote --repetition N [options]
-  --workspace DIR    Work directory of prepare (default: work/ in the study directory)
+  --workspace DIR    Work directory of prepare (default: see workspaceDir in lib/common.ts)
   --runs DIR         Run records directory (default: runs/ in the study directory)
   --claude PATH      Claude Code executable (default: claude on PATH)
   --model ID         Override the model of study.json (for smoke tests only)
@@ -132,6 +133,17 @@ for (let attempt = earlier.length + 1; attempt <= 2; attempt += 1) {
     };
     writeFileSync(join(outDir, 'harness-error.txt'), String(error instanceof Error ? error.stack : error));
   }
+  // The arm is what the agent saw at start: the threadnote arm needs a connected Threadnote server and the bare arm
+  // none. Otherwise the run did not test its arm and counts as an infrastructure failure (protocol section 5).
+  const servers = invocation.summary.mcpServers;
+  const armMismatch =
+    arm === 'threadnote'
+      ? !servers.some(s => s.name === 'threadnote' && s.status === 'connected')
+      : servers.length > 0;
+  if (armMismatch && invocation.termination !== 'infrastructure') {
+    writeFileSync(join(outDir, 'harness-error.txt'), `MCP servers at start do not match the arm: ${JSON.stringify(servers)}\n`);
+    invocation = {...invocation, termination: 'infrastructure', infrastructureFailure: true};
+  }
   const strayProcesses = await killProcessesMentioning(slot.root);
   captureSlotRecords(slot, outDir);
 
@@ -152,6 +164,7 @@ for (let attempt = earlier.length + 1; attempt <= 2; attempt += 1) {
     attempt,
     model,
     agent,
+    credential: credentialKind(credentials),
     snapshotCommit: prepared.snapshotCommit,
     budgets: {...study.budgets, tokens: tokenBudget},
     startedAt: invocation.startedAt,
@@ -168,7 +181,7 @@ for (let attempt = earlier.length + 1; attempt <= 2; attempt += 1) {
     toolCommit: identity.commit,
     toolTreeDirty: identity.dirty,
   });
-  redactDirectory(outDir, slot);
+  redactDirectory(outDir, slot, credentials);
   console.log(
     `${task.id} ${arm} rep ${repetition} attempt ${attempt}: ${invocation.termination}, ` +
       `${invocation.summary.turns} turns, ${Math.round(invocation.wallMs / 1000)} s`,

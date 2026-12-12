@@ -20,13 +20,18 @@ The protocol is a **draft**. No task is sampled and no run has started. The fiel
 | `tasks/`          | Pool, sampled order, qualification records, selection and run schedule.          |
 | `runs/`           | One directory for each run attempt: input, stream, diff, run and verify records. |
 | `results/`        | Index cost, fixed cost and the report.                                           |
-| `work/` (ignored) | Clones, checkouts and Threadnote homes. Not published.                           |
 
 ## Requirements
 
 - Bun 1.4 or later, git, and `gh` signed in to GitHub (read-only use, for `build-pool` only).
 - The Claude Code CLI and the Threadnote release pinned in `study.json`, on `PATH`.
-- A provider API key for the pinned model in `ANTHROPIC_API_KEY` (for `run` and `fixed-cost` only).
+- A credentials file for `run` and `fixed-cost` (`--credentials-file`): one `ANTHROPIC_API_KEY=...` or
+  `CLAUDE_CODE_OAUTH_TOKEN=...` line, mode 600, outside the repository. Records name only the kind of credential.
+- A work directory for clones, checkouts and Threadnote homes, outside any repository or package (the tools refuse
+  one below `.git`, `package.json`, `AGENTS.md` and similar). The default is
+  `~/.cache/threadnote-agent-efficiency/<study directory name>`. Set `AGENT_EFFICIENCY_WORKSPACE` to put it on another
+  disk; vscode needs about 30 GiB. The volume must enforce file ownership (on macOS, "Ignore ownership on this volume"
+  off): Threadnote refuses semantic setup in a data home that other accounts could read, and prepare then fails.
 - The toolchain of `microsoft/vscode`: Node.js and pnpm.
 - macOS (`sandbox-exec`) or Linux (`unshare`) for the offline verifier. On other systems pass `--isolation none` and
   report it.

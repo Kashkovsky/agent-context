@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync} from 'node:fs';
-import {cpus, release, totalmem} from 'node:os';
-import {dirname, join, resolve} from 'node:path';
+import {cpus, homedir, release, totalmem} from 'node:os';
+import {basename, dirname, join, resolve} from 'node:path';
 import {parseArgs, type ParseArgsConfig} from 'node:util';
 
 export type Arm = 'bare' | 'threadnote';
@@ -124,10 +124,25 @@ export function cli<T extends Record<string, OptionSpec>>(options: T, usage: str
  * The work directory as a real path. Threadnote refuses to install into a home whose path crosses a symbolic link
  * (for example /var on macOS), so every derived path must be real.
  */
+/** Files that tools walk up to find. A workspace below one of them leaks host configuration into the task. */
+const HOST_MARKERS = ['.git', 'package.json', 'node_modules', 'AGENTS.md', 'CLAUDE.md', 'pnpm-workspace.yaml', 'tsconfig.json'];
+
+/**
+ * The work directory: `--workspace`, else `$AGENT_EFFICIENCY_WORKSPACE/<study>`, else
+ * `~/.cache/threadnote-agent-efficiency/<study>`. It must not be inside a repository or package: corepack, Node module
+ * resolution, and the agent's CLAUDE.md lookup all walk up from the task checkout.
+ */
 export function workspaceDir(requested: string | undefined, studyDir: string): string {
-  const path = resolve(requested ?? join(studyDir, 'work'));
+  const root = process.env.AGENT_EFFICIENCY_WORKSPACE ?? join(homedir(), '.cache', 'threadnote-agent-efficiency');
+  const path = resolve(requested ?? join(root, basename(resolve(studyDir))));
   mkdirSync(path, {recursive: true});
-  return realpathSync(path);
+  const real = realpathSync(path);
+  for (let dir = dirname(real); ; dir = dirname(dir)) {
+    const marker = HOST_MARKERS.find(name => existsSync(join(dir, name)));
+    if (marker !== undefined) fail(`workspace ${real} is below ${join(dir, marker)}; choose a directory outside any repository`);
+    if (dirname(dir) === dir) break;
+  }
+  return real;
 }
 
 export function fail(message: string): never {

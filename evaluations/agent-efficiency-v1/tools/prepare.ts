@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 // Prepares one task: the agent checkout (protocol section 4.5), the qualification run of pool rules 4.2.2 and 4.2.3,
 // and for the Threadnote arm a home with a ready code graph and semantic setup, with its index cost (section 6.3).
-import {existsSync, mkdirSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
-import {agentEnvironment, clearSlot, slotPaths} from './lib/agent.ts';
+import {agentEnvironment, clearSlot, launcherDir, resolveThreadnoteEntry, slotPaths, writeLaunchers} from './lib/agent.ts';
 import {
   cli,
   workspaceDir,
@@ -15,6 +16,7 @@ import {
   machine,
   must,
   poolTask,
+  readJson,
   repository,
   run,
   shell,
@@ -44,7 +46,7 @@ import {
 
 const USAGE = `Usage: bun tools/prepare.ts --task ID [options]
   --task ID            Pool task, for example vscode#330360
-  --workspace DIR      Work directory for clones and checkouts (default: work/ in the study directory)
+  --workspace DIR      Work directory for clones and checkouts (default: see workspaceDir in lib/common.ts)
   --skip-setup         Do not run the repository setup commands in the checkout
   --skip-qualify       Do not run the qualification tests
   --skip-threadnote    Do not prepare the Threadnote home
@@ -115,7 +117,7 @@ async function setup(
     console.error(`${label}: ${command}`);
     const result = await shell(command, {cwd: dir});
     records.push({command, exitCode: result.exitCode, durationMs: result.durationMs});
-    if (result.exitCode !== 0) fail(`${label} setup failed: ${command}\n${result.stderr.slice(-4000)}`);
+    if (result.exitCode !== 0) fail(`${label} setup failed: ${command}\n${result.stdout.slice(-3000)}\n${result.stderr.slice(-3000)}`);
   }
   return records;
 }
@@ -215,13 +217,18 @@ if (!values['skip-threadnote'] && qualified) {
   clearSlot(slot);
   await cloneTree(paths.base, slot.repo);
   mkdirSync(slot.home, {recursive: true});
+  // Pin the build: the home gets launchers for the resolved versioned executable, and every step uses them.
+  const entry = resolveThreadnoteEntry(threadnote);
+  writeLaunchers(slot.home, entry);
+  const pinned = join(launcherDir(slot.home), 'threadnote');
+  const entrySha256 = createHash('sha256').update(readFileSync(entry)).digest('hex');
   const env = agentEnvironment(study, repo, slot, workspace);
   const steps: {name: string; exitCode: number | null; wallMs: number; cpuMs: number | null}[] = [];
   const step = async (name: string, args: string[], cwd = slot.repo): Promise<CommandResult> => {
     console.error(`threadnote ${args.join(' ')}`);
-    const result = await run([threadnote, ...args], {cwd, env});
+    const result = await run([pinned, ...args], {cwd, env});
     steps.push({name, exitCode: result.exitCode, wallMs: result.durationMs, cpuMs: result.cpuMs});
-    if (result.exitCode !== 0 && name !== 'semantic-setup') {
+    if (result.exitCode !== 0) {
       fail(`threadnote ${args.join(' ')} failed: ${(result.stderr || result.stdout).slice(-4000)}`);
     }
     return result;
@@ -231,13 +238,17 @@ if (!values['skip-threadnote'] && qualified) {
   await step('model-install', ['models', 'install', model]);
   await step('model-select', ['models', 'select', model, 'embedding']);
   await step('mcp-install', ['mcp-install', 'claude', '--apply']);
+  // The MCP command that the agent will start must exist in the home (it is not checked by mcp-install).
+  const claudeConfig = readJson<{mcpServers?: {threadnote?: {command?: string}}}>(join(slot.home, '.claude.json'));
+  const mcpCommand = claudeConfig.mcpServers?.threadnote?.command;
+  if (mcpCommand === undefined || !existsSync(mcpCommand)) fail(`mcp-install wrote a missing MCP command: ${mcpCommand}`);
   const index = await step('graph-index', ['graph', 'index', '--json', '--cwd', slot.repo]);
-  const semantic = await step('semantic-setup', ['semantic', 'setup', '--yes']);
+  await step('semantic-setup', ['semantic', 'setup', '--yes']);
   const readyStarted = performance.now();
   const deadline = Date.now() + study.threadnote.readyTimeoutMinutes * 60_000;
   let status: {stale?: boolean; readySnapshot?: {state?: string}; semantic?: {state?: string}} = {};
   for (;;) {
-    const result = await run([threadnote, 'graph', 'status', '--json', '--cwd', slot.repo], {cwd: slot.repo, env});
+    const result = await run([pinned, 'graph', 'status', '--json', '--cwd', slot.repo], {cwd: slot.repo, env});
     status = JSON.parse(result.stdout || '{}') as typeof status;
     if (status.stale === false && status.readySnapshot?.state === 'ready' && status.semantic?.state === 'ready') break;
     if (Date.now() > deadline) fail(`the graph is not ready: ${result.stdout.slice(0, 2000)}`);
@@ -250,8 +261,9 @@ if (!values['skip-threadnote'] && qualified) {
   const indexStep = steps.find(s => s.name === 'graph-index')!;
   threadnoteRecord = {
     version,
+    executableSha256: entrySha256,
     embeddingModel: model,
-    semanticSetup: semantic.exitCode === 0 ? 'configured' : 'not available',
+    semanticSetup: 'configured',
     graphIndexSummary: (() => {
       try {
         const parsed = JSON.parse(index.stdout) as {

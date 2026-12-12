@@ -8,6 +8,7 @@ import {
   agentArguments,
   agentEnvironment,
   agentIdentity,
+  credentialKind,
   readCredentials,
   captureSlotRecords,
   redactDirectory,
@@ -36,7 +37,7 @@ const USAGE = `Usage: bun tools/fixed-cost.ts --task ID [--arm bare|threadnote] 
   --task ID          A prepared task; its checkout is the working directory
   --arm ARM          One arm (default: both)
   --repeat N         Measurements for each arm (default 3)
-  --workspace DIR    Work directory of prepare (default: work/ in the study directory)
+  --workspace DIR    Work directory of prepare (default: see workspaceDir in lib/common.ts)
   --out DIR          Output directory (default: results/fixed-cost in the study directory)
   --claude PATH      Claude Code executable (default: claude on PATH)
   --model ID         Override the model of study.json (for smoke tests only)
@@ -88,7 +89,7 @@ for (const arm of arms) {
     });
     await killProcessesMentioning(slot.root);
     captureSlotRecords(slot, outDir);
-    redactDirectory(outDir, slot);
+    redactDirectory(outDir, slot, credentials);
     const first = invocation.summary.toolUses.length;
     const usage = invocation.summary.usage;
     // Prompt tokens of the turn: fresh input plus cache writes and reads. Output is reported apart.
@@ -115,6 +116,7 @@ writeJson(join(outRoot, `${slug}.json`), {
   taskId: task.id,
   model,
   agent,
+  credential: credentialKind(credentials),
   prompt: study.agent.fixedCostPrompt,
   arms: summary,
   measuredAt: new Date().toISOString(),

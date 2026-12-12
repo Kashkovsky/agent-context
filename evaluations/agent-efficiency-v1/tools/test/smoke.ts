@@ -211,6 +211,8 @@ check(verified('fixture-1/bare/rep-1/attempt-1').verified, 'bare rep 1 is verifi
 check(verified('fixture-1/bare/rep-2/attempt-1').reason === 'empty diff', 'bare rep 2 has an empty diff');
 if (withThreadnote) {
   check(verified('fixture-1/threadnote/rep-1/attempt-1').verified, 'Threadnote rep 1 is verified');
+  const first = readJson<{termination: string}>(join(runsDir, 'fixture-1/threadnote/rep-1/attempt-1/run.json'));
+  check(first.termination === 'completed', 'Threadnote rep 1 starts with a connected Threadnote server');
   const second = readJson<{infrastructureFailure: boolean; termination: string}>(
     join(runsDir, 'fixture-1/threadnote/rep-2/attempt-2/run.json'),
   );

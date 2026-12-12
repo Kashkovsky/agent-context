@@ -29,7 +29,7 @@ import {
 
 const USAGE = `Usage: bun tools/verify.ts --run DIR [options]
   --run DIR          A run attempt directory (runs/<task>/<arm>/rep-<n>/attempt-<k>)
-  --workspace DIR    Work directory of prepare (default: work/ in the study directory)
+  --workspace DIR    Work directory of prepare (default: see workspaceDir in lib/common.ts)
   --isolation MODE   auto, sandbox-exec, unshare or none (default auto)
   --force            Verify again when verify.json exists`;
 

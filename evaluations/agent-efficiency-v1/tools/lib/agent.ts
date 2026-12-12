@@ -1,6 +1,7 @@
 // The isolated agent environment and one headless Claude Code invocation with the study budgets.
 import {spawn} from 'node:child_process';
 import {
+  chmodSync,
   copyFileSync,
   createWriteStream,
   existsSync,
@@ -54,7 +55,44 @@ export function agentEnvironment(
   for (const [name, value] of Object.entries(repo.agentEnvironment)) env[name] = fill(value, {workspace});
   env.HOME = slot.home;
   env.THREADNOTE_HOME = join(slot.home, '.threadnote');
+  // The host Threadnote launchers are not on the agent PATH; the Threadnote home brings its own pinned launchers.
+  const hostPath = (env.PATH ?? '').split(':').filter(dir => dir !== '' && !existsSync(join(dir, 'threadnote')));
+  env.PATH = [launcherDir(slot.home), ...hostPath].join(':');
   return env;
+}
+
+export function launcherDir(home: string): string {
+  return join(home, '.local', 'bin');
+}
+
+/**
+ * Resolves the Threadnote executable to pin: a product launcher script is followed to its versioned entry, so a later
+ * global install does not change the build in the middle of a study.
+ */
+export function resolveThreadnoteEntry(command: string): string {
+  const found = command.includes('/') ? command : (Bun.which(command) ?? fail(`${command} is not on PATH`));
+  const path = realpathSync(found);
+  const head = readFileSync(path).subarray(0, 4096).toString('utf8');
+  const entry = head.startsWith('#!') ? head.match(/^THREADNOTE_ENTRY=(.+)$/m)?.[1]?.trim() : path;
+  if (entry === undefined || !existsSync(entry)) fail(`cannot resolve the Threadnote executable from ${path}`);
+  return realpathSync(entry);
+}
+
+/** Writes `threadnote` and `threadnote-mcp-server` launchers for a pinned entry, in the product's launcher form. */
+export function writeLaunchers(home: string, entry: string): void {
+  const dir = launcherDir(home);
+  mkdirSync(dir, {recursive: true});
+  for (const [name, subcommand] of [
+    ['threadnote', ''],
+    ['threadnote-mcp-server', ' mcp-broker'],
+  ]) {
+    const path = join(dir, name);
+    writeFileSync(
+      path,
+      `#!/usr/bin/env sh\nset -eu\nTHREADNOTE_CALLER_CWD="$PWD"\nexport THREADNOTE_CALLER_CWD\nexec "${entry}"${subcommand} "$@"\n`,
+    );
+    chmodSync(path, 0o755);
+  }
 }
 
 const CREDENTIAL_NAMES = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'];
@@ -72,6 +110,13 @@ export function readCredentials(path: string | undefined): Record<string, string
   }
   if (Object.keys(credentials).length === 0) fail(`no ${CREDENTIAL_NAMES.join(' or ')} line in the credentials file`);
   return credentials;
+}
+
+/** Names the credential kind for records (protocol: the record names the kind, never the file or the value). */
+export function credentialKind(credentials: Record<string, string>): string {
+  if ('CLAUDE_CODE_OAUTH_TOKEN' in credentials) return 'oauth-token-file';
+  if ('ANTHROPIC_API_KEY' in credentials) return 'api-key-file';
+  return 'none';
 }
 
 /** Writes the per-run MCP configuration: empty for `bare`, the Threadnote entry that mcp-install wrote for `threadnote`. */
@@ -255,9 +300,11 @@ export async function agentIdentity(claude: string): Promise<{version: string | 
  * Replaces machine-local values in a run record directory: the slot path, the home directory and the user name.
  * Run records are published, so they must not carry local paths.
  */
-export function redactDirectory(dir: string, slot: Slot): void {
+export function redactDirectory(dir: string, slot: Slot, credentials: Record<string, string> = {}): void {
   const user = userInfo().username;
   const replacements: [string, string][] = [
+    // A credential value must never reach a record; replace it first in case the agent printed its environment.
+    ...Object.values(credentials).map((value): [string, string] => [value, '<credential>']),
     [slot.root, '<slot>'],
     [realpathSync(slot.root), '<slot>'],
     [homedir(), '<home>'],

@@ -69,7 +69,17 @@ if (mode === 'fix' && process.env.FAKE_CLAUDE_PATCH) {
   }
 }
 const stream = process.env.FAKE_CLAUDE_STREAM ?? join(import.meta.dir, '..', 'fixtures', 'stream-sample.jsonl');
-const text = readFileSync(stream, 'utf8');
+// The init event reports the servers of --mcp-config, as Claude Code does: "failed" when the command does not exist.
+const servers = Object.entries(
+  (existsSync(mcpConfigPath) ? JSON.parse(readFileSync(mcpConfigPath, 'utf8')) : {mcpServers: {}}).mcpServers as Record<
+    string,
+    {command: string}
+  >,
+).map(([name, server]) => ({name, status: existsSync(server.command) ? 'connected' : 'failed'}));
+const text = readFileSync(stream, 'utf8')
+  .split('\n')
+  .map(line => (line.includes('"subtype":"init"') ? JSON.stringify({...JSON.parse(line), mcp_servers: servers}) : line))
+  .join('\n');
 if (mode === 'hang') {
   process.stdout.write(text.split('\n').filter(line => !line.includes('"type":"result"')).join('\n') + '\n');
   await Bun.sleep(600_000);
