@@ -1018,13 +1018,12 @@ export const repositoryChangesSince = Effect.fn('codeGraph.repositoryChangesSinc
   cwd: string,
   base: string,
 ) {
+  const system = yield* SystemInfo;
   const verified = yield* runCommandEffect(
     'git',
     ['-C', cwd, 'rev-parse', '--verify', '--end-of-options', `${base}^{commit}`],
-    {
-      maxOutputBytes: 1_024,
-      timeoutMs: 30_000,
-    },
+    // English messages, so an unresolvable base can be read from standard error.
+    {env: {...system.environment(), LC_ALL: 'C'}, maxOutputBytes: 1_024, timeoutMs: 30_000},
   ).pipe(
     Effect.catchTag('CommandFailed', error =>
       Effect.fail<CodeGraphRepositoryError | typeof error>(
