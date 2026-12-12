@@ -430,6 +430,9 @@ describe('repository changes since a base', () => {
       expect(error.message).not.toContain('rev-parse');
       // A base that resolves keeps the existing outcome for an unchanged checkout.
       expect((yield* Effect.flip(repositoryChangesSince(root, 'HEAD'))).message).toContain('No changed paths');
+      // A checkout that is not a repository keeps the git failure instead of base guidance.
+      const plain = yield* tempDirectory('threadnote-impact-plain-');
+      expect((yield* Effect.flip(repositoryChangesSince(plain, 'HEAD'))).message).not.toContain('Impact base');
     }).pipe(Effect.scoped, provideTestLayer(platformLayer)),
   );
 });

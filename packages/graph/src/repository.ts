@@ -1026,13 +1026,16 @@ export const repositoryChangesSince = Effect.fn('codeGraph.repositoryChangesSinc
       timeoutMs: 30_000,
     },
   ).pipe(
-    Effect.catchTag('CommandFailed', () =>
-      Effect.fail(
-        CodeGraphRepositoryError.make({
-          message:
-            `Impact base ${base} does not name a commit in this checkout (for example a shallow clone or the first commit). ` +
-            'Name a symbol or path to measure its impact, or give a base commit that exists.',
-        }),
+    Effect.catchTag('CommandFailed', error =>
+      Effect.fail<CodeGraphRepositoryError | typeof error>(
+        // Only a base that git cannot resolve gets impact guidance; other git failures keep their own message.
+        /Needed a single revision|unknown revision|bad revision/i.test(error.stderr)
+          ? CodeGraphRepositoryError.make({
+              message:
+                `Impact base ${base} does not name a commit in this checkout (for example a shallow clone or the first commit). ` +
+                'Name a symbol or path to measure its impact, or give a base commit that exists.',
+            })
+          : error,
       ),
     ),
   );
