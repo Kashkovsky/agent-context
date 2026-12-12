@@ -276,8 +276,13 @@ describe('team memory change feed', () => {
       yield* writer.writeDurable('docs', undefined, fakeSharedWrite(home.worktree, 'cache', ROOT));
       yield* TestClock.adjust(Duration.millis(1100));
       yield* untilTrue('the defect', () => defects === 0);
-      yield* TestClock.adjust(Duration.millis(1100));
-      yield* untilTrue('the record after the defect', () => uploaded(home.objectStore, 1));
+      // The uploader saves its cursor and logs the defect before it sleeps for the retry. Move the clock on each check,
+      // so the retry wakes also when its sleep starts after an earlier move.
+      yield* untilTrue('the record after the defect', () =>
+        Effect.flatMap(uploaded(home.objectStore, 1), done =>
+          done ? Effect.succeed(true) : Effect.as(TestClock.adjust(Duration.millis(1100)), false),
+        ),
+      );
     }).pipe(provideTestLayer(ApplicationLayer)),
   );
 

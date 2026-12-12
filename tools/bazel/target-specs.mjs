@@ -314,6 +314,8 @@ const createTargetSpecsWithSession = async (root, session) => {
   };
   // Runtime targets whose spawned CLI indexes TypeScript without a native-test-helper import in the target closure.
   const packageRuntimeNativeTypeScript = new Set(['packages/memory']);
+  // Runtime targets whose spawned-CLI files need more than the moderate 300 s budget on a GitHub-hosted runner.
+  const packageRuntimeLongTimeout = new Set(['packages/graph']);
   const packageWorkspaceTestEntries = {
     'packages/graph': ['packages/graph/test/unit/code-graph.stage3-gate.test.ts'],
   };
@@ -386,6 +388,7 @@ const createTargetSpecsWithSession = async (root, session) => {
               dataRoots: [...new Set([...shared.dataRoots, ...graphRuntimeDataRoots])],
               npm: [...new Set([...shared.npm, ...graphRuntimeNpm])],
               ...(packageRuntimeNativeTypeScript.has(directory) ? {nativeTypeScript: true} : {}),
+              ...(packageRuntimeLongTimeout.has(directory) ? {timeout: 'long'} : {}),
             },
           ]
         : []),

@@ -13,6 +13,7 @@ import {nativeCloseoutFixture} from './native-closeout-fixture.js';
 import {runCloseout} from './native-closeout-diagnostics.js';
 
 import * as EffectRecord from 'effect/Record';
+import * as EffectString from 'effect/String';
 
 import {
   assertOwnedState,
@@ -99,24 +100,37 @@ describe('native closeout lifecycle', () => {
   );
 
   // prettier-ignore
-  effectIt.effect('completes a spec-backed desktop closeout with independent verified behavior readback', () =>
+  effectIt.effect('completes a spec-backed desktop closeout with independent paged verified behavior readback', () =>
     Effect.gen(function* () {
       const f = yield* nativeCloseoutFixture(true);
       const loaded = yield* f.load();
       expect(loaded.spec?.kind).toBe('spec');
-      const {validation} = yield* prepare(f);
+      const validation = yield* f.closeout('validation-input');
       expect(EffectArray.map(validationShape(validation).scenarios, item => item.id)).toEqual(['read']);
+      // Each JSON copy escapes the quotes again, so bounded fields exceed one 60000-byte authoring document together.
+      const long = EffectString.repeat(8000)('"');
+      const proposal = proposalFor(validation);
+      yield* f.closeout('prepare', {
+        proposal: {
+          ...proposal,
+          behaviorVerification: long,
+          scenarios: EffectArray.map(proposal.scenarios, item => ({...item, evidence: item.evidence + ' ' + long})),
+        },
+      });
       const finished = object(yield* f.closeout('finish'));
       expect(finished.closeout).toMatchObject({state: 'complete', archived: loaded.owned.length});
       const image = yield* journalImage(f);
       const behavior = image.outputs.behavior;
+      const page = image.outputs['behavior-1'];
       expect(behavior).toBeDefined();
+      expect(page).toBeDefined();
       const observed = yield* readArtifact(f, behavior.uri);
       expect(observed).toMatchObject({uri: behavior.uri, state: 'active', storageKind: 'durable'});
       expect(observed.body).toContain('Verified behavior');
-      expect(yield* relationTargets(f, stringField(observed, 'uri'), stringField(observed, 'revision'))).toContain(
-        image.outputs.architecture.uri,
-      );
+      expect(observed.body).toContain('Next: ' + page.uri);
+      expect(stringField(yield* readArtifact(f, page.uri), 'body')).toContain('Observed complete scenario');
+      const targets = yield* relationTargets(f, stringField(observed, 'uri'), stringField(observed, 'revision'));
+      expect(targets).toEqual(expect.arrayContaining([image.outputs.architecture.uri, page.uri]));
     }).pipe(runCloseout),
     windowsCloseoutTimeout ?? {timeout: 60_000},
   );
