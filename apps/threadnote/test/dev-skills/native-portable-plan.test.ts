@@ -1045,6 +1045,8 @@ effectIt.effect.each([
         const driftHome = yield* fs.realPath(driftFixture.home);
         const driftRepo = yield* fs.realPath(driftFixture.repo);
         yield* setGitIdentity(driftRepo);
+        // Restored files must keep the bytes this test writes; Windows runners default to core.autocrlf=true.
+        yield* git(driftRepo, ['config', '--local', 'core.autocrlf', 'false']);
         yield* git(driftRepo, ['fetch', donor.repo, 'main']);
         yield* git(driftRepo, ['reset', '--hard', 'FETCH_HEAD']);
         const driftConfig = {
