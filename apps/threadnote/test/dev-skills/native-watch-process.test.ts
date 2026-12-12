@@ -554,7 +554,7 @@ process.stdout.write('Queued message bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb for th
     await rm(root, {recursive: true, force: true});
   }
 }
-/** A real collector scenario runs about 30 CLI processes, which take about twice as long on hosted Windows runners. */
+// The crash/restart scenarios run up to 30 CLI processes: about 25 s on macOS arm64 and 48-59 s on hosted Windows.
 const realCollectorTimeout = slowPlatformTimeout(60_000);
 it(
   'recovers a real collector after a crash and preserves delivery and durable work',
