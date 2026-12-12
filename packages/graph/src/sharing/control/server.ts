@@ -289,26 +289,26 @@ const handleGraphShareHttp = (
     ),
   );
 
-/**
- * A colliding writer of the ready graph or frontier fails a publisher cycle's guard. A new cycle reads
- * the new ready pointer, so log the collision at warn and retry once now. Other failures pass through.
- */
 const PUBLISHER_CYCLE_ATTEMPTS = 2;
 
+/**
+ * A colliding writer of the ready graph or frontier fails a publisher cycle's guard. A new cycle reads
+ * the new ready pointer, so log the collision at warn and retry, up to PUBLISHER_CYCLE_ATTEMPTS in all.
+ * Other failures pass through.
+ */
 export const retryPublisherCycleOnCollision = <A, E, R>(cycle: Effect.Effect<A, E, R>) =>
   Effect.gen(function* () {
     const attempts = yield* Ref.make(0);
     return yield* Ref.updateAndGet(attempts, count => count + 1).pipe(
       Effect.flatMap(attempt =>
         cycle.pipe(
-          Effect.tapError(error => {
-            const failure: unknown = error;
-            return isGraphPublisherConcurrentChange(failure)
+          Effect.tapError(error =>
+            isGraphPublisherConcurrentChange(error)
               ? Effect.logWarning(
-                  `Publisher cycle attempt ${attempt} of ${PUBLISHER_CYCLE_ATTEMPTS} collided with another graph writer: ${failure.message}`,
+                  `Publisher cycle attempt ${attempt} of ${PUBLISHER_CYCLE_ATTEMPTS} collided with another graph writer: ${error.message}`,
                 )
-              : Effect.void;
-          }),
+              : Effect.void,
+          ),
         ),
       ),
       Effect.retry({times: PUBLISHER_CYCLE_ATTEMPTS - 1, while: isGraphPublisherConcurrentChange}),
