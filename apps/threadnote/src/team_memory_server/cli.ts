@@ -1,5 +1,6 @@
 import {Array as EffectArray, Console, Effect, FileSystem, Path, Schedule, Schema} from 'effect';
 import {Command, Flag} from 'effect/cli';
+import {fromPromiseInterruptible} from '@threadnote/platform/errors';
 import {SystemInfo} from '@threadnote/platform/system';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import type {CliRuntimeRunner} from '../effect/cli_runtime_contract.js';
@@ -77,23 +78,25 @@ export const runTeamMemoryServer = Effect.fn('teamMemoryServer.run')(function* (
     {provisionCoreEmbedding},
     {makeTeamMemoryReader},
     {forwardTimeoutMilliseconds, makeTeamMemoryForwarder, makeTeamMemoryReaderRoute},
-  ] = yield* Effect.promise(() =>
-    Promise.all([
-      import('./config.js'),
-      import('./http.js'),
-      import('../mcp/server/index.js'),
-      import('../utils.js'),
-      import('@effect/platform-bun/BunHttpServer'),
-      import('../effect/share/lock.js'),
-      import('./metrics.js'),
-      import('./recovery.js'),
-      import('./object_store.js'),
-      import('./admin.js'),
-      import('../models/core-embedding.js'),
-      import('./reader.js'),
-      import('./forward.js'),
-    ]),
-  );
+  ] = yield* fromPromiseInterruptible(
+    () =>
+      Promise.all([
+        import('./config.js'),
+        import('./http.js'),
+        import('../mcp/server/index.js'),
+        import('../utils.js'),
+        import('@effect/platform-bun/BunHttpServer'),
+        import('../effect/share/lock.js'),
+        import('./metrics.js'),
+        import('./recovery.js'),
+        import('./object_store.js'),
+        import('./admin.js'),
+        import('../models/core-embedding.js'),
+        import('./reader.js'),
+        import('./forward.js'),
+      ]),
+    cause => cause,
+  ).pipe(Effect.orDie);
   // The server owns the data home for its lifetime: laptop share commands cannot run against it at the same time. A
   // crash restart in the same container takes over the lease of its crashed instance at once, though both had the
   // same PID; another container waits for the stale age, because its PID checks prove nothing across PID namespaces.
@@ -296,7 +299,10 @@ export function makeServeCommand(withRuntime: CliRuntimeRunner) {
     options =>
       withRuntime(config =>
         Effect.gen(function* () {
-          const {requestTeamMemoryShareRetry} = yield* Effect.promise(() => import('./admin.js'));
+          const {requestTeamMemoryShareRetry} = yield* fromPromiseInterruptible(
+            () => import('./admin.js'),
+            cause => cause,
+          ).pipe(Effect.orDie);
           yield* Console.log(
             yield* requestTeamMemoryShareRetry(
               config.agentContextHome,
@@ -318,7 +324,10 @@ export function makeServeCommand(withRuntime: CliRuntimeRunner) {
     options =>
       withRuntime(config =>
         Effect.gen(function* () {
-          const {requestTeamMemoryShareConflicts} = yield* Effect.promise(() => import('./admin.js'));
+          const {requestTeamMemoryShareConflicts} = yield* fromPromiseInterruptible(
+            () => import('./admin.js'),
+            cause => cause,
+          ).pipe(Effect.orDie);
           yield* Console.log(
             yield* requestTeamMemoryShareConflicts(
               config.agentContextHome,
@@ -343,7 +352,10 @@ export function makeServeCommand(withRuntime: CliRuntimeRunner) {
     options =>
       withRuntime(config =>
         Effect.gen(function* () {
-          const {requestTeamMemoryConflictResolve} = yield* Effect.promise(() => import('./admin.js'));
+          const {requestTeamMemoryConflictResolve} = yield* fromPromiseInterruptible(
+            () => import('./admin.js'),
+            cause => cause,
+          ).pipe(Effect.orDie);
           yield* Console.log(
             yield* requestTeamMemoryConflictResolve(
               config.agentContextHome,
