@@ -29,6 +29,7 @@ import {graphSharingFailure} from '@threadnote/graph/sharing/errors';
 import {
   parseGraphShareListenAddress,
   recordPublishedFrontier,
+  retryPublisherCycleOnCollision,
   runGraphShareControlServer,
   withCoordinatorStateLock,
   withPublisherCycleLock,
@@ -397,7 +398,7 @@ export const runGraphPublisherListen = Effect.fn('codeGraph.sharing.publisherLis
   if (authorization !== undefined) {
     yield* validateGraphControlPolicy({...authorization, casRoot, threadnoteHome: config.agentContextHome});
   }
-  const published = yield* runGraphPublisherServe(config, options);
+  const published = yield* retryPublisherCycleOnCollision(runGraphPublisherServe(config, options));
   const branch = profile.source.branches[0] ?? 'refs/heads/main';
   const descriptorDigest =
     published.descriptorDigest ??
