@@ -116,7 +116,7 @@ removed. The verifier adds those tests again after the run.
   that cover your change this way and make them pass."), with the same text in both arms. Reason: in pilot iteration 2
   neither arm ran a test although the prompt named the command, so the runs measured first edits only.
 - Pilot change (before iteration 4, not frozen): the verifier and the prompt run tests with `pnpm run test-node
-  --run <file>`, the repository's own script, in place of a direct `mocha test/unit/node/index.ts`. Reason: older
+--run <file>`, the repository's own script, in place of a direct `mocha test/unit/node/index.ts`. Reason: older
   vscode commits have `test/unit/node/index.js`, so the direct command found no tests (vscode#348805 qualification).
   The script names the right runner file at each commit.
 
