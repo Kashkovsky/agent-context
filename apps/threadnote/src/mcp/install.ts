@@ -17,6 +17,7 @@ import {
   withAgentIntegrationLock,
 } from '../agent_integration/registry.js';
 import {mcpAdapterCommand} from './adapter-command.js';
+import {commandLauncherPath} from '../command-shim.js';
 export {mcpAdapterCommand} from './adapter-command.js';
 import {THREADNOTE_MCP_CLIENT_ENV, THREADNOTE_MCP_NAME, THREADNOTE_MCP_SURFACE_ENV} from '../constants.js';
 import {runCommandEffect} from '@threadnote/platform/command';
@@ -153,6 +154,44 @@ export function runMcpInstall(
     );
   });
 }
+
+/**
+ * Refuses an applied stdio MCP install whose managed launcher cannot start, for example under a fresh HOME.
+ * The launcher must run its help and exit 0; organization attach and dry runs write no stdio launcher command.
+ */
+export const verifyMcpLauncherForInstall = Effect.fn('mcp.verifyLauncherForInstall')(function* (
+  agent: AgentClient,
+  options: McpInstallOptions,
+) {
+  if (options.apply !== true) return;
+  const attach = yield* Effect.try(() => resolveComposerAttach(options)).pipe(Effect.orElseSucceed(() => 'invalid'));
+  if (attach) return;
+  const launcher = yield* commandLauncherPath('mcp');
+  const [executable = launcher, ...args] = yield* mcpAdapterCommand();
+  const result = yield* runCommandEffect(executable, [...args, '--help'], {
+    allowFailure: true,
+    maxOutputBytes: 64 * 1024,
+    timeoutMs: 15_000,
+  }).pipe(Effect.option);
+  if (
+    EffectOption.isSome(result) &&
+    result.value.exitCode === 0 &&
+    Effect2.pipe(result.value.stdout, EffectString.includes('Threadnote MCP stdio server'))
+  )
+    return;
+  const fs = yield* FileSystem.FileSystem;
+  const exists = yield* fs.exists(launcher).pipe(Effect.orElseSucceed(() => false));
+  return yield* McpOperationError.make({
+    message:
+      `The MCP launcher ${launcher} ${exists ? 'did not run' : 'does not exist'}, so the ${agent} MCP server could not start. ` +
+      'No agent config was changed. Set THREADNOTE_BIN_DIR to the directory that holds an installed threadnote-mcp-server, ' +
+      `or run \`threadnote repair\` to create the launchers for the active release. Then run \`threadnote mcp-install ${agent} --apply\` again.`,
+  });
+});
+
+/** The public `mcp-install` command: verify the launcher, then install. */
+export const runVerifiedMcpInstall = (config: RuntimeConfig, agent: AgentClient, options: McpInstallOptions) =>
+  Effect.andThen(verifyMcpLauncherForInstall(agent, options), runMcpInstall(config, agent, options));
 
 const runMcpInstallInTransaction = Effect.fn('mcp.runInstallInTransaction')(function* (
   config: RuntimeConfig,

@@ -35,6 +35,7 @@ import {
   mcpConfigurationChecks,
   resolveMcpClients,
   runMcpInstall,
+  verifyMcpLauncherForInstall,
 } from '@threadnote/threadnote/mcp/index';
 import {mcpToolCapabilities, parseMcpToolset} from '@threadnote/threadnote/mcp/toolset';
 import {runOmpHooksInstall} from '@threadnote/threadnote/omp_hooks';
@@ -279,6 +280,44 @@ describe('MCP toolsets', () => {
       expect(command[3]).toMatch(/C:\\Threadnote\\bin[\\/]threadnote-mcp-server\.cmd$/);
       expect(command[3]).not.toContain('"');
     }),
+  );
+});
+
+describe('mcp-install launcher verification', () => {
+  effectIt.effect.skipIf(process.platform === 'win32')(
+    'refuses an applied install under a HOME without the MCP launcher and accepts a working launcher',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const baseSystem = yield* SystemInfo;
+          const home = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-mcp-launcher-'}));
+          const {THREADNOTE_BIN_DIR: _binDirectory, ...environment} = baseSystem.environment();
+          const testSystem = SystemInfo.of({
+            ...baseSystem,
+            environment: () => ({...environment, HOME: home}),
+            homeDirectory: home,
+            platform: 'linux',
+          });
+          const launcher = path.join(home, '.local', 'bin', 'threadnote-mcp-server');
+          const verify = (apply: boolean) =>
+            verifyMcpLauncherForInstall('claude', {apply}).pipe(Effect.provideService(SystemInfo, testSystem));
+
+          const missing = yield* Effect.flip(verify(true));
+          expect(missing.message).toContain(`${launcher} does not exist`);
+          expect(missing.message).toContain('THREADNOTE_BIN_DIR');
+          expect(missing.message).toContain('threadnote mcp-install claude --apply');
+          yield* verify(false);
+
+          yield* fs.makeDirectory(path.dirname(launcher), {recursive: true});
+          yield* fs.writeFileString(launcher, '#!/bin/sh\nexit 1\n', {mode: 0o755});
+          expect((yield* Effect.flip(verify(true))).message).toContain(`${launcher} did not run`);
+
+          yield* fs.writeFileString(launcher, "#!/bin/sh\nprintf 'Threadnote MCP stdio server\\n'\n", {mode: 0o755});
+          yield* verify(true);
+        }),
+      ).pipe(provideTestLayer(ApplicationLayer)),
   );
 });
 
