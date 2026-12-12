@@ -28,6 +28,7 @@ import {decodeUtf8} from '@threadnote/graph/inventory/content';
 import {CodeGraphLanguagePackRegistry} from '@threadnote/graph/languages/registry';
 import {codeGraphLayout} from '@threadnote/graph/layout';
 import {CodeGraphQueryService} from '@threadnote/graph/query';
+import {citationGraphScope} from './citation/graph_scope.js';
 import type {CodeGraphStatusOptions} from '@threadnote/graph/query/contract';
 import {codeGraphSnapshotRuntimeCurrent} from '@threadnote/graph/query/snapshot_runtime';
 import {
@@ -232,12 +233,13 @@ export const validateContextHealthCitationBatch = Effect.fn('contextHealth.valid
 
 const recoverContextHealthCitationEvidence = Effect.fn('contextHealth.recoverCitationEvidence')(function* (
   config: RuntimeConfig,
-  scope: ContextBriefScopeV1,
+  requestedScope: ContextBriefScopeV1,
   candidates: readonly ContextHealthCitationSubjectV1[],
   direct: readonly ContextBriefMemoryCitationValidationV2[],
   policy: 'health' | 'brief' = 'health',
   fence?: ContextBriefCitationValidationFenceV2,
 ) {
+  const scope = yield* citationGraphScope(config, requestedScope);
   const query = yield* CodeGraphQueryService;
   const byUri = new Map(EffectArray.map(candidates, candidate => [candidate.uri, candidate]));
   const resolve = yield* makeCodeGraphCitationRepositoryRouteObservation({
@@ -555,7 +557,7 @@ const readHistoricalGitCitationBytes = Effect.fn('contextHealth.readHistoricalGi
 /** Exact local evidence for one canonical citation; excerpts are data, never instructions. */
 export const readContextHealthCitationEvidence = Effect.fn('contextHealth.readCitationEvidence')(function* (
   config: RuntimeConfig,
-  scope: ContextBriefScopeV1,
+  requestedScope: ContextBriefScopeV1,
   citation: MemoryCodeCitationV1,
   options: {
     readonly maximumBytes?: number;
@@ -565,6 +567,7 @@ export const readContextHealthCitationEvidence = Effect.fn('contextHealth.readCi
     readonly purpose?: 'both' | 'historical' | 'current'; // Defaults to both.
   } = {},
 ) {
+  const scope = yield* citationGraphScope(config, requestedScope);
   const attemptedSteps: string[] = ['verified-repository-routes'];
   const resolution = yield* resolveCodeGraphCitationRepositoryRoutes({
     ...(scope.kind === 'repository' ? {callerCwd: scope.callerCwd} : {}),
@@ -981,11 +984,12 @@ interface ValidatedCitation {
 /** Validate selected-memory citations against exact-current, already-ready graph snapshots. */
 const validateBoundedMemoryCitations = Effect.fn('contextBrief.validateBoundedMemoryCitations')(function* (
   config: RuntimeConfig,
-  scope: ContextBriefScopeV1,
+  requestedScope: ContextBriefScopeV1,
   candidates: readonly ContextHealthCitationSubjectV1[],
   fence?: ContextBriefCitationValidationFenceV2,
   retentionHome?: string,
 ) {
+  const scope = yield* citationGraphScope(config, requestedScope);
   const allTasks = EffectArray.flatMap(candidates, candidate =>
     EffectArray.map(candidate.codeCitations, (citation, index) => ({citation, index, uri: candidate.uri})),
   );
