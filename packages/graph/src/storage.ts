@@ -543,7 +543,7 @@ export function codeGraphCompactionSpaceRequirement(storage: CodeGraphCompaction
 } {
   const pages = storage.pageStorage?.state === 'available' ? storage.pageStorage : undefined;
   const imageBytes = pages
-    ? Math.min(storage.databaseBytes, Math.max(0, pages.pageCount - pages.freelistPages) * pages.pageSize)
+    ? Math.max(0, pages.pageCount - pages.freelistPages) * pages.pageSize
     : storage.databaseBytes;
   const withMargin = (bytes: number) => {
     const required =
@@ -600,8 +600,20 @@ const verifyCompactionDiskHeadroom = Effect.fn('codeGraph.verifyCompactionDiskHe
       message: `The compaction temporary path is not a directory: ${temporaryDirectory}. The database was not modified.`,
     });
   }
-  // An unreadable device identity counts as one shared volume, the larger requirement.
-  const shared = yield* sameVolume(databaseDirectory, temporaryDirectory).pipe(Effect.orElseSucceed(() => true));
+  // An unreadable device identity counts as one shared volume, the larger requirement. Two volumes that report the
+  // same free bytes can share one pool (APFS volumes in one container), so they count as one volume too.
+  const separateDevices = !(yield* sameVolume(databaseDirectory, temporaryDirectory).pipe(
+    Effect.orElseSucceed(() => true),
+  ));
+  const shared =
+    !separateDevices ||
+    (yield* Effect.all([
+      system.availableDiskBytes(databaseDirectory),
+      system.availableDiskBytes(temporaryDirectory),
+    ]).pipe(
+      Effect.map(([database, temporary]) => database === undefined || database === temporary),
+      Effect.orElseSucceed(() => true),
+    ));
   const checks = shared
     ? [{directory: databaseDirectory, requiredBytes: requirement.sameVolumeBytes, volume: 'shared' as const}]
     : [
@@ -878,7 +890,8 @@ function vacuumDatabase(databasePath: string, temporaryDirectory: string): Effec
       const database = new Database(databasePath, {create: false, strict: true});
       try {
         database.exec('PRAGMA busy_timeout = 0');
-        // The space check counts the temporary database in this directory, so SQLite must use it.
+        // The space check counts the temporary database in this directory, so SQLite must use it. The read-back proves
+        // the setting only: if the directory stops being writable before VACUUM, SQLite falls back to its default.
         database.exec('PRAGMA temp_store = FILE');
         database.exec(`PRAGMA temp_store_directory = '${EffectString.replaceAll("'", "''")(temporaryDirectory)}'`);
         const placed = database
@@ -898,9 +911,14 @@ function vacuumDatabase(databasePath: string, temporaryDirectory: string): Effec
         if (Number(after?.busy ?? 0) !== 0)
           throw CodeGraphStorageOperationError.make({message: 'active SQLite readers prevented the final checkpoint'});
       } finally {
-        // The directory setting is process-wide; restore the SQLite default.
-        database.exec("PRAGMA temp_store_directory = ''");
-        database.close(false);
+        try {
+          // The directory setting is process-wide; restore the SQLite default. SQLite clears it even when this fails.
+          database.exec("PRAGMA temp_store_directory = ''");
+        } catch {
+          // Keep the original outcome of VACUUM.
+        } finally {
+          database.close(false);
+        }
       }
     },
     catch: cause =>

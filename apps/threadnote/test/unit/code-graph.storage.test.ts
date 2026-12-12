@@ -258,13 +258,29 @@ describe('active code graph storage', () => {
     });
     expect(storagePayloadCount(fixture.databasePath)).toBe(128);
 
+    // Equal free bytes on both volumes can be one shared pool, so the shared requirement applies.
+    const pooled = await compactWithAvailableDisk(
+      fixture,
+      available(requirement.databaseVolumeBytes, requirement.databaseVolumeBytes),
+      {otherVolume: temporary},
+    ).catch((error: unknown) => error);
+    expect(pooled).toMatchObject({_tag: 'CodeGraphCompactionSpaceError', volume: 'shared'});
+
     const compacted = await compactWithAvailableDisk(
       fixture,
-      available(requirement.databaseVolumeBytes, requirement.temporaryVolumeBytes),
+      // Distinct free-byte figures mark two separate pools.
+      available(requirement.databaseVolumeBytes, requirement.temporaryVolumeBytes + 1),
       {otherVolume: temporary},
     );
     expect(compacted).toMatchObject({action: 'compacted'});
     expect(storagePayloadCount(fixture.databasePath)).toBe(128);
+    // The process-wide temporary directory is back at the SQLite default.
+    const probe = new Database(':memory:');
+    try {
+      expect(probe.query('PRAGMA temp_store_directory').all()).toEqual([]);
+    } finally {
+      probe.close(false);
+    }
   });
 
   it('prints a JSON refusal with a next step and fails the JSON compact command', async () => {
