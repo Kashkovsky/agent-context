@@ -179,17 +179,23 @@ describe('Context Brief lexical fusion', () => {
     }),
   );
 
-  it('keeps a weak search short without a text match and drops the weak gap with one', () => {
+  it('keeps a weak search short only after a complete scan without a text match', () => {
     const weak = {
       ...evidence([card('a', 'a.ts'), card('b', 'b.ts'), card('c', 'c.ts')]),
       gaps: ['graph-weak-match'],
     };
-    const short = withContextBriefWeakMatch(weak, []);
+    const short = withContextBriefWeakMatch(weak, {gaps: [], hits: []});
     expect(paths(short)).toEqual(['a.ts', 'b.ts']);
     expect(short.gaps).toEqual(['graph-weak-match']);
-    const led = withContextBriefWeakMatch(weak, [hit('x.ts', 0)]);
+    const led = withContextBriefWeakMatch(weak, {gaps: [], hits: [hit('x.ts', 0)]});
     expect(paths(led)).toEqual(['a.ts', 'b.ts', 'c.ts']);
     expect(led.gaps).toEqual([]);
+    // A scan that ended early, or no scan at all, proves no absence of text matches.
+    for (const lexical of [{gaps: ['lexical-scan-deadline'], hits: []}, undefined]) {
+      const unknown = withContextBriefWeakMatch(weak, lexical);
+      expect(paths(unknown)).toEqual(['a.ts', 'b.ts', 'c.ts']);
+      expect(unknown.gaps).toEqual([]);
+    }
   });
 
   it.effect('answers no strong match with weak path leads', () =>

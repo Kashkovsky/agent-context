@@ -1272,7 +1272,8 @@ effectIt.layer(citationPlatformLayer)(it => {
                   expect(literal[0]).toMatchObject({name: 'data_directory', path: 'sandbox.py'});
                   expect(literal[0].score).toBeGreaterThan(literal[1]?.score ?? 0);
                   const common = yield* search('fix shared-value');
-                  expect(EffectArray.some(common, node => node.score >= 0.6)).toBe(false);
+                  // No name or path shares a query word, so only the literal could bring a common_ symbol in.
+                  expect(EffectArray.some(common, node => EffectString.startsWith('common_')(node.name))).toBe(false);
                 }).pipe(Effect.provideContext(fixtureServices));
               }),
             );

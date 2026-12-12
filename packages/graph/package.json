@@ -355,7 +355,6 @@
     "./store/pack_provenance": "./src/store/pack_provenance.ts",
     "./store/persistent_build": "./src/store/persistent_build.ts",
     "./store/project_closure": "./src/store/project_closure.ts",
-    "./store/literal_body": "./src/store/literal_body.ts",
     "./store/queries": "./src/store/queries.ts",
     "./store/query/core": "./src/store/query/core.ts",
     "./store/query/indexes": "./src/store/query/indexes.ts",

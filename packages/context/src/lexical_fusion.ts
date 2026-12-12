@@ -4,6 +4,7 @@ import {
   CONTEXT_BRIEF_WEAK_MATCH_LEADS,
   type ContextBriefGraphCardV1,
   type ContextBriefGraphEvidenceV1,
+  type ContextBriefLexicalEvidenceV1,
   type ContextBriefLexicalHitV1,
 } from './types.js';
 
@@ -113,25 +114,35 @@ export function fuseContextBriefLexicalGraphCards(
 export const CONTEXT_BRIEF_LITERAL_CALLERS = 3;
 
 /**
- * The best-ranked card (among the first three) that encloses a text match: a non-module symbol in the file of the
- * match that starts at or before the matched line. Its callers are the likely change sites of the literal.
+ * The best-ranked card (among the first three) that likely encloses a text match: a non-module symbol in the file of
+ * the match that starts at or before the matched line, with no other card of that file starting between them. Cards
+ * carry no end line, so this is the nearest known symbol, not a proven enclosure. Its callers are likely change sites.
  */
 export function contextBriefLiteralOwnerCard(
   graph: ContextBriefGraphEvidenceV1,
   hits: readonly ContextBriefLexicalHitV1[],
 ): ContextBriefGraphCardV1 | undefined {
+  const symbols = EffectArray.filter(graph.cards, card => card.symbol.kind !== 'module');
+  const nearest = (card: ContextBriefGraphCardV1, line: number) =>
+    card.symbol.line <= line &&
+    !EffectArray.some(
+      symbols,
+      other =>
+        other.symbol.path === card.symbol.path && other.symbol.line > card.symbol.line && other.symbol.line <= line,
+    );
   return EffectArray.findFirst(
     graph.cards.slice(0, 3),
     card =>
       card.symbol.kind !== 'module' &&
-      EffectArray.some(hits, hit => hit.path === card.symbol.path && card.symbol.line <= hit.line),
+      EffectArray.some(hits, hit => hit.path === card.symbol.path && nearest(card, hit.line)),
   ).pipe(Option.getOrUndefined);
 }
 
 /**
- * Add the direct callers of the literal owner card from an incoming impact read: each caller card follows the owner
- * card (a caller that the task read already found moves there), and each call contract into the owner leads the contracts. Only calls edges count; imports and containment
- * do not name a change site. A read of another graph generation adds nothing.
+ * Add the direct callers of the literal owner card from an incoming impact read. Each caller card follows the owner
+ * card (a caller that the task read already found moves to that place), and each call contract into the owner leads the
+ * contracts. Only calls edges count: imports and containment do not name a change site. A read of another graph
+ * generation adds nothing.
  */
 export function withContextBriefLiteralCallers(
   graph: ContextBriefGraphEvidenceV1,
@@ -168,15 +179,16 @@ export function withContextBriefLiteralCallers(
 }
 
 /**
- * A weak task search stays weak only without a text match: a text match is a lead of its own. A weak brief keeps the
- * first path leads and no contracts, so it stays short.
+ * A weak task search stays weak only when a complete text scan found no match: a text match is a lead of its own,
+ * and a scan that did not run or did not finish proves nothing. Only a brief or locate passes the scan here; other
+ * modes keep their contracts. A weak brief keeps the first path leads and no contracts, so it stays short.
  */
 export function withContextBriefWeakMatch(
   graph: ContextBriefGraphEvidenceV1,
-  hits: readonly ContextBriefLexicalHitV1[],
+  lexical: ContextBriefLexicalEvidenceV1 | undefined,
 ): ContextBriefGraphEvidenceV1 {
   if (!graph.gaps.includes(CONTEXT_BRIEF_GRAPH_WEAK_MATCH_GAP)) return graph;
-  if (hits.length > 0)
+  if (lexical === undefined || lexical.gaps.length > 0 || lexical.hits.length > 0)
     return {...graph, gaps: EffectArray.filter(graph.gaps, gap => gap !== CONTEXT_BRIEF_GRAPH_WEAK_MATCH_GAP)};
   return {...graph, cards: graph.cards.slice(0, CONTEXT_BRIEF_WEAK_MATCH_LEADS), contracts: []};
 }

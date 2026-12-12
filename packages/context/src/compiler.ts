@@ -455,7 +455,7 @@ export const compileContextBriefWith = Effect.fn('contextBrief.compileWith')(fun
       );
     }
   }
-  graph = withContextBriefWeakMatch(graph, lexical?.hits ?? []);
+  graph = withContextBriefWeakMatch(graph, plan.mode === 'brief' || plan.mode === 'locate' ? lexical : undefined);
   if (lexical !== undefined) graph = withLexicalEvidence(graph, lexical);
   const logical = assembleContextBriefLogicalResult({
     graph,
