@@ -7,6 +7,8 @@ import {
   agentArguments,
   agentEnvironment,
   readCredentials,
+  captureSlotRecords,
+  redactDirectory,
   agentIdentity,
   fillSlot,
   slotPaths,
@@ -131,6 +133,7 @@ for (let attempt = earlier.length + 1; attempt <= 2; attempt += 1) {
     writeFileSync(join(outDir, 'harness-error.txt'), String(error instanceof Error ? error.stack : error));
   }
   const strayProcesses = await killProcessesMentioning(slot.root);
+  captureSlotRecords(slot, outDir);
 
   // The final diff: everything the agent changed that git does not ignore, against the snapshot commit.
   await must(['git', 'add', '--all'], {cwd: slot.repo});
@@ -165,6 +168,7 @@ for (let attempt = earlier.length + 1; attempt <= 2; attempt += 1) {
     toolCommit: identity.commit,
     toolTreeDirty: identity.dirty,
   });
+  redactDirectory(outDir, slot);
   console.log(
     `${task.id} ${arm} rep ${repetition} attempt ${attempt}: ${invocation.termination}, ` +
       `${invocation.summary.turns} turns, ${Math.round(invocation.wallMs / 1000)} s`,

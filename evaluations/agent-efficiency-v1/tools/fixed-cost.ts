@@ -9,6 +9,8 @@ import {
   agentEnvironment,
   agentIdentity,
   readCredentials,
+  captureSlotRecords,
+  redactDirectory,
   fillSlot,
   invokeAgent,
   slotPaths,
@@ -85,6 +87,8 @@ for (const arm of arms) {
       wallBudgetMs: 5 * 60_000,
     });
     await killProcessesMentioning(slot.root);
+    captureSlotRecords(slot, outDir);
+    redactDirectory(outDir, slot);
     const first = invocation.summary.toolUses.length;
     const usage = invocation.summary.usage;
     // Prompt tokens of the turn: fresh input plus cache writes and reads. Output is reported apart.

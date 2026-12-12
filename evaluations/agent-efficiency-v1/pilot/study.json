@@ -45,12 +45,12 @@
     "minIssueTextCharacters": 40
   },
   "sampling": {
-    "crossFileTasks": 3,
+    "crossFileTasks": 1,
     "localTasks": 0,
-    "tasksPerRepository": 3,
+    "tasksPerRepository": 1,
     "seed": "fixed pilot seed, see tasks/order.json"
   },
-  "repetitions": 2,
+  "repetitions": 1,
   "budgets": {
     "steps": 150,
     "tokens": 5000000,
@@ -88,7 +88,7 @@
   "referenceMachine": null,
   "pricingTable": null,
   "pilot": {
-    "note": "Exploratory pilot. Not the frozen study; its results do not count toward the study.",
+    "note": "Exploratory quick try: one cross-file task, one run per arm. Not the frozen study; its results do not count toward the study.",
     "spendCapTokens": 25000000
   }
 }

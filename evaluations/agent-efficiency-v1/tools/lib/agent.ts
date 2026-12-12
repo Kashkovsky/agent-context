@@ -1,7 +1,18 @@
 // The isolated agent environment and one headless Claude Code invocation with the study budgets.
 import {spawn} from 'node:child_process';
-import {createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {
+  copyFileSync,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import {homedir, userInfo} from 'node:os';
+import {dirname, join, relative} from 'node:path';
 import {cloneTree, fail, fill, run, sha256Hex, type Arm, type RepositoryConfig, type Study} from './common.ts';
 import {StreamParser, type StreamSummary} from './stream.ts';
 
@@ -145,6 +156,7 @@ export async function invokeAgent(options: {
   const startedAt = new Date();
   const started = performance.now();
   let stopReason: Termination | null = null;
+  const lineTimes: number[] = [];
 
   const child = spawn(options.claude, [...options.args], {
     cwd: options.cwd,
@@ -176,6 +188,7 @@ export async function invokeAgent(options: {
     const lines = pending.split('\n');
     pending = lines.pop() ?? '';
     for (const line of lines) {
+      lineTimes.push(Math.round(performance.now() - started));
       if (parser.push(line) > options.tokenBudget) stopGroup('token-budget');
     }
   });
@@ -192,8 +205,13 @@ export async function invokeAgent(options: {
     // The group already ended.
   }
   await Promise.race([closed, Bun.sleep(10_000)]);
-  if (pending !== '') parser.push(pending);
+  if (pending !== '') {
+    lineTimes.push(Math.round(performance.now() - started));
+    parser.push(pending);
+  }
   await Promise.all([new Promise(resolve => streamFile.end(resolve)), new Promise(resolve => stderrFile.end(resolve))]);
+  // Milliseconds from the agent start to the arrival of each stream line, for tool-call latency.
+  writeFileSync(join(options.outDir, 'stream-times.json'), `${JSON.stringify(lineTimes)}\n`);
   const wallMs = Math.round(performance.now() - started);
   const summary = parser.summary();
   const infrastructureFailure =
@@ -231,6 +249,51 @@ export async function agentIdentity(claude: string): Promise<{version: string | 
       ? sha256Hex(new Uint8Array(await Bun.file(path).arrayBuffer()))
       : null;
   return {version: version.exitCode === 0 ? version.stdout.trim() : null, sha256};
+}
+
+/**
+ * Replaces machine-local values in a run record directory: the slot path, the home directory and the user name.
+ * Run records are published, so they must not carry local paths.
+ */
+export function redactDirectory(dir: string, slot: Slot): void {
+  const user = userInfo().username;
+  const replacements: [string, string][] = [
+    [slot.root, '<slot>'],
+    [realpathSync(slot.root), '<slot>'],
+    [homedir(), '<home>'],
+    [user, '<user>'],
+  ];
+  for (const entry of readdirSync(dir, {recursive: true, withFileTypes: true})) {
+    // The final diff is repository content; changing it would break verification.
+    if (!entry.isFile() || entry.name === 'final.diff') continue;
+    const path = join(entry.parentPath, entry.name);
+    let text = readFileSync(path, 'utf8');
+    for (const [from, to] of replacements) if (from.length > 2) text = text.split(from).join(to);
+    writeFileSync(path, text);
+  }
+}
+
+/** Copies the Claude Code session transcript (it has timestamps) and the Threadnote logs of the slot home. */
+export function captureSlotRecords(slot: Slot, outDir: string): void {
+  const projects = join(slot.home, '.claude', 'projects');
+  if (existsSync(projects)) {
+    for (const entry of readdirSync(projects, {recursive: true, withFileTypes: true})) {
+      if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+        mkdirSync(join(outDir, 'transcript'), {recursive: true});
+        copyFileSync(join(entry.parentPath, entry.name), join(outDir, 'transcript', entry.name));
+      }
+    }
+  }
+  const logs = join(slot.home, '.threadnote', 'logs');
+  if (existsSync(logs)) {
+    for (const entry of readdirSync(logs, {recursive: true, withFileTypes: true})) {
+      if (entry.isFile()) {
+        const target = join(outDir, 'threadnote-logs', relative(logs, join(entry.parentPath, entry.name)));
+        mkdirSync(dirname(target), {recursive: true});
+        copyFileSync(join(entry.parentPath, entry.name), target);
+      }
+    }
+  }
 }
 
 /** The task prompt of protocol section 4.5. */
