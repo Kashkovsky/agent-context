@@ -50,9 +50,7 @@ describe('graph index interruption report', () => {
   );
 
   effectIt('omits the reason when the runtime was not replaced and repeats every flag', () => {
-    expect(
-      codeGraphIndexInterruptionMessage({full: true, json: true, waitVectors: true, project: 'web'}, false),
-    ).toBe(
+    expect(codeGraphIndexInterruptionMessage({full: true, json: true, waitVectors: true, project: 'web'}, false)).toBe(
       'Code graph index interrupted. Rerun: threadnote graph index --project web --full --wait-vectors --json',
     );
   });
