@@ -151,7 +151,8 @@ export const recordPublishedFrontier = Effect.fn('codeGraph.sharing.recordPublis
   stateRef?: Ref.Ref<GraphShareCoordinatorStateV1>,
 ) {
   const path = yield* Path.Path;
-  if (published.descriptorDigest === undefined) {
+  const descriptorDigest = published.descriptorDigest;
+  if (descriptorDigest === undefined) {
     return yield* graphSharingFailure('Published frontier is missing an OCI descriptor digest.');
   }
   const branchHash = frontierBranchHash(published.repositoryId, published.branch);
@@ -159,16 +160,19 @@ export const recordPublishedFrontier = Effect.fn('codeGraph.sharing.recordPublis
     envelopeDigest: published.envelopeDigest,
     manifestDigest: published.manifestDigest,
   };
-  yield* writePrivateJsonFile(graphSharingTagPath(path, options.casRoot, `tn-frontier-${branchHash}`), {
-    digest: published.descriptorDigest,
-    envelopeDigest: published.envelopeDigest,
-    schemaVersion: 1,
-  });
   yield* withCoordinatorStateLock(
     options,
     Effect.gen(function* () {
-      const current =
-        stateRef === undefined ? yield* loadGraphShareCoordinatorState(options) : yield* Ref.get(stateRef);
+      // Another publisher cycle can publish a newer generation after this cycle released the
+      // publisher-cycle lock and before this record runs. Never move the frontier back to an older one.
+      const stored = yield* loadGraphShareCoordinatorState(options);
+      if (stored.machine.generation > published.generation) return;
+      yield* writePrivateJsonFile(graphSharingTagPath(path, options.casRoot, `tn-frontier-${branchHash}`), {
+        digest: descriptorDigest,
+        envelopeDigest: published.envelopeDigest,
+        schemaVersion: 1,
+      });
+      const current = stateRef === undefined ? stored : yield* Ref.get(stateRef);
       const next = {
         ...setGraphShareCoordinatorFrontier(current, branchHash, pointer),
         machine: adoptPublishedFrontier(current.machine, {

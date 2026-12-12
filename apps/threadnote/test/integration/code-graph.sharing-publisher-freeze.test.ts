@@ -9,7 +9,7 @@ import {runCommandEffect} from '@threadnote/platform/command';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {runGraphShareJoin} from '@threadnote/graph/sharing/client';
 import {graphShareControlGetStatus} from '@threadnote/graph/sharing/control/client';
-import {loadGraphShareCoordinatorState} from '@threadnote/graph/sharing/control/server';
+import {loadGraphShareCoordinatorState, recordPublishedFrontier} from '@threadnote/graph/sharing/control/server';
 import {advanceGraphPublisherFrontier} from '@threadnote/graph/sharing/publisher/cycle';
 import {
   runGraphPublisherBootstrap,
@@ -110,9 +110,9 @@ describe('graph share publisher freeze cycle', () => {
           });
           yield* indexer.index({cwd: repository, ensureVectors: false, threadnoteHome: contributorA});
           yield* indexer.index({cwd: repository, ensureVectors: false, threadnoteHome: contributorB});
-          // Receipts make the listener republish in the background. Two publisher cycles in one home
-          // race for the ready pointer and the cycle guard refuses the loser, so stop the listener
-          // before the explicit advance that this test observes, and read the stored state after it.
+          // Receipts make the listener republish in the background, and its cycle could publish
+          // generation 2 before the explicit advance that this test observes. Stop the listener
+          // first, and read the stored state after the advance.
           yield* Fiber.interrupt(listener);
           const phases = yield* Ref.make<string[]>([]);
           const advanced = yield* advanceGraphPublisherFrontier(config(publisherHome), {
@@ -182,7 +182,7 @@ describe('graph share publisher freeze cycle', () => {
           yield* git(repository, ['add', '.threadnote/graph-share.json']);
           yield* commit('enroll');
           yield* indexer.index({cwd: repository, ensureVectors: false, force: true, threadnoteHome: publisherHome});
-          yield* runGraphPublisherBootstrap(config(publisherHome), {cas, cwd: repository});
+          const bootstrapped = yield* runGraphPublisherBootstrap(config(publisherHome), {cas, cwd: repository});
           yield* fs.writeFileString(path.join(repository, 'src', 'next.py'), 'next = 2\n');
           yield* git(repository, ['add', 'src/next.py']);
           yield* commit('advance');
@@ -194,15 +194,30 @@ describe('graph share publisher freeze cycle', () => {
             ],
             {concurrency: 'unbounded'},
           );
-          expect(EffectArray.some(results, result => result.published)).toBe(true);
+          // The second cycle waits, then finds HEAD already published by the first.
+          expect(EffectArray.filter(results, result => result.published === true)).toHaveLength(1);
+          expect(EffectArray.map(results, result => result.generation)).toEqual([2, 2]);
+          expect(results[0].manifestDigest).toBe(results[1].manifestDigest);
+          const repositoryId = (yield* resolveRepositoryIdentity(repository)).repositoryId;
+          // A late record of an older cycle's frontier must not move the coordinator back.
+          yield* recordPublishedFrontier(
+            {casRoot: cas, organization: 'acme', repositoryId, threadnoteHome: publisherHome},
+            {
+              branch: 'refs/heads/main',
+              descriptorDigest: bootstrapped.descriptorDigest,
+              envelopeDigest: bootstrapped.envelopeDigest,
+              generation: bootstrapped.generation,
+              manifestDigest: bootstrapped.manifestDigest,
+              repositoryId,
+              sourceCommit: bootstrapped.sourceCommit,
+            },
+          );
           const coordinator = yield* loadGraphShareCoordinatorState({
             organization: 'acme',
-            repositoryId: (yield* resolveRepositoryIdentity(repository)).repositoryId,
+            repositoryId,
             threadnoteHome: publisherHome,
           });
-          expect(coordinator.machine.generation).toBe(
-            Math.max(...EffectArray.map(results, result => result.generation)),
-          );
+          expect(coordinator.machine.generation).toBe(2);
         }).pipe(provideTestLayer(ApplicationLayer)),
       ),
     180_000,

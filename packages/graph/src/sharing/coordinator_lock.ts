@@ -26,6 +26,7 @@ export function withCoordinatorStateLock<A, E, R>(
  * Serializes publisher cycles in one home. Each cycle builds and promotes the ready graph that it
  * then exports, so a concurrent cycle would move the ready pointer under it. A cycle can run as long
  * as an index build, so a waiter waits without a timeout; a dead holder's lock goes stale.
+ * The lock is not re-entrant: never take it around a caller of advanceGraphPublisherFrontier.
  */
 export function withPublisherCycleLock<A, E, R>(
   options: {readonly threadnoteHome: string},
