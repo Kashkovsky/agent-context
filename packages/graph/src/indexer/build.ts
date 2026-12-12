@@ -8,6 +8,7 @@ import {
   lexicalSnapshotLogicalIdentity,
 } from '../store/lexical_projection.js';
 import {factBodyDiscovery} from '../store/utilities.js';
+import {codeGraphColdIndexDeferralWorthwhile} from '../store/cold_index_deferral.js';
 import {pipe as EffectArrayPipe} from 'effect';
 import {Array as EffectArray} from 'effect';
 import {deferCodeGraphVectorCompletion} from '../vector/publication.js';
@@ -266,6 +267,14 @@ export const buildOwnedCleanSnapshot = Effect.fn('codeGraph.buildOwnedCleanSnaps
         input.force && input.sourceVerification === undefined
           ? yield* input.store.resumableForcedBuild(input.layout.databasePath, input.logicalSnapshotId)
           : undefined;
+      // No reuse applies, so this is a full materialization. Detached superseded snapshots would only block
+      // the cold-index path and double the home; the store declines while any snapshot can serve a query.
+      if (resumed === undefined && codeGraphColdIndexDeferralWorthwhile(input.inventory.files)) {
+        yield* input.store.reclaimDetachedSnapshotsForColdBuild(
+          input.layout.databasePath,
+          retiredSnapshotCleanupReporter(input.onProgress),
+        );
+      }
       const building: CodeGraphSnapshot = resumed ?? {
         commit: input.identity.headCommit,
         dirty: false,

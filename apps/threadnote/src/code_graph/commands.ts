@@ -91,6 +91,7 @@ import {
 import {exportCodeGraph, type CodeGraphExportFormat, type CodeGraphExportLimit} from '@threadnote/graph/export';
 import {readCodeGraphBuildStatuses, selectCodeGraphBuildStatuses} from '@threadnote/graph/build_status';
 import {compactCodeGraphStorage, inspectCodeGraphStorage, type CodeGraphStorage} from '@threadnote/graph/storage';
+import {closeOutCodeGraphIndexStorage} from '@threadnote/graph/maintenance/index_closeout';
 import {
   resolveCodeGraphStatusOptions,
   serializeCodeGraphStatusV5,
@@ -887,6 +888,11 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
   // --no-vectors takes priority over --wait-vectors; --background-vectors is the default and changes nothing.
   const vectorPolicy = options.noVectors === true ? 'off' : options.waitVectors === true ? 'wait' : 'background';
   const withInterruptionReport = withCodeGraphIndexInterruptionReport(options, codeGraphRuntimeReplaced);
+  const storageCloseoutInput = {
+    checkoutId: identity.checkoutId,
+    threadnoteHome: config.agentContextHome,
+    worktreeId: identity.worktreeId,
+  };
   if (options.json) {
     const reportProgress = yield* makeCodeGraphJsonProgressReporter({
       displayName: identity.displayName,
@@ -904,7 +910,8 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
       })
       .pipe(withInterruptionReport);
     const vectors = codeGraphIndexVectors(vectorPolicy, summary.semantic);
-    yield* writeFinalCliOutput(JSON.stringify({type: 'code-graph-index', version: 1, ...summary, vectors}));
+    const storage = yield* closeOutCodeGraphIndexStorage(storageCloseoutInput);
+    yield* writeFinalCliOutput(JSON.stringify({type: 'code-graph-index', version: 1, ...summary, vectors, storage}));
     return;
   }
   yield* Console.log(`Indexing code graph: ${identity.displayName}`);
@@ -942,6 +949,12 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
   if (summary.semantic !== undefined) yield* Console.log(`Semantic vectors: ${summary.semantic.state}`);
   const vectors = codeGraphIndexVectors(vectorPolicy, summary.semantic);
   if (vectors.nextAction !== undefined) yield* Console.log(vectors.nextAction);
+  const storage = yield* closeOutCodeGraphIndexStorage(storageCloseoutInput);
+  if (storage.retiredSnapshots > 0 || storage.reclaimedBytes > 0) {
+    yield* Console.log(
+      `Superseded snapshots retired: ${storage.retiredSnapshots}; storage reclaimed: ${formatBytes(storage.reclaimedBytes)}.`,
+    );
+  }
 });
 
 const pendingVectorStates: ReadonlySet<string> = new Set(['queued', 'embedding', 'deferred']);

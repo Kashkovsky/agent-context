@@ -45,7 +45,7 @@ describe('code graph snapshot retention', () => {
             0,
             (total, value) => total + estimatedCodeGraphSnapshotRetentionBytes(value),
           );
-          if (retained.length > 1) expect(bytes).toBeLessThanOrEqual(CODE_GRAPH_DETACHED_READY_ESTIMATED_BYTES_MAXIMUM);
+          expect(bytes).toBeLessThanOrEqual(CODE_GRAPH_DETACHED_READY_ESTIMATED_BYTES_MAXIMUM);
         }
         expect(EffectArray.every(first.retain, value => !value.hasNewerEquivalent)).toBe(true);
       }),
@@ -53,7 +53,7 @@ describe('code graph snapshot retention', () => {
     );
   });
 
-  it('always keeps the newest unique detached snapshot even when its estimate alone exceeds the byte cap', () => {
+  it('retires a detached snapshot whose estimate alone exceeds the byte cap', () => {
     const candidate: CodeGraphSnapshotRetentionCandidate = {
       commit: Effect.pipe('a', EffectString.repeat(40)),
       completedAt: '2026-08-10T00:00:00.000Z',
@@ -64,6 +64,6 @@ describe('code graph snapshot retention', () => {
       repositoryId: Effect.pipe('b', EffectString.repeat(64)),
       symbolCount: 1_000_000,
     };
-    expect(selectCodeGraphSnapshotRetention([candidate]).retain).toEqual([candidate]);
+    expect(selectCodeGraphSnapshotRetention([candidate])).toEqual({retain: [], retire: [candidate]});
   });
 });

@@ -36,7 +36,8 @@ export interface CodeGraphSnapshotRetentionSelection {
  * Deterministic warm-cache policy. Authority-protected snapshots never enter
  * this selector; among detached candidates it keeps the newest bounded set,
  * coalesces graph-equivalent SHAs, and applies both count and measured-baseline
- * byte estimates without making physical-allocation claims.
+ * byte estimates without making physical-allocation claims. A single snapshot
+ * over the byte cap is retired as well.
  */
 export function selectCodeGraphSnapshotRetention(
   candidates: readonly CodeGraphSnapshotRetentionCandidate[],
@@ -64,8 +65,8 @@ export function selectCodeGraphSnapshotRetention(
     const duplicate = candidate.hasNewerEquivalent || equivalent.has(equivalenceKey);
     equivalent.add(equivalenceKey);
     const estimatedBytes = estimatedCodeGraphSnapshotRetentionBytes(candidate);
-    const exceedsBytes =
-      retainedCount > 0 && retainedBytes > CODE_GRAPH_DETACHED_READY_ESTIMATED_BYTES_MAXIMUM - estimatedBytes;
+    // The cap applies to the first snapshot too: a repository-sized superseded snapshot is not kept as warm cache.
+    const exceedsBytes = retainedBytes > CODE_GRAPH_DETACHED_READY_ESTIMATED_BYTES_MAXIMUM - estimatedBytes;
     if (duplicate || retainedCount >= CODE_GRAPH_DETACHED_READY_COUNT_MAXIMUM || exceedsBytes) {
       retire.push(candidate);
       continue;
@@ -158,7 +159,7 @@ export const retireExcessReadySnapshotsPage = Effect.fn('codeGraph.retireExcessR
         GROUP BY repository_id
        HAVING COUNT(*) > ${CODE_GRAPH_DETACHED_READY_COUNT_MAXIMUM}
           OR SUM(has_newer_equivalent) > 0
-          OR (COUNT(*) > 1 AND SUM(estimated_bytes) > ${CODE_GRAPH_DETACHED_READY_ESTIMATED_BYTES_MAXIMUM})
+          OR SUM(estimated_bytes) > ${CODE_GRAPH_DETACHED_READY_ESTIMATED_BYTES_MAXIMUM}
         ORDER BY repository_id
         LIMIT 1
      )
