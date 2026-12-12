@@ -3589,11 +3589,14 @@ describe('native task actions', () => {
         });
         expect(busy.retryAfterMilliseconds).toBeLessThanOrEqual(60_000);
         expect(busy.message).toContain(`The checkout ${root} has that source at HEAD ${advancedHead}`);
-        // A build that does not run (here a recent start that is not live) is not a busy wait.
+        // A checkout build that does not run (here a recent start that is not live) is not a busy wait; the refusal
+        // names the delivered commit and the detached index of that commit, which a branch switch does not disturb.
         const stalled = yield* refused(finish({}, {}, true));
         expect(stalled).toMatchObject({code: 'job-capability'});
         expect(stalled.retryable).toBeUndefined();
-        expect(stalled.message).toContain('no background index will make it ready');
+        expect(stalled.message).toContain(`cited source of delivered commit ${advancedHead}`);
+        expect(stalled.message).toContain('its own index will not make it ready');
+        expect(stalled.message).toContain(`worktree add --detach "$tmp" ${advancedHead}`);
         expect(spawned).toHaveLength(1);
         // A HEAD without the delivery is not indexed: the refusal names a separate detached worktree instead.
         yield* f.git(['checkout', '--detach', base]);
@@ -4134,6 +4137,16 @@ describe('native task actions', () => {
           (yield* readNativeWorkflowState(f.config, 'native-run'))!,
         );
         expect(JSON.stringify(owners.unresolved)).not.toContain('watch-source-head-mismatch');
+        // Closeout cites the delivered phase head, not the checkout HEAD that descends from it, so that commit is
+        // indexed in a temporary detached worktree.
+        const delivery = yield* f.fs.makeTempDirectoryScoped({prefix: 'threadnote-delivered-'});
+        yield* f.git(['worktree', 'add', '--detach', delivery, deliveredHead]);
+        yield* (yield* CodeGraphIndexer).index({
+          cwd: delivery,
+          threadnoteHome: f.config.agentContextHome,
+          ensureVectors: false,
+        });
+        yield* f.git(['worktree', 'remove', '--force', delivery]);
         const closeout = object(
           yield* runNativeTaskAction(f.config, {
             command: 'finish',

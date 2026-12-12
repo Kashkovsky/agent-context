@@ -69,7 +69,7 @@ const taskJobSummary = (value: unknown): Record<string, unknown> => {
             'The closeout journal advanced after this job started. Retry with resume:true and the same reference; while the same closeout is still in progress, the runtime continues it in a new job on its current revision.',
         }
       : value.code === 'job-source-drift' && typeof value.nextAction === 'string'
-        ? {nextAction: `${value.nextAction} Retry with resume:true and the same reference.`}
+        ? {nextAction: `${value.nextAction} To resume this job, retry with resume:true and the same reference.`}
         : value.code === 'invalid-closeout' && value.status === 'failed'
           ? {
               nextAction:

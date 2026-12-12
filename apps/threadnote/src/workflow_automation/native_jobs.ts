@@ -54,6 +54,7 @@ import {
   nativeCloseoutDeliveredHead,
   nativeCloseoutDelivery,
 } from './closeout_source.js';
+import * as drift from './native_job_drift.js';
 import {warmWorkflowCheckoutGraph, warmWorkflowDeliveredCommitGraph} from './graph.js';
 import {graphShareCommitIsAncestor} from '@threadnote/graph/sharing/git';
 import type {NativeWorkflowState} from '@threadnote/workflow-automations/native';
@@ -525,7 +526,6 @@ function validWitness(value: unknown, bindingId: string): value is NativeJobSour
         // As at capture, an anchored witness may cite another commit's snapshot; the content hash proves the bytes.
         (witness.anchored === undefined && citation.sourceCommit !== witness.head) ||
         citation.sourceDirty ||
-        citation.evidenceRetention !== 'capsule-retained' ||
         !codeGraphFileContentHashMatchesBytes(
           citation.fileContentHash.value,
           witness.objectFormat,
@@ -1011,20 +1011,22 @@ const graphIndexCommand = (project: string | undefined) =>
  * The refusal when no ready snapshot has the cited source of a commit: a delivered closeout at admission, or the
  * admitted source of a job whose capture needs the checkout graph. It is a busy refusal only while a background index
  * of the clean checkout HEAD can make one: HEAD is that commit, or (for a delivery) contains it with the same cited
- * files, and no ready clean snapshot at HEAD exists yet. Otherwise a delivery names commands that index the delivered
- * commit in a separate detached worktree, and a live job names the index to run in its checkout. A failed or absent
- * build never gives a busy refusal, so a job does not loop.
+ * files, and no ready clean snapshot at HEAD exists yet. Otherwise a delivery indexes the source commit in a separate
+ * detached worktree, which a checkout that switches branches does not disturb, or names the commands that do so; a live
+ * job names the index to run in its checkout. A failed or absent build never gives a busy refusal, so a job does not
+ * loop. Each message names the delivered commit.
  */
 const graphEvidenceRefusal = Effect.fn('nativeJobs.graphEvidenceRefusal')(function* (
   config: RuntimeConfig,
   root: string,
   project: string | undefined,
   anchored: string,
-  mergeCommit: string | undefined,
+  delivery: {readonly head: string; readonly mergeCommit?: string | undefined} | undefined,
   paths: readonly string[],
   job?: {readonly runId: string; readonly jobId: string; readonly delivered: boolean; readonly closeout: boolean},
 ) {
   const live = job !== undefined && !job.delivered;
+  const mergeCommit = delivery?.mergeCommit;
   const head = yield* gitText(root, ['rev-parse', '--verify', 'HEAD']);
   const dirty = (yield* gitText(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none'])).length > 0;
   // A live job reads its exact admitted HEAD, so only that HEAD can make its evidence.
@@ -1035,7 +1037,13 @@ const graphEvidenceRefusal = Effect.fn('nativeJobs.graphEvidenceRefusal')(functi
   const sameFiles =
     head === anchored || (contains && (yield* gitSucceeds(root, ['diff', '--quiet', anchored, head, '--', ...paths])));
   const build = !dirty && sameFiles ? yield* warmWorkflowCheckoutGraph(config, root, project, head) : undefined;
-  const missing = `No ready graph snapshot has the cited source of ${live ? 'admitted' : 'delivered'} commit ${anchored}.`;
+  const missing = `No ready graph snapshot has the cited source of ${
+    live
+      ? `admitted commit ${anchored}`
+      : delivery && delivery.head !== anchored
+        ? `closeout source commit ${anchored}, which contains delivered commit ${delivery.head}`
+        : `delivered commit ${anchored}`
+  }.`;
   const resume = job ? `resume job ${job.jobId} in run ${job.runId}` : undefined;
   const retry = resume ? `Then ${resume}.` : 'Then retry the same request. No job was accepted.';
   // Only a build that runs or waits for another build makes the snapshot; a failed or absent one needs the user.
@@ -1052,7 +1060,7 @@ const graphEvidenceRefusal = Effect.fn('nativeJobs.graphEvidenceRefusal')(functi
       retryable: true,
       retryAfterMilliseconds: build.retryAfterMilliseconds,
     });
-  if (build)
+  if (build && live)
     return yield* WorkflowAutomationError.make({
       code: 'job-capability',
       message: `${missing} The checkout ${root} has that source at HEAD ${head}, but no background index will make it ready. ${build.sentence} ${retry}`,
@@ -1068,13 +1076,16 @@ const graphEvidenceRefusal = Effect.fn('nativeJobs.graphEvidenceRefusal')(functi
             : `already has a ready snapshot at HEAD ${head} without the cited source`
       }. With ${anchored} checked out there and no uncommitted changes, run \`${graphIndexCommand(project)}\` in ${root}. ${retry}`,
     });
-  const reason = dirty
-    ? 'has uncommitted changes'
-    : !contains
-      ? `is at HEAD ${head}, which does not contain the delivery`
-      : !sameFiles
-        ? `has other cited file content at HEAD ${head}`
-        : `already has a ready snapshot at HEAD ${head} without the delivered source`;
+  // A checkout index that does not run falls back to the detached index of the source commit below.
+  const reason = build
+    ? `has that source at HEAD ${head}, but its own index will not make it ready (${build.sentence})`
+    : dirty
+      ? 'has uncommitted changes'
+      : !contains
+        ? `is at HEAD ${head}, which does not contain the delivery`
+        : !sameFiles
+          ? `has other cited file content at HEAD ${head}`
+          : `already has a ready snapshot at HEAD ${head} without the delivered source`;
   const repo = shellQuote(root);
   const fetch = (yield* gitSucceeds(root, ['cat-file', '-e', `${anchored}^{commit}`]))
     ? ''
@@ -1224,7 +1235,7 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
   )
     return yield* fail(
       'job-source-drift',
-      `The prepared closeout transaction names source ${closeout.source.head} in ${closeout.source.repo}, but the job source is ${firstHead} in ${root}. Retry workflow_task_finish with the same proposal to prepare a closeout for the current source.`,
+      `The prepared closeout transaction names source ${closeout.source.head} in ${closeout.source.repo}, but the job source is ${firstHead} in ${root}. Check out ${closeout.source.head} in ${closeout.source.repo} with no uncommitted changes, then retry the same finish. No job was accepted.`,
     );
   const proposal = work.proposal;
   const proposalCodeRefs = Schema.is(
@@ -1278,22 +1289,24 @@ const captureWitness = Effect.fn('nativeJobs.captureWitness')(function* (
         'job-capability',
         `Exact current citation evidence is unavailable. Run \`${graphIndexCommand(state.graphProject)}\` from the original checkout, then retry the same save unchanged. No job was accepted.`,
       );
-    return yield* graphEvidenceRefusal(config, root, state.graphProject, anchored, delivery?.mergeCommit, graphRefs);
+    return yield* graphEvidenceRefusal(config, root, state.graphProject, anchored, delivery, graphRefs);
   }
   if (!captured.ok)
     return yield* fail('job-capability', 'Exact current citation evidence could not be retained before acceptance.');
   const citations = captured.citations;
+  // The witness retains each cited blob and checks its hash below, so a citation needs no capsule (a large file has none).
   if (
     EffectArray.some(
       citations,
       citation =>
         // A delivered closeout may cite another commit's snapshot; the blob check below proves the same bytes.
-        (anchored === undefined && citation.sourceCommit !== firstHead) ||
-        citation.sourceDirty ||
-        citation.evidenceRetention !== 'capsule-retained',
+        (anchored === undefined && citation.sourceCommit !== firstHead) || citation.sourceDirty,
     )
   )
-    return yield* fail('job-capability', 'Background citations require retained exact clean source evidence.');
+    return yield* fail(
+      'job-capability',
+      `Background citations require clean committed source evidence at ${firstHead}. Commit or remove uncommitted changes to the cited files, index the graph, then retry. No job was accepted.`,
+    );
   const paths = [
     ...new Set([
       ...(document?.source ? EffectArray.map(document.source.files, file => file.path) : []),
@@ -1397,11 +1410,7 @@ export const assertNativeJobLiveSource = Effect.fn('nativeJobs.assertLiveSource'
   if (drifted.length)
     return yield* fail(
       'job-source-drift',
-      `Job source drifted: ${EffectArray.join(drifted, ', ')}. ${
-        view.anchored
-          ? `Fetch commit ${view.head}, then retry.`
-          : `Check out ${view.head} with no uncommitted changes, then retry.`
-      }`,
+      `Job source drifted: ${EffectArray.join(drifted, ', ')}. ${drift.nativeJobSourceDriftAction(view)}`,
     );
 });
 const launch = Effect.fn('nativeJobs.launch')(function* (config: RuntimeConfig, runId: string, jobId: string) {
@@ -1717,7 +1726,7 @@ export const runNativeJobWorker = Effect.fn('nativeJobs.worker')(function* <R>(
                 controller?.state.graphProject,
                 view.head,
                 view.anchored && controller?.state.cycle
-                  ? nativeCloseoutDelivery(controller.state.cycle.state)?.mergeCommit
+                  ? nativeCloseoutDelivery(controller.state.cycle.state)
                   : undefined,
                 view.citationRefs,
                 {runId, jobId, delivered: view.anchored === true, closeout: closeoutWork(input.work)},
@@ -1796,11 +1805,21 @@ export const runNativeJob = Effect.fn('nativeJobs.dispatch')(function* <R>(
       work.action === 'closeout'
         ? yield* readNativeCloseoutJobEpoch(config, request.runId, request.generation, work.command)
         : undefined;
-    const jobId = nativeJobId(stored.state.bindingId, work, admissionEpoch);
+    let jobId = nativeJobId(stored.state.bindingId, work, admissionEpoch);
     if (request.jobId !== undefined && request.jobId !== jobId)
       return yield* fail('job-identity-conflict', 'Submit must use the one derived identity for this exact work.');
-    const existing = yield* read(config, request.runId, jobId);
+    let existing = yield* read(config, request.runId, jobId);
     const digest = sha256HexSync(stableJson(work));
+    // A preparation blocked by source drift gets a successor for the current source, not the same blocked job.
+    for (let replaced = 0; existing && drift.replaceableNativeJobSourceDrift(existing.state, work); replaced++) {
+      if (replaced >= drift.maximumNativeJobDriftSuccessors)
+        return yield* fail(
+          'job-capability',
+          `The closeout source moved ${drift.maximumNativeJobDriftSuccessors} times during preparation. Keep the checkout at one commit, then resume job ${jobId} in run ${request.runId}.`,
+        );
+      jobId = nativeJobId(stored.state.bindingId, {work, supersedes: jobId}, admissionEpoch);
+      existing = yield* read(config, request.runId, jobId);
+    }
     if (existing) {
       if (existing.state.intentDigest !== digest)
         return yield* fail('job-intent-conflict', 'This job identity belongs to a different exact request.');
