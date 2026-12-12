@@ -1,4 +1,5 @@
 import {Array as EffectArray, Duration, Effect, FileSystem, Option, Path, Schema, String as EffectString} from 'effect';
+import {fromPromiseInterruptible} from '@threadnote/platform/errors';
 import {syncDirectoryBestEffort, syncWritableFile} from '@threadnote/platform/file/durability';
 
 export class TeamMemoryObjectStoreError extends Schema.TaggedError<
@@ -61,7 +62,7 @@ export function makeS3ObjectStore(config: TeamMemoryS3Config): TeamMemoryObjectS
   const base = prefix === '' ? '' : `${prefix}/`;
   const full = (key: string) => `${base}${key}`;
   const call = <A>(operation: string, key: string, run: () => Promise<A>) =>
-    Effect.tryPromise({catch: failure(operation, key), try: run}).pipe(
+    fromPromiseInterruptible(run, failure(operation, key)).pipe(
       Effect.timeoutOrElse({
         duration: S3_CALL_TIMEOUT,
         orElse: () => Effect.fail(failure(operation, key)(new Error('The S3 call timed out.'))),

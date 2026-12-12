@@ -14,6 +14,7 @@ import * as FetchHttpClient from 'effect/http/FetchHttpClient';
 import * as HttpClient from 'effect/http/HttpClient';
 import * as HttpClientRequest from 'effect/http/HttpClientRequest';
 import * as HttpServerResponse from 'effect/http/HttpServerResponse';
+import {fromPromiseInterruptible} from '@threadnote/platform/errors';
 import {memoryIdFromIdentityAlias} from '@threadnote/memory/identity-alias';
 import {parseResourceId, resourceIdIsWithin, resourceIdWithoutAnchor} from '@threadnote/store/resource-id';
 import {optionalResourceUri, requiredResourceUriList} from '../mcp/server/common.js';
@@ -297,7 +298,10 @@ const annotateLocal = <E, R>(
   Effect.gen(function* () {
     const response = yield* local;
     const web = HttpServerResponse.toWeb(response);
-    const body = yield* Effect.promise(() => web.text());
+    const body = yield* fromPromiseInterruptible(
+      () => web.text(),
+      cause => cause,
+    ).pipe(Effect.orDie);
     const payload = parseJsonRpc(body);
     if (payload === undefined || !Predicate.isObject(payload.result))
       return HttpServerResponse.text(body, {

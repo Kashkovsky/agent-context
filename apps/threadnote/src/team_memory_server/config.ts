@@ -14,6 +14,7 @@ import {
   Semaphore,
   String as EffectString,
 } from 'effect';
+import {fromPromiseInterruptible} from '@threadnote/platform/errors';
 import {sha256HexSync} from '@threadnote/platform/sha256';
 import type {RuntimeConfig} from '@threadnote/workspace/config';
 import {cursorCloudMemoryRoot, type CursorCloudMemoryScope, type CursorCloudShareScope} from '../cursor/cloud.js';
@@ -466,9 +467,11 @@ export const onboardTeamMemoryShare = Effect.fnUntraced(function* (
   let team = (yield* readTeamsFile(runtime)).teams[share.id];
   if (team === undefined && share.remote !== undefined) {
     const remote = share.remote;
-    const [{recoverShareInit, runShareInit}, {finishShareOnboarding, markShareOnboarding}] = yield* Effect.promise(() =>
-      Promise.all([import('../share/admin.js'), import('./reconcile.js')]),
-    );
+    const [{recoverShareInit, runShareInit}, {finishShareOnboarding, markShareOnboarding}] =
+      yield* fromPromiseInterruptible(
+        () => Promise.all([import('../share/admin.js'), import('./reconcile.js')]),
+        cause => cause,
+      ).pipe(Effect.orDie);
     const cloned = yield* Effect.gen(function* () {
       yield* markShareOnboarding(runtime.agentContextHome, share.id);
       const options = {
