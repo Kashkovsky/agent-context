@@ -1018,13 +1018,25 @@ export const repositoryChangesSince = Effect.fn('codeGraph.repositoryChangesSinc
   cwd: string,
   base: string,
 ) {
+  const system = yield* SystemInfo;
   const verified = yield* runCommandEffect(
     'git',
     ['-C', cwd, 'rev-parse', '--verify', '--end-of-options', `${base}^{commit}`],
-    {
-      maxOutputBytes: 1_024,
-      timeoutMs: 30_000,
-    },
+    // English messages, so an unresolvable base can be read from standard error.
+    {env: {...system.environment(), LC_ALL: 'C'}, maxOutputBytes: 1_024, timeoutMs: 30_000},
+  ).pipe(
+    Effect.catchTag('CommandFailed', error =>
+      Effect.fail<CodeGraphRepositoryError | typeof error>(
+        // Only a base that git cannot resolve gets impact guidance; other git failures keep their own message.
+        /Needed a single revision|unknown revision|bad revision/i.test(error.stderr)
+          ? CodeGraphRepositoryError.make({
+              message:
+                `Impact base ${base} does not name a commit in this checkout (for example a shallow clone or the first commit). ` +
+                'Name a symbol or path to measure its impact, or give a base commit that exists.',
+            })
+          : error,
+      ),
+    ),
   );
   const objectId = Effect2.pipe(verified.stdout, EffectString.trim);
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(objectId)) {

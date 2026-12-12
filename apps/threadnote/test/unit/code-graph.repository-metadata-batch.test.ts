@@ -8,7 +8,11 @@ import {Effect, FileSystem, Layer, Path} from 'effect';
 import {TestClock} from 'effect/testing';
 import fc from 'fast-check';
 import {describe, expect, it} from 'vitest';
-import {parseRepositoryIdentityMetadata, resolveRepositoryIdentityDetail} from '@threadnote/graph/repository';
+import {
+  parseRepositoryIdentityMetadata,
+  repositoryChangesSince,
+  resolveRepositoryIdentityDetail,
+} from '@threadnote/graph/repository';
 import {
   CommandExecutor,
   CommandOutputLimitExceeded,
@@ -400,6 +404,37 @@ const routedRepositories = Effect.fn('repositoryMetadataBatchTest.routedReposito
   yield* git(second, ['config', 'core.ignorecase', 'false']);
   yield* directoryLink(first, caller);
   return {first, second, caller, command};
+});
+
+describe('repository changes since a base', () => {
+  effectIt.effect('names the base and the recovery when the base is not a commit', () =>
+    Effect.gen(function* () {
+      const root = yield* tempDirectory('threadnote-impact-base-');
+      yield* git(root, ['init', '-q', '-b', 'main']);
+      yield* git(root, [
+        '-c',
+        'user.name=Threadnote Test',
+        '-c',
+        'user.email=test@threadnote.local',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '--allow-empty',
+        '-qm',
+        'only commit',
+      ]);
+      const error = yield* Effect.flip(repositoryChangesSince(root, 'HEAD~1'));
+      expect(error._tag).toBe('CodeGraphRepositoryError');
+      expect(error.message).toContain('Impact base HEAD~1 does not name a commit');
+      expect(error.message).toContain('Name a symbol or path');
+      expect(error.message).not.toContain('rev-parse');
+      // A base that resolves keeps the existing outcome for an unchanged checkout.
+      expect((yield* Effect.flip(repositoryChangesSince(root, 'HEAD'))).message).toContain('No changed paths');
+      // A checkout that is not a repository keeps the git failure instead of base guidance.
+      const plain = yield* tempDirectory('threadnote-impact-plain-');
+      expect((yield* Effect.flip(repositoryChangesSince(plain, 'HEAD'))).message).not.toContain('Impact base');
+    }).pipe(Effect.scoped, provideTestLayer(platformLayer)),
+  );
 });
 
 const tempDirectory = Effect.fn('repositoryMetadataBatchTest.tempDirectory')(function* (prefix: string) {

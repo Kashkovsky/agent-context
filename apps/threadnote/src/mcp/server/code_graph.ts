@@ -521,9 +521,11 @@ export function registerCodeGraphTool(
           );
         }
         yield* queryTelemetry.annotate;
-        const requestedQuery = Effect2.pipe(query, effectOptionalString =>
-          effectOptionalString == null ? undefined : Effect2.pipe(effectOptionalString, EffectString.trim),
-        );
+        // Impact names its target in query; a symbol (the explain selector) is the same target, not a diff request.
+        const requestedQuery =
+          Effect2.pipe(query, effectOptionalString =>
+            effectOptionalString == null ? undefined : Effect2.pipe(effectOptionalString, EffectString.trim),
+          ) || (operation === 'impact' ? Effect2.pipe(symbol ?? '', EffectString.trim) || undefined : undefined);
         // oxlint-disable-next-line effecttsgo/prefer-effect-string -- Preserve native optional-chain narrowing for `workset`.
         if (workset?.trim()) {
           // oxlint-disable-next-line effecttsgo/prefer-effect-string -- This read uses the value narrowed by the guard above.
