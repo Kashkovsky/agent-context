@@ -992,7 +992,7 @@ describe('Effect CLI', () => {
         'fixture',
       ]);
 
-      const result = await runCli(['graph', 'index', '--home', home, '--cwd', root, '--json']);
+      const result = await runCli(['graph', 'index', '--wait-vectors', '--home', home, '--cwd', root, '--json']);
       const summary = decodeJson(
         Schema.StructWithRest(
           Schema.Struct({
@@ -1049,7 +1049,7 @@ describe('Effect CLI', () => {
         (await execFilePromise('git', ['-C', root, 'rev-parse', 'HEAD'])).stdout,
         EffectString.trim,
       );
-      await runCli(['graph', 'index', '--home', home, '--cwd', root, '--json']);
+      await runCli(['graph', 'index', '--wait-vectors', '--home', home, '--cwd', root, '--json']);
 
       await writeFile(join(root, 'after-pull.ts'), 'export function addedAfterPull(): number { return 2; }\n');
       await execFilePromise('git', ['-C', root, 'add', 'after-pull.ts']);
@@ -1187,7 +1187,9 @@ describe('Effect CLI', () => {
           }),
           [JsonRecordSchema],
         ),
-        JSON.parse((await runCli(['graph', 'index', '--home', home, '--cwd', root, '--json'])).stdout),
+        JSON.parse(
+          (await runCli(['graph', 'index', '--wait-vectors', '--home', home, '--cwd', root, '--json'])).stdout,
+        ),
       );
       expect(recovered.snapshot?.fileCount).toBe(2);
     } finally {
@@ -1243,7 +1245,9 @@ describe('Effect CLI', () => {
           Schema.Struct({snapshot: Schema.StructWithRest(Schema.Struct({id: Schema.String}), [JsonRecordSchema])}),
           [JsonRecordSchema],
         ),
-        JSON.parse((await runCli(['graph', 'index', '--home', home, '--cwd', root, '--json'])).stdout),
+        JSON.parse(
+          (await runCli(['graph', 'index', '--wait-vectors', '--home', home, '--cwd', root, '--json'])).stdout,
+        ),
       );
       await writeFile(join(root, 'index.ts'), 'export function changedForAnalysis(): number { return 2; }\n');
 
@@ -1329,7 +1333,7 @@ describe('Effect CLI', () => {
         'fixture',
       ]);
 
-      await runCli(['graph', 'index', '--home', home, '--cwd', root, '--json']);
+      await runCli(['graph', 'index', '--wait-vectors', '--home', home, '--cwd', root, '--json']);
 
       const result = await runCliThroughJsonPipe([
         'graph',

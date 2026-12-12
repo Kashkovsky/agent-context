@@ -310,7 +310,7 @@ const smokeSelfContained = Effect.scoped(
         return yield* ScriptError.make({message: `Doctor did not report the embedded Bun runtime:\n${doctor}`});
       }
 
-      const indexed = yield* run('graph-index', ['graph', 'index']);
+      const indexed = yield* run('graph-index', ['graph', 'index', '--wait-vectors']);
       if (!/14 symbols|symbols/i.test(indexed)) {
         return yield* ScriptError.make({message: `Standalone graph index did not complete:\n${indexed}`});
       }
@@ -355,7 +355,7 @@ const smokeSelfContained = Effect.scoped(
       yield* verifyMcp(candidate, invocationDirectory, environment, processes, bodyDeadline);
       progress.completed = true;
       if (verifyNativeTypeScript) {
-        yield* run('graph-index', ['graph', 'index'], undefined, 'native');
+        yield* run('graph-index', ['graph', 'index', '--wait-vectors'], undefined, 'native');
         const nativePath = yield* run('graph-path', typeScriptPath, undefined, 'native');
         if (!typeScriptCall.test(nativePath))
           return yield* ScriptError.make({

@@ -8,7 +8,7 @@ export interface CodeGraphIndexRerunOptions {
   readonly full?: boolean;
   readonly json?: boolean;
   readonly noVectors?: boolean;
-  readonly backgroundVectors?: boolean;
+  readonly waitVectors?: boolean;
   readonly project?: string;
 }
 
@@ -20,7 +20,7 @@ function codeGraphIndexRerunCommand(options: CodeGraphIndexRerunOptions): string
       ...(options.project === undefined ? [] : [`--project ${shellQuote(options.project)}`]),
       ...(options.full === true ? ['--full'] : []),
       ...(options.noVectors === true ? ['--no-vectors'] : []),
-      ...(options.backgroundVectors === true ? ['--background-vectors'] : []),
+      ...(options.noVectors !== true && options.waitVectors === true ? ['--wait-vectors'] : []),
       ...(options.json === true ? ['--json'] : []),
     ],
     ' ',

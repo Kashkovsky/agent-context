@@ -113,7 +113,7 @@ describe('code graph sharing Phases 0–2', () => {
       await git(repository, ['add', '.']);
       await commit(repository, 'base');
 
-      await runCli(['graph', 'index', '--home', publisherHome, '--cwd', repository, '--json']);
+      await runCli(['graph', 'index', '--wait-vectors', '--home', publisherHome, '--cwd', repository, '--json']);
       const initialized = decodeJson(
         WorkflowShareOutputSchema,
         JSON.parse(
@@ -140,7 +140,17 @@ describe('code graph sharing Phases 0–2', () => {
       expect(initialized.profileDigest).toMatch(/^sha256:[0-9a-f]{64}$/u);
       await git(repository, ['add', '.threadnote/graph-share.json']);
       await commit(repository, 'enroll graph sharing');
-      await runCli(['graph', 'index', '--full', '--home', publisherHome, '--cwd', repository, '--json']);
+      await runCli([
+        'graph',
+        'index',
+        '--wait-vectors',
+        '--full',
+        '--home',
+        publisherHome,
+        '--cwd',
+        repository,
+        '--json',
+      ]);
       const published = decodeJson(
         PublishedCheckpointSchema,
         JSON.parse(
@@ -180,7 +190,10 @@ describe('code graph sharing Phases 0–2', () => {
 
       const indexed = decodeJson(
         IndexedGraphSchema,
-        JSON.parse((await runCli(['graph', 'index', '--home', clientHome, '--cwd', repository, '--json'])).stdout),
+        JSON.parse(
+          (await runCli(['graph', 'index', '--wait-vectors', '--home', clientHome, '--cwd', repository, '--json']))
+            .stdout,
+        ),
       );
       expect(indexed.snapshot.id).toMatch(/^cgsn_/);
       const provenance = decodeJson(
@@ -223,7 +236,10 @@ describe('code graph sharing Phases 0–2', () => {
       expect(parityStatus).toMatchObject({enrolled: true, trusted: false});
       const localIndexed = decodeJson(
         LocalIndexedGraphSchema,
-        JSON.parse((await runCli(['graph', 'index', '--home', parityHome, '--cwd', repository, '--json'])).stdout),
+        JSON.parse(
+          (await runCli(['graph', 'index', '--wait-vectors', '--home', parityHome, '--cwd', repository, '--json']))
+            .stdout,
+        ),
       );
       expect(localIndexed.snapshot.commit).toBe(indexed.snapshot.commit);
       expect(localIndexed.snapshot.fileCount).toBe(indexed.snapshot.fileCount);
@@ -242,7 +258,7 @@ describe('code graph sharing Phases 0–2', () => {
       );
 
       await writeFile(join(repository, 'src', 'dirty.ts'), 'export const dirty = 2;\n');
-      await runCli(['graph', 'index', '--home', clientHome, '--cwd', repository, '--json']);
+      await runCli(['graph', 'index', '--wait-vectors', '--home', clientHome, '--cwd', repository, '--json']);
       const overlay = decodeJson(
         OverlayQueryResultSchema,
         JSON.parse(
@@ -306,7 +322,17 @@ describe('code graph sharing Phases 0–2', () => {
       await writeFile(join(repository, 'src', 'next.ts'), 'export const next = 3;\n');
       await git(repository, ['add', 'src/next.ts']);
       await commit(repository, 'advance frontier');
-      await runCli(['graph', 'index', '--full', '--home', publisherHome, '--cwd', repository, '--json']);
+      await runCli([
+        'graph',
+        'index',
+        '--wait-vectors',
+        '--full',
+        '--home',
+        publisherHome,
+        '--cwd',
+        repository,
+        '--json',
+      ]);
       const served = decodeJson(
         ServeStatusSchema,
         JSON.parse(
@@ -330,7 +356,10 @@ describe('code graph sharing Phases 0–2', () => {
       expect(served.sourceCommit).not.toBe(idleServe.sourceCommit);
       const advanced = decodeJson(
         AdvancedGraphSchema,
-        JSON.parse((await runCli(['graph', 'index', '--home', clientHome, '--cwd', repository, '--json'])).stdout),
+        JSON.parse(
+          (await runCli(['graph', 'index', '--wait-vectors', '--home', clientHome, '--cwd', repository, '--json']))
+            .stdout,
+        ),
       );
       expect(advanced.snapshot.id).toMatch(/^cgsn_/);
       const worker = decodeJson(
@@ -349,7 +378,10 @@ describe('code graph sharing Phases 0–2', () => {
       await commit(unenrolled, 'local');
       const localIndex = decodeJson(
         LocalIndexedGraphSchema,
-        JSON.parse((await runCli(['graph', 'index', '--home', localHome, '--cwd', unenrolled, '--json'])).stdout),
+        JSON.parse(
+          (await runCli(['graph', 'index', '--wait-vectors', '--home', localHome, '--cwd', unenrolled, '--json']))
+            .stdout,
+        ),
       );
       expect(localIndex.snapshot.id).toMatch(/^cgsn_/);
       const status = decodeJson(
@@ -379,7 +411,7 @@ describe('code graph sharing Phases 0–2', () => {
       await git(repository, ['remote', 'add', 'origin', 'https://github.com/acme/graph-share-miss.git']);
       await git(repository, ['add', '.']);
       await commit(repository, 'base');
-      await runCli(['graph', 'index', '--home', publisherHome, '--cwd', repository, '--json']);
+      await runCli(['graph', 'index', '--wait-vectors', '--home', publisherHome, '--cwd', repository, '--json']);
       await runCli([
         'graph',
         'share',
@@ -427,7 +459,10 @@ describe('code graph sharing Phases 0–2', () => {
       );
       const indexed = decodeJson(
         IndexedGraphSchema,
-        JSON.parse((await runCli(['graph', 'index', '--home', clientHome, '--cwd', repository, '--json'])).stdout),
+        JSON.parse(
+          (await runCli(['graph', 'index', '--wait-vectors', '--home', clientHome, '--cwd', repository, '--json']))
+            .stdout,
+        ),
       );
       expect(indexed.snapshot.id).toMatch(/^cgsn_/);
       expect(indexed.snapshot.symbolCount).toBeGreaterThan(0);
