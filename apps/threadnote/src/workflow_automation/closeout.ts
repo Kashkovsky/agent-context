@@ -58,6 +58,7 @@ import {
   observeNativeCloseoutSource,
 } from './closeout_source.js';
 import {assertNativeJobLiveSource, CurrentNativeJobBoundary, CurrentNativeJobSourceView} from './native_jobs.js';
+import {nativeJobSourceDriftAction} from './native_job_evidence.js';
 import {encodeAuthoringDocument, nativeSpecArtifacts, type NativeAuthoringCall} from './authoring_artifacts.js';
 import {nativeWorkflowError} from './memory.js';
 import {loadNativeCloseoutInputs} from './closeout_inputs.js';
@@ -324,6 +325,8 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
         let saved = yield* readNativeCloseoutJournal(config, request.runId, decodeJournal);
         activeTransactionId = saved?.state.transactionId;
         const admittedJob = yield* CurrentNativeJobSourceView;
+        // An anchored job keeps the commit it was admitted on, so a checkout that moves on is no source drift.
+        const admittedAnchor = admittedJob?.anchored ? admittedJob.head : undefined;
         const assertJobPrepareBasis = (source: Journal['source'], bindingId: string) =>
           Effect.gen(function* () {
             if (
@@ -346,7 +349,7 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
                     Boolean,
                   ),
                   '; ',
-                )}. Submit a new workflow_task_finish request with the same proposal to admit a job for the current source.`,
+                )}. ${nativeJobSourceDriftAction(admittedJob, request.command === 'prepare')}`,
               );
           });
         const assertJobPrepareLive = admittedJob ? assertNativeJobLiveSource(admittedJob) : Effect.void;
@@ -387,7 +390,13 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
             'Closeout receipts changed. Read their current revision before retrying.',
           );
         if (request.command === 'validation-input') {
-          const inputs = yield* loadNativeCloseoutInputs(config, request.runId, request.generation, call);
+          const inputs = yield* loadNativeCloseoutInputs(
+            config,
+            request.runId,
+            request.generation,
+            call,
+            admittedAnchor,
+          );
           return {
             protocolVersion: 1,
             executorVersion: 1,
@@ -415,7 +424,13 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
                   'closeout-intent-conflict',
                   'Resume or recover the original admitted proposal first.',
                 );
-              const inputs = yield* loadNativeCloseoutInputs(config, request.runId, request.generation, call);
+              const inputs = yield* loadNativeCloseoutInputs(
+                config,
+                request.runId,
+                request.generation,
+                call,
+                admittedAnchor,
+              );
               if (hash(inputs.source) !== hash(saved.state.source) || hash(inputs.cycle) !== hash(saved.state.cycle))
                 return yield* fail('closeout-drift', 'The uncommitted readmission source or acceptance changed.');
               yield* requireCanonicalNativeCloseoutMerges(inputs.cycle, inputs.source, true);
@@ -445,6 +460,22 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
                   'closeout-intent-conflict',
                   'Resume this admitted closeout; its evidence cannot be replaced.',
                 );
+              // A job for another source never completes a preparation made for this one.
+              if (
+                admittedJob &&
+                (saved.state.bindingId !== admittedJob.bindingId ||
+                  saved.state.source.repo !== admittedJob.repo ||
+                  saved.state.source.head !== admittedJob.head ||
+                  saved.state.source.tree !== admittedJob.tree)
+              )
+                return yield* fail(
+                  'job-source-drift',
+                  `This closeout is already prepared for source ${saved.state.source.head}, not for the job source ${admittedJob.head}. ${nativeJobSourceDriftAction(
+                    {...saved.state.source, anchored: admittedJob.anchored},
+                    false,
+                    'submit the same proposal again without its reference',
+                  )}`,
+                );
               return summary(saved.state, saved.revision);
             }
             const controller = yield* readNativeWorkflowState(config, request.runId);
@@ -455,7 +486,13 @@ export const runNativeCloseout = <R>(config: RuntimeConfig, input: unknown, nati
             if ((saved.state.history?.length ?? 0) >= 4)
               return yield* fail('closeout-capacity', 'Retained closeout admission history is full.');
           }
-          const inputs = yield* loadNativeCloseoutInputs(config, request.runId, request.generation, call);
+          const inputs = yield* loadNativeCloseoutInputs(
+            config,
+            request.runId,
+            request.generation,
+            call,
+            admittedAnchor,
+          );
           yield* requireCanonicalNativeCloseoutMerges(inputs.cycle, inputs.source);
           yield* assertJobPrepareBasis(inputs.source, inputs.binding.bindingId);
           if (saved?.state.status === 'superseded')

@@ -342,7 +342,7 @@ describe('native Git observations', () => {
       expect(yield* f.fs.readFile(index)).toEqual(before);
     }).pipe(run),
   );
-  effectIt.effect('anchors a merged closeout on an accepted clean checkout or the delivered commit', () =>
+  effectIt.effect('anchors a merged closeout on the admitted or delivered commit before an accepted checkout', () =>
     Effect.gen(function* () {
       const f = yield* nativeFixture();
       const repo = yield* f.fs.realPath(f.repo);
@@ -357,11 +357,19 @@ describe('native Git observations', () => {
       yield* commit(repo);
       const next = EffectString.trim(yield* git(repo, 'rev-parse', 'HEAD'));
       const accept = (value: boolean) => () => Effect.succeed(value);
-      expect(yield* captureNativeCloseoutSource(repo, delivered, accept(true))).toMatchObject({head: next});
       const anchored = {repo, head: delivered, tree, clean: true};
-      expect(yield* captureNativeCloseoutSource(repo, delivered, accept(false))).toEqual(anchored);
-      yield* f.fs.writeFileString(f.path.join(repo, 'next.ts'), 'next, uncommitted\n');
+      // The accepted delivered commit wins over an accepted checkout, so moving the checkout keeps the source.
       expect(yield* captureNativeCloseoutSource(repo, delivered, accept(true))).toEqual(anchored);
+      const onlyCheckout = (source: {readonly head: string}) => Effect.succeed(source.head === next);
+      expect(yield* captureNativeCloseoutSource(repo, delivered, onlyCheckout)).toMatchObject({head: next});
+      expect(yield* captureNativeCloseoutSource(repo, delivered, accept(false))).toEqual(anchored);
+      // An admitted job keeps its own commit whatever the checkout or the delivered commit is.
+      expect(yield* captureNativeCloseoutSource(repo, delivered, accept(true), next)).toMatchObject({
+        head: next,
+        clean: true,
+      });
+      yield* f.fs.writeFileString(f.path.join(repo, 'next.ts'), 'next, uncommitted\n');
+      expect(yield* captureNativeCloseoutSource(repo, delivered, onlyCheckout)).toEqual(anchored);
       const missing = pipe('0', EffectString.repeat(delivered.length));
       refused(yield* Effect.result(captureNativeCloseoutSource(repo, missing, accept(true))), 'closeout-source-drift');
     }).pipe(run),

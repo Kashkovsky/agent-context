@@ -80,12 +80,16 @@ const base = (runId: string, generation: string, action: string) => ({
   generation,
 });
 
-/** Loads live owned inputs only. It does not publish, retire artifacts, or change workflow state. */
+/**
+ * Loads live owned inputs only. It does not publish, retire artifacts, or change workflow state. `admitted` is the
+ * commit an anchored closeout job was admitted on; the job keeps that source when the checkout moves on.
+ */
 export const loadNativeCloseoutInputs = Effect.fn('workflowAutomation.closeout.loadInputs')(function* <R>(
   config: RuntimeConfig,
   runId: string,
   generation: string,
   call: NativeAuthoringCall<R>,
+  admitted?: string,
 ) {
   yield* call(base(runId, generation, 'inspect'));
   const stored = yield* readNativeWorkflowState(config, runId);
@@ -279,6 +283,7 @@ export const loadNativeCloseoutInputs = Effect.fn('workflowAutomation.closeout.l
     binding.repo,
     nativeCloseoutDeliveredHead(cycle),
     nativeCloseoutAcceptsSource(cycle),
+    admitted,
   );
   if (!captured.clean) return yield* fail('Closeout requires a clean current source tree.');
   return {
