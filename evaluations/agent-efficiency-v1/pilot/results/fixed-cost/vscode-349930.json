@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "taskId": "vscode#349930",
+  "model": "claude-sonnet-5-5",
+  "agent": {
+    "version": "2.1.327 (Claude Code)",
+    "sha256": "76d48205c926c8a6978cfc2171b631bcd01e20bbadd085638bb2ec57bea91c5b"
+  },
+  "credential": "oauth-token-file",
+  "prompt": "Reply with the single word OK.",
+  "arms": {
+    "bare": {
+      "medianPromptTokens": 22324,
+      "measurements": [
+        {
+          "index": 1,
+          "termination": "completed",
+          "promptTokens": 22324,
+          "totalTokens": 22328,
+          "usage": {
+            "input": 2,
+            "cacheWrite": 9436,
+            "cacheRead": 12886,
+            "output": 4
+          },
+          "usageByModel": {
+            "claude-sonnet-5-5": {
+              "input": 2,
+              "cacheWrite": 9436,
+              "cacheRead": 12886,
+              "output": 4
+            }
+          },
+          "usageSource": "result",
+          "toolCallsInReply": 0,
+          "mcpServers": [],
+          "wallMs": 5736
+        }
+      ]
+    },
+    "threadnote": {
+      "medianPromptTokens": 23858,
+      "measurements": [
+        {
+          "index": 1,
+          "termination": "completed",
+          "promptTokens": 23858,
+          "totalTokens": 23862,
+          "usage": {
+            "input": 2,
+            "cacheWrite": 23856,
+            "cacheRead": 0,
+            "output": 4
+          },
+          "usageByModel": {
+            "claude-sonnet-5-5": {
+              "input": 2,
+              "cacheWrite": 23856,
+              "cacheRead": 0,
+              "output": 4
+            }
+          },
+          "usageSource": "result",
+          "toolCallsInReply": 0,
+          "mcpServers": [
+            {
+              "name": "threadnote",
+              "status": "connected",
+              "source": "dynamic"
+            }
+          ],
+          "wallMs": 6141
+        }
+      ]
+    }
+  },
+  "measuredAt": "2026-12-12T18:16:11.330Z",
+  "toolCommit": "0e4bb1ad2bd205226fc2381cfd6403d08e97c4f7"
+}

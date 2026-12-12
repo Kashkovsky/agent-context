@@ -1,0 +1,195 @@
+[
+  {
+    "turn": 1,
+    "name": "Bash",
+    "input": {
+      "command": "grep -rIl -i \"extension-data\\|canvas\" src/vs --include=*.ts | grep -i -E \"sandbox|agentHost\" | head -20"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 2,
+    "name": "Bash",
+    "input": {
+      "command": "grep -rIl -i \"canvas\" src/vs/platform/agentHost | head -20; grep -rIn \"extension-data\\|extensionData\" src/vs/platform/agentHost | head"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 3,
+    "name": "Bash",
+    "input": {
+      "command": "cd src/vs/platform/agentHost; grep -n \"xtensionHome\\|extensionReadPaths\\|ExtensionData\\|allowWrite\" node/copilot/sandboxConfigForSdk.ts; sed -n 240,275p node/copilot/sandboxConfigForSdk.ts; sed -n 160,230p test/node/sandboxConfigForSdk.test.ts"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 4,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; grep -rn \"extensionHome\\|extension-data\\|extensionData\" node --include=*.ts | grep -v \"^node/copilot/sandboxConfigForSdk.ts\"; sed -n 1060,1110p test/node/copilotSessionLauncher.test.ts"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 5,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; grep -rn \"extensionHome\\|getLaunchConfig\\|requestExtensions\\|buildSandboxConfigForSdk(\\|resolveAttachedPathGrants(\" node | grep -v \"^node/copilot/sandboxConfigForSdk.ts\""
+    },
+    "subagent": false
+  },
+  {
+    "turn": 6,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; sed -n 125,200p node/copilot/sandboxConfigForSdk.ts; sed -n 270,340p node/copilot/sandboxConfigForSdk.ts"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 7,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; sed -n 405,450p node/copilot/copilotSessionSandbox.ts; grep -n \"requestExtensions\\|getLaunchSandboxConfig\" -B3 -A3 node/copilot/copilotSessionLauncher.ts | head -80; git log --oneline | head -3"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 8,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; grep -rn \"extensions: {\\|extensions?: \\|enabled: .*xtension\" node/copilot/*.ts | head -20; grep -n \"xtension\" AGENTS.md | head"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 9,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; grep -rn -i \"canvas data\\|private state\\|extension-data\\|canvas.*sandbox\\|sandbox.*canvas\" --include=*.md --include=*.ts . ../../workbench/contrib/chat 2>/dev/null | grep -v \"^./test\" | head -20"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 10,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; grep -rn -i \"canvas data\\|private state\\|extension-data\\|canvas.*sandbox\\|sandbox.*canvas\" . | grep -v \"^./test\" | head -20; git status --short | head"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 11,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; grep -rn \"getLaunchConfig\\|_extensionHome\\|applyLaunchConfig\\|applyLaunchSandbox\" node | head -30"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 12,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; grep -rn \"home\" node/copilot/copilotHomeService.ts 2>/dev/null | head -20; grep -rln \"ICopilotHomeService\" node | head -5; grep -n \"toSandboxFileSystemPath\" -A12 node/copilot/sandboxConfigForSdk.ts | head -40"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 13,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; grep -rn \"interface ICopilotHomeService\" -B3 -A12 . | head -40"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 14,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs; grep -rn \"ICopilotHomeService\\b\" --include=*.ts -l . | head -3; grep -rn \"copilotHomeService.home\\|get home\" platform/agentHost/node | head"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 15,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; grep -rn \"\\.copilot\\|deniedPaths\" node/copilot/*.ts common/*.ts | grep -v \"^node/copilot/sandboxConfigForSdk\" | head -20"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 16,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; grep -rn \"function getSessionSandboxConfig\" -A50 node common | head -90"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 17,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo; ls node_modules/@github/copilot-sdk/dist 2>/dev/null | head; grep -rn \"extension-data\\|extensionData\" node_modules/@github/copilot-sdk/dist/*.d.ts node_modules/@github/copilot/*.d.ts 2>/dev/null | head"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 18,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo; ls node_modules/@github 2>&1 | head; grep -rl \"extension-data\" node_modules/@github 2>/dev/null | head -5"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 19,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; sed -n 5205,5220p node/copilot/copilotAgent.ts; sed -n 1880,1892p node/copilot/copilotSessionLauncher.ts"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 20,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo; git log -1 --format=%cd; grep -n \"extensionHome\\|extension-data\" -r src/vs/platform/agentHost/node/copilot/copilotSessionSandbox.ts | head; sed -n 340,360p src/vs/platform/agentHost/node/copilot/copilotSessionSandbox.ts"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 21,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs; grep -rn \"denyRead\\|deniedPaths\" --include=*.ts platform/agentHost/common platform/sandbox 2>/dev/null | grep -v test | head -15"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 22,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs; grep -rn \"denyRead\" platform/agentHost/common platform/sandbox workbench/contrib/chat/common 2>/dev/null | grep -v test | head -15"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 23,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs/platform/agentHost; sed -n 90,100p node/copilot/copilotSessionSandbox.ts; sed -n 390,404p node/copilot/copilotSessionSandbox.ts; grep -n \"_updateConfig\" node/copilot/copilotSessionSandbox.ts"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 24,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo; (pnpm run transpile-client >/dev/null 2>&1; node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/node/sandboxConfigForSdk.test.ts 2>&1 | tail -30)",
+      "timeout": 600000
+    },
+    "subagent": false
+  }
+]

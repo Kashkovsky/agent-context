@@ -16,13 +16,13 @@
           "runs": 1,
           "completions": 0,
           "completionRate": 0,
-          "tokens": 154285,
+          "tokens": 1045083,
           "tokensPerCompletion": null,
           "wallMsPerCompletion": null,
           "costUsdPerCompletion": null,
-          "cliReportedCostUsd": 0.09107020000000002,
-          "meanTurns": 6,
-          "meanToolCalls": 5,
+          "cliReportedCostUsd": 0.3677693000000001,
+          "meanTurns": 25,
+          "meanToolCalls": 24,
           "medianFirstReferenceTurn": null,
           "runsReachingReferenceFile": 0,
           "threadnoteToolCalls": {}
@@ -31,16 +31,18 @@
           "runs": 1,
           "completions": 0,
           "completionRate": 0,
-          "tokens": 161092,
+          "tokens": 1076518,
           "tokensPerCompletion": null,
           "wallMsPerCompletion": null,
           "costUsdPerCompletion": null,
-          "cliReportedCostUsd": 0.09622570000000001,
-          "meanTurns": 6,
-          "meanToolCalls": 5,
-          "medianFirstReferenceTurn": null,
-          "runsReachingReferenceFile": 0,
-          "threadnoteToolCalls": {}
+          "cliReportedCostUsd": 0.3924266999999999,
+          "meanTurns": 25,
+          "meanToolCalls": 25,
+          "medianFirstReferenceTurn": 4,
+          "runsReachingReferenceFile": 1,
+          "threadnoteToolCalls": {
+            "mcp__threadnote__context_brief": 1
+          }
         }
       },
       "effects": {
@@ -73,13 +75,13 @@
           "runs": 1,
           "completions": 0,
           "completionRate": 0,
-          "tokens": 154285,
+          "tokens": 1045083,
           "tokensPerCompletion": null,
           "wallMsPerCompletion": null,
           "costUsdPerCompletion": null,
-          "cliReportedCostUsd": 0.09107020000000002,
-          "meanTurns": 6,
-          "meanToolCalls": 5,
+          "cliReportedCostUsd": 0.3677693000000001,
+          "meanTurns": 25,
+          "meanToolCalls": 24,
           "medianFirstReferenceTurn": null,
           "runsReachingReferenceFile": 0,
           "threadnoteToolCalls": {}
@@ -88,16 +90,18 @@
           "runs": 1,
           "completions": 0,
           "completionRate": 0,
-          "tokens": 161092,
+          "tokens": 1076518,
           "tokensPerCompletion": null,
           "wallMsPerCompletion": null,
           "costUsdPerCompletion": null,
-          "cliReportedCostUsd": 0.09622570000000001,
-          "meanTurns": 6,
-          "meanToolCalls": 5,
-          "medianFirstReferenceTurn": null,
-          "runsReachingReferenceFile": 0,
-          "threadnoteToolCalls": {}
+          "cliReportedCostUsd": 0.3924266999999999,
+          "meanTurns": 25,
+          "meanToolCalls": 25,
+          "medianFirstReferenceTurn": 4,
+          "runsReachingReferenceFile": 1,
+          "threadnoteToolCalls": {
+            "mcp__threadnote__context_brief": 1
+          }
         }
       },
       "effects": {
@@ -130,13 +134,13 @@
           "runs": 1,
           "completions": 0,
           "completionRate": 0,
-          "tokens": 154285,
+          "tokens": 1045083,
           "tokensPerCompletion": null,
           "wallMsPerCompletion": null,
           "costUsdPerCompletion": null,
-          "cliReportedCostUsd": 0.09107020000000002,
-          "meanTurns": 6,
-          "meanToolCalls": 5,
+          "cliReportedCostUsd": 0.3677693000000001,
+          "meanTurns": 25,
+          "meanToolCalls": 24,
           "medianFirstReferenceTurn": null,
           "runsReachingReferenceFile": 0,
           "threadnoteToolCalls": {}
@@ -145,16 +149,18 @@
           "runs": 1,
           "completions": 0,
           "completionRate": 0,
-          "tokens": 161092,
+          "tokens": 1076518,
           "tokensPerCompletion": null,
           "wallMsPerCompletion": null,
           "costUsdPerCompletion": null,
-          "cliReportedCostUsd": 0.09622570000000001,
-          "meanTurns": 6,
-          "meanToolCalls": 5,
-          "medianFirstReferenceTurn": null,
-          "runsReachingReferenceFile": 0,
-          "threadnoteToolCalls": {}
+          "cliReportedCostUsd": 0.3924266999999999,
+          "meanTurns": 25,
+          "meanToolCalls": 25,
+          "medianFirstReferenceTurn": 4,
+          "runsReachingReferenceFile": 1,
+          "threadnoteToolCalls": {
+            "mcp__threadnote__context_brief": 1
+          }
         }
       },
       "effects": {
@@ -182,18 +188,18 @@
   ],
   "perTask": [
     {
-      "taskId": "vscode#350666",
+      "taskId": "vscode#349930",
       "bare": {
         "runs": 1,
         "completions": 0,
         "completionRate": 0,
-        "tokens": 154285,
+        "tokens": 1045083,
         "tokensPerCompletion": null,
         "wallMsPerCompletion": null,
         "costUsdPerCompletion": null,
-        "cliReportedCostUsd": 0.09107020000000002,
-        "meanTurns": 6,
-        "meanToolCalls": 5,
+        "cliReportedCostUsd": 0.3677693000000001,
+        "meanTurns": 25,
+        "meanToolCalls": 24,
         "medianFirstReferenceTurn": null,
         "runsReachingReferenceFile": 0,
         "threadnoteToolCalls": {}
@@ -202,16 +208,18 @@
         "runs": 1,
         "completions": 0,
         "completionRate": 0,
-        "tokens": 161092,
+        "tokens": 1076518,
         "tokensPerCompletion": null,
         "wallMsPerCompletion": null,
         "costUsdPerCompletion": null,
-        "cliReportedCostUsd": 0.09622570000000001,
-        "meanTurns": 6,
-        "meanToolCalls": 5,
-        "medianFirstReferenceTurn": null,
-        "runsReachingReferenceFile": 0,
-        "threadnoteToolCalls": {}
+        "cliReportedCostUsd": 0.3924266999999999,
+        "meanTurns": 25,
+        "meanToolCalls": 25,
+        "medianFirstReferenceTurn": 4,
+        "runsReachingReferenceFile": 1,
+        "threadnoteToolCalls": {
+          "mcp__threadnote__context_brief": 1
+        }
       },
       "effects": {
         "tokensRatio": null,
@@ -223,8 +231,8 @@
   ],
   "runs": [
     {
-      "path": "runs/vscode-350666/bare/rep-1/attempt-1",
-      "taskId": "vscode#350666",
+      "path": "runs/vscode-349930/bare/rep-1/attempt-1",
+      "taskId": "vscode#349930",
       "arm": "bare",
       "repetition": 1,
       "attempt": 1,
@@ -232,17 +240,17 @@
       "termination": "completed",
       "infrastructureFailure": false,
       "verified": false,
-      "verifyReason": "fail-to-pass tests fail",
-      "tokens": 154285,
-      "wallMs": 22727,
+      "verifyReason": "empty diff",
+      "tokens": 1045083,
+      "wallMs": 101330,
       "costUsd": null,
-      "turns": 6,
-      "toolCalls": 5,
+      "turns": 25,
+      "toolCalls": 24,
       "firstReferenceTurn": null
     },
     {
-      "path": "runs/vscode-350666/threadnote/rep-1/attempt-1",
-      "taskId": "vscode#350666",
+      "path": "runs/vscode-349930/threadnote/rep-1/attempt-1",
+      "taskId": "vscode#349930",
       "arm": "threadnote",
       "repetition": 1,
       "attempt": 1,
@@ -251,12 +259,12 @@
       "infrastructureFailure": false,
       "verified": false,
       "verifyReason": "fail-to-pass tests fail",
-      "tokens": 161092,
-      "wallMs": 24450,
+      "tokens": 1076518,
+      "wallMs": 108739,
       "costUsd": null,
-      "turns": 6,
-      "toolCalls": 5,
-      "firstReferenceTurn": null
+      "turns": 25,
+      "toolCalls": 25,
+      "firstReferenceTurn": 4
     }
   ]
 }
