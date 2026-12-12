@@ -20,6 +20,7 @@ describe('native watch invocation', () => {
 import {mkdtemp, mkdir, readFile, rm, writeFile} from '@threadnote/testing/node-fs-promises';
 import {tmpdir} from '@threadnote/testing/node-os';
 import {join, resolve} from '@threadnote/testing/node-path';
+import {slowPlatformTimeout} from '@threadnote/testing/slow-platform-timeout';
 
 const eventBoundary = Schema.Struct({
   sequence: Schema.Int,
@@ -553,15 +554,17 @@ process.stdout.write('Queued message bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb for th
     await rm(root, {recursive: true, force: true});
   }
 }
+/** A real collector scenario runs about 30 CLI processes, which take about twice as long on hosted Windows runners. */
+const realCollectorTimeout = slowPlatformTimeout(60_000);
 it(
   'recovers a real collector after a crash and preserves delivery and durable work',
   () => realCollectorScenario(false),
-  60_000,
+  realCollectorTimeout,
 );
 it(
   'accepts a fast terminal first sweep and retains its relay and acknowledged work',
   () => realCollectorScenario(true),
-  60_000,
+  realCollectorTimeout,
 );
 
 it('keeps event delivery gated across real collector crash/restart and sends stop before exit', ({onTestFailed}) => {
@@ -572,11 +575,11 @@ it('keeps event delivery gated across real collector crash/restart and sends sto
     );
   });
   return realCollectorScenario(false, true, diagnostics);
-}, 60_000);
+}, realCollectorTimeout);
 it(
   'sends terminal event notification before the real collector exits',
   () => realCollectorScenario(true, true),
-  60_000,
+  realCollectorTimeout,
 );
 
 import {it as effectIt} from '@effect/vitest';
