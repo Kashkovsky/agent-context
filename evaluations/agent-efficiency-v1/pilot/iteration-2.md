@@ -117,3 +117,12 @@ Routed by the coordinator.
 2. Product: P9 (load instruction, or always-loaded `context_brief`) and P2 (unconditional first step). After a build,
    rerun.
 3. Choose the next task with the stricter H3 check (H6), and prepare it seeded from the vscode#350666 home.
+
+## After the decisions (preparation for iteration 3)
+
+- H5: the prompt now requires the test run in both arms (PROTOCOL.md 4.5, pilot change for iteration 3).
+- H6: vscode#350666 is replaced by vscode#349930 under the stricter check (`../DEVIATIONS.md`). It qualified:
+  fail-to-pass `src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts`, verifier 13 s.
+- P7, more evidence: vscode#349930 was seeded from the vscode#350666 home. The index took 19.3 min wall (structure
+  ready at 15.5 min), and the home grew again, from 15.8 GB to 23.6 GB. Each seeded build keeps the old snapshots, so
+  the size keeps growing.

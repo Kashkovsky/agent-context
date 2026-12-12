@@ -5,10 +5,10 @@
   "toolTreeDirty": true,
   "tasks": [
     {
-      "taskId": "vscode#350666",
+      "taskId": "vscode#349930",
       "repository": "vscode",
       "category": "cross-file",
-      "rank": 6
+      "rank": 12
     }
   ],
   "skipped": [
@@ -40,6 +40,42 @@
       "taskId": "vscode#351264",
       "rule": "pilot-H3",
       "reason": "the runnable fail-to-pass test checks worktree ownership and concurrency, not the host label in the issue",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#350666",
+      "rule": "pilot-H6",
+      "reason": "the issue allows several blue accents and does not describe the hover defect; the fail-to-pass test accepts only the badge accent with a darker hover",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#350385",
+      "rule": "pilot-H6",
+      "reason": "the issue allows several designs for separating debug console colors from editor customizations; the tests check one new resolution API",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#350776",
+      "rule": "pilot-H6",
+      "reason": "the issue allows several fixes (do not start the agent host, or do not pre-warm); the tests check one warming design",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349909",
+      "rule": "pilot-H6",
+      "reason": "the issue describes a frozen window; the fail-to-pass test checks a piece tree text buffer change that the issue does not describe",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349354",
+      "rule": "pilot-H6",
+      "reason": "the tests that check the behavior are browser and electron-browser tests, which the named test command cannot run",
+      "replacement": false
+    },
+    {
+      "taskId": "vscode#349732",
+      "rule": "pilot-H6",
+      "reason": "the issue allows several ways to warn about an unknown routed model; the tests check one catalog and picker design",
       "replacement": false
     }
   ]

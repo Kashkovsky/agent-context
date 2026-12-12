@@ -4,13 +4,13 @@
   "runs": [
     {
       "index": 1,
-      "taskId": "vscode#350666",
+      "taskId": "vscode#349930",
       "repetition": 1,
       "arm": "threadnote"
     },
     {
       "index": 2,
-      "taskId": "vscode#350666",
+      "taskId": "vscode#349930",
       "repetition": 1,
       "arm": "bare"
     }

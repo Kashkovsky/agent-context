@@ -1,0 +1,214 @@
+{
+  "schema": 1,
+  "taskId": "vscode#349930",
+  "status": "qualified",
+  "baseCommit": "bcf3e7fa3105511fbd9d5bee456b5784f11f45fa",
+  "snapshotCommit": "d9210bc85b463e39fc9f2c9de64f3b3665e3c2af",
+  "referenceTestFiles": [
+    "src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts",
+    "src/vs/platform/agentHost/test/node/copilotSessionLauncherTestHelpers.ts"
+  ],
+  "failToPass": [
+    "src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts"
+  ],
+  "passToPass": [
+    "src/vs/platform/agentHost/test/common/agentCanvasIconMeta.test.ts",
+    "src/vs/platform/agentHost/test/common/agentChatUsageMeta.test.ts",
+    "src/vs/platform/agentHost/test/common/agentClientUri.test.ts",
+    "src/vs/platform/agentHost/test/common/agentEntitlementHintMeta.test.ts",
+    "src/vs/platform/agentHost/test/common/agentHostAuthenticationEncryption.test.ts",
+    "src/vs/platform/agentHost/test/common/agentHostAutomationsMeta.test.ts",
+    "src/vs/platform/agentHost/test/common/agentHostByokLm.test.ts",
+    "src/vs/platform/agentHost/test/common/agentHostChannel.test.ts",
+    "src/vs/platform/agentHost/test/common/agentHostChannelDelivery.test.ts",
+    "src/vs/platform/agentHost/test/common/agentHostChatMinting.test.ts"
+  ],
+  "verifierMs": 13453,
+  "isolation": "sandbox-exec",
+  "steps": [
+    {
+      "name": "merge fail-to-pass build",
+      "command": "pnpm run transpile-client",
+      "exitCode": 0,
+      "durationMs": 9362,
+      "timedOut": false
+    },
+    {
+      "name": "merge fail-to-pass test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts",
+      "exitCode": 0,
+      "durationMs": 1327,
+      "timedOut": false
+    },
+    {
+      "name": "merge pass-to-pass src/vs/platform/agentHost/test/common/agentCanvasIconMeta.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentCanvasIconMeta.test.ts",
+      "exitCode": 0,
+      "durationMs": 198,
+      "timedOut": false
+    },
+    {
+      "name": "merge pass-to-pass src/vs/platform/agentHost/test/common/agentChatUsageMeta.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentChatUsageMeta.test.ts",
+      "exitCode": 0,
+      "durationMs": 200,
+      "timedOut": false
+    },
+    {
+      "name": "merge pass-to-pass src/vs/platform/agentHost/test/common/agentClientUri.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentClientUri.test.ts",
+      "exitCode": 0,
+      "durationMs": 198,
+      "timedOut": false
+    },
+    {
+      "name": "merge pass-to-pass src/vs/platform/agentHost/test/common/agentEntitlementHintMeta.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentEntitlementHintMeta.test.ts",
+      "exitCode": 0,
+      "durationMs": 201,
+      "timedOut": false
+    },
+    {
+      "name": "merge pass-to-pass src/vs/platform/agentHost/test/common/agentHostAuthenticationEncryption.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentHostAuthenticationEncryption.test.ts",
+      "exitCode": 0,
+      "durationMs": 192,
+      "timedOut": false
+    },
+    {
+      "name": "merge pass-to-pass src/vs/platform/agentHost/test/common/agentHostAutomationsMeta.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentHostAutomationsMeta.test.ts",
+      "exitCode": 0,
+      "durationMs": 272,
+      "timedOut": false
+    },
+    {
+      "name": "merge pass-to-pass src/vs/platform/agentHost/test/common/agentHostByokLm.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentHostByokLm.test.ts",
+      "exitCode": 0,
+      "durationMs": 186,
+      "timedOut": false
+    },
+    {
+      "name": "merge pass-to-pass src/vs/platform/agentHost/test/common/agentHostChannel.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentHostChannel.test.ts",
+      "exitCode": 0,
+      "durationMs": 306,
+      "timedOut": false
+    },
+    {
+      "name": "merge pass-to-pass src/vs/platform/agentHost/test/common/agentHostChannelDelivery.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentHostChannelDelivery.test.ts",
+      "exitCode": 0,
+      "durationMs": 611,
+      "timedOut": false
+    },
+    {
+      "name": "merge pass-to-pass src/vs/platform/agentHost/test/common/agentHostChatMinting.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentHostChatMinting.test.ts",
+      "exitCode": 0,
+      "durationMs": 400,
+      "timedOut": false
+    },
+    {
+      "name": "parent build",
+      "command": "pnpm run transpile-client",
+      "exitCode": 0,
+      "durationMs": 8880,
+      "timedOut": false
+    },
+    {
+      "name": "parent pass-to-pass src/vs/platform/agentHost/test/common/agentCanvasIconMeta.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentCanvasIconMeta.test.ts",
+      "exitCode": 0,
+      "durationMs": 404,
+      "timedOut": false
+    },
+    {
+      "name": "parent pass-to-pass src/vs/platform/agentHost/test/common/agentChatUsageMeta.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentChatUsageMeta.test.ts",
+      "exitCode": 0,
+      "durationMs": 189,
+      "timedOut": false
+    },
+    {
+      "name": "parent pass-to-pass src/vs/platform/agentHost/test/common/agentClientUri.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentClientUri.test.ts",
+      "exitCode": 0,
+      "durationMs": 187,
+      "timedOut": false
+    },
+    {
+      "name": "parent pass-to-pass src/vs/platform/agentHost/test/common/agentEntitlementHintMeta.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentEntitlementHintMeta.test.ts",
+      "exitCode": 0,
+      "durationMs": 184,
+      "timedOut": false
+    },
+    {
+      "name": "parent pass-to-pass src/vs/platform/agentHost/test/common/agentHostAuthenticationEncryption.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentHostAuthenticationEncryption.test.ts",
+      "exitCode": 0,
+      "durationMs": 261,
+      "timedOut": false
+    },
+    {
+      "name": "parent pass-to-pass src/vs/platform/agentHost/test/common/agentHostAutomationsMeta.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentHostAutomationsMeta.test.ts",
+      "exitCode": 0,
+      "durationMs": 368,
+      "timedOut": false
+    },
+    {
+      "name": "parent pass-to-pass src/vs/platform/agentHost/test/common/agentHostByokLm.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentHostByokLm.test.ts",
+      "exitCode": 0,
+      "durationMs": 202,
+      "timedOut": false
+    },
+    {
+      "name": "parent pass-to-pass src/vs/platform/agentHost/test/common/agentHostChannel.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentHostChannel.test.ts",
+      "exitCode": 0,
+      "durationMs": 347,
+      "timedOut": false
+    },
+    {
+      "name": "parent pass-to-pass src/vs/platform/agentHost/test/common/agentHostChannelDelivery.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentHostChannelDelivery.test.ts",
+      "exitCode": 0,
+      "durationMs": 354,
+      "timedOut": false
+    },
+    {
+      "name": "parent pass-to-pass src/vs/platform/agentHost/test/common/agentHostChatMinting.test.ts test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/common/agentHostChatMinting.test.ts",
+      "exitCode": 0,
+      "durationMs": 230,
+      "timedOut": false
+    },
+    {
+      "name": "parent fail-to-pass build",
+      "command": "pnpm run transpile-client",
+      "exitCode": 0,
+      "durationMs": 9623,
+      "timedOut": false
+    },
+    {
+      "name": "parent fail-to-pass test",
+      "command": "node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts",
+      "exitCode": 1,
+      "durationMs": 1265,
+      "timedOut": false
+    }
+  ],
+  "machine": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "release": "27.3.0",
+    "cpus": 10,
+    "cpuModel": "Apple M1 Max",
+    "memoryBytes": 68719476736
+  },
+  "toolCommit": "1f2936a8219beba21b5a26c38f8f30dc29b8f3d0"
+}

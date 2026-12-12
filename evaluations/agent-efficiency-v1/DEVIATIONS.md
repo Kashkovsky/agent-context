@@ -24,3 +24,27 @@ The protocol is not frozen yet. The entries below are pilot changes.
   checks behavior: the remote indicator background is the theme accent (the badge color), the hover is darker with
   the same hue, and both states have a contrast of 4.5 or more. Caveat: in the dark theme the badge accent
   (`#307E9F`) and the button color (`#297AA0`) differ, and "the blue/cyan used by other elements" can mean either.
+
+## 2026-12-12, section 4.4 (pilot): task vscode#350666 replaced by vscode#349930
+
+- Change: a stricter selection check (decision H6 of pilot iteration 2). The issue must describe the defect that the
+  fail-to-pass test checks, and the issue must allow only one correct behavior. A task whose test fixes one design
+  among several reasonable ones is rejected. A task whose only behavior tests cannot run with the named test command
+  (browser or electron tests) is also rejected.
+- Reason: in vscode#350666 the issue allows several blue accents and does not describe the hover defect. Both arms
+  chose a reasonable blue other than the badge accent and failed (pilot iteration 2).
+- Tasks checked in sampled order and rejected:
+  - `vscode#350666`: see above.
+  - `vscode#350385`: several designs can separate the debug console colors from editor customizations; the tests
+    check one new color resolution API.
+  - `vscode#350776`: several fixes are possible (do not start the agent host, or do not pre-warm a session); the tests
+    check one warming design.
+  - `vscode#349909`: the issue describes a frozen window; the test checks a text buffer change that the issue does not
+    describe.
+  - `vscode#349354`: the behavior tests are browser and electron-browser tests.
+  - `vscode#349732`: several ways to warn about an unknown routed model are possible; the tests check one catalog and
+    picker design.
+- Selected: `vscode#349930` (a sandboxed canvas extension cannot write its private state). The issue states one
+  expected behavior: the extension can write its own private state, and only that. The node test checks that the
+  launcher creates the granted `extension-data` directory before the session starts, so a first save works, and that
+  it does not create it when the sandbox does not grant it.

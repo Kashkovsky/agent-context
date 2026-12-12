@@ -112,6 +112,9 @@ removed. The verifier adds those tests again after the run.
   names the command pattern (build, then run one test file), not a test file, so it does not point to the reference
   tests. Reason: in pilot iteration 1 neither arm built or tested its change, so success depended on the first edit
   only. The pilot prompt is in `pilot/study.json`.
+- Pilot change (iteration 3, not frozen): the prompt requires the test run ("Before you finish, run the unit tests
+  that cover your change this way and make them pass."), with the same text in both arms. Reason: in pilot iteration 2
+  neither arm ran a test although the prompt named the command, so the runs measured first edits only.
 
 ## 5. Runs
 
