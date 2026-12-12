@@ -884,6 +884,7 @@ export const runCodeGraphIndex = Effect.fn('codeGraph.command.index')(function* 
     });
   }
   // Structure is queryable when it is promoted; by default the embedding continues in a background worker.
+  // --no-vectors takes priority over --wait-vectors; --background-vectors is the default and changes nothing.
   const vectorPolicy = options.noVectors === true ? 'off' : options.waitVectors === true ? 'wait' : 'background';
   const withInterruptionReport = withCodeGraphIndexInterruptionReport(options, codeGraphRuntimeReplaced);
   if (options.json) {
