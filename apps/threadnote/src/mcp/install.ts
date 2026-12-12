@@ -178,7 +178,9 @@ export const verifyMcpLauncherForInstall = Effect.fn('mcp.verifyLauncherForInsta
         ? undefined
         : `exit ${result.exitCode}${Effect2.pipe(result.stderr, EffectString.trim) ? `: ${Effect2.pipe(result.stderr, EffectString.trim, EffectString.split('\n'))[0]}` : ''}`,
     ),
-    Effect.catch(error => Effect.succeed(error._tag === 'CommandTimedOut' ? 'timed out after 60 s' : 'could not start')),
+    Effect.catch(error =>
+      Effect.succeed(error._tag === 'CommandTimedOut' ? 'timed out after 60 s' : 'could not start'),
+    ),
     // The spawn can also die (for example ENOEXEC for a file that is not a valid executable).
     Effect.catchDefect(() => Effect.succeed('could not start')),
   );
