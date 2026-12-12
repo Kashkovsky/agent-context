@@ -35,6 +35,13 @@ export const CONTEXT_BRIEF_FOLLOW_UP_NODE_LIMIT = 8 as const;
 export const CONTEXT_BRIEF_FOLLOW_UP_EDGE_LIMIT = 12 as const;
 export const CONTEXT_BRIEF_GRAPH_STATUS_QUERY_MAXIMUM_BYTES = 160 as const;
 export const CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP = 'graph-git-timeout';
+/**
+ * Every card of the task search scored below `CONTEXT_BRIEF_WEAK_MATCH_SCORE`, and no text match supports one. The
+ * brief then says so and keeps only a few path leads, so an agent does not read unrelated cards.
+ */
+export const CONTEXT_BRIEF_GRAPH_WEAK_MATCH_GAP = 'graph-weak-match';
+export const CONTEXT_BRIEF_WEAK_MATCH_SCORE = 0.25;
+export const CONTEXT_BRIEF_WEAK_MATCH_LEADS = 2;
 /** The graph read stopped before it could search: missing evidence is then not a missing match, and a retry can help. */
 export const CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS: readonly string[] = [
   CONTEXT_BRIEF_GRAPH_GIT_TIMEOUT_GAP,

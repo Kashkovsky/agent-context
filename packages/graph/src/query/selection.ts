@@ -9,12 +9,14 @@ export function sanitizeSelection(selection: {
   readonly nodes: readonly CodeGraphQueryNode[];
   readonly scope?: CodeGraphQueryResult['scope'];
   readonly searchCoverage?: CodeGraphQueryResult['searchCoverage'];
+  readonly seedScore?: number;
   readonly warnings: readonly string[];
 }): {
   readonly edges: readonly CodeGraphEdge[];
   readonly nodes: readonly CodeGraphQueryNode[];
   readonly scope?: CodeGraphQueryResult['scope'];
   readonly searchCoverage?: CodeGraphQueryResult['searchCoverage'];
+  readonly seedScore?: number;
   readonly warnings: readonly string[];
 } {
   const nodes = EffectArray.map(selection.nodes, node => ({
@@ -108,6 +110,7 @@ export function sanitizeSelection(selection: {
             : selection.searchCoverage,
         }
       : {}),
+    ...(selection.seedScore === undefined ? {} : {seedScore: selection.seedScore}),
     warnings: truncated ? [...warnings, 'Graph result reached its output byte budget; results are partial.'] : warnings,
   };
 }

@@ -11,6 +11,7 @@ import {
 import {
   CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS,
   CONTEXT_BRIEF_GRAPH_READY_SNAPSHOT_MISSING_GAP,
+  CONTEXT_BRIEF_GRAPH_WEAK_MATCH_GAP,
   CONTEXT_BRIEF_DEFAULT_ESTIMATED_TOKENS,
   CONTEXT_BRIEF_AGENT_VIEW_VERSION,
   CONTEXT_BRIEF_FOLLOW_UP_BUDGET_TOKENS,
@@ -1370,6 +1371,7 @@ function projectionItems(
   // A missing project memory is also stated first: it tells the agent that no decisions exist, not that they were cut.
   // A graph read that stopped early is stated first too: the repository was not searched, so a retry can help.
   // A missing ready graph is stated first: the other graph gaps follow from it.
+  // A weak search is stated first: it tells the agent that the cards are only weak leads.
   const budgetGapRank = (gap: string, rank: number) =>
     isLeadingCoverageGap(gap) ? rank - logical.coverage.gaps.length : rank;
   const projected = [
@@ -1980,6 +1982,7 @@ function isLeadingCoverageGap(gap: string): boolean {
     EffectString.endsWith('-budget-exhausted')(gap) ||
     gap === CONTEXT_BRIEF_NO_PROJECT_MEMORY_GAP ||
     gap === CONTEXT_BRIEF_GRAPH_READY_SNAPSHOT_MISSING_GAP ||
+    gap === CONTEXT_BRIEF_GRAPH_WEAK_MATCH_GAP ||
     CONTEXT_BRIEF_GRAPH_READ_INCOMPLETE_GAPS.includes(gap)
   );
 }

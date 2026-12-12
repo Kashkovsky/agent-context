@@ -1,5 +1,11 @@
 import {Array as EffectArray, Option} from 'effect';
-import type {ContextBriefGraphCardV1, ContextBriefGraphEvidenceV1, ContextBriefLexicalHitV1} from './types.js';
+import {
+  CONTEXT_BRIEF_GRAPH_WEAK_MATCH_GAP,
+  CONTEXT_BRIEF_WEAK_MATCH_LEADS,
+  type ContextBriefGraphCardV1,
+  type ContextBriefGraphEvidenceV1,
+  type ContextBriefLexicalHitV1,
+} from './types.js';
 
 /** The best text matches that a follow-up graph read may resolve to indexed files. */
 export const CONTEXT_BRIEF_LEXICAL_ANCHOR_PATHS = 3;
@@ -101,4 +107,76 @@ export function fuseContextBriefLexicalGraphCards(
   if (added.length === 0 && EffectArray.every(ordered, (card, index) => card.id === graph.cards[index]?.id))
     return graph;
   return {...graph, cards: EffectArray.map(ordered, (card, rank) => ({...card, rank}))};
+}
+
+/** Direct callers of a literal's enclosing symbol that the brief adds. */
+export const CONTEXT_BRIEF_LITERAL_CALLERS = 3;
+
+/**
+ * The best-ranked card (among the first three) that encloses a text match: a non-module symbol in the file of the
+ * match that starts at or before the matched line. Its callers are the likely change sites of the literal.
+ */
+export function contextBriefLiteralOwnerCard(
+  graph: ContextBriefGraphEvidenceV1,
+  hits: readonly ContextBriefLexicalHitV1[],
+): ContextBriefGraphCardV1 | undefined {
+  return EffectArray.findFirst(
+    graph.cards.slice(0, 3),
+    card =>
+      card.symbol.kind !== 'module' &&
+      EffectArray.some(hits, hit => hit.path === card.symbol.path && card.symbol.line <= hit.line),
+  ).pipe(Option.getOrUndefined);
+}
+
+/**
+ * Add the direct callers of the literal owner card from an incoming impact read: each caller card follows the owner
+ * card (a caller that the task read already found moves there), and each call contract into the owner leads the contracts. Only calls edges count; imports and containment
+ * do not name a change site. A read of another graph generation adds nothing.
+ */
+export function withContextBriefLiteralCallers(
+  graph: ContextBriefGraphEvidenceV1,
+  owner: ContextBriefGraphCardV1,
+  impact: ContextBriefGraphEvidenceV1 | undefined,
+): ContextBriefGraphEvidenceV1 {
+  if (impact === undefined) return graph;
+  const calls = EffectArray.filter(
+    impact.contracts,
+    contract => contract.relation === 'calls' && contract.targetRef === owner.ref && contract.sourceRef !== owner.ref,
+  ).slice(0, CONTEXT_BRIEF_LITERAL_CALLERS);
+  if (calls.length === 0) return graph;
+  // A caller that the task read already found keeps its card but moves up behind the owner.
+  const callers = EffectArray.flatMap(calls, contract =>
+    EffectArray.findFirst(graph.cards, card => card.ref === contract.sourceRef).pipe(
+      Option.orElse(() => EffectArray.findFirst(impact.cards, card => card.ref === contract.sourceRef)),
+      Option.match({
+        onNone: () => [],
+        onSome: card => [{...card, reason: `Direct caller of ${owner.symbol.name}.`}],
+      }),
+    ),
+  );
+  const callerRefs = new Set(EffectArray.map(callers, card => card.ref));
+  const others = EffectArray.filter(graph.cards, card => !callerRefs.has(card.ref));
+  const ownerIndex = EffectArray.findFirstIndex(others, card => card.id === owner.id).pipe(Option.getOrElse(() => 0));
+  const cards = [...others.slice(0, ownerIndex + 1), ...callers, ...others.slice(ownerIndex + 1)];
+  const callIds = new Set(EffectArray.map(calls, contract => contract.id));
+  const contracts = [...calls, ...EffectArray.filter(graph.contracts, contract => !callIds.has(contract.id))];
+  return {
+    ...graph,
+    cards: EffectArray.map(cards, (card, rank) => ({...card, rank})),
+    contracts: EffectArray.map(contracts, (contract, rank) => ({...contract, rank})),
+  };
+}
+
+/**
+ * A weak task search stays weak only without a text match: a text match is a lead of its own. A weak brief keeps the
+ * first path leads and no contracts, so it stays short.
+ */
+export function withContextBriefWeakMatch(
+  graph: ContextBriefGraphEvidenceV1,
+  hits: readonly ContextBriefLexicalHitV1[],
+): ContextBriefGraphEvidenceV1 {
+  if (!graph.gaps.includes(CONTEXT_BRIEF_GRAPH_WEAK_MATCH_GAP)) return graph;
+  if (hits.length > 0)
+    return {...graph, gaps: EffectArray.filter(graph.gaps, gap => gap !== CONTEXT_BRIEF_GRAPH_WEAK_MATCH_GAP)};
+  return {...graph, cards: graph.cards.slice(0, CONTEXT_BRIEF_WEAK_MATCH_LEADS), contracts: []};
 }
