@@ -23,7 +23,13 @@ import {
 } from '../digest.js';
 import {graphSharingFailure, GraphSharingError} from '../errors.js';
 import {withCoordinatorStateLock} from '../coordinator_lock.js';
-import {graphSharingCasBlobPath, graphSharingLayout, graphSharingTagPath} from '../layout.js';
+import {
+  graphSharingCasBlobPath,
+  graphSharingFrontierPointerPath,
+  graphSharingLayout,
+  graphSharingTagPath,
+} from '../layout.js';
+import {parseGraphShareFrontierPointer} from '../artifacts.js';
 import {
   GRAPH_SHARE_HTTP_CAS_MAX_BYTES,
   assertGraphShareDiscoveryTag,
@@ -151,7 +157,8 @@ export const recordPublishedFrontier = Effect.fn('codeGraph.sharing.recordPublis
   stateRef?: Ref.Ref<GraphShareCoordinatorStateV1>,
 ) {
   const path = yield* Path.Path;
-  if (published.descriptorDigest === undefined) {
+  const descriptorDigest = published.descriptorDigest;
+  if (descriptorDigest === undefined) {
     return yield* graphSharingFailure('Published frontier is missing an OCI descriptor digest.');
   }
   const branchHash = frontierBranchHash(published.repositoryId, published.branch);
@@ -159,19 +166,38 @@ export const recordPublishedFrontier = Effect.fn('codeGraph.sharing.recordPublis
     envelopeDigest: published.envelopeDigest,
     manifestDigest: published.manifestDigest,
   };
-  yield* writePrivateJsonFile(graphSharingTagPath(path, options.casRoot, `tn-frontier-${branchHash}`), {
-    digest: published.descriptorDigest,
-    envelopeDigest: published.envelopeDigest,
-    schemaVersion: 1,
-  });
   yield* withCoordinatorStateLock(
     options,
     Effect.gen(function* () {
-      const current =
-        stateRef === undefined ? yield* loadGraphShareCoordinatorState(options) : yield* Ref.get(stateRef);
+      // Another publisher cycle can publish after this cycle released the publisher-cycle lock and
+      // before this record runs. Record only the frontier that the CAS pointer names now, so a late
+      // record never moves the tag or the coordinator back to an older frontier.
+      const stored = yield* loadGraphShareCoordinatorState(options);
+      const pointerFile = yield* readJsonFile(
+        graphSharingFrontierPointerPath(
+          path,
+          graphSharingLayout(path, options.threadnoteHome, options.casRoot).frontiersRoot,
+          published.repositoryId,
+        ),
+      ).pipe(Effect.option);
+      const current = Option.isNone(pointerFile)
+        ? undefined
+        : yield* Effect.try({
+            try: () => parseGraphShareFrontierPointer(pointerFile.value),
+            catch: () => graphSharingFailure('Frontier pointer is invalid.'),
+          });
+      if (current !== undefined && current.manifestDigest !== published.manifestDigest) {
+        if (stateRef !== undefined) yield* Ref.set(stateRef, stored);
+        return;
+      }
+      yield* writePrivateJsonFile(graphSharingTagPath(path, options.casRoot, `tn-frontier-${branchHash}`), {
+        digest: descriptorDigest,
+        envelopeDigest: published.envelopeDigest,
+        schemaVersion: 1,
+      });
       const next = {
-        ...setGraphShareCoordinatorFrontier(current, branchHash, pointer),
-        machine: adoptPublishedFrontier(current.machine, {
+        ...setGraphShareCoordinatorFrontier(stored, branchHash, pointer),
+        machine: adoptPublishedFrontier(stored.machine, {
           generation: published.generation,
           manifestDigest: published.manifestDigest,
           sourceCommit: published.sourceCommit,
