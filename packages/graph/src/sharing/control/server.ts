@@ -291,27 +291,16 @@ const handleGraphShareHttp = (
  * A colliding writer of the ready graph or frontier fails a publisher cycle's guard. A new cycle reads
  * the new ready pointer, so log the collision at warn and retry once now. Other failures pass through.
  */
-export const retryPublisherCycleOnCollision = <A, E, R>(cycle: Effect.Effect<A, E, R>) => {
-  const collision = (error: E): string | undefined => {
-    const failure: unknown = error;
-    return isGraphPublisherConcurrentChange(failure) ? failure.message : undefined;
-  };
-  return cycle.pipe(
-    Effect.catch(error => {
-      const message = collision(error);
-      if (message === undefined) return Effect.fail(error);
-      return Effect.logWarning(`Publisher cycle collided with another graph writer; retrying once: ${message}`).pipe(
-        Effect.andThen(cycle),
-        Effect.tapError(retryError => {
-          const retryMessage = collision(retryError);
-          return retryMessage === undefined
-            ? Effect.void
-            : Effect.logWarning(`Publisher cycle retry collided again; the next cycle retries: ${retryMessage}`);
-        }),
-      );
+export const retryPublisherCycleOnCollision = <A, E, R>(cycle: Effect.Effect<A, E, R>) =>
+  cycle.pipe(
+    Effect.tapError(error => {
+      const failure: unknown = error;
+      return isGraphPublisherConcurrentChange(failure)
+        ? Effect.logWarning(`Publisher cycle collided with another graph writer: ${failure.message}`)
+        : Effect.void;
     }),
+    Effect.retry({times: 1, while: isGraphPublisherConcurrentChange}),
   );
-};
 
 const watchPublishedFrontier = <E, R>(
   options: GraphShareControlServerOptions<E, R>,

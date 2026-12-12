@@ -11,7 +11,7 @@ const runCycles = (failures: ReadonlyArray<string>) =>
   Effect.gen(function* () {
     const logs: string[] = [];
     const logger = Logger.make<unknown, void>(options => {
-      logs.push(String(options.message));
+      logs.push(`${options.logLevel}: ${String(options.message)}`);
     });
     const calls = yield* Ref.make(0);
     const cycle = Ref.getAndUpdate(calls, count => count + 1).pipe(
@@ -33,7 +33,9 @@ describe('publisher cycle collision retry', () => {
       const recovered = yield* runCycles([GRAPH_PUBLISHER_READY_CHANGED_MESSAGE]);
       expect(recovered.calls).toBe(2);
       expect(recovered.exit).toStrictEqual(Exit.succeed('published'));
-      expect(recovered.logs).toHaveLength(1);
+      expect(recovered.logs).toStrictEqual([
+        `Warn: Publisher cycle collided with another graph writer: ${GRAPH_PUBLISHER_READY_CHANGED_MESSAGE}`,
+      ]);
 
       const repeated = yield* runCycles([
         GRAPH_PUBLISHER_PREDECESSOR_CHANGED_MESSAGE,
@@ -41,7 +43,10 @@ describe('publisher cycle collision retry', () => {
       ]);
       expect(repeated.calls).toBe(2);
       expect(Exit.isFailure(repeated.exit)).toBe(true);
-      expect(repeated.logs).toHaveLength(2);
+      expect(repeated.logs).toStrictEqual([
+        `Warn: Publisher cycle collided with another graph writer: ${GRAPH_PUBLISHER_PREDECESSOR_CHANGED_MESSAGE}`,
+        `Warn: Publisher cycle collided with another graph writer: ${GRAPH_PUBLISHER_READY_CHANGED_MESSAGE}`,
+      ]);
 
       const other = yield* runCycles(['Checkpoint export requires a clean root snapshot.']);
       expect(other.calls).toBe(1);
