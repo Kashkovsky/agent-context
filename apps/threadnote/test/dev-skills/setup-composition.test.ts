@@ -44,7 +44,7 @@ effectIt.effect(
             }),
         },
       };
-      yield* f.run(runAgentCliAction(f.config, adapter, 'install', true, undefined, true));
+      yield* f.run(runAgentCliAction(f.config, adapter, 'install', true, {noDevSkills: true}));
       let status = yield* f.run(statusDevSkills(f.config, {agent: 'codex'}));
       expect(status.targets[0]).toMatchObject({
         enabled: false,
@@ -64,6 +64,26 @@ effectIt.effect(
         enrolled: true,
       });
     }).pipe(TestClock.withLive, provideTestLayer(devSkillsTestLayer)),
+);
+
+effectIt.effect('setup without --dev-skills creates no enrollment and keeps an existing one current', () =>
+  Effect.gen(function* () {
+    const f = yield* fixture();
+    let coreCalls = 0;
+    const core = () =>
+      Effect.sync(() => {
+        coreCalls += 1;
+      });
+    yield* f.run(composeWorkflowSetup(f.config, {agent: 'codex'}, {apply: true, key: 'unrequested'}, core));
+    expect((yield* f.run(statusDevSkills(f.config, {agent: 'codex'}))).targets[0]).toMatchObject({enrolled: false});
+    yield* f.run(composeWorkflowSetup(f.config, {agent: 'codex'}, {apply: true, devSkills: true, key: 'opt-in'}, core));
+    yield* f.run(composeWorkflowSetup(f.config, {agent: 'codex'}, {apply: true, key: 'repeat'}, core));
+    expect((yield* f.run(statusDevSkills(f.config, {agent: 'codex'}))).targets[0]).toMatchObject({
+      enabled: true,
+      enrolled: true,
+    });
+    expect(coreCalls).toBe(3);
+  }).pipe(TestClock.withLive, provideTestLayer(devSkillsTestLayer)),
 );
 
 effectIt.effect('public preview and core failure never enroll a consumer', () =>
@@ -181,7 +201,14 @@ const setupCheckpointRoundtrip = (legacy: boolean, interrupted = false) =>
     };
     const adapter = getAgentAdapter('codex')!;
     const attempt = yield* f
-      .run(runSetupWith(f.config, adapter, {apply: true, cwd: repo}, {...dependencies, workflowSetup: !legacy}))
+      .run(
+        runSetupWith(
+          f.config,
+          adapter,
+          {apply: true, cwd: repo, devSkills: !legacy},
+          {...dependencies, workflowSetup: !legacy},
+        ),
+      )
       .pipe(Effect.result);
     const receiptFiles = EffectArray.filter(
       yield* f.fs.readDirectory(f.path.join(f.home, 'setup')),
@@ -203,7 +230,9 @@ const setupCheckpointRoundtrip = (legacy: boolean, interrupted = false) =>
         ),
       ),
     ).toBe(!legacy);
-    const repeated = yield* f.run(runSetupWith(f.config, adapter, {apply: true, cwd: repo}, dependencies));
+    const repeated = yield* f.run(
+      runSetupWith(f.config, adapter, {apply: true, cwd: repo, devSkills: true}, dependencies),
+    );
     if (legacy) {
       expect(repeated?.planHash).toBe(first?.planHash);
       expect(
@@ -250,8 +279,17 @@ effectIt.effect('a forged workflow undo index cannot retire another setup consum
     const selector = {agent: 'codex'};
     const owner = {selector, key: 'own-setup'};
     const foreign = {selector: {agent: 'cursor'}, key: 'another-setup'};
-    yield* f.run(composeWorkflowSetup(f.config, selector, {apply: true, key: owner.key}, () => Effect.void));
-    yield* f.run(composeWorkflowSetup(f.config, foreign.selector, {apply: true, key: foreign.key}, () => Effect.void));
+    yield* f.run(
+      composeWorkflowSetup(f.config, selector, {apply: true, devSkills: true, key: owner.key}, () => Effect.void),
+    );
+    yield* f.run(
+      composeWorkflowSetup(
+        f.config,
+        foreign.selector,
+        {apply: true, devSkills: true, key: foreign.key},
+        () => Effect.void,
+      ),
+    );
     const identity = yield* f.run(workflowSetupIdentity(f.config, selector, owner.key, false));
     const other = yield* f.run(workflowSetupIdentity(f.config, foreign.selector, foreign.key, false));
     const file = f.path.join(f.home, 'setup', 'workflows.json');

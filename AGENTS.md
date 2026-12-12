@@ -41,6 +41,9 @@ nearest checked-in guidance remain authoritative.
   Never publish handoffs or preferences.
 - Use stable project/topic identities and update an existing memory with `replaceUri`; do not create timestamped
   duplicates. Never store secrets, credentials, customer data, or raw production logs.
+- Contributors need the workflow tools and skills that the default `coding` toolset omits. Install the agent
+  integration with `--dev-skills`, which also selects the `core` toolset (for example
+  `threadnote mcp-install claude --dev-skills --apply`). An existing install keeps its recorded toolset.
 - Prefer the Threadnote MCP tools. If they are unavailable, use the `threadnote` CLI as the fallback and treat the
   unavailability as a dogfooding issue: file a privacy-safe GitHub issue rather than a Threadnote issue ledger.
 

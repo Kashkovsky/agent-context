@@ -20,9 +20,12 @@ for (const profile of ['codex-cloud-personal', 'cursor-cloud-personal'] as const
       expect(missing.state).toBe('setup-needed');
       expect(yield* f.fs.exists(f.path.join(f.home, 'dev-skills/index.json'))).toBe(false);
       yield* f.run(
-        composeWorkflowSetup(f.config, selector, {apply: true, key: `bootstrap:${profile}`}, () => Effect.void).pipe(
-          Effect.provideService(SystemInfo, system),
-        ),
+        composeWorkflowSetup(
+          f.config,
+          selector,
+          {apply: true, devSkills: true, key: `bootstrap:${profile}`},
+          () => Effect.void,
+        ).pipe(Effect.provideService(SystemInfo, system)),
       );
       const first = (yield* f.run(statusDevSkills(f.config, selector).pipe(Effect.provideService(SystemInfo, system))))
         .targets[0];
@@ -76,7 +79,7 @@ effectIt.effect('unsupported personal platform supports truthful core-only opt-o
     ).toBe('setup-needed');
     const rejected = yield* f
       .run(
-        composeWorkflowSetup(f.config, selector, {apply: true, key: 'unsupported'}, () =>
+        composeWorkflowSetup(f.config, selector, {apply: true, devSkills: true, key: 'unsupported'}, () =>
           Effect.sync(() => {
             calls++;
           }),

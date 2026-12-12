@@ -154,7 +154,7 @@ describe('organization composer attach', () => {
         const stdio = {
           command: '/bin/threadnote-mcp-server',
           env: {
-            THREADNOTE_MCP_TOOLSET: 'core',
+            THREADNOTE_MCP_TOOLSET: 'coding',
             THREADNOTE_USER: 'tester',
           },
         } satisfies JsonObject;
@@ -367,7 +367,9 @@ describe('Team MCP install composer attach', () => {
           Effect.provideService(SystemInfo, testSystem),
         );
         const installed = cursorMcpServers(yield* fs.readFileString(cursorPath));
-        expect(cursorServerEnvironment(installed.mcpServers[THREADNOTE_MCP_NAME]).THREADNOTE_MCP_TOOLSET).toBe('core');
+        expect(cursorServerEnvironment(installed.mcpServers[THREADNOTE_MCP_NAME]).THREADNOTE_MCP_TOOLSET).toBe(
+          'coding',
+        );
         expect(stdioEnvironmentCallsComposer(cursorServerEnvironment(installed.mcpServers[THREADNOTE_MCP_NAME]))).toBe(
           false,
         );
@@ -470,7 +472,7 @@ describe('Team MCP install composer attach', () => {
         const installed = cursorMcpServers(yield* fs.readFileString(cursorPath));
         const stdio = installed.mcpServers[THREADNOTE_MCP_NAME];
         const composer = installed.mcpServers[THREADNOTE_ORG_MCP_NAME];
-        expect(cursorServerEnvironment(stdio).THREADNOTE_MCP_TOOLSET).toBe('core');
+        expect(cursorServerEnvironment(stdio).THREADNOTE_MCP_TOOLSET).toBe('coding');
         expect(stdioEnvironmentCallsComposer(cursorServerEnvironment(stdio))).toBe(false);
         expect(JSON.stringify(cursorServerEnvironment(stdio))).not.toMatch(/attest|oidc|CURSOR_AGENT_SOCKET/i);
         expect(composer).toEqual(
@@ -612,7 +614,7 @@ describe('Team MCP install composer attach', () => {
         );
         const installed = cursorMcpServers(yield* fs.readFileString(cursorPath));
         expect(installed.mcpServers[THREADNOTE_MCP_NAME]).toMatchObject({
-          env: {THREADNOTE_MCP_TOOLSET: 'core'},
+          env: {THREADNOTE_MCP_TOOLSET: 'coding'},
         });
         expect(installed.mcpServers[THREADNOTE_ORG_MCP_NAME]).toEqual({
           headers: {[THREADNOTE_COMPOSER_SHARE_ID_HEADER]: 'share-engineering'},

@@ -52,6 +52,8 @@ export function registerSemanticQueryTool(
   server: EffectMcpServerRegistry,
   config: RuntimeConfig,
   knowledgeAuthorized = false,
+  /** Register only semantic_readiness and semantic_query, the pair a coding agent needs for compiler evidence. */
+  readinessAndQueryOnly = false,
 ): void {
   server.registerTool(
     'semantic_readiness',
@@ -69,6 +71,11 @@ export function registerSemanticQueryTool(
         })),
       ),
   );
+  if (!readinessAndQueryOnly) registerSemanticChangeAndViewTools(server, config);
+  registerSemanticQueryOnly(server, config, knowledgeAuthorized);
+}
+
+function registerSemanticChangeAndViewTools(server: EffectMcpServerRegistry, config: RuntimeConfig): void {
   const descriptions = {
     prepare:
       'Read-only V1 preview. request: callerCwd,file,language,operation; rename uses zero-based LSP position {line,character} and newName; code-action uses range and opaque choiceHandle (omit to list). Protected profile required; no writes/writer grant. Details: semantic_capabilities.',
@@ -138,6 +145,13 @@ export function registerSemanticQueryTool(
         })),
       ),
   );
+}
+
+function registerSemanticQueryOnly(
+  server: EffectMcpServerRegistry,
+  config: RuntimeConfig,
+  knowledgeAuthorized: boolean,
+): void {
   server.registerTool(
     'semantic_query',
     {

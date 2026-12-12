@@ -47,7 +47,7 @@ fcEffectProp(
           THREADNOTE_HOME: home,
           THREADNOTE_MCP_CLIENT: 'cursor',
           THREADNOTE_MCP_SURFACE: 'cursor-desktop',
-          THREADNOTE_MCP_TOOLSET: 'core',
+          THREADNOTE_MCP_TOOLSET: 'coding',
           THREADNOTE_USER: 'test-user',
         };
         const testRuntime: RuntimeConfig = {
@@ -118,7 +118,7 @@ fcEffectProp(
           THREADNOTE_HOME: home,
           THREADNOTE_MCP_CLIENT: 'omp',
           THREADNOTE_MCP_SURFACE: 'omp-agent',
-          THREADNOTE_MCP_TOOLSET: 'core',
+          THREADNOTE_MCP_TOOLSET: 'coding',
           THREADNOTE_USER: 'test-user',
         };
         const testRuntime: RuntimeConfig = {

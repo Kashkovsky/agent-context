@@ -491,7 +491,7 @@ under the shared-repository lock. Inputs must be regular, non-symbolic-link, BOM
 receipts are capped at 256 KiB and the artifact is capped at 1 MiB. It stores the exact text bytes as three immutable
 files under a stable artifact-ID/version path and refuses a same-version content conflict; unrelated Git files and index
 entries are not committed or rewritten. Push is separately explicit. MCP exposes the same boundary as
-`procedure_publish_preview` and `procedure_publish_apply` in the full toolset; the default bounded core toolset uses the
+`procedure_publish_preview` and `procedure_publish_apply` in the core and full toolsets; the default coding toolset uses the
 CLI so adding publication does not inflate every agent's startup schema.
 
 Context Brief can admit at most four task-relevant, currently verified procedures for the active catalog surface. It

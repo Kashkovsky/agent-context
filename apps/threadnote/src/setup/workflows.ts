@@ -72,6 +72,7 @@ export const ensureSetupWorkflows = Effect.fn('setup.ensureWorkflows')(function*
 export const maintainPersonalWorkflows = Effect.fn('setup.maintainPersonalWorkflows')(function* (
   config: RuntimeConfig,
   selector: DevSkillsSelector,
+  lease?: DevSkillsMutationLease,
 ) {
   const admission = yield* resolveDevSkillsTarget(config, selector).pipe(Effect.result);
   if (admission._tag === 'Failure') {
@@ -87,17 +88,61 @@ export const maintainPersonalWorkflows = Effect.fn('setup.maintainPersonalWorkfl
       ],
     } satisfies DevSkillsEnsureResult;
   }
-  return yield* ensureDevSkills(config, selector, {mode: 'maintenance'});
+  return yield* ensureDevSkills(config, selector, {mode: 'maintenance', ...(lease ? {lease} : {})});
+});
+
+/**
+ * Without an explicit workflow choice, setup creates no enrollment and keeps an existing one current under the held
+ * lease. A host without workflow support reports that and continues; any other failure fails the command.
+ */
+/** The host manages workflow skills in this scope. The scope check matters for `mcp-install --project` overrides. */
+const hostSupportsWorkflows = (selector: DevSkillsSelector) => {
+  const capability = findAgentSurface(selector.agent)?.devSkills;
+  return (
+    capability?.status === 'managed' && (selector.scope === undefined || capability.scopes.includes(selector.scope))
+  );
+};
+
+export const maintainUnrequestedWorkflows = Effect.fn('setup.maintainUnrequestedWorkflows')(function* (
+  config: RuntimeConfig,
+  selector: DevSkillsSelector,
+  lease: DevSkillsMutationLease,
+) {
+  if (!hostSupportsWorkflows(selector)) {
+    yield* Console.log('Development workflows: not supported for this host or scope.');
+    return;
+  }
+  const result = yield* maintainPersonalWorkflows(config, selector, lease);
+  if (result.state === 'setup-needed') {
+    yield* Console.log(`Development workflows: not installed. ${DEV_SKILLS_OPT_IN_HINT}.`);
+    return;
+  }
+  if (result.state === 'pending')
+    return yield* SetupOperationError.make({
+      message: `Core setup remains available; development workflows are incomplete. ${EffectArray.join(
+        EffectArray.map(result.issues, issue => issue.message),
+        ' ',
+      )}`,
+    });
+  yield* Console.log(`Development workflows: ${result.state}.`);
 });
 
 /** Public composition only. Nested core/repair calls use their existing setup-lock-held path. */
 export function composeWorkflowSetup<A, E, R>(
   config: RuntimeConfig,
   selector: DevSkillsSelector,
-  options: {readonly apply: boolean; readonly noDevSkills?: boolean; readonly key: string},
+  options: {
+    readonly apply: boolean;
+    /** Enroll the development workflow skills; without it or noDevSkills only an existing enrollment is maintained. */
+    readonly devSkills?: boolean;
+    readonly noDevSkills?: boolean;
+    readonly key: string;
+  },
   core: (lease?: DevSkillsMutationLease) => Effect.Effect<A, E, R>,
 ) {
   return Effect.gen(function* () {
+    if (options.devSkills !== true && options.noDevSkills !== true)
+      return yield* composeUnrequestedWorkflowSetup(config, selector, options.apply, core);
     const capability = findAgentSurface(selector.agent)?.devSkills;
     if (
       capability?.status === 'managed' &&
@@ -145,6 +190,33 @@ export function composeWorkflowSetup<A, E, R>(
     );
   });
 }
+
+export const DEV_SKILLS_OPT_IN_HINT =
+  'To install dev-spec, dev-plan, dev-cycle and watch-pr, pass --dev-skills to `mcp-install` or `agents install` (it also selects the core toolset)';
+
+const composeUnrequestedWorkflowSetup = <A, E, R>(
+  config: RuntimeConfig,
+  selector: DevSkillsSelector,
+  apply: boolean,
+  core: (lease?: DevSkillsMutationLease) => Effect.Effect<A, E, R>,
+) =>
+  apply && hostSupportsWorkflows(selector)
+    ? withDevSkillsMutationLease(config, lease =>
+        Effect.gen(function* () {
+          const result = yield* core(lease);
+          yield* maintainUnrequestedWorkflows(config, selector, lease);
+          return result;
+        }),
+      )
+    : Effect.gen(function* () {
+        const result = yield* core();
+        yield* Console.log(
+          hostSupportsWorkflows(selector)
+            ? `Development workflows: not requested; an existing enrollment is kept current. ${DEV_SKILLS_OPT_IN_HINT}.`
+            : 'Development workflows: not supported for this host or scope.',
+        );
+        return result;
+      });
 
 /** An index binds every legacy/new checkpoint to this core setup identity, not arbitrary operation IDs. */
 interface WorkflowCheckpoint {
