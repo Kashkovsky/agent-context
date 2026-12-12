@@ -116,6 +116,28 @@ export const readSecondSurfaceProofChallengeV1 = Effect.fn('activation.proof.rea
   return parseChallenge(JSON.parse(raw) as unknown, challengeId);
 });
 
+/** True when a challenge for this catalog surface still waits for its retrieval proof. Unreadable entries count as absent. */
+export const hasPendingSecondSurfaceChallengeV1 = Effect.fn('activation.proof.hasPendingChallenge')(function* (
+  config: Pick<RuntimeConfig, 'agentContextHome'>,
+  rawSurfaceId: string | undefined,
+) {
+  const surfaceId = rawSurfaceId === undefined ? '' : EffectString.trim(rawSurfaceId);
+  if (surfaceId === '') return false;
+  const fs = yield* FileSystem.FileSystem;
+  const directory = yield* proofsDirectory(config);
+  const names = yield* fs.readDirectory(directory).pipe(Effect.catchCause(() => Effect.succeed([] as string[])));
+  for (const name of names) {
+    const match = /^([0-9a-f]{64})\.json$/u.exec(name);
+    if (match === null) continue;
+    const challengeId = match[1];
+    const challenge = yield* readSecondSurfaceProofChallengeV1(config, challengeId).pipe(
+      Effect.catchCause(() => Effect.void),
+    );
+    if (challenge?.receipt === undefined && challenge?.context.secondary.surfaceId === surfaceId) return true;
+  }
+  return false;
+});
+
 export const completeSecondSurfaceProofChallengeV1 = Effect.fn('activation.proof.completeChallenge')(function* (
   config: Pick<RuntimeConfig, 'agentContextHome'>,
   input: {
@@ -264,12 +286,19 @@ const readOrCreateAttestationKey = Effect.fn('activation.proof.key')(function* (
   return yield* readAttestationKey(config);
 });
 
+const proofsDirectory = Effect.fn('activation.proof.directory')(function* (
+  config: Pick<RuntimeConfig, 'agentContextHome'>,
+) {
+  const path = yield* Path.Path;
+  return path.join(path.resolve(config.agentContextHome), 'activation', 'proofs');
+});
+
 const challengePath = Effect.fn('activation.proof.challengePath')(function* (
   config: Pick<RuntimeConfig, 'agentContextHome'>,
   challengeId: string,
 ) {
   const path = yield* Path.Path;
-  return path.join(path.resolve(config.agentContextHome), 'activation', 'proofs', `${challengeId}.json`);
+  return path.join(yield* proofsDirectory(config), `${challengeId}.json`);
 });
 
 const attestationKeyPath = Effect.fn('activation.proof.keyPath')(function* (

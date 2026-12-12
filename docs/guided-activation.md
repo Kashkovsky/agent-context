@@ -19,8 +19,9 @@ approve imports, the Structured Closeout/Knowledge Delta, its apply, and direct 
 Every continuation re-reads the unchanged request and re-observes the repository, catalog installations, candidate
 review, and team Git state.
 
-For the final proof, activation prints one `complete_activation_retrieval_proof` call. Invoke that MCP tool from the
-named secondary surface with the emitted challenge ID, repository path, project, query, and topic. The installed
+For the final proof, activation prints one `complete_activation_retrieval_proof` call. Start a new session on the named
+secondary surface: with the default `coding` toolset, its MCP server offers the tool only while this challenge is
+pending. Invoke the tool from that surface with the emitted challenge ID, repository path, project, query, and topic. The installed
 Threadnote MCP process verifies its surface/runtime identity, runs bounded project-scoped recall, requires that recall
 discover the exact shared memory identity, and only then reads it; pasted recall/read JSON cannot complete the proof.
 Then resume:

@@ -22,17 +22,17 @@ a missing key.
 
 `query` discovers; `node`/`neighbors` round-trip `cgs_`/`cgr_`; `explain` expands symbols; `path` connects local `cgs_` or
 qualified Workset endpoints; `impact` finds reverse dependencies; `topology` summarizes Worksets. `analyze_code_graph`
-supports `stats`, `communities`, `community`, `groups`, `hubs`, `surprises`, `confidence`, and `full`. Verify exact source.
+supports `stats`, `communities`, `community`, `groups`, `hubs`, `surprises`, `confidence`, and `full`.
 
 Freshness defaults to `current`. `ready` can use stale evidence or refresh. `allow-stale` never indexes.
-A missing graph needs `threadnote graph index` or `analyze_code_graph` with `freshness: "ready"`. Structural queries work when `graph index` returns; embedding continues in the background.
-Use current evidence for exact path, impact, or citation claims. Follow recovery guidance.
+A missing graph needs `threadnote graph index` or `analyze_code_graph` with `freshness: "ready"`. Structural queries work when `graph index` returns; embedding runs later.
+Use current evidence for exact path, impact, or citation claims.
 
 For local `inspect_code_graph`, omit `responseFormat` for schema-aware text-only `agent` output; budgets apply after
 formatting/truncation. Analysis is bounded text. Worksets lack agent projection and default to lossless JSON; request `dual`
 for canonical structured content and inspect older schemas (`text`/`dual`).
 
-For Mermaid, set `output: "mermaid"` on a local query. Follow any resource instructions.
+For Mermaid, set `output: "mermaid"` on a local query.
 
 `context_brief.codeRefs` accept repository-relative POSIX paths or lowercase `cgs_<32 hex>` IDs, not `cgr_`. Follow retained
 selectors when truncated; bounded cards cannot prove absence. During indexing verify stale/deferred evidence against source;
@@ -50,7 +50,7 @@ or binary/visual evidence.
 After `threadnote semantic setup`, prefer compiler evidence for TypeScript/JavaScript definitions, references, types,
 implementations, and hierarchies. Call `semantic_readiness` `start` for the file, follow `status` until ready, then
 `semantic_query`; `context` with `task` + `position` returns a bounded brief. `position` is zero-based: subtract 1 from
-each cited one-based location. `semantic_view` covers unsaved text. If no profile or not ready, use the graph and say so.
-`semantic_change_*` previews; apply only after user approval. `semantic_view` and `semantic_change_*` need the `core` MCP toolset.
+each cited one-based location. `semantic_view` (`core`) covers unsaved text. If no profile or not ready, use the graph and say so.
+`semantic_change_*` (`core`) previews; apply only after user approval.
 
 <!-- END THREADNOTE USER INSTRUCTIONS -->

@@ -41,14 +41,11 @@ Publish approved durable memory with `share_publish`; use `share_propose` only f
 
 Maintenance: `threadnote context check --project <name>` checks citations. Health:
 `context_health`, `context_health_aggregate`, `context_health_repair_preview`, `context_health_repair_apply`,
-`context_metadata_preview`, `context_metadata_apply`, `context_health_schedule`. Record `recall_feedback`; inspect
+`context_metadata_preview`, `context_metadata_apply`, `context_health_schedule`. Record `recall_feedback`; see
 `threadnote value report`. `procedure_publish_preview` precedes approved `procedure_publish_apply`; verify with
-`threadnote procedure verify <manifest>`. Use `threadnote guidance import`, `threadnote guidance project`,
-`complete_activation_retrieval_proof`, and `threadnote_guide`; procedures never auto-execute and tool-returned actions guide
-uncommon recovery.
-
-The default `coding` MCP toolset has only `recall_context`, `read_context`, `remember_context` and `memory_write_status`
-for memory. The other MCP tools above need `--toolset core`; otherwise use the matching `threadnote` CLI command.
+`threadnote procedure verify <manifest>`. Use `threadnote guidance import`, `threadnote guidance project`, and
+`threadnote_guide`; procedures never auto-execute and tool-returned actions guide
+uncommon recovery. Its MCP tools need `--toolset core`.
 
 Write memories in the Threadnote STE profile: short active one-topic sentences, condition first; code, paths and names
 verbatim in backticks.

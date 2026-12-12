@@ -1214,7 +1214,6 @@ describe('Threadnote MCP toolsets', () => {
         const names = EffectArray.map((await client.listTools()).tools, tool => tool.name);
         expect([...names].sort()).toEqual([
           'analyze_code_graph',
-          'complete_activation_retrieval_proof',
           'context_brief',
           'inspect_code_graph',
           'memory_write_status',

@@ -591,7 +591,7 @@ const proveActivationSecondSurface = Effect.fn('activation.production.proveSecon
     );
     return yield* ActivationOperationPause.make({
       message:
-        'On the named secondary surface, call complete_activation_retrieval_proof with the emitted challenge arguments, then rerun activate continue with the unchanged request file.',
+        'Start a new session on the named secondary surface so that its MCP server offers complete_activation_retrieval_proof. Call it with the emitted challenge arguments, then rerun activate continue with the unchanged request file.',
     });
   }
   const attested = yield* verifySecondSurfaceProofAttestationV1(config, challenge, challenge.receipt);

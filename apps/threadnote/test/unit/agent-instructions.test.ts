@@ -183,7 +183,6 @@ describe('agent instructions', () => {
       '`threadnote procedure verify <manifest>`',
       '`threadnote guidance import`',
       '`threadnote guidance project`',
-      '`complete_activation_retrieval_proof`',
       '`threadnote_guide`',
       'tool-returned actions guide uncommon recovery',
       'Do not store secrets, credentials, customer data, or raw production logs',

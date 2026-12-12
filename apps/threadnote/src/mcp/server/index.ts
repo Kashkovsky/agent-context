@@ -1,6 +1,6 @@
 import {startAutomaticModelSetupScheduler} from '../../models/setup_lifecycle.js';
 import {Console, Effect, Logger, Schema} from 'effect';
-import {MCP_PROCESS_LIFECYCLE_PROBE_ENV} from '../../constants.js';
+import {MCP_PROCESS_LIFECYCLE_PROBE_ENV, THREADNOTE_MCP_SURFACE_ENV} from '../../constants.js';
 import {
   DEFAULT_MCP_TOOLSET,
   MCP_TOOLSET_ENV,
@@ -90,6 +90,7 @@ import {registerMaintenanceMetadataTools} from './maintenance_metadata.js';
 import {registerKnowledgeDeltaGitProposalTool, registerTopicMaintenanceGitProposalTool} from './git_proposal.js';
 import {registerProcedurePublicationTools} from './procedure.js';
 import {registerActivationProofTool} from './activation.js';
+import {hasPendingSecondSurfaceChallengeV1} from '../../activation/second/surface_store.js';
 import {registerWorkflowTaskTool} from './workflow.js';
 import {
   memoryScopeForwardsWrites,
@@ -156,7 +157,11 @@ export const mcpServerEffect = (brokerChild: boolean) =>
             : undefined;
           if (diagramResources) registerCodeGraphDiagramResource(server, diagramResources);
           if (mcpToolCapabilities(toolset).memoryRead) registerResources(server, config, memoryScope);
-          registerTools(server, config, toolset, recallProgressTiming, memoryScope, diagramResources);
+          // The coding toolset offers the activation proof only while this surface has a pending challenge.
+          const activationProof =
+            mcpToolCapabilities(toolset).extendedTools ||
+            (yield* hasPendingSecondSurfaceChallengeV1(config, system.environment()[THREADNOTE_MCP_SURFACE_ENV]));
+          registerTools(server, config, toolset, recallProgressTiming, activationProof, memoryScope, diagramResources);
           // Packaged lifecycle coverage uses runtime diagnostics to create the real
           // crash-isolated child without requiring an installed or selected model.
           if (system.environment()[MCP_PROCESS_LIFECYCLE_PROBE_ENV] === '1') {
@@ -367,13 +372,14 @@ function registerTools(
   config: RuntimeConfig,
   toolset: McpToolset,
   recallProgressTiming: RecallProgressTiming,
+  activationProof: boolean,
   memoryScope?: MemoryScopeSource,
   diagramResources?: CodeGraphDiagramResources,
 ): void {
   const capabilities = mcpToolCapabilities(toolset);
   const extended = capabilities.extendedTools;
   if (capabilities.memoryRead) {
-    registerActivationProofTool(server, config);
+    if (activationProof) registerActivationProofTool(server, config);
     registerSearchTool(
       server,
       config,

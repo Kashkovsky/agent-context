@@ -34,6 +34,7 @@ import {
 import {produceSecondSurfaceProofV1} from '@threadnote/threadnote/activation/second/surface_producer';
 import {
   completeSecondSurfaceProofChallengeV1,
+  hasPendingSecondSurfaceChallengeV1,
   issueSecondSurfaceProofChallengeV1,
   secondSurfaceChallengeIdV1,
   verifySecondSurfaceProofAttestationV1,
@@ -87,7 +88,11 @@ describe('transport-attested second-surface proof', () => {
           repositoryIdentityHash: plan.repositoryIdentityHash,
           startedAt: activation.receipt.updatedAt,
         });
+        expect(yield* hasPendingSecondSurfaceChallengeV1(config, 'qwen-code')).toBe(false);
         const challenge = yield* issueSecondSurfaceProofChallengeV1(config, context);
+        // The coding toolset offers the proof tool only to the challenged surface, and only until it completes.
+        expect(yield* hasPendingSecondSurfaceChallengeV1(config, 'qwen-code')).toBe(true);
+        expect(yield* hasPendingSecondSurfaceChallengeV1(config, 'gemini-cli')).toBe(false);
         const observations = proofObservations(context);
         const proofResult = completeSecondSurfaceProofV1(context, observations.recall, observations.read);
         if (proofResult.status !== 'verified') throw new Error(`Proof fixture failed: ${proofResult.code}`);
@@ -97,6 +102,7 @@ describe('transport-attested second-surface proof', () => {
           runtimeFingerprint: context.secondary.mcpServerFingerprint!,
           surfaceId: context.secondary.surfaceId,
         });
+        expect(yield* hasPendingSecondSurfaceChallengeV1(config, 'qwen-code')).toBe(false);
         const finalTransition = recordActivationOutcomeV1({
           now: isoAfter(activation.receipt.updatedAt, 3_000),
           operationId: plan.operations.at(-1)!.id,
@@ -207,7 +213,7 @@ describe('transport-attested second-surface proof', () => {
           }).pipe(Effect.provideService(SystemInfo, SystemInfo.of({...setupSystem, environment: () => environment})));
         const secondaryEnvironment = {
           ...baseEnvironment,
-          [MCP_TOOLSET_ENV]: 'core',
+          [MCP_TOOLSET_ENV]: 'coding',
           [THREADNOTE_MCP_CLIENT_ENV]: 'qwen',
           [THREADNOTE_MCP_SURFACE_ENV]: 'qwen-code',
         };
