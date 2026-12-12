@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.0
+
+- Start every reported problem or change request with `context_brief`, before repository search.
+
 ## 1.2.0
 
 - Add the `threadnote-team-memory` skill for agents that use the remote team memory server through the `threadnote`

@@ -38,6 +38,7 @@ import {
   parseContextBriefV1,
   projectContextBriefAgentView,
 } from '@threadnote/context/projector';
+import {CLAUDE_CODE_ALWAYS_LOAD_META_KEY} from '@threadnote/threadnote/effect/ai/mcp';
 import {MCP_RESOURCE_READ_MAX_BYTES} from '@threadnote/threadnote/effect/ai/mcp_resource';
 import {MEMORY_READ_PAGE_BYTES} from '@threadnote/memory/read/projection';
 import {
@@ -1211,7 +1212,15 @@ describe('Threadnote MCP toolsets', () => {
   it('advertises only the coding tools by default', async () => {
     await withMcpClient(
       async client => {
-        const names = EffectArray.map((await client.listTools()).tools, tool => tool.name);
+        const {tools} = await client.listTools();
+        const names = EffectArray.map(tools, tool => tool.name);
+        // Claude Code loads only this tool's schema upfront; the rest stay behind ToolSearch.
+        expect(
+          EffectArray.map(
+            EffectArray.filter(tools, tool => tool._meta?.[CLAUDE_CODE_ALWAYS_LOAD_META_KEY] === true),
+            tool => tool.name,
+          ),
+        ).toEqual(['context_brief']);
         expect([...names].sort()).toEqual([
           'analyze_code_graph',
           'context_brief',

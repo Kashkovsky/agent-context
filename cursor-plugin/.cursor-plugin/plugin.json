@@ -1,7 +1,7 @@
 {
   "name": "threadnote",
   "displayName": "Threadnote",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Always-on Cursor instructions for using Threadnote as shared local context and engineering memory.",
   "minClientVersions": {
     "cursor": "2.5.0"

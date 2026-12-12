@@ -40,7 +40,7 @@ describe('buildOnboardingGuide', () => {
     // It instructs the agent to present + offer, not to paste verbatim.
     expect(guide).toMatch(/OFFER to run it/);
     expect(guide).toMatch(/Do NOT paste this list verbatim/);
-    expect(guide).toContain('Context Brief for non-trivial local repo work');
+    expect(guide).toContain('Start every reported problem or change request with a Context Brief');
     expect(guide).toContain('bounded graph evidence with freshness');
     expect(guide).toContain('Recall is the memory-focused alternative.');
     expect(guide).toContain('required handoff');

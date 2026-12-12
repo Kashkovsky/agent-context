@@ -6,7 +6,7 @@ import {
 } from './code_graph/analysis_read.js';
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import {Clock, Effect, Option, Path, Schema} from 'effect';
-import {EffectMcpServerAdapter, McpInput} from '../../effect/ai/mcp.js';
+import {CLAUDE_CODE_ALWAYS_LOAD_META_KEY, EffectMcpServerAdapter, McpInput} from '../../effect/ai/mcp.js';
 import {
   codeGraphIndexCommand,
   codeGraphScopedProject,
@@ -144,6 +144,8 @@ export function registerContextBriefTool(server: EffectMcpServerAdapter, config:
       },
       description:
         'Graph+memory brief with semantic truncation. Accepts 8 graph paths/local cgs_; not cgr_; cold indexing is never started.',
+      // Keep the first context step loaded in Claude Code.
+      meta: {[CLAUDE_CODE_ALWAYS_LOAD_META_KEY]: true},
       inputSchema: {
         budgetTokens: McpInput.integer('800-1500; default 1250', {
           minimum: CONTEXT_BRIEF_MINIMUM_ESTIMATED_TOKENS,
