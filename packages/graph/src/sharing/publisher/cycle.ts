@@ -52,6 +52,7 @@ import {withPublisherCycleLock} from '../coordinator_lock.js';
 import {
   GRAPH_PUBLISHER_PREDECESSOR_CHANGED_MESSAGE,
   GRAPH_PUBLISHER_READY_CHANGED_MESSAGE,
+  GraphPublisherConcurrentChangeError,
   graphSharingFailure,
 } from '../errors.js';
 import {
@@ -499,7 +500,7 @@ const advanceGraphPublisherCandidate = Effect.fn('codeGraph.sharing.advancePubli
       );
     }
     if (ready.id !== indexed.snapshot.id) {
-      return yield* graphSharingFailure(GRAPH_PUBLISHER_READY_CHANGED_MESSAGE);
+      return yield* GraphPublisherConcurrentChangeError.make({message: GRAPH_PUBLISHER_READY_CHANGED_MESSAGE});
     }
     const sourceUse = yield* verification.complete();
     if (selectedSigned.length > 0) {
@@ -720,7 +721,9 @@ const exportSignedGeneration = Effect.fn('codeGraph.sharing.exportSignedGenerati
           latestEnrollment.profile !== expected.enrollmentProfile ||
           enrolledProfileBodyDigest(latestEnrollment) !== current.profileDigest
         ) {
-          return yield* graphSharingFailure(GRAPH_PUBLISHER_PREDECESSOR_CHANGED_MESSAGE);
+          return yield* GraphPublisherConcurrentChangeError.make({
+            message: GRAPH_PUBLISHER_PREDECESSOR_CHANGED_MESSAGE,
+          });
         }
         if (expected.signedAdmissions !== undefined) {
           const admissions = yield* readGraphWorkerAdmissionStore(

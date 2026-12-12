@@ -28,14 +28,13 @@ export const GRAPH_PUBLISHER_READY_CHANGED_MESSAGE = 'The ready graph changed af
 export const GRAPH_PUBLISHER_PREDECESSOR_CHANGED_MESSAGE =
   'Publication source, profile, or predecessor changed during verification.';
 
-/** True for a publisher-cycle guard failure: another writer moved the ready graph, source, or frontier. */
-export function isGraphPublisherConcurrentChange(error: unknown): error is GraphSharingError {
-  return (
-    Schema.is(GraphSharingError)(error) &&
-    (error.message === GRAPH_PUBLISHER_READY_CHANGED_MESSAGE ||
-      error.message === GRAPH_PUBLISHER_PREDECESSOR_CHANGED_MESSAGE)
-  );
-}
+/** A publisher-cycle guard failure: another writer moved the ready graph, source, or frontier. */
+export class GraphPublisherConcurrentChangeError extends Schema.TaggedError<
+  GraphPublisherConcurrentChangeError,
+  {readonly brand: unique symbol}
+>()('GraphPublisherConcurrentChangeError', {message: Schema.String}) {}
+
+export const isGraphPublisherConcurrentChange = Schema.is(GraphPublisherConcurrentChangeError);
 
 export function graphSharingUnavailable(message: string): GraphSharingError {
   return GraphSharingError.make({kind: 'unavailable', message});

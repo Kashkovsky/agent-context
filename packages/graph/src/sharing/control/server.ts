@@ -1,5 +1,5 @@
 import * as BunHttpServer from '@effect/platform-bun/BunHttpServer';
-import {Effect, FileSystem, Layer, Option, Path, Ref, Schema} from 'effect';
+import {Effect, FileSystem, Layer, Option, Path, PlatformError, Ref, Schema} from 'effect';
 import * as HttpServer from 'effect/http/HttpServer';
 import * as HttpServerRequest from 'effect/http/HttpServerRequest';
 import * as HttpServerResponse from 'effect/http/HttpServerResponse';
@@ -156,7 +156,6 @@ export const recordPublishedFrontier = Effect.fn('codeGraph.sharing.recordPublis
   published: GraphSharePublishedFrontier,
   stateRef?: Ref.Ref<GraphShareCoordinatorStateV1>,
 ) {
-  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const descriptorDigest = published.descriptorDigest;
   if (descriptorDigest === undefined) {
@@ -179,17 +178,20 @@ export const recordPublishedFrontier = Effect.fn('codeGraph.sharing.recordPublis
         graphSharingLayout(path, options.threadnoteHome, options.casRoot).frontiersRoot,
         published.repositoryId,
       );
-      // A missing pointer means no frontier yet; an unreadable or invalid pointer is a failure.
-      const current = (yield* fs.exists(pointerPath))
-        ? yield* readJsonFile(pointerPath).pipe(
-            Effect.flatMap(value =>
-              Effect.try({
-                try: () => parseGraphShareFrontierPointer(value),
-                catch: () => graphSharingFailure('Frontier pointer is invalid.'),
-              }),
-            ),
-          )
-        : undefined;
+      // Read the pointer once. A missing pointer means no frontier yet; an unreadable or invalid
+      // pointer is a failure.
+      const current = yield* readJsonFile(pointerPath).pipe(
+        Effect.flatMap(value =>
+          Effect.try({
+            try: () => parseGraphShareFrontierPointer(value),
+            catch: () => graphSharingFailure('Frontier pointer is invalid.'),
+          }),
+        ),
+        Effect.catchIf(
+          error => error instanceof PlatformError.PlatformError && error.reason._tag === 'NotFound',
+          () => Effect.void,
+        ),
+      );
       if (current !== undefined && current.manifestDigest !== published.manifestDigest) {
         if (stateRef !== undefined) yield* Ref.set(stateRef, stored);
         return;
@@ -287,20 +289,31 @@ const handleGraphShareHttp = (
     ),
   );
 
+const PUBLISHER_CYCLE_ATTEMPTS = 2;
+
 /**
  * A colliding writer of the ready graph or frontier fails a publisher cycle's guard. A new cycle reads
- * the new ready pointer, so log the collision at warn and retry once now. Other failures pass through.
+ * the new ready pointer, so log the collision at warn and retry, up to PUBLISHER_CYCLE_ATTEMPTS in all.
+ * Other failures pass through.
  */
 export const retryPublisherCycleOnCollision = <A, E, R>(cycle: Effect.Effect<A, E, R>) =>
-  cycle.pipe(
-    Effect.tapError(error => {
-      const failure: unknown = error;
-      return isGraphPublisherConcurrentChange(failure)
-        ? Effect.logWarning(`Publisher cycle collided with another graph writer: ${failure.message}`)
-        : Effect.void;
-    }),
-    Effect.retry({times: 1, while: isGraphPublisherConcurrentChange}),
-  );
+  Effect.gen(function* () {
+    const attempts = yield* Ref.make(0);
+    return yield* Ref.updateAndGet(attempts, count => count + 1).pipe(
+      Effect.flatMap(attempt =>
+        cycle.pipe(
+          Effect.tapError(error =>
+            isGraphPublisherConcurrentChange(error)
+              ? Effect.logWarning(
+                  `Publisher cycle attempt ${attempt} of ${PUBLISHER_CYCLE_ATTEMPTS} collided with another graph writer: ${error.message}`,
+                )
+              : Effect.void,
+          ),
+        ),
+      ),
+      Effect.retry({times: PUBLISHER_CYCLE_ATTEMPTS - 1, while: isGraphPublisherConcurrentChange}),
+    );
+  });
 
 const watchPublishedFrontier = <E, R>(
   options: GraphShareControlServerOptions<E, R>,
