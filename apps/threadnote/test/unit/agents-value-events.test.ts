@@ -64,7 +64,8 @@ describe('agent setup value events', () => {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const system = yield* SystemInfo;
-        const root = yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-agent-value-'});
+        // Dev-skills paths must be canonical; macOS temp directories sit under the /var link.
+        const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({prefix: 'threadnote-agent-value-'}));
         const home = path.join(root, 'user');
         const config = runtime(path.join(home, '.threadnote'));
         const testSystem = SystemInfo.of({
