@@ -3,7 +3,13 @@ import {Array as Arr, Effect, Option, Record as Rec} from 'effect';
 import {TestClock} from 'effect/testing';
 import {describe, expect} from 'vitest';
 import {applyDevSkills, previewDevSkills} from '../../src/dev_skills/index.js';
-import {homeIndexPath, parseRuntimeIndex, runtimeIndexPath} from '../../src/dev_skills/registry.js';
+import {
+  consumerId,
+  homeIndexPath,
+  parseRuntimeIndex,
+  pruneDeletedHomeEnrollments,
+  runtimeIndexPath,
+} from '../../src/dev_skills/registry.js';
 import {devSkillsTestLayer, fixture} from './service-fixture.js';
 import {provideTestLayer} from '../helpers/effect-layer.js';
 
@@ -57,6 +63,25 @@ describe('dev skills in a re-created home', () => {
         yield* f.run(applyDevSkills(f.config, 'install', selector));
         const homes = Arr.map(Rec.values(yield* enrollments(f)), entry => entry.home);
         expect(homes).toEqual([f.home]);
+      }),
+    ),
+  );
+
+  effectIt.effect('keeps the entry of a home on an absent volume', () =>
+    provide(
+      Effect.gen(function* () {
+        const f = yield* fixture();
+        yield* f.run(applyDevSkills(f.config, 'install', selector));
+        const file = runtimeIndexPath(f.path, f.runtime);
+        const index = JSON.parse(yield* f.fs.readFileString(file));
+        const [entry] = Rec.values(parseRuntimeIndex(index).enrollments);
+        const container = process.platform === 'darwin' ? '/Volumes' : '/mnt';
+        const unmounted = {...entry, home: `${container}/threadnote-absent-volume-fixture/home`};
+        const id = consumerId(unmounted);
+        index.enrollments[id] = unmounted;
+        yield* f.fs.writeFileString(file, JSON.stringify(index));
+        expect(yield* f.run(pruneDeletedHomeEnrollments(f.runtime))).toBe(0);
+        expect(Rec.keys(yield* enrollments(f))).toContain(id);
       }),
     ),
   );

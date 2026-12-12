@@ -9,7 +9,9 @@ import {
   fail,
   hash,
   isRecord,
+  compareWrite,
   isSymbolicLink,
+  json,
   readOptional,
   requireValue,
   stableJson,
@@ -262,30 +264,58 @@ export const readHomeIndex = Effect.fn('devSkills.homeIndex')(function* (config:
   if (index && index.home !== home) return yield* fail('invalid-state', 'Pinned home identity differs.');
   return {content, index};
 });
+/** Directories whose children are mount points; a missing child there may be an unmounted volume. */
+const MOUNT_CONTAINERS = new Set(['/Volumes', '/mnt', '/media']);
+/**
+ * A home directory counts as deleted when it is absent and its nearest existing ancestor is an ordinary directory, for
+ * example a removed temporary directory. Any doubt keeps the entry: a symbolic link, an I/O error, or a nearest
+ * ancestor that is the filesystem root or a mount container, because the home may sit on an unmounted volume.
+ */
+const homeDeleted = Effect.fn('devSkills.homeDeleted')(function* (directory: string) {
+  const path = yield* Path.Path;
+  return yield* Effect.gen(function* () {
+    if ((yield* isSymbolicLink(directory)) || (yield* statOptional(directory))) return false;
+    let ancestor = path.dirname(directory);
+    while (!(yield* statOptional(ancestor))) {
+      if (path.dirname(ancestor) === ancestor) return false;
+      ancestor = path.dirname(ancestor);
+    }
+    // /run/media holds one directory per user, and the mounts sit below it.
+    const container = MOUNT_CONTAINERS.has(ancestor) || path.dirname(ancestor) === '/run/media';
+    return path.dirname(ancestor) !== ancestor && !container;
+  }).pipe(Effect.orElseSucceed(() => false));
+});
 /**
  * A registry entry is stale when its home directory was deleted, for example a temporary home, or when it belongs
- * to the current home and that home has no home index. The next registry write drops stale entries, so a re-created
- * home can install again. Another home that only lost its index stays pending for refresh. A home whose parent
- * directory is also absent is kept, because an unmounted volume must not lose its enrollment.
+ * to the current home and that home has no home index. Registry writes drop stale entries, so a re-created home can
+ * install again. Another home that only lost its index stays pending for refresh.
  */
 const liveEnrollments = Effect.fn('devSkills.liveEnrollments')(function* (
   enrollments: Readonly<Record<string, Enrollment>>,
-  home: string,
+  home: string | undefined,
   homeContent: string | null,
 ) {
-  const path = yield* Path.Path;
-  // Any doubt (a permission error, a dangling link to an unmounted volume) keeps the entry.
-  const deleted = (directory: string) =>
-    Effect.gen(function* () {
-      if (yield* isSymbolicLink(directory)) return false;
-      return !(yield* statOptional(directory)) && Boolean(yield* statOptional(path.dirname(directory)));
-    }).pipe(Effect.orElseSucceed(() => false));
   const live: Record<string, Enrollment> = {};
   for (const [id, entry] of EffectRecord.toEntries(enrollments)) {
-    const stale = entry.home === home ? homeContent === null : yield* deleted(entry.home);
+    const stale = entry.home === home ? homeContent === null : yield* homeDeleted(entry.home);
     if (!stale) live[id] = entry;
   }
   return live;
+});
+/**
+ * A prune-only registry write: drop the entries of deleted homes when no other change writes the registry. The
+ * caller holds the runtime enrollment coordinator; the compare-and-write keeps a concurrent change intact.
+ */
+export const pruneDeletedHomeEnrollments = Effect.fn('devSkills.pruneDeletedHomeEnrollments')(function* (root: string) {
+  const path = yield* Path.Path;
+  const file = runtimeIndexPath(path, root);
+  const content = yield* readOptional(file);
+  if (content === null) return 0;
+  const runtime = yield* decode(content, parseRuntimeIndex);
+  const live = yield* liveEnrollments(runtime.enrollments, undefined, null);
+  const removed = EffectRecord.keys(runtime.enrollments).length - EffectRecord.keys(live).length;
+  if (removed > 0) yield* compareWrite(file, content, json({...runtime, enrollments: live}));
+  return removed;
 });
 /** A registry write may drop foreign entries of deleted homes, but it never adds or rewrites one. */
 export const keepsForeignEnrollments = (

@@ -7,7 +7,7 @@ import {activeInstalledRelease, executingInstalledRelease, withStandaloneInstall
 import {installationRoot} from '../process/standalone_lease.js';
 import type {DevSkillsIssue, DevSkillsRefreshOutcome} from './contract.js';
 import {compareWrite, decode, fail, json, readOptional, stableJson} from './files.js';
-import {consumerId, enrollmentContext, readHomeIndex, readReceipt} from './registry.js';
+import {consumerId, enrollmentContext, pruneDeletedHomeEnrollments, readHomeIndex, readReceipt} from './registry.js';
 import {loadDevSkillsBundle} from './manifest.js';
 import {readDevSkillsRuntimeCapabilities, installedSummary} from './capabilities.js';
 import {inspectOwned, verifyReceiptProjection} from './inspection.js';
@@ -354,6 +354,7 @@ export const runDevSkillsRefresh = Effect.fn('devSkills.runRefresh')(function* (
               },
             ]);
           }
+          yield* pruneDeletedHomeEnrollments(context.root);
           return refreshResult(state);
         }),
       );

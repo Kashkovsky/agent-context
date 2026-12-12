@@ -21,7 +21,15 @@ import {
   requireValue,
   stableJson,
 } from './files.js';
-import {consumerId, enrollmentContext, homeIndexPath, parseHomeIndex, readReceipt, receiptPath} from './registry.js';
+import {
+  consumerId,
+  enrollmentContext,
+  homeIndexPath,
+  parseHomeIndex,
+  pruneDeletedHomeEnrollments,
+  readReceipt,
+  receiptPath,
+} from './registry.js';
 import {inspectOwned, verifyReceiptProjection} from './inspection.js';
 import {loadDevSkillsBundleAt, parseNativeRequirements, supportsNativeRequirements} from './manifest.js';
 import {installedSummary} from './capabilities.js';
@@ -325,6 +333,8 @@ export const prepareDevSkillsRefresh = Effect.fn('devSkills.prepareRefresh')(fun
           ),
         );
       const request = prepared.get(current)!.request;
+      // The preview already ignores entries of deleted homes; remove them from the registry file too.
+      yield* pruneDeletedHomeEnrollments(plan.release.installationRoot);
       const path = yield* Path.Path;
       const old = yield* readRefreshStateAt(request.release.installationRoot);
       // A successful partial refresh changes ownership hashes. Reuse the original intent
