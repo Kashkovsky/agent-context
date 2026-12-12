@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "taskId": "vscode#350545",
+  "repository": "vscode",
+  "baseCommit": "810d74bc3f30764cad86132ffcdf22e509b9913f",
+  "threadnoteVersion": "threadnote v6.0.0-beta.1.local.g0a491f1006340352bfd7b4e5dbd13d4f5cf03f8d",
+  "indexWallMs": 1876220,
+  "indexCpuMs": 8149290.006,
+  "cpuNote": "CPU time of the graph index command; work that continues after it exits is in indexWallMs only",
+  "diskBytes": 8089948160,
+  "steps": [
+    {
+      "name": "version",
+      "exitCode": 0,
+      "wallMs": 233,
+      "cpuMs": 240.285
+    },
+    {
+      "name": "model-install",
+      "exitCode": 0,
+      "wallMs": 297,
+      "cpuMs": 371.267
+    },
+    {
+      "name": "model-select",
+      "exitCode": 0,
+      "wallMs": 179,
+      "cpuMs": 295.757
+    },
+    {
+      "name": "mcp-install",
+      "exitCode": 0,
+      "wallMs": 1318,
+      "cpuMs": 1219.527
+    },
+    {
+      "name": "graph-index",
+      "exitCode": 0,
+      "wallMs": 1873924,
+      "cpuMs": 8149290.006
+    },
+    {
+      "name": "semantic-setup",
+      "exitCode": 0,
+      "wallMs": 292,
+      "cpuMs": 470.552
+    }
+  ],
+  "machine": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "release": "27.3.0",
+    "cpus": 10,
+    "cpuModel": "Apple M1 Max",
+    "memoryBytes": 68719476736
+  },
+  "toolCommit": "4fd06d604953c31e1d43e77f5b686b61b2de4c1f",
+  "threadnoteExecutableSha256": "6696391da252b1ec0bb93574b58c6e3bb8867a9c04b95eb1e7b475dda3dd130e"
+}

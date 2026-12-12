@@ -1,0 +1,34 @@
+[
+  {
+    "turn": 1,
+    "name": "Bash",
+    "input": {
+      "command": "grep -rn \"editorHoverWidget\\|editorHoverForeground\" src --include=*.ts --include=*.css -l | head -30; grep -n \"editorHover\" src/vs/platform/theme/common/colors/editorColors.ts"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 2,
+    "name": "Bash",
+    "input": {
+      "command": "cd src/vs; sed -n 185,200p platform/theme/common/colors/editorColors.ts; grep -rn \"editorHoverForeground\\|textLinkForeground\" --include=*.ts . | grep -v \"^./platform/theme/common/colors\" | grep -i \"hover\" | head -20; grep -n \"a {\\|a:\" editor/contrib/hover/browser/hover.css"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 3,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs; sed -n 25,42p editor/contrib/hover/browser/hover.css; grep -rn \"editorHoverBorder\\|editorHoverForeground\" --include=*.ts . | grep -v \"colors/editorColors\" | head; grep -n \"textLinkForeground\\|textLinkActiveForeground\" platform/theme/common/colors/baseColors.ts; grep -n \"^import\" platform/theme/common/colors/editorColors.ts"
+    },
+    "subagent": false
+  },
+  {
+    "turn": 4,
+    "name": "Bash",
+    "input": {
+      "command": "cd <slot>/repo/src/vs; python3 - <<'E'\np='platform/theme/common/colors/editorColors.ts'\ns=open(p).read()\ns=s.replace(\"import { foreground, contrastBorder, activeContrastBorder }\",\"import { foreground, contrastBorder, activeContrastBorder, textLinkForeground, textLinkActiveForeground }\")\na=\"export const editorHoverBorder =\"\ns=s.replace(a,\"\"\"export const editorHoverLinkForeground = registerColor('editorHoverWidget.linkForeground',\n\ttextLinkForeground,\n\tnls.localize('hoverLinkForeground', 'Foreground color of links in the editor hover.'));\n\nexport const editorHoverLinkActiveForeground = registerColor('editorHoverWidget.linkActiveForeground',\n\ttextLinkActiveForeground,\n\tnls.localize('hoverLinkActiveForeground', 'Foreground color of links in the editor hover when clicked on and on mouse hover.'));\n\n\"\"\"+a,1)\nopen(p,'w').write(s)\np='editor/contrib/hover/browser/hover.css'\ns=open(p).read()\ns=s.replace(\".monaco-hover a {\\n\\tcolor: var(--vscode-textLink-foreground)\",\".monaco-hover a {\\n\\tcolor: var(--vscode-editorHoverWidget-linkForeground)\")\ns=s.replace(\".monaco-hover a:hover {\\n\\tcolor: var(--vscode-textLink-activeForeground)\",\".monaco-hover a:hover {\\n\\tcolor: var(--vscode-editorHoverWidget-linkActiveForeground)\")\nopen(p,'w').write(s)\nE\ngit diff --stat"
+    },
+    "subagent": false
+  }
+]

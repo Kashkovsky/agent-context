@@ -55,9 +55,9 @@ export function agentEnvironment(
   for (const [name, value] of Object.entries(repo.agentEnvironment)) env[name] = fill(value, {workspace});
   env.HOME = slot.home;
   env.THREADNOTE_HOME = join(slot.home, '.threadnote');
-  // The host Threadnote launchers are not on the agent PATH; the Threadnote home brings its own pinned launchers.
-  const hostPath = (env.PATH ?? '').split(':').filter(dir => dir !== '' && !existsSync(join(dir, 'threadnote')));
-  env.PATH = [launcherDir(slot.home), ...hostPath].join(':');
+  // The home's launcher directory comes first: the pinned launchers in the Threadnote arm, stubs in the bare arm. The
+  // host Threadnote launchers further down PATH are never reached.
+  env.PATH = [launcherDir(slot.home), env.PATH ?? ''].filter(Boolean).join(':');
   return env;
 }
 
@@ -76,6 +76,17 @@ export function resolveThreadnoteEntry(command: string): string {
   const entry = head.startsWith('#!') ? head.match(/^THREADNOTE_ENTRY=(.+)$/m)?.[1]?.trim() : path;
   if (entry === undefined || !existsSync(entry)) fail(`cannot resolve the Threadnote executable from ${path}`);
   return realpathSync(entry);
+}
+
+/** The bare arm has no Threadnote: stubs hide the host launchers that are later on PATH. */
+export function writeBareStubs(home: string): void {
+  const dir = launcherDir(home);
+  mkdirSync(dir, {recursive: true});
+  for (const name of ['threadnote', 'threadnote-mcp-server']) {
+    const path = join(dir, name);
+    writeFileSync(path, `#!/usr/bin/env sh\necho "${name}: command not found" >&2\nexit 127\n`);
+    chmodSync(path, 0o755);
+  }
 }
 
 /** Writes `threadnote` and `threadnote-mcp-server` launchers for a pinned entry, in the product's launcher form. */
@@ -142,6 +153,7 @@ export async function fillSlot(slot: Slot, arm: Arm, templates: {base: string; t
     await cloneTree(templates.threadnoteHome, slot.home);
   } else {
     mkdirSync(slot.home, {recursive: true});
+    writeBareStubs(slot.home);
   }
   writeMcpConfig(arm, slot);
 }

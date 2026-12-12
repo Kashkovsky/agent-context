@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "seed": "20992fa9e7547aaab21132da2fa57d9821ad0a88290d3fbf006190ac72fe512c",
+  "toolCommit": "4fd06d604953c31e1d43e77f5b686b61b2de4c1f",
+  "toolTreeDirty": false,
+  "tasks": [
+    {
+      "taskId": "vscode#350545",
+      "repository": "vscode",
+      "category": "cross-file",
+      "rank": 1
+    }
+  ],
+  "skipped": []
+}

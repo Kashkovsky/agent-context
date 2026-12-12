@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 // Verifies one run (protocol section 6.4): apply the final diff to a clean checkout of the base commit, add the
 // reference tests again, then run the fail-to-pass and pass-to-pass tests without network access. No model judges.
-import {existsSync, rmSync, statSync, writeFileSync} from 'node:fs';
+import {existsSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs';
+import {homedir, userInfo} from 'node:os';
 import {join, resolve} from 'node:path';
 import {
   cli,
@@ -92,6 +93,18 @@ async function verify(): Promise<Outcome> {
 }
 
 const outcome = await verify();
+// The output names checkout paths; records hold no machine-local paths.
+const userName = userInfo().username;
+writeFileSync(
+  logPath,
+  readFileSync(logPath, 'utf8')
+    .split(workspace)
+    .join('<workspace>')
+    .split(homedir())
+    .join('<home>')
+    .split(userName)
+    .join('<user>'),
+);
 writeJson(outPath, {
   schema: 1,
   taskId: record.taskId,

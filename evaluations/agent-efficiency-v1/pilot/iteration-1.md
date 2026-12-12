@@ -1,0 +1,143 @@
+# Pilot iteration 1
+
+Quick try 1 on one cross-file task. Each arm ran 1 time, and the fixed-cost turn ran 1 time in each arm. This is not
+an effect estimate: with one run per arm, the token difference is noise.
+
+## Set-up
+
+| Item | Value |
+| --- | --- |
+| Task | `vscode#350545` (issue 339481, "Add a dedicated link color token for hover/widget/tooltip content"), cross-file, 37 non-test lines, 5 top-level directories |
+| Model | `claude-sonnet-5-5`, Claude Code 2.1.327, headless `-p`, `bypassPermissions` |
+| Threadnote | `v6.0.0-beta.1.local.g0a491f1006340352bfd7b4e5dbd13d4f5cf03f8d`, executable SHA-256 `6696391da252b1ec0bb93574b58c6e3bb8867a9c04b95eb1e7b475dda3dd130e`, pinned with launchers in the run home |
+| Budgets | 150 turns, 5M tokens, 45 min per run; pilot spend cap 25M tokens |
+| Prompt | The study prompt plus "and check your change as you would before you open a pull request" (pilot only, see H2) |
+| Records | `runs/`, `results/` (iteration 1b); `iterations/1a-invalid/` (iteration 1a, not valid, see H1) |
+
+Spend: 1a 330,524 tokens, 1b 401,883 tokens. Total 732,407 of the 25M cap.
+
+## Results (iteration 1b)
+
+| Arm | Verified | Turns | Tool calls | Tokens | Wall s | Threadnote calls |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| bare | no (fail-to-pass fails) | 7 | 6 Bash | 188.6k | 29 | n/a |
+| threadnote | no (fail-to-pass fails) | 6 | 5 Bash | 165.9k | 25 | 0 |
+
+Fixed cost of one turn (prompt tokens): bare 22,699; threadnote 24,660 (+1,961, +8.6 %).
+
+Index cost (prepare, internal disk): 31.3 min wall, 135.8 min CPU, 8.1 GB home. 19,376 files, 907,635 symbols,
+2,554,994 edges. Phases: embedding 19.2 min, resolving 5.0 min, materializing 4.2 min, scanning 2.1 min, activating
+0.5 min. 256,730 symbols got embeddings. On the external disk (ownership ignored) the same index took 58.6 min.
+
+Both arms made the same change. They searched with grep and sed, added `editorHoverWidget.linkForeground` and
+`linkActiveForeground` with fallbacks to `textLink.*`, changed the hover stylesheets, and stopped. Neither arm built,
+type-checked or ran a test. Each agent said so in its final message.
+
+## Product friction (Threadnote)
+
+Ranked by token or time cost to an agent or a user.
+
+### P1. Threadnote adds a fixed cost to every turn and gave no value in this run
+
+- Evidence: fixed-cost turn +1,961 prompt tokens (`results/fixed-cost/vscode-350545.json`). Threadnote-arm init has
+  78 tools against 21 (54 `mcp__threadnote__*` tools) plus 8 Threadnote skills (`runs/.../threadnote/.../stream.jsonl`,
+  init event). The agent made 0 Threadnote calls in 6 turns. Over 6 turns the overhead is about 11.8k
+  prompt tokens, mostly cache reads.
+- Suspected cause: the `core` MCP toolset that `mcp-install claude` registers has 54 tools. Many are for workflows
+  that a coding task does not use: Obsidian, context health repair, workflow task cards, share and publish, and
+  procedure publish. `mcp-install claude` also installs `dev-cycle`, `dev-plan`, `dev-spec` and `watch-pr` skills,
+  and their descriptions go into every prompt.
+- Proposed change: make the default coding toolset small (`context_brief`, `inspect_code_graph`,
+  `analyze_code_graph`, `semantic_query`, `recall_context`, `read_context`, `remember_context`), and make the other
+  tools opt-in or deferred. Install the workflow skills only on request. Then measure the fixed cost again.
+
+### P2. The agent skipped Threadnote; the instructions allow it
+
+- Evidence: the threadnote arm, turns 1–5, used only Bash `grep` and `sed`. It made no `context_brief` call, although
+  the home `CLAUDE.md` says "On an initial route, call MCP `context_brief`".
+- Suspected cause: the issue names the exact identifiers (`editorHoverWidget.background`, `textLink.foreground`).
+  The instructions say "Route non-trivial work" and "Exact-path/literal checks need no graph", so grep is the
+  correct route here. This finding is partly a task property (see H3), not only a product defect.
+- Proposed change: none yet. Get evidence from a task where the issue does not name the code (H3) before changing the
+  routing text. If the agent also skips Threadnote there, make `context_brief` cheaper and the first-call rule
+  unconditional for repository changes.
+
+### P3. `mcp-install claude --apply` writes a missing server command and reports success
+
+- Evidence: iteration 1a, threadnote arm, init event: `{"name":"threadnote","status":"failed"}`. With `HOME` set to
+  the run home, the command written to `$HOME/.claude.json` was `$HOME/.local/bin/threadnote-mcp-server`, which did not
+  exist. The arm ran without Threadnote (`iterations/1a-invalid/`).
+- Suspected cause: mcp-install derives the launcher path from `HOME` and does not check that the command exists.
+- Proposed change: use the launcher of the running installation, or check that the command exists and starts, and
+  fail with a clear error if it does not. (The coordinator routes this fix.)
+
+### P4. Index cost is high for a large repository, and embedding takes most of it
+
+- Evidence: 31.3 min wall and 135.8 min CPU for vscode. Embedding takes 19.2 min (61 %). The 8.1 GB home is
+  `results/index-cost/vscode-350545.json` plus `graph status` phases. On a volume that ignores ownership the build
+  took 58.6 min.
+- Suspected cause: 256,730 symbol embeddings with the bundled CPU model.
+- Proposed change: embed lazily or by priority (exported symbols first, then on demand). Make the graph ready for
+  structural queries before embedding ends, and report that state.
+
+### P5. Semantic state names are not clear
+
+- Evidence: on the external volume, `semantic setup --yes` refused ("cannot keep the semantic profile private"), but
+  `graph status --json` reported `semantic.state: "ready"`. The two "semantic" states are different (compiler
+  profile against embeddings).
+- Proposed change: name the embedding state in `graph status` (for example `embeddings.state`), or report the
+  semantic profile state next to it.
+
+## Harness and protocol problems
+
+### H1. Iteration 1a was not valid (fixed)
+
+- The threadnote arm had no Threadnote (P3). The global Threadnote changed to g0a491f10 during prepare, so the index
+  was built with a different build than planned.
+- Fixes in the tools:
+  - pin the versioned executable, write launchers into the home, and record the SHA-256;
+  - put the home launcher directory first on `PATH`, with stubs in the bare arm;
+  - count a run whose MCP servers at start do not match its arm as an infrastructure failure.
+- Other fixes before the run:
+  - the work directory must be outside any repository (corepack read the Threadnote `packageManager`);
+  - trees come from a shallow full-blob store (a blob-less vscode mirror cannot fetch a whole tree);
+  - prepare fails when semantic setup fails;
+  - verify output and analysis records are redacted.
+
+### H2. The agent does not check its change
+
+- Evidence: in 1a and 1b, both arms ended with `end_turn` after 5–7 turns and 20–30 s. There were no permission
+  denials and no limit was reached. In 1b the prompt asked the agent to check its change, and it still did not
+  (final messages: "I didn't run a type check, lint or tests").
+- Cause: model behavior in headless mode on a task that looks small. Not a permission block, not a budget.
+- Effect: success depends on the first edit only. With hidden tests (H3), the success rate will be low in both arms
+  and the token comparison is about short runs that exercise little of either arm.
+- Proposal: name the check in the prompt ("run the unit tests that cover the files you change; the runner is
+  `node_modules/.bin/mocha test/unit/node/index.ts --run <file>`"), or accept the behavior as the measured
+  condition. This is a protocol decision. PROTOCOL.md is not changed.
+
+### H3. The task is not a fair test of either arm
+
+- Evidence: the fail-to-pass test `colorThemeData.test.ts` expects the new color to have no default ("accepts a
+  customization without defining a default in any theme"). The issue asks for a fallback to `textLink.foreground`.
+  Both arms followed the issue and failed (`verify-output.txt`).
+- Also, the issue names the exact identifiers, so grep finds everything in 1–2 calls. Threadnote's value
+  (relationships across files) is not used.
+- Proposal: before a task is selected, read the issue against the fail-to-pass test and reject a task when the test
+  checks a design choice that the issue contradicts or does not state. Prefer issues that describe behavior and do
+  not name the code to change. For the pilot, pick the next task in order with these checks.
+
+### H4. Small items
+
+- Both arms lost one call on zsh `no matches found: --include=*.ts` (unquoted glob). This is the host shell, the
+  same in both arms. Accept it.
+- `analyze` reports "First reference file: never" for the threadnote arm, although it read the reference files
+  with `sed`. The heuristic misses `cd <dir>; sed -n ... <relative path>`. Fix it if it matters.
+
+## Next step
+
+Agree on H2 and H3 first. Then:
+
+1. Apply P1 (smaller default toolset) if accepted, and install that build.
+2. Rerun task `vscode#350545` with the new build and the agreed prompt.
+3. Add one new cross-file task that passes the H3 check.

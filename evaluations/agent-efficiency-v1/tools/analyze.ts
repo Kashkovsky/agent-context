@@ -4,7 +4,7 @@
 // Threadnote call, whole-file reads, repeated calls, and the context cost that each result carries into later turns.
 //   bun tools/analyze.ts --run DIR [--run DIR ...] --task ID [--out FILE]
 import {existsSync, readFileSync, writeFileSync} from 'node:fs';
-import {join, resolve} from 'node:path';
+import {join, relative, resolve} from 'node:path';
 import {parseArgs} from 'node:util';
 import {DEFAULT_STUDY_DIR, loadPool} from './lib/common.ts';
 
@@ -185,7 +185,7 @@ function analyzeRun(dir: string) {
     ? (JSON.parse(readFileSync(join(dir, 'verify.json'), 'utf8')) as Json)
     : null;
   return {
-    dir,
+    dir: relative(studyDir, dir),
     arm: record.arm as string,
     termination: record.termination as string,
     verified: verify?.verified ?? null,

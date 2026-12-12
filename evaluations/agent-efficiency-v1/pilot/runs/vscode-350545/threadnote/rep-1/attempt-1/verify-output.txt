@@ -1,0 +1,244 @@
+### git apply
+
+### verify build: pnpm run transpile-client
+[clean] out
+[transpile] src → out
+[transpile] Found 12046 files
+[resources] Copying all non-TS files to out...
+[resources] Copied 2426 files
+[transpile] Done in 5537ms
+
+✓ Total: 5555ms
+$ node build/next/index.ts transpile
+
+### exit 0
+
+### fail-to-pass test: node_modules/.bin/mocha test/unit/node/index.ts --delay --ui=tdd --exit --run src/vs/workbench/services/themes/test/common/colorThemeData.test.ts
+
+
+  ColorThemeData - loading
+    ✔ includes the theme location when plist settings are not an array
+
+  ColorThemeData - hover link color
+    1) accepts a customization without defining a default in any theme
+
+  ColorThemeData - transient colors
+    ✔ updates programmatic colors, derived defaults and token caches
+    ✔ resolves theme colors independently of user and transient overrides
+    ✔ preserves default-color customization semantics
+    ✔ clearing runtime colors restores theme and user-customized colors
+    ✔ exposes untinted startup colors without changing the active theme
+    ✔ does not persist generated colors or affect another theme instance
+
+  Errors
+    ✔ should not have unexpected errors in tests
+
+
+  8 passing (9ms)
+  1 failing
+
+  1) ColorThemeData - hover link color
+       accepts a customization without defining a default in any theme:
+
+      AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
++ actual - expected
+
+  [
+    {
+      customized: '#abcdef',
++     fallback: Color {
++       rgba: RGBA {
++         _rgbaBrand: undefined,
++         a: 1,
++         b: 177,
++         g: 106,
++         r: 0
++       }
++     },
++     restored: Color {
++       rgba: RGBA {
++         _rgbaBrand: undefined,
++         a: 1,
++         b: 177,
++         g: 106,
++         r: 0
++       }
++     }
+-     fallback: undefined,
+-     restored: undefined
+    },
+    {
+      customized: '#abcdef',
++     fallback: Color {
++       rgba: RGBA {
++         _rgbaBrand: undefined,
++         a: 1,
++         b: 255,
++         g: 148,
++         r: 55
++       }
++     },
++     restored: Color {
++       rgba: RGBA {
++         _rgbaBrand: undefined,
++         a: 1,
++         b: 255,
++         g: 148,
++         r: 55
++       }
++     }
+-     fallback: undefined,
+-     restored: undefined
+    },
+    {
+      customized: '#abcdef',
++     fallback: Color {
++       rgba: RGBA {
++         _rgbaBrand: undefined,
++         a: 1,
++         b: 255,
++         g: 166,
++         r: 33
++       }
++     },
++     restored: Color {
++       rgba: RGBA {
++         _rgbaBrand: undefined,
++         a: 1,
++         b: 255,
++         g: 166,
++         r: 33
++       }
++     }
+-     fallback: undefined,
+-     restored: undefined
+    },
+    {
+      customized: '#abcdef',
++     fallback: Color {
++       rgba: RGBA {
++         _rgbaBrand: undefined,
++         a: 1,
++         b: 133,
++         g: 74,
++         r: 15
++       }
++     },
++     restored: Color {
++       rgba: RGBA {
++         _rgbaBrand: undefined,
++         a: 1,
++         b: 133,
++         g: 74,
++         r: 15
++       }
++     }
+-     fallback: undefined,
+-     restored: undefined
+    }
+  ]
+
+      + expected - actual
+
+       [
+         {
+           "customized": "#abcdef"
+      -    "fallback": {
+      -      "rgba": {
+      -        "_rgbaBrand": [undefined]
+      -        "a": 1
+      -        "b": 177
+      -        "g": 106
+      -        "r": 0
+      -      }
+      -    }
+      -    "restored": {
+      -      "rgba": {
+      -        "_rgbaBrand": [undefined]
+      -        "a": 1
+      -        "b": 177
+      -        "g": 106
+      -        "r": 0
+      -      }
+      -    }
+      +    "fallback": [undefined]
+      +    "restored": [undefined]
+         }
+         {
+           "customized": "#abcdef"
+      -    "fallback": {
+      -      "rgba": {
+      -        "_rgbaBrand": [undefined]
+      -        "a": 1
+      -        "b": 255
+      -        "g": 148
+      -        "r": 55
+      -      }
+      -    }
+      -    "restored": {
+      -      "rgba": {
+      -        "_rgbaBrand": [undefined]
+      -        "a": 1
+      -        "b": 255
+      -        "g": 148
+      -        "r": 55
+      -      }
+      -    }
+      +    "fallback": [undefined]
+      +    "restored": [undefined]
+         }
+         {
+           "customized": "#abcdef"
+      -    "fallback": {
+      -      "rgba": {
+      -        "_rgbaBrand": [undefined]
+      -        "a": 1
+      -        "b": 255
+      -        "g": 166
+      -        "r": 33
+      -      }
+      -    }
+      -    "restored": {
+      -      "rgba": {
+      -        "_rgbaBrand": [undefined]
+      -        "a": 1
+      -        "b": 255
+      -        "g": 166
+      -        "r": 33
+      -      }
+      -    }
+      +    "fallback": [undefined]
+      +    "restored": [undefined]
+         }
+         {
+           "customized": "#abcdef"
+      -    "fallback": {
+      -      "rgba": {
+      -        "_rgbaBrand": [undefined]
+      -        "a": 1
+      -        "b": 133
+      -        "g": 74
+      -        "r": 15
+      -      }
+      -    }
+      -    "restored": {
+      -      "rgba": {
+      -        "_rgbaBrand": [undefined]
+      -        "a": 1
+      -        "b": 133
+      -        "g": 74
+      -        "r": 15
+      -      }
+      -    }
+      +    "fallback": [undefined]
+      +    "restored": [undefined]
+         }
+       ]
+      
+      at Context.<anonymous> (file://<workspace>/verify/vscode-350545/out/vs/workbench/services/themes/test/common/colorThemeData.test.js:40:12)
+      at process.processImmediate (node:internal/timers:574:21)
+
+
+
+
+### exit 1

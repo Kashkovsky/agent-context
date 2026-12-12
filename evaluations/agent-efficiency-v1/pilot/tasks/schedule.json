@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "seed": "20992fa9e7547aaab21132da2fa57d9821ad0a88290d3fbf006190ac72fe512c",
+  "runs": [
+    {
+      "index": 1,
+      "taskId": "vscode#350545",
+      "repetition": 1,
+      "arm": "threadnote"
+    },
+    {
+      "index": 2,
+      "taskId": "vscode#350545",
+      "repetition": 1,
+      "arm": "bare"
+    }
+  ]
+}
