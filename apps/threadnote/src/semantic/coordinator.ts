@@ -82,6 +82,7 @@ import {
 } from '@threadnote/semantic/contracts';
 import {sha256FileHex} from '@threadnote/platform/digest';
 import {CommandExecutor, runDetachedCommandEffect} from '@threadnote/platform/command';
+import {isFileLockTimeout} from '@threadnote/platform/file/lock';
 import {ChildEnvironmentPolicy} from '@threadnote/platform/child-environment-policy';
 import {
   isLspRetirementCode,
@@ -1828,6 +1829,7 @@ export const ensureSemanticEndpoint = Effect.fn('semantic.ensureEndpoint')(funct
       });
       let bootstrap: typeof Bootstrap.Type;
       let publish: 'exclusive' | 'replace' | undefined;
+      let stopping = false;
       if (yield* fs.exists(bootstrapFile)) {
         bootstrap = yield* readSemanticBootstrap(bootstrapFile);
         if (
@@ -1838,12 +1840,9 @@ export const ensureSemanticEndpoint = Effect.fn('semantic.ensureEndpoint')(funct
           return yield* LspFault.make({code: 'prerequisite'});
         // A changed host catalog (for example after semantic setup) replaces the bootstrap. A running coordinator of
         // the old catalog stops only when it has no sessions, grants or jobs; otherwise the caller retries later.
+        // Shutdown is asked directly: a missed status reply does not prove that no coordinator runs.
         if (semanticCatalogKey(bootstrap) !== semanticCatalogKey(launch)) {
-          if (
-            (yield* semanticEndpointReplies(socket, bootstrap.token, 'status', 250)) &&
-            !(yield* semanticEndpointReplies(socket, bootstrap.token, 'shutdown', 2000))
-          )
-            return yield* LspFault.make({code: 'closing'});
+          stopping = yield* semanticEndpointReplies(socket, bootstrap.token, 'shutdown', 2000);
           bootstrap = yield* fresh;
           publish = 'replace';
         }
@@ -1855,17 +1854,28 @@ export const ensureSemanticEndpoint = Effect.fn('semantic.ensureEndpoint')(funct
       if (new TextEncoder().encode(serialized).length > 16 * 1024) return yield* LspFault.make({code: 'capacity'});
       // Holding the worker lease proves that no worker runs while the file changes; a worker reads it under that lease.
       // The wait covers an accepted shutdown (1 s idle poll, 2 s graceful close, teardown); startup waiters outlast it.
+      // Without an accepted shutdown, a held lease means a coordinator that did not stop: the caller retries later.
       if (publish === 'replace')
-        yield* withSemanticEndpointLock(directory, privateDirectory, 'worker.lock', 6000, assertWorkerSync =>
-          publishSemanticEndpointBootstrap(
-            directory,
-            privateDirectory,
-            serialized,
-            () => {
-              assertCurrentSync();
-              assertWorkerSync();
-            },
-            'replace',
+        yield* withSemanticEndpointLock(
+          directory,
+          privateDirectory,
+          'worker.lock',
+          stopping ? 6000 : 250,
+          assertWorkerSync =>
+            publishSemanticEndpointBootstrap(
+              directory,
+              privateDirectory,
+              serialized,
+              () => {
+                assertCurrentSync();
+                assertWorkerSync();
+              },
+              'replace',
+            ),
+        ).pipe(
+          Effect.catchIf(
+            error => !stopping && isFileLockTimeout(error),
+            () => LspFault.make({code: 'closing'}),
           ),
         );
       const probe = semanticEndpointReplies(socket, bootstrap.token, 'status', 250);

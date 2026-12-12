@@ -1062,6 +1062,8 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
         : Effect2.pipe(effectOptionalString, EffectString.toLocaleLowerCase('en-US')),
   );
   const lexicalCandidateLimit = normalizedPackageName ? Math.min(500, Math.max(200, perSeedLimit * 20)) : perSeedLimit;
+  // An ordinary query may give its last seed to documentation that its own search cut (see selectQuerySeeds).
+  const docs = impact || normalizedPackageName ? undefined : perSeedLimit;
   const lexicalCandidateGroups = impactSelector?.path
     ? [yield* store.findSymbolsByPathAndName(databasePath, snapshotId, impactSelector.path, impactSelector.symbol)]
     : impactSelector && isStableCodeGraphNodeId(impactSelector.symbol)
@@ -1073,7 +1075,7 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
         ]
       : impact && seedQueries?.length
         ? yield* store.searchSymbolsByPaths(databasePath, snapshotId, requestedSeedQueries, lexicalCandidateLimit)
-        : yield* store.searchSymbolsMany(databasePath, snapshotId, requestedSeedQueries, lexicalCandidateLimit);
+        : yield* store.searchSymbolsMany(databasePath, snapshotId, requestedSeedQueries, lexicalCandidateLimit, docs);
   // The elapsed budget governs graph traversal, not an already-completed
   // lexical seed lookup that SQLite cannot interrupt. Impact keeps one
   // absolute budget across path recovery and traversal; ordinary queries get
@@ -1131,10 +1133,9 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
     const current = lexicalById.get(node.id);
     if (!current || node.score > current.score) lexicalById.set(node.id, node);
   }
-  const widerPage = store.searchSymbolsMany(databasePath, snapshotId, requestedSeedQueries, perSeedLimit * 2);
   const lexicalSeeds = impact
     ? fairImpactSeeds([...lexicalGroups, recovered.nodes], seedLimit)
-    : yield* selectQuerySeeds(lexicalById.values(), query, seedLimit, normalizedPackageName ? undefined : widerPage);
+    : selectQuerySeeds(lexicalById.values(), query, seedLimit, lexicalCandidateGroups, docs);
   const semanticEligible =
     embedding !== undefined &&
     !timedOut &&
@@ -1160,8 +1161,7 @@ export const traversalQuery = Effect.fn('codeGraph.traversalQuery')(function* (
               }),
           }),
         );
-  // An ordinary query's optional wider documentation page is a lexical lookup too, so traversal starts its window here.
-  if (semanticEligible || !impact) {
+  if (semanticEligible) {
     deadline = (yield* Clock.currentTimeMillis) + traversalTimeBudgetMilliseconds;
   }
   const semantic = semanticResult.scores;
