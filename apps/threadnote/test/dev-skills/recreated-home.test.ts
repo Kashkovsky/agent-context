@@ -32,6 +32,21 @@ describe('dev skills in a re-created home', () => {
     ),
   );
 
+  effectIt.effect('recovers every target of a re-created home', () =>
+    provide(
+      Effect.gen(function* () {
+        const f = yield* fixture();
+        const targets = [selector, {agent: 'codex'}];
+        const ids = [];
+        for (const target of targets) ids.push((yield* f.run(applyDevSkills(f.config, 'install', target))).consumerId);
+        yield* f.fs.remove(f.home, {recursive: true});
+        yield* f.fs.makeDirectory(f.home, {mode: 0o700});
+        for (const target of targets) yield* f.run(applyDevSkills(f.config, 'install', target));
+        expect(Rec.keys(yield* enrollments(f)).sort()).toEqual(ids.sort());
+      }),
+    ),
+  );
+
   effectIt.effect('drops the registry entry of another deleted home on the next write', () =>
     provide(
       Effect.gen(function* () {

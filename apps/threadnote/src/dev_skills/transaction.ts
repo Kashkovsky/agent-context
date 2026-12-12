@@ -36,6 +36,7 @@ import {
   parseTarget,
   receiptPath,
   runtimeIndexPath,
+  keepsForeignEnrollments,
 } from './registry.js';
 import type {FileChange, PlannedMutation} from './plan.js';
 import * as EffectRecord from 'effect/Record';
@@ -150,15 +151,10 @@ function assertTransition(journal: Journal, path: Path.Path) {
             : parseRuntimeIndex(JSON.parse(content)).enrollments;
       const oldEntries = entries(change.before);
       const newEntries = entries(change.after);
-      // The installation registry may drop entries of deleted homes; no transaction adds or rewrites one.
-      const kept = others(newEntries);
       const foreign =
         kind === 'runtime'
-          ? EffectArray.every(
-              EffectRecord.toEntries(kept),
-              ([key, entry]) => stableJson(oldEntries[key]) === stableJson(entry),
-            )
-          : stableJson(others(oldEntries)) === stableJson(kept);
+          ? keepsForeignEnrollments(oldEntries, newEntries, id)
+          : stableJson(others(oldEntries)) === stableJson(others(newEntries));
       requireValue(
         foreign &&
           stableJson(newEntries[id]) ===
