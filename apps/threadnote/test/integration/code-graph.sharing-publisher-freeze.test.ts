@@ -1,5 +1,5 @@
 import {describe, expect, it as effectIt} from '@effect/vitest';
-import {Array as EffectArray, Deferred, Effect, Fiber, FileSystem, Path, Ref} from 'effect';
+import {Array as EffectArray, Deferred, Effect, Fiber, FileSystem, Path, Record as EffectRecord, Ref} from 'effect';
 import {TestClock} from 'effect/testing';
 import {makeIdempotentFixtureTempDirectoryScoped} from '@threadnote/testing/fixture-temp-directory';
 import {provideTestLayer} from '../helpers/effect-layer.js';
@@ -9,7 +9,11 @@ import {runCommandEffect} from '@threadnote/platform/command';
 import {ApplicationLayer} from '@threadnote/threadnote/effect/runtime';
 import {runGraphShareJoin} from '@threadnote/graph/sharing/client';
 import {graphShareControlGetStatus} from '@threadnote/graph/sharing/control/client';
-import {loadGraphShareCoordinatorState, recordPublishedFrontier} from '@threadnote/graph/sharing/control/server';
+import {
+  type GraphSharePublishedFrontier,
+  loadGraphShareCoordinatorState,
+  recordPublishedFrontier,
+} from '@threadnote/graph/sharing/control/server';
 import {advanceGraphPublisherFrontier} from '@threadnote/graph/sharing/publisher/cycle';
 import {
   runGraphPublisherBootstrap,
@@ -199,25 +203,34 @@ describe('graph share publisher freeze cycle', () => {
           expect(EffectArray.map(results, result => result.generation)).toEqual([2, 2]);
           expect(results[0].manifestDigest).toBe(results[1].manifestDigest);
           const repositoryId = (yield* resolveRepositoryIdentity(repository)).repositoryId;
-          // A late record of an older cycle's frontier must not move the coordinator back.
-          yield* recordPublishedFrontier(
-            {casRoot: cas, organization: 'acme', repositoryId, threadnoteHome: publisherHome},
-            {
-              branch: 'refs/heads/main',
-              descriptorDigest: bootstrapped.descriptorDigest,
-              envelopeDigest: bootstrapped.envelopeDigest,
-              generation: bootstrapped.generation,
-              manifestDigest: bootstrapped.manifestDigest,
-              repositoryId,
-              sourceCommit: bootstrapped.sourceCommit,
-            },
-          );
-          const coordinator = yield* loadGraphShareCoordinatorState({
+          const recordOptions = {casRoot: cas, organization: 'acme', repositoryId, threadnoteHome: publisherHome};
+          const frontier = (
+            published: Omit<GraphSharePublishedFrontier, 'branch' | 'published' | 'repositoryId'>,
+          ): GraphSharePublishedFrontier => ({
+            branch: 'refs/heads/main',
+            descriptorDigest: published.descriptorDigest,
+            envelopeDigest: published.envelopeDigest,
+            generation: published.generation,
+            manifestDigest: published.manifestDigest,
+            repositoryId,
+            sourceCommit: published.sourceCommit,
+          });
+          const winner = EffectArray.filter(results, result => result.published === true)[0];
+          const readCoordinator = loadGraphShareCoordinatorState({
             organization: 'acme',
             repositoryId,
             threadnoteHome: publisherHome,
           });
+          // The record of the current frontier writes; a late record of an older one changes nothing.
+          yield* recordPublishedFrontier(recordOptions, frontier(winner));
+          const recorded = yield* readCoordinator;
+          yield* recordPublishedFrontier(recordOptions, frontier(bootstrapped));
+          const coordinator = yield* readCoordinator;
           expect(coordinator.machine.generation).toBe(2);
+          expect(EffectRecord.values(coordinator.frontierByBranch)).toEqual([
+            {envelopeDigest: winner.envelopeDigest, manifestDigest: winner.manifestDigest},
+          ]);
+          expect(coordinator).toEqual(recorded);
         }).pipe(provideTestLayer(ApplicationLayer)),
       ),
     180_000,
