@@ -75,6 +75,11 @@ export type CodeGraphStatusJsonDetailsV5 = Pick<
   CodeGraphStatus,
   'databasePath' | 'identity' | 'languagePacks' | 'projectCoverage' | 'semantic' | 'stale' | 'staleReason'
 > & {
+  /**
+   * Compiler semantic analysis (`threadnote semantic setup` and semantic queries). It is a separate capability from
+   * `semantic`, which reports the embedding vectors that vector search uses.
+   */
+  readonly compilerSemantics?: CodeGraphStatusCompilerSemantics;
   readonly locks?: {
     readonly databaseWriter?: CodeGraphStatusObservedLock;
     readonly repository?: CodeGraphStatusObservedLock & {readonly worktreeId: string};
@@ -83,6 +88,16 @@ export type CodeGraphStatusJsonDetailsV5 = Pick<
   readonly readySnapshot: CodeGraphStatus['readySnapshot'] | null;
   readonly storage: CodeGraphStorage;
 };
+
+export interface CodeGraphStatusCompilerSemantics {
+  /**
+   * True only when `threadnote semantic status` reports a configured profile. Status does not verify the provider
+   * artifacts; `threadnote semantic doctor` does.
+   */
+  readonly ready: boolean;
+  readonly state: string;
+  readonly nextAction: string;
+}
 
 export type CodeGraphStatusObservedLock =
   | {readonly state: 'available' | 'unverified'}
