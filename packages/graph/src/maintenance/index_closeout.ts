@@ -1,15 +1,24 @@
-import {Cause, Effect, Option, Path} from 'effect';
+import {Cause, Clock, Effect, Option, Path} from 'effect';
 import {codeGraphLayout} from '../layout.js';
 import {compactCodeGraphStorage, type CodeGraphCompactionSummary} from '../storage.js';
 import {CodeGraphStore} from '../store.js';
+import {CODE_GRAPH_CLEANUP_YIELD_MILLISECONDS} from '../store/session.js';
 
-/** Upper bound on routine maintenance pages that one index closeout runs before compaction. */
-export const CODE_GRAPH_INDEX_CLOSEOUT_MAINTENANCE_PAGE_LIMIT = 256;
+/**
+ * Time budget for the routine drain that one index closeout runs before compaction. A retired snapshot of a large
+ * repository holds millions of rows (pages delete about 5,000 rows each), so a page count limit left most of it in
+ * place and its pages never became free. Deletion runs at hundreds of thousands of rows per second, so this budget
+ * drains a typical retired snapshot; detached maintenance continues any rest.
+ */
+export const CODE_GRAPH_INDEX_CLOSEOUT_MAINTENANCE_BUDGET_MILLISECONDS = 120_000;
+/** Work time between pauses; a pause lets a foreground writer that polls the writer gate take it. */
+const CLOSEOUT_WORK_SLICE_MILLISECONDS = 200;
+const millisecondsNow = Effect.map(Clock.currentTimeNanos, nanos => Number(nanos / 1_000_000n));
 
 export interface CodeGraphIndexStorageCloseout {
   readonly compaction: CodeGraphCompactionSummary['action'] | 'failed';
   readonly maintenancePages: number;
-  /** True when the page limit stopped the drain; detached maintenance continues the rest. */
+  /** True when the time budget stopped the drain; detached maintenance continues the rest. */
   readonly maintenanceRemaining: boolean;
   readonly reclaimedBytes: number;
   readonly retiredSnapshots: number;
@@ -34,7 +43,20 @@ export const closeOutCodeGraphIndexStorage = Effect.fn('codeGraph.closeOutIndexS
   let maintenanceRemaining = false;
   let retiredSnapshots = 0;
   let rowsDeleted = 0;
-  while (Option.isSome(store) && maintenancePages < CODE_GRAPH_INDEX_CLOSEOUT_MAINTENANCE_PAGE_LIMIT) {
+  const started = yield* millisecondsNow;
+  const deadline = started + CODE_GRAPH_INDEX_CLOSEOUT_MAINTENANCE_BUDGET_MILLISECONDS;
+  let sliceStarted = started;
+  while (Option.isSome(store)) {
+    const now = yield* millisecondsNow;
+    if (now >= deadline) {
+      maintenanceRemaining = true;
+      break;
+    }
+    // Pages release the writer gate between them; like other detached collectors, pause so foreground work wins.
+    if (now - sliceStarted >= CLOSEOUT_WORK_SLICE_MILLISECONDS) {
+      yield* Effect.sleep(CODE_GRAPH_CLEANUP_YIELD_MILLISECONDS);
+      sliceStarted = yield* millisecondsNow;
+    }
     const page = yield* store.value
       .runRoutineMaintenance(layout.databasePath, {
         checkoutId: input.checkoutId,
